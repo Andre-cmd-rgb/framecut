@@ -92,7 +92,11 @@ _Last updated: 2026-12-17._
 - [x] Linked audio/video, track lock/mute/solo, undo/redo, multi-clip edits as one step
 - [x] Transitions in the model: cross-dissolve, dip to black/white, handle limits
 - [x] Generator clips (titles, solid color), opacity, audio gain and fades in the model
-- [ ] 🔍 Transitions model review
+- [x] Transitions model review: exact handles at fractional rates and speeds, no flash frames, −3 dB crossfades, 20k damaged files without a panic; `composite_into`/`audio_parts_into` reuse the caller's list
+- [ ] A 1.0 build editing a 1.1 file leaves stale transitions that 1.1 refuses (`TransitionNotAdjacent`): drop stale transitions on load instead
+- [ ] Roll edit that keeps the transition (two trims in a batch remove it today)
+- [ ] Odd-length dips starting or ending at the cut never reach pure color (a 3-frame dip still shows a third of the picture)
+- [ ] Locked linked track refuses the whole transition edit with `with_linked`: fine by design, explain it in the UI
 - [x] Title rendering (`fc-titles`): Inter font, lower thirds, place-and-date, safe areas, fades
 - [ ] 🔍 Titles review
 - [ ] **Compositing in playback**: dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
@@ -164,4 +168,5 @@ _Last updated: 2026-12-17._
 ## Reviews done
 
 - [x] fc-core · fc-timeline · fc-color · fc-render · fc-catalog · fc-power · fc-platform · fc-gpu-d3d11 · fc-audio · fc-playback · fc-bench · fc-app · fc-waveform · fc-export · fc-export-cli · fc-ffmpeg · fc-media
-- [ ] 🔍 fc-titles · fc-timeline (transitions) — in review
+- [x] fc-timeline (transitions)
+- [ ] 🔍 fc-titles — in review
