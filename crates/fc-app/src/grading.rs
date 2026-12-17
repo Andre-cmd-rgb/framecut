@@ -132,7 +132,9 @@ impl Workspace {
             grade: self.luts.settings(&d.live),
             rotation: src.rotation,
             pixel_aspect: src.pixel_aspect,
-            output: OutputEncoding::Rec709,
+            // The viewer is an sRGB desktop monitor, like the engine's frames (export alone
+            // writes the Rec.709 signal).
+            output: OutputEncoding::Rec709OnSrgbDisplay,
         });
     }
 
