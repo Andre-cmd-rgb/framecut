@@ -6,7 +6,7 @@
 //!
 //! | Platform | Power monitor | Machine info |
 //! |---|---|---|
-//! | Windows | Power-setting and effective-power-mode callbacks (no polling) | Physical cores from the OS |
+//! | Windows | Power-setting and effective-power-mode callbacks; memory pressure from resource notifications (no polling) | Physical cores from the OS |
 //! | macOS (todo) | `IOPSNotificationCreateRunLoopSource`, `NSProcessInfo` low power mode | `sysctl hw.physicalcpu` |
 //! | Linux (todo) | UPower over D-Bus, or `/sys/class/power_supply` with udev events | `/sys/devices/system/cpu` topology |
 //!
@@ -19,6 +19,8 @@ use fc_power::{MachineInfo, PowerMonitor};
 mod windows;
 #[cfg(windows)]
 mod windows_battery;
+#[cfg(windows)]
+mod windows_memory;
 
 /// The power monitor for this platform.
 pub fn power_monitor() -> Box<dyn PowerMonitor> {

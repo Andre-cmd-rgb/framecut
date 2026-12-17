@@ -1,8 +1,27 @@
 //! Windows adapter.
+//!
+//! Power source, battery saver and the effective power mode come from OS callbacks; memory
+//! pressure from the memory resource notifications (`windows_memory`). Nothing polls.
+//!
+//! Thermal pressure is always [`Pressure::None`]: Windows offers no thermal notification to
+//! a normal user process. Checked on Windows 11 (build 26300) with a Ryzen 7840U:
+//!
+//! - The ACPI thermal zone device opens without administrator rights, but it answers
+//!   `IOCTL_THERMAL_QUERY_INFORMATION` and `IOCTL_THERMAL_READ_TEMPERATURE` from user mode
+//!   with success and no data (apparently only kernel-mode requests are served).
+//! - No power setting or effective power mode reports throttling; `GUID_SYSTEM_COOLING_POLICY`
+//!   is the active/passive preference, not a state.
+//! - The "Thermal Zone Information" performance counters (`% Passive Limit`,
+//!   `Throttle Reasons`) and `CallNtPowerInformation(ProcessorInformation)` frequency limits
+//!   can only be sampled. WMI thermal events poll internally (`WITHIN`), and
+//!   `MSAcpi_ThermalZoneTemperature` and kernel thermal ETW events need administrator rights.
+//! - Even sampled, they say little here: the zone's passive limit read 100% at 69 °C under
+//!   build load. AMD laptops limit power in firmware (STAPM, skin temperature), which
+//!   Windows doesn't report as passive cooling.
 
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -28,7 +47,25 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
 use windows_sys::core::GUID;
 
+use crate::windows_memory::MemoryWatch;
+
 const MODE_UNKNOWN: i32 = -1;
+
+fn pressure_to_u8(p: Pressure) -> u8 {
+    match p {
+        Pressure::None => 0,
+        Pressure::Moderate => 1,
+        Pressure::Severe => 2,
+    }
+}
+
+fn pressure_from_u8(v: u8) -> Pressure {
+    match v {
+        0 => Pressure::None,
+        1 => Pressure::Moderate,
+        _ => Pressure::Severe,
+    }
+}
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 
@@ -40,6 +77,8 @@ const FIRST_MODE_WAIT: Duration = Duration::from_millis(100);
 /// released (see `Drop for WindowsPowerMonitor`), so it outlives every registration.
 struct Shared {
     effective_mode: AtomicI32,
+    /// Memory pressure as `pressure_to_u8` encodes it, from the memory watch.
+    memory: AtomicU8,
     /// Set once the first effective power mode arrived.
     mode_known: (Mutex<bool>, Condvar),
     listeners: Mutex<Vec<(u64, Listener)>>,
@@ -67,13 +106,16 @@ impl Shared {
 }
 
 /// Reads power state through `GetSystemPowerStatus` and listens for changes with
-/// power-setting and effective-power-mode callbacks. Nothing polls.
+/// power-setting and effective-power-mode callbacks, plus memory pressure from one thread
+/// that sleeps on the OS memory resource notifications. Nothing polls. Thermal pressure is
+/// not reported: see the module docs.
 pub struct WindowsPowerMonitor {
     shared: Arc<Shared>,
     // Boxed so the address handed to Windows stays valid.
     _subscribe: Box<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
     setting_handles: Vec<*mut c_void>,
     mode_handle: *mut c_void,
+    memory_watch: Option<MemoryWatch>,
 }
 
 // SAFETY: the raw handles are only used to unregister in `Drop`, which Windows allows from
@@ -125,6 +167,7 @@ impl WindowsPowerMonitor {
     pub fn new() -> Result<WindowsPowerMonitor, String> {
         let shared = Arc::new(Shared {
             effective_mode: AtomicI32::new(MODE_UNKNOWN),
+            memory: AtomicU8::new(pressure_to_u8(Pressure::None)),
             mode_known: (Mutex::new(false), Condvar::new()),
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(1),
@@ -140,6 +183,7 @@ impl WindowsPowerMonitor {
             _subscribe: subscribe,
             setting_handles: Vec::new(),
             mode_handle: std::ptr::null_mut(),
+            memory_watch: None,
         };
 
         for guid in [GUID_ACDC_POWER_SOURCE, GUID_POWER_SAVING_STATUS] {
@@ -187,6 +231,15 @@ impl WindowsPowerMonitor {
                 .wait_timeout_while(known, FIRST_MODE_WAIT, |known| !*known)
                 .unwrap_or_else(|e| e.into_inner());
         }
+        // The watch stores the current memory pressure before it returns, then reports changes
+        // from its own thread.
+        let shared = Arc::clone(&monitor.shared);
+        monitor.memory_watch = MemoryWatch::start(move |p| {
+            let p = pressure_to_u8(p);
+            if shared.memory.swap(p, Ordering::SeqCst) != p {
+                shared.notify();
+            }
+        });
         Ok(monitor)
     }
 }
@@ -201,6 +254,8 @@ impl Drop for WindowsPowerMonitor {
             // SAFETY: as above. Waits for running effective-mode callbacks.
             unsafe { PowerUnregisterFromEffectivePowerModeNotifications(self.mode_handle) };
         }
+        // Stops and joins the memory thread (unless this runs on it).
+        self.memory_watch = None;
         // Windows doesn't document that a power-setting callback already running has
         // finished when unregistering returns, so the callbacks' reference to `Shared` is
         // never released: a few bytes per monitor, and one monitor per process. Dropping the
@@ -226,7 +281,11 @@ fn os_mode(mode: i32) -> OsPowerMode {
 }
 
 /// Maps `SYSTEM_POWER_STATUS` to an observation. Separate from the OS call so it can be tested.
-fn observation_from(status: &SYSTEM_POWER_STATUS, effective_mode: i32) -> PowerObservation {
+fn observation_from(
+    status: &SYSTEM_POWER_STATUS,
+    effective_mode: i32,
+    memory: Pressure,
+) -> PowerObservation {
     const NO_SYSTEM_BATTERY: u8 = 128;
     const UNKNOWN_STATUS: u8 = 255;
     let has_battery =
@@ -245,8 +304,9 @@ fn observation_from(status: &SYSTEM_POWER_STATUS, effective_mode: i32) -> PowerO
         battery_percent: (has_battery && status.BatteryLifePercent <= 100)
             .then_some(status.BatteryLifePercent),
         os_mode: os_mode(effective_mode),
+        // See the module docs.
         thermal: Pressure::None,
-        memory: Pressure::None,
+        memory,
     }
 }
 
@@ -256,16 +316,22 @@ impl PowerMonitor for WindowsPowerMonitor {
     }
 
     fn observe(&self) -> PowerObservation {
+        let memory = pressure_from_u8(self.shared.memory.load(Ordering::SeqCst));
         // SAFETY: plain out-parameter call.
         let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
         let ok = unsafe { GetSystemPowerStatus(&mut status) };
         if ok == 0 {
             return PowerObservation {
                 source: PowerSource::Unknown,
+                memory,
                 ..PowerObservation::DESKTOP
             };
         }
-        observation_from(&status, self.shared.effective_mode.load(Ordering::SeqCst))
+        observation_from(
+            &status,
+            self.shared.effective_mode.load(Ordering::SeqCst),
+            memory,
+        )
     }
 
     fn watch(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Result<Box<dyn WatchGuard>, String> {
@@ -367,27 +433,44 @@ mod tests {
 
     #[test]
     fn maps_laptop_states() {
-        let o = observation_from(&status(0, 1, 80, 0), EffectivePowerModeBalanced);
+        let o = observation_from(
+            &status(0, 1, 80, 0),
+            EffectivePowerModeBalanced,
+            Pressure::None,
+        );
         assert_eq!(
             (o.source, o.battery_percent, o.battery_saver),
             (PowerSource::Battery, Some(80), false)
         );
         assert_eq!(o.os_mode, OsPowerMode::Balanced);
 
-        let o = observation_from(&status(1, 8, 50, 0), EffectivePowerModeMaxPerformance);
+        let o = observation_from(
+            &status(1, 8, 50, 0),
+            EffectivePowerModeMaxPerformance,
+            Pressure::None,
+        );
         assert_eq!(
             (o.source, o.os_mode),
             (PowerSource::Ac, OsPowerMode::BestPerformance)
         );
 
-        let o = observation_from(&status(0, 2, 15, 1), MODE_UNKNOWN);
+        let o = observation_from(&status(0, 2, 15, 1), MODE_UNKNOWN, Pressure::None);
         assert!(o.battery_saver);
         assert_eq!(o.os_mode, OsPowerMode::Unknown);
     }
 
     #[test]
+    fn memory_pressure_passes_through() {
+        let o = observation_from(&status(1, 8, 50, 0), MODE_UNKNOWN, Pressure::Severe);
+        assert_eq!((o.memory, o.thermal), (Pressure::Severe, Pressure::None));
+        for p in [Pressure::None, Pressure::Moderate, Pressure::Severe] {
+            assert_eq!(pressure_from_u8(pressure_to_u8(p)), p);
+        }
+    }
+
+    #[test]
     fn desktop_without_battery_is_ac() {
-        let o = observation_from(&status(255, 128, 255, 0), MODE_UNKNOWN);
+        let o = observation_from(&status(255, 128, 255, 0), MODE_UNKNOWN, Pressure::None);
         assert_eq!((o.source, o.battery_percent), (PowerSource::Ac, None));
     }
 
@@ -399,6 +482,7 @@ mod tests {
         assert_ne!(o.source, PowerSource::Unknown, "{o:?}");
         let guard = m.watch(Box::new(|| {})).unwrap();
         drop(guard);
+        assert!(m.memory_watch.is_some(), "memory resource notifications");
         assert!(machine_info().is_some_and(|i| i.physical_cores >= 1));
     }
 

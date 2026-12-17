@@ -36,12 +36,17 @@ pub enum OsPowerMode {
     Unknown,
 }
 
-/// Thermal or memory pressure reported by the platform.
+/// Thermal or memory pressure reported by the platform. Adapters report what the OS reports
+/// and never sample to estimate it; a platform that can't tell reports `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Pressure {
     #[default]
     None,
+    /// Getting tight: the OS says memory is not plentiful, or reports moderate thermal
+    /// pressure (performance may be reduced). Budgets shrink.
     Moderate,
+    /// The OS is short: low memory (the system is paging), or heavy thermal pressure
+    /// (throttling). Only essential work continues.
     Severe,
 }
 
