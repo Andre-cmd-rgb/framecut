@@ -109,7 +109,7 @@ _Last updated: 2026-12-17._
   - Multi-entry GPU LUT cache (one entry thrashes in a dissolve between two grades)
   - Cursors per source-time run, so a dissolve between two parts of the same file doesn't seek back and forth
   - Mixer: per-sample gain envelopes and crossfades; speed-changed audio is skipped today
-- [ ] **App UI** (⏳ design: `docs/design/editing-ui.md`, Claude Fable 5.2): transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
+- [ ] **App UI** (spec done: `docs/design/editing-ui.md` by Claude Fable 5.2, 17 chunks; wave 1 = shared pieces → model edits + generator clips → transition chips, track headers, levels, title editor, recovery): transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
 - [ ] Deliver page wired to export: presets (call `available_presets` off the UI thread, ~0.6 s first time), progress, cancel, queue on battery
 - [ ] J/L faster than 1×, reverse playback
 
