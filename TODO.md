@@ -36,12 +36,16 @@ _Last updated: 2026-12-17._
 - [x] Decoder reuse across same-format clips; next clip prepared on its own thread
 - [x] Power policy (efficient in both states) with live Windows notifications, battery energy reading
 - [x] Headless 90 s bench: 24 fps clean on both profiles; 60 fps 0 dropped, ~1 hitch; ~3–5% of one core
-- [ ] ⏳ Stop decoding while the window is hidden; release unused decoders (engine agent)
-- [ ] ⏳ "When a frame is at risk": pause background work, step preview resolution down (engine agent)
-- [ ] ⏳ No video stall when editing during playback (engine agent)
-- [ ] ⏳ Remaining 60 fps present hitches (engine agent)
-- [ ] ⏳ Cut stalls: prewarm resolves the next clip on the decode thread 1.5 s before the cut (106–119 ms gaps); move to the opener, prewarm at real clip boundaries, reuse a *compatible* idle decoder (engine agent, from the Astra review)
-- [ ] ⏳ Audio: edits swap queued audio under a lock (silence on contention); last ~17–42 ms of audio cut at the timeline end (engine agent)
+- [ ] 🔍 Hidden window: no decode or draw, clock and sound continue; decoders released on timeline change and `Engine::clear()`
+- [ ] 🔍 At-risk health with hysteresis; preview steps down to 2/3 (≤720 lines) on repeated trouble, full quality on pause (pausing background work comes with the shared budget)
+- [ ] 🔍 Edits during playback keep queued frames that look the same; audio re-mixed and swapped in without a lock
+- [ ] 🔍 60 fps present hitches: D3D11 lock contention with decoders → decode-side flush, render lead. Bench now 24 and 60 fps: 0 dropped, 0 underflows, 0 hitches
+- [ ] 🔍 Cut stalls fixed: next clip resolved on the opener once per boundary, compatible idle decoder reused, `resolve_ms` traced
+- [ ] 🔍 Audio: lock-free swap of queued audio, contention counted apart from underruns; last picture held to the sequence end so its sound plays out
+- [ ] FFmpeg decoders on a private D3D11 lock (renderer lock wait 0.7 ms vs 3.1 ms)
+- [ ] Occasional 6–8 ms driver `Flush` spikes
+- [ ] A seek into an unprobed clip still resolves on the decode thread
+- [ ] Tune at-risk thresholds on battery
 - [x] Windows memory pressure (resource notifications, no polling); energy meter: RAPL package + per-core via EMI without admin, battery. Thermal: no non-polling source on Windows, stays None (reviewed)
 - [ ] Energy meter in `fc-bench`: package joules and watts, idle stretch subtracted, rail name stored for regression checks
 - [ ] First-use hardware decoder creation still costs 20–40 ms on a new format at 60 fps
