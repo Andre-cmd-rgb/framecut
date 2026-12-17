@@ -83,9 +83,10 @@ impl TransitionKind {
     /// [`crate::TransitionLayer::turn`]) and the incoming one up from it after. Otherwise the
     /// two weights sum to 1 and `turn` does not matter.
     ///
-    /// Shared by preview and export so they blend identically; use
-    /// [`crate::TransitionLayer::weights`], which passes the right `turn`.
-    pub fn weights(&self, progress: f32, turn: f32) -> (f32, f32) {
+    /// Private to the crate: a caller passing its own `turn` (say 1/2) would bring back the
+    /// odd dips that never reach their color. Preview and export call
+    /// [`crate::TransitionLayer::weights`], which passes the turn of the dip being drawn.
+    pub(crate) fn weights(&self, progress: f32, turn: f32) -> (f32, f32) {
         let p = progress.clamp(0.0, 1.0);
         if !self.is_dip() {
             return (1.0 - p, p);
@@ -257,4 +258,43 @@ fn split_duration(duration: Time, alignment: Alignment) -> Result<(Time, Time), 
         Alignment::StartAtCut => (Time::ZERO, duration),
         Alignment::EndAtCut => (duration, Time::ZERO),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_fall_to_the_dip_color_and_rise_from_it_at_the_turn() {
+        let black = TransitionKind::DipToBlack;
+        assert_eq!(black.weights(0.0, 0.5), (1.0, 0.0));
+        assert_eq!(black.weights(0.25, 0.5), (0.5, 0.0));
+        assert_eq!(black.weights(0.5, 0.5), (0.0, 0.0));
+        assert_eq!(black.weights(0.75, 0.5), (0.0, 0.5));
+        assert_eq!(black.weights(2.0, 0.5), (0.0, 1.0), "clamped");
+        // A dip turning early fades out faster and in slower.
+        assert_eq!(black.weights(0.125, 0.25), (0.5, 0.0));
+        assert_eq!(black.weights(0.25, 0.25), (0.0, 0.0));
+        assert_eq!(black.weights(0.625, 0.25), (0.0, 0.5));
+        // Turning at either end divides by nothing.
+        assert_eq!(black.weights(0.0, 0.0), (0.0, 0.0), "turning at its start");
+        assert_eq!(black.weights(0.5, 0.0), (0.0, 0.5));
+        assert_eq!(black.weights(0.5, 1.0), (0.5, 0.0), "turning at its end");
+        assert_eq!(black.weights(1.0, 1.0), (0.0, 0.0));
+        // A turn at 1/2 gives the weights every dip had before turns existed, bit for bit.
+        for i in 0..=1000 {
+            let p = i as f32 / 1000.0;
+            let old = ((1.0 - 2.0 * p).max(0.0), (2.0 * p - 1.0).max(0.0));
+            assert_eq!(black.weights(p, 0.5), old, "{p}");
+        }
+        // Other kinds ignore the turn.
+        let dissolve = TransitionKind::CrossDissolve;
+        assert_eq!(dissolve.weights(0.25, 0.1), (0.75, 0.25));
+        let future = TransitionKind::from_name("wipe");
+        assert_eq!(
+            future.weights(0.25, 0.5),
+            (0.75, 0.25),
+            "unknown kinds dissolve"
+        );
+    }
 }

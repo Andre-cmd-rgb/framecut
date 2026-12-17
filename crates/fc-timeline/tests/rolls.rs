@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Fx, secs, t};
-use fc_core::{ClipId, FrameRate, Time, TrackId};
+use fc_core::{ClipId, FrameRate, Rational, Rounding, Time, TrackId};
 use fc_timeline::{
     Edge, Edit, EditError, Generator, NewClip, Placement, TrackFlags, TransitionId, TransitionSpec,
 };
@@ -233,6 +233,108 @@ fn rolls_respect_locks_and_reach_generators() {
         },
     });
     fx.refuse(roll(a, secs(1), false), EditError::TrackLocked(v1));
+}
+
+/// The source time every drawn clip shows at each frame start in `frames`, transitions
+/// included: (frame, clip, source time).
+fn shown(fx: &Fx, frames: std::ops::Range<i64>) -> Vec<(i64, ClipId, Time)> {
+    let mut out = Vec::new();
+    for n in frames {
+        for layer in fx.seq().composite_at_frame(n).layers {
+            for c in layer.clips() {
+                out.push((n, c.clip, c.source_time));
+            }
+        }
+    }
+    out
+}
+
+/// At 23.976 fps, between a clip at 3/2 speed and one at 2/3, with a dissolve on the cut:
+/// rolling by whole frames and by a third of a second leaves every clip showing exactly the
+/// source time it showed before at every frame it covers, handles included, and undo
+/// restores the sequence exactly (checked by `Fx::edit`).
+#[test]
+fn rolls_keep_every_frame_at_fractional_rates_and_speeds() {
+    let rate = FrameRate::new(24000, 1001);
+    let f = |n| rate.time_of_frame(n);
+    let mut fx = Fx::new(rate);
+    let (v1, shot) = (fx.v1, fx.shot);
+    let a = append_clip(&mut fx, v1, NewClip::new(shot, f(240), f(96)));
+    let b = append_clip(&mut fx, v1, NewClip::new(shot, f(720), f(96)));
+    for (clip, speed) in [(a, Rational::new(3, 2)), (b, Rational::new(2, 3))] {
+        fx.edit(Edit::SetSpeed {
+            clip,
+            speed,
+            ripple: true,
+            with_linked: false,
+        });
+    }
+    assert_eq!(fx.clip(a).timeline_end(), fx.clip(b).timeline_start);
+    let dissolve = add_transition(&mut fx, a, f(11), false);
+    let end = fx.seq().track(v1).unwrap().end();
+    let frames = 0..rate.frame_at(end, Rounding::Up) + 1;
+    for delta in [f(7), -f(13), t(1, 3), t(-1, 3)] {
+        let before = [a, b].map(|id| fx.clip(id).clone());
+        let old_span = fx.seq().transition_span(dissolve).unwrap();
+        let old = shown(&fx, frames.clone());
+        fx.edit(roll(a, delta, false));
+        assert_eq!(fx.clip(a).timeline_end(), before[0].timeline_end() + delta);
+        assert_eq!(fx.clip(b).timeline_start, before[1].timeline_start + delta);
+        assert_eq!(fx.seq().track(v1).unwrap().end(), end);
+        assert!(fx.seq().transition(dissolve).is_some());
+        let new = shown(&fx, frames.clone());
+        for &(n, clip, source) in &new {
+            let was = &before[usize::from(clip == b)];
+            assert_eq!(
+                source,
+                was.source_in + (f(n) - was.timeline_start).scale(was.speed),
+                "frame {n} of {clip} after rolling by {delta:?}"
+            );
+        }
+        // Frames before and after both positions of the dissolve are untouched.
+        let span = fx.seq().transition_span(dissolve).unwrap();
+        let (lo, hi) = (span.start.min(old_span.start), span.end.max(old_span.end));
+        let away = |s: &&(i64, ClipId, Time)| f(s.0) < lo || f(s.0) >= hi;
+        let kept: Vec<_> = old.iter().filter(away).collect();
+        let now: Vec<_> = new.iter().filter(away).collect();
+        assert_eq!(kept, now);
+        assert!(now.len() > 100, "{}", now.len());
+    }
+}
+
+#[test]
+fn linked_rolls_skip_gaps_and_stop_at_locked_tracks() {
+    let mut fx = fx();
+    let (va, aa) = fx.append_av(10, 4);
+    let (vb, ab) = fx.append_av(30, 4);
+    // The sound of the second shot starts a second late: no sound cut to roll.
+    fx.edit(Edit::Trim {
+        clip: ab,
+        edge: Edge::In,
+        delta: secs(1),
+        with_linked: false,
+    });
+    fx.edit(roll(va, secs(-1), true));
+    assert_eq!(fx.clip(vb).timeline_start, secs(3));
+    assert_eq!(fx.clip(aa).timeline_end(), secs(4));
+    assert_eq!(fx.clip(ab).timeline_start, secs(5));
+    // Sound that meets again rolls with the picture, unless its track is locked.
+    fx.edit(Edit::Trim {
+        clip: ab,
+        edge: Edge::In,
+        delta: secs(-1),
+        with_linked: false,
+    });
+    fx.edit(Edit::SetTrackFlags {
+        track: fx.a1,
+        flags: TrackFlags {
+            locked: true,
+            ..TrackFlags::default()
+        },
+    });
+    fx.refuse(roll(va, secs(1), true), EditError::TrackLocked(fx.a1));
+    fx.edit(roll(va, secs(1), false));
+    assert_eq!(fx.clip(aa).timeline_end(), secs(4));
 }
 
 /// Trimming both sides of a cut in one batch is not a roll: the clips stop meeting between

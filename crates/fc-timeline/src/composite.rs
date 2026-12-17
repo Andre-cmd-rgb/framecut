@@ -101,7 +101,11 @@ pub struct TransitionLayer<'a> {
 }
 
 impl TransitionLayer<'_> {
-    /// Blend weights of the outgoing and incoming clips; see [`TransitionKind::weights`].
+    /// Blend weights of the outgoing and incoming clips, the one way to get them, shared by
+    /// preview and export so they blend identically. For a dip the rest of the weight goes to
+    /// [`TransitionKind::dip_color`]: the outgoing picture fades to the color until
+    /// [`TransitionLayer::turn`] and the incoming one rises from it after, so the frame at the
+    /// turn is the color alone. Otherwise the two weights sum to 1.
     pub fn weights(&self) -> (f32, f32) {
         self.kind
             .weights(self.progress.to_f64() as f32, self.turn.to_f64() as f32)

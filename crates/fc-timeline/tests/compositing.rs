@@ -138,36 +138,14 @@ fn dissolve_at_59_94() {
 
 #[test]
 fn dips_pass_through_a_color() {
-    let black = TransitionKind::DipToBlack;
-    assert_eq!(black.weights(0.0, 0.5), (1.0, 0.0));
-    assert_eq!(black.weights(0.25, 0.5), (0.5, 0.0));
-    assert_eq!(black.weights(0.5, 0.5), (0.0, 0.0));
-    assert_eq!(black.weights(0.75, 0.5), (0.0, 0.5));
-    assert_eq!(black.weights(2.0, 0.5), (0.0, 1.0), "clamped");
-    // A dip turning early fades out faster and in slower.
-    assert_eq!(black.weights(0.125, 0.25), (0.5, 0.0));
-    assert_eq!(black.weights(0.25, 0.25), (0.0, 0.0));
-    assert_eq!(black.weights(0.625, 0.25), (0.0, 0.5));
-    assert_eq!(
-        black.weights(0.0, 0.0),
-        (0.0, 0.0),
-        "a dip turning at its start"
-    );
-    assert_eq!(black.dip_color(), Some([0.0; 3]));
+    // The weights themselves are tested in the crate; callers get them from the layer.
+    assert_eq!(TransitionKind::DipToBlack.dip_color(), Some([0.0; 3]));
     assert_eq!(TransitionKind::DipToWhite.dip_color(), Some([1.0; 3]));
-    assert_eq!(
-        TransitionKind::CrossDissolve.weights(0.25, 0.1),
-        (0.75, 0.25)
-    );
     assert_eq!(TransitionKind::CrossDissolve.dip_color(), None);
     let future = TransitionKind::from_name("wipe");
     assert_eq!(future, TransitionKind::Other("wipe".into()));
     assert_eq!(future.name(), "wipe");
-    assert_eq!(
-        future.weights(0.25, 0.5),
-        (0.75, 0.25),
-        "unknown kinds dissolve"
-    );
+    assert_eq!(future.dip_color(), None, "unknown kinds dissolve");
 
     let mut fx = Fx::new(FrameRate::FPS_24);
     let v1 = fx.v1;
@@ -686,6 +664,54 @@ fn odd_dips_starting_or_ending_at_the_cut_reach_their_color() {
                 assert!(parts[1].envelope.gain_at(f(middle + 1)) > 0.0, "{case}");
             }
         }
+    }
+}
+
+/// A dip that lasts no whole number of frames (one second at 29.97 fps) starting at a cut on
+/// the frame grid turns on the frame start nearest its midpoint (14.985 frames in: frame 15),
+/// so one frame shows the color alone; before turns existed none did. Its picture and sound
+/// still fall and rise monotonically, and the sound is silent at the same instant.
+#[test]
+fn dips_of_a_fractional_frame_count_reach_their_color() {
+    let rate = FrameRate::new(30000, 1001);
+    let f = |n| rate.time_of_frame(n);
+    let mut fx = Fx::new(rate);
+    let (v1, a1, shot) = (fx.v1, fx.a1, fx.shot);
+    let dip = TransitionSpec::new(TransitionKind::DipToBlack, secs(1))
+        .with_alignment(Alignment::StartAtCut);
+    for track in [v1, a1] {
+        let a = append_clip(&mut fx, track, NewClip::new(shot, f(240), f(96)));
+        append_clip(&mut fx, track, NewClip::new(shot, f(720), f(96)));
+        fx.edit(Edit::AddTransition {
+            clip: a,
+            transition: dip.clone(),
+            with_linked: false,
+        });
+    }
+    let turn = 96 + 15;
+    let mut previous = (2.0, -1.0);
+    // The dip covers frame starts 96 to 125 (it ends 29.97 frames after the cut).
+    for n in 96..126 {
+        let m = fx.seq().composite_at_frame(n);
+        let tr = running(&m, 0);
+        assert_eq!(tr.turn, Rational::new(15 * 1001, 30000));
+        let (out, inc) = tr.weights();
+        if n == turn {
+            assert_eq!((out, inc), (0.0, 0.0), "the color alone");
+        } else if n < turn {
+            assert!(inc == 0.0 && out > 0.0 && out < previous.0, "{n}");
+        } else {
+            assert!(out == 0.0 && inc > previous.1 && inc < 1.0, "{n}");
+        }
+        previous = (out, inc);
+    }
+    assert_eq!(single(&fx.seq().composite_at_frame(126), 0).opacity, 1.0);
+    let parts = fx.seq().audio_parts(f(95)..f(127));
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].timeline.end, f(turn));
+    assert_eq!(parts[1].timeline.start, f(turn));
+    for part in &parts {
+        assert_eq!(part.envelope.gain_at(f(turn)), 0.0);
     }
 }
 

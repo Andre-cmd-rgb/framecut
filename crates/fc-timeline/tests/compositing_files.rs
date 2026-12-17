@@ -5,8 +5,9 @@ mod common;
 use common::{Fx, secs, t};
 use fc_core::{ClipId, FrameRate};
 use fc_timeline::{
-    Edge, Edit, EditError, FileError, FormatVersion, Gain, Generator, LayerContent, Opacity,
-    Placement, Project, TrackFlags, TrackKind, TransitionId, TransitionKind, TransitionSpec,
+    Alignment, Edge, Edit, EditError, FileError, FormatVersion, Gain, Generator, LayerContent,
+    Opacity, Placement, Project, TrackFlags, TrackKind, TransitionId, TransitionKind,
+    TransitionSpec,
 };
 use serde_json::{Value, json};
 
@@ -485,13 +486,62 @@ fn scalar_paths(value: &Value, path: String, out: &mut Vec<String>) {
     }
 }
 
-/// Damaged files (any scalar replaced by an extreme or wrong value) are refused or load;
-/// nothing panics, and what loads can be queried, edited, saved and loaded again.
+/// JSON pointers to every clip and transition in `value`, which a 1.0 build may delete.
+fn removable_paths(value: &Value, path: String, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            let removable = path.ends_with("/clips") || path.ends_with("/transitions");
+            for (i, item) in items.iter().enumerate() {
+                let here = format!("{path}/{i}");
+                if removable {
+                    out.push(here.clone());
+                }
+                removable_paths(item, here, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                removable_paths(item, format!("{path}/{key}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The sample with a third picture and sound pair joined to the second by a five-frame dip
+/// to black that starts at the cut (off the frame grid at 23.976 fps), on V1 and A1.
+fn fuzz_sample() -> Value {
+    let mut fx = sample();
+    let vb = fx.ids(fx.v1)[1];
+    fx.append_av(50, 3);
+    let rate = fx.seq().frame_rate();
+    fx.edit(Edit::AddTransition {
+        clip: vb,
+        transition: TransitionSpec::new(TransitionKind::DipToBlack, rate.time_of_frame(5))
+            .with_alignment(Alignment::StartAtCut),
+        with_linked: true,
+    });
+    assert_eq!(
+        fx.seq()
+            .tracks()
+            .map(|t| t.transitions().len())
+            .sum::<usize>(),
+        4
+    );
+    serde_json::from_str(&fx.p.to_json().unwrap()).unwrap()
+}
+
+/// Damaged files (any scalar replaced by an extreme or wrong value, clips and transitions
+/// deleted as a 1.0 build would) are refused or load; nothing panics. What loads reports the
+/// same dropped transitions every time, saves to a file that loads intact, accepts an edit
+/// on every track, and can be queried, edited, saved and loaded again.
 #[test]
 fn damaged_files_never_panic() {
-    let base = sample_json();
+    let base = fuzz_sample();
     let mut paths = Vec::new();
     scalar_paths(&base, String::new(), &mut paths);
+    let mut removable = Vec::new();
+    removable_paths(&base, String::new(), &mut removable);
     let values = [
         json!(0),
         json!(1),
@@ -514,21 +564,73 @@ fn damaged_files_never_panic() {
         state ^= state >> 27;
         (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
     };
-    let mut loaded = 0;
+    let (mut loaded, mut dropped) = (0, 0);
     for _ in 0..1500 {
         let mut json = base.clone();
         for _ in 0..=next(2) {
-            let path = &paths[next(paths.len())];
-            *json.pointer_mut(path).unwrap() = values[next(values.len())].clone();
+            if next(4) == 0 {
+                // Delete a clip or transition (later ones may have moved: skip those).
+                let path = &removable[next(removable.len())];
+                let (parent, index) = path.rsplit_once('/').unwrap();
+                if let Some(items) = json.pointer_mut(parent).and_then(Value::as_array_mut) {
+                    let index: usize = index.parse().unwrap();
+                    if index < items.len() {
+                        items.remove(index);
+                    }
+                }
+                continue;
+            }
+            let (path, value) = (&paths[next(paths.len())], next(values.len()));
+            if let Some(scalar) = json.pointer_mut(path) {
+                *scalar = values[value].clone();
+            }
         }
         let text = json.to_string();
         let outcome = std::panic::catch_unwind(|| {
             let Ok(mut project) = Project::from_json(&text) else {
-                return false;
+                return (false, false);
             };
+            // The report is the same every time, and names transitions that are gone.
+            let again = Project::from_json(&text).expect("loads twice");
+            assert_eq!(again.dropped_transitions(), project.dropped_transitions());
+            for d in project.dropped_transitions() {
+                assert!(
+                    project.sequences()[d.sequence]
+                        .transition(d.transition.id)
+                        .is_none()
+                );
+                assert!(
+                    matches!(
+                        d.reason,
+                        EditError::TransitionNotAdjacent(_)
+                            | EditError::NotEnoughHandles { .. }
+                            | EditError::TransitionDoesNotFit { .. }
+                    ),
+                    "{d:?}"
+                );
+            }
+            // Saved right away, it loads intact.
+            let saved = Project::from_json(&project.to_json().unwrap()).expect("saved loads");
+            assert!(saved.dropped_transitions().is_empty());
+            assert_eq!(saved.sequences(), project.sequences());
+            // Nothing kept makes every edit fail: each track takes a change of its flags.
+            let flags: Vec<_> = project.sequences()[0]
+                .tracks()
+                .map(|t| (t.id(), t.flags()))
+                .collect();
+            for (track, flags) in flags {
+                let flags = TrackFlags {
+                    muted: !flags.muted,
+                    ..flags
+                };
+                if let Err(e) = project.apply(0, Edit::SetTrackFlags { track, flags }) {
+                    panic!("{track} refuses a flag change: {e}");
+                }
+                assert!(project.undo());
+            }
             let seq = project.sequence(0).unwrap().clone();
             let rate = seq.frame_rate();
-            for n in -1..150 {
+            for n in -1..280 {
                 for layer in seq.composite_at_frame(n).layers {
                     if let LayerContent::Transition(tr) = layer.content {
                         tr.weights();
@@ -555,6 +657,22 @@ fn damaged_files_never_panic() {
                         transition: TransitionSpec::cross_dissolve(t(1, 2)),
                         with_linked: true,
                     },
+                    Edit::Roll {
+                        clip,
+                        delta: t(1, 3),
+                        with_linked: true,
+                    },
+                    Edit::Roll {
+                        clip,
+                        delta: t(-1, 2),
+                        with_linked: false,
+                    },
+                    Edit::AddTransition {
+                        clip,
+                        transition: TransitionSpec::new(TransitionKind::DipToWhite, t(1, 8))
+                            .with_alignment(Alignment::EndAtCut),
+                        with_linked: true,
+                    },
                     Edit::RippleDelete {
                         clip,
                         with_linked: true,
@@ -563,13 +681,22 @@ fn damaged_files_never_panic() {
                     let _ = project.apply(0, edit);
                 }
             }
-            Project::from_json(&project.to_json().unwrap()).expect("saved projects load");
-            true
+            let saved =
+                Project::from_json(&project.to_json().unwrap()).expect("saved projects load");
+            assert!(saved.dropped_transitions().is_empty());
+            (true, !project.dropped_transitions().is_empty())
         });
         match outcome {
-            Ok(ok) => loaded += usize::from(ok),
+            Ok((ok, some_dropped)) => {
+                loaded += usize::from(ok);
+                dropped += usize::from(some_dropped);
+            }
             Err(_) => panic!("panicked on {text}"),
         }
     }
     assert!(loaded > 50, "only {loaded} damaged files loaded");
+    assert!(
+        dropped > 20,
+        "only {dropped} damaged files lost a transition"
+    );
 }
