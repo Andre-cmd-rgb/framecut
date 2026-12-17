@@ -849,7 +849,9 @@ mod tests {
     #[test]
     fn concurrent_reader_never_sees_the_clock_step_back() {
         // Real time, real threads: a fake device thread renders 1 ms periods while a reader
-        // hammers the clock.
+        // hammers the clock. The device plays at the sample rate whatever the thread's timer
+        // resolution (sleeps can last 15.6 ms on Windows): each wakeup renders every period
+        // due in the next 30 ms, with the latency until it is heard, like a real device queue.
         let clock = Arc::new(ClockCore::new(Time::ZERO, 1));
         let mut feeder = Feeder::new(FORMAT, RATE as usize, clock.clone(), Time::ZERO);
         feeder.push(Time::ZERO, &vec![0.0; 48_000 * 2]).unwrap();
@@ -858,10 +860,22 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let device = {
             let stop = stop.clone();
+            let clock = clock.clone();
             std::thread::spawn(move || {
+                const QUEUE_NS: u64 = 30 * MS;
                 let mut out = vec![0.0f32; 96];
+                let start = clock.now_ns();
+                let mut rendered = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    shared.render(&mut out, 5 * MS);
+                    let now = clock.now_ns();
+                    loop {
+                        let heard = start + QUEUE_NS + rendered * 1_000_000_000 / u64::from(RATE);
+                        if heard > now + QUEUE_NS {
+                            break;
+                        }
+                        shared.render(&mut out, heard.saturating_sub(now));
+                        rendered += (out.len() / 2) as u64;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             })
@@ -869,7 +883,10 @@ mod tests {
         let mut last = Time::ZERO;
         let start = std::time::Instant::now();
         let mut reads = 0u64;
-        while start.elapsed() < std::time::Duration::from_millis(150) {
+        // At least 150 ms, and on a loaded machine until the clock has clearly moved.
+        while start.elapsed() < std::time::Duration::from_millis(150)
+            || (last <= ms(50) && start.elapsed() < std::time::Duration::from_secs(3))
+        {
             let t = clock.now();
             assert!(t >= last, "{last:?} -> {t:?}");
             last = t;
