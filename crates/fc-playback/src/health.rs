@@ -4,11 +4,13 @@
 //! when, after the queue first filled, a frame is dropped, late or missing at its due time,
 //! or the queue ahead of the playhead runs low. It stays at risk until the queue has been
 //! healthy for [`RECOVER`], so a single bad moment holds for a while and the state never
-//! flaps from frame to frame.
+//! flaps from frame to frame. Expected moments are not trouble: the first frame after a
+//! start, seek or restart (due at once), and the queue emptying at the end of the timeline.
 //!
-//! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs) and the
-//! engine asks the viewer for [`PreviewQuality::Reduced`]. The frame rate, the audio clock and
-//! export are never touched.
+//! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs). When the
+//! trouble repeats within the same at-risk stretch (a decoder or renderer that can't keep up,
+//! rather than one slow moment) the engine also asks the viewer for
+//! [`PreviewQuality::Reduced`]. The frame rate, the audio clock and export are never touched.
 
 use std::time::{Duration, Instant};
 
@@ -68,6 +70,8 @@ pub(crate) struct Shown {
     pub interval_ms: f64,
     /// Frames not shown right before this one.
     pub dropped: u32,
+    /// The last frame of the timeline is decoded: the queue only empties from here.
+    pub draining: bool,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +83,8 @@ pub(crate) struct RiskMonitor {
     primed: bool,
     /// Frames shown since the run started.
     run_frames: usize,
+    /// Signs of trouble since playback last became at risk.
+    episode: u32,
 }
 
 fn low_water(capacity: usize) -> usize {
@@ -94,6 +100,12 @@ impl RiskMonitor {
         self.at_risk
     }
 
+    /// At risk, and the trouble repeated: worth stepping preview quality down. One slow
+    /// moment is not, since a smaller picture wouldn't have helped it.
+    pub fn sustained(&self) -> bool {
+        self.at_risk && self.episode >= 2
+    }
+
     /// Takes in a shown frame. Returns the new state when it changed.
     pub fn shown(&mut self, f: Shown) -> Option<bool> {
         if f.starts_run {
@@ -106,15 +118,15 @@ impl RiskMonitor {
         if f.queue_depth >= high_water(f.capacity) || self.run_frames > f.capacity {
             self.primed = true;
         }
+        let low = !f.draining && f.queue_depth < low_water(f.capacity);
         let trouble = self.primed
-            && (f.dropped > 0
-                || f.late_ms > f.interval_ms / 2.0
-                || f.queue_depth < low_water(f.capacity));
+            && !f.starts_run
+            && (f.dropped > 0 || f.late_ms > f.interval_ms / 2.0 || low);
         if trouble {
             return self.trouble(f.at);
         }
         let recovered = self.at_risk
-            && f.queue_depth >= high_water(f.capacity)
+            && (f.draining || f.queue_depth >= high_water(f.capacity))
             && self
                 .last_trouble
                 .is_none_or(|t| f.at.saturating_duration_since(t) >= RECOVER);
@@ -130,9 +142,11 @@ impl RiskMonitor {
     pub fn trouble(&mut self, at: Instant) -> Option<bool> {
         self.last_trouble = Some(at);
         if self.at_risk {
+            self.episode = self.episode.saturating_add(1);
             return None;
         }
         self.at_risk = true;
+        self.episode = 1;
         Some(true)
     }
 
@@ -181,6 +195,7 @@ mod tests {
                 late_ms,
                 interval_ms: INTERVAL,
                 dropped,
+                draining: false,
             })
         }
 
@@ -205,6 +220,7 @@ mod tests {
         let mut r = Run::new();
         r.healthy(60);
         assert_eq!(r.show(17, 2, 0.3), Some(true));
+        assert!(!r.monitor.sustained(), "one slow moment: no quality step");
         // Healthy again at once, but not for long enough.
         let early = r.healthy((RECOVER.as_secs_f64() * 60.0) as u32 - 5);
         assert!(early.is_empty(), "{early:?}");
@@ -224,6 +240,7 @@ mod tests {
             changes.extend(r.healthy(59));
         }
         assert_eq!(changes, vec![true], "entered once, never left in between");
+        assert!(r.monitor.sustained(), "repeated trouble steps quality down");
         assert_eq!(r.healthy(200), vec![false]);
     }
 
@@ -270,6 +287,34 @@ mod tests {
         assert_eq!(reduced.render_size((3840, 2160)), (1280, 720));
         assert_eq!(reduced.render_size((1, 1)), (1, 1));
         assert_eq!(reduced.render_size((0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn expected_moments_are_not_trouble() {
+        let mut r = Run::new();
+        r.healthy(60);
+        // A restart (an edit under the playhead): its first frame is due at once, so late,
+        // possibly after a dropped one.
+        r.frame = 0;
+        assert_eq!(r.show(17, 1, 16.6), None);
+        r.healthy(10);
+        // The end of the timeline: the queue empties with nothing left to decode.
+        for depth in (0..17).rev() {
+            let at = r.start + Duration::from_secs_f64(f64::from(r.frame) * INTERVAL / 1000.0);
+            r.frame += 1;
+            let shown = Shown {
+                at,
+                starts_run: false,
+                queue_depth: depth,
+                capacity: CAPACITY,
+                late_ms: 0.3,
+                interval_ms: INTERVAL,
+                dropped: 0,
+                draining: true,
+            };
+            assert_eq!(r.monitor.shown(shown), None);
+        }
+        assert!(!r.monitor.at_risk());
     }
 
     #[test]

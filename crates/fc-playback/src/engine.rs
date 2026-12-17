@@ -31,7 +31,7 @@ pub trait VideoSink: Send + Sync {
     /// Shows an empty picture (a gap in the timeline). Drops any frame the sink holds.
     fn show_gap(&self) -> Result<SinkPresent, String>;
     /// Renders the frames that follow at `quality` (see [`PreviewQuality`]). The engine asks
-    /// for [`PreviewQuality::Reduced`] while frames are at risk and for full quality again
+    /// for [`PreviewQuality::Reduced`] while frames stay at risk and for full quality again
     /// once playback is healthy or paused. With `redraw` (paused), the sink draws the frame it
     /// holds again at the new quality; otherwise the next `show` uses it.
     ///
@@ -74,7 +74,7 @@ pub struct EngineConfig {
     /// desktop monitor; a sink that delivers the Rec.709 signal itself asks for
     /// [`OutputEncoding::Rec709`].
     pub output: OutputEncoding,
-    /// Ask the sink for [`PreviewQuality::Reduced`] while frames are at risk.
+    /// Ask the sink for [`PreviewQuality::Reduced`] while frames stay at risk (the trouble repeats).
     pub step_down: bool,
 }
 
@@ -146,7 +146,7 @@ impl Health {
     }
 
     fn wanted(&self, step_down: bool) -> PreviewQuality {
-        if step_down && self.monitor.at_risk() && !self.fixed_quality {
+        if step_down && self.monitor.sustained() && !self.fixed_quality {
             PreviewQuality::Reduced
         } else {
             PreviewQuality::Full
@@ -1418,6 +1418,7 @@ fn show(
             late_ms,
             interval_ms: st.trace.frame_interval_ms,
             dropped: dropped_before,
+            draining: st.next_decode >= st.end,
         };
         if st.health.monitor.shown(shown) == Some(true) {
             st.trace.risk_entries += 1;
