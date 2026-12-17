@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
@@ -46,10 +47,33 @@ pub enum Shown {
     },
 }
 
+/// What the sink knows, shared by the engine's present thread and the UI.
+#[derive(Default)]
+struct SinkState {
+    shown: Mutex<Option<Shown>>,
+    /// The window is minimized or covered: frames are not drawn.
+    hidden: AtomicBool,
+    /// A frame was skipped while hidden, so the viewer's picture is out of date.
+    missed: AtomicBool,
+}
+
 /// Passes frames to the platform viewer and remembers what it showed, for the status bar.
+/// While the window cannot be seen, frames are skipped instead of drawn and presented; the
+/// engine keeps its timing from its own clock.
 struct StatusSink {
     inner: Arc<dyn VideoSink>,
-    shown: Arc<Mutex<Option<Shown>>>,
+    state: Arc<SinkState>,
+}
+
+impl StatusSink {
+    /// Whether to skip drawing; remembers that the picture is now out of date.
+    fn skip(&self) -> bool {
+        let hidden = self.state.hidden.load(Ordering::Acquire);
+        if hidden {
+            self.state.missed.store(true, Ordering::Release);
+        }
+        hidden
+    }
 }
 
 impl VideoSink for StatusSink {
@@ -63,13 +87,20 @@ impl VideoSink for StatusSink {
             width: frame.visible.width,
             height: frame.visible.height,
         };
+        if self.skip() {
+            *lock(&self.state.shown) = Some(shown);
+            return Ok(SinkPresent::default());
+        }
         let result = self.inner.show(frame, look);
-        *lock(&self.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
+        *lock(&self.state.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
         result
     }
 
     fn show_gap(&self) -> Result<SinkPresent, String> {
-        *lock(&self.shown) = Some(Shown::Gap);
+        *lock(&self.state.shown) = Some(Shown::Gap);
+        if self.skip() {
+            return Ok(SinkPresent::default());
+        }
         self.inner.show_gap()
     }
 }
@@ -235,7 +266,7 @@ pub struct PlaybackHub {
     engine: Engine,
     state: RefCell<HubState>,
     routing: Arc<Mutex<Routing>>,
-    shown: Arc<Mutex<Option<Shown>>>,
+    sink: Arc<SinkState>,
 }
 
 impl std::fmt::Debug for PlaybackHub {
@@ -255,10 +286,10 @@ impl PlaybackHub {
         resolver: Arc<dyn SourceResolver>,
         config: EngineConfig,
     ) -> Rc<PlaybackHub> {
-        let shown = Arc::new(Mutex::new(None));
+        let state = Arc::new(SinkState::default());
         let sink: Arc<dyn VideoSink> = Arc::new(StatusSink {
             inner: sink,
-            shown: Arc::clone(&shown),
+            state: Arc::clone(&state),
         });
         let engine = Engine::new(sink, providers, profile, config);
         let routing = Arc::new(Mutex::new(Routing::default()));
@@ -273,8 +304,22 @@ impl PlaybackHub {
                 resolver,
             }),
             routing,
-            shown,
+            sink: state,
         })
+    }
+
+    /// The window was minimized or covered (`false`), or can be seen again. Hidden, frames are
+    /// skipped instead of drawn, and playback and sound go on. Seen again while paused after
+    /// a skipped frame, the frame under the playhead is drawn again.
+    pub fn set_on_screen(&self, on_screen: bool) {
+        self.sink.hidden.store(!on_screen, Ordering::Release);
+        if on_screen
+            && self.sink.missed.swap(false, Ordering::AcqRel)
+            && self.active_has_program()
+            && self.engine.state() == PlaybackState::Paused
+        {
+            self.engine.seek(self.engine.position());
+        }
     }
 
     pub fn transport(self: &Rc<Self>, slot: Slot) -> EngineTransport {
@@ -316,7 +361,7 @@ impl PlaybackHub {
 
     /// What the viewer shows now, if anything was presented yet.
     pub fn shown(&self) -> Option<Shown> {
-        *lock(&self.shown)
+        *lock(&self.sink.shown)
     }
 
     /// Whether the program on screen has anything to show.
@@ -673,6 +718,25 @@ mod tests {
     }
 
     #[test]
+    fn hidden_windows_skip_drawing_and_remember_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let inner = Arc::new(CountingSink::default());
+        let state = Arc::new(SinkState::default());
+        let sink = StatusSink {
+            inner: inner.clone(),
+            state: Arc::clone(&state),
+        };
+        sink.show_gap().unwrap();
+        assert_eq!(inner.gaps.load(SeqCst), 1);
+        assert!(!state.missed.load(SeqCst));
+        state.hidden.store(true, SeqCst);
+        sink.show_gap().unwrap();
+        assert_eq!(inner.gaps.load(SeqCst), 1, "nothing is drawn while hidden");
+        assert!(state.missed.load(SeqCst));
+        assert_eq!(*lock(&state.shown), Some(Shown::Gap));
+    }
+
+    #[test]
     fn programs_switch_on_one_engine_and_keep_their_playheads() {
         let profile = decide(
             &PowerObservation::DESKTOP,
@@ -751,6 +815,23 @@ mod tests {
         wait_for(Slot::Timeline, rate.time_of_frame(48));
         assert_eq!(source.status().time, rate.time_of_frame(30));
         assert!(sink.gaps.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        // Minimized or covered: a seek draws nothing. Seen again, the paused frame is drawn.
+        let drawn = || sink.gaps.load(std::sync::atomic::Ordering::SeqCst);
+        let before = drawn();
+        hub.set_on_screen(false);
+        timeline.seek(rate.time_of_frame(50));
+        wait_for(Slot::Timeline, rate.time_of_frame(50));
+        assert_eq!(drawn(), before);
+        hub.set_on_screen(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while drawn() == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(drawn(), before + 1);
+        wait_for(Slot::Timeline, rate.time_of_frame(50));
+        timeline.seek(rate.time_of_frame(48));
+        wait_for(Slot::Timeline, rate.time_of_frame(48));
 
         // The same program again keeps it; unloading leaves nothing to show or play, and the
         // playhead stays where it was.

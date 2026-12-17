@@ -92,6 +92,8 @@ pub struct SurfaceLink {
     surface: Rc<dyn VideoSurface>,
     bounds: Rc<Cell<Option<PhysicalRect>>>,
     visible: Rc<Cell<Option<bool>>>,
+    /// False while the window is minimized or covered: nothing is regraded.
+    on_screen: Rc<Cell<bool>>,
 }
 
 impl fmt::Debug for SurfaceLink {
@@ -109,7 +111,13 @@ impl SurfaceLink {
             surface: Rc::from(surface),
             bounds: Rc::new(Cell::new(None)),
             visible: Rc::new(Cell::new(None)),
+            on_screen: Rc::new(Cell::new(true)),
         }
+    }
+
+    /// The window was minimized or covered (`false`), or can be seen again.
+    pub fn set_on_screen(&self, on_screen: bool) {
+        self.on_screen.set(on_screen);
     }
 
     /// Called from the viewer element's prepaint with its layout bounds.
@@ -134,7 +142,9 @@ impl SurfaceLink {
     }
 
     pub fn regrade(&self, look: RenderLook) {
-        self.surface.regrade(look);
+        if self.on_screen.get() {
+            self.surface.regrade(look);
+        }
     }
 
     pub fn adapter_name(&self) -> Option<String> {

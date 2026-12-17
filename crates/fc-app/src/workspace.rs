@@ -211,6 +211,7 @@ pub struct Workspace {
     _transport_subscriptions: Vec<TransportSubscription>,
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
+    _visibility: Subscription,
 }
 
 impl Workspace {
@@ -327,6 +328,11 @@ impl Workspace {
             cx.set_global(Theme::for_appearance(window.appearance()));
             cx.notify();
         });
+        // Minimized or covered, the window is not drawn (GPUI asks for no frames) and the
+        // viewer neither presents nor regrades.
+        let visibility = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            this.set_on_screen(visibility.is_visible(), cx);
+        });
 
         // Closing the window with unsaved changes asks first.
         let this = cx.weak_entity();
@@ -396,7 +402,9 @@ impl Workspace {
             _transport_subscriptions: subscriptions,
             _tasks: vec![transport_task, power_task, library_task],
             _appearance: appearance,
+            _visibility: visibility,
         };
+        ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
         ws.reload_source_program();
         ws.sync_viewer();
@@ -702,6 +710,18 @@ impl Workspace {
             });
         }));
         cx.notify();
+    }
+
+    /// The window became visible or was minimized or covered. Hidden, the viewer skips
+    /// frames and regrades (playback and sound go on); visible again, it catches up.
+    fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+        self.surface.set_on_screen(on_screen);
+        if let Some(h) = &self.hub {
+            h.set_on_screen(on_screen);
+        }
+        if on_screen {
+            cx.notify();
+        }
     }
 
     pub fn save_settings(&self) {
