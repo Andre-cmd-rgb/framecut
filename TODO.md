@@ -8,6 +8,12 @@ _Last updated: 2026-12-17._
 
 **Where we are:** milestones 0–2 essentially done, milestone 3 about half. Missing for a real film: dissolves, titles and layers on screen and in exports, and their UI. The GPT-6.3 Astra performance review (2026-12-17) is folded in below. Its order: protect export files and find the cut stalls, then GPU P010 export and live grading, then AMF texture input and present pacing.
 
+**Stopped for the night (2026-12-17, ~23:55).** Every agent was told to commit only verified work, leave unverified work uncommitted in the tree (described in its report) and stop. To resume, read the agents' final reports, then:
+1. Start reviews for whatever finished without one: export safety and timing, P010 shader, app UI wave 1 (incl. timeline scrubbing/scrolling), timeline chunk 2, Gemini's fast probe.
+2. Engine half of the scrubbing priority (Gemini 4 Neon), now that the engine review is done.
+3. Compositing wave 1 (fc-render passes after the P010 shader; fc-audio and fc-bench rows), then wave 2.
+4. Uncommitted files left in the tree belong to the agent whose report names them; check `git status` against the reports before committing anything.
+
 ---
 
 ## Milestone 0 — Foundations
