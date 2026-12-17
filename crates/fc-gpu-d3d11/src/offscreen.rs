@@ -88,6 +88,12 @@ impl OffscreenSink {
         let s = self.lock();
         s.quality.render_size(s.full.size)
     }
+
+    /// Decoder texture slices the renderer holds views of (each keeps its decoder's surface
+    /// pool alive), for tests.
+    pub fn cached_decoder_views(&self) -> usize {
+        self.lock().renderer.cached_decoder_views()
+    }
 }
 
 impl fc_playback::VideoSink for OffscreenSink {
@@ -121,16 +127,23 @@ impl fc_playback::VideoSink for OffscreenSink {
         })
     }
 
+    /// Clears the targets and drops the views that keep decoder surfaces alive.
     fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
-        let s = self.lock();
-        // SAFETY: clearing our own targets.
+        let start = Instant::now();
+        let mut s = self.lock();
+        s.renderer.release_decoder_views();
+        let submitting;
+        // SAFETY: clearing our own targets, then submitting the work (which also lets D3D11
+        // destroy the released views).
         unsafe {
             self.device.context.ClearRenderTargetView(&s.full.rtv, &[0.0, 0.0, 0.0, 1.0]);
             if let Some(t) = &s.reduced {
                 self.device.context.ClearRenderTargetView(&t.rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
+            submitting = Instant::now();
+            self.device.context.Flush();
         }
-        Ok(fc_playback::SinkPresent::default())
+        Ok(fc_playback::SinkPresent { cpu_time: start.elapsed(), submit: submitting.elapsed(), ..Default::default() })
     }
 
     fn set_preview_quality(&self, quality: PreviewQuality, _redraw: bool) -> bool {
@@ -140,9 +153,11 @@ impl fc_playback::VideoSink for OffscreenSink {
 
     /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
     /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
-    /// against its deadline.
-    fn prepare(&self, _frame: &VideoFrame) {
-        // SAFETY: submitting recorded work on the device's immediate context.
-        unsafe { self.device.context.Flush() };
+    /// against its deadline. Software frames left nothing queued.
+    fn prepare(&self, frame: &VideoFrame) {
+        if frame.is_gpu() {
+            // SAFETY: submitting recorded work on the device's immediate context.
+            unsafe { self.device.context.Flush() };
+        }
     }
 }

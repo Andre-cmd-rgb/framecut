@@ -240,6 +240,18 @@ impl Renderer {
         &self.dev
     }
 
+    /// Drops the cached views of decoder textures. Each keeps its decoder's whole surface pool
+    /// alive, so a sink that no longer holds a frame (a gap, a closed timeline) lets them go
+    /// at once instead of after [`SRV_STALE_DRAWS`] more draws, which may never come.
+    pub fn release_decoder_views(&mut self) {
+        self.srvs.clear();
+    }
+
+    /// Decoder texture slices with cached views, for tests.
+    pub fn cached_decoder_views(&self) -> usize {
+        self.srvs.len()
+    }
+
     /// Views of a decoder texture slice, cached by texture and slice.
     ///
     /// An entry keeps its texture alive (so the key can't be reused by another texture), and

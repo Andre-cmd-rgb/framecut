@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::Time;
-use fc_gpu_d3d11::{AdapterPreference, D3d11Device, RenderLook, Renderer};
+use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, RenderLook, Renderer};
 use fc_media::{
     ChromaSubsampling, ColorTags, FrameData, GpuApi, GpuSurface, NativeTexture, PixelLayout, Rect,
     VideoFrame,
@@ -167,6 +167,27 @@ fn views_of_a_closed_decoders_pool_are_released() {
         "{renderer:?}"
     );
     assert_eq!(refs(&old), before, "the old pool is no longer pinned");
+}
+
+#[test]
+fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
+    use fc_playback::VideoSink;
+    let Some(dev) = device() else { return };
+    let Some(texture) = pool(&dev) else { return };
+    let sink = OffscreenSink::new(dev, (SIZE, SIZE)).unwrap();
+    let before = refs(&texture);
+    sink.show(frame(&texture), look(GradeSettings::default()))
+        .unwrap();
+    assert_eq!(sink.cached_decoder_views(), 1);
+    assert!(
+        refs(&texture) > before,
+        "the cache holds the texture it views"
+    );
+    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool,
+    // with no further draws needed.
+    sink.show_gap().unwrap();
+    assert_eq!(sink.cached_decoder_views(), 0);
+    assert_eq!(refs(&texture), before, "the pool is no longer pinned");
 }
 
 #[test]

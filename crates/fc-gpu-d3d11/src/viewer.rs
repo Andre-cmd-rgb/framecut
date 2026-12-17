@@ -258,11 +258,13 @@ impl Viewer {
         Self::render_last(&mut s).map(Some)
     }
 
-    /// Shows only the background (a gap in the timeline) and drops the held frame.
+    /// Shows only the background (a gap in the timeline) and drops the held frame, and the
+    /// views that keep decoder surfaces alive.
     pub fn clear(&self) -> Result<PresentInfo, RenderError> {
         let start = Instant::now();
         let mut s = self.lock();
         s.last = None;
+        s.renderer.release_decoder_views();
         Self::prepare_target(&mut s)?;
         let rtv = s.rtv.clone().expect("rtv");
         // SAFETY: clearing our back buffer and presenting with vsync.
@@ -285,9 +287,12 @@ impl Viewer {
         &self.device
     }
 
-    /// Drops the held frame so its decoder surface can be reused.
+    /// Drops the held frame so its decoder surface can be reused, and the cached views that
+    /// would keep closed decoders' surfaces alive.
     pub fn release_frame(&self) {
-        self.lock().last = None;
+        let mut s = self.lock();
+        s.last = None;
+        s.renderer.release_decoder_views();
     }
 
     /// Present statistics from DXGI: present count, refresh count and the QPC time of the
@@ -387,9 +392,11 @@ impl fc_playback::VideoSink for Viewer {
 
     /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
     /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
-    /// against its deadline.
-    fn prepare(&self, _frame: &VideoFrame) {
-        // SAFETY: submitting recorded work on the device's immediate context.
-        unsafe { self.device.context.Flush() };
+    /// against its deadline. Software frames left nothing queued.
+    fn prepare(&self, frame: &VideoFrame) {
+        if frame.is_gpu() {
+            // SAFETY: submitting recorded work on the device's immediate context.
+            unsafe { self.device.context.Flush() };
+        }
     }
 }
