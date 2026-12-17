@@ -42,7 +42,7 @@ _Last updated: 2026-12-17._
 - [ ] ⏳ Remaining 60 fps present hitches (engine agent)
 - [ ] ⏳ Cut stalls: prewarm resolves the next clip on the decode thread 1.5 s before the cut (106–119 ms gaps); move to the opener, prewarm at real clip boundaries, reuse a *compatible* idle decoder (engine agent, from the Astra review)
 - [ ] ⏳ Audio: edits swap queued audio under a lock (silence on contention); last ~17–42 ms of audio cut at the timeline end (engine agent)
-- [ ] 🔍 Windows memory pressure (resource notifications, no polling); energy meter: RAPL package + per-core via EMI without admin, battery (platform, in review). Thermal: no non-polling source on Windows, stays None
+- [x] Windows memory pressure (resource notifications, no polling); energy meter: RAPL package + per-core via EMI without admin, battery. Thermal: no non-polling source on Windows, stays None (reviewed)
 - [ ] Energy meter in `fc-bench`: package joules and watts, idle stretch subtracted, rail name stored for regression checks
 - [ ] First-use hardware decoder creation still costs 20–40 ms on a new format at 60 fps
 - [ ] Present pacing: wake with a measured render lead; frame-latency waitable swap chain (`SetMaximumFrameLatency(1)`); DXGI present statistics for real displayed cadence
@@ -150,7 +150,8 @@ _Last updated: 2026-12-17._
 ## Ports
 
 - [x] Core crates compile for macOS and Linux; shader translates to MSL and SPIR-V
-- [ ] 🔍 macOS and Linux power, energy and machine-info adapters (compile-checked only; macOS notification names need a Mac)
+- [x] macOS and Linux power, energy and machine-info adapters, reviewed (compile-checked only)
+- [ ] Run the Linux and macOS adapters on real machines; confirm `com.apple.system.lowpowermode` with `notifyutil -w` on a Mac
 - [ ] Memory pressure on Linux (PSI triggers) and macOS; thermal on Linux
 - [ ] macOS: Metal presentation + VideoToolbox import adapter
 - [ ] Linux: Vulkan presentation + VAAPI/Vulkan Video import adapter
