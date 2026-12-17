@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
-use fc_media::ProviderRegistry;
+use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::EngineConfig;
 use fc_playback::grade::LutCache;
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
@@ -419,8 +419,34 @@ impl Workspace {
             .expect("the open sequence exists")
     }
 
+    /// The sequence's frame rate.
     pub fn rate(&self) -> FrameRate {
         self.sequence().frame_rate()
+    }
+
+    /// The rate a media clip plays, steps and is marked at in the source viewer: its own when
+    /// the catalog knows it, else the sequence's.
+    pub fn media_frame_rate(&self, id: MediaId) -> FrameRate {
+        self.library
+            .catalog
+            .get(id)
+            .and_then(|e| e.video())
+            .and_then(clip_rate)
+            .unwrap_or_else(|| self.rate())
+    }
+
+    /// The selected clip's rate (see [`Workspace::media_frame_rate`]).
+    pub fn source_frame_rate(&self) -> FrameRate {
+        self.selected_media
+            .map_or_else(|| self.rate(), |id| self.media_frame_rate(id))
+    }
+
+    /// The frame rate of what the viewer shows.
+    pub fn viewer_rate(&self) -> FrameRate {
+        match self.effective_viewer() {
+            ViewerMode::Source => self.source_frame_rate(),
+            ViewerMode::Timeline => self.rate(),
+        }
     }
 
     /// The viewer mode the current page actually uses.
@@ -620,7 +646,7 @@ impl Workspace {
         };
         let program = Program::Source {
             media: m.id,
-            frame_rate: self.rate(),
+            frame_rate: self.media_frame_rate(m.id),
             duration: m.duration.unwrap_or_default(),
             has_audio: self
                 .library
@@ -737,7 +763,7 @@ impl Workspace {
     }
 
     pub fn seek_source(&mut self, time: Time, cx: &mut Context<Self>) {
-        let rate = self.rate();
+        let rate = self.source_frame_rate();
         let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
         self.source_time = t;
         self.source_transport.seek(t);
@@ -948,11 +974,17 @@ impl Workspace {
         self.show_message(format!("Importing {what}…"), false, cx);
     }
 
+    /// The time on screen, from the transport itself: while playing, the UI's copy trails it
+    /// by up to a redraw.
+    fn live_time(&self, mode: ViewerMode) -> Time {
+        self.transport(mode).status().time
+    }
+
     fn step_frames(&mut self, frames: i64, cx: &mut Context<Self>) {
         let mode = self.effective_viewer();
         self.transport(mode).pause();
-        let rate = self.rate();
-        let (t, _) = self.viewer_time();
+        let rate = self.viewer_rate();
+        let t = self.live_time(mode);
         let index = rate.frame_at(t, Rounding::Down) + frames;
         let mut target = rate.time_of_frame(index.max(0));
         let end = self.viewer_duration();
@@ -981,7 +1013,7 @@ impl Workspace {
                     }
                     self.shuttle_hint(cx);
                 } else {
-                    let second = crate::timecode::nominal_fps(self.rate());
+                    let second = crate::timecode::nominal_fps(self.viewer_rate());
                     self.step_frames(-second, cx);
                     self.shuttle_hint(cx);
                 }
@@ -1064,12 +1096,12 @@ impl Workspace {
     }
 
     pub fn step_back_second(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let fps = crate::timecode::nominal_fps(self.rate());
+        let fps = crate::timecode::nominal_fps(self.viewer_rate());
         self.step_frames(-fps, cx);
     }
 
     pub fn step_forward_second(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let fps = crate::timecode::nominal_fps(self.rate());
+        let fps = crate::timecode::nominal_fps(self.viewer_rate());
         self.step_frames(fps, cx);
     }
 
@@ -1118,7 +1150,7 @@ impl Workspace {
     pub fn go_to_end(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.transport(self.effective_viewer()).pause();
         let end = self.viewer_duration();
-        let rate = self.rate();
+        let rate = self.viewer_rate();
         let last = rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0));
         self.seek_viewer(last, cx);
     }
@@ -1132,14 +1164,16 @@ impl Workspace {
     }
 
     fn set_mark(&mut self, is_in: bool, cx: &mut Context<Self>) {
-        let rate = self.rate();
-        match self.effective_viewer() {
+        let mode = self.effective_viewer();
+        // Marks land on the frame on screen, also while playing.
+        let t = self.live_time(mode);
+        let rate = self.viewer_rate();
+        match mode {
             ViewerMode::Source => {
                 let Some(id) = self.selected_media else {
                     self.show_message("Select a clip in the media browser first", true, cx);
                     return;
                 };
-                let t = self.source_time;
                 let marks = self.marks.entry(id).or_default();
                 if is_in {
                     marks.mark_in = Some(t);
@@ -1156,7 +1190,6 @@ impl Workspace {
                 }
             }
             ViewerMode::Timeline => {
-                let t = self.playhead;
                 let m = &mut self.timeline_marks;
                 if is_in {
                     m.mark_in = Some(t);
@@ -1502,6 +1535,19 @@ impl Workspace {
     }
 }
 
+/// A clip's own frame rate: the rate its container declares, else its average, if it is a
+/// picture rate (1 to 240 fps). Variable-rate files may declare a clock rate instead.
+pub fn clip_rate(video: &VideoStreamInfo) -> Option<FrameRate> {
+    let picture_rate = |r: &FrameRate| {
+        let fps = r.as_rational();
+        fps >= Rational::from_int(1) && fps <= Rational::from_int(240)
+    };
+    video
+        .nominal_rate
+        .filter(picture_rate)
+        .or_else(|| video.average_rate.filter(picture_rate))
+}
+
 /// The status bar message for a finished import.
 pub fn import_message(source: &str, s: &ImportSummary) -> (String, bool) {
     let clips = match s.clips {
@@ -1528,6 +1574,32 @@ pub fn import_message(source: &str, s: &ImportSummary) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clips_play_at_their_own_picture_rate() {
+        let mut v = VideoStreamInfo {
+            width: 1920,
+            height: 1080,
+            rotation: 0,
+            nominal_rate: Some(FrameRate::FPS_60),
+            average_rate: Some(FrameRate::new(5994, 100)),
+            pixel: fc_media::PixelLayout {
+                format: "yuv420p".into(),
+                bit_depth: 8,
+                chroma: fc_media::ChromaSubsampling::Cs420,
+                planar: true,
+                alpha: false,
+            },
+            color: fc_media::ColorTags::UNKNOWN,
+            sample_aspect_ratio: None,
+        };
+        assert_eq!(clip_rate(&v), Some(FrameRate::FPS_60));
+        // A clock rate instead of a picture rate: the average is the better guess.
+        v.nominal_rate = Some(FrameRate::new(90_000, 1));
+        assert_eq!(clip_rate(&v), Some(FrameRate::new(5994, 100)));
+        v.average_rate = None;
+        assert_eq!(clip_rate(&v), None, "the sequence rate is used then");
+    }
 
     #[test]
     fn import_messages() {

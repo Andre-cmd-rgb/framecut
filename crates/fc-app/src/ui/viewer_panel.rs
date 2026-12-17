@@ -25,7 +25,7 @@ impl Workspace {
         if width <= 0.0 {
             return;
         }
-        let rate = self.rate();
+        let rate = self.source_frame_rate();
         let frames = rate.frame_at(duration, Rounding::Up).max(1);
         let fraction = (f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0) as f64;
         let index = ((fraction * frames as f64).floor() as i64).min(frames - 1);
@@ -123,7 +123,7 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let mac = self.is_mac(cx);
         let mode = self.effective_viewer();
-        let rate = self.rate();
+        let rate = self.viewer_rate();
         let (time, play_rate) = self.viewer_time();
         let duration = self.viewer_duration();
         let (title, subtitle) = match mode {

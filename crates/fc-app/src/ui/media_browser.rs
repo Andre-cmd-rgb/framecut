@@ -110,7 +110,6 @@ impl Workspace {
         let mac = self.is_mac(cx);
         let groups = group_by_day(&self.media);
         let count = self.media.len();
-        let rate = self.rate();
         let import_keys = commands::command_for::<commands::ImportFolder>()
             .and_then(|c| commands::shortcut(c, mac))
             .unwrap_or_default();
@@ -185,6 +184,7 @@ impl Workspace {
                 let id = item.id;
                 let selected = self.selected_media == Some(id);
                 let marks = self.marks.get(&id).copied().unwrap_or_default();
+                let rate = self.media_frame_rate(id);
                 let marked = marks.mark_in.or(marks.mark_out).map(|_| {
                     let a = marks.mark_in.map_or("start".into(), |t| timecode(t, rate));
                     let b = marks
