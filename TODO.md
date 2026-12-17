@@ -103,7 +103,7 @@ _Last updated: 2026-12-17._
 - [ ] 🔍 Fallback fonts: Noto Sans Arabic + Tifinagh bundled (+201 KB), per-script fallback, licenses packaged
 - [ ] More fallback scripts: Hebrew, CJK (large: load on demand), emoji; a heavier Arabic weight to match Inter semibold
 - [ ] 🔍 Right-to-left lines mirror the template's default alignment
-- [ ] **Compositing in playback** (⏳ design: `docs/design/compositing.md`, GPT-6.3 Astra): dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
+- [ ] **Compositing in playback** (design done: `docs/design/compositing.md` by GPT-6.3 Astra; waves: 1a fc-render passes · 1b fc-power ceilings · 1c fc-audio lock-free mix kernel · 1d fc-bench dissolve scripts + energy gate → 2 fc-playback plan/evaluator/run cursors → 3a D3D11 `draw_plan` · 3b timeline audio → 4a switch playback · 4b switch export → 5 bench matrix): dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
   - One immutable evaluated frame plan shared by playback and export; direct path for one opaque layer; dedicated two-source dissolve
   - Multi-entry GPU LUT cache (one entry thrashes in a dissolve between two grades)
