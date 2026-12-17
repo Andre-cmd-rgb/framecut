@@ -13,6 +13,7 @@ _Last updated: 2026-12-17._
 2. Engine half of the scrubbing priority (Gemini 4 Neon), now that the engine review is done.
 3. Compositing wave 1 (fc-render passes after the P010 shader; fc-audio and fc-bench rows), then wave 2.
 4. Uncommitted files left in the tree belong to the agent whose report names them; check `git status` against the reports before committing anything.
+5. App UI: chunk 1 (shared pieces) is committed (`6bc8aac`). The timeline smoothness rewrite (cached panel views, only visible clips, at most one seek per frame with the latest winning, wheel/trackpad/pinch, vertical scroll, `FRAMECUT_UI_STATS=1`), recovery (chunk 12) and transport (chunk 14) are **uncommitted and never compiled**. fc-app in the working tree may not build. A backup is at `refs/wip/claude-ui-wave1` (`e7577a8`). Next: compile and fix it (the source viewer's scrub doesn't send its seek yet), measure before/after on the stress project, commit, review.
 
 ---
 
