@@ -219,8 +219,14 @@ impl Fake {
     }
 
     pub fn write(&self, path: &Path) {
+        self.build().write(path);
+    }
+}
+
+impl FakeFile {
+    pub fn write(&self, path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, serde_json::to_vec_pretty(&self.build()).unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(self).unwrap()).unwrap();
     }
 }
 
@@ -265,11 +271,18 @@ pub fn fake_registry() -> (ProviderRegistry, Arc<Counters>) {
     (registry, counters)
 }
 
+/// Contents of a fake file that makes the provider panic, like a buggy decoder would on a
+/// damaged file.
+pub const PANIC_FILE: &[u8] = b"panic";
+
 fn read(path: &Path) -> Result<FakeFile, MediaError> {
     let bytes = std::fs::read(path).map_err(|source| MediaError::Io {
         path: path.into(),
         source,
     })?;
+    if bytes == PANIC_FILE {
+        panic!("fake provider panicked on {}", path.display());
+    }
     serde_json::from_slice(&bytes)
         .map_err(|e| MediaError::Unsupported(format!("{} is not a fake file: {e}", path.display())))
 }

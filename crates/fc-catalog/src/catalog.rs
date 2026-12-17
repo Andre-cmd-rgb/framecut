@@ -116,15 +116,20 @@ impl CatalogEntry {
     pub fn usable_proxy(&self) -> Option<&ProxyPairing> {
         self.proxy
             .as_ref()
-            .filter(|p| !self.overrides.disable_proxy && p.usable_for_preview())
+            .filter(|p| !self.overrides.disable_proxy && p.usable_for_preview() && p.file.is_some())
     }
 
     /// The verified proxy if there is one, else the original.
     pub fn preview_source(&self) -> PreviewSource<'_> {
-        match self.usable_proxy() {
-            Some(p) => PreviewSource {
+        // `usable_proxy` checked that the proxy was probed; a pairing read from a damaged
+        // project file without one falls back to the original instead of panicking.
+        match self
+            .usable_proxy()
+            .and_then(|p| Some((p, p.file.as_ref()?)))
+        {
+            Some((p, file)) => PreviewSource {
                 role: SourceRole::Proxy,
-                file: p.file.as_ref().expect("a usable proxy was probed"),
+                file,
                 mapping: p.mapping().unwrap_or(TimeMapping::IDENTITY),
             },
             None => PreviewSource {
@@ -284,11 +289,17 @@ impl Catalog {
     }
 
     /// Records a timestamp verification. Returns the entry it applied to, if the original is
-    /// still in the catalog with the same proxy.
+    /// still in the catalog with the same proxy, and neither file changed (was re-probed with
+    /// another size or modified time) since the verification started.
     pub fn set_verified(&mut self, original: SourceFile, pairing: ProxyPairing) -> Option<MediaId> {
         let id = self.find_by_path(original.path())?;
         let entry = self.entries.get_mut(&id)?;
-        if entry.proxy.as_ref().map(|p| &p.path) != Some(&pairing.path) {
+        let current = entry.proxy.as_ref()?;
+        let stamp = |p: &ProxyPairing| p.file.as_ref().map(|f| f.stamp);
+        if current.path != pairing.path
+            || entry.original.stamp != original.stamp
+            || stamp(current) != stamp(&pairing)
+        {
             return None;
         }
         entry.original = original;

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -32,7 +33,7 @@ use crate::file::{FileStamp, SourceFile, absolute, file_name_of, head_hash};
 use crate::pairing::{
     FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, decode_frame_span,
 };
-use crate::pool::WorkPool;
+use crate::pool::{WorkPool, panic_message};
 use crate::suggest::{ProfileSuggestion, suggest_profile};
 
 /// Everything the catalog learned about one original, before it has a [`fc_core::MediaId`].
@@ -335,12 +336,13 @@ impl Importer {
         let (stream, _) = file.video().ok_or_else(|| {
             MediaError::Unsupported(format!("{} has no video", file.path().display()))
         })?;
-        let end = stream.start.unwrap_or_default().max(fc_core::Time::ZERO)
-            + stream
-                .duration
-                .or(file.description.duration)
-                .unwrap_or_default();
-        let span = decode_frame_span(&self.registry, file.path(), stream.index, Some(end), prefs)?;
+        // Without a known duration, seek far past any end rather than to the start (which
+        // would report a frame near the beginning as the last one).
+        let end = stream
+            .duration
+            .or(file.description.duration)
+            .map(|d| stream.start.unwrap_or_default().max(fc_core::Time::ZERO) + d);
+        let span = decode_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
         file.frame_span = Some(span);
         let key = self.key(file.path().to_path_buf(), file.stamp);
         if let Some(mut record) = self.cache.load(&key) {
@@ -377,24 +379,29 @@ impl Importer {
         let Some(proxy) = pairing.file.as_mut() else {
             return ((original, pairing), decoded);
         };
-        let a = self.frame_span(&mut original, prefs);
-        let b = self.frame_span(proxy, prefs);
-        for r in [&a, &b] {
-            if let Ok((_, true)) = r {
-                decoded += 1;
+        // The proxy first: it is the cheap one, and if it cannot be read the expensive
+        // original need not be decoded at all.
+        let b = match self.frame_span(proxy, prefs) {
+            Ok((span, fresh)) => {
+                decoded += usize::from(fresh);
+                span
             }
-        }
-        match (a, b) {
-            (Ok((a, _)), Ok((b, _))) => {
+            Err(e) => {
+                pairing.issues.push(PairingIssue::Unreadable {
+                    side: Side::Proxy,
+                    message: e.to_string(),
+                });
+                return ((original, pairing), decoded);
+            }
+        };
+        match self.frame_span(&mut original, prefs) {
+            Ok((a, fresh)) => {
+                decoded += usize::from(fresh);
                 pairing.issues = check_timestamps(a, b);
                 pairing.timestamps_verified = pairing.issues.is_empty();
             }
-            (Err(e), _) => pairing.issues.push(PairingIssue::Unreadable {
+            Err(e) => pairing.issues.push(PairingIssue::Unreadable {
                 side: Side::Original,
-                message: e.to_string(),
-            }),
-            (_, Err(e)) => pairing.issues.push(PairingIssue::Unreadable {
-                side: Side::Proxy,
                 message: e.to_string(),
             }),
         }
@@ -417,30 +424,36 @@ impl Importer {
         let scan = move || {
             let mut clips = 0;
             let hints = shared.options.discovery.clone();
-            discover::walk(
-                &folder,
-                &hints,
-                recursive,
-                &shared.cancelled,
-                &mut |item| match item {
-                    WalkItem::Clip(found) => {
-                        clips += 1;
-                        shared.enqueue(&pool, ImportTask::Probe(found));
-                    }
-                    WalkItem::OrphanProxy(path) => {
-                        shared.summary().skipped += 1;
-                        shared.send(ImportEvent::Skipped {
-                            path,
-                            reason: SkipReason::OrphanProxy,
-                        });
-                    }
-                    WalkItem::Ignored(_) => shared.summary().ignored += 1,
-                    WalkItem::Unreadable(path, error) => {
-                        shared.summary().failed += 1;
-                        shared.send(ImportEvent::Failed { path, error });
-                    }
-                },
-            );
+            let walked =
+                catch_unwind(AssertUnwindSafe(|| {
+                    discover::walk(&folder, &hints, recursive, &shared.cancelled, &mut |item| {
+                        match item {
+                            WalkItem::Clip(found) => {
+                                clips += 1;
+                                shared.enqueue(&pool, ImportTask::Probe(found));
+                            }
+                            WalkItem::OrphanProxy(path) => {
+                                shared.summary().skipped += 1;
+                                shared.send(ImportEvent::Skipped {
+                                    path,
+                                    reason: SkipReason::OrphanProxy,
+                                });
+                            }
+                            WalkItem::Ignored(_) => shared.summary().ignored += 1,
+                            WalkItem::Unreadable(path, error) => {
+                                shared.summary().failed += 1;
+                                shared.send(ImportEvent::Failed { path, error });
+                            }
+                        }
+                    })
+                }));
+            if let Err(panic) = walked {
+                shared.summary().failed += 1;
+                shared.send(ImportEvent::Failed {
+                    path: folder.clone(),
+                    error: format!("internal error: {}", panic_message(panic.as_ref())),
+                });
+            }
             shared.send(ImportEvent::ScanFinished { clips });
             shared.task_done();
         };
@@ -458,7 +471,9 @@ impl Importer {
         job
     }
 
-    /// Imports individual files, each with the proxy next to it if there is one.
+    /// Imports individual files, each with the proxy next to it if there is one. A file
+    /// listed twice is imported once, and a camera proxy picked from its `Proxy/` folder
+    /// imports its original (paired with it) instead, when the original is there.
     pub fn import_files(
         &self,
         files: Vec<PathBuf>,
@@ -467,10 +482,17 @@ impl Importer {
     ) -> ImportJob {
         let job = ImportJob::start(self.clone(), power, options);
         job.shared.outstanding.fetch_add(1, Ordering::AcqRel);
-        let clips = files.len();
+        let hints = &job.shared.options.discovery;
+        let mut seen = std::collections::HashSet::new();
+        let mut clips = 0;
         for file in files {
-            let original = absolute(&file);
-            let proxy = discover::proxy_for(&original, &job.shared.options.discovery);
+            let file = absolute(&file);
+            let original = discover::original_for_proxy(&file, hints).unwrap_or(file);
+            if !seen.insert(original.clone()) {
+                continue;
+            }
+            clips += 1;
+            let proxy = discover::proxy_for(&original, hints);
             job.shared
                 .enqueue(&job.pool, ImportTask::Probe(Found { original, proxy }));
         }
@@ -541,9 +563,22 @@ impl Shared {
 
     fn run(&self, pool: &WorkPool<ImportTask>, task: ImportTask) {
         if !self.cancelled.load(Ordering::Acquire) {
-            match task {
+            let path = match &task {
+                ImportTask::Probe(found) => found.original.clone(),
+                ImportTask::Verify { original, .. } => original.path().to_path_buf(),
+            };
+            // A provider that panics on a damaged file must not leave the job without its
+            // `Finished` event: report the file as failed and carry on.
+            let outcome = catch_unwind(AssertUnwindSafe(|| match task {
                 ImportTask::Probe(found) => self.probe(pool, found),
                 ImportTask::Verify { original, pairing } => self.verify(&original, &pairing),
+            }));
+            if let Err(panic) = outcome {
+                self.summary().failed += 1;
+                self.send(ImportEvent::Failed {
+                    path,
+                    error: format!("internal error: {}", panic_message(panic.as_ref())),
+                });
             }
         }
         self.task_done();

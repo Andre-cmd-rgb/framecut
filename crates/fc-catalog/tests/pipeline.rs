@@ -603,3 +603,139 @@ fn cancelling_an_import_finishes_promptly() {
         .count();
     assert_eq!(clips, summary.clips);
 }
+
+#[test]
+fn a_panicking_provider_fails_one_file_and_the_import_still_finishes() {
+    let (folder, cache) = (TempDir::new("panic"), TempDir::new("cache"));
+    Fake::video(64, 36, 4).write(&folder.join("A001_06101310_C001.mov"));
+    std::fs::write(folder.join("A001_06101310_C002.mov"), common::PANIC_FILE).unwrap();
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (events, summary) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert_eq!((summary.clips, summary.failed), (1, 1), "{summary:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ImportEvent::Failed { path, error }
+            if path.ends_with("A001_06101310_C002.mov") && error.contains("internal error")
+    )));
+
+    // A thumbnail whose decoder panics is reported as failed, not left unanswered.
+    let id = by_name(&catalog, "A001_06101310_C001.mov");
+    let spec = catalog
+        .thumbnail_spec(id, &s.profiles, None, ThumbnailSize::DEFAULT)
+        .unwrap();
+    std::fs::write(folder.join("A001_06101310_C001.mov"), common::PANIC_FILE).unwrap();
+    let (registry, _) = fake_registry();
+    let (thumbs, events) = Thumbnailer::new(registry, None, &plugged_in());
+    let ticket = thumbs.request(spec, ThumbnailPriority::Visible);
+    thumbs.wait_idle();
+    let got: Vec<_> = events.try_iter().collect();
+    assert!(
+        matches!(&got[..], [ThumbnailEvent::Failed { ticket: t, error, .. }]
+            if *t == ticket.id() && error.contains("internal error")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn import_files_skips_repeats_and_maps_a_proxy_to_its_original() {
+    let (folder, cache) = (TempDir::new("files-dedup"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let original = folder.join("A001_06101310_C053.mov");
+    let job = s.importer.import_files(
+        vec![
+            original.clone(),
+            original.clone(),
+            folder.join("Proxy/A001_06101310_C053.mov"),
+        ],
+        &plugged_in(),
+        ImportOptions::default(),
+    );
+    let events = job.wait();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ImportEvent::ScanFinished { clips: 1 }))
+    );
+    let clips: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ImportEvent::Clip { clip, .. } => Some(clip),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clips.len(), 1, "{events:?}");
+    assert!(clips[0].path().ends_with("A001_06101310_C053.mov"));
+    assert!(!clips[0].path().parent().unwrap().ends_with("Proxy"));
+    assert!(clips[0].proxy.is_some());
+}
+
+#[test]
+fn originals_sharing_a_stem_do_not_both_claim_one_proxy() {
+    let (folder, cache) = (TempDir::new("stems"), TempDir::new("cache"));
+    Fake::video(64, 36, 4).write(&folder.join("A001_06101310_C001.mov"));
+    Fake::video(64, 36, 4).write(&folder.join("A001_06101310_C001.mxf"));
+    Fake::video(32, 18, 4).write(&folder.join("Proxy/A001_06101310_C001.mp4"));
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (events, summary) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert_eq!((summary.clips, summary.proxies), (2, 0), "{summary:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ImportEvent::Skipped {
+            reason: SkipReason::OrphanProxy,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_verification_of_a_file_that_changed_since_is_not_applied() {
+    let (folder, cache) = (TempDir::new("stale"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    let id = by_name(&catalog, "A001_06101310_C053.mov");
+    let entry = catalog.get(id).unwrap().clone();
+    let prefs = fc_catalog::import::verification_preferences(&plugged_in());
+    let (original, pairing) =
+        s.importer
+            .verify_pairing(&entry.original, entry.proxy.as_ref().unwrap(), &prefs);
+    assert!(pairing.usable_for_preview());
+
+    // The original is replaced (new size) and re-imported before the result arrives.
+    let path = folder.join("A001_06101310_C053.mov");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"\n\n");
+    std::fs::write(&path, bytes).unwrap();
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    assert_ne!(catalog.get(id).unwrap().original.stamp, original.stamp);
+
+    assert_eq!(catalog.set_verified(original, pairing), None);
+    assert_eq!(catalog.needs_verification(), vec![id]);
+}
+
+#[test]
+fn spans_reach_the_last_frame_when_the_duration_is_unknown() {
+    let (folder, cache) = (TempDir::new("no-duration"), TempDir::new("cache"));
+    for (path, w, h) in [
+        ("A001_06101310_C001.mov", 64, 36),
+        ("Proxy/A001_06101310_C001.mov", 32, 18),
+    ] {
+        let mut f = Fake::video(w, h, 48).build();
+        f.description.duration = None;
+        for s in &mut f.description.streams {
+            s.duration = None;
+        }
+        f.write(&folder.join(path));
+    }
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (_, summary) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert_eq!(summary.verified, 1, "{summary:?}");
+    let entry = catalog.entries().next().unwrap();
+    let span = entry.original.frame_span.unwrap();
+    assert_eq!(span.last, fc_core::FrameRate::FPS_24.time_of_frame(47));
+}

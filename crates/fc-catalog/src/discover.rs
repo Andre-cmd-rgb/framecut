@@ -42,17 +42,17 @@ impl Default for DiscoveryHints {
 impl DiscoveryHints {
     /// Whether to probe this file.
     pub fn is_candidate(&self, path: &Path) -> bool {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            return self.probe_unknown;
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+            return false;
         };
         // Hidden files, including the `._name` resource forks some file systems leave next
         // to every clip.
         if name.starts_with('.') {
             return false;
         }
-        match path.extension().and_then(|e| e.to_str()) {
+        match path.extension() {
             Some(ext) => {
-                let ext = ext.to_ascii_lowercase();
+                let ext = ext.to_string_lossy().to_ascii_lowercase();
                 self.media_extensions.contains(&ext) || self.probe_unknown
             }
             None => self.probe_unknown,
@@ -86,6 +86,26 @@ fn stem_key(path: &Path) -> Option<String> {
     path.file_stem().map(|s| s.to_string_lossy().to_lowercase())
 }
 
+/// What a directory entry is. Symbolic links to files count as files; links to folders are
+/// never followed, so a link loop cannot trap a walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Dir,
+    Other,
+}
+
+fn entry_kind(entry: &std::fs::DirEntry) -> EntryKind {
+    match entry.file_type() {
+        Ok(t) if t.is_dir() => EntryKind::Dir,
+        Ok(t) if t.is_file() => EntryKind::File,
+        Ok(t) if t.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) => {
+            EntryKind::File
+        }
+        _ => EntryKind::Other,
+    }
+}
+
 /// Media candidates in a proxy folder, by exact name and by lowercase stem.
 struct ProxyIndex {
     by_name: HashMap<std::ffi::OsString, PathBuf>,
@@ -107,11 +127,16 @@ impl ProxyIndex {
         ProxyIndex { by_name, by_stem }
     }
 
-    fn find(&self, original: &Path) -> Option<&PathBuf> {
+    /// The proxy with the original's file name, else the only proxy with its stem.
+    /// `stem_unique` says whether the original is the only candidate original with that stem:
+    /// `A.mov` and `A.wav` next to each other must not both claim `Proxy/A.mp4`.
+    fn find(&self, original: &Path, stem_unique: bool) -> Option<&PathBuf> {
         if let Some(p) = original.file_name().and_then(|n| self.by_name.get(n)) {
             return Some(p);
         }
-        // Same stem with a different extension, only when that is unambiguous.
+        if !stem_unique {
+            return None;
+        }
         match stem_key(original).and_then(|s| self.by_stem.get(&s)) {
             Some(list) if list.len() == 1 => list.first(),
             _ => None,
@@ -119,24 +144,66 @@ impl ProxyIndex {
     }
 }
 
-/// The proxy for one original: `<dir>/<proxy dir>/<same name or stem>`.
-pub(crate) fn proxy_for(original: &Path, hints: &DiscoveryHints) -> Option<PathBuf> {
-    let dir = original.parent()?;
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        let name = entry.file_name();
-        if is_dir && hints.is_proxy_dir(&name.to_string_lossy()) {
-            let files = list_files(&entry.path())
-                .into_iter()
-                .filter(|f| hints.is_candidate(f))
-                .collect();
-            if let Some(p) = ProxyIndex::new(files).find(original) {
-                return Some(p.clone());
+/// The media candidates of `dir` and the candidates in its proxy folders.
+fn list_dir_with_proxies(dir: &Path, hints: &DiscoveryHints) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut files, mut proxies) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry_kind(&entry) {
+            EntryKind::Dir if hints.is_proxy_dir(&entry.file_name().to_string_lossy()) => {
+                proxies.extend(list_files(&entry.path()));
             }
+            EntryKind::File => files.push(entry.path()),
+            _ => {}
         }
     }
-    None
+    files.retain(|f| hints.is_candidate(f));
+    proxies.retain(|f| hints.is_candidate(f));
+    files.sort();
+    (files, proxies)
+}
+
+/// Lowercase stems that more than one of `files` share.
+fn shared_stems(files: &[PathBuf]) -> std::collections::HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for f in files {
+        if let Some(s) = stem_key(f) {
+            *counts.entry(s).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|&(_, n)| n > 1)
+        .map(|(s, _)| s)
+        .collect()
+}
+
+fn stem_unique(original: &Path, shared: &std::collections::HashSet<String>) -> bool {
+    stem_key(original).is_none_or(|s| !shared.contains(&s))
+}
+
+/// The proxy for one original: `<dir>/<proxy dir>/<same name or stem>`, chosen exactly as a
+/// folder walk would.
+pub(crate) fn proxy_for(original: &Path, hints: &DiscoveryHints) -> Option<PathBuf> {
+    let (files, proxies) = list_dir_with_proxies(original.parent()?, hints);
+    let shared = shared_stems(&files);
+    ProxyIndex::new(proxies)
+        .find(original, stem_unique(original, &shared))
+        .cloned()
+}
+
+/// When `file` sits in a proxy folder, the original next to that folder that it is the
+/// proxy of. Lets an import of a proxy file import its original instead.
+pub(crate) fn original_for_proxy(file: &Path, hints: &DiscoveryHints) -> Option<PathBuf> {
+    let proxy_dir = file.parent()?;
+    if !hints.is_proxy_dir(&proxy_dir.file_name()?.to_string_lossy()) {
+        return None;
+    }
+    let (files, _) = list_dir_with_proxies(proxy_dir.parent()?, hints);
+    let stem = stem_key(file);
+    files
+        .into_iter()
+        .filter(|f| f.file_name() == file.file_name() || stem_key(f) == stem)
+        .find(|f| proxy_for(f, hints).as_deref() == Some(file))
 }
 
 fn list_files(dir: &Path) -> Vec<PathBuf> {
@@ -144,7 +211,7 @@ fn list_files(dir: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| entry_kind(e) == EntryKind::File)
         .map(|e| e.path())
         .collect();
     files.sort();
@@ -152,8 +219,8 @@ fn list_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Walks `folder`, one directory at a time in name order, reporting each original with its
-/// proxy as soon as its directory has been listed. Symbolic links to folders are not
-/// followed, so a link loop cannot trap the walk.
+/// proxy as soon as its directory has been listed. Symbolic links to files are read;
+/// links to folders are not followed, so a link loop cannot trap the walk.
 pub(crate) fn walk(
     folder: &Path,
     hints: &DiscoveryHints,
@@ -177,23 +244,25 @@ pub(crate) fn walk(
         let mut subdirs = Vec::new();
         let mut proxy_files = Vec::new();
         for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if kind.is_dir() {
-                if hints.is_proxy_dir(&name) {
+            match entry_kind(&entry) {
+                EntryKind::Dir if hints.is_proxy_dir(&name) => {
                     proxy_files.extend(list_files(&path));
-                } else if recursive && !name.starts_with('.') {
-                    subdirs.push(path);
                 }
-            } else if kind.is_file() {
-                files.push(path);
+                EntryKind::Dir if recursive && !name.starts_with('.') => subdirs.push(path),
+                EntryKind::File => files.push(path),
+                _ => {}
             }
         }
         files.sort();
         proxy_files.retain(|p| hints.is_candidate(p));
+        let candidates: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| hints.is_candidate(f))
+            .cloned()
+            .collect();
+        let shared = shared_stems(&candidates);
         let index = ProxyIndex::new(proxy_files.clone());
         let mut claimed = std::collections::HashSet::new();
         for file in files {
@@ -204,7 +273,7 @@ pub(crate) fn walk(
                 emit(WalkItem::Ignored(file));
                 continue;
             }
-            let proxy = index.find(&file).cloned();
+            let proxy = index.find(&file, stem_unique(&file, &shared)).cloned();
             if let Some(p) = &proxy {
                 claimed.insert(p.clone());
             }
@@ -254,14 +323,40 @@ mod tests {
             PathBuf::from("/a/Proxy/A001_C003.mp4"),
         ]);
         assert_eq!(
-            index.find(Path::new("/a/A001_C001.mov")),
+            index.find(Path::new("/a/A001_C001.mov"), true),
             Some(&PathBuf::from("/a/Proxy/A001_C001.mov"))
         );
         assert_eq!(
-            index.find(Path::new("/a/A001_C002.braw")),
+            index.find(Path::new("/a/A001_C002.braw"), true),
             Some(&PathBuf::from("/a/Proxy/A001_C002.mp4"))
         );
-        assert_eq!(index.find(Path::new("/a/A001_C003.braw")), None);
-        assert_eq!(index.find(Path::new("/a/A001_C009.mov")), None);
+        assert_eq!(index.find(Path::new("/a/A001_C003.braw"), true), None);
+        assert_eq!(index.find(Path::new("/a/A001_C009.mov"), true), None);
+        // Two originals sharing a stem: only an exact name claims the proxy.
+        assert_eq!(index.find(Path::new("/a/A001_C002.braw"), false), None);
+        assert_eq!(
+            index.find(Path::new("/a/A001_C001.mov"), false),
+            Some(&PathBuf::from("/a/Proxy/A001_C001.mov"))
+        );
+    }
+
+    #[test]
+    fn shared_stems_are_case_insensitive() {
+        let files = [
+            PathBuf::from("/a/A.mov"),
+            PathBuf::from("/a/a.WAV"),
+            PathBuf::from("/a/B.mov"),
+        ];
+        let shared = shared_stems(&files);
+        assert!(!stem_unique(&files[0], &shared));
+        assert!(stem_unique(&files[2], &shared));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_do_not_hide_media() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"clip\xff.mov");
+        assert!(DiscoveryHints::default().is_candidate(&Path::new("/a").join(name)));
     }
 }
