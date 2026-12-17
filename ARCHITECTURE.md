@@ -85,6 +85,14 @@ Milestone 3 adds layers. The design keeps the single-clip path as cheap as it is
 - **Export** uses the same compositor and the same order, so preview and export match.
 - **Audio** follows the picture: dissolves crossfade linked audio by default; audio gain and fades are per-clip operations mixed by `TimelineAudio`.
 
+## Export conversion
+
+Today export reads back the finished picture as 16-bit RGBA (66 MB per 4K frame), and the writer converts it to Y′CbCr with swscale on the CPU. That conversion moves to the GPU, so export reads back only the encoder's planes (25 MB for 4K P010) and the CPU does no color work.
+
+- **`fc-render`** owns the portable half: the conversion shader (`shaders/convert.wgsl`, a separate module with its own two bindings), its parameters (`ConvertParams`), a CPU mirror that produces the same codes bit for bit, and the exact f64 reference. Matrix, range and depth are data, so Rec.2020 or full range need no new shader code. The shader computes in 32-bit integers, so every GPU agrees with the mirror. Chroma is filtered and sited as the CPU path's swscale settings do it: left-sited, centered between rows. The arithmetic is exact, so the CPU path's gain correction for swscale goes away.
+- **The platform adapter** (`fc-gpu-d3d11`) translates the shader like the grade shader and runs its two passes on the finished target: luma into an R16 target, chroma into an RG16 target at half size, or into the planes of a P010 texture that an encoder takes directly. It then reads them back.
+- **`fc-export` and the writer** accept those planes in place of RGBA16, negotiated once per job. Readback of RGBA16 and swscale remain the fallback.
+
 ## Choosing a playback path
 
 1. Probe the actual tracks. A MOV container can carry different codecs. Treat container reading, video decoding, audio decoding, encoding and container writing as separate capabilities. One provider may handle several steps internally to avoid extra copies. See [FFmpeg's pipeline overview](https://ffmpeg.org/ffmpeg.html#Detailed-description).

@@ -1,12 +1,17 @@
-//! A CPU mirror of `fs_main` in `grade.wgsl`, in `f32` like the GPU.
+//! CPU mirrors of the shaders.
 //!
-//! It takes code values instead of sampling textures. Tests compare it with the `fc-color`
-//! reference; GPU backends compare rendered pixels with it.
+//! - [`shade`] mirrors `fs_main` in `grade.wgsl`, in `f32` like the GPU. It takes code
+//!   values instead of sampling textures. Tests compare it with the `fc-color` reference;
+//!   GPU backends compare rendered pixels with it.
+//! - [`convert_luma`], [`convert_chroma`] and [`convert_420`] mirror the export conversion
+//!   in `convert.wgsl` bit for bit: same integer arithmetic, same codes. [`reference_420`]
+//!   is the exact conversion in `f64` that tests hold both against.
 
-use fc_color::{Interpolation, Lut3d};
+use fc_color::{Interpolation, Lut3d, YuvFormat};
 
-use crate::ShaderParams;
+use crate::convert::{CHROMA_WEIGHTS, Fixed, SUM_BITS};
 use crate::params::idx;
+use crate::{ConvertParams, ShaderParams, Yuv420};
 
 fn tf_decode(v: f32, k: [f32; 4], k2: [f32; 4]) -> f32 {
     let kind = k[0];
@@ -145,6 +150,197 @@ pub fn shade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f3
         out = out.map(|v| tf_encode(v.clamp(0.0, 1.0).powf(2.4), srgb, [0.0; 4]));
     }
     out
+}
+
+/// `rgb16` in `convert.wgsl` for one channel: the 16-bit code of a texel value. For a
+/// 16-bit unorm texture, whose values are `code / 65535`, this is the code again.
+pub fn texel_code(v: f32) -> u16 {
+    (v * 65535.0 + 0.5).floor().clamp(0.0, 65535.0) as u16
+}
+
+/// The 16-bit R′G′B′ codes at `(x, y)` of `rgba` (RGBA rows of the picture's width), with
+/// the coordinates clamped to the picture.
+fn rgb16(params: &ConvertParams, rgba: &[u16], x: i64, y: i64) -> [u32; 3] {
+    let (w, h) = params.luma_size();
+    let x = x.clamp(0, i64::from(w) - 1) as usize;
+    let y = y.clamp(0, i64::from(h) - 1) as usize;
+    let i = (y * w as usize + x) * 4;
+    [rgba[i], rgba[i + 1], rgba[i + 2]].map(u32::from)
+}
+
+/// `fixed_code` in `convert.wgsl`, with its wrapping 32-bit arithmetic: inputs `x` split at
+/// bit `n` in the low line.
+pub(crate) fn fixed_code(x: [u32; 3], n: u32, f: &Fixed) -> i32 {
+    let (hi, lo) = (f.hi, f.lo);
+    let dot = |v: [u32; 3]| {
+        lo[0]
+            .wrapping_mul(v[0])
+            .wrapping_add(lo[1].wrapping_mul(v[1]))
+            .wrapping_add(lo[2].wrapping_mul(v[2]))
+    };
+    let low_q = dot(x.map(|v| v >> n));
+    let low_r = dot(x.map(|v| v & ((1 << n) - 1)));
+    let low = low_q.wrapping_add(low_r >> n) >> (lo[3] - n);
+    let t = hi[0]
+        .wrapping_mul(x[0] as i32)
+        .wrapping_add(hi[1].wrapping_mul(x[1] as i32))
+        .wrapping_add(hi[2].wrapping_mul(x[2] as i32))
+        .wrapping_add(hi[3])
+        .wrapping_add(low as i32);
+    t >> f.shift
+}
+
+fn check_picture(params: &ConvertParams, rgba: &[u16]) {
+    let (w, h) = params.luma_size();
+    assert!(
+        rgba.len() >= w as usize * h as usize * 4,
+        "a {w}x{h} picture needs {} values, got {}",
+        w as usize * h as usize * 4,
+        rgba.len()
+    );
+}
+
+/// `fs_luma` at pixel `(x, y)`: the Y′ code, from `rgba`, 16-bit RGBA rows as the export
+/// renderer reads them back (`width × height × 4` values).
+///
+/// # Panics
+///
+/// If `rgba` is shorter than the picture.
+pub fn convert_luma(params: &ConvertParams, rgba: &[u16], x: u32, y: u32) -> u16 {
+    check_picture(params, rgba);
+    let code = fixed_code(
+        rgb16(params, rgba, i64::from(x), i64::from(y)),
+        0,
+        &params.luma(),
+    );
+    code.clamp(params.limits[0], params.limits[1]) as u16
+}
+
+/// `fs_chroma` at chroma sample `(i, j)`: the `[Cb, Cr]` codes.
+///
+/// # Panics
+///
+/// If `rgba` is shorter than the picture.
+pub fn convert_chroma(params: &ConvertParams, rgba: &[u16], i: u32, j: u32) -> [u16; 2] {
+    check_picture(params, rgba);
+    let (x, y) = (2 * i64::from(i), 2 * i64::from(j));
+    let row = |y: i64| {
+        let [a, b, c] = [x - 1, x, x + 1].map(|x| rgb16(params, rgba, x, y));
+        [0, 1, 2].map(|k| a[k] + 2 * b[k] + c[k])
+    };
+    let rows = [row(y - 1), row(y), row(y + 1), row(y + 2)];
+    let sum = [0, 1, 2].map(|k| rows[0][k] + 3 * rows[1][k] + 3 * rows[2][k] + rows[3][k]);
+    let [lo, hi] = [params.limits[2], params.limits[3]];
+    [params.cb(), params.cr()].map(|f| fixed_code(sum, SUM_BITS, &f).clamp(lo, hi) as u16)
+}
+
+/// Both passes over the whole picture.
+///
+/// # Panics
+///
+/// If `rgba` is shorter than the picture.
+pub fn convert_420(params: &ConvertParams, rgba: &[u16]) -> Yuv420 {
+    check_picture(params, rgba);
+    let (w, h) = params.luma_size();
+    let (cw, ch) = params.chroma_size();
+    let y = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| convert_luma(params, rgba, x, y))
+        .collect();
+    let cbcr = (0..ch)
+        .flat_map(|j| (0..cw).map(move |i| (i, j)))
+        .flat_map(|(i, j)| convert_chroma(params, rgba, i, j))
+        .collect();
+    Yuv420 {
+        width: w,
+        height: h,
+        y,
+        cbcr,
+    }
+}
+
+/// The exact conversion of one pixel in `f64`: unrounded `[Y′, Cb, Cr]` codes of 16-bit
+/// R′G′B′ codes, through `fc-color`'s equations.
+pub fn reference_codes(rgb: [u16; 3], format: &YuvFormat) -> [f64; 3] {
+    fc_color::yuv::rgb_to_yuv_codes(rgb.map(|v| f64::from(v) / 65535.0), format)
+}
+
+/// The exact, unrounded `[Cb, Cr]` of chroma sample `(i, j)` in `f64`: each pixel's chroma
+/// through [`reference_codes`], filtered with weights `[1 2 1] / 4` across columns
+/// `2i − 1 ..= 2i + 1` and `[1 3 3 1] / 8` down rows `2j − 1 ..= 2j + 2`, with coordinates
+/// clamped to the `width × height` picture.
+pub fn reference_chroma(
+    rgba: &[u16],
+    width: u32,
+    height: u32,
+    format: &YuvFormat,
+    i: u32,
+    j: u32,
+) -> [f64; 2] {
+    let mut sum = [0.0; 2];
+    for (dy, wy) in [(-1i64, 1.0), (0, 3.0), (1, 3.0), (2, 1.0)] {
+        for (dx, wx) in [(-1i64, 1.0), (0, 2.0), (1, 1.0)] {
+            let x = (2 * i64::from(i) + dx).clamp(0, i64::from(width) - 1) as usize;
+            let y = (2 * i64::from(j) + dy).clamp(0, i64::from(height) - 1) as usize;
+            let k = (y * width as usize + x) * 4;
+            let c = reference_codes([rgba[k], rgba[k + 1], rgba[k + 2]], format);
+            sum[0] += wx * wy * c[1];
+            sum[1] += wx * wy * c[2];
+        }
+    }
+    sum.map(|s| s / f64::from(CHROMA_WEIGHTS))
+}
+
+/// The legal codes of `format`: luma min and max, chroma min and max. Limited range keeps
+/// the nominal range (10 bits: 64–940 and 64–960); full range keeps every code.
+fn legal_codes(format: &YuvFormat) -> [f64; 4] {
+    let l = format.range.levels(format.depth);
+    match format.range {
+        fc_color::Range::Limited => [
+            l.luma_zero,
+            l.luma_zero + l.luma_span,
+            l.chroma_zero - l.chroma_span / 2.0,
+            l.chroma_zero + l.chroma_span / 2.0,
+        ],
+        fc_color::Range::Full => {
+            let max = format.depth.max_code();
+            [0.0, max, 0.0, max]
+        }
+    }
+}
+
+/// The exact conversion of a `width × height` picture of 16-bit RGBA rows: [`reference_codes`]
+/// and [`reference_chroma`] rounded to nearest (halves up) and clamped to the legal range.
+///
+/// # Panics
+///
+/// If `rgba` is shorter than the picture.
+pub fn reference_420(rgba: &[u16], width: u32, height: u32, format: &YuvFormat) -> Yuv420 {
+    assert!(rgba.len() >= width as usize * height as usize * 4);
+    let [y_min, y_max, c_min, c_max] = legal_codes(format);
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let y = pixels
+        .iter()
+        .take(width as usize * height as usize)
+        .map(|p| {
+            let c = reference_codes([p[0], p[1], p[2]], format)[0];
+            (c + 0.5).floor().clamp(y_min, y_max) as u16
+        })
+        .collect();
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let cbcr = (0..ch)
+        .flat_map(|j| (0..cw).map(move |i| (i, j)))
+        .flat_map(|(i, j)| {
+            reference_chroma(rgba, width, height, format, i, j)
+                .map(|c| (c + 0.5).floor().clamp(c_min, c_max) as u16)
+        })
+        .collect();
+    Yuv420 {
+        width,
+        height,
+        y,
+        cbcr,
+    }
 }
 
 #[cfg(test)]

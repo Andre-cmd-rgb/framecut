@@ -1403,6 +1403,7 @@ version = "0.1.0"
 dependencies = [
  "fc-color",
  "fc-media",
+ "naga",
 ]
 
 [[package]]

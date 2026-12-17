@@ -1,6 +1,6 @@
 [package]
 name = "fc-render"
-description = "Portable rendering description: the grade shader (WGSL), its parameters, plane layouts, viewer geometry and a CPU mirror for tests. No GPU API calls."
+description = "Portable rendering description: the grade and export conversion shaders (WGSL), their parameters, plane layouts, viewer geometry and CPU mirrors for tests. No GPU API calls."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 fc-color.workspace = true
 fc-media.workspace = true
+
+[dev-dependencies]
+# Translates both shaders in tests like fc-gpu-d3d11's build script (same version).
+naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
 
 [lints]
 workspace = true

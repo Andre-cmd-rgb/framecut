@@ -74,7 +74,14 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 - **Heavy commands go through the queue.** Wrap every cargo build, test, clippy, bench or export run in `scripts/heavy.sh` (e.g. `scripts/heavy.sh cargo test -p fc-timeline`). At most two run at once, first come, first served. After any heavy command finishes, the next one waits out a **3-minute cooldown** so the laptop's chassis cools down (the owner's rule; `FRAMECUT_HEAVY_COOLDOWN` seconds). So batch related steps into one call and pay it once, e.g. `scripts/heavy.sh bash -c 'cargo test -p fc-x && cargo clippy -p fc-x --all-targets -- -D warnings'`, and don't split a check into many small runs. Start them in the background with a long timeout (waits can take a while) and keep working; only block when you have nothing else to do. Timing-sensitive runs (benches) use `scripts/heavy.sh --exclusive` so nothing else runs beside them. `scripts/heavy.sh --status` shows the queue and the cooldown. Never edit `scripts/heavy.sh` in place (running copies read it from disk); write a new file and rename it over.
 - Stay inside the crate you own for the task. If you need a change in a shared contract, make it in the same change as every implementation, or ask.
 - Run `cargo fmt -p <crate>`, not a workspace-wide format, while others are working.
-- **Commit only your paths, with `scripts/commit.sh`:** `scripts/commit.sh -m "fc-x: subject" [-m "body"] -- <your paths>`. Others' files sit modified in the same checkout, and a plain `git commit` (even from a private index) can silently undo another agent's commit when two commits race; the script builds on the HEAD it read and moves the branch only if nobody committed meanwhile. Never `git add` to the shared index, never `git reset --soft`/`--hard` or `--amend` (others commit on the same branch), and don't push; the coordinator does.
+- **Commit with a private index, never the shared one.** Others' files sit modified in the same checkout, and anything staged in `.git/index` lands in the next plain `git commit`, which can silently undo another agent's commit. Use:
+  ```
+  GIT_INDEX_FILE=.git/<you>-index git read-tree HEAD
+  GIT_INDEX_FILE=.git/<you>-index git add <your paths>
+  GIT_INDEX_FILE=.git/<you>-index git commit -m "..."
+  git reset -q -- <your paths>
+  ```
+  Never `git add` without `GIT_INDEX_FILE`, never `git reset --soft`/`--hard` or `--amend` (others commit on the same branch), and don't push; the coordinator does.
 - A new crate needs its `Cargo.toml` and `src/lib.rs` written together: the workspace loads every member under `crates/`, so a half-created crate breaks everyone's build.
 
 ## Packaging (Windows)
