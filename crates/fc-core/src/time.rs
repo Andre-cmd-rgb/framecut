@@ -13,6 +13,7 @@ use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 use serde::{Deserialize, Serialize};
 
 use crate::Rational;
+use crate::rational::{self, RationalError};
 
 /// How to turn an exact value into an integer tick or frame index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +27,22 @@ pub enum Rounding {
 }
 
 impl Rounding {
-    fn apply(self, value: Rational) -> i64 {
-        match self {
-            Rounding::Down => value.floor(),
-            Rounding::Up => value.ceil(),
-            Rounding::Nearest => value.round(),
-        }
+    /// Rounds `num / den` (`den > 0`), computed without reducing, so only a result that does
+    /// not fit in an `i64` can fail.
+    #[track_caller]
+    fn apply(self, num: i128, den: i128, what: &str) -> i64 {
+        let value = match self {
+            Rounding::Down => rational::floor_div(num, den),
+            Rounding::Up => rational::ceil_div(num, den),
+            Rounding::Nearest => rational::round_div(num, den),
+        };
+        i64::try_from(value).unwrap_or_else(|_| panic!("{what} does not fit in 64 bits"))
     }
+}
+
+/// `a * b` as a wide integer.
+fn wide(a: i64, b: i64) -> i128 {
+    i128::from(a) * i128::from(b)
 }
 
 /// An exact point in time or duration, in seconds.
@@ -51,9 +61,20 @@ impl Time {
         Time(Rational::from_int(seconds))
     }
 
-    /// `ticks` counted in `base`.
+    /// `ticks` counted in `base`. Panics if the time is not representable; use
+    /// [`Time::checked_from_ticks`] for timestamps read from files.
+    #[track_caller]
     pub fn from_ticks(ticks: i64, base: TimeBase) -> Time {
-        Time(Rational::from_int(ticks) * base.0)
+        match Time::checked_from_ticks(ticks, base) {
+            Ok(t) => t,
+            Err(e) => panic!("{ticks} ticks of {} s: {e}", base.0),
+        }
+    }
+
+    /// `ticks` counted in `base`, or an error if the time is not representable.
+    pub fn checked_from_ticks(ticks: i64, base: TimeBase) -> Result<Time, RationalError> {
+        let b = base.0;
+        Rational::from_i128(wide(ticks, b.num()), b.den().into()).map(Time)
     }
 
     pub const fn seconds(self) -> Rational {
@@ -64,14 +85,33 @@ impl Time {
         self.0.to_f64()
     }
 
-    /// This time expressed as integer ticks of `base`.
+    /// This time expressed as integer ticks of `base`. Panics only if the tick count does not
+    /// fit in an `i64`.
+    #[track_caller]
     pub fn to_ticks(self, base: TimeBase, rounding: Rounding) -> i64 {
-        rounding.apply(self.0 / base.0)
+        let (t, b) = (self.0, base.0);
+        rounding.apply(wide(t.num(), b.den()), wide(t.den(), b.num()), "tick count")
     }
 
-    /// Scales a duration, for example by a clip speed.
+    /// Scales a duration, for example by a clip speed. Panics on overflow.
+    #[track_caller]
     pub fn scale(self, factor: Rational) -> Time {
         Time(self.0 * factor)
+    }
+
+    /// `self * factor`, or an error on overflow.
+    pub fn checked_scale(self, factor: Rational) -> Result<Time, RationalError> {
+        self.0.checked_mul(factor).map(Time)
+    }
+
+    /// `self + rhs`, or an error on overflow. `+` panics instead.
+    pub fn checked_add(self, rhs: Time) -> Result<Time, RationalError> {
+        self.0.checked_add(rhs.0).map(Time)
+    }
+
+    /// `self - rhs`, or an error on overflow. `-` panics instead.
+    pub fn checked_sub(self, rhs: Time) -> Result<Time, RationalError> {
+        self.0.checked_sub(rhs.0).map(Time)
     }
 
     pub fn is_negative(self) -> bool {
@@ -138,7 +178,7 @@ impl fmt::Debug for Time {
 pub struct TimeBase(Rational);
 
 impl TimeBase {
-    /// Panics unless `num` and `den` are positive.
+    /// Panics unless `num / den` is positive.
     #[track_caller]
     pub fn new(num: i64, den: i64) -> TimeBase {
         TimeBase::try_from(Rational::new(num, den)).expect("time base must be positive")
@@ -183,7 +223,7 @@ impl FrameRate {
     pub const FPS_30: FrameRate = FrameRate(Rational::from_int(30));
     pub const FPS_60: FrameRate = FrameRate(Rational::from_int(60));
 
-    /// Panics unless `num` and `den` are positive.
+    /// Panics unless `num / den` is positive.
     #[track_caller]
     pub fn new(num: i64, den: i64) -> FrameRate {
         FrameRate::try_from(Rational::new(num, den)).expect("frame rate must be positive")
@@ -198,15 +238,27 @@ impl FrameRate {
         Time(self.0.recip().expect("frame rate is positive"))
     }
 
-    /// Start time of frame `index`.
+    /// Start time of frame `index`. Panics only if that time is not representable, which
+    /// takes an index far beyond any real timeline.
+    #[track_caller]
     pub fn time_of_frame(self, index: i64) -> Time {
-        Time(Rational::from_int(index) / self.0)
+        let r = self.0;
+        match Rational::from_i128(wide(index, r.den()), r.num().into()) {
+            Ok(t) => Time(t),
+            Err(e) => panic!("frame {index} at {r} fps: {e}"),
+        }
     }
 
     /// Index of the frame at `time`. [`Rounding::Down`] gives the frame whose interval
-    /// contains `time`.
+    /// contains `time`. Panics only if the index does not fit in an `i64`.
+    #[track_caller]
     pub fn frame_at(self, time: Time, rounding: Rounding) -> i64 {
-        rounding.apply(time.0 * self.0)
+        let (t, r) = (time.0, self.0);
+        rounding.apply(
+            wide(t.num(), r.num()),
+            wide(t.den(), r.den()),
+            "frame index",
+        )
     }
 
     /// The time base whose tick is one frame.
@@ -317,6 +369,64 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&FrameRate::new(30000, 1001)).unwrap(),
             "[30000,1001]"
+        );
+    }
+
+    #[test]
+    fn rounding_does_not_overflow_on_wide_intermediates() {
+        // Reduced, these ratios need more than 64 bits on both sides, but the rounded
+        // results are small.
+        let m = i64::MAX;
+        let t = Time::from_seconds(Rational::new(m, m - 1));
+        let base = TimeBase::try_from(Rational::new(m - 2, m - 3)).unwrap();
+        assert_eq!(t.to_ticks(base, Rounding::Down), 0);
+        assert_eq!(t.to_ticks(base, Rounding::Up), 1);
+        assert_eq!(t.to_ticks(base, Rounding::Nearest), 1);
+        let ntsc = FrameRate::new(24000, 1001);
+        assert_eq!(ntsc.frame_at(t, Rounding::Down), 23);
+        assert_eq!(ntsc.frame_at(t, Rounding::Nearest), 24);
+        assert_eq!(ntsc.frame_at(-t, Rounding::Down), -24);
+        // Results that cannot fit still panic, with a message.
+        let huge = Time::from_secs_int(m / 2);
+        assert!(std::panic::catch_unwind(|| ntsc.frame_at(huge, Rounding::Down)).is_err());
+    }
+
+    #[test]
+    fn ticks_from_files_are_checked() {
+        let tb = TimeBase::new(1, 480);
+        // FFmpeg's "no timestamp" value is i64::MIN; it is still a representable time here.
+        let min = Time::from_ticks(i64::MIN, tb);
+        assert_eq!(min.seconds(), Rational::new(-(1 << 58), 15));
+        assert_eq!(min.to_ticks(tb, Rounding::Down), i64::MIN);
+        let ntsc = TimeBase::new(1001, 24000);
+        assert_eq!(
+            Time::checked_from_ticks(i64::MAX, ntsc),
+            Err(RationalError::Overflow)
+        );
+        assert_eq!(
+            Time::checked_from_ticks(48, ntsc),
+            Ok(Time::from_seconds(Rational::new(1001, 500)))
+        );
+    }
+
+    #[test]
+    fn checked_time_arithmetic() {
+        let big = Time::from_secs_int(i64::MAX);
+        let one = Time::from_secs_int(1);
+        assert_eq!(big.checked_add(one), Err(RationalError::Overflow));
+        assert_eq!((-big).checked_sub(one), Err(RationalError::Overflow));
+        assert_eq!(big.checked_sub(one), Ok(Time::from_secs_int(i64::MAX - 1)));
+        assert_eq!(
+            big.checked_scale(Rational::from_int(2)),
+            Err(RationalError::Overflow)
+        );
+        assert_eq!(
+            one.checked_scale(Rational::new(2, 5)),
+            Ok(Time::from_seconds(Rational::new(2, 5)))
+        );
+        assert_eq!(
+            FrameRate::FPS_24.time_of_frame(-48),
+            Time::from_secs_int(-2)
         );
     }
 }

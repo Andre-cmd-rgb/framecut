@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 /// A reduced fraction `num / den` with `den > 0`.
 ///
+/// The numerator is never `i64::MIN`, so negation and `abs` never overflow.
+///
 /// Serialized as a two-element array `[num, den]`, which keeps saved projects readable.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "[i64; 2]", into = "[i64; 2]")]
@@ -65,11 +67,15 @@ impl Rational {
         Rational::from_i128(num as i128, den as i128)
     }
 
+    /// The integer `n`. Panics for `i64::MIN`, which has no positive counterpart.
+    #[track_caller]
     pub const fn from_int(n: i64) -> Rational {
+        assert!(n != i64::MIN, "i64::MIN is not a valid rational");
         Rational { num: n, den: 1 }
     }
 
-    fn from_i128(num: i128, den: i128) -> Result<Rational, RationalError> {
+    /// The reduced fraction `num / den`, from wide intermediate values.
+    pub(crate) fn from_i128(num: i128, den: i128) -> Result<Rational, RationalError> {
         if den == 0 {
             return Err(RationalError::ZeroDenominator);
         }
@@ -81,7 +87,7 @@ impl Rational {
         let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()).max(1) as i128;
         let (num, den) = (num / g, den / g);
         match (i64::try_from(num), i64::try_from(den)) {
-            (Ok(num), Ok(den)) => Ok(Rational { num, den }),
+            (Ok(num), Ok(den)) if num != i64::MIN => Ok(Rational { num, den }),
             _ => Err(RationalError::Overflow),
         }
     }
@@ -126,24 +132,22 @@ impl Rational {
         self.num as f64 / self.den as f64
     }
 
+    // The three roundings always fit in i64: with `den >= 1` the result is within one of a
+    // value no larger in magnitude than `num`, and `num` is never `i64::MIN`.
+
     /// Largest integer `<= self`.
     pub fn floor(self) -> i64 {
-        self.num.div_euclid(self.den)
+        floor_div(self.num.into(), self.den.into()) as i64
     }
 
     /// Smallest integer `>= self`.
     pub fn ceil(self) -> i64 {
-        -((-self.num).div_euclid(self.den))
+        ceil_div(self.num.into(), self.den.into()) as i64
     }
 
     /// Nearest integer, halves away from zero.
     pub fn round(self) -> i64 {
-        let half = Rational { num: 1, den: 2 };
-        if self.num >= 0 {
-            (self + half).floor()
-        } else {
-            -((-self) + half).floor()
-        }
+        round_div(self.num.into(), self.den.into()) as i64
     }
 
     pub fn checked_add(self, rhs: Rational) -> Result<Rational, RationalError> {
@@ -154,7 +158,10 @@ impl Rational {
     }
 
     pub fn checked_sub(self, rhs: Rational) -> Result<Rational, RationalError> {
-        self.checked_add(-rhs)
+        Rational::from_i128(
+            self.num as i128 * rhs.den as i128 - rhs.num as i128 * self.den as i128,
+            self.den as i128 * rhs.den as i128,
+        )
     }
 
     pub fn checked_mul(self, rhs: Rational) -> Result<Rational, RationalError> {
@@ -178,6 +185,28 @@ impl Rational {
     pub fn max(self, other: Rational) -> Rational {
         if self >= other { self } else { other }
     }
+}
+
+/// `num / den` rounded towards negative infinity. `den` must be positive.
+pub(crate) fn floor_div(num: i128, den: i128) -> i128 {
+    num.div_euclid(den)
+}
+
+/// `num / den` rounded towards positive infinity. `den` must be positive.
+pub(crate) fn ceil_div(num: i128, den: i128) -> i128 {
+    -((-num).div_euclid(den))
+}
+
+/// `num / den` rounded to the nearest integer, halves away from zero. `den` must be positive.
+/// Compares the remainder with the rest of the divisor, so nothing is doubled and overflows.
+pub(crate) fn round_div(num: i128, den: i128) -> i128 {
+    let (q, r) = (num.div_euclid(den), num.rem_euclid(den));
+    let up = match r.cmp(&(den - r)) {
+        Ordering::Greater => true,
+        Ordering::Equal => num >= 0,
+        Ordering::Less => false,
+    };
+    q + i128::from(up)
 }
 
 impl Default for Rational {
@@ -338,6 +367,55 @@ mod tests {
         assert_eq!(
             big.checked_mul(Rational::from_int(2)),
             Err(RationalError::Overflow)
+        );
+    }
+
+    #[test]
+    fn i64_min_is_never_a_numerator() {
+        // It has no positive counterpart, so negation and `abs` would overflow.
+        assert_eq!(Rational::try_new(i64::MIN, 1), Err(RationalError::Overflow));
+        assert_eq!(
+            Rational::try_new(i64::MIN, 2),
+            Ok(Rational::new(-(1 << 62), 1))
+        );
+        assert!(serde_json::from_str::<Rational>("[-9223372036854775808,1]").is_err());
+        let low = Rational::new(i64::MIN + 1, 1);
+        assert_eq!(low.checked_sub(Rational::ONE), Err(RationalError::Overflow));
+        assert_eq!(-low, Rational::new(i64::MAX, 1));
+        assert_eq!(low.abs(), Rational::new(i64::MAX, 1));
+        // Subtraction does not negate first.
+        assert_eq!(
+            Rational::new(-1, 1).checked_sub(low),
+            Ok(Rational::new(i64::MAX - 1, 1))
+        );
+        let min = std::hint::black_box(i64::MIN);
+        assert!(std::panic::catch_unwind(|| Rational::from_int(min)).is_err());
+    }
+
+    #[test]
+    fn rounding_extremes_do_not_overflow() {
+        let max = Rational::new(i64::MAX, 1);
+        assert_eq!(
+            (max.floor(), max.ceil(), max.round()),
+            (i64::MAX, i64::MAX, i64::MAX)
+        );
+        let min = -max;
+        assert_eq!(
+            (min.floor(), min.ceil(), min.round()),
+            (-i64::MAX, -i64::MAX, -i64::MAX)
+        );
+        // i64::MAX / 2 is 2^62 - 1/2: exactly a half.
+        let half = Rational::new(i64::MAX, 2);
+        assert_eq!(
+            (half.floor(), half.ceil(), half.round()),
+            ((1 << 62) - 1, 1 << 62, 1 << 62)
+        );
+        assert_eq!((-half).round(), -(1 << 62));
+        let tiny = Rational::new(1, i64::MAX);
+        assert_eq!((tiny.floor(), tiny.ceil(), tiny.round()), (0, 1, 0));
+        assert_eq!(
+            ((-tiny).floor(), (-tiny).ceil(), (-tiny).round()),
+            (-1, 0, 0)
         );
     }
 

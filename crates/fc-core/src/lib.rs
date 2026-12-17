@@ -8,5 +8,5 @@ pub mod rational;
 pub mod time;
 
 pub use id::{ClipId, IdAllocator, MediaId, TrackId};
-pub use rational::Rational;
+pub use rational::{Rational, RationalError};
 pub use time::{FrameRate, Rounding, Time, TimeBase};
