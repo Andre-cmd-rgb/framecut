@@ -9,18 +9,26 @@ pub mod viewer_panel;
 
 use gpui::{
     Action, AnyElement, AnyView, App, Context, CursorStyle, Div, ElementId, ExternalPaths,
-    FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, SharedString, Stateful, Styled, Svg, Window, div, prelude::*, px, svg,
 };
 
 use crate::commands::{self, command_for};
+use crate::icons::Icon;
 use crate::settings::Layout;
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
 
-pub const TOP_BAR: f32 = 44.0;
+pub const TOP_BAR: f32 = 40.0;
 pub const STATUS_BAR: f32 = 26.0;
 pub const HEADER: f32 = 32.0;
+/// The Deliver panel holds presets and file details, so it is wider than the inspector.
+const DELIVER_PANEL_MIN: f32 = 380.0;
+
+/// Type scale: body text, secondary text, and small labels (timecode on rulers, badges).
+pub const TEXT: f32 = 13.0;
+pub const TEXT_SMALL: f32 = 12.0;
+pub const TEXT_XS: f32 = 11.0;
 
 /// A tooltip: a label and, when there is one, the shortcut.
 pub struct TooltipView {
@@ -42,13 +50,91 @@ impl Render for TooltipView {
             .border_color(theme.border)
             .rounded(px(4.))
             .shadow_md()
-            .text_size(px(12.))
+            .text_size(px(TEXT_SMALL))
             .text_color(theme.text)
             .child(self.text.clone())
-            .when_some(self.keys.clone(), |d, k| {
-                d.child(div().text_color(theme.text_dim).child(k))
-            })
+            .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)))
     }
+}
+
+/// An icon drawn in `color`.
+pub fn icon(icon: Icon, size: f32, color: Hsla) -> Svg {
+    svg()
+        .path(icon.path())
+        .flex_none()
+        .size(px(size))
+        .text_color(color)
+}
+
+/// A shortcut in a small key cap: `Ctrl+Shift+P`.
+pub fn keycap(keys: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .px(px(4.))
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.key_bg)
+        .text_size(px(TEXT_XS))
+        .text_color(theme.text_muted)
+        .whitespace_nowrap()
+        .child(keys.into())
+}
+
+/// A thin vertical line between groups of buttons.
+pub fn separator(theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(1.))
+        .h(px(16.))
+        .mx_1()
+        .bg(theme.border)
+}
+
+/// A square, flat button with an icon. The icon brightens on hover.
+pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, theme: &Theme) -> Stateful<Div> {
+    let (hover, bright) = (theme.hover, theme.text);
+    div()
+        .id(id)
+        .group("icon-button")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(
+            icon(glyph, 15., theme.text_muted)
+                .group_hover("icon-button", move |s| s.text_color(bright)),
+        )
+}
+
+/// An icon button that stays lit while `on`.
+pub fn icon_toggle(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    on: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    if !on {
+        return icon_button(id, glyph, theme);
+    }
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .bg(theme.accent_soft)
+        .child(icon(glyph, 15., theme.accent_text))
 }
 
 pub fn tooltip(
@@ -79,26 +165,97 @@ pub fn command_tooltip(
     )
 }
 
-/// A compact, flat button with a text or glyph label.
-pub fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let hover = theme.hover;
+fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+    let (hover, bright) = (theme.hover, theme.text);
     div()
         .id(id)
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(24.))
-        .min_w(px(24.))
-        .px_1p5()
-        .rounded(px(3.))
+        .gap_1p5()
+        .h(px(26.))
+        .min_w(px(26.))
+        .px_2()
+        .rounded(px(4.))
+        .text_size(px(TEXT_SMALL))
         .text_color(theme.text_muted)
+        .whitespace_nowrap()
         .cursor_pointer()
-        .hover(move |s| s.bg(hover))
+        .hover(move |s| s.bg(hover).text_color(bright))
+}
+
+/// A compact, flat button with a text or glyph label.
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    button_base(id, theme).child(label.into())
+}
+
+/// A text button with a leading icon.
+pub fn labeled_button(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let bright = theme.text;
+    button_base(id, theme)
+        .group("labeled-button")
+        .pl(px(6.))
+        .child(
+            icon(glyph, 14., theme.text_muted)
+                .group_hover("labeled-button", move |s| s.text_color(bright)),
+        )
+        .child(label.into())
+}
+
+/// A labeled button drawn in the accent: a lit toggle (with `lit`) or a panel's main action.
+pub fn accent_button(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    label: impl Into<SharedString>,
+    lit: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let accent = theme.accent_text;
+    button_base(id, theme)
+        .pl(px(6.))
+        .text_color(accent)
+        .hover(move |s| s.text_color(accent))
+        .when(lit, |d| d.bg(theme.accent_soft))
+        .child(icon(glyph, 14., accent))
+        .child(label.into())
+}
+
+/// The one strong button of a panel: accent fill.
+pub fn primary_button(
+    id: impl Into<ElementId>,
+    glyph: Option<Icon>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let accent = theme.accent;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .h(px(28.))
+        .px_3()
+        .rounded(px(4.))
+        .bg(accent)
+        .text_color(theme.on_accent)
+        .text_size(px(TEXT_SMALL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(accent.opacity(0.88)))
+        .when_some(glyph, |d, g| d.child(icon(g, 14., theme.on_accent)))
         .child(label.into())
 }
 
@@ -111,10 +268,57 @@ pub fn toggle(
 ) -> Stateful<Div> {
     let b = button(id, label, theme);
     if on {
-        b.text_color(theme.accent).bg(theme.accent_soft)
+        let accent = theme.accent_text;
+        b.text_color(accent)
+            .bg(theme.accent_soft)
+            .hover(move |s| s.text_color(accent))
     } else {
         b
     }
+}
+
+/// Mutually exclusive choices drawn as one control: `[ Source | Timeline ]`.
+pub fn segmented(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(5.))
+        .bg(theme.sunken)
+        .border_1()
+        .border_color(theme.border_soft)
+}
+
+/// One choice of a [`segmented`] control.
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (hover, bright) = (theme.hover, theme.text);
+    div()
+        .id(id)
+        .h(px(20.))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .text_size(px(TEXT_SMALL))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .map(|d| {
+            if active {
+                d.bg(theme.active).text_color(theme.text)
+            } else {
+                d.text_color(theme.text_muted)
+                    .hover(move |s| s.bg(hover).text_color(bright))
+            }
+        })
+        .child(label.into())
 }
 
 pub fn panel_header(theme: &Theme) -> Div {
@@ -124,17 +328,59 @@ pub fn panel_header(theme: &Theme) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .px_3()
+        .pl_3()
+        .pr_1p5()
         .bg(theme.bar)
         .border_b_1()
         .border_color(theme.border)
+        .text_size(px(TEXT_SMALL))
 }
 
 pub fn header_title(text: impl Into<SharedString>) -> Div {
     div()
+        .flex_none()
+        .text_size(px(TEXT))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .child(text.into())
+}
+
+/// Secondary text in a header, cut with an ellipsis when space runs out.
+pub fn header_note(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .text_size(px(TEXT_SMALL))
+        .text_color(theme.text_dim)
+        .child(text.into())
+}
+
+/// The name that fits `width` pixels of text whose glyphs average `char_w`: the whole name,
+/// or for camera names such as `A001_06150832_C075` the parts that tell clips apart
+/// (`A001…C075`, then `C075`). Other names come back whole for the label to cut with an
+/// ellipsis. `None` when there is no room for text at all.
+pub fn fit_name(name: &str, width: f64, char_w: f64) -> Option<String> {
+    let fits = |s: &str| s.chars().count() as f64 * char_w <= width;
+    if width < 2.0 * char_w {
+        return None;
+    }
+    if fits(name) {
+        return Some(name.to_string());
+    }
+    if let (Some((first, _)), Some((_, last))) = (name.split_once('_'), name.rsplit_once('_'))
+        && !last.is_empty()
+    {
+        let short = format!("{first}\u{2026}{last}");
+        if fits(&short) {
+            return Some(short);
+        }
+        if fits(last) {
+            return Some(last.to_string());
+        }
+    }
+    Some(name.to_string())
 }
 
 impl Workspace {
@@ -158,7 +404,11 @@ impl Workspace {
                     let start_value = match kind {
                         DividerKind::Media => this.layout.media_width,
                         DividerKind::Inspector => this.layout.inspector_width,
-                        DividerKind::Timeline => this.layout.timeline_height,
+                        // From the height on screen, which the tracks may hold below the
+                        // height the user chose.
+                        DividerKind::Timeline => {
+                            this.timeline_shown_height(this.layout.timeline_height)
+                        }
                     };
                     this.divider_drag = Some(DividerDrag {
                         kind,
@@ -253,19 +503,22 @@ impl Workspace {
         let mac = self.is_mac(cx);
         let tabs = Page::ALL.iter().enumerate().map(|(i, &page)| {
             let active = self.page == page;
-            let tip = match page {
-                Page::Media => command_for::<commands::ShowMediaPage>(),
-                Page::Edit => command_for::<commands::ShowEditPage>(),
-                Page::Color => command_for::<commands::ShowColorPage>(),
-                Page::Deliver => command_for::<commands::ShowDeliverPage>(),
+            let (tip, glyph) = match page {
+                Page::Media => (command_for::<commands::ShowMediaPage>(), Icon::Folder),
+                Page::Edit => (command_for::<commands::ShowEditPage>(), Icon::Film),
+                Page::Color => (command_for::<commands::ShowColorPage>(), Icon::Palette),
+                Page::Deliver => (command_for::<commands::ShowDeliverPage>(), Icon::Export),
             };
-            let hover = theme.hover;
+            let (hover, bright) = (theme.hover, theme.text);
+            let color = if active { theme.text } else { theme.text_muted };
             div()
                 .id(("page", i))
+                .group("page-tab")
                 .h_full()
-                .px_4()
+                .px_3()
                 .flex()
                 .items_center()
+                .gap_1p5()
                 .cursor_pointer()
                 .border_b_2()
                 .border_color(if active {
@@ -273,9 +526,17 @@ impl Workspace {
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(if active { theme.text } else { theme.text_muted })
-                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .hover(move |s| s.bg(hover))
+                .text_color(color)
+                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .when(!active, |d| {
+                    d.hover(move |s| s.bg(hover).text_color(bright))
+                })
+                .child(
+                    icon(glyph, 14., if active { theme.accent_text } else { color })
+                        .when(!active, |s| {
+                            s.group_hover("page-tab", move |s| s.text_color(bright))
+                        }),
+                )
                 .child(page.label())
                 .tooltip(command_tooltip(tip, mac))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_page(page, window, cx)))
@@ -284,7 +545,6 @@ impl Workspace {
         let palette_keys = command_for::<commands::TogglePalette>()
             .and_then(|c| commands::shortcut(c, mac))
             .unwrap_or_default();
-        let accent = theme.accent;
         div()
             .h(px(TOP_BAR))
             .flex_none()
@@ -304,22 +564,42 @@ impl Workspace {
                     // The native title bar already names the app: only the breadcrumb here.
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
-                            .gap_1()
+                            .items_center()
+                            .gap_1p5()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(self.file.name().to_string())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(self.file.name().to_string()),
+                            )
+                            .child(div().text_color(theme.text_dim).child("/"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(theme.text_muted)
+                                    .child(seq_name),
+                            )
                             .when(self.file.is_dirty(), |d| {
                                 d.child(
                                     div()
                                         .id("unsaved")
-                                        .text_color(theme.text_dim)
-                                        .child("\u{25cf}")
-                                        .tooltip(tooltip("Unsaved changes", None)),
+                                        .flex_none()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.text_dim)
+                                        .tooltip(tooltip(
+                                            "Unsaved changes",
+                                            command_for::<commands::SaveProject>()
+                                                .and_then(|c| commands::shortcut(c, mac)),
+                                        )),
                                 )
-                            })
-                            .child(div().text_color(theme.text_dim).child("/"))
-                            .child(div().text_color(theme.text_muted).child(seq_name)),
+                            }),
                     ),
             )
             .child(div().h_full().flex().flex_none().children(tabs))
@@ -332,28 +612,15 @@ impl Workspace {
                     .gap_2()
                     .px_3()
                     .child(
-                        button("open-palette", "Commands", theme)
-                            .gap_2()
-                            .child(div().text_color(theme.text_dim).child(palette_keys))
+                        labeled_button("open-palette", Icon::Search, "Commands", theme)
+                            .child(keycap(palette_keys, theme))
                             .tooltip(action_tooltip::<commands::TogglePalette>(mac))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)),
                             ),
                     )
                     .child(
-                        div()
-                            .id("export")
-                            .h(px(28.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .rounded(px(3.))
-                            .bg(theme.accent)
-                            .text_color(theme.on_accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(accent.opacity(0.85)))
-                            .child("Export")
+                        primary_button("export", Some(Icon::Export), "Export", theme)
                             .tooltip(action_tooltip::<commands::ShowDeliverPage>(mac))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_page(Page::Deliver, window, cx)
@@ -365,57 +632,55 @@ impl Workspace {
     fn render_status_bar(
         &mut self,
         theme: &Theme,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let mac = self.is_mac(cx);
         let battery = self.power.kind == fc_power::ProfileKind::Battery;
-        let dot = if battery {
-            theme.accent
-        } else {
-            theme.clip_audio_wave
-        };
         let message = self.message.clone();
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
+        // A status item: icon and text, clickable when it has a handler.
+        let item = |id: &'static str, glyph: Icon, color: Hsla, text: SharedString| {
+            div()
+                .id(id)
+                .h_full()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1p5()
+                .px_1p5()
+                .whitespace_nowrap()
+                .child(icon(glyph, 13., color))
+                .child(text)
+        };
         div()
             .h(px(STATUS_BAR))
             .flex_none()
             .flex()
             .items_center()
-            .gap_4()
-            .px_3()
+            .gap_1()
+            .px_1p5()
             .bg(theme.bar)
             .border_t_1()
             .border_color(theme.border)
-            .text_size(px(12.))
+            .text_size(px(TEXT_SMALL))
             .text_color(theme.text_muted)
             .child(
-                div()
-                    .id("power-status")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().size(px(7.)).rounded_full().bg(dot))
-                    .child(self.power_label())
-                    .tooltip(tooltip(
-                        if battery {
-                            "Battery profile: proxies only, background work paused"
-                        } else {
-                            "Plugged-in profile: same work, higher ceilings"
-                        },
-                        None,
-                    )),
+                item(
+                    "power-status",
+                    if battery { Icon::Battery } else { Icon::Plug },
+                    if battery { theme.accent_text } else { theme.ok },
+                    self.power_label().into(),
+                )
+                .tooltip(tooltip(
+                    if battery {
+                        "Battery profile: proxies only, background work paused"
+                    } else {
+                        "Plugged-in profile: same work, higher ceilings"
+                    },
+                    None,
+                )),
             )
-            .child(
-                div()
-                    .id("quality-status")
-                    .cursor_pointer()
-                    .child(self.quality_label())
-                    .tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_preview_quality(window, cx)),
-                    ),
-            )
+            // The viewer's header shows and switches the preview quality.
             .when_some(self.decode_label(), |d, label| {
                 let gpu = self
                     .surface
@@ -424,7 +689,9 @@ impl Workspace {
                 d.child(
                     div()
                         .id("decode-status")
+                        .px_1p5()
                         .whitespace_nowrap()
+                        .text_color(theme.text_dim)
                         .child(label)
                         .tooltip(tooltip(
                             format!("The frame on screen: its source and how it was decoded{gpu}"),
@@ -436,47 +703,18 @@ impl Workspace {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .px_2()
                     .overflow_hidden()
+                    .text_ellipsis()
                     .whitespace_nowrap()
                     .when_some(message, |d, (text, error)| {
                         d.text_color(if error { theme.error } else { theme.text })
                             .child(text)
                     }),
             )
-            .child(
-                div()
-                    .id("snap-status")
-                    .cursor_pointer()
-                    .text_color(if self.tl.snapping {
-                        theme.text_muted
-                    } else {
-                        theme.text_dim
-                    })
-                    .child(if self.tl.snapping {
-                        "Snap on"
-                    } else {
-                        "Snap off"
-                    })
-                    .tooltip(action_tooltip::<commands::ToggleSnapping>(mac))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_snapping(window, cx))),
-            )
-            .child(
-                div()
-                    .id("link-status")
-                    .cursor_pointer()
-                    .text_color(if self.tl.linked {
-                        theme.text_muted
-                    } else {
-                        theme.text_dim
-                    })
-                    .child(if self.tl.linked { "Linked" } else { "Unlinked" })
-                    .tooltip(action_tooltip::<commands::ToggleLinkedSelection>(mac))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_linked_selection(window, cx)),
-                    ),
-            )
-            .child(rate)
-            .child(khz)
+            // Snapping and linked selection are switched in the timeline's header.
+            .child(div().px_1p5().whitespace_nowrap().child(rate))
+            .child(div().px_1p5().whitespace_nowrap().child(khz))
     }
 
     fn render_body(
@@ -487,28 +725,33 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.page {
-            Page::Media => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(self.render_media_browser(true, theme, cx)),
-                )
-                .child(div().w(px(1.)).h_full().bg(theme.border))
-                .child(
-                    div()
-                        .w(gpui::relative(0.46))
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .child(self.render_viewer(theme, window, cx)),
-                )
-                .into_any_element(),
+            Page::Media => {
+                // The browser takes what the viewer leaves; the grid fills that width.
+                const VIEWER_SHARE: f32 = 0.46;
+                let browser_w = f32::from(window.viewport_size().width) * (1.0 - VIEWER_SHARE);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_media_browser(true, browser_w - 1.0, theme, cx)),
+                    )
+                    .child(div().w(px(1.)).h_full().bg(theme.border))
+                    .child(
+                        div()
+                            .w(gpui::relative(VIEWER_SHARE))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_viewer(theme, window, cx)),
+                    )
+                    .into_any_element()
+            }
             Page::Edit | Page::Color | Page::Deliver => {
                 let page = self.page;
                 let mut top = div().flex_1().min_h_0().flex();
@@ -520,7 +763,12 @@ impl Workspace {
                                 .flex_none()
                                 .flex()
                                 .flex_col()
-                                .child(self.render_media_browser(false, theme, cx)),
+                                .child(self.render_media_browser(
+                                    false,
+                                    layout.media_width,
+                                    theme,
+                                    cx,
+                                )),
                         )
                         .child(self.divider(DividerKind::Media, theme, cx));
                 }
@@ -537,7 +785,7 @@ impl Workspace {
                         .child(self.divider(DividerKind::Inspector, theme, cx))
                         .child(
                             div()
-                                .w(px(layout.inspector_width.max(320.)))
+                                .w(px(layout.inspector_width.max(DELIVER_PANEL_MIN)))
                                 .flex_none()
                                 .flex()
                                 .flex_col()
@@ -555,6 +803,8 @@ impl Workspace {
                                 .child(self.render_inspector(theme, cx)),
                         );
                 }
+                // Never taller than its tracks need: the viewer keeps the rest.
+                let timeline_h = self.timeline_shown_height(layout.timeline_height);
                 div()
                     .flex_1()
                     .min_h_0()
@@ -564,11 +814,11 @@ impl Workspace {
                     .child(self.divider(DividerKind::Timeline, theme, cx))
                     .child(
                         div()
-                            .h(px(layout.timeline_height))
+                            .h(px(timeline_h))
                             .flex_none()
                             .flex()
                             .flex_col()
-                            .child(self.render_timeline(theme, window, cx)),
+                            .child(self.render_timeline(theme, timeline_h, window, cx)),
                     )
                     .into_any_element()
             }
@@ -644,7 +894,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(theme.app_bg)
             .text_color(theme.text)
-            .text_size(px(13.))
+            .text_size(px(TEXT))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -655,5 +905,29 @@ impl Render for Workspace {
             .child(status)
             .children(palette);
         commands::on_actions(root, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_name;
+
+    #[test]
+    fn names_keep_what_tells_clips_apart() {
+        let w = 6.2;
+        assert_eq!(fit_name("Coast", 200.0, w).as_deref(), Some("Coast"));
+        let camera = "A001_06150832_C075";
+        assert_eq!(fit_name(camera, 400.0, w).as_deref(), Some(camera));
+        assert_eq!(
+            fit_name(camera, 70.0, w).as_deref(),
+            Some("A001\u{2026}C075")
+        );
+        assert_eq!(fit_name(camera, 30.0, w).as_deref(), Some("C075"));
+        assert_eq!(fit_name(camera, 10.0, w), None);
+        // Names without parts are cut at the end by the label.
+        assert_eq!(
+            fit_name("Long sunset", 20.0, w).as_deref(),
+            Some("Long sunset")
+        );
     }
 }

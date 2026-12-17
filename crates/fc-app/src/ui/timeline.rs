@@ -5,26 +5,39 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fc_core::{ClipId, Rounding, Time, TrackId};
 use fc_timeline::{Edge, Edit, TrackFlags, TrackKind};
 use gpui::{
-    Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Styled,
-    TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
+    Bounds, Context, CursorStyle, FontWeight, Hsla, ImageSource, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderImage, ScrollDelta,
+    ScrollEvent, Styled, TextAlign, TextRun, Window, canvas, div, fill, img, point, prelude::*, px,
+    size,
 };
 
 use crate::commands;
+use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
-use crate::ui::{action_tooltip, button, header_title, panel_header, toggle};
+use crate::ui::{
+    HEADER, TEXT_SMALL, TEXT_XS, action_tooltip, fit_name, header_note, header_title, icon_button,
+    icon_toggle, keycap, panel_header, separator, tooltip,
+};
 use crate::workspace::{ViewerMode, Workspace};
 
 pub const RULER_H: f32 = 26.0;
-pub const VIDEO_ROW: f32 = 48.0;
-pub const AUDIO_ROW: f32 = 38.0;
-pub const HEADER_W: f32 = 156.0;
+/// Track heights when the panel is small. Tracks grow together to fill a taller panel, up to
+/// `ROW_FILL_MAX` times these; the panel is never taller than that.
+pub const VIDEO_ROW: f32 = 44.0;
+pub const AUDIO_ROW: f32 = 34.0;
+const ROW_FILL_MAX: f32 = 1.8;
+pub const HEADER_W: f32 = 116.0;
+/// Clip label strip.
+const LABEL_H: f32 = 16.0;
+/// Average glyph width of the clip label font, for choosing a label that fits.
+const LABEL_CHAR_W: f64 = 6.2;
 const EDGE_GRAB: f32 = 6.0;
 /// Snap distance in pixels.
 const SNAP_PX: f64 = 8.0;
@@ -67,16 +80,48 @@ impl Workspace {
     /// Tracks top to bottom: highest video track first, then A1, A2...
     fn rows(&self) -> Vec<(TrackId, TrackKind, f32)> {
         let seq = self.sequence();
+        let fill = self.tl.row_fill;
         let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
         video
             .into_iter()
             .rev()
-            .map(|t| (t.id(), t.kind(), VIDEO_ROW))
+            .map(|t| (t.id(), t.kind(), (VIDEO_ROW * fill).floor()))
             .chain(
                 seq.tracks_of(TrackKind::Audio)
-                    .map(|t| (t.id(), t.kind(), AUDIO_ROW)),
+                    .map(|t| (t.id(), t.kind(), (AUDIO_ROW * fill).floor())),
             )
             .collect()
+    }
+
+    /// Height of all tracks at their base size.
+    fn base_rows_height(&self) -> f32 {
+        let seq = self.sequence();
+        seq.tracks_of(TrackKind::Video).count() as f32 * VIDEO_ROW
+            + seq.tracks_of(TrackKind::Audio).count() as f32 * AUDIO_ROW
+    }
+
+    /// How much taller than their base height tracks are drawn so they fill `lanes_h`.
+    fn row_fill_for(&self, lanes_h: f32) -> f32 {
+        let base = self.base_rows_height();
+        if base <= 0.0 {
+            return 1.0;
+        }
+        // Rows are rounded down to whole pixels, so they never overflow.
+        (lanes_h / base).clamp(1.0, ROW_FILL_MAX)
+    }
+
+    /// The tallest the timeline panel gets: its tracks at their largest. A taller panel would
+    /// only show empty lanes, so the viewer keeps that room.
+    pub fn timeline_max_height(&self) -> f32 {
+        HEADER + RULER_H + 2.0 + (self.base_rows_height() * ROW_FILL_MAX).ceil()
+    }
+
+    /// The timeline's height on screen when the user chose `wanted`: never taller than its
+    /// tracks need.
+    pub fn timeline_shown_height(&self, wanted: f32) -> f32 {
+        wanted
+            .min(self.timeline_max_height())
+            .max(crate::settings::MIN_TIMELINE)
     }
 
     fn row_at_y(&self, y: Pixels) -> Option<(TrackId, TrackKind)> {
@@ -439,88 +484,82 @@ impl Workspace {
             .map(|t| t.flags())
             .unwrap_or_default();
         let label = self.track_label(track);
-        let name = match kind {
-            TrackKind::Video => "Video",
-            TrackKind::Audio => "Audio",
-        };
         let flag_button = move |id: &'static str,
-                                text: &'static str,
+                                glyph: Icon,
                                 on: bool,
                                 tip: &'static str,
                                 set: fn(&mut TrackFlags),
                                 theme: &Theme,
                                 cx: &mut Context<Self>| {
-            toggle((id, track.0), text, on, theme)
-                .h(px(20.))
-                .min_w(px(20.))
-                .text_size(px(11.))
-                .tooltip(crate::ui::tooltip(tip, None))
+            icon_toggle((id, track.0), glyph, on, theme)
+                .size(px(22.))
+                .tooltip(tooltip(tip, None))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut f = flags;
                     set(&mut f);
                     this.set_track_flags(track, f, cx);
                 }))
         };
-        let mute_tip = match kind {
-            TrackKind::Video => "Hide track",
-            TrackKind::Audio => "Mute track",
+        let (mute_glyph, mute_tip) = match (kind, flags.muted) {
+            (TrackKind::Video, false) => (Icon::Eye, "Hide track"),
+            (TrackKind::Video, true) => (Icon::EyeOff, "Show track"),
+            (TrackKind::Audio, false) => (Icon::Speaker, "Mute track"),
+            (TrackKind::Audio, true) => (Icon::SpeakerOff, "Unmute track"),
         };
+        // Solo is an audio habit; a video track shows it only while it is on, to turn it off.
+        let solo = kind == TrackKind::Audio || flags.solo;
         div()
             .h(px(height))
             .flex_none()
             .flex()
             .items_center()
-            .gap_1()
-            .pl_2()
+            .gap(px(1.))
+            .pl_3()
             .pr_1()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.border_soft)
             .bg(theme.panel)
             .child(
                 div()
-                    .w(px(24.))
+                    .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_SMALL))
                     .text_color(theme.text_muted)
                     .child(label),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(theme.text_dim)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(name),
-            )
             .child(flag_button(
                 "lock",
-                "L",
+                Icon::Lock,
                 flags.locked,
-                "Lock track",
+                if flags.locked {
+                    "Unlock track"
+                } else {
+                    "Lock track"
+                },
                 |f| f.locked = !f.locked,
                 theme,
                 cx,
             ))
             .child(flag_button(
                 "mute",
-                "M",
+                mute_glyph,
                 flags.muted,
                 mute_tip,
                 |f| f.muted = !f.muted,
                 theme,
                 cx,
             ))
-            .child(flag_button(
-                "solo",
-                "S",
-                flags.solo,
-                "Solo track",
-                |f| f.solo = !f.solo,
-                theme,
-                cx,
-            ))
+            .when(solo, |d| {
+                d.child(flag_button(
+                    "solo",
+                    Icon::Headphones,
+                    flags.solo,
+                    "Solo track",
+                    |f| f.solo = !f.solo,
+                    theme,
+                    cx,
+                ))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -531,6 +570,7 @@ impl Workspace {
         kind: TrackKind,
         row_h: f32,
         width: f64,
+        thumb: Option<Arc<RenderImage>>,
         ghost_origin: bool,
         dimmed: bool,
         locked: bool,
@@ -543,59 +583,80 @@ impl Workspace {
         if x + w < -2.0 || x > width + 2.0 {
             return None;
         }
-        let left = x.max(-4.0);
-        let right = (x + w).min(width + 4.0);
+        let left = x.max(-4.0).round();
+        // One pixel of lane shows between clips that touch, so every cut is visible.
+        let right = (x + w).min(width + 4.0).round() - 1.0;
+        let clip_w = (right - left).max(1.0) as f32;
+        let clip_h = row_h - 6.0;
         let selected = self.selection.contains(&clip);
-        let color = match kind {
-            TrackKind::Video => theme.clip_video,
-            TrackKind::Audio => theme.clip_audio,
+        let color = match (kind, selected) {
+            (TrackKind::Video, false) => theme.clip_video,
+            (TrackKind::Video, true) => theme.clip_video_selected,
+            (TrackKind::Audio, false) => theme.clip_audio,
+            (TrackKind::Audio, true) => theme.clip_audio_selected,
         };
         let name = self
             .sequence()
             .clip(clip)
             .map(|c| self.clip_name(c))
             .unwrap_or_default();
-        let label_w = (right - left - 8.0).max(0.0);
-        let rate = self.rate();
-        let show_tc = kind == TrackKind::Video && label_w > 150.0;
-        let tc = show_tc.then(|| timecode(placement.duration, rate));
+        let label = fit_name(&name, f64::from(clip_w) - 10.0, LABEL_CHAR_W);
+        // The media's poster frame at the head of video clips that have room for it.
+        let thumb_h = clip_h - LABEL_H - 3.0;
+        let thumb_w = (thumb_h * 16.0 / 9.0).round();
+        let thumb = thumb
+            .filter(|_| kind == TrackKind::Video && thumb_h >= 26.0 && clip_w > thumb_w + 12.0);
         let mut el = div()
             .absolute()
             .left(px(left as f32))
-            .top(px(2.))
-            .h(px(row_h - 5.))
-            .w(px((right - left).max(1.0) as f32))
+            .top(px(3.))
+            .h(px(clip_h))
+            .w(px(clip_w))
             .bg(color)
             .border_1()
             .border_color(if selected { theme.accent } else { color })
-            .rounded(px(2.))
+            .when(!selected && !locked && !ghost_origin, |d| {
+                let outline = theme.clip_text.opacity(0.4);
+                d.hover(move |s| s.border_color(outline))
+            })
+            .rounded(px(3.))
             .overflow_hidden()
             .when(ghost_origin, |d| d.opacity(0.3))
-            .when(dimmed && !ghost_origin, |d| d.opacity(0.5))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .gap_2()
-                    .px_1p5()
-                    .pt(px(1.))
-                    .text_size(px(11.))
-                    .text_color(theme.clip_text)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .when(label_w > 12.0, |d| {
-                        d.child(
+            .when(dimmed && !ghost_origin, |d| d.opacity(0.45))
+            .when_some(label, |d, label| {
+                d.child(
+                    div()
+                        .h(px(LABEL_H))
+                        .px_1p5()
+                        .flex()
+                        .items_center()
+                        .text_size(px(TEXT_XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.clip_text)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(
                             div()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .child(name),
-                        )
-                    })
-                    .when_some(tc, |d, tc| {
-                        d.child(div().flex_none().font(mono_font()).opacity(0.7).child(tc))
-                    }),
-            );
+                                .child(label),
+                        ),
+                )
+            })
+            .when_some(thumb, |d, image| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(1.))
+                        .top(px(LABEL_H))
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
+                        .rounded(px(2.))
+                        .overflow_hidden()
+                        .child(img(ImageSource::Render(image)).size_full()),
+                )
+            });
         if kind == TrackKind::Audio && w > 24.0 {
             // A quiet center line until waveforms arrive from the audio crate.
             el = el.child(
@@ -603,9 +664,9 @@ impl Workspace {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px((row_h - 5.0) * 0.62))
+                    .top(px(LABEL_H + (clip_h - LABEL_H) * 0.5 - 1.0))
                     .h(px(1.))
-                    .bg(theme.clip_audio_wave.opacity(0.6)),
+                    .bg(theme.clip_audio_wave.opacity(0.55)),
             );
         }
         if !locked && !ghost_origin {
@@ -657,6 +718,7 @@ impl Workspace {
     pub fn render_timeline(
         &mut self,
         theme: &Theme,
+        height: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -668,16 +730,29 @@ impl Workspace {
             self.tl.scale.fit(d, width);
             self.tl.fitted = true;
         }
+        // Tracks grow to fill the panel, so a short sequence leaves no empty band below.
+        self.tl.row_fill = self.row_fill_for(height - HEADER - RULER_H - 1.0);
         let scale = self.tl.scale;
         let rate = self.rate();
         let rows = self.rows();
         let placements = self.drag_placements();
         let playhead_tc = timecode(self.playhead, rate);
-        let shots = self
-            .sequence()
+        let seq = self.sequence();
+        let clip_count: usize = seq.tracks().map(|t| t.clips().len()).sum();
+        let shots = seq
             .tracks_of(TrackKind::Video)
             .next()
             .map_or(0, |t| t.clips().len());
+        let seq_duration = seq.duration();
+        // Poster frames for the clips on screen, converted once and cached.
+        let media: Vec<_> = seq
+            .tracks_of(TrackKind::Video)
+            .flat_map(|t| t.clips().iter().map(|c| c.media))
+            .collect();
+        let thumbs: HashMap<_, _> = media
+            .into_iter()
+            .filter_map(|m| self.thumbnail_image(m).map(|i| (m, i)))
+            .collect();
 
         // Track headers.
         let headers = rows
@@ -713,6 +788,7 @@ impl Workspace {
                     kind,
                     h,
                     width,
+                    thumbs.get(&c.media).cloned(),
                     ghost_origin,
                     flags.muted,
                     flags.locked,
@@ -723,12 +799,17 @@ impl Workspace {
             // Previews of dragged clips that land on this track.
             for (&id, p) in &placements {
                 if p.track == track_id {
+                    let thumb = self
+                        .sequence()
+                        .clip(id)
+                        .and_then(|c| thumbs.get(&c.media).cloned());
                     clips.extend(self.render_clip(
                         id,
                         *p,
                         kind,
                         h,
                         width,
+                        thumb,
                         false,
                         flags.muted,
                         true,
@@ -743,7 +824,7 @@ impl Workspace {
                     .flex_none()
                     .relative()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border_soft)
                     .bg(theme.sunken)
                     .children(clips)
                     .when(flags.locked, |d| {
@@ -800,6 +881,38 @@ impl Workspace {
                 }),
             );
 
+        // An empty sequence says how to fill it.
+        let empty_hint = (clip_count == 0).then(|| {
+            let keys = |a: Option<&'static commands::Command>| {
+                a.and_then(|c| commands::shortcut(c, mac))
+                    .unwrap_or_default()
+            };
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .text_size(px(TEXT_SMALL))
+                .text_color(theme.text_dim)
+                .child("Select a clip in Media, mark")
+                .child(keycap(
+                    keys(commands::command_for::<commands::MarkIn>()),
+                    theme,
+                ))
+                .child(keycap(
+                    keys(commands::command_for::<commands::MarkOut>()),
+                    theme,
+                ))
+                .child("and press")
+                .child(keycap(
+                    keys(commands::command_for::<commands::AppendToTimeline>()),
+                    theme,
+                ))
+                .child("to append it here")
+        });
+
         let lanes_cell = Rc::clone(&self.tl.lanes);
         let lanes = div()
             .id("lanes")
@@ -815,6 +928,7 @@ impl Workspace {
                     .size_full(),
             )
             .children(lanes)
+            .children(empty_hint)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -838,7 +952,13 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(div().w(px(11.)).h(px(8.)).bg(theme.accent))
+                .child(
+                    div()
+                        .w(px(11.))
+                        .h(px(9.))
+                        .rounded_b(px(3.))
+                        .bg(theme.accent),
+                )
                 .child(div().w(px(1.)).flex_1().bg(theme.accent))
         });
 
@@ -867,79 +987,81 @@ impl Workspace {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .px_2()
+                    .px_3()
                     .bg(theme.bar)
                     .border_b_1()
                     .border_color(theme.border)
                     .font(mono_font())
-                    .text_size(px(12.))
-                    .text_color(theme.accent)
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(theme.accent_text)
                     .child(playhead_tc),
             )
             .children(headers);
 
-        let header = panel_header(theme)
-            .child(header_title("Timeline"))
-            .child(
-                div()
-                    .text_color(theme.text_dim)
-                    .child(SharedString::from(self.sequence().name().to_string())),
+        let summary = if clip_count == 0 {
+            "Empty".to_string()
+        } else {
+            format!(
+                "{shots} {} \u{00b7} {}",
+                if shots == 1 { "shot" } else { "shots" },
+                timecode(seq_duration, rate)
             )
-            .child(div().w(px(8.)))
+        };
+        let header = panel_header(theme)
+            .gap_1()
+            .child(header_title("Timeline"))
+            .child(div().w(px(6.)))
             .child(
-                button("tl-undo", "↶", theme)
+                icon_button("tl-undo", Icon::Undo, theme)
                     .tooltip(action_tooltip::<commands::Undo>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.undo(w, cx))),
             )
             .child(
-                button("tl-redo", "↷", theme)
+                icon_button("tl-redo", Icon::Redo, theme)
                     .tooltip(action_tooltip::<commands::Redo>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.redo(w, cx))),
             )
+            .child(separator(theme))
             .child(
-                button("tl-split", "Split", theme)
+                icon_button("tl-split", Icon::Split, theme)
                     .tooltip(action_tooltip::<commands::SplitAtPlayhead>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.split_at_playhead(w, cx))),
             )
             .child(
-                button("tl-delete", "Delete", theme)
+                icon_button("tl-delete", Icon::Trash, theme)
                     .tooltip(action_tooltip::<commands::DeleteSelection>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.delete_selection(w, cx))),
             )
             .child(
-                button("tl-ripple", "Ripple", theme)
+                icon_button("tl-ripple", Icon::Ripple, theme)
                     .tooltip(action_tooltip::<commands::RippleDelete>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.ripple_delete(w, cx))),
             )
+            .child(separator(theme))
             .child(
-                toggle("tl-snap", "Snap", self.tl.snapping, theme)
+                icon_toggle("tl-snap", Icon::Magnet, self.tl.snapping, theme)
                     .tooltip(action_tooltip::<commands::ToggleSnapping>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_snapping(w, cx))),
             )
             .child(
-                toggle("tl-link", "Link", self.tl.linked, theme)
+                icon_toggle("tl-link", Icon::Link, self.tl.linked, theme)
                     .tooltip(action_tooltip::<commands::ToggleLinkedSelection>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_linked_selection(w, cx))),
             )
             .child(div().flex_1())
+            .child(header_note(summary, theme).mr_2())
             .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme.text_dim)
-                    .child(format!("{shots} shots")),
-            )
-            .child(
-                button("tl-zoom-out", "−", theme)
+                icon_button("tl-zoom-out", Icon::ZoomOut, theme)
                     .tooltip(action_tooltip::<commands::ZoomOut>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.zoom_out(w, cx))),
             )
             .child(
-                button("tl-zoom-in", "+", theme)
+                icon_button("tl-zoom-in", Icon::ZoomIn, theme)
                     .tooltip(action_tooltip::<commands::ZoomIn>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.zoom_in(w, cx))),
             )
             .child(
-                button("tl-fit", "Fit", theme)
+                icon_button("tl-fit", Icon::Fit, theme)
                     .tooltip(action_tooltip::<commands::ZoomToFit>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.zoom_to_fit(w, cx))),
             );
@@ -978,10 +1100,10 @@ fn paint_ruler(
     let font = mono_font();
     let mut f = first.max(0);
     while f <= last {
-        let x = (f as f64 - scale.scroll_frames) * scale.px_per_frame;
+        let x = ((f as f64 - scale.scroll_frames) * scale.px_per_frame).round();
         if x >= -1.0 {
             let is_major = f % major == 0;
-            let h = if is_major { 9.0 } else { 4.0 };
+            let h = if is_major { 8.0 } else { 4.0 };
             let origin = point(bounds.origin.x + px(x as f32), bottom - px(h));
             window.paint_quad(fill(
                 Bounds {
@@ -991,7 +1113,7 @@ fn paint_ruler(
                 if is_major { label_color } else { minor_color },
             ));
             if is_major {
-                let text: SharedString = ruler_label(f, scale.rate).into();
+                let text: gpui::SharedString = ruler_label(f, scale.rate).into();
                 let run = TextRun {
                     len: text.len(),
                     font: font.clone(),
@@ -1004,7 +1126,7 @@ fn paint_ruler(
                 let _ = line.paint(
                     point(
                         bounds.origin.x + px(x as f32 + 4.0),
-                        bounds.origin.y + px(3.),
+                        bounds.origin.y + px(4.),
                     ),
                     px(12.),
                     TextAlign::Left,

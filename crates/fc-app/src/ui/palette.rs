@@ -1,12 +1,14 @@
 //! Command palette: type to filter every command, Enter to run, Esc to close.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Styled, Window, div, prelude::*, px,
+    AnyElement, Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Styled, Window, div, prelude::*, px,
 };
 
 use crate::commands::{self, COMMANDS, fuzzy_score};
+use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::{TEXT_XS, icon, keycap};
 use crate::workspace::Workspace;
 
 const MAX_ROWS: usize = 14;
@@ -103,28 +105,33 @@ impl Workspace {
                 let hover = theme.hover;
                 div()
                     .id(("palette-row", i))
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(28.))
-                    .px_3()
+                    .gap_3()
+                    .h(px(30.))
+                    .mx_1()
+                    .px_2p5()
+                    .rounded(px(4.))
                     .cursor_pointer()
-                    .when(active, |d| d.bg(theme.accent_soft))
-                    .hover(move |s| s.bg(hover))
+                    .map(|d| {
+                        if active {
+                            d.bg(theme.accent_soft)
+                        } else {
+                            d.hover(move |s| s.bg(hover))
+                        }
+                    })
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .text_color(if active { theme.text } else { theme.text_muted })
                             .child(cmd.label),
                     )
-                    .children(commands::shortcut(cmd, mac).map(|k| {
-                        div()
-                            .px_1()
-                            .rounded(px(2.))
-                            .bg(theme.sunken)
-                            .text_size(px(11.))
-                            .text_color(theme.text_dim)
-                            .child(k)
-                    }))
+                    .children(commands::shortcut(cmd, mac).map(|k| keycap(k, theme)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -135,41 +142,58 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         let empty = matches.is_empty();
+        let count = matches.len();
         let query = state.query.clone();
         let input = div()
-            .h(px(38.))
+            .h(px(42.))
             .flex()
             .items_center()
             .px_3()
-            .gap_1()
+            .gap_2()
             .border_b_1()
             .border_color(theme.border)
+            .child(icon(Icon::Search, 15., theme.text_dim))
             .child(
                 div()
-                    .text_color(theme.accent)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("›"),
+                    .flex()
+                    .items_center()
+                    .gap(px(1.))
+                    .child(if query.is_empty() {
+                        div()
+                            .text_color(theme.text_dim)
+                            .child("Type a command\u{2026}")
+                    } else {
+                        div().child(query)
+                    })
+                    // The caret sits after the text, where typing goes.
+                    .when(!state.query.is_empty(), |d| {
+                        d.child(div().w(px(1.)).h(px(16.)).bg(theme.accent))
+                    }),
             )
-            .child(if query.is_empty() {
-                div().text_color(theme.text_dim).child("Type a command…")
-            } else {
-                div().child(query)
-            })
-            .child(div().w(px(1.)).h(px(16.)).bg(theme.accent));
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(TEXT_XS))
+                    .text_color(theme.text_dim)
+                    .child(format!(
+                        "{count} {}",
+                        if count == 1 { "command" } else { "commands" }
+                    )),
+            );
         let palette = div()
             .id("palette")
             .key_context("Palette")
             .track_focus(&self.palette_focus)
             .on_key_down(cx.listener(Self::palette_key))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(px(560.))
+            .w(px(580.))
             .max_w_full()
             .flex()
             .flex_col()
             .bg(theme.panel)
             .border_1()
             .border_color(theme.border)
-            .rounded(px(6.))
+            .rounded(px(8.))
             .shadow_lg()
             .overflow_hidden()
             .child(input)
@@ -178,6 +202,7 @@ impl Workspace {
                     .py_1()
                     .flex()
                     .flex_col()
+                    .gap(px(1.))
                     .children(rows)
                     .when(empty, |d| {
                         d.child(
@@ -188,6 +213,27 @@ impl Workspace {
                                 .child("No matching command"),
                         )
                     }),
+            )
+            .child(
+                div()
+                    .h(px(28.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.bar)
+                    .text_size(px(TEXT_XS))
+                    .text_color(theme.text_dim)
+                    .child(keycap("\u{2191}\u{2193}", theme))
+                    .child("to move")
+                    .child(div().w(px(6.)))
+                    .child(keycap("Enter", theme))
+                    .child("to run")
+                    .child(div().w(px(6.)))
+                    .child(keycap("Esc", theme))
+                    .child("to close"),
             );
         Some(
             div()
@@ -197,8 +243,8 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(px(64.))
-                .bg(gpui::black().opacity(if theme.dark { 0.25 } else { 0.12 }))
+                .pt(px(72.))
+                .bg(gpui::black().opacity(if theme.dark { 0.3 } else { 0.14 }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {

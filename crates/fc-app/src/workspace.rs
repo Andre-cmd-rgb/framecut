@@ -133,6 +133,8 @@ pub struct TimelineUi {
     pub snapping: bool,
     pub linked: bool,
     pub fitted: bool,
+    /// How much taller than their base height tracks are drawn, to fill the panel.
+    pub row_fill: f32,
 }
 
 pub struct PaletteState {
@@ -369,6 +371,7 @@ impl Workspace {
                 snapping: true,
                 linked: true,
                 fitted: false,
+                row_fill: 1.0,
             },
             layout: init.settings.layout,
             divider_drag: None,

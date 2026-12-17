@@ -10,6 +10,7 @@ mod commands;
 mod demo;
 mod grade;
 mod grading;
+mod icons;
 mod library;
 mod media;
 mod platform;
@@ -75,48 +76,52 @@ fn main() {
     let power = power::watch(power_tx);
     let profile = power.policy.current();
 
-    gpui_platform::application().run(move |cx| {
-        cx.bind_keys(commands::key_bindings(cx));
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+    gpui_platform::application()
+        .with_assets(icons::Assets)
+        .run(move |cx| {
+            cx.bind_keys(commands::key_bindings(cx));
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
 
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Framecut".into()),
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Framecut".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(960.), px(600.))),
+                app_id: Some("framecut".into()),
                 ..Default::default()
-            }),
-            window_min_size: Some(size(px(960.), px(600.))),
-            app_id: Some("framecut".into()),
-            ..Default::default()
-        };
-        let opening = cx.open_window(options, move |window, cx| {
-            cx.set_global(Theme::for_appearance(window.appearance()));
-            let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
-                Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
-                Err(e) => {
-                    eprintln!("framecut: no native window handle ({e}); video surface disabled");
-                    Box::new(StubSurface)
+            };
+            let opening = cx.open_window(options, move |window, cx| {
+                cx.set_global(Theme::for_appearance(window.appearance()));
+                let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
+                    Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
+                    Err(e) => {
+                        eprintln!(
+                            "framecut: no native window handle ({e}); video surface disabled"
+                        );
+                        Box::new(StubSurface)
+                    }
+                };
+                let init = WorkspaceInit {
+                    settings,
+                    settings_path,
+                    surface,
+                    demo,
+                    open,
+                    power,
+                    power_changes,
+                    providers: media_providers(),
+                };
+                cx.new(|cx| Workspace::new(window, cx, init))
+            });
+            cx.spawn(async move |_| {
+                if let Err(e) = opening.await {
+                    eprintln!("framecut: cannot open the main window: {e:#}");
                 }
-            };
-            let init = WorkspaceInit {
-                settings,
-                settings_path,
-                surface,
-                demo,
-                open,
-                power,
-                power_changes,
-                providers: media_providers(),
-            };
-            cx.new(|cx| Workspace::new(window, cx, init))
+            })
+            .detach();
+            cx.activate(true);
         });
-        cx.spawn(async move |_| {
-            if let Err(e) = opening.await {
-                eprintln!("framecut: cannot open the main window: {e:#}");
-            }
-        })
-        .detach();
-        cx.activate(true);
-    });
 }

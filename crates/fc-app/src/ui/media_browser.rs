@@ -3,18 +3,29 @@
 
 use std::sync::Arc;
 
-use fc_core::MediaId;
+use fc_core::{MediaId, Time};
 use gpui::{
-    AnyElement, Context, FontWeight, ImageSource, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, RenderImage, Styled, canvas, div, img, prelude::*, px,
+    Context, Div, FontWeight, ImageSource, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    RenderImage, Styled, canvas, div, img, prelude::*, px,
 };
 
 use crate::commands;
-use crate::media::{Thumbnail, day_label, group_by_day};
+use crate::icons::Icon;
+use crate::media::{Marks, Thumbnail, day_label, group_by_day};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{out_timecode, short_duration, timecode};
-use crate::ui::{action_tooltip, button, header_title, panel_header};
+use crate::ui::{
+    TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, fit_name, header_note, header_title, icon, keycap,
+    labeled_button, panel_header, tooltip,
+};
 use crate::workspace::Workspace;
+
+/// Grid cells are at least this wide; the grid fills the panel with as many as fit.
+const GRID_MIN_CELL: f32 = 156.0;
+const GRID_GAP: f32 = 8.0;
+const GRID_PAD: f32 = 10.0;
+/// Average glyph width of captions, for choosing a name that fits.
+const NAME_CHAR_W: f64 = 6.7;
 
 /// Converts an RGBA8 thumbnail to the BGRA image GPUI draws.
 pub fn render_image(t: &Thumbnail) -> Option<Arc<RenderImage>> {
@@ -26,35 +37,86 @@ pub fn render_image(t: &Thumbnail) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
+/// Columns and cell width of the media grid in a panel `width` pixels wide.
+pub fn grid_columns(width: f32) -> (usize, f32) {
+    let inner = (width - 2.0 * GRID_PAD).max(GRID_MIN_CELL);
+    let cols = (((inner + GRID_GAP) / (GRID_MIN_CELL + GRID_GAP)).floor() as usize).max(1);
+    let cell = ((inner - GRID_GAP * (cols - 1) as f32) / cols as f32).floor();
+    (cols, cell)
+}
+
+/// A thin bar showing the marked part of a clip, or nothing when it has no marks.
+fn marks_bar(marks: Marks, duration: Option<Time>, theme: &Theme) -> Option<Div> {
+    let duration = duration.filter(|d| *d > Time::ZERO)?;
+    if marks.mark_in.is_none() && marks.mark_out.is_none() {
+        return None;
+    }
+    let fraction = |t: Time| (t.seconds() / duration.seconds()).to_f64().clamp(0.0, 1.0) as f32;
+    let a = marks.mark_in.map_or(0.0, fraction);
+    let b = marks.mark_out.map_or(1.0, fraction).max(a);
+    Some(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(3.))
+            .bg(gpui::black().opacity(0.55))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative(a))
+                    .w(gpui::relative(b - a))
+                    .bg(theme.accent),
+            ),
+    )
+}
+
+/// A small label over a thumbnail.
+fn badge(text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .absolute()
+        .px(px(4.))
+        .rounded(px(2.))
+        .bg(gpui::black().opacity(0.66))
+        .text_color(gpui::white().opacity(0.92))
+        .text_size(px(10.))
+        .child(text.into())
+}
+
 impl Workspace {
-    fn thumbnail(&mut self, id: MediaId, w: f32, h: f32, theme: &Theme) -> AnyElement {
-        let item = self.media_item(id);
-        let duration = item
-            .and_then(|m| m.duration)
-            .map(short_duration)
-            .unwrap_or_default();
-        // Converted once per thumbnail and cached; the catalog sends a new one when it changes.
-        let image = match (
-            self.thumbnails.get(&id),
-            item.and_then(|m| m.thumbnail.as_ref()),
-        ) {
-            (Some(cached), _) => Some(cached.clone()),
-            (None, Some(t)) => render_image(t),
-            (None, None) => None,
-        };
-        if let Some(img) = &image {
-            self.thumbnails.entry(id).or_insert_with(|| img.clone());
+    /// The media's poster frame as a GPUI image: converted once and cached; the catalog sends
+    /// a new thumbnail when it changes.
+    pub fn thumbnail_image(&mut self, id: MediaId) -> Option<Arc<RenderImage>> {
+        if let Some(cached) = self.thumbnails.get(&id) {
+            return Some(cached.clone());
         }
+        let image = self
+            .media_item(id)
+            .and_then(|m| m.thumbnail.as_ref())
+            .and_then(render_image)?;
+        self.thumbnails.insert(id, image.clone());
+        Some(image)
+    }
+
+    fn thumbnail(&mut self, id: MediaId, w: f32, h: f32, theme: &Theme) -> Div {
+        let item = self.media_item(id);
+        let duration = item.and_then(|m| m.duration);
+        let marks = self.marks.get(&id).copied().unwrap_or_default();
+        let status = item
+            .map(|m| m.proxy_status.clone())
+            .filter(|s| s != "Camera proxy" && s != "Audio");
         let base = div()
             .w(px(w))
             .h(px(h))
             .flex_none()
             .relative()
             .bg(theme.sunken)
-            .border_1()
-            .border_color(theme.border)
+            .rounded(px(3.))
             .overflow_hidden();
-        let base = match image {
+        let base = match self.thumbnail_image(id) {
             Some(i) => base.child(img(ImageSource::Render(i)).size_full()),
             None => {
                 // A slot on screen moves its pending thumbnail to the front of the queue
@@ -66,9 +128,11 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(theme.text_dim)
-                        .text_size(px(h * 0.28))
-                        .child("▦"),
+                        .child(icon(
+                            Icon::Film,
+                            (h * 0.32).clamp(12.0, 28.0),
+                            theme.text_dim,
+                        )),
                 )
                 .child(
                     canvas(
@@ -84,26 +148,25 @@ impl Workspace {
                 )
             }
         };
-        base.when(!duration.is_empty() && w > 90.0, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .right(px(3.))
-                    .bottom(px(3.))
-                    .px_1()
-                    .bg(gpui::black().opacity(0.7))
-                    .text_color(gpui::white())
-                    .font(mono_font())
-                    .text_size(px(10.))
-                    .child(duration),
-            )
+        let large = w > 90.0;
+        base.when(large, |d| {
+            d.when_some(duration, |d, t| {
+                d.child(
+                    badge(short_duration(t))
+                        .right(px(4.))
+                        .bottom(px(6.))
+                        .font(mono_font()),
+                )
+            })
+            .when_some(status, |d, s| d.child(badge(s).left(px(4.)).top(px(4.))))
         })
-        .into_any_element()
+        .children(marks_bar(marks, duration, theme))
     }
 
     pub fn render_media_browser(
         &mut self,
         grid: bool,
+        width: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -116,15 +179,15 @@ impl Workspace {
 
         let header = panel_header(theme)
             .child(header_title("Media"))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme.text_dim)
-                    .child(format!("{count} clips")),
-            )
+            .when(count > 0, |d| {
+                d.child(header_note(
+                    format!("{count} {}", if count == 1 { "clip" } else { "clips" }),
+                    theme,
+                ))
+            })
             .child(div().flex_1())
             .child(
-                button("import", "Import…", theme)
+                labeled_button("import", Icon::FolderPlus, "Import", theme)
                     .tooltip(action_tooltip::<commands::ImportFolder>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.import_folder(w, cx))),
             );
@@ -134,51 +197,99 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_2()
             .flex()
-            .flex_col()
-            .gap_1();
+            .flex_col();
 
         if self.media.is_empty() {
+            let hover = theme.hover;
             body = body.child(
                 div()
-                    .m_2()
+                    .flex_1()
+                    .m_3()
                     .p_4()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_1()
+                    .justify_center()
+                    .gap_2()
                     .border_1()
                     .border_dashed()
                     .border_color(theme.border)
-                    .rounded(px(4.))
-                    .text_color(theme.text_muted)
-                    .child("Drop a folder of clips here")
+                    .rounded(px(6.))
+                    .child(icon(Icon::FolderPlus, 28., theme.text_dim))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_muted)
+                            .child("No media yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SMALL))
                             .text_color(theme.text_dim)
-                            .child(format!("or press {import_keys} to import")),
+                            .text_center()
+                            .child("Drop a folder of clips anywhere in the window."),
+                    )
+                    .child(
+                        div()
+                            .id("import-empty")
+                            .mt_1()
+                            .h(px(28.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.bar)
+                            .text_size(px(TEXT_SMALL))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child("Import folder…")
+                            .child(keycap(import_keys, theme))
+                            .on_click(cx.listener(|this, _, w, cx| this.import_folder(w, cx))),
                     ),
             );
         }
 
+        let (cols, cell) = grid_columns(width);
+        let thumb_h = (cell * 9.0 / 16.0).round();
+        // The grid runs on through the days (each cell names its day), so days with one or
+        // two clips leave no gaps; the list puts a heading over each day.
+        let mut grid_cells = div()
+            .p(px(GRID_PAD))
+            .grid()
+            .grid_cols(cols as u16)
+            .gap(px(GRID_GAP));
         for (day, indices) in groups {
-            body = body.child(
-                div()
-                    .pt_2()
-                    .pb_1()
-                    .px_1()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_dim)
-                    .child(day_label(&day)),
-            );
-            let mut group = if grid {
-                div().flex().flex_wrap().gap_2()
-            } else {
-                div().flex().flex_col()
-            };
+            let n = indices.len();
+            let short_day = day_label(&day)
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if !grid {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.))
+                        .pt_3()
+                        .pb_1p5()
+                        .text_size(px(TEXT_XS))
+                        .text_color(theme.text_dim)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .child(day_label(&day)),
+                        )
+                        .child(n.to_string()),
+                );
+            }
+            let mut group = div().px_1().flex().flex_col().gap(px(1.));
             for i in indices {
                 let item = self.media[i].clone();
                 let id = item.id;
@@ -193,87 +304,121 @@ impl Workspace {
                     format!("{a} – {b}")
                 });
                 let hover = theme.hover;
-                let accent = theme.accent;
                 let select = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                     this.select_media(id, cx);
                 });
-                let detail = format!(
-                    "{} · {}",
-                    item.duration.map_or("--:--".into(), short_duration),
-                    item.proxy_status
+                let tip = format!(
+                    "{}\n{}",
+                    item.path.display(),
+                    match &marked {
+                        Some(m) => format!("{} · marked {m}", item.proxy_status),
+                        None => item.proxy_status.clone(),
+                    }
                 );
                 let el = if grid {
-                    let thumb = self.thumbnail(id, 168.0, 95.0, theme);
+                    let thumb = self.thumbnail(id, cell, thumb_h, theme);
                     div()
                         .id(("media", id.0))
-                        .w(px(170.))
-                        .p(px(1.))
+                        .group("media-cell")
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(if selected {
-                            accent
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .when(selected, |d| d.bg(theme.accent_soft))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(thumb)
                         .child(
                             div()
-                                .px_1()
+                                .relative()
+                                .rounded(px(4.))
+                                .child(thumb)
+                                // The frame around a thumbnail: accent when selected.
+                                .child(div().absolute().inset_0().rounded(px(3.)).border_1().map(
+                                    |d| {
+                                        if selected {
+                                            d.border_2().border_color(theme.accent)
+                                        } else {
+                                            d.border_color(theme.border_soft)
+                                                .group_hover("media-cell", |s| {
+                                                    s.border_color(theme.text_dim)
+                                                })
+                                        }
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px(px(2.))
                                 .flex()
-                                .justify_between()
-                                .text_size(px(12.))
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(TEXT_SMALL))
+                                .whitespace_nowrap()
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
                                         .overflow_hidden()
                                         .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_color(if selected { accent } else { theme.text })
-                                        .child(item.name.clone()),
+                                        .map(|d| {
+                                            if selected {
+                                                d.text_color(theme.accent_text)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                            } else {
+                                                d.text_color(theme.text)
+                                            }
+                                        })
+                                        .children(fit_name(
+                                            &item.name,
+                                            f64::from(cell) - 56.0,
+                                            NAME_CHAR_W,
+                                        )),
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
+                                        .text_size(px(TEXT_XS))
                                         .text_color(theme.text_dim)
-                                        .child(item.proxy_status.clone()),
+                                        .child(short_day.clone()),
                                 ),
                         )
-                        .when_some(marked, |d, m| {
-                            d.child(
-                                div()
-                                    .px_1()
-                                    .pb_1()
-                                    .font(mono_font())
-                                    .text_size(px(10.))
-                                    .text_color(theme.accent)
-                                    .child(m),
-                            )
-                        })
+                        .tooltip(tooltip(tip, None))
                         .on_mouse_down(MouseButton::Left, select)
                         .into_any_element()
                 } else {
                     let thumb = self.thumbnail(id, 64.0, 36.0, theme);
+                    let detail = format!(
+                        "{} · {}",
+                        item.duration.map_or("--:--".into(), short_duration),
+                        item.proxy_status
+                    );
                     div()
                         .id(("media", id.0))
+                        .relative()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .p_1()
-                        .rounded(px(3.))
-                        .border_l_2()
-                        .border_color(if selected {
-                            accent
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .when(selected, |d| d.bg(theme.accent_soft))
+                        .py(px(5.))
+                        .px_1p5()
+                        .rounded(px(4.))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
+                        .map(|d| {
+                            if selected {
+                                d.bg(theme.accent_soft)
+                            } else {
+                                d.hover(move |s| s.bg(hover))
+                            }
+                        })
+                        .when(selected, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(8.))
+                                    .bottom(px(8.))
+                                    .w(px(2.))
+                                    .rounded(px(1.))
+                                    .bg(theme.accent),
+                            )
+                        })
                         .child(thumb)
                         .child(
                             div()
@@ -281,39 +426,56 @@ impl Workspace {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
+                                .gap(px(1.))
                                 .child(
                                     div()
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
+                                        .text_size(px(TEXT))
                                         .font_weight(FontWeight::MEDIUM)
+                                        .when(selected, |d| d.text_color(theme.accent_text))
                                         .child(item.name.clone()),
                                 )
                                 .child(
                                     div()
                                         .overflow_hidden()
+                                        .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .text_size(px(11.))
+                                        .text_size(px(TEXT_XS))
                                         .text_color(theme.text_dim)
                                         .child(detail),
                                 )
                                 .when_some(marked, |d, m| {
                                     d.child(
                                         div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .font(mono_font())
                                             .text_size(px(10.))
-                                            .text_color(theme.accent)
+                                            .text_color(theme.accent_text)
                                             .child(m),
                                     )
                                 }),
                         )
+                        .tooltip(tooltip(tip, None))
                         .on_mouse_down(MouseButton::Left, select)
                         .into_any_element()
                 };
-                group = group.child(el);
+                if grid {
+                    grid_cells = grid_cells.child(el);
+                } else {
+                    group = group.child(el);
+                }
             }
-            body = body.child(group);
+            if !grid {
+                body = body.child(group);
+            }
         }
+        if grid && count > 0 {
+            body = body.child(grid_cells);
+        }
+        body = body.child(div().h_3().flex_none());
 
         div()
             .flex_1()
@@ -323,5 +485,19 @@ impl Workspace {
             .bg(theme.panel)
             .child(header)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_columns;
+
+    #[test]
+    fn the_grid_fills_its_panel() {
+        let (cols, cell) = grid_columns(760.0);
+        assert_eq!(cols, 4);
+        assert!(cell >= 156.0 && cell * 4.0 + 8.0 * 3.0 + 20.0 <= 760.0);
+        assert_eq!(grid_columns(100.0).0, 1);
+        assert_eq!(grid_columns(1600.0).0, 9);
     }
 }

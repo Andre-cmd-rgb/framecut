@@ -10,9 +10,13 @@ use gpui::{
 };
 
 use crate::commands;
+use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{rate_label, timecode};
-use crate::ui::{action_tooltip, button, header_title, panel_header, toggle};
+use crate::ui::{
+    TEXT, TEXT_SMALL, accent_button, action_tooltip, header_note, header_title, icon, icon_button,
+    labeled_button, panel_header, segment, segmented, separator,
+};
 use crate::workspace::{Page, ViewerMode, Workspace};
 
 impl Workspace {
@@ -75,10 +79,10 @@ impl Workspace {
         let cell = Rc::clone(&self.scrub_bounds);
         div()
             .id("source-scrub")
-            .h(px(30.))
+            .h(px(28.))
             .flex_none()
             .px_3()
-            .py(px(7.))
+            .py(px(8.))
             .bg(theme.panel)
             .border_t_1()
             .border_color(theme.border)
@@ -88,6 +92,8 @@ impl Workspace {
                     .size_full()
                     .relative()
                     .bg(theme.sunken)
+                    .border_1()
+                    .border_color(theme.border_soft)
                     .rounded(px(2.))
                     .cursor_pointer()
                     .child(
@@ -99,10 +105,12 @@ impl Workspace {
                     .child(
                         div()
                             .absolute()
-                            .top(px(-3.))
-                            .bottom(px(-3.))
+                            .top(px(-4.))
+                            .bottom(px(-4.))
                             .left(gpui::relative(pos))
+                            .ml(px(-1.))
                             .w(px(2.))
+                            .rounded(px(1.))
                             .bg(theme.text),
                     )
                     .on_mouse_down(
@@ -126,70 +134,108 @@ impl Workspace {
         let rate = self.viewer_rate();
         let (time, play_rate) = self.viewer_time();
         let duration = self.viewer_duration();
-        // The timeline panel's header names the sequence; the viewer names only the clip.
-        let (title, subtitle) = match mode {
-            ViewerMode::Source => (
-                "Source",
-                self.selected_item()
-                    .map_or_else(|| "No clip selected".to_string(), |m| m.name.clone()),
-            ),
-            ViewerMode::Timeline => ("Timeline", String::new()),
-        };
-        let state = if play_rate.is_zero() {
-            "Paused".to_string()
-        } else {
-            let r = play_rate.to_f64();
-            format!("Playing {r}×")
-        };
         let surface = self.surface.clone();
         let playing = !play_rate.is_zero();
+        let clip_name = self.selected_item().map(|m| m.name.clone());
 
-        let mut header = panel_header(theme)
-            .child(header_title(title))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_color(theme.text_muted)
-                    .child(subtitle),
-            )
-            .child(div().flex_1());
-        if self.page == Page::Edit {
-            header =
-                header
-                    .child(
-                        toggle("viewer-source", "Source", mode == ViewerMode::Source, theme)
+        // The top bar names the project and sequence; the viewer names only what is special
+        // about its picture: the clip in Source mode, the graded clip on the Color page.
+        let mut header = panel_header(theme);
+        header = match self.page {
+            Page::Edit => header
+                .child(
+                    segmented(theme)
+                        .child(
+                            segment("viewer-source", "Source", mode == ViewerMode::Source, theme)
+                                .tooltip(action_tooltip::<commands::ToggleViewerSource>(mac))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_viewer_mode(ViewerMode::Source, cx)
+                                })),
+                        )
+                        .child(
+                            segment(
+                                "viewer-timeline",
+                                "Timeline",
+                                mode == ViewerMode::Timeline,
+                                theme,
+                            )
                             .tooltip(action_tooltip::<commands::ToggleViewerSource>(mac))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_viewer_mode(ViewerMode::Source, cx)
+                                this.set_viewer_mode(ViewerMode::Timeline, cx)
                             })),
-                    )
-                    .child(
-                        toggle(
-                            "viewer-timeline",
-                            "Timeline",
-                            mode == ViewerMode::Timeline,
-                            theme,
-                        )
-                        .tooltip(action_tooltip::<commands::ToggleViewerSource>(mac))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_viewer_mode(ViewerMode::Timeline, cx)
-                        })),
-                    );
+                        ),
+                )
+                .when(mode == ViewerMode::Source, |d| {
+                    d.child(header_note(
+                        clip_name
+                            .clone()
+                            .unwrap_or_else(|| "No clip selected".into()),
+                        theme,
+                    ))
+                }),
+            Page::Media => header.child(header_title("Source")).child(header_note(
+                clip_name
+                    .clone()
+                    .unwrap_or_else(|| "No clip selected".into()),
+                theme,
+            )),
+            Page::Color => {
+                let target = self
+                    .grade_target()
+                    .and_then(|id| self.sequence().clip(id))
+                    .map(|c| self.clip_name(c));
+                header
+                    .child(header_title("Timeline"))
+                    .when_some(target, |d, name| d.child(header_note(name, theme)))
+            }
+            Page::Deliver => header.child(header_title("Timeline")),
+        };
+        header = header.child(div().flex_1());
+        if self.page == Page::Color {
+            let compare = if self.grade.bypass {
+                accent_button("grade-compare", Icon::Compare, "Ungraded", true, theme)
+            } else {
+                labeled_button("grade-compare", Icon::Compare, "Before / after", theme)
+            };
+            header = header.child(
+                compare
+                    .tooltip(action_tooltip::<commands::ToggleGradeBypass>(mac))
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_grade_bypass(w, cx))),
+            );
         }
         header = header.child(
-            div()
-                .id("viewer-quality")
-                .text_size(px(12.))
-                .text_color(theme.text_dim)
-                .cursor_pointer()
-                .child(self.quality_label())
+            labeled_button("viewer-quality", Icon::Monitor, self.quality_label(), theme)
                 .tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx))),
         );
 
-        // The viewer stays dark in both themes, like a monitor.
+        // Without a picture the viewer says where it is; with one, the native surface covers
+        // all of this. The viewer stays dark in both themes, like a monitor.
+        let (headline, detail) = match mode {
+            ViewerMode::Source if clip_name.is_none() => (
+                None,
+                if self.media.is_empty() {
+                    "Import a folder of clips to start"
+                } else {
+                    "Select a clip to view it"
+                }
+                .to_string(),
+            ),
+            ViewerMode::Timeline if self.sequence().duration() <= Time::ZERO => (
+                None,
+                "The timeline is empty. Mark a clip in Source and press E to append it."
+                    .to_string(),
+            ),
+            _ => (
+                Some(timecode(time, rate)),
+                format!(
+                    "{} \u{00b7} {} \u{00b7} {}",
+                    rate_label(rate),
+                    self.quality_label(),
+                    if playing { "Playing" } else { "Paused" }
+                ),
+            ),
+        };
         let video = div()
             .flex_1()
             .min_h_0()
@@ -199,7 +245,7 @@ impl Workspace {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_1()
+            .gap_1p5()
             .child(
                 canvas(
                     move |bounds, window, _| surface.update_bounds(bounds, window),
@@ -208,127 +254,139 @@ impl Workspace {
                 .absolute()
                 .size_full(),
             )
+            .when_some(headline, |d, tc| {
+                d.child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(26.))
+                        .text_color(rgb(0x8d939d))
+                        .child(tc),
+                )
+            })
             .child(
                 div()
-                    .font(mono_font())
-                    .text_size(px(30.))
-                    .text_color(rgb(0x9aa0aa))
-                    .child(timecode(time, rate)),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(0x6e737d))
-                    .child(format!(
-                        "{} · {} · {state}",
-                        rate_label(rate),
-                        self.quality_label()
-                    )),
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(rgb(0x676c76))
+                    .child(detail),
             );
 
-        let marks_buttons = mode == ViewerMode::Source;
-        let transport = div()
-            .h(px(40.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .px_3()
-            .gap_2()
-            .bg(theme.panel)
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .w(px(104.))
-                    .flex_none()
-                    .font(mono_font())
-                    .text_size(px(12.))
-                    .text_color(theme.accent)
-                    .child(timecode(time, rate)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .when(marks_buttons, |d| {
-                        d.child(
-                            button("mark-in", "In", theme)
-                                .tooltip(action_tooltip::<commands::MarkIn>(mac))
-                                .on_click(cx.listener(|this, _, w, cx| this.mark_in(w, cx))),
-                        )
-                    })
-                    .child(
-                        button("go-start", "", theme)
-                            .gap(px(1.))
-                            .child(bar(theme))
-                            .child(div().text_size(px(10.)).child("◀"))
-                            .tooltip(action_tooltip::<commands::GoToStart>(mac))
-                            .on_click(cx.listener(|this, _, w, cx| this.go_to_start(w, cx))),
-                    )
-                    .child(
-                        button("step-back", "◀", theme)
-                            .text_size(px(10.))
-                            .tooltip(action_tooltip::<commands::StepBack>(mac))
-                            .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
-                    )
-                    .child(
-                        button("play", if playing { "" } else { "▶" }, theme)
-                            .gap(px(3.))
-                            .when(playing, |d| {
-                                d.child(bar(theme).w(px(3.))).child(bar(theme).w(px(3.)))
-                            })
-                            .w(px(34.))
-                            .text_color(theme.text)
-                            .tooltip(action_tooltip::<commands::PlayPause>(mac))
-                            .on_click(cx.listener(|this, _, w, cx| this.play_pause(w, cx))),
-                    )
-                    .child(
-                        button("step-forward", "▶", theme)
-                            .text_size(px(10.))
-                            .tooltip(action_tooltip::<commands::StepForward>(mac))
-                            .on_click(cx.listener(|this, _, w, cx| this.step_forward(w, cx))),
-                    )
-                    .child(
-                        button("go-end", "", theme)
-                            .gap(px(1.))
-                            .child(div().text_size(px(10.)).child("▶"))
-                            .child(bar(theme))
-                            .tooltip(action_tooltip::<commands::GoToEnd>(mac))
-                            .on_click(cx.listener(|this, _, w, cx| this.go_to_end(w, cx))),
-                    )
-                    .when(marks_buttons, |d| {
-                        d.child(
-                            button("mark-out", "Out", theme)
-                                .tooltip(action_tooltip::<commands::MarkOut>(mac))
-                                .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
-                        )
-                        .child(div().w(px(8.)))
+        let source = mode == ViewerMode::Source;
+        let transport_button = |id: &'static str, glyph: Icon| icon_button(id, glyph, theme);
+        let active = theme.active;
+        let transport =
+            div()
+                .h(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px_3()
+                .gap_2()
+                .bg(theme.panel)
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .w(px(124.))
+                        .flex_none()
+                        .font(mono_font())
+                        .text_size(px(TEXT))
+                        .text_color(theme.accent_text)
+                        .child(timecode(time, rate)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.))
+                        .when(source, |d| {
+                            d.child(
+                                transport_button("mark-in", Icon::MarkIn)
+                                    .tooltip(action_tooltip::<commands::MarkIn>(mac))
+                                    .on_click(cx.listener(|this, _, w, cx| this.mark_in(w, cx))),
+                            )
+                            .child(separator(theme))
+                        })
                         .child(
-                            button("append", "Append", theme)
-                                .text_color(theme.accent)
-                                .tooltip(action_tooltip::<commands::AppendToTimeline>(mac))
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.append_to_timeline(w, cx)),
-                                ),
+                            transport_button("go-start", Icon::GoStart)
+                                .tooltip(action_tooltip::<commands::GoToStart>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.go_to_start(w, cx))),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(104.))
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .font(mono_font())
-                    .text_size(px(12.))
-                    .text_color(theme.text_muted)
-                    .child(timecode(duration, rate)),
-            );
+                        .child(
+                            transport_button("step-back", Icon::StepBack)
+                                .tooltip(action_tooltip::<commands::StepBack>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("play")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .w(px(36.))
+                                .h(px(28.))
+                                .mx_1()
+                                .rounded(px(4.))
+                                .bg(theme.hover)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(active))
+                                .child(icon(
+                                    if playing { Icon::Pause } else { Icon::Play },
+                                    16.,
+                                    theme.text,
+                                ))
+                                .tooltip(action_tooltip::<commands::PlayPause>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.play_pause(w, cx))),
+                        )
+                        .child(
+                            transport_button("step-forward", Icon::StepForward)
+                                .tooltip(action_tooltip::<commands::StepForward>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.step_forward(w, cx))),
+                        )
+                        .child(
+                            transport_button("go-end", Icon::GoEnd)
+                                .tooltip(action_tooltip::<commands::GoToEnd>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.go_to_end(w, cx))),
+                        )
+                        .when(source, |d| {
+                            d.child(separator(theme)).child(
+                                transport_button("mark-out", Icon::MarkOut)
+                                    .tooltip(action_tooltip::<commands::MarkOut>(mac))
+                                    .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .w(px(124.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .map(|d| {
+                            if source {
+                                d.child(
+                                    accent_button("append", Icon::Append, "Append", false, theme)
+                                        .tooltip(action_tooltip::<commands::AppendToTimeline>(mac))
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.append_to_timeline(w, cx)
+                                        })),
+                                )
+                            } else {
+                                d.child(
+                                    div()
+                                        .font(mono_font())
+                                        .text_size(px(TEXT_SMALL))
+                                        .text_color(theme.text_dim)
+                                        .child(timecode(duration, rate)),
+                                )
+                            }
+                        }),
+                );
 
-        let scrub = (mode == ViewerMode::Source).then(|| self.render_source_scrub(theme, cx));
+        let scrub = source.then(|| self.render_source_scrub(theme, cx));
         div()
             .flex_1()
             .min_h_0()
@@ -340,9 +398,4 @@ impl Workspace {
             .children(scrub)
             .child(transport)
     }
-}
-
-/// A small vertical bar for transport icons. Drawn as a box so no font swaps in a color emoji.
-fn bar(theme: &Theme) -> gpui::Div {
-    div().w(px(2.)).h(px(10.)).bg(theme.text_muted)
 }
