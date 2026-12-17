@@ -77,11 +77,23 @@ fn tf_encode(l: f32, k: [f32; 4], k2: [f32; 4]) -> f32 {
     }
 }
 
+fn roll_off(x: f32, knee: f32, a: f32) -> f32 {
+    if x <= knee {
+        x
+    } else {
+        knee + a - a * a / (a + (x - knee))
+    }
+}
+
 fn mul3(m: &[[f32; 4]], v: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
 
 /// Shades one pixel from its code values, without dither.
+///
+/// `lut` must be the LUT the params were built with (the shader reads its domain from the
+/// params, this mirror from the LUT); it is sampled trilinearly, as the GPU's filtering does.
+/// With no `lut`, the LUT step is skipped.
 pub fn shade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f32; 3] {
     let p = &params.0;
     let lv = p[idx::LEVELS];
@@ -104,7 +116,12 @@ pub fn shade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f3
         w = w.map(|v| y + (v - y) * look[2]);
     }
 
-    let display = mul3(&p[idx::OUT..idx::OUT + 3], w).map(|v| v.clamp(0.0, 1.0));
+    let [knee, a, _, _] = p[idx::SHOULDER];
+    let display = mul3(&p[idx::OUT..idx::OUT + 3], w).map(|v| {
+        let v = v.max(0.0);
+        let v = if knee > 0.0 { roll_off(v, knee, a) } else { v };
+        v.min(1.0)
+    });
     let out_k = [p[idx::OUTPUT][0], 0.0, 0.0, 0.0];
     let mut out = display.map(|v| tf_encode(v, out_k, [0.0; 4]));
     let mode = p[idx::OUTPUT][1];
@@ -123,6 +140,10 @@ pub fn shade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f3
             out = [0, 1, 2].map(|i| out[i] + (s[i] - out[i]) * t);
         }
     }
+    if p[idx::OUTPUT][3] > 0.5 {
+        let srgb = [2.0, 0.0, 0.0, 0.0];
+        out = out.map(|v| tf_encode(v.clamp(0.0, 1.0).powf(2.4), srgb, [0.0; 4]));
+    }
     out
 }
 
@@ -134,9 +155,10 @@ mod tests {
         apply_exposure, apply_look, apply_white_balance, decode_yuv, linearize, output_transform,
         to_working,
     };
+    use fc_color::transfer::{AppleLog, Bt1886, LogLinearToe};
     use fc_color::{
-        BitDepth, InputProfile, Look, OutputTransform, ProfileRegistry, Range, YuvMatrix,
-        rgb_to_rgb_matrix,
+        BitDepth, InputProfile, Look, OutputTransform, ProfileRegistry, Range, TransferCurve,
+        YuvMatrix, rgb_to_rgb_matrix,
     };
 
     use super::*;
@@ -172,8 +194,18 @@ mod tests {
         .unwrap()
     }
 
-    /// The `fc-color` reference for the same grade.
+    /// The `fc-color` reference for the same grade, through the neutral Rec.709 view.
     fn reference(color: &ColorSetup, grade: &GradeSettings, codes: [f64; 3]) -> [f64; 3] {
+        let output = OutputTransform::rec709_view(&color.transfer);
+        reference_to(color, grade, codes, &output)
+    }
+
+    fn reference_to(
+        color: &ColorSetup,
+        grade: &GradeSettings,
+        codes: [f64; 3],
+        output: &OutputTransform,
+    ) -> [f64; 3] {
         let m = rgb_to_rgb_matrix(&color.space, &fc_color::WORKING_SPACE).unwrap();
         let w = to_working(
             linearize(decode_yuv(codes, &color.yuv), &color.transfer),
@@ -182,7 +214,330 @@ mod tests {
         let w = apply_exposure(w, grade.exposure_stops);
         let w = apply_white_balance(w, white_balance_gains(grade.temperature, grade.tint));
         let w = apply_look(w, &grade.look);
-        output_transform(w, &OutputTransform::rec709())
+        output_transform(w, output)
+    }
+
+    fn params(color: &ColorSetup, grade: &GradeSettings, output: OutputEncoding) -> ShaderParams {
+        build_params(
+            &planes(),
+            color,
+            grade,
+            output,
+            UvTransform::new(0, (1.0, 1.0)),
+            (960, 540),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Sony S-Log3 in the log-with-linear-toe family (see fc-color's transfer tests).
+    fn s_log3() -> TransferCurve {
+        TransferCurve::LogLinearToe(LogLinearToe {
+            cut: 0.011_25,
+            a: 1.0,
+            b: 0.01,
+            c: 261.5 / 1023.0,
+            d: (420.0 - 261.5 * 0.19f64.log10()) / 1023.0,
+            e: (171.210_294_692_9 - 95.0) / 0.011_25 / 1023.0,
+            f: 95.0 / 1023.0,
+        })
+    }
+
+    /// Every curve family the shader implements.
+    fn all_curves() -> Vec<TransferCurve> {
+        vec![
+            TransferCurve::Linear,
+            TransferCurve::Rec709,
+            TransferCurve::Srgb,
+            TransferCurve::Bt1886(Bt1886 {
+                gamma: 2.4,
+                black: 0.001,
+            }),
+            TransferCurve::AppleLog(AppleLog::PUBLISHED),
+            s_log3(),
+        ]
+    }
+
+    fn sweep(lo: f64, hi: f64, n: usize) -> impl Iterator<Item = f64> {
+        (0..=n).map(move |i| lo + (hi - lo) * i as f64 / n as f64)
+    }
+
+    #[test]
+    fn every_curve_kind_matches_fc_color_both_ways() {
+        for curve in all_curves() {
+            let (k, k2) = crate::params::curve(&curve).unwrap();
+            // Below 0, across every breakpoint and above 1.
+            for v in sweep(-0.2, 1.2, 7_001) {
+                let want = curve.to_linear(v);
+                let got = f64::from(tf_decode(v as f32, k, k2));
+                let tol = 1e-4 * want.abs().max(1.0);
+                assert!(
+                    (got - want).abs() <= tol,
+                    "{curve:?} decode {v}: {got} vs {want}"
+                );
+            }
+            let peak = curve.to_linear(1.0).max(1.0);
+            for l in sweep(-0.1, 2.0 * peak, 7_001) {
+                let want = curve.from_linear(l);
+                let got = f64::from(tf_encode(l as f32, k, k2));
+                assert!(
+                    (got - want).abs() <= 1e-4,
+                    "{curve:?} encode {l}: {got} vs {want}"
+                );
+            }
+        }
+        let table = fc_color::transfer::TransferTable {
+            values: vec![0.0, 1.0],
+        };
+        assert!(crate::params::curve(&TransferCurve::Table(table)).is_err());
+    }
+
+    #[test]
+    fn every_curve_space_and_output_matches_the_reference() {
+        let dci_white_p3 = fc_color::RgbSpace {
+            primaries: fc_color::Primaries::P3,
+            white: fc_color::Chromaticity::new(0.314, 0.351),
+        };
+        let spaces = [
+            fc_color::RgbSpace::REC709,
+            fc_color::RgbSpace::REC2020,
+            dci_white_p3,
+        ];
+        let grade = GradeSettings {
+            exposure_stops: -0.4,
+            temperature: 0.3,
+            tint: 0.1,
+            look: Look {
+                contrast: 1.2,
+                pivot: 0.18,
+                saturation: 0.8,
+            },
+            ..Default::default()
+        };
+        let outputs = [
+            (OutputEncoding::Rec709, TransferCurve::Rec709),
+            (OutputEncoding::Srgb, TransferCurve::Srgb),
+            (OutputEncoding::Linear, TransferCurve::Linear),
+        ];
+        for transfer in all_curves() {
+            for space in spaces {
+                let color = ColorSetup {
+                    space,
+                    transfer: transfer.clone(),
+                    ..setup(&profile("apple-log"))
+                };
+                for (encoding, curve) in &outputs {
+                    let p = params(&color, &grade, *encoding);
+                    let output = OutputTransform {
+                        encoding: curve.clone(),
+                        ..OutputTransform::rec709_view(&transfer)
+                    };
+                    for codes in codes_grid() {
+                        assert_close(
+                            shade(&p, codes.map(|c| c as f32), None),
+                            reference_to(&color, &grade, codes, &output),
+                            3e-4,
+                            &format!("{transfer:?} {space:?} {encoding:?} {codes:?}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_display_viewer_matches_the_reference_after_the_lut() {
+        let color = setup(&profile("apple-log"));
+        let lut = Arc::new(Lut3d::from_fn(9, |[r, g, b]| [g, b * b, r]).unwrap());
+        for lut in [None, Some(lut)] {
+            let grade = GradeSettings {
+                lut: lut.as_ref().map(|lut| LutSetup {
+                    lut: lut.clone(),
+                    strength: 0.6,
+                    input: LutInput::Display,
+                }),
+                ..Default::default()
+            };
+            let delivery = params(&color, &grade, OutputEncoding::Rec709);
+            let viewer = params(&color, &grade, OutputEncoding::Rec709OnSrgbDisplay);
+            for codes in codes_grid() {
+                let c = codes.map(|c| c as f32);
+                let signal = shade(&delivery, c, lut.as_deref()).map(f64::from);
+                assert_close(
+                    shade(&viewer, c, lut.as_deref()),
+                    fc_color::pipeline::rec709_to_srgb_display(signal),
+                    2e-4,
+                    &format!("{codes:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shoulder_only_for_sources_with_headroom() {
+        let log = params(
+            &setup(&profile("apple-log")),
+            &GradeSettings::default(),
+            OutputEncoding::Rec709,
+        );
+        assert_eq!(
+            log.0[idx::SHOULDER][0],
+            fc_color::Shoulder::VIEW_KNEE as f32
+        );
+        // The top of the Apple Log signal is display white, and brighter-than-white
+        // highlights stay below it instead of clipping.
+        let white = shade(&log, [940.0, 512.0, 512.0], None);
+        assert!(white.iter().all(|v| (v - 1.0).abs() < 1e-4), "{white:?}");
+        let bright = shade(&log, [880.0, 512.0, 512.0], None);
+        assert!(bright.iter().all(|v| *v > 0.95 && *v < 0.999), "{bright:?}");
+
+        let rec709 = params(
+            &setup(&profile("rec709")),
+            &GradeSettings::default(),
+            OutputEncoding::Rec709,
+        );
+        assert_eq!(rec709.0[idx::SHOULDER], [0.0; 4]);
+    }
+
+    #[test]
+    fn display_lut_reads_the_neutral_view_with_per_channel_domain() {
+        let color = setup(&profile("apple-log"));
+        let f = |[r, g, b]: [f64; 3]| [g * g, 0.2 + 0.5 * b, 1.0 - r];
+        let lattice = Lut3d::from_fn(17, f).unwrap();
+        let domain = fc_color::lut::Domain {
+            min: [0.0, -0.25, 0.1],
+            max: [1.0, 1.25, 0.9],
+        };
+        let lut = Arc::new(Lut3d::new(17, lattice.table().to_vec(), domain, None).unwrap());
+        for strength in [1.0, 0.25] {
+            let grade = GradeSettings {
+                lut: Some(LutSetup {
+                    lut: lut.clone(),
+                    strength,
+                    input: LutInput::Display,
+                }),
+                ..Default::default()
+            };
+            let p = params(&color, &grade, OutputEncoding::Rec709);
+            assert_eq!(p.0[idx::LUT_MIN], [0.0, -0.25, 0.1, 0.0]);
+            assert_eq!(p.0[idx::LUT_MAX], [1.0, 1.25, 0.9, 0.0]);
+            for codes in codes_grid() {
+                let neutral = reference(&color, &GradeSettings::default(), codes);
+                let looked = lut.apply(neutral, Interpolation::Trilinear);
+                let want = fc_color::lut::mix(neutral, looked, strength);
+                assert_close(
+                    shade(&p, codes.map(|c| c as f32), Some(&lut)),
+                    want,
+                    5e-4,
+                    &format!("strength {strength} {codes:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn log_lut_reads_the_source_signal_for_every_curve() {
+        let lut = Arc::new(Lut3d::identity(33).unwrap());
+        let grade = GradeSettings {
+            lut: Some(LutSetup {
+                lut: lut.clone(),
+                strength: 1.0,
+                input: LutInput::SourceLog,
+            }),
+            ..Default::default()
+        };
+        for transfer in all_curves() {
+            let color = ColorSetup {
+                transfer: transfer.clone(),
+                space: fc_color::RgbSpace::P3_D65,
+                ..setup(&profile("apple-log"))
+            };
+            let p = params(&color, &grade, OutputEncoding::Rec709);
+            for codes in [
+                [200.0, 512.0, 512.0],
+                [492.0, 470.0, 560.0],
+                [800.0, 600.0, 450.0],
+            ] {
+                // With a neutral grade the re-encoded signal is the decoded R'G'B' again.
+                let original = decode_yuv(codes, &color.yuv).map(|v| v.clamp(0.0, 1.0));
+                assert_close(
+                    shade(&p, codes.map(|c| c as f32), Some(&lut)),
+                    original,
+                    2e-3,
+                    &format!("{transfer:?} {codes:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn levels_follow_the_decoded_frame_not_the_tags() {
+        // The tags said 10 bits, but the decoder delivered 8-bit planes (or the other way
+        // round, such as an 8-bit original with a 10-bit proxy).
+        let color = setup(&profile("rec709"));
+        let eight = PlaneSetup::for_layout(&fc_media::PixelLayout {
+            format: "nv12".into(),
+            bit_depth: 8,
+            chroma: fc_media::ChromaSubsampling::Cs420,
+            planar: true,
+            alpha: false,
+        })
+        .unwrap();
+        let p = build_params(
+            &eight,
+            &color,
+            &GradeSettings::default(),
+            OutputEncoding::Rec709,
+            UvTransform::new(0, (1.0, 1.0)),
+            (960, 540),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.0[idx::LEVELS], [16.0, 219.0, 128.0, 224.0]);
+        let white = shade(&p, [235.0, 128.0, 128.0], None);
+        assert!(white.iter().all(|v| (v - 1.0).abs() < 1e-5), "{white:?}");
+    }
+
+    #[test]
+    fn dither_amplitude_is_one_step_of_the_target() {
+        let color = setup(&profile("rec709"));
+        let dither = |bits| {
+            build_params(
+                &planes(),
+                &color,
+                &GradeSettings::default(),
+                OutputEncoding::Rec709,
+                UvTransform::new(0, (1.0, 1.0)),
+                (960, 540),
+                bits,
+            )
+            .unwrap()
+            .0[idx::LAYOUT][3]
+        };
+        assert_eq!(dither(Some(8)), 1.0 / 255.0);
+        assert_eq!(dither(Some(10)), 1.0 / 1023.0);
+        assert_eq!(dither(Some(16)), 1.0 / 65535.0);
+        for off in [None, Some(0), Some(17), Some(255)] {
+            assert_eq!(dither(off), 0.0);
+        }
+    }
+
+    #[test]
+    fn non_finite_grade_values_count_as_neutral() {
+        let color = setup(&profile("apple-log"));
+        let neutral = params(&color, &GradeSettings::default(), OutputEncoding::Rec709);
+        let broken = GradeSettings {
+            exposure_stops: f64::NAN,
+            temperature: f64::INFINITY,
+            tint: f64::NEG_INFINITY,
+            look: Look {
+                contrast: f64::NAN,
+                pivot: 0.0,
+                saturation: f64::NAN,
+            },
+            ..Default::default()
+        };
+        assert_eq!(params(&color, &broken, OutputEncoding::Rec709), neutral);
     }
 
     fn codes_grid() -> Vec<[f64; 3]> {

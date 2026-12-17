@@ -14,8 +14,8 @@ mod planes;
 
 pub use geometry::{PixelRect, UvTransform, fit_rect};
 pub use params::{
-    ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding, PARAM_VEC4S, ParamsError, RenderLook,
-    ShaderParams, build_params, white_balance_gains,
+    ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding, PARAM_VEC4S, ParamsError,
+    RenderLook, ShaderParams, build_params, white_balance_gains,
 };
 pub use planes::{PlaneFormat, PlaneSetup};
 

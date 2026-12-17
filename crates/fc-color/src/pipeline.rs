@@ -9,12 +9,16 @@
 //! 2. [`linearize`]: the input profile's transfer curve, to scene light.
 //! 3. [`to_working`]: the profile's primaries to the working space (scene-linear,
 //!    Rec.2020 primaries, D65). Nothing is clipped, so highlights keep their headroom.
-//! 4. [`apply_exposure`] then [`apply_white_balance`]: simple gains for now.
-//! 5. [`output_transform`]: working space to a Rec.709 display signal.
+//! 4. [`apply_exposure`] then [`apply_white_balance`]: simple gains. [`apply_look`]
+//!    (contrast and saturation) follows them; [`ReferencePipeline`] leaves it out.
+//! 5. [`output_transform`]: working space to a Rec.709 display signal, with a highlight
+//!    [`Shoulder`] for sources whose signal holds more than diffuse white.
+//! 6. Viewer only, [`rec709_to_srgb_display`]: the Rec.709 signal as its reference display
+//!    shows it, re-encoded for an sRGB desktop monitor. Export stops at step 5.
 //!
-//! A shader pipeline mirrors these one by one and is tested against
-//! [`ReferencePipeline::process`]. Creative LUTs and other looks are not part of this
-//! reference yet; per the plan, a Rec.709 creative LUT applies after step 5.
+//! A shader pipeline mirrors these one by one and is tested against these functions.
+//! Creative LUTs are not part of this reference; per the plan, a Rec.709 creative LUT
+//! applies after step 5 (and before step 6).
 
 use crate::primaries::{RgbSpace, rgb_to_rgb_matrix};
 use crate::profile::{InputProfile, ProfileError};
@@ -50,10 +54,90 @@ pub fn apply_white_balance(rgb: [f64; 3], gains: [f64; 3]) -> [f64; 3] {
 }
 
 /// Step 5: working space to an output display signal: matrix to the output primaries, clip
-/// to `[0, 1]`, then encode.
+/// negative light to 0, roll highlights off with the shoulder (if any), clip to 1, then
+/// encode.
 pub fn output_transform(rgb: [f64; 3], output: &OutputTransform) -> [f64; 3] {
-    let display = output.from_working.apply(rgb).map(|v| v.clamp(0.0, 1.0));
+    let display = output.from_working.apply(rgb).map(|v| {
+        let v = v.max(0.0);
+        let v = output.shoulder.map_or(v, |s| s.apply(v));
+        v.min(1.0)
+    });
     output.encoding.from_linear_rgb(display)
+}
+
+/// Step 6, for the on-screen viewer: a Rec.709 video signal (values clipped to `[0, 1]`) as
+/// a BT.1886 reference display (gamma 2.4, zero black) shows it, re-encoded with the sRGB
+/// curve for a desktop monitor.
+///
+/// Rec.709 video is graded for that 2.4 display. Sent unchanged to an sRGB monitor, whose
+/// curve is lower and nearly linear near black, it looks milky: 2% reflectance shows about
+/// 2.8 times too bright and 18% grey 1.2 times. Export keeps the step-5 signal.
+pub fn rec709_to_srgb_display(rgb: [f64; 3]) -> [f64; 3] {
+    rgb.map(|v| {
+        crate::transfer::srgb_inverse_eotf(
+            crate::transfer::Bt1886::REFERENCE.eotf(v.clamp(0.0, 1.0)),
+        )
+    })
+}
+
+/// A highlight roll-off in display-linear light, applied per channel.
+///
+/// Light up to `knee` passes unchanged. Above it, a rational curve bends smoothly (same
+/// value and slope at the knee) so that scene light `white` lands exactly on display 1.0:
+///
+/// ```text
+/// f(x) = x                              for x ≤ knee
+/// f(x) = knee + a · d / (a + d)         for x > knee, d = x − knee,
+///        a = (1 − knee)(white − knee) / (white − 1)
+/// ```
+///
+/// Light above `white` clips at 1, where the curve's slope is already close to 0 (0.0012 for
+/// Apple Log), so the clip is not visible as an edge. With `white` infinite the curve
+/// approaches 1 without reaching it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shoulder {
+    /// Display-linear light where the roll-off starts, in `(0, 1)`.
+    pub knee: f64,
+    /// Scene light that maps to display 1.0; above 1.
+    pub white: f64,
+}
+
+impl Shoulder {
+    /// Knee of the neutral Rec.709 view: 0.6 display-linear, about 79% Rec.709 signal. 18%
+    /// grey is untouched; 100% diffuse white shows at about 90% signal.
+    pub const VIEW_KNEE: f64 = 0.6;
+
+    /// The curve's scale `a` (see the type docs); the shader receives it precomputed.
+    pub fn scale(&self) -> f64 {
+        if self.white.is_infinite() {
+            1.0 - self.knee
+        } else {
+            (1.0 - self.knee) * (self.white - self.knee) / (self.white - 1.0)
+        }
+    }
+
+    /// Applies the roll-off to one display-linear value.
+    pub fn apply(&self, x: f64) -> f64 {
+        if x <= self.knee {
+            return x;
+        }
+        let a = self.scale();
+        // `a − a² / (a + d)` equals `a · d / (a + d)` and stays finite for infinite `d`.
+        self.knee + a - a * a / (a + (x - self.knee))
+    }
+
+    /// The neutral view's shoulder for a source decoded with `transfer`: one whose nominal
+    /// peak signal (1.0) decodes above diffuse white, as camera log curves do, gets a
+    /// roll-off that brings that peak to display white. Display-referred curves (Rec.709,
+    /// sRGB, BT.1886, linear) peak at 1.0 and get none, so such sources pass through the
+    /// neutral view unchanged.
+    pub fn for_source(transfer: &TransferCurve) -> Option<Shoulder> {
+        let peak = transfer.to_linear(1.0);
+        (peak.is_finite() && peak > 1.0 + 1e-6).then_some(Shoulder {
+            knee: Shoulder::VIEW_KNEE,
+            white: peak,
+        })
+    }
 }
 
 /// Grade parameters used by the reference pipeline.
@@ -84,19 +168,34 @@ impl Default for Grade {
 pub struct OutputTransform {
     /// Working space to output primaries.
     pub from_working: Mat3,
+    /// Highlight roll-off before the clip to `[0, 1]`; `None` clips hard.
+    pub shoulder: Option<Shoulder>,
     /// Encoding applied after clipping to `[0, 1]`.
     pub encoding: TransferCurve,
 }
 
 impl OutputTransform {
-    /// Rec.709 video: Rec.709 primaries, hard clip, BT.709 OETF. A neutral Rec.709 source
-    /// passes through unchanged, and Apple Log looks like a Rec.709 camera's output of the
-    /// same scene, without highlight roll-off.
+    /// Rec.709 video with a hard clip: Rec.709 primaries, BT.709 OETF. A neutral Rec.709
+    /// source passes through unchanged. Prefer [`OutputTransform::rec709_view`], which
+    /// also handles sources with highlight headroom.
     pub fn rec709() -> Self {
         OutputTransform {
             from_working: rgb_to_rgb_matrix(&WORKING_SPACE, &RgbSpace::REC709)
                 .expect("Rec.2020 and Rec.709 are valid spaces"),
+            shoulder: None,
             encoding: TransferCurve::Rec709,
+        }
+    }
+
+    /// The neutral Rec.709 view of a source decoded with `transfer`, as the viewer and
+    /// export draw it: [`OutputTransform::rec709`] plus [`Shoulder::for_source`]. A Rec.709
+    /// source passes through unchanged; Apple Log looks like a Rec.709 camera's output of
+    /// the same scene, with a knee that keeps its highlights instead of clipping them at
+    /// diffuse white.
+    pub fn rec709_view(transfer: &TransferCurve) -> Self {
+        OutputTransform {
+            shoulder: Shoulder::for_source(transfer),
+            ..OutputTransform::rec709()
         }
     }
 }
@@ -163,6 +262,7 @@ pub struct Look {
 }
 
 impl Look {
+    /// No change.
     pub const NEUTRAL: Look = Look {
         contrast: 1.0,
         pivot: 0.18,
@@ -216,7 +316,13 @@ mod look_tests {
         }
         let mono = apply_look([0.5, 0.1, 0.05], &look);
         assert!((mono[0] - mono[1]).abs() < 1e-12 && (mono[1] - mono[2]).abs() < 1e-12);
-        let up = apply_look([0.36; 3], &Look { saturation: 1.0, ..look });
+        let up = apply_look(
+            [0.36; 3],
+            &Look {
+                saturation: 1.0,
+                ..look
+            },
+        );
         assert!((up[0] - 0.18 * 2f64.powf(1.5)).abs() < 1e-12);
     }
 }
@@ -238,7 +344,8 @@ mod tests {
         let registry = ProfileRegistry::with_builtins();
         let profile = registry.get(id).unwrap();
         let yuv = profile.yuv_format(None, None, BitDepth::TEN);
-        ReferencePipeline::new(profile, yuv, grade, OutputTransform::rec709()).unwrap()
+        let output = OutputTransform::rec709_view(&profile.transfer);
+        ReferencePipeline::new(profile, yuv, grade, output).unwrap()
     }
 
     /// 10-bit limited-range codes for a neutral Apple Log signal value.
@@ -291,8 +398,14 @@ mod tests {
         let p = pipeline("apple-log", Grade::NEUTRAL);
         let codes = apple_log_grey_codes(4.0);
         assert_close(p.to_graded_working(codes), [4.0; 3], 1e-12);
-        assert_close(p.process(codes), [1.0; 3], 1e-15);
-        // Two stops down brings it back inside the display range.
+        // The shoulder keeps 4.0 below white instead of clipping it.
+        let shoulder = p.output.shoulder.expect("Apple Log has a shoulder");
+        let shown = p.process(codes);
+        assert_close(shown, [rec709_oetf(shoulder.apply(4.0)); 3], 1e-12);
+        assert!(shown[0] > 0.98 && shown[0] < 0.995, "{shown:?}");
+        // The top of the Apple Log signal (P = 1) is display white.
+        assert_close(p.process([940.0, 512.0, 512.0]), [1.0; 3], 1e-12);
+        // Two stops down brings 4.0 to diffuse white, inside the shoulder.
         let darker = pipeline(
             "apple-log",
             Grade {
@@ -300,7 +413,88 @@ mod tests {
                 ..Grade::NEUTRAL
             },
         );
-        assert_close(darker.process(codes), [rec709_oetf(1.0); 3], 1e-12);
+        assert_close(
+            darker.process(codes),
+            [rec709_oetf(shoulder.apply(1.0)); 3],
+            1e-12,
+        );
+        // A hard-clip output shows both 4.0 and 1.0 as white.
+        let hard = ReferencePipeline {
+            output: OutputTransform::rec709(),
+            ..p.clone()
+        };
+        assert_close(hard.process(codes), [1.0; 3], 1e-15);
+    }
+
+    #[test]
+    fn shoulder_is_smooth_monotonic_and_reaches_white_at_the_source_peak() {
+        let peak = AppleLog::PUBLISHED.decode(1.0);
+        let s = Shoulder::for_source(&TransferCurve::AppleLog(AppleLog::PUBLISHED)).unwrap();
+        assert_eq!(s.white, peak);
+        assert!((s.apply(peak) - 1.0).abs() < 1e-15);
+        // Identity below the knee, same value and slope at it.
+        for x in [0.0, 0.18, 0.5, s.knee] {
+            assert_eq!(s.apply(x), x);
+        }
+        let h = 1e-7;
+        let slope = (s.apply(s.knee + h) - s.knee) / h;
+        assert!((slope - 1.0).abs() < 1e-6, "{slope}");
+        // Monotonic, below 1 until the peak, and nearly flat there.
+        let mut last = s.knee;
+        for i in 1..=10_000 {
+            let x = s.knee + (peak - s.knee) * i as f64 / 10_000.0;
+            let y = s.apply(x);
+            assert!(y > last && y <= 1.0 + 1e-15, "{x}: {y}");
+            last = y;
+        }
+        let end_slope = (s.apply(peak) - s.apply(peak - h)) / h;
+        assert!(end_slope > 0.0 && end_slope < 0.002, "{end_slope}");
+        // Diffuse white shows at about 90% Rec.709 signal; grey is untouched.
+        let white = rec709_oetf(s.apply(1.0));
+        assert!((white - 0.897).abs() < 1e-3, "{white}");
+        // Without a finite white point the curve approaches 1 and never overflows.
+        let open = Shoulder {
+            knee: 0.6,
+            white: f64::INFINITY,
+        };
+        assert!(open.apply(1e6) < 1.0 && open.apply(f64::INFINITY) == 1.0);
+    }
+
+    #[test]
+    fn srgb_viewer_shows_rec709_as_its_reference_display_does() {
+        use crate::transfer::srgb_eotf;
+        // The monitor's light equals the BT.1886 display's light for every signal.
+        for i in 0..=1000 {
+            let s = i as f64 / 1000.0;
+            let shown = srgb_eotf(rec709_to_srgb_display([s; 3])[0]);
+            assert!((shown - s.powf(2.4)).abs() < 1e-12, "{s}: {shown}");
+        }
+        // Black, white and out-of-range signals.
+        assert_close(rec709_to_srgb_display([0.0, 1.0, -0.1]), [0.0, 1.0, 0.0], 1e-15);
+        assert!((rec709_to_srgb_display([1.2; 3])[0] - 1.0).abs() < 1e-15);
+        // Grey (Rec.709 0.409) is sent darker than the raw signal: 0.376.
+        let grey = rec709_to_srgb_display([rec709_oetf(0.18); 3])[0];
+        assert!((grey - 0.376).abs() < 1e-3, "{grey}");
+    }
+
+    #[test]
+    fn display_referred_sources_get_no_shoulder() {
+        use crate::transfer::Bt1886;
+        for curve in [
+            TransferCurve::Linear,
+            TransferCurve::Rec709,
+            TransferCurve::Srgb,
+            TransferCurve::Bt1886(Bt1886 {
+                gamma: 2.4,
+                black: 0.001,
+            }),
+        ] {
+            assert_eq!(Shoulder::for_source(&curve), None, "{curve:?}");
+            assert_eq!(
+                OutputTransform::rec709_view(&curve),
+                OutputTransform::rec709()
+            );
+        }
     }
 
     #[test]
@@ -333,10 +527,7 @@ mod tests {
         let working = to_working(linear, &p.to_working);
         let graded = apply_white_balance(apply_exposure(working, 0.5), [1.1, 1.0, 0.8]);
         assert_eq!(p.to_graded_working(codes), graded);
-        assert_eq!(
-            p.process(codes),
-            output_transform(graded, &OutputTransform::rec709())
-        );
+        assert_eq!(p.process(codes), output_transform(graded, &p.output));
         let neutral = pipeline("apple-log", Grade::NEUTRAL).to_graded_working(codes);
         let gain = 0.5f64.exp2();
         assert_close(

@@ -5,8 +5,9 @@
 // mirrors this file line by line so tests can compare both against the reference.
 //
 // Order: codes -> Y'PbPr -> R'G'B' -> input curve -> working space (with exposure and white
-// balance folded into the matrix) -> contrast -> saturation -> output (neutral Rec.709, or a
-// creative LUT fed with display or re-encoded log signal) -> dither.
+// balance folded into the matrix) -> contrast -> saturation -> output (neutral Rec.709 with a
+// highlight shoulder for sources with headroom, or a creative LUT fed with display or
+// re-encoded log signal) -> dither.
 
 struct Params {
     fmt: vec4<f32>,        // code scale Y, code scale C, plane count, dither amplitude
@@ -23,7 +24,7 @@ struct Params {
     out0: vec4<f32>,       // working -> output primaries rows
     out1: vec4<f32>,
     out2: vec4<f32>,
-    output: vec4<f32>,     // output curve kind, LUT mode, LUT size, unused
+    output: vec4<f32>,     // output curve kind, LUT mode, LUT size, sRGB display (1 = on)
     log0: vec4<f32>,       // working -> LUT log space rows
     log1: vec4<f32>,
     log2: vec4<f32>,
@@ -31,7 +32,9 @@ struct Params {
     log_tf2: vec4<f32>,
     uv0: vec4<f32>,        // output uv -> source uv: a, b, tx, chroma offset x
     uv1: vec4<f32>,        //                         c, d, ty, chroma offset y
-    lut_domain: vec4<f32>, // LUT input min, max
+    lut_min: vec4<f32>,    // LUT input domain min per channel (xyz)
+    lut_max: vec4<f32>,    // LUT input domain max per channel (xyz)
+    shoulder: vec4<f32>,   // highlight knee (0 = hard clip), shoulder scale a
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -148,10 +151,20 @@ fn mul3(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, v: vec3<f32>) -> vec3<f32> 
 }
 
 fn lut_sample(v: vec3<f32>) -> vec3<f32> {
+    // Lattice point i sits at the center of texel i, so [0, 1] maps to [0.5/n, 1 - 0.5/n].
     let n = p.output.z;
-    let t = clamp((v - vec3<f32>(p.lut_domain.x)) / (p.lut_domain.y - p.lut_domain.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    let t = clamp((v - p.lut_min.xyz) / (p.lut_max.xyz - p.lut_min.xyz), vec3<f32>(0.0), vec3<f32>(1.0));
     let coord = (t * (n - 1.0) + vec3<f32>(0.5)) / n;
     return textureSampleLevel(lut, samp, coord, 0.0).rgb;
+}
+
+// Highlight roll-off in display-linear light (fc_color::Shoulder): identity up to the knee,
+// then knee + a - a^2 / (a + x - knee), which keeps value and slope at the knee.
+fn roll_off(x: f32, knee: f32, a: f32) -> f32 {
+    if (x <= knee) {
+        return x;
+    }
+    return knee + a - a * a / (a + (x - knee));
 }
 
 fn hash(pos: vec2<f32>) -> f32 {
@@ -195,8 +208,14 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         w = vec3<f32>(luma) + (w - vec3<f32>(luma)) * p.look.z;
     }
 
-    // 5. Output.
-    let display = clamp(mul3(p.out0, p.out1, p.out2, w), vec3<f32>(0.0), vec3<f32>(1.0));
+    // 5. Output: Rec.709 primaries, shoulder, clip, curve.
+    var display = max(mul3(p.out0, p.out1, p.out2, w), vec3<f32>(0.0));
+    if (p.shoulder.x > 0.0) {
+        let k = p.shoulder.x;
+        let a = p.shoulder.y;
+        display = vec3<f32>(roll_off(display.x, k, a), roll_off(display.y, k, a), roll_off(display.z, k, a));
+    }
+    display = min(display, vec3<f32>(1.0));
     var out = tf_encode3(display, vec4<f32>(p.output.x, 0.0, 0.0, 0.0), vec4<f32>(0.0));
     if (p.output.y > 0.5) {
         var lut_in = out;
@@ -206,7 +225,13 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         out = mix(out, lut_sample(lut_in), p.look.w);
     }
 
-    // 6. Dither before quantization to the swap chain.
+    // 6. On an sRGB desktop monitor: the light a BT.1886 (gamma 2.4) display would show.
+    if (p.output.w > 0.5) {
+        let light = pow(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4));
+        out = tf_encode3(light, vec4<f32>(2.0, 0.0, 0.0, 0.0), vec4<f32>(0.0));
+    }
+
+    // 7. Dither before quantization to the swap chain.
     let noise = hash(v.pos.xy) + hash(v.pos.yx + vec2<f32>(0.37, 0.71)) - 1.0;
     out = out + vec3<f32>(noise * p.fmt.w);
     return vec4<f32>(out, 1.0);

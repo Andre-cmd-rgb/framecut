@@ -11,8 +11,10 @@
 //!    Apple Log, a generic log family and 1D tables). PQ and HLG are detected and flagged.
 //! 3. [`primaries`]: matrices between RGB spaces, computed from xy chromaticities, into the
 //!    working space: scene-linear Rec.2020 primaries, D65 ([`WORKING_SPACE`]).
-//! 4. Grade in the working space (exposure and white balance gains for now).
-//! 5. Output transform to Rec.709 display.
+//! 4. Grade in the working space: exposure and white balance gains, then contrast and
+//!    saturation.
+//! 5. Output transform to Rec.709 display, with a highlight shoulder for sources (such as
+//!    camera log) whose signal holds light above diffuse white.
 //!
 //! [`profile`] holds input profiles as data (JSON files, two built in) with metadata
 //! matching, and [`lut`] parses and samples `.cube` LUTs.
@@ -27,7 +29,7 @@ pub mod yuv;
 
 pub use lut::{CubeError, CubeLut, Interpolation, Lut1d, Lut3d};
 pub use mat3::Mat3;
-pub use pipeline::{Grade, Look, OutputTransform, ReferencePipeline};
+pub use pipeline::{Grade, Look, OutputTransform, ReferencePipeline, Shoulder};
 pub use primaries::{Chromaticity, D65, Primaries, RgbSpace, rgb_to_rgb_matrix};
 pub use profile::{InputProfile, ProfileError, ProfileRegistry, Selection, SourceHints};
 pub use transfer::{TaggedTransfer, TransferCurve, UnhandledTransfer};

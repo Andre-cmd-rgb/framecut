@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use fc_color::pipeline::WORKING_LUMA;
 use fc_color::{
-    BitDepth, InputProfile, Look, Lut3d, Mat3, Range, RgbSpace, TransferCurve, WORKING_SPACE,
-    YuvFormat, YuvMatrix, rgb_to_rgb_matrix,
+    BitDepth, InputProfile, Look, Lut3d, Mat3, Range, RgbSpace, Shoulder, TransferCurve,
+    WORKING_SPACE, YuvFormat, YuvMatrix, rgb_to_rgb_matrix,
 };
 
 use crate::{PlaneSetup, UvTransform};
 
 /// Number of `vec4<f32>` in the shader's `Params` struct.
-pub const PARAM_VEC4S: usize = 23;
+pub const PARAM_VEC4S: usize = 25;
 
 /// The shader's uniform block, laid out exactly like `Params` in `grade.wgsl`.
 #[repr(C)]
@@ -41,7 +41,31 @@ pub(crate) mod idx {
     pub const LOG_TF: usize = 18;
     pub const UV0: usize = 20;
     pub const UV1: usize = 21;
-    pub const LUT_DOMAIN: usize = 22;
+    pub const LUT_MIN: usize = 22;
+    pub const LUT_MAX: usize = 23;
+    pub const SHOULDER: usize = 24;
+
+    /// `(field name in grade.wgsl, index)` for every constant above, for the layout test.
+    #[cfg(test)]
+    pub const ALL: [(&str, usize); 17] = [
+        ("fmt", LAYOUT),
+        ("levels", LEVELS),
+        ("yuv0", YUV),
+        ("in_tf", IN_TF),
+        ("in_tf2", IN_TF + 1),
+        ("in0", IN),
+        ("look", LOOK),
+        ("out0", OUT),
+        ("output", OUTPUT),
+        ("log0", LOG),
+        ("log_tf", LOG_TF),
+        ("log_tf2", LOG_TF + 1),
+        ("uv0", UV0),
+        ("uv1", UV1),
+        ("lut_min", LUT_MIN),
+        ("lut_max", LUT_MAX),
+        ("shoulder", SHOULDER),
+    ];
 }
 
 /// How a source is decoded: Y′CbCr format, input curve and primaries.
@@ -100,8 +124,15 @@ pub struct GradeSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputEncoding {
-    /// Rec.709 primaries and OETF: the SDR delivery and viewer default.
+    /// Rec.709 primaries and OETF: the SDR delivery signal, for export and for a viewer on
+    /// a Rec.709 (BT.1886) display.
     Rec709,
+    /// The Rec.709 picture as a BT.1886 reference display (gamma 2.4) shows it, re-encoded
+    /// with the sRGB curve: the on-screen viewer on an SDR desktop monitor. Showing
+    /// [`OutputEncoding::Rec709`] there lifts shadows (see
+    /// [`fc_color::pipeline::rec709_to_srgb_display`]). Creative LUTs still see the
+    /// Rec.709 signal.
+    Rec709OnSrgbDisplay,
     /// Rec.709 primaries with the sRGB curve.
     Srgb,
     /// Rec.709 primaries, linear light.
@@ -137,7 +168,8 @@ pub fn white_balance_gains(temperature: f64, tint: f64) -> [f64; 3] {
     [r / s, g / s, b / s]
 }
 
-fn curve(c: &TransferCurve) -> Result<([f32; 4], [f32; 4]), ParamsError> {
+/// The shader packing of a curve (see `tf_decode` in grade.wgsl).
+pub(crate) fn curve(c: &TransferCurve) -> Result<([f32; 4], [f32; 4]), ParamsError> {
     Ok(match c {
         TransferCurve::Linear => ([0.0; 4], [0.0; 4]),
         TransferCurve::Rec709 => ([1.0, 0.0, 0.0, 0.0], [0.0; 4]),
@@ -186,10 +218,27 @@ fn scaled(m: &Mat3, gains: [f64; 3]) -> Mat3 {
     Mat3(out)
 }
 
+/// `v` if finite, otherwise `fallback`: a NaN or infinite grade value must not reach the
+/// shader, where it would turn the whole picture into NaN.
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
 /// Builds the shader parameters for one source and grade.
 ///
+/// The code levels follow the decoded frame's bit depth (`planes.bit_depth`), which is what
+/// the shader reads; `color.yuv.depth` is only used if that depth is out of range.
+///
 /// `chroma_texels` is the allocated size of the chroma texture, used to position chroma
-/// samples: H.264 and HEVC put 4:2:0 and 4:2:2 chroma at the left luma sample.
+/// samples. Chroma is assumed sited as H.264 and HEVC default to (chroma location
+/// "left"): 4:2:0 and 4:2:2 chroma sits horizontally on the even luma columns, and 4:2:0
+/// chroma vertically halfway between its two luma rows.
+///
+/// `dither_bits` is the bit depth of the target the shader output is quantized to (1 to
+/// 16); `None` or an out-of-range depth disables dither.
+///
+/// Non-finite exposure, temperature, tint, contrast or saturation count as neutral. A
+/// negative contrast counts as 0 and a pivot that is not positive as 0.18.
 pub fn build_params(
     planes: &PlaneSetup,
     color: &ColorSetup,
@@ -201,13 +250,18 @@ pub fn build_params(
 ) -> Result<ShaderParams, ParamsError> {
     let mut p = [[0.0f32; 4]; PARAM_VEC4S];
 
+    let dither = match dither_bits {
+        Some(b @ 1..=16) => 1.0 / ((1u32 << b) - 1) as f32,
+        _ => 0.0,
+    };
     p[idx::LAYOUT] = [
         planes.code_scale,
         planes.code_scale,
         planes.planes as f32,
-        dither_bits.map_or(0.0, |b| 1.0 / ((1u32 << b) - 1) as f32),
+        dither,
     ];
-    let l = color.yuv.range.levels(color.yuv.depth);
+    let depth = BitDepth::new(planes.bit_depth).unwrap_or(color.yuv.depth);
+    let l = color.yuv.range.levels(depth);
     p[idx::LEVELS] = [
         l.luma_zero as f32,
         l.luma_span as f32,
@@ -222,29 +276,39 @@ pub fn build_params(
 
     let to_working =
         rgb_to_rgb_matrix(&color.space, &WORKING_SPACE).ok_or(ParamsError::DegenerateSpace)?;
-    let wb = white_balance_gains(grade.temperature, grade.tint);
-    let exposure = grade.exposure_stops.exp2();
+    let wb = white_balance_gains(
+        finite_or(grade.temperature, 0.0),
+        finite_or(grade.tint, 0.0),
+    );
+    let exposure = finite_or(grade.exposure_stops, 0.0).exp2();
     let graded = scaled(&to_working, wb.map(|g| g * exposure));
     p[idx::IN..idx::IN + 3].copy_from_slice(&rows(&graded));
 
     let lut_strength = grade
         .lut
         .as_ref()
-        .map_or(0.0, |l| l.strength.clamp(0.0, 1.0));
+        .map_or(0.0, |l| finite_or(l.strength, 0.0).clamp(0.0, 1.0));
+    let pivot = finite_or(grade.look.pivot, 0.18);
     p[idx::LOOK] = [
-        grade.look.contrast as f32,
-        grade.look.pivot as f32,
-        grade.look.saturation as f32,
+        finite_or(grade.look.contrast, 1.0).max(0.0) as f32,
+        if pivot > 0.0 { pivot } else { 0.18 } as f32,
+        finite_or(grade.look.saturation, 1.0) as f32,
         lut_strength as f32,
     ];
 
+    // The neutral view (fc_color::OutputTransform::rec709_view): Rec.709 primaries, a
+    // highlight shoulder for sources with headroom, then the output curve.
     let from_working =
         rgb_to_rgb_matrix(&WORKING_SPACE, &RgbSpace::REC709).ok_or(ParamsError::DegenerateSpace)?;
     p[idx::OUT..idx::OUT + 3].copy_from_slice(&rows(&from_working));
-    let out_kind = match output {
-        OutputEncoding::Linear => 0.0,
-        OutputEncoding::Rec709 => 1.0,
-        OutputEncoding::Srgb => 2.0,
+    if let Some(s) = Shoulder::for_source(&color.transfer) {
+        p[idx::SHOULDER] = [s.knee as f32, s.scale() as f32, 0.0, 0.0];
+    }
+    let (out_kind, on_srgb_display) = match output {
+        OutputEncoding::Linear => (0.0, 0.0),
+        OutputEncoding::Rec709 => (1.0, 0.0),
+        OutputEncoding::Rec709OnSrgbDisplay => (1.0, 1.0),
+        OutputEncoding::Srgb => (2.0, 0.0),
     };
     let (lut_mode, lut_size) = match &grade.lut {
         Some(l) if lut_strength > 0.0 => (
@@ -256,11 +320,12 @@ pub fn build_params(
         ),
         _ => (0.0, 0.0),
     };
-    p[idx::OUTPUT] = [out_kind, lut_mode, lut_size, 0.0];
+    p[idx::OUTPUT] = [out_kind, lut_mode, lut_size, on_srgb_display];
 
     if let Some(l) = &grade.lut {
         let d = l.lut.domain();
-        p[idx::LUT_DOMAIN] = [d.min[0] as f32, d.max[0] as f32, 0.0, 0.0];
+        p[idx::LUT_MIN] = [d.min[0] as f32, d.min[1] as f32, d.min[2] as f32, 0.0];
+        p[idx::LUT_MAX] = [d.max[0] as f32, d.max[1] as f32, d.max[2] as f32, 0.0];
         if l.input == LutInput::SourceLog {
             let to_source = rgb_to_rgb_matrix(&WORKING_SPACE, &color.space)
                 .ok_or(ParamsError::DegenerateSpace)?;
@@ -291,9 +356,83 @@ mod tests {
         let wgsl = crate::GRADE_WGSL;
         let start = wgsl.find("struct Params {").unwrap();
         let end = start + wgsl[start..].find("};").unwrap();
-        let fields = wgsl[start..end].matches("vec4<f32>").count();
-        assert_eq!(fields, PARAM_VEC4S);
+        // Field names in declaration order; every field is a vec4<f32>.
+        let fields: Vec<&str> = wgsl[start..end]
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (name, ty) = line.split_once(':')?;
+                assert!(ty.trim_start().starts_with("vec4<f32>,"), "{line}");
+                Some(name.trim())
+            })
+            .collect();
+        assert_eq!(fields.len(), PARAM_VEC4S);
+        for (name, index) in idx::ALL {
+            assert_eq!(fields[index], name, "idx for `{name}`");
+        }
         assert_eq!(std::mem::size_of::<ShaderParams>(), PARAM_VEC4S * 16);
+    }
+
+    fn setup_for(format: &str, chroma: fc_media::ChromaSubsampling) -> PlaneSetup {
+        PlaneSetup::for_layout(&fc_media::PixelLayout {
+            format: format.into(),
+            bit_depth: 10,
+            chroma,
+            planar: true,
+            alpha: false,
+        })
+        .unwrap()
+    }
+
+    fn chroma_offsets(planes: &PlaneSetup, chroma_texels: (u32, u32)) -> (f32, f32) {
+        let color = ColorSetup::from_profile(
+            fc_color::ProfileRegistry::with_builtins()
+                .get("rec709")
+                .unwrap(),
+            None,
+            None,
+            BitDepth::TEN,
+        );
+        let p = build_params(
+            planes,
+            &color,
+            &GradeSettings::default(),
+            OutputEncoding::Rec709,
+            UvTransform::new(0, (1.0, 1.0)),
+            chroma_texels,
+            None,
+        )
+        .unwrap();
+        (p.0[idx::UV0][3], p.0[idx::UV1][3])
+    }
+
+    #[test]
+    fn chroma_is_sampled_at_left_sited_positions() {
+        use fc_media::ChromaSubsampling as Cs;
+        // Luma column x (texel center (x + 0.5) / w) must read chroma sample x / 2, whose
+        // texel center is (x / 2 + 0.5) / (w / 2), for 4:2:0 and 4:2:2.
+        let w = 1920u32;
+        for planes in [
+            setup_for("p010le", Cs::Cs420),
+            setup_for("yuv422p10le", Cs::Cs422),
+        ] {
+            let (ox, oy) = chroma_offsets(&planes, (w / 2, 540));
+            assert_eq!(
+                oy, 0.0,
+                "4:2:0 chroma is centered vertically; 4:2:2 is not subsampled"
+            );
+            for x in [0u32, 2, 100, 1918] {
+                let u = (x as f32 + 0.5) / w as f32;
+                let chroma_texel = (u + ox) * (w / 2) as f32 - 0.5;
+                assert!(
+                    (chroma_texel - (x / 2) as f32).abs() < 1e-3,
+                    "x {x}: {chroma_texel}"
+                );
+            }
+        }
+        // 4:4:4 has no offset.
+        let full = setup_for("yuv444p10le", Cs::Cs444);
+        assert_eq!(chroma_offsets(&full, (w, 1080)), (0.0, 0.0));
     }
 
     #[test]
