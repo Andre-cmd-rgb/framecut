@@ -20,9 +20,9 @@ use fc_media::{
 use ffmpeg_next::ffi;
 use ffmpeg_next::ffi::AVPixelFormat as Pix;
 
-use crate::PROVIDER;
 use crate::convert::cstr;
 use crate::frames::OwnedFrame;
+use crate::{PROVIDER, av_err, log};
 
 /// Encoder families that need their own options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,11 +262,31 @@ impl Drop for Dict {
     }
 }
 
-pub(crate) fn av_err(code: i32) -> String {
-    let mut buf = [0 as std::os::raw::c_char; 128];
-    // SAFETY: buffer and length match.
-    unsafe { ffi::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
-    cstr(buf.as_ptr()).unwrap_or_else(|| format!("error {code}"))
+/// An owned packet.
+pub(crate) struct Packet(pub *mut ffi::AVPacket);
+
+impl Packet {
+    pub fn alloc() -> Packet {
+        // SAFETY: plain allocation.
+        let p = unsafe { ffi::av_packet_alloc() };
+        assert!(!p.is_null(), "out of memory allocating a packet");
+        Packet(p)
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        // SAFETY: we own the packet.
+        unsafe { ffi::av_packet_free(&mut self.0) };
+    }
+}
+
+/// `message`, followed by the reason FFmpeg logged meanwhile, if it adds anything.
+fn with_reason(message: String, logged: &[String]) -> String {
+    match log::explain(logged) {
+        Some(reason) if !message.contains(reason) => format!("{message} ({reason})"),
+        _ => message,
+    }
 }
 
 /// Opens `cand` with the settings of `video`. `threads` bounds software encoder threads.
@@ -406,9 +426,12 @@ pub(crate) fn open_encoder(
         }
     }
     // SAFETY: opening a configured context; options left in `opts` were not recognized.
-    let r = unsafe { ffi::avcodec_open2(ctx.0, codec, &mut opts.0) };
+    let (r, logged) = log::capture(|| unsafe { ffi::avcodec_open2(ctx.0, codec, &mut opts.0) });
     if r < 0 {
-        return Err(format!("could not open: {}", av_err(r)));
+        return Err(with_reason(
+            format!("could not open: {}", av_err(r)),
+            &logged,
+        ));
     }
     Ok((ctx, pix))
 }
@@ -417,6 +440,7 @@ pub(crate) fn open_encoder(
 fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
     let (ctx, pix) = open_encoder(cand, video, 1, true)?;
     let frame = OwnedFrame::alloc();
+    let pkt = Packet::alloc();
     // SAFETY: a fresh frame sized for the encoder; filled black before sending.
     unsafe {
         let f = &mut *frame.0;
@@ -430,7 +454,7 @@ fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
             return Err(format!("test picture: {}", av_err(r)));
         }
         let lines: [isize; 4] = std::array::from_fn(|i| f.linesize[i] as isize);
-        ffi::av_image_fill_black(
+        let r = ffi::av_image_fill_black(
             f.data.as_ptr(),
             lines.as_ptr(),
             pix,
@@ -438,6 +462,9 @@ fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
             f.width,
             f.height,
         );
+        if r < 0 {
+            return Err(format!("test picture: {}", av_err(r)));
+        }
         let r = ffi::avcodec_send_frame(ctx.0, frame.0);
         if r < 0 {
             return Err(format!("test encode failed: {}", av_err(r)));
@@ -446,26 +473,42 @@ fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
         if r < 0 {
             return Err(format!("test encode failed: {}", av_err(r)));
         }
-        let mut pkt = ffi::av_packet_alloc();
         let mut packets = 0;
-        let result = loop {
-            let r = ffi::avcodec_receive_packet(ctx.0, pkt);
+        loop {
+            let r = ffi::avcodec_receive_packet(ctx.0, pkt.0);
             if r == 0 {
                 packets += 1;
-                ffi::av_packet_unref(pkt);
+                ffi::av_packet_unref(pkt.0);
                 continue;
             }
             if r == ffi::AVERROR_EOF {
-                break if packets > 0 {
+                return if packets > 0 {
                     Ok(())
                 } else {
                     Err("test encode produced no data".into())
                 };
             }
-            break Err(format!("test encode failed: {}", av_err(r)));
-        };
-        ffi::av_packet_free(&mut pkt);
-        result
+            return Err(format!("test encode failed: {}", av_err(r)));
+        }
+    }
+}
+
+/// What decides whether an encoder works with some settings: the codec, picture size and
+/// rate, bit depth, chroma and kind of rate control. Bitrates, keyframe spacing and color
+/// tags don't, so changing them doesn't cost another test encode. (If an encoder did reject
+/// a bitrate, opening the writer would still fail with that encoder's message.)
+fn probe_key(video: &VideoEncoding) -> VideoEncoding {
+    VideoEncoding {
+        color: ColorTags::UNKNOWN,
+        rate: match video.rate {
+            RateControl::Vbr { .. } => RateControl::Vbr {
+                average_bps: 0,
+                peak_bps: 0,
+            },
+            other => other,
+        },
+        keyframe_interval: 0,
+        ..video.clone()
     }
 }
 
@@ -476,13 +519,16 @@ fn cache() -> &'static Mutex<HashMap<ProbeKey, Result<(), String>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Verifies a candidate once per process and settings.
+/// Verifies a candidate once per process and settings (see [`probe_key`]). Hardware
+/// encoders that aren't present log their failures; those messages end up in the result
+/// instead of on stderr.
 fn verified(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
-    let key = (cand.name, video.clone());
+    let key = (cand.name, probe_key(video));
     if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return hit.clone();
     }
-    let result = verify(cand, video);
+    let (result, logged) = log::capture(|| verify(cand, video));
+    let result = result.map_err(|e| with_reason(e, &logged));
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -197,20 +197,16 @@ fn check_file(path: &Path, spec: &WriterSpec, frames: u64) -> fc_media::SourceDe
     assert_eq!((v.width, v.height), (spec.video.width, spec.video.height));
     assert_eq!(vs.frame_count, Some(frames), "frame count");
     assert_eq!(v.color, REC709, "color tags");
-    let dur = vs.duration.expect("video duration").as_secs_f64();
-    let want = frames as f64 / 24.0;
-    assert!(
-        (dur - want).abs() <= 1.0 / 24.0,
-        "video duration {dur} vs {want}"
-    );
+    assert_eq!(v.rotation, 0);
+    // Exactly as long as the pictures written: the last one lasts a whole frame too.
+    let want = spec.video.frame_rate.time_of_frame(frames as i64);
+    assert_eq!(vs.duration, Some(want), "video duration");
     let (as_, a) = desc.audio().expect("audio stream");
     assert_eq!(as_.codec, "aac");
     assert_eq!((a.sample_rate, a.channels), (48_000, 2));
-    let adur = as_.duration.expect("audio duration").as_secs_f64();
-    assert!(
-        (adur - want).abs() <= 1.0 / 24.0,
-        "audio duration {adur} vs {want}"
-    );
+    // AAC encodes 1024 samples ahead of the first one (priming); the edit list hides them,
+    // so the sound lasts exactly as long as the samples written.
+    assert_eq!(as_.duration, Some(want), "audio duration");
     desc
 }
 
@@ -412,4 +408,77 @@ fn hardware_preference_is_honored() {
         !hw_only.is_available(),
         "ProRes has no hardware encoder here"
     );
+}
+
+/// Top-level box types of an MP4 or MOV file, in order.
+fn top_level_boxes(path: &Path) -> Vec<String> {
+    let data = std::fs::read(path).unwrap();
+    let mut boxes = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as u64;
+        let kind = String::from_utf8_lossy(&data[at + 4..at + 8]).into_owned();
+        let size = match size {
+            1 => u64::from_be_bytes(data[at + 8..at + 16].try_into().unwrap()),
+            0 => (data.len() - at) as u64,
+            s => s,
+        };
+        boxes.push(kind);
+        if size < 8 {
+            break;
+        }
+        at += size as usize;
+    }
+    boxes
+}
+
+#[test]
+fn fast_start_puts_the_index_first() {
+    let mut s = spec(
+        VideoCodec::ProRes(ProResProfile::Proxy),
+        320,
+        240,
+        10,
+        ChromaSubsampling::Cs422,
+    );
+    for fast in [true, false] {
+        s.fast_start = fast;
+        let path = out_dir().join(format!("faststart-{fast}.mov"));
+        write(&path, &s, 12, [0.5, 0.5, 0.5]).unwrap();
+        let boxes = top_level_boxes(&path);
+        let moov = boxes.iter().position(|b| b == "moov").expect("moov");
+        let mdat = boxes.iter().position(|b| b == "mdat").expect("mdat");
+        assert_eq!(moov < mdat, fast, "{boxes:?}");
+        check_file(&path, &s, 12);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn bad_paths_and_junk_files_fail_cleanly() {
+    let s = spec(
+        VideoCodec::ProRes(ProResProfile::Proxy),
+        320,
+        240,
+        10,
+        ChromaSubsampling::Cs422,
+    );
+    // A folder that doesn't exist: an I/O error, not a panic, and nothing created.
+    let path = out_dir().join("missing-folder").join("x.mov");
+    let err = registry()
+        .create_writer(&path, &s, &EncodePreferences::default())
+        .unwrap_err();
+    assert!(matches!(err, MediaError::Io { .. }), "{err}");
+    assert!(!path.exists());
+    // Decoding a file that isn't media: an error, not a panic.
+    let junk = out_dir().join("junk.mov");
+    std::fs::write(&junk, b"not a movie at all").unwrap();
+    assert!(FfmpegProvider::new().probe(&junk).is_err());
+    assert!(
+        FfmpegProvider::new()
+            .open_video(&junk, 0, &DecodePreferences::default())
+            .is_err()
+    );
+    assert!(FfmpegProvider::new().stream_times(&junk, 0).is_err());
+    let _ = std::fs::remove_file(junk);
 }

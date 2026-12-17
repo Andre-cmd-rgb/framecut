@@ -5,7 +5,6 @@
 //! filtering it down to left-sited 4:2:0 or 4:2:2, the siting H.264, HEVC and ProRes
 //! assume. The stream and the container carry the same color tags.
 
-use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -16,11 +15,14 @@ use fc_media::{
 };
 use ffmpeg_next::ffi;
 
-use crate::encode::{self, CodecCtx, Dict, av_err, pix_name};
+use crate::encode::{self, CodecCtx, Dict, Packet, pix_name};
 use crate::frames::OwnedFrame;
-use crate::{PROVIDER, ff_err};
+use crate::{AVERROR_EAGAIN, PROVIDER, av_err, c_path, ff_err};
 
-const EAGAIN: i32 = 11;
+/// Most pictures kept for the encoder at once. Encoders hold on to the pictures they were
+/// given (frame threads, look-ahead), so the writer converts into a picture they don't use;
+/// beyond this many it waits by copying instead of growing.
+const MAX_PICTURES: usize = 16;
 
 /// The muxer context and its file.
 struct Output(*mut ffi::AVFormatContext);
@@ -46,12 +48,41 @@ impl Drop for Scaler {
     }
 }
 
-struct Packet(*mut ffi::AVPacket);
+/// How every picture handed to the encoder is described.
+#[derive(Clone, Copy)]
+struct PictureFormat {
+    width: i32,
+    height: i32,
+    pix: ffi::AVPixelFormat,
+    range: ffi::AVColorRange,
+    primaries: ffi::AVColorPrimaries,
+    transfer: ffi::AVColorTransferCharacteristic,
+    matrix: ffi::AVColorSpace,
+}
 
-impl Drop for Packet {
-    fn drop(&mut self) {
-        // SAFETY: we own the packet.
-        unsafe { ffi::av_packet_free(&mut self.0) };
+impl PictureFormat {
+    /// A new picture buffer in this format, tagged like the stream.
+    fn alloc(&self) -> Result<OwnedFrame, MediaError> {
+        let frame = OwnedFrame::alloc();
+        // SAFETY: a fresh frame, described and then given buffers.
+        unsafe {
+            let f = &mut *frame.0;
+            f.width = self.width;
+            f.height = self.height;
+            f.format = self.pix as i32;
+            f.color_range = self.range;
+            f.color_primaries = self.primaries;
+            f.color_trc = self.transfer;
+            f.colorspace = self.matrix;
+            f.chroma_location = ffi::AVChromaLocation::AVCHROMA_LOC_LEFT;
+            // Shown for one frame period (the encoder's time base is the frame rate).
+            f.duration = 1;
+            let r = ffi::av_frame_get_buffer(frame.0, 0);
+            if r < 0 {
+                return Err(err("picture buffer", r));
+            }
+        }
+        Ok(frame)
     }
 }
 
@@ -59,16 +90,44 @@ struct VideoOut {
     enc: CodecCtx,
     stream: i32,
     sws: Scaler,
-    frame: OwnedFrame,
+    format: PictureFormat,
+    /// Picture buffers; the encoder may still hold some of them.
+    pictures: Vec<OwnedFrame>,
     tb: TimeBase,
     width: u32,
     height: u32,
     last_pts: Option<i64>,
-    /// Input gain correction in 1/65536 units, see [`gain_correction`].
-    gain: Option<u32>,
-    /// Corrected copy of the picture when `gain` is set.
+    /// The picture scaled by [`GAIN_CORRECTION`].
     scratch: Vec<u16>,
     threads: u16,
+}
+
+/// Index of a picture buffer in `pictures` the encoder no longer holds, to convert the next
+/// picture into. The encoder keeps references to pictures it hasn't finished with (frame
+/// threads, look-ahead); writing into one of those would need a copy of the whole picture
+/// first, so another buffer is used, up to [`MAX_PICTURES`].
+fn free_picture(
+    pictures: &mut Vec<OwnedFrame>,
+    format: &PictureFormat,
+) -> Result<usize, MediaError> {
+    // SAFETY: valid frames.
+    let free =
+        (0..pictures.len()).find(|&i| unsafe { ffi::av_frame_is_writable(pictures[i].0) } != 0);
+    match free {
+        Some(i) => Ok(i),
+        None if pictures.len() < MAX_PICTURES => {
+            pictures.push(format.alloc()?);
+            Ok(pictures.len() - 1)
+        }
+        None => {
+            // SAFETY: valid frame; copies it away from the encoder's reference.
+            let r = unsafe { ffi::av_frame_make_writable(pictures[0].0) };
+            if r < 0 {
+                return Err(err("picture buffer", r));
+            }
+            Ok(0)
+        }
+    }
 }
 
 /// From 16-bit RGB, `swscale` builds limited-range Y′CbCr in a 16-bit intermediate whose
@@ -76,13 +135,11 @@ struct VideoOut {
 /// (219·65535/255 instead of 219·256), then shifts down to the output depth. White lands at
 /// 943 instead of 940 at 10 bits (236 instead of 235 at 8) and chroma gains are 0.4% too
 /// large. Scaling the RGB input by 65280/65535 gives exact BT.709 code values: the
-/// conversion is linear and the offsets are already right. Checked in the unit tests below.
-fn gain_correction(range: fc_media::ColorRange) -> Option<u32> {
-    if range == fc_media::ColorRange::Full {
-        return None;
-    }
-    Some((65280u64 * 65536 / 65535) as u32)
-}
+/// conversion is linear and the offsets are already right. Full range goes through the same
+/// intermediate and then expands it, so it needs the same correction (without it mid-gray
+/// lands 0.5% high and white clips). Checked in the unit tests below.
+/// 65280/65535 in 1/65536 units.
+const GAIN_CORRECTION: u32 = (65280u64 * 65536 / 65535) as u32;
 
 unsafe extern "C" fn borrowed(_: *mut std::ffi::c_void, _: *mut u8) {}
 
@@ -118,6 +175,8 @@ fn scale_into(
         }
         let r = ffi::sws_frame_start(sws.0, dst.0, src.0);
         if r < 0 {
+            // A failed start can leave a reference to `src` (and so to `pixels`) behind.
+            ffi::sws_frame_end(sws.0);
             return Err(err("color conversion", r));
         }
         let mut r = ffi::sws_send_slice(sws.0, 0, height);
@@ -252,8 +311,7 @@ impl FfmpegWriter {
                 .min(u16::MAX as usize) as u16,
             n => n,
         };
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| MediaError::Unsupported(format!("path with NUL: {}", path.display())))?;
+        let c_path = c_path(path)?;
         let format_name = match spec.container {
             Container::Mp4 => c"mp4",
             Container::Mov => c"mov",
@@ -307,23 +365,16 @@ impl FfmpegWriter {
         };
 
         let sws = scaler(spec, pix, threads)?;
-        let frame = OwnedFrame::alloc();
-        // SAFETY: a frame buffer in the encoder's layout, tagged like the stream.
-        unsafe {
-            let f = &mut *frame.0;
-            f.width = v.width as i32;
-            f.height = v.height as i32;
-            f.format = pix as i32;
-            f.color_range = encode::range(v.color.range);
-            f.color_primaries = encode::primaries(&v.color.primaries);
-            f.color_trc = encode::transfer(&v.color.transfer);
-            f.colorspace = encode::matrix(&v.color.matrix);
-            f.chroma_location = ffi::AVChromaLocation::AVCHROMA_LOC_LEFT;
-            let r = ffi::av_frame_get_buffer(frame.0, 0);
-            if r < 0 {
-                return Err(err("picture buffer", r));
-            }
-        }
+        let format = PictureFormat {
+            width: v.width as i32,
+            height: v.height as i32,
+            pix,
+            range: encode::range(v.color.range),
+            primaries: encode::primaries(&v.color.primaries),
+            transfer: encode::transfer(&v.color.transfer),
+            matrix: encode::matrix(&v.color.matrix),
+        };
+        let first_picture = format.alloc()?;
 
         // SAFETY: opening the file into the muxer's I/O context, then writing the header.
         unsafe {
@@ -359,18 +410,17 @@ impl FfmpegWriter {
                 enc: venc,
                 stream: vstream,
                 sws,
-                frame,
+                format,
+                pictures: vec![first_picture],
                 tb: v.frame_rate.as_time_base(),
                 width: v.width,
                 height: v.height,
                 last_pts: None,
-                gain: gain_correction(v.color.range),
                 scratch: Vec::new(),
                 threads,
             },
             audio,
-            // SAFETY: plain allocation.
-            pkt: Packet(unsafe { ffi::av_packet_alloc() }),
+            pkt: Packet::alloc(),
             out,
             path: path.to_path_buf(),
             info,
@@ -390,7 +440,7 @@ impl FfmpegWriter {
             // SAFETY: valid encoder, packet and muxer; the muxer takes the packet's data.
             unsafe {
                 let r = ffi::avcodec_receive_packet(enc, self.pkt.0);
-                if r == -EAGAIN || r == ffi::AVERROR_EOF {
+                if r == AVERROR_EAGAIN || r == ffi::AVERROR_EOF {
                     return Ok(());
                 }
                 if r < 0 {
@@ -402,6 +452,13 @@ impl FfmpegWriter {
                         },
                         r,
                     ));
+                }
+                if !audio && (*self.pkt.0).duration <= 0 {
+                    // Encoders with a delay (B-frames, hardware queues) don't always carry
+                    // picture durations through. The muxer times every sample but the last
+                    // from the next one's timestamp; the last one needs this, or the file
+                    // ends a frame early. The time base is one frame.
+                    (*self.pkt.0).duration = 1;
                 }
                 let st = *(*self.out.0).streams.add(stream as usize);
                 ffi::av_packet_rescale_ts(self.pkt.0, (*enc).time_base, (*st).time_base);
@@ -544,25 +601,16 @@ impl MediaWriter for FfmpegWriter {
             )));
         }
         v.last_pts = Some(ticks);
+        let i = free_picture(&mut v.pictures, &v.format)?;
         let pixels = &picture.pixels[..row * v.height as usize];
-        let pixels = match v.gain {
-            Some(gain) => {
-                apply_gain(pixels, &mut v.scratch, gain, v.threads);
-                &v.scratch[..]
-            }
-            None => pixels,
-        };
-        // The encoder may still reference the previous picture.
-        // SAFETY: valid frame.
-        let r = unsafe { ffi::av_frame_make_writable(v.frame.0) };
-        if r < 0 {
-            return Err(err("picture buffer", r));
-        }
-        scale_into(&v.sws, pixels, v.width, v.height, &v.frame)?;
-        // SAFETY: a converted frame for an open encoder.
+        apply_gain(pixels, &mut v.scratch, GAIN_CORRECTION, v.threads);
+        let pixels = &v.scratch[..];
+        let frame = &v.pictures[i];
+        scale_into(&v.sws, pixels, v.width, v.height, frame)?;
+        // SAFETY: a converted frame for an open encoder, which takes its own reference.
         unsafe {
-            (*v.frame.0).pts = ticks;
-            let r = ffi::avcodec_send_frame(v.enc.0, v.frame.0);
+            (*frame.0).pts = ticks;
+            let r = ffi::avcodec_send_frame(v.enc.0, frame.0);
             if r < 0 {
                 return Err(err("encode video", r));
             }
@@ -670,13 +718,8 @@ mod tests {
     fn convert(spec: &WriterSpec, pix: ffi::AVPixelFormat, pixels: &[u16]) -> OwnedFrame {
         let v = &spec.video;
         let mut scratch = Vec::new();
-        let pixels = match gain_correction(v.color.range) {
-            Some(g) => {
-                apply_gain(pixels, &mut scratch, g, 2);
-                &scratch[..]
-            }
-            None => pixels,
-        };
+        apply_gain(pixels, &mut scratch, GAIN_CORRECTION, 2);
+        let pixels = &scratch[..];
         // Two threads, so slice boundaries are exercised as in the writer.
         let sws = scaler(spec, pix, 2).unwrap();
         let frame = OwnedFrame::alloc();
@@ -830,6 +873,71 @@ mod tests {
                 (got_cr - want_cr).abs() <= 1.0,
                 "{pix:?}: Cr {got_cr}, want {want_cr}"
             );
+        }
+    }
+
+    #[test]
+    fn white_lands_on_nominal_peak_without_clipping() {
+        // The gain correction maps input white (65535) to exactly 940 at 10 bits: the top of
+        // the nominal range, so nothing in range clips, and the input format can't carry
+        // super-whites. One code below white stays one step below.
+        let s = spec(64, 16, 10, ChromaSubsampling::Cs420);
+        for (v, want) in [
+            (65535u16, 940.0),
+            (65535 - 64, 939.0),
+            (0, 64.0),
+            (64, 65.0),
+        ] {
+            let pic: Vec<u16> = (0..64 * 16).flat_map(|_| [v, v, v, 65535]).collect();
+            let f = convert(&s, ffi::AVPixelFormat::AV_PIX_FMT_P010LE, &pic);
+            let y = sample(&f, 0, 20, 6);
+            let want_y = 64.0 + 876.0 * f64::from(v) / 65535.0;
+            assert!((y - want_y).abs() <= 0.5, "input {v}: Y {y}, want {want_y}");
+            assert!(
+                (y - want).abs() <= 0.5,
+                "input {v}: Y {y}, want about {want}"
+            );
+            assert_eq!(sample(&f, 1, 20, 6), 512.0, "neutral chroma for {v}");
+        }
+    }
+
+    #[test]
+    fn full_range_reaches_both_ends() {
+        // Full range: Y' = 1023·Y, Cb = 512 + 1023·Pb (BT.709 equations, H.273 range 1).
+        let full10 = |rgb: [f64; 3]| {
+            let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            [
+                1023.0 * y,
+                (512.0 + 1023.0 * (rgb[2] - y) / 1.8556).min(1023.0),
+                (512.0 + 1023.0 * (rgb[0] - y) / 1.5748).min(1023.0),
+            ]
+        };
+        let mut s = spec(64, 16, 10, ChromaSubsampling::Cs420);
+        s.video.color.range = fc_media::ColorRange::Full;
+        for rgb in [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [0.8, 0.7, 0.1],
+            [0.25, 0.5, 0.75],
+        ] {
+            let f = convert(
+                &s,
+                ffi::AVPixelFormat::AV_PIX_FMT_P010LE,
+                &picture(64, 16, |_| rgb),
+            );
+            let got = [
+                sample(&f, 0, 20, 6),
+                sample(&f, 1, 20, 6),
+                sample(&f, 1, 21, 6),
+            ];
+            let want = full10(rgb);
+            for c in 0..3 {
+                assert!(
+                    (got[c] - want[c]).abs() <= 1.0,
+                    "full range {rgb:?}: got {got:?}, want {want:?}"
+                );
+            }
         }
     }
 }
