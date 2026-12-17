@@ -96,6 +96,11 @@ pub fn decode_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let body = &data[HEADER_LEN..data.len() - END.len()];
+    // One byte encodes at most a run of 62 pixels; a header promising more than the body can
+    // hold is corrupt, and must not reserve memory for it.
+    if pixels > body.len() as u64 * 62 {
+        return None;
+    }
     let mut out = Vec::with_capacity(pixels as usize * 4);
     let mut index = [[0u8; 4]; 64];
     let mut px = [0u8, 0, 0, 255];
@@ -199,5 +204,37 @@ mod tests {
         let mut huge = enc.clone();
         huge[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(decode_rgba(&huge), None);
+        // Within the pixel limit, but far more pixels than the body can encode.
+        let mut big = enc.clone();
+        big[4..8].copy_from_slice(&4096u32.to_be_bytes());
+        big[8..12].copy_from_slice(&4096u32.to_be_bytes());
+        assert_eq!(decode_rgba(&big), None);
+    }
+
+    #[test]
+    fn never_panics_on_arbitrary_bytes() {
+        // Every op byte after a valid header, with every possible truncation.
+        let mut data = Vec::from(*MAGIC);
+        data.extend_from_slice(&3u32.to_be_bytes());
+        data.extend_from_slice(&3u32.to_be_bytes());
+        data.extend_from_slice(&[4, 0]);
+        data.extend(0..=255u8);
+        data.extend_from_slice(&END);
+        for len in 0..=data.len() {
+            let _ = decode_rgba(&data[..len]);
+        }
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            let mut d = data[..HEADER_LEN].to_vec();
+            for _ in 0..64 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                d.push(state as u8);
+            }
+            if let Some((w, h, rgba)) = decode_rgba(&d) {
+                assert_eq!(rgba.len() as u64, u64::from(w) * u64::from(h) * 4);
+            }
+        }
     }
 }

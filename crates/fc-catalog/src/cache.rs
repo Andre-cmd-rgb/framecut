@@ -46,8 +46,7 @@ pub struct ProbeKey {
 impl ProbeKey {
     /// The record's file name: a hash of the whole key.
     pub fn file_name(&self) -> String {
-        let json = serde_json::to_vec(self).expect("probe keys serialize");
-        format!("{}.json", hex_digest(&json))
+        format!("{}.json", hex_digest(&key_bytes(self)))
     }
 }
 
@@ -109,6 +108,13 @@ impl ProbeCache {
         let json = serde_json::to_vec(record).map_err(std::io::Error::other)?;
         write_atomic(dir, &record.key.file_name(), &json)
     }
+}
+
+/// Bytes identifying a cache key: its JSON, or for a key JSON cannot hold (a file name that
+/// is not valid Unicode) its debug form, which still differs for different paths. Such a
+/// key's record cannot be written either, so the file is simply not cached.
+pub(crate) fn key_bytes<K: Serialize + std::fmt::Debug>(key: &K) -> Vec<u8> {
+    serde_json::to_vec(key).unwrap_or_else(|_| format!("{key:?}").into_bytes())
 }
 
 /// Writes `bytes` to `dir/name` through a temporary file and a rename.

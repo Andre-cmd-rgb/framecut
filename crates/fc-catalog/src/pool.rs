@@ -213,6 +213,17 @@ impl<J: Send + 'static> WorkPool<J> {
     }
 }
 
+/// The message of a caught panic, for an error report.
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "a job panicked".to_string()
+    }
+}
+
 fn worker<J: Send + 'static>(pool: WorkPool<J>) {
     let mut s = pool.lock();
     loop {

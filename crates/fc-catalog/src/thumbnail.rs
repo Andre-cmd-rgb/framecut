@@ -14,6 +14,7 @@
 //! changes or they are cancelled.
 
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -30,12 +31,12 @@ use fc_media::{
 use fc_power::PowerProfile;
 use serde::Serialize;
 
-use crate::cache::{providers_key, write_atomic};
+use crate::cache::{key_bytes, providers_key, write_atomic};
 use crate::catalog::SourceRole;
 use crate::error::CatalogError;
 use crate::file::FileStamp;
 use crate::hash::hex_digest;
-use crate::pool::WorkPool;
+use crate::pool::{WorkPool, panic_message};
 use crate::qoi;
 use crate::suggest::{yuv_matrix, yuv_range};
 
@@ -92,7 +93,7 @@ impl ThumbnailSpec {
     /// The cache key: file identity, providers, frame, size, rotation and the full profile,
     /// so editing a profile or overriding it renders a new thumbnail.
     pub fn cache_key(&self, providers: &str) -> String {
-        #[derive(Serialize)]
+        #[derive(Debug, Serialize)]
         struct Key<'a> {
             format: u32,
             providers: &'a str,
@@ -119,7 +120,7 @@ impl ThumbnailSpec {
             at: self.at,
             size: self.size,
         };
-        hex_digest(&serde_json::to_vec(&key).expect("thumbnail keys serialize"))
+        hex_digest(&key_bytes(&key))
     }
 }
 
@@ -215,8 +216,8 @@ impl<'a> Planes<'a> {
             _ => return Err(unsupported()),
         };
         let plane = |i: usize| (cpu.plane(i), cpu.stride(i));
-        match cpu.plane_count() {
-            2 => Ok(Planes {
+        let planes = match cpu.plane_count() {
+            2 => Planes {
                 y: plane(0),
                 u: plane(1),
                 v: plane(1),
@@ -229,8 +230,8 @@ impl<'a> Planes<'a> {
                 },
                 sx,
                 sy,
-            }),
-            3 | 4 if layout.planar => Ok(Planes {
+            },
+            3 | 4 if layout.planar => Planes {
                 y: plane(0),
                 u: plane(1),
                 v: plane(2),
@@ -239,9 +240,31 @@ impl<'a> Planes<'a> {
                 shift: 0,
                 sx,
                 sy,
-            }),
-            _ => Err(unsupported()),
+            },
+            _ => return Err(unsupported()),
+        };
+        // Every sample the averaging reads must be inside its plane, so a decoder handing
+        // over a short buffer gives an error instead of a panic.
+        let vis = frame.visible;
+        let (right, bottom) = (
+            u64::from(vis.x) + u64::from(vis.width),
+            u64::from(vis.y) + u64::from(vis.height),
+        );
+        let bytes = if wide { 2 } else { 1 };
+        let (cright, cbottom) = (right.div_ceil(1 << sx), bottom.div_ceil(1 << sy));
+        let chroma_samples = if planes.semi { 2 } else { 1 };
+        let fits = vis.width > 0
+            && vis.height > 0
+            && covers(planes.y, bottom, right * bytes)
+            && covers(planes.u, cbottom, cright * chroma_samples * bytes)
+            && covers(planes.v, cbottom, cright * chroma_samples * bytes);
+        if !fits {
+            return Err(CatalogError::PixelLayout(format!(
+                "{} planes smaller than the visible picture",
+                layout.format
+            )));
         }
+        Ok(planes)
     }
 
     /// Sum of samples `index` (in sample units, with `step` between consecutive ones) over
@@ -271,6 +294,17 @@ impl<'a> Planes<'a> {
         }
         total
     }
+}
+
+/// Whether `rows` rows of `row_bytes` bytes each fit in a plane with the given stride.
+fn covers((data, stride): (&[u8], usize), rows: u64, row_bytes: u64) -> bool {
+    let stride = stride as u64;
+    rows == 0
+        || (row_bytes <= stride
+            && (rows - 1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(row_bytes))
+                .is_some_and(|n| n <= data.len() as u64))
 }
 
 enum ColorPath {
@@ -512,7 +546,12 @@ impl ThumbShared {
         let key = job.spec.cache_key(&self.providers);
         let result = match self.cache.load(&key, color_of(&job.spec)) {
             Some(t) => Ok((t, true)),
-            None => render_thumbnail(&job.spec, &self.registry, &job.cancelled).map(|t| {
+            // A decoder that panics on a damaged file still answers the request.
+            None => catch_unwind(AssertUnwindSafe(|| {
+                render_thumbnail(&job.spec, &self.registry, &job.cancelled)
+            }))
+            .unwrap_or_else(|panic| Err(CatalogError::Internal(panic_message(panic.as_ref()))))
+            .map(|t| {
                 let _ = self.cache.store(&key, &t);
                 (t, false)
             }),

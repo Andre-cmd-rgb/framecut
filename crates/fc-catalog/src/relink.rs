@@ -53,17 +53,15 @@ pub struct RelinkResult {
 }
 
 impl RelinkResult {
-    /// The candidate to relink to without asking: the only same-name match, or the only
-    /// candidate of any kind. `None` when there is nothing or a choice to make.
+    /// The candidate to relink to without asking: the only same-name match. `None` when there
+    /// is none, several, or only renamed files, which are offered but never chosen silently.
     pub fn unique(&self) -> Option<&Path> {
-        let same: Vec<_> = self
+        let mut same = self
             .candidates
             .iter()
-            .filter(|c| c.matched == RelinkMatch::SameName)
-            .collect();
-        match (same.as_slice(), self.candidates.as_slice()) {
-            ([one], _) => Some(&one.path),
-            ([], [only]) if only.matched == RelinkMatch::SameName => Some(&only.path),
+            .filter(|c| c.matched == RelinkMatch::SameName);
+        match (same.next(), same.next()) {
+            (Some(one), None) => Some(&one.path),
             _ => None,
         }
     }

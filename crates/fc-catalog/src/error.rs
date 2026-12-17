@@ -32,6 +32,9 @@ pub enum CatalogError {
     Profile(#[from] fc_color::ProfileError),
     #[error("cancelled")]
     Cancelled,
+    /// A bug or a provider failure that panicked; the message is the panic's.
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 impl CatalogError {
