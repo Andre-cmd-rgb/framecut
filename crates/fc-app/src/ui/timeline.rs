@@ -117,11 +117,14 @@ impl Workspace {
     }
 
     /// The timeline's height on screen when the user chose `wanted`: never taller than its
-    /// tracks need.
+    /// tracks need, and on the Color page, where the shot strip leads, at its compact size.
     pub fn timeline_shown_height(&self, wanted: f32) -> f32 {
-        wanted
-            .min(self.timeline_max_height())
-            .max(crate::settings::MIN_TIMELINE)
+        let max = if self.page == crate::workspace::Page::Color {
+            HEADER + RULER_H + 2.0 + self.base_rows_height().ceil()
+        } else {
+            self.timeline_max_height()
+        };
+        wanted.min(max).max(crate::settings::MIN_TIMELINE)
     }
 
     fn row_at_y(&self, y: Pixels) -> Option<(TrackId, TrackKind)> {

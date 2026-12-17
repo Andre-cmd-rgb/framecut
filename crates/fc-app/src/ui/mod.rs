@@ -4,6 +4,7 @@ pub mod deliver;
 pub mod inspector;
 pub mod media_browser;
 pub mod palette;
+pub mod shots;
 pub mod timeline;
 pub mod viewer_panel;
 
@@ -805,12 +806,21 @@ impl Workspace {
                 }
                 // Never taller than its tracks need: the viewer keeps the rest.
                 let timeline_h = self.timeline_shown_height(layout.timeline_height);
+                let shots = (page == Page::Color).then(|| {
+                    div()
+                        .h(px(shots::SHOTS_H))
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(self.render_shots(theme, cx))
+                });
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
                     .child(top)
+                    .children(shots)
                     .child(self.divider(DividerKind::Timeline, theme, cx))
                     .child(
                         div()
