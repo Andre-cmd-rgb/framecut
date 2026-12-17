@@ -3,7 +3,8 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use fc_power::{
     MachineInfo, OsPowerMode, PowerMonitor, PowerObservation, PowerSource, Pressure, WatchGuard,
@@ -31,22 +32,36 @@ const MODE_UNKNOWN: i32 = -1;
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 
-/// State shared with OS callbacks. Lives at a stable address inside an `Arc` for as long as
-/// any registration exists.
+/// How long `new` waits for Windows to report the effective power mode it promises to send
+/// right after registering, so the first `observe` already includes it.
+const FIRST_MODE_WAIT: Duration = Duration::from_millis(100);
+
+/// State shared with OS callbacks. The callbacks hold a reference of their own that is never
+/// released (see `Drop for WindowsPowerMonitor`), so it outlives every registration.
 struct Shared {
     effective_mode: AtomicI32,
+    /// Set once the first effective power mode arrived.
+    mode_known: (Mutex<bool>, Condvar),
     listeners: Mutex<Vec<(u64, Listener)>>,
     next_listener: AtomicU64,
 }
 
 impl Shared {
+    fn listeners(&self) -> std::sync::MutexGuard<'_, Vec<(u64, Listener)>> {
+        self.listeners.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn notify(&self) {
-        let listeners: Vec<Listener> = {
-            let l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
-            l.iter().map(|(_, f)| Arc::clone(f)).collect()
-        };
+        let listeners: Vec<Listener> = self
+            .listeners()
+            .iter()
+            .map(|(_, f)| Arc::clone(f))
+            .collect();
         for f in listeners {
-            f();
+            // Runs inside a Windows callback: a panic unwinding out of it would abort the app.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).is_err() {
+                eprintln!("framecut: a power change listener panicked");
+            }
         }
     }
 }
@@ -86,7 +101,7 @@ unsafe extern "system" fn on_power_setting(
     _kind: u32,
     _setting: *const c_void,
 ) -> u32 {
-    // SAFETY: `context` is `Arc::as_ptr(&shared)`, kept alive until the registration is removed.
+    // SAFETY: `context` comes from `Arc::into_raw` and is never released.
     let shared = unsafe { &*(context as *const Shared) };
     shared.notify();
     0
@@ -96,6 +111,11 @@ unsafe extern "system" fn on_effective_mode(mode: EFFECTIVE_POWER_MODE, context:
     // SAFETY: as above.
     let shared = unsafe { &*(context as *const Shared) };
     let old = shared.effective_mode.swap(mode, Ordering::SeqCst);
+    if old == MODE_UNKNOWN {
+        let (known, arrived) = &shared.mode_known;
+        *known.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        arrived.notify_all();
+    }
     if old != mode {
         shared.notify();
     }
@@ -105,10 +125,12 @@ impl WindowsPowerMonitor {
     pub fn new() -> Result<WindowsPowerMonitor, String> {
         let shared = Arc::new(Shared {
             effective_mode: AtomicI32::new(MODE_UNKNOWN),
+            mode_known: (Mutex::new(false), Condvar::new()),
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(1),
         });
-        let context = Arc::as_ptr(&shared) as *mut c_void;
+        // The callbacks' own reference, deliberately leaked: see `Drop`.
+        let context = Arc::into_raw(Arc::clone(&shared)) as *mut c_void;
         let subscribe = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
             Callback: Some(on_power_setting),
             Context: context,
@@ -156,6 +178,14 @@ impl WindowsPowerMonitor {
         // Older Windows builds lack this API; power source and battery saver still work.
         if hr >= 0 {
             monitor.mode_handle = handle;
+            // Windows reports the current mode right after registering, possibly from
+            // another thread. Wait for it (briefly) so the first observation includes it;
+            // callers usually observe once before they watch.
+            let (known, arrived) = &monitor.shared.mode_known;
+            let known = known.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = arrived
+                .wait_timeout_while(known, FIRST_MODE_WAIT, |known| !*known)
+                .unwrap_or_else(|e| e.into_inner());
         }
         Ok(monitor)
     }
@@ -168,9 +198,16 @@ impl Drop for WindowsPowerMonitor {
             unsafe { PowerSettingUnregisterNotification(h as isize) };
         }
         if !self.mode_handle.is_null() {
-            // SAFETY: as above. After this returns no callback runs, so `shared` may drop.
+            // SAFETY: as above. Waits for running effective-mode callbacks.
             unsafe { PowerUnregisterFromEffectivePowerModeNotifications(self.mode_handle) };
         }
+        // Windows doesn't document that a power-setting callback already running has
+        // finished when unregistering returns, so the callbacks' reference to `Shared` is
+        // never released: a few bytes per monitor, and one monitor per process. Dropping the
+        // listeners releases what they captured (outside the lock, which their drop may take
+        // again); a late callback finds none.
+        let listeners = std::mem::take(&mut *self.shared.listeners());
+        drop(listeners);
     }
 }
 
@@ -233,12 +270,7 @@ impl PowerMonitor for WindowsPowerMonitor {
 
     fn watch(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Result<Box<dyn WatchGuard>, String> {
         let id = self.shared.next_listener.fetch_add(1, Ordering::Relaxed);
-        let mut l = self
-            .shared
-            .listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        l.push((id, Arc::from(on_change)));
+        self.shared.listeners().push((id, Arc::from(on_change)));
         Ok(Box::new(Guard {
             id,
             shared: Arc::downgrade(&self.shared),
@@ -262,8 +294,15 @@ impl WatchGuard for Guard {}
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade() {
-            let mut l = shared.listeners.lock().unwrap_or_else(|e| e.into_inner());
-            l.retain(|(id, _)| *id != self.id);
+            let removed = {
+                let mut l = shared.listeners();
+                l.iter()
+                    .position(|(id, _)| *id == self.id)
+                    .map(|i| l.remove(i))
+            };
+            // Dropped outside the lock: the listener may hold the last reference to the
+            // monitor, whose `Drop` takes the lock again.
+            drop(removed);
         }
     }
 }
@@ -361,5 +400,45 @@ mod tests {
         let guard = m.watch(Box::new(|| {})).unwrap();
         drop(guard);
         assert!(machine_info().is_some_and(|i| i.physical_cores >= 1));
+    }
+
+    #[test]
+    fn first_observation_includes_the_effective_mode() {
+        let m = WindowsPowerMonitor::new().expect("register power notifications");
+        if m.mode_handle.is_null() {
+            eprintln!("skipping: no effective power mode notifications on this Windows build");
+            return;
+        }
+        assert_ne!(m.shared.effective_mode.load(Ordering::SeqCst), MODE_UNKNOWN);
+    }
+
+    #[test]
+    fn a_listener_owning_the_monitor_can_be_dropped() {
+        // The app's watch closure owns the monitor: dropping the guard drops the listener,
+        // which drops the monitor, whose `Drop` takes the listener lock again.
+        let m: Arc<dyn PowerMonitor> = Arc::new(WindowsPowerMonitor::new().unwrap());
+        let owner = Arc::clone(&m);
+        let guard = m
+            .watch(Box::new(move || {
+                let _ = owner.observe();
+            }))
+            .unwrap();
+        drop(m);
+        drop(guard);
+    }
+
+    #[test]
+    fn a_panicking_listener_does_not_unwind_into_windows() {
+        let m = WindowsPowerMonitor::new().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        let _panics = m.watch(Box::new(|| panic!("listener bug"))).unwrap();
+        let _counts = m
+            .watch(Box::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }))
+            .unwrap();
+        m.shared.notify();
+        assert!(calls.load(Ordering::SeqCst) >= 1);
     }
 }
