@@ -110,7 +110,7 @@ pub struct Renderer {
     readback_targets: Option<ReadbackTargets>,
 }
 
-fn compile(entry: &str, target: &str) -> Result<ID3DBlob, RenderError> {
+pub(crate) fn compile(entry: &str, target: &str) -> Result<ID3DBlob, RenderError> {
     let entry = std::ffi::CString::new(entry).unwrap();
     let target = std::ffi::CString::new(target).unwrap();
     let mut blob = None;

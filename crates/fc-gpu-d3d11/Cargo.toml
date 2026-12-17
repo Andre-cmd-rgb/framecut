@@ -1,6 +1,6 @@
 [package]
 name = "fc-gpu-d3d11"
-description = "Direct3D 11 backend (platform adapter): renders fc-render's grade shader, imports decoded frames without copies and presents the viewer through its own swap chain. Empty on other platforms."
+description = "Direct3D 11 backend (platform adapter): renders fc-render's grade shader, imports decoded frames without copies and presents the viewer through its own swap chain. On other platforms only the shader translation and its portability checks build."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
