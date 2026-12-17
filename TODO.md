@@ -18,6 +18,7 @@ _Last updated: 2026-12-17._
 - [x] Test media manifest: 9 iPhone clip pairs + Cinema Teal LUT (`testdata/`)
 - [x] Trace format and the playback bench (`framecut-bench`) with regression checks
 - [x] `AGENTS.md`: rules, crate table, how to test
+- [x] CI: clippy -D warnings on every crate except fc-gpu-d3d11 (pending the engine round)
 - [x] Heavy-command queue (`scripts/heavy.sh`, 2 at a time) and screen lock (`scripts/screen.sh`)
 - [x] GitHub repo (private) and CI: Linux tests, Windows workspace build/tests, macOS check on `main`
 - [x] Windows packaging with a static C runtime and only the needed FFmpeg DLLs (`scripts/package.ps1`)
@@ -54,7 +55,10 @@ _Last updated: 2026-12-17._
 - [x] Project save/open (atomic, versioned), autosave to a recovery copy
 - [x] Export: 4K HEVC 10-bit, 1080p H.264, ProRes 422 HQ; encoders verified by test encodes (AMF here)
 - [x] Export validated by probing before publishing; never writes over a source
-- [ ] 🔍 Export and FFmpeg review (fixes landing)
+- [x] Export and FFmpeg review: resampler, packet leak, macOS EAGAIN, seeks with B-frames, audio pre-roll at cuts, never overwrite a source, quiet encoder probes, shared D3D11 lock
+- [x] Stream start/end times from packet timestamps (no decode); GPU-rejected formats remembered
+- [ ] Export thread budget: decode and encode each get the full budget (up to ~2× on battery) — decide with the power policy
+- [ ] Resampler tail not flushed at end of file (a few samples lost when the source isn't 48 kHz)
 - [ ] Faster 4K HEVC export: Y′CbCr conversion on the GPU (now 0.63× real time, target >1×)
 - [ ] 👤 Export a graded clip and compare on the PC and the iPhone
 - [ ] Verify the Apple Log limited-range reading against a grey chart or Apple's LUT
@@ -81,7 +85,7 @@ _Last updated: 2026-12-17._
 - [ ] **Compositing in playback**: dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
 - [ ] **App UI**: transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
-- [ ] Deliver page wired to export: presets, progress, cancel, queue on battery
+- [ ] Deliver page wired to export: presets (call `available_presets` off the UI thread, ~0.6 s first time), progress, cancel, queue on battery
 - [ ] J/L faster than 1×, reverse playback
 
 **Playback while editing**
@@ -127,5 +131,5 @@ _Last updated: 2026-12-17._
 
 ## Reviews done
 
-- [x] fc-core · fc-timeline · fc-color · fc-render · fc-catalog · fc-power · fc-platform · fc-gpu-d3d11 · fc-audio · fc-playback · fc-bench · fc-app · fc-waveform
-- [ ] 🔍 fc-export · fc-ffmpeg · fc-media · fc-titles · fc-timeline (transitions) — in review
+- [x] fc-core · fc-timeline · fc-color · fc-render · fc-catalog · fc-power · fc-platform · fc-gpu-d3d11 · fc-audio · fc-playback · fc-bench · fc-app · fc-waveform · fc-export · fc-export-cli · fc-ffmpeg · fc-media
+- [ ] 🔍 fc-titles · fc-timeline (transitions) — in review
