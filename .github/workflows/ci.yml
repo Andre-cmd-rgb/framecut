@@ -50,6 +50,12 @@ jobs:
       CRATES: >-
         -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform
         -p fc-render -p fc-catalog -p fc-audio -p fc-playback -p fc-ffmpeg -p fc-export
+      # CRATES minus the ones that still have clippy warnings (see LINT_PENDING).
+      LINT_STRICT: >-
+        -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform
+        -p fc-render -p fc-catalog -p fc-audio -p fc-export
+      # TODO: fix their clippy warnings, then move them to LINT_STRICT.
+      LINT_PENDING: -p fc-ffmpeg -p fc-playback
     steps:
       - uses: actions/checkout@v7
 
@@ -83,7 +89,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci-setup' }}  # TEMP: iterate on the CI PR
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Check for macOS (cross, no linking)
@@ -92,9 +98,14 @@ jobs:
       - name: Test
         run: cargo test --locked --no-fail-fast $CRATES
 
+      # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked --all-targets $CRATES  # TEMP: collect warnings
+        run: cargo clippy --locked --no-deps --all-targets $LINT_STRICT -- -D warnings
+
+      - name: Clippy (warnings allowed, TODO)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --no-deps --all-targets $LINT_PENDING
 
   macos:
     name: macOS (portable crates)
@@ -107,7 +118,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci-setup' }}  # TEMP: iterate on the CI PR
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Check
         run: cargo check-portable --locked
@@ -142,7 +153,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci-setup' }}  # TEMP: iterate on the CI PR
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Build
@@ -154,6 +165,17 @@ jobs:
         # on Windows runners (default ~15.6 ms timer) the clock never moves. Skipped until fixed.
         run: cargo test --locked --no-fail-fast --workspace -- --skip concurrent_reader_never_sees_the_clock_step_back
 
+      # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked --workspace --all-targets  # TEMP: collect warnings
+        run: >-
+          cargo clippy --locked --no-deps --workspace --all-targets
+          --exclude fc-ffmpeg --exclude fc-playback --exclude fc-gpu-d3d11 --exclude fc-export
+          -- -D warnings
+
+      # TODO: fix their clippy warnings, then drop them from the excludes above and here.
+      - name: Clippy (warnings allowed, TODO)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo clippy --locked --no-deps --all-targets
+          -p fc-ffmpeg -p fc-playback -p fc-gpu-d3d11 -p fc-export
