@@ -32,5 +32,5 @@ pub use source::{
 pub use writer::{
     AudioCodec, AudioEncoding, Container, EncodePreferences, EncoderCheck, EncoderInfo,
     EncoderProbe, MediaWriter, ProResProfile, RateControl, Rgba16Picture, VideoCodec,
-    VideoEncoding, WriteSummary, WriterInfo, WriterSpec,
+    VideoEncoding, WriteSummary, WriterInfo, WriterSpec, WriterTimes,
 };

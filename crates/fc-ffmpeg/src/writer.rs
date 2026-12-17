@@ -7,11 +7,12 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::Instant;
 
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{
     AudioCodec, ChromaSubsampling, Container, EncodePreferences, EncoderInfo, MediaError,
-    MediaWriter, Rgba16Picture, VideoCodec, WriteSummary, WriterInfo, WriterSpec,
+    MediaWriter, Rgba16Picture, VideoCodec, WriteSummary, WriterInfo, WriterSpec, WriterTimes,
 };
 use ffmpeg_next::ffi;
 
@@ -214,6 +215,8 @@ pub(crate) struct FfmpegWriter {
     path: PathBuf,
     info: WriterInfo,
     summary: WriteSummary,
+    /// Where writing pictures and sound took its time so far.
+    times: WriterTimes,
 }
 
 // SAFETY: every FFmpeg object here is owned exclusively by this writer and used from one
@@ -413,10 +416,12 @@ impl FfmpegWriter {
             path: path.to_path_buf(),
             info,
             summary: WriteSummary::default(),
+            times: WriterTimes::default(),
         })
     }
 
-    /// Moves every packet the encoder has ready into the muxer.
+    /// Moves every packet the encoder has ready into the muxer. For video, the time spent
+    /// taking packets and writing them is added to `drain` and `mux`.
     fn drain(&mut self, audio: bool) -> Result<(), MediaError> {
         let (enc, stream) = if audio {
             let a = self.audio.as_ref().expect("audio stream");
@@ -427,7 +432,11 @@ impl FfmpegWriter {
         loop {
             // SAFETY: valid encoder, packet and muxer; the muxer takes the packet's data.
             unsafe {
+                let t = Instant::now();
                 let r = ffi::avcodec_receive_packet(enc, self.pkt.0);
+                if !audio {
+                    self.times.drain += t.elapsed();
+                }
                 if r == AVERROR_EAGAIN || r == ffi::AVERROR_EOF {
                     return Ok(());
                 }
@@ -451,7 +460,11 @@ impl FfmpegWriter {
                 let st = *(*self.out.0).streams.add(stream as usize);
                 ffi::av_packet_rescale_ts(self.pkt.0, (*enc).time_base, (*st).time_base);
                 (*self.pkt.0).stream_index = stream;
+                let t = Instant::now();
                 let r = ffi::av_interleaved_write_frame(self.out.0, self.pkt.0);
+                if !audio {
+                    self.times.mux += t.elapsed();
+                }
                 if r < 0 {
                     return Err(err("write packet", r));
                 }
@@ -592,18 +605,24 @@ impl MediaWriter for FfmpegWriter {
         let i = free_picture(&mut v.pictures, &v.format)?;
         let pixels = &picture.pixels[..row * v.height as usize];
         let threads = v.threads;
+        let t = Instant::now();
         v.gain.get_or_insert_with(|| GainPool::new(threads)).apply(
             pixels,
             &mut v.scratch,
             GAIN_CORRECTION,
         );
         let pixels = &v.scratch[..];
+        let t1 = Instant::now();
+        self.times.prepare += t1 - t;
         let frame = &v.pictures[i];
         scale_into(&v.sws, pixels, v.width, v.height, frame)?;
+        let t2 = Instant::now();
+        self.times.convert += t2 - t1;
         // SAFETY: a converted frame for an open encoder, which takes its own reference.
         unsafe {
             (*frame.0).pts = ticks;
             let r = ffi::avcodec_send_frame(v.enc.0, frame.0);
+            self.times.submit += t2.elapsed();
             if r < 0 {
                 return Err(err("encode video", r));
             }
@@ -625,17 +644,24 @@ impl MediaWriter for FfmpegWriter {
         }
         a.fifo.extend_from_slice(samples);
         self.summary.audio_frames += (samples.len() / a.channels) as u64;
-        loop {
+        let t = Instant::now();
+        let result = loop {
             let a = self.audio.as_ref().expect("audio stream");
             if a.fifo.len() < a.frame_size * a.channels {
-                return Ok(());
+                break Ok(());
             }
             let n = a.frame_size;
-            self.encode_audio(n)?;
-        }
+            if let Err(e) = self.encode_audio(n) {
+                break Err(e);
+            }
+        };
+        self.times.audio += t.elapsed();
+        result
     }
 
     fn finish(mut self: Box<Self>) -> Result<WriteSummary, MediaError> {
+        // Flushing is timed by the caller as a whole.
+        self.summary.times = self.times;
         if let Some((left, small, frame_size)) = self
             .audio
             .as_ref()

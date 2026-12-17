@@ -13,10 +13,10 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fc_core::{MediaId, Rational, Time};
+use fc_core::{FrameRate, MediaId, Rational, Time};
 use fc_media::{
     AudioFormat, DecodePreferences, EncoderInfo, HardwarePreference, MediaError, MediaWriter,
-    Rgba16Picture, WriteSummary,
+    Rgba16Picture, WriteSummary, WriterTimes,
 };
 use fc_playback::TimelineAudio;
 use fc_playback::grade::{GradeParams, LutCache};
@@ -58,20 +58,31 @@ pub struct ExportProgress {
     pub speed: f64,
 }
 
-/// Where the time went. Decode, render and audio run on the export thread; conversion and
-/// encoding on the encode thread, in parallel.
+/// Where the time went, summed over the export. Decode, render, readback and audio run on
+/// the export thread; conversion and encoding on the encode thread, in parallel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StageTimes {
+    /// Waiting for decoded frames (opening and seeking decoders included).
     pub decode: Duration,
+    /// Submitting frames to the renderer.
     pub render: Duration,
+    /// Waiting for rendered pictures and copying them into memory.
+    pub readback: Duration,
+    /// Mixing the sound.
     pub audio: Duration,
     /// The export thread waited for the encode thread (it was the slower side).
     pub waiting_for_encoder: Duration,
-    /// Color conversion, encoding and muxing on the encode thread.
+    /// The encode thread's busy time: [`StageTimes::writer`]'s stages and any overhead.
     pub encode: Duration,
+    /// The writer's breakdown of `encode`: preparing and converting pictures, submitting
+    /// them, taking packets from the encoder, muxing, and sound.
+    pub writer: WriterTimes,
     /// Flushing encoders, writing the index and moving it to the front.
     pub finish: Duration,
     pub validate: Duration,
+    /// From the start until the first picture was encoded: checks, opening the file,
+    /// encoders and decoders, and the first frame through the whole pipeline.
+    pub startup: Duration,
 }
 
 /// A finished export.
@@ -89,11 +100,28 @@ pub struct ExportReport {
     pub renderer: String,
     pub threads: u16,
     pub bytes: u64,
+    /// From the call to the published file, everything included.
     pub wall: Duration,
-    /// Output seconds per wall-clock second: 2.0 is twice real time.
+    /// Output seconds per wall-clock second over `wall`: 2.0 is twice real time.
     pub speed: f64,
+    /// Output seconds per wall-clock second once the pipeline is full: between the
+    /// encoding of the frame a tenth of the way in (at least the second one) and the last.
+    /// `None` for exports too short to tell.
+    pub steady_speed: Option<f64>,
     pub times: StageTimes,
     pub validation: Validation,
+}
+
+/// See [`ExportReport::steady_speed`]; `done` holds when each frame finished encoding.
+fn steady_speed(rate: FrameRate, done: &[Instant]) -> Option<f64> {
+    let n = done.len();
+    let skip = (n / 10).max(1);
+    if n < skip + 2 {
+        return None;
+    }
+    let wall = done[n - 1].duration_since(done[skip]).as_secs_f64();
+    let output = rate.time_of_frame((n - 1 - skip) as i64).as_secs_f64();
+    (wall > 0.0).then(|| output / wall)
 }
 
 /// What every temporary export file has in its name, between the output's stem and its
@@ -232,19 +260,35 @@ enum Msg {
     Abort,
 }
 
+/// What the encode thread reports when it ends.
+struct Encoded {
+    summary: Result<WriteSummary, MediaError>,
+    /// Time spent writing pictures and sound.
+    busy: Duration,
+    /// Time spent finishing the file.
+    finish: Duration,
+    /// When each picture was written.
+    done: Vec<Instant>,
+}
+
 struct EncodeThread {
     tx: SyncSender<Msg>,
     back: Receiver<Vec<u16>>,
-    handle: JoinHandle<(Result<WriteSummary, MediaError>, Duration, Duration)>,
+    handle: JoinHandle<Encoded>,
 }
 
-fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32)) -> EncodeThread {
+fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64) -> EncodeThread {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(3);
     let (back_tx, back) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("framecut-export-encode".into())
         .spawn(move || {
-            let mut busy = Duration::ZERO;
+            let mut out = Encoded {
+                summary: Ok(WriteSummary::default()),
+                busy: Duration::ZERO,
+                finish: Duration::ZERO,
+                done: Vec::with_capacity(frames.min(1 << 20) as usize),
+            };
             for msg in rx {
                 let t = Instant::now();
                 let r = match msg {
@@ -258,25 +302,25 @@ fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32)) -> EncodeTh
                             },
                         );
                         let _ = back_tx.send(pixels);
+                        out.done.push(Instant::now());
                         r
                     }
                     Msg::Audio(samples) => writer.write_audio(&samples),
                     Msg::Abort => {
-                        return (
-                            Err(MediaError::Unsupported("aborted".into())),
-                            busy,
-                            Duration::ZERO,
-                        );
+                        out.summary = Err(MediaError::Unsupported("aborted".into()));
+                        return out;
                     }
                 };
-                busy += t.elapsed();
+                out.busy += t.elapsed();
                 if let Err(e) = r {
-                    return (Err(e), busy, Duration::ZERO);
+                    out.summary = Err(e);
+                    return out;
                 }
             }
             let t = Instant::now();
-            let r = writer.finish();
-            (r, busy, t.elapsed())
+            out.summary = writer.finish();
+            out.finish = t.elapsed();
+            out
         })
         .expect("spawn encode thread");
     EncodeThread { tx, back, handle }
@@ -417,7 +461,7 @@ pub fn export(
     );
 
     let size = job.preset.size();
-    let enc = spawn_encoder(writer, size);
+    let enc = spawn_encoder(writer, size, count);
     let result = render_frames(
         job, ctx, renderer, events, cancel, &enc, first, count, started, threads,
     );
@@ -426,31 +470,32 @@ pub fn export(
         Err(e) => {
             let _ = enc.tx.send(Msg::Abort);
             drop(enc.tx);
-            let (r, _, _) = enc.handle.join().unwrap_or((
-                Ok(WriteSummary::default()),
-                Duration::ZERO,
-                Duration::ZERO,
-            ));
+            let r = enc.handle.join().map(|r| r.summary);
+            let aborted =
+                |e: &MediaError| matches!(e, MediaError::Unsupported(m) if m == "aborted");
             // An encoder error explains a failed send better than the send does.
             return Err(match (e, r) {
                 (ExportError::Cancelled, _) => ExportError::Cancelled,
-                (_, Err(we)) if !matches!(&we, MediaError::Unsupported(m) if m == "aborted") => {
-                    ExportError::Write(we)
-                }
+                (_, Ok(Err(we))) if !aborted(&we) => ExportError::Write(we),
                 (e, _) => e,
             });
         }
     };
     send(events, ExportEvent::Validating);
     drop(enc.tx);
-    let (summary, encode_time, finish_time) = enc
+    let encoded = enc
         .handle
         .join()
         .map_err(|_| ExportError::Render("encode thread panicked".into()))?;
-    let summary = summary?;
+    let summary = encoded.summary?;
     let mut times = StageTimes {
-        encode: encode_time,
-        finish: finish_time,
+        encode: encoded.busy,
+        writer: summary.times,
+        finish: encoded.finish,
+        startup: encoded
+            .done
+            .first()
+            .map_or(Duration::ZERO, |t| t.duration_since(started)),
         ..times
     };
     if cancel.is_cancelled() {
@@ -486,6 +531,7 @@ pub fn export(
         bytes: summary.bytes,
         wall,
         speed: duration.as_secs_f64() / wall.as_secs_f64().max(1e-9),
+        steady_speed: steady_speed(rate, &encoded.done),
         times,
         validation,
     })
@@ -604,7 +650,7 @@ fn finish_one(
     let i = pending.pop_front().expect("a picture in flight");
     let t = Instant::now();
     renderer.finish(&mut buf).map_err(ExportError::Render)?;
-    times.render += t.elapsed();
+    times.readback += t.elapsed();
     if buf.len() != (size.0 * size.1 * 4) as usize {
         return Err(ExportError::Render(format!(
             "renderer returned {} values for {}x{}",
@@ -864,6 +910,20 @@ mod tests {
             temp_candidate(Path::new("film"), "2"),
             Path::new("film.framecut-partial-2")
         );
+    }
+
+    #[test]
+    fn steady_speed_leaves_out_the_start() {
+        let t0 = Instant::now();
+        // A slow first second (startup), then 24 frames every half second: 2x real time.
+        let mut done = vec![t0 + Duration::from_secs(1)];
+        for i in 1..240u64 {
+            done.push(done[0] + Duration::from_millis(i * 500 / 24));
+        }
+        let speed = steady_speed(FrameRate::FPS_24, &done).unwrap();
+        assert!((speed - 2.0).abs() < 0.01, "{speed}");
+        assert_eq!(steady_speed(FrameRate::FPS_24, &done[..2]), None);
+        assert!(steady_speed(FrameRate::FPS_24, &done[..3]).is_some());
     }
 
     #[test]

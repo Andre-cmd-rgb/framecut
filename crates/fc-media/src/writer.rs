@@ -19,6 +19,7 @@
 
 use std::fmt::{self, Debug};
 use std::path::Path;
+use std::time::Duration;
 
 use fc_core::{FrameRate, Time};
 
@@ -263,6 +264,25 @@ pub struct WriterInfo {
     pub threads: u16,
 }
 
+/// Where a writer's time went while pictures and sound were written, summed over the file
+/// (finishing it is not included). Providers fill in the stages they have; the rest stay
+/// zero, for example `prepare` and `convert` for pictures that need no conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriterTimes {
+    /// Preparing pictures for conversion (for example a correction applied before it).
+    pub prepare: Duration,
+    /// Converting pictures to the encoder's input layout.
+    pub convert: Duration,
+    /// Handing pictures to the video encoder, including any wait while its queue was full.
+    pub submit: Duration,
+    /// Taking finished packets from the video encoder.
+    pub drain: Duration,
+    /// Writing video packets into the container.
+    pub mux: Duration,
+    /// Encoding sound and writing its packets.
+    pub audio: Duration,
+}
+
 /// Totals reported by [`MediaWriter::finish`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WriteSummary {
@@ -270,6 +290,7 @@ pub struct WriteSummary {
     /// Audio sample frames (one per channel group).
     pub audio_frames: u64,
     pub bytes: u64,
+    pub times: WriterTimes,
 }
 
 /// Writes one file. Dropping a writer without calling [`MediaWriter::finish`] abandons the
