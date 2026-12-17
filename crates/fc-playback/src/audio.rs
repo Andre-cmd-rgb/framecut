@@ -26,6 +26,8 @@ use crate::resolve::SourceResolver;
 
 pub(crate) enum AudioCmd {
     Timeline(Arc<Sequence>, Arc<dyn SourceResolver>),
+    /// No timeline (a project closed): stop and close every decoder.
+    Clear,
     /// Starts playing at a time, for the engine clock's generation.
     Play(Time, u64),
     Pause,
@@ -50,6 +52,17 @@ pub struct AudioStats {
     pub decode_errors: u64,
     pub underrun_events: u64,
     pub underrun_frames: u64,
+    /// Edits during playback that changed audio already queued for the device, which was
+    /// mixed again and swapped in without stopping the clock.
+    #[serde(default)]
+    pub requeued: u64,
+    /// Audio decoders open now.
+    #[serde(default)]
+    pub sources: u64,
+    /// Device periods played silent because a flush, play or pause held the output's lock
+    /// just then (not underruns).
+    #[serde(default)]
+    pub contended_periods: u64,
 }
 
 /// The engine's handle on the audio thread.
@@ -66,6 +79,8 @@ pub(crate) trait Output: Send {
     fn buffered(&self) -> Time;
     fn push(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError>;
     fn flush_to(&mut self, at: Time);
+    /// Replaces the queued audio without stopping the clock (see [`AudioOutput::replace_queued`]).
+    fn replace_queued(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError>;
     fn finish(&mut self);
     fn play(&mut self) -> Result<(), AudioError>;
     fn pause(&mut self) -> Result<(), AudioError>;
@@ -75,6 +90,10 @@ pub(crate) trait Output: Send {
     fn reopen(&mut self) -> Result<AudioFormat, AudioError>;
     /// Underrun events and padded frames.
     fn underruns(&self) -> (u64, u64);
+    /// Periods played silent because the lock was held (see [`fc_audio::Underruns`]).
+    fn contended(&self) -> u64 {
+        0
+    }
 }
 
 impl Output for AudioOutput {
@@ -92,6 +111,9 @@ impl Output for AudioOutput {
     }
     fn flush_to(&mut self, at: Time) {
         AudioOutput::flush_to(self, at);
+    }
+    fn replace_queued(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError> {
+        AudioOutput::replace_queued(self, start, samples)
     }
     fn finish(&mut self) {
         AudioOutput::finish(self);
@@ -111,6 +133,9 @@ impl Output for AudioOutput {
     fn underruns(&self) -> (u64, u64) {
         let u = AudioOutput::underruns(self);
         (u.events, u.frames)
+    }
+    fn contended(&self) -> u64 {
+        AudioOutput::underruns(self).contended
     }
 }
 
@@ -218,8 +243,10 @@ impl Feeder {
         s.chunks += 1;
         s.seeks = self.mixer.seeks;
         s.decode_errors = self.mixer.decode_errors;
+        s.sources = self.mixer.sources() as u64;
         if let Some(o) = self.output.as_ref() {
             (s.underrun_events, s.underrun_frames) = o.underruns();
+            s.contended_periods = o.contended();
         }
     }
 
@@ -267,20 +294,77 @@ impl Feeder {
         self.output.as_mut().is_some_and(|o| o.play().is_ok())
     }
 
+    /// Keeps the audio queued for the device in step with an edit made while playing. Audio
+    /// the edit leaves unchanged stays queued; otherwise the queued range is mixed again and
+    /// swapped in without stopping the clock, so video never waits for the device to refill.
+    /// `old` is the timeline before the edit, when it used the same sources.
+    fn follow_edit(&mut self, old: Option<&Sequence>) {
+        let (Some(o), Some(seq)) = (self.output.as_ref(), self.seq.clone()) else {
+            return;
+        };
+        // The speaker's position: the device has read at least this far, often further.
+        let heard = o.clock().now();
+        if heard >= self.next
+            || old.is_some_and(|old| crate::mixdown::same_audio(old, &seq, heard..self.next))
+        {
+            return;
+        }
+        let format = o.format();
+        let rate = i64::from(format.sample_rate);
+        // From at or before the speaker, on the grid of the queued samples.
+        let frames = ((self.next - heard).seconds() * Rational::from_int(rate)).ceil();
+        let from = self.next - Time::from_seconds(Rational::new(frames, rate));
+        let to = self.next;
+        self.mix_chunk(format, from, to - from);
+        let samples = std::mem::take(&mut self.scratch);
+        let replaced = self
+            .output
+            .as_mut()
+            .map(|o| o.replace_queued(from, &samples));
+        self.scratch = samples;
+        match replaced {
+            Some(Ok(consumed)) if consumed > 0 => {
+                self.next = from + Time::from_seconds(Rational::new(consumed as i64, rate));
+                self.stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .requeued += 1;
+            }
+            // No room in the queue (or a partial frame): start over from the speaker.
+            _ => self.seek(heard),
+        }
+    }
+
+    fn update_sources(&self) {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).sources = self.mixer.sources() as u64;
+    }
+
     fn handle(&mut self, cmd: AudioCmd) {
         match cmd {
             AudioCmd::Timeline(seq, resolver) => {
-                self.seq = Some(seq);
-                self.resolver = Some(resolver);
-                // Edits may change what is audible anywhere: re-mix from the playhead.
+                let same_sources = self
+                    .resolver
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(r, &resolver));
+                let old = self.seq.replace(Arc::clone(&seq));
+                self.resolver = Some(Arc::clone(&resolver));
+                self.mixer.release_unused(&seq, resolver.as_ref());
+                self.update_sources();
                 if self.playing {
-                    let at = self
-                        .output
-                        .as_ref()
-                        .map(|o| o.clock().now())
-                        .unwrap_or(self.next);
-                    self.seek(at);
+                    self.follow_edit(old.as_deref().filter(|_| same_sources));
                 }
+            }
+            AudioCmd::Clear => {
+                if self.playing
+                    && let Some(o) = self.output.as_mut()
+                {
+                    let _ = o.pause();
+                }
+                self.playing = false;
+                self.seq = None;
+                self.resolver = None;
+                self.mixer.forget_sources();
+                self.update_sources();
             }
             AudioCmd::Play(at, generation) => {
                 self.generation = generation;
@@ -414,6 +498,7 @@ mod tests {
         queued: usize,
         pushes: Vec<(Time, usize)>,
         flushes: Vec<Time>,
+        replaces: Vec<(Time, usize)>,
         playing: bool,
         finished: bool,
         broken: bool,
@@ -434,6 +519,7 @@ mod tests {
                 queued: 0,
                 pushes: Vec::new(),
                 flushes: Vec::new(),
+                replaces: Vec::new(),
                 playing: false,
                 finished: false,
                 broken: false,
@@ -487,6 +573,13 @@ mod tests {
             s.flushes.push(at);
             s.clock = at;
         }
+        fn replace_queued(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError> {
+            let mut s = self.st();
+            let frames = samples.len() / s.format.channels as usize;
+            s.replaces.push((start, frames));
+            s.queued = frames;
+            Ok(frames)
+        }
         fn finish(&mut self) {
             self.st().finished = true;
         }
@@ -535,6 +628,11 @@ mod tests {
 
     /// A two-second timeline with one (offline) clip on V1 and A1.
     fn timeline() -> Arc<Sequence> {
+        timeline_from(Time::ZERO)
+    }
+
+    /// [`timeline`] with the clip starting `source_in` into its file.
+    fn timeline_from(source_in: Time) -> Arc<Sequence> {
         let mut p = Project::new();
         let media = p.add_media("offline.mov");
         let seq = p.add_sequence("t", FrameRate::FPS_24);
@@ -560,7 +658,7 @@ mod tests {
             .unwrap()
             .track
             .unwrap();
-        let clip = NewClip::new(media, Time::ZERO, Time::from_secs_int(2));
+        let clip = NewClip::new(media, source_in, Time::from_secs_int(2));
         p.apply(
             seq,
             Edit::Append {
@@ -737,5 +835,85 @@ mod tests {
         clock.start(clock.now());
         deliver(&mut feeder, &rx);
         assert!(clock.audio_driven() && feeder.playing);
+    }
+
+    #[test]
+    fn edits_while_playing_requeue_changed_audio_without_stopping_the_clock() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        device.st().clock = ms(100);
+        let resolver = feeder.resolver.clone().unwrap();
+        let queued_to = feeder.next;
+        assert!(queued_to > ms(200), "{queued_to:?}");
+
+        // A new timeline that sounds the same over the queued range: the queue stays.
+        clock.set_timeline(&timeline(), &resolver);
+        deliver(&mut feeder, &rx);
+        assert!(device.st().replaces.is_empty());
+        assert_eq!(feeder.next, queued_to);
+
+        // An edit under the playhead: the queued range is mixed again from the speaker's
+        // position and swapped in, with no flush, so the clock never holds.
+        clock.set_timeline(&timeline_from(ms(500)), &resolver);
+        deliver(&mut feeder, &rx);
+        {
+            let s = device.st();
+            assert_eq!(
+                s.flushes.len(),
+                1,
+                "only the start flushed: {:?}",
+                s.flushes
+            );
+            assert_eq!(s.replaces.len(), 1);
+            let (start, frames) = s.replaces[0];
+            assert_eq!(start, ms(100));
+            assert_eq!(
+                start + Time::from_seconds(Rational::new(frames as i64, 48_000)),
+                queued_to
+            );
+        }
+        assert_eq!(feeder.next, queued_to);
+        assert_eq!(feeder.stats.lock().unwrap().requeued, 1);
+        assert!(clock.audio_driven());
+        device.st().clock = ms(120);
+        assert_eq!(
+            clock.now(),
+            ms(120),
+            "the device clock drives video throughout"
+        );
+
+        // With other sources (a new resolver) nothing can be assumed: requeued too.
+        let other: Arc<dyn SourceResolver> = Arc::new(NoSources);
+        clock.set_timeline(&timeline_from(ms(500)), &other);
+        deliver(&mut feeder, &rx);
+        assert_eq!(device.st().replaces.len(), 2);
+
+        // Paused, nothing is queued for the device; the next start mixes from scratch.
+        clock.stop();
+        deliver(&mut feeder, &rx);
+        clock.set_timeline(&timeline(), &other);
+        deliver(&mut feeder, &rx);
+        assert_eq!(device.st().replaces.len(), 2);
+    }
+
+    #[test]
+    fn clearing_stops_and_forgets_the_timeline() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert!(device.st().playing);
+        clock.stop();
+        clock.clear_timeline();
+        deliver(&mut feeder, &rx);
+        assert!(!device.st().playing && !feeder.playing);
+        assert!(feeder.seq.is_none() && feeder.resolver.is_none());
+        assert_eq!(feeder.stats.lock().unwrap().sources, 0);
+        // A start without a timeline answers at once and plays silence-free: video runs on.
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert!(clock.is_running());
     }
 }

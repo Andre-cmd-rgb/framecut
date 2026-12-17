@@ -20,6 +20,7 @@ pub mod clock;
 mod cursor;
 mod engine;
 pub mod grade;
+mod health;
 pub mod resolve;
 #[cfg(test)]
 mod test_support;
@@ -27,5 +28,6 @@ pub mod trace;
 
 pub use clock::{Clock, MonotonicClock};
 pub use engine::{Engine, EngineConfig, PlaybackState, SinkPresent, VideoSink};
+pub use health::{PlaybackHealth, PreviewQuality};
 pub use resolve::{ProbeResolver, ResolvedSource, SourceResolver};
 pub use trace::{TraceEvent, TraceSummary};

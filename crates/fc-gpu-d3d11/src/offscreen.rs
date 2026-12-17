@@ -5,20 +5,55 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fc_media::VideoFrame;
+use fc_playback::PreviewQuality;
 use fc_render::RenderLook;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
-use crate::renderer::{RenderError, Renderer};
 use crate::D3d11Device;
+use crate::renderer::{RenderError, Renderer};
 
-struct State {
-    renderer: Renderer,
+struct Target {
     rtv: ID3D11RenderTargetView,
     size: (u32, u32),
 }
 
-/// Renders every shown frame into an offscreen target and flushes it to the GPU.
+impl Target {
+    fn new(device: &D3d11Device, size: (u32, u32)) -> Result<Target, RenderError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        // SAFETY: valid descriptor; one RTV on the new texture.
+        unsafe {
+            let mut tex = None;
+            device.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let mut rtv = None;
+            device.device.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))?;
+            Ok(Target { rtv: rtv.unwrap(), size })
+        }
+    }
+}
+
+struct State {
+    renderer: Renderer,
+    full: Target,
+    /// The target at [`PreviewQuality::Reduced`], made on first use.
+    reduced: Option<Target>,
+    quality: PreviewQuality,
+}
+
+/// Renders every shown frame into an offscreen target and flushes it to the GPU. At reduced
+/// preview quality it renders into a smaller target, as the viewer does (the viewer's display
+/// scaling is done by the compositor, so it has no counterpart here).
 pub struct OffscreenSink {
     device: Arc<D3d11Device>,
     state: Mutex<State>,
@@ -36,28 +71,22 @@ impl std::fmt::Debug for OffscreenSink {
 
 impl OffscreenSink {
     pub fn new(device: Arc<D3d11Device>, size: (u32, u32)) -> Result<Arc<OffscreenSink>, RenderError> {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: size.0,
-            Height: size.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        // SAFETY: valid descriptor; one RTV on the new texture.
-        let rtv = unsafe {
-            let mut tex = None;
-            device.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-            let mut rtv = None;
-            device.device.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))?;
-            rtv.unwrap()
-        };
+        let full = Target::new(&device, size)?;
         let renderer = Renderer::new(device.clone())?;
-        Ok(Arc::new(OffscreenSink { device, state: Mutex::new(State { renderer, rtv, size }) }))
+        Ok(Arc::new(OffscreenSink {
+            device,
+            state: Mutex::new(State { renderer, full, reduced: None, quality: PreviewQuality::Full }),
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The size frames are rendered at now.
+    pub fn render_size(&self) -> (u32, u32) {
+        let s = self.lock();
+        s.quality.render_size(s.full.size)
     }
 }
 
@@ -68,18 +97,52 @@ impl fc_playback::VideoSink for OffscreenSink {
 
     fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<fc_playback::SinkPresent, String> {
         let start = Instant::now();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (rtv, size) = (s.rtv.clone(), s.size);
+        let mut s = self.lock();
+        let (rtv, size) = match s.quality {
+            PreviewQuality::Full => (s.full.rtv.clone(), s.full.size),
+            PreviewQuality::Reduced => {
+                let size = PreviewQuality::Reduced.render_size(s.full.size);
+                if s.reduced.as_ref().is_none_or(|t| t.size != size) {
+                    s.reduced = Some(Target::new(&self.device, size).map_err(|e| e.to_string())?);
+                }
+                let t = s.reduced.as_ref().expect("made above");
+                (t.rtv.clone(), t.size)
+            }
+        };
         let stats = s.renderer.draw(&frame, &look, &rtv, size, Some(8), [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.to_string())?;
+        let submitting = Instant::now();
         // SAFETY: submitting recorded work.
         unsafe { self.device.context.Flush() };
-        Ok(fc_playback::SinkPresent { cpu_time: start.elapsed(), zero_copy: stats.zero_copy })
+        Ok(fc_playback::SinkPresent {
+            cpu_time: start.elapsed(),
+            zero_copy: stats.zero_copy,
+            lock_wait: stats.lock_wait,
+            submit: submitting.elapsed(),
+        })
     }
 
     fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: clearing our own target.
-        unsafe { self.device.context.ClearRenderTargetView(&s.rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        let s = self.lock();
+        // SAFETY: clearing our own targets.
+        unsafe {
+            self.device.context.ClearRenderTargetView(&s.full.rtv, &[0.0, 0.0, 0.0, 1.0]);
+            if let Some(t) = &s.reduced {
+                self.device.context.ClearRenderTargetView(&t.rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
         Ok(fc_playback::SinkPresent::default())
+    }
+
+    fn set_preview_quality(&self, quality: PreviewQuality, _redraw: bool) -> bool {
+        self.lock().quality = quality;
+        true
+    }
+
+    /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
+    /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
+    /// against its deadline.
+    fn prepare(&self, _frame: &VideoFrame) {
+        // SAFETY: submitting recorded work on the device's immediate context.
+        unsafe { self.device.context.Flush() };
     }
 }

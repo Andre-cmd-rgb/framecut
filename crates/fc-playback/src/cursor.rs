@@ -2,15 +2,19 @@
 //! time moves forward and seeking only on jumps.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use fc_core::{Rational, Time};
-use fc_media::{MediaError, VideoFrame, VideoSession};
+use fc_media::{DecodePath, MediaError, VideoFrame, VideoSession};
 
 /// How far ahead a forward jump may be before seeking beats decoding through.
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
 
 pub(crate) struct Cursor {
     pub path: PathBuf,
+    /// The decode path for traces, e.g. `hw:d3d11va` or `sw:8`. A switch keeps the decoder, so
+    /// it keeps the label too.
+    pub label: Arc<str>,
     session: Box<dyn VideoSession>,
     current: Option<VideoFrame>,
     next: Option<VideoFrame>,
@@ -31,8 +35,13 @@ impl std::fmt::Debug for Cursor {
 
 impl Cursor {
     pub fn new(path: PathBuf, session: Box<dyn VideoSession>) -> Cursor {
+        let label = match &session.info().path {
+            DecodePath::Hardware { device, .. } => format!("hw:{device}"),
+            DecodePath::Software { threads } => format!("sw:{threads}"),
+        };
         Cursor {
             path,
+            label: Arc::from(label),
             session,
             current: None,
             next: None,
@@ -40,10 +49,6 @@ impl Cursor {
             decoded: 0,
             seeks: 0,
         }
-    }
-
-    pub fn info(&self) -> &fc_media::VideoSessionInfo {
-        self.session.info()
     }
 
     fn pull(&mut self) -> Result<Option<VideoFrame>, MediaError> {

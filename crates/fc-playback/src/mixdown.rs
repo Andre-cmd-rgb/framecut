@@ -1,14 +1,15 @@
 //! Mixing a timeline's audible clips into interleaved samples, for playback and export.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_audio::MixInput;
-use fc_core::{Rational, Rounding, Time, TimeBase};
+use fc_core::{MediaId, Rational, Rounding, Time, TimeBase};
 use fc_media::{AudioBlock, AudioFormat, AudioSession, ProviderRegistry};
 use fc_power::PreviewCeiling;
-use fc_timeline::Sequence;
+use fc_timeline::{Sequence, TrackKind};
 
 use crate::resolve::SourceResolver;
 
@@ -24,6 +25,8 @@ fn max_decode_through() -> Time {
 /// One decoder per source file, positioned by media time.
 struct AudioCursor {
     session: Box<dyn AudioSession>,
+    /// The media it was opened for.
+    media: MediaId,
     /// Decoded blocks not yet fully used, in media time order.
     blocks: Vec<AudioBlock>,
     /// Media time up to which `blocks` covers.
@@ -99,6 +102,35 @@ fn trim(b: &AudioBlock, cut_from: Option<Time>, cut_to: Option<Time>) -> Option<
     })
 }
 
+/// The file that plays `media`'s sound.
+fn resolve(
+    resolver: &dyn SourceResolver,
+    media: MediaId,
+    originals: bool,
+) -> Option<crate::resolve::ResolvedSource> {
+    if originals {
+        resolver.original(media)
+    } else {
+        resolver.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+}
+
+/// Whether `old` and `new` sound the same over `range`: the same parts of the same media at
+/// the same source times and speeds, from clips with the same operations. Clip and track
+/// identities don't matter (a split keeps the sound).
+pub(crate) fn same_audio(old: &Sequence, new: &Sequence, range: Range<Time>) -> bool {
+    let (a, b) = (old.audible(range.clone()), new.audible(range));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(x, y)| {
+            x.media == y.media
+                && x.timeline == y.timeline
+                && x.source == y.source
+                && x.speed == y.speed
+                && old.clip(x.clip).map(|c| &c.operations)
+                    == new.clip(y.clip).map(|c| &c.operations)
+        })
+}
+
 /// Renders timeline audio. Keeps one decoder per source so consecutive ranges decode
 /// sequentially.
 pub struct TimelineAudio {
@@ -146,6 +178,30 @@ impl TimelineAudio {
         self.last_end = None;
     }
 
+    /// Open decoders.
+    pub(crate) fn sources(&self) -> usize {
+        self.cursors.len()
+    }
+
+    /// Closes the decoders `seq` no longer needs: sources of media with no clip on its audio
+    /// tracks, or that now resolve to another file. Resolves at most one media per open
+    /// decoder.
+    pub(crate) fn release_unused(&mut self, seq: &Sequence, resolver: &dyn SourceResolver) {
+        if self.cursors.is_empty() {
+            return;
+        }
+        let used: HashSet<MediaId> = seq
+            .tracks_of(TrackKind::Audio)
+            .flat_map(|t| t.clips())
+            .map(|c| c.media)
+            .collect();
+        let originals = self.originals;
+        self.cursors.retain(|path, c| {
+            used.contains(&c.media)
+                && resolve(resolver, c.media, originals).is_some_and(|s| &s.path == path)
+        });
+    }
+
     /// Mixes `[start, start + len)` of `seq` into `out` (resized to fit) in `format`.
     ///
     /// Each clip contributes exactly its own range: audio decoded past a clip's in or out
@@ -176,12 +232,9 @@ impl TimelineAudio {
             if part.speed != Rational::ONE {
                 continue;
             }
-            let src = if self.originals {
-                resolver.original(part.media)
-            } else {
-                resolver.preview(part.media, PreviewCeiling::ProxyAtViewerSize)
+            let Some(src) = resolve(resolver, part.media, self.originals) else {
+                continue;
             };
-            let Some(src) = src else { continue };
             let Some(stream) = src.audio_stream else {
                 continue;
             };
@@ -200,6 +253,7 @@ impl TimelineAudio {
                     };
                     self.cursors.entry(src.path.clone()).or_insert(AudioCursor {
                         session,
+                        media: part.media,
                         blocks: Vec::new(),
                         end: Time::ZERO,
                         eof: false,
@@ -560,6 +614,79 @@ mod tests {
         render_all(&mut m, &seq, &names, 960 * 12, 960);
         assert_eq!(counts.lock().unwrap().opens, 12);
         assert!(m.cursors.len() <= MAX_SOURCES);
+    }
+
+    #[test]
+    fn decoders_for_media_an_edit_removed_are_released() {
+        // One project, as the app edits it: a, b and c on one track.
+        let mut p = Project::new();
+        let s = p.add_sequence("t", FrameRate::FPS_24);
+        let track = p
+            .apply(
+                s,
+                Edit::AddTrack {
+                    kind: TrackKind::Audio,
+                    index: None,
+                },
+            )
+            .unwrap()
+            .track
+            .unwrap();
+        let mut names = Vec::new();
+        for name in ["a.mov", "b.mov", "c.mov"] {
+            let media = p.add_media(name);
+            names.push((media, name));
+            p.apply(
+                s,
+                Edit::Append {
+                    tracks: vec![track],
+                    clip: NewClip::new(media, Time::ZERO, samples(960)),
+                },
+            )
+            .unwrap();
+        }
+        let names = Names(names);
+        let seq = p.sequence(s).unwrap().clone();
+        let (mut m, _) = mixer(0, 48_000);
+        render_all(&mut m, &seq, &names, 960 * 3, 960);
+        assert_eq!(m.sources(), 3);
+        // The same timeline keeps them all.
+        m.release_unused(&seq, &names);
+        assert_eq!(m.sources(), 3);
+        // a and c deleted: their decoders close.
+        let clips = &seq.tracks_of(TrackKind::Audio).next().unwrap().clips();
+        let (a, c) = (clips[0].id, clips[2].id);
+        p.apply(
+            s,
+            Edit::Delete {
+                clips: vec![a, c],
+                with_linked: false,
+            },
+        )
+        .unwrap();
+        let only_b = p.sequence(s).unwrap().clone();
+        m.release_unused(&only_b, &names);
+        assert_eq!(m.sources(), 1);
+        assert!(m.cursors.contains_key(Path::new("b.mov")));
+        // Media that now resolves to another file closes too.
+        let moved = Names(vec![(names.0[1].0, "b2.mov")]);
+        m.release_unused(&only_b, &moved);
+        assert_eq!(m.sources(), 0);
+    }
+
+    #[test]
+    fn edits_elsewhere_sound_the_same() {
+        let (seq, _) = timeline(&[("a.mov", 0, 4800), ("b.mov", 0, 4800)]);
+        let range = samples(0)..samples(2400);
+        assert!(same_audio(&seq, &seq, range.clone()));
+        // Trimming the second clip doesn't touch the first 2400 samples, but does touch the
+        // second clip's range.
+        let (trimmed, _) = timeline(&[("a.mov", 0, 4800), ("b.mov", 0, 3000)]);
+        assert!(same_audio(&seq, &trimmed, range));
+        assert!(!same_audio(&seq, &trimmed, samples(4800)..samples(9600)));
+        // Another source in or file at the same place sounds different.
+        let (slipped, _) = timeline(&[("a.mov", 100, 4800), ("b.mov", 0, 4800)]);
+        assert!(!same_audio(&seq, &slipped, samples(0)..samples(10)));
     }
 
     #[test]

@@ -233,6 +233,14 @@ impl EngineClock {
         }
     }
 
+    /// No timeline any more: the audio thread stops and closes its decoders.
+    pub fn clear_timeline(&self) {
+        self.has_audio.store(false, Ordering::SeqCst);
+        if let Some(a) = &self.audio {
+            let _ = a.tx.send(AudioCmd::Clear);
+        }
+    }
+
     /// Stops the audio thread.
     pub fn shutdown(&self) {
         if let Some(a) = &self.audio {

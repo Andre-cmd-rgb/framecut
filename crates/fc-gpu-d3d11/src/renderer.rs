@@ -61,6 +61,9 @@ pub struct RenderStats {
     pub upload_bytes: usize,
     /// CPU time spent recording the draw.
     pub cpu_time: Duration,
+    /// Of `cpu_time`, waiting for the device context's lock, which hardware decoders on
+    /// other threads share.
+    pub lock_wait: Duration,
     /// Where the picture landed in the target.
     pub rect: PixelRect,
 }
@@ -372,7 +375,9 @@ impl Renderer {
         // The whole sequence (upload, state, draw, unbind) runs without another thread's
         // context calls in between, so renderers on other threads can share the device.
         let dev = Arc::clone(&self.dev);
+        let waiting = Instant::now();
         let _context = dev.lock_context();
+        let lock_wait = waiting.elapsed();
 
         let (views, tex_size, zero_copy, upload_bytes) = match &frame.data {
             FrameData::Gpu(surface) => {
@@ -446,7 +451,7 @@ impl Renderer {
             ctx.PSSetShaderResources(1, Some(&[None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
         }
-        Ok(RenderStats { zero_copy, upload_bytes, cpu_time: start.elapsed(), rect })
+        Ok(RenderStats { zero_copy, upload_bytes, cpu_time: start.elapsed(), lock_wait, rect })
     }
 
     /// Renders `frame` into a new `width` x `height` RGBA8 image (letterboxed) and reads it

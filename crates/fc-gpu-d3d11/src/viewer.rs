@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 
 use crate::renderer::{RenderError, RenderStats, Renderer};
+use fc_playback::PreviewQuality;
 use fc_render::RenderLook;
 use crate::D3d11Device;
 
@@ -45,6 +46,8 @@ pub struct PresentInfo {
     pub presented_at: Instant,
     /// CPU time from the call until `Present` returned.
     pub cpu_time: Duration,
+    /// Of `cpu_time`, the `Present` call itself.
+    pub submit: Duration,
     /// DXGI's present counter after this present, when available.
     pub present_count: Option<u32>,
 }
@@ -52,8 +55,13 @@ pub struct PresentInfo {
 struct State {
     swapchain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
+    /// The swap chain's buffer size.
     size: (u32, u32),
     pending_size: Option<(u32, u32)>,
+    /// The window's size. The buffer matches it at full quality and is smaller at reduced
+    /// quality; the compositor stretches it to the window.
+    window: (u32, u32),
+    quality: PreviewQuality,
     renderer: Renderer,
     last: Option<(VideoFrame, RenderLook)>,
     visible: bool,
@@ -168,6 +176,8 @@ impl Viewer {
                     rtv: None,
                     size: (8, 8),
                     pending_size: None,
+                    window: (8, 8),
+                    quality: PreviewQuality::Full,
                     renderer,
                     last: None,
                     visible: false,
@@ -193,10 +203,28 @@ impl Viewer {
             let _ = SetWindowPos(self.hwnd(), None, x, y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let mut s = self.lock();
-        // Replaces any size still pending, including with "no change" when the bounds went
-        // back to the current size before the next present.
-        s.pending_size = (s.size != (w, h)).then_some((w, h));
-        if s.pending_size.is_some() && s.visible && s.last.is_some() {
+        s.window = (w, h);
+        if Self::resize_for(&mut s) && s.visible && s.last.is_some() {
+            let _ = Self::render_last(&mut s);
+        }
+    }
+
+    /// Asks for the buffer size the window and quality call for. Replaces any size still
+    /// pending, including with "no change" when it went back to the current size before the
+    /// next present. Returns whether a resize is pending.
+    fn resize_for(s: &mut State) -> bool {
+        let want = s.quality.render_size(s.window);
+        s.pending_size = (s.size != want).then_some(want);
+        s.pending_size.is_some()
+    }
+
+    /// Renders the frames that follow at `quality` (see [`PreviewQuality`]); with `redraw`,
+    /// presents the current picture again at once. Reduced, the swap chain's buffer shrinks
+    /// and the compositor scales it to the window, which costs nothing here.
+    pub fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) {
+        let mut s = self.lock();
+        s.quality = quality;
+        if Self::resize_for(&mut s) && redraw && s.visible && s.last.is_some() {
             let _ = Self::render_last(&mut s);
         }
     }
@@ -238,11 +266,19 @@ impl Viewer {
         Self::prepare_target(&mut s)?;
         let rtv = s.rtv.clone().expect("rtv");
         // SAFETY: clearing our back buffer and presenting with vsync.
+        let submitting;
         unsafe {
             s.renderer.device().context.ClearRenderTargetView(&rtv, &BACKGROUND);
+            submitting = Instant::now();
             s.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
         }
-        Ok(PresentInfo { render: RenderStats::default(), presented_at: Instant::now(), cpu_time: start.elapsed(), present_count: None })
+        Ok(PresentInfo {
+            render: RenderStats::default(),
+            presented_at: Instant::now(),
+            cpu_time: start.elapsed(),
+            submit: submitting.elapsed(),
+            present_count: None,
+        })
     }
 
     pub fn device(&self) -> &Arc<D3d11Device> {
@@ -295,10 +331,12 @@ impl Viewer {
         let (frame, look) = s.last.as_ref().expect("frame to render");
         let (frame, look) = (frame.clone(), look.clone());
         let render = s.renderer.draw(&frame, &look, &rtv, s.size, Some(8), BACKGROUND)?;
+        let submitting = Instant::now();
         // SAFETY: presenting our swap chain with vsync.
         unsafe { s.swapchain.Present(1, DXGI_PRESENT(0)).ok()? };
+        let submit = submitting.elapsed();
         let present_count = unsafe { s.swapchain.GetLastPresentCount() }.ok();
-        Ok(PresentInfo { render, presented_at: Instant::now(), cpu_time: start.elapsed(), present_count })
+        Ok(PresentInfo { render, presented_at: Instant::now(), cpu_time: start.elapsed(), submit, present_count })
     }
 }
 
@@ -327,13 +365,31 @@ impl fc_playback::VideoSink for Viewer {
 
     fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<fc_playback::SinkPresent, String> {
         Viewer::show(self, frame, look)
-            .map(|p| fc_playback::SinkPresent { cpu_time: p.cpu_time, zero_copy: p.render.zero_copy })
+            .map(|p| fc_playback::SinkPresent {
+                cpu_time: p.cpu_time,
+                zero_copy: p.render.zero_copy,
+                lock_wait: p.render.lock_wait,
+                submit: p.submit,
+            })
             .map_err(|e| e.to_string())
     }
 
     fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
         self.clear()
-            .map(|p| fc_playback::SinkPresent { cpu_time: p.cpu_time, zero_copy: false })
+            .map(|p| fc_playback::SinkPresent { cpu_time: p.cpu_time, submit: p.submit, ..Default::default() })
             .map_err(|e| e.to_string())
+    }
+
+    fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
+        Viewer::set_preview_quality(self, quality, redraw);
+        true
+    }
+
+    /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
+    /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
+    /// against its deadline.
+    fn prepare(&self, _frame: &VideoFrame) {
+        // SAFETY: submitting recorded work on the device's immediate context.
+        unsafe { self.device.context.Flush() };
     }
 }
