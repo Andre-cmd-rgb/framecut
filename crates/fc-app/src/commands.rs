@@ -33,7 +33,8 @@ impl std::fmt::Debug for Command {
 }
 
 const WORKSPACE: &str = "Workspace";
-const EDITOR: &str = "Editor";
+/// Editing keys: in the editor, but not while a text field inside it has the keyboard.
+const EDITOR: &str = "Editor && !TextInput";
 
 macro_rules! commands {
     ($( $action:ident, $label:literal, [$($key:literal),*], $ctx:expr, $run:path; )*) => {
@@ -266,6 +267,38 @@ mod tests {
             command_for::<SplitAtPlayhead>().map(|c| c.label),
             Some("Split at playhead")
         );
+    }
+
+    /// Editing keys work in the editor but not while a text field inside it has the keyboard,
+    /// so typing a title never splits or deletes clips. Workspace keys (save, palette) work in
+    /// both.
+    #[test]
+    fn typing_in_a_field_never_reaches_editing_keys() {
+        use gpui::KeyContext;
+        let stack = |names: &[&str]| -> Vec<KeyContext> {
+            names
+                .iter()
+                .map(|n| KeyContext::parse(n).unwrap())
+                .collect()
+        };
+        // As GPUI matches a binding: at some depth of the focused element's context stack.
+        let matches = |predicate: &str, contexts: &[KeyContext]| {
+            let p = KeyBindingContextPredicate::parse(predicate).unwrap();
+            (1..=contexts.len()).any(|d| p.eval_inner(&contexts[..d], contexts))
+        };
+        let editor = stack(&["Workspace", "Editor"]);
+        let field = stack(&["Workspace", "Editor", "TextInput"]);
+        let value = stack(&["Workspace", "Editor", "ValueField"]);
+        let palette = stack(&["Workspace", "Palette"]);
+        assert!(matches(EDITOR, &editor));
+        assert!(!matches(EDITOR, &field));
+        assert!(
+            matches(EDITOR, &value),
+            "a focused value box still plays and steps"
+        );
+        assert!(!matches(EDITOR, &palette));
+        assert!(matches(WORKSPACE, &field));
+        assert!(matches(crate::ui::text_input::CONTEXT, &field));
     }
 
     #[test]

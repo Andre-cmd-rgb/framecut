@@ -9,17 +9,22 @@
 mod commands;
 mod delivery;
 mod demo;
+mod edit_errors;
+mod edit_preview;
 mod grade;
 mod grading;
 mod icons;
 mod library;
 mod media;
+mod names;
+mod notice;
 mod platform;
 mod playback;
 mod power;
 mod project_commands;
 mod project_file;
 mod resolver;
+mod selection;
 mod settings;
 #[cfg(test)]
 mod testing;
@@ -81,6 +86,8 @@ fn main() {
         .with_assets(icons::Assets)
         .run(move |cx| {
             cx.bind_keys(commands::key_bindings(cx));
+            cx.bind_keys(ui::text_input::key_bindings());
+            cx.bind_keys(ui::value_field::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

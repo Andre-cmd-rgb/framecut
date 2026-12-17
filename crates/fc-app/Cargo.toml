@@ -38,6 +38,8 @@ futures = { version = "=0.3.34", default-features = false, features = ["std", "a
 image = { version = "=0.25.10", default-features = false }
 # The user's config directory on every platform.
 dirs = "=6.0.0"
+# Already in GPUI's tree; text fields move the caret by grapheme (a letter and its marks).
+unicode-segmentation = "=1.14.0"
 
 # The Windows presentation adapter, chosen in `src/platform.rs`.
 [target.'cfg(windows)'.dependencies]

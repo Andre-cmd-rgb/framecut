@@ -22,6 +22,7 @@ use crate::library::{HeadKey, Library};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
+use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::{
     HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, fit_name, header_note, header_title,
     icon_button, icon_toggle, keycap, panel_header, separator, tooltip,
@@ -295,6 +296,40 @@ impl Workspace {
                 active: false,
             });
         }
+    }
+
+    /// Right-click on a clip: selects it (keeping a selection it is part of) and offers what
+    /// can be done to the selection. Each row is a command with its key.
+    fn clip_menu(
+        &mut self,
+        clip: ClipId,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_clip(clip, false, cx);
+        let mac = self.is_mac(cx);
+        let row = |label: &'static str, cmd| MenuRow::Item(MenuItem::command(label, cmd, mac));
+        let rows = vec![
+            row(
+                "Split at playhead",
+                commands::command_for::<commands::SplitAtPlayhead>(),
+            ),
+            row(
+                "Delete (leave gap)",
+                commands::command_for::<commands::DeleteSelection>(),
+            ),
+            row(
+                "Ripple delete",
+                commands::command_for::<commands::RippleDelete>(),
+            ),
+            MenuRow::Separator,
+            row(
+                "Select all clips",
+                commands::command_for::<commands::SelectAll>(),
+            ),
+        ];
+        self.open_menu(rows, at, window, cx);
     }
 
     fn start_trim(&mut self, clip: ClipId, edge: Edge, e: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -688,12 +723,15 @@ impl Workspace {
         )?;
         let w = f64::from(b.width);
         let (left, clip_w, clip_h) = (b.left, b.width, b.height);
-        let selected = self.selection.contains(&clip);
-        let color = match (kind, selected) {
-            (TrackKind::Video, false) => theme.clip_video,
-            (TrackKind::Video, true) => theme.clip_video_selected,
-            (TrackKind::Audio, false) => theme.clip_audio,
-            (TrackKind::Audio, true) => theme.clip_audio_selected,
+        let selected = self.selection.contains_clip(clip);
+        let generator = self.sequence().clip(clip).is_some_and(|c| c.is_generator());
+        let color = match (kind, generator, selected) {
+            (TrackKind::Video, true, false) => theme.clip_title,
+            (TrackKind::Video, true, true) => theme.clip_title_selected,
+            (TrackKind::Video, false, false) => theme.clip_video,
+            (TrackKind::Video, false, true) => theme.clip_video_selected,
+            (TrackKind::Audio, _, false) => theme.clip_audio,
+            (TrackKind::Audio, _, true) => theme.clip_audio_selected,
         };
         let name = self
             .sequence()
@@ -711,7 +749,7 @@ impl Workspace {
             .border_1()
             .border_color(if selected { theme.accent } else { color })
             .when(!selected && !locked && !ghost_origin, |d| {
-                let outline = theme.clip_text.opacity(0.4);
+                let outline = theme.overlay_line;
                 d.hover(move |s| s.border_color(outline))
             })
             .rounded(px(3.))
@@ -779,6 +817,13 @@ impl Workspace {
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         this.start_clip_drag(clip, e, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        this.clip_menu(clip, e.position, window, cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -1052,8 +1097,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     this.set_viewer_mode(ViewerMode::Timeline, cx);
-                    if !this.selection.is_empty() {
-                        this.selection.clear();
+                    if this.selection.clear() {
                         cx.notify();
                     }
                 }),

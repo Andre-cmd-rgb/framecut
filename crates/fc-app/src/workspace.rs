@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
@@ -20,7 +19,9 @@ use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::EngineConfig;
 use fc_playback::grade::LutCache;
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
-use fc_timeline::{Clip, Created, Edit, NewClip, Project, Sequence, TrackFlags, TrackKind};
+use fc_timeline::{
+    Clip, Created, Edit, EditError, NewClip, Project, Sequence, TrackFlags, TrackKind,
+};
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
@@ -29,14 +30,18 @@ use gpui::{
 };
 
 use crate::demo;
+use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
 use crate::library::{self, HeadKey, Library, LibraryEvent};
 use crate::media::{Marks, MediaItem};
+use crate::names;
+use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
 use crate::power::PowerWatch;
 use crate::project_commands::SaveQueue;
 use crate::project_file::ProjectFile;
 use crate::resolver::CatalogResolver;
+use crate::selection::TimelineSelection;
 use crate::settings::{Layout, Settings};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
@@ -44,7 +49,9 @@ use crate::transport::{
     Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, pump_updates,
     shuttle,
 };
+use crate::ui::menu::Menu;
 use crate::ui::timeline::TimelineDrag;
+use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +175,7 @@ pub struct Workspace {
     pub timeline_rate: Rational,
     pub source_time: Time,
     pub source_rate: Rational,
-    pub selection: Vec<ClipId>,
+    pub selection: TimelineSelection,
     pub timeline_marks: Marks,
     pub media: Vec<MediaItem>,
     pub selected_media: Option<MediaId>,
@@ -199,7 +206,17 @@ pub struct Workspace {
     /// The media providers registered at startup, for checking export presets.
     pub(crate) providers: ProviderRegistry,
     pub surface: SurfaceLink,
-    pub message: Option<(SharedString, bool)>,
+    /// The viewer's video area from the last layout, in window coordinates: popups over it
+    /// hide the native surface.
+    pub viewer_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The status bar's notice.
+    pub notices: Notices,
+    /// The open right-click menu, which has the keyboard while open.
+    pub menu: Option<Menu>,
+    pub menu_focus: FocusHandle,
+    /// The value field that is scrubbed, typed into or has focus.
+    pub values: ValueEdit,
+    pub value_focus: FocusHandle,
     /// The media catalog, its importer and thumbnailer.
     pub library: Library,
     /// The Color inspector's drag and before/after state.
@@ -220,7 +237,8 @@ pub struct Workspace {
     timeline_transport: Rc<dyn Transport>,
     source_transport: Rc<dyn Transport>,
     shuttle_hint_shown: bool,
-    message_task: Option<Task<()>>,
+    /// Clears the notice when its time is up; replaced (so cancelled) with the notice.
+    notice_task: Option<Task<()>>,
     _power: PowerWatch,
     _transport_subscriptions: Vec<TransportSubscription>,
     _tasks: Vec<Task<()>>,
@@ -232,6 +250,8 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, init: WorkspaceInit) -> Workspace {
         let editor_focus = cx.focus_handle();
         let palette_focus = cx.focus_handle();
+        let menu_focus = cx.focus_handle();
+        let value_focus = cx.focus_handle();
         window.focus(&editor_focus, cx);
 
         let (project, media) = if init.demo {
@@ -370,7 +390,7 @@ impl Workspace {
             timeline_rate: Rational::ZERO,
             source_time: Time::ZERO,
             source_rate: Rational::ZERO,
-            selection: Vec::new(),
+            selection: TimelineSelection::None,
             timeline_marks: Marks::default(),
             selected_media: media.first().map(|m| m.id),
             media,
@@ -402,7 +422,12 @@ impl Workspace {
             preset_task: None,
             providers: providers.clone(),
             surface,
-            message: None,
+            viewer_bounds: Rc::new(Cell::new(Bounds::default())),
+            notices: Notices::default(),
+            menu: None,
+            menu_focus,
+            values: ValueEdit::default(),
+            value_focus,
             library,
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
@@ -418,7 +443,7 @@ impl Workspace {
             timeline_transport,
             source_transport,
             shuttle_hint_shown: false,
-            message_task: None,
+            notice_task: None,
             _power: power_watch,
             _transport_subscriptions: subscriptions,
             _tasks: vec![transport_task, power_task, library_task],
@@ -524,16 +549,7 @@ impl Workspace {
 
     /// Display name of a clip: its media's name, or the file name.
     pub fn clip_name(&self, clip: &Clip) -> String {
-        if let Some(item) = self.media_item(clip.media) {
-            return item.name.clone();
-        }
-        self.project
-            .media_ref(clip.media)
-            .and_then(|m| m.path.file_stem())
-            .map_or_else(
-                || clip.media.to_string(),
-                |s| s.to_string_lossy().into_owned(),
-            )
+        names::clip_name(clip, &self.media, &self.project)
     }
 
     /// The picture at a clip's in point: the media's poster when the clip starts at the
@@ -585,19 +601,7 @@ impl Workspace {
 
     /// `V1`, `V2`, `A1`...
     pub fn track_label(&self, track: TrackId) -> String {
-        let seq = self.sequence();
-        let Some(kind) = seq.track(track).map(|t| t.kind()) else {
-            return String::new();
-        };
-        let n = seq
-            .tracks_of(kind)
-            .position(|t| t.id() == track)
-            .unwrap_or(0)
-            + 1;
-        match kind {
-            TrackKind::Video => format!("V{n}"),
-            TrackKind::Audio => format!("A{n}"),
-        }
+        names::track_label(self.sequence(), track)
     }
 
     fn first_track(&self, kind: TrackKind) -> Option<TrackId> {
@@ -749,30 +753,46 @@ impl Workspace {
         self.transport(self.effective_viewer()).activate();
     }
 
-    /// Applies one edit as one undo step. Shows the error and returns `None` if refused.
+    /// Applies one edit as one undo step. Says why in the status bar and returns `None` if
+    /// refused.
     pub fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) -> Option<Created> {
-        let label = edit.label();
-        match self.project.apply(self.seq, edit) {
+        match self.project.apply(self.seq, edit.clone()) {
             Ok(created) => {
                 self.after_project_change(cx);
                 Some(created)
             }
             Err(e) => {
-                self.show_message(format!("{label}: {e}"), true, cx);
+                let text = self.edit_error_text(&edit, &e, cx);
+                self.show_message(text, true, cx);
                 None
             }
         }
     }
 
+    /// Plain words for a refused edit, naming clips and tracks as the timeline does.
+    pub fn edit_error_text(&self, edit: &Edit, e: &EditError, cx: &App) -> String {
+        let keys = crate::commands::command_for::<crate::commands::ToggleLinkedSelection>()
+            .and_then(|c| crate::commands::shortcut(c, self.is_mac(cx)))
+            .unwrap_or_default();
+        let names = ErrorNames {
+            project: &self.project,
+            seq: self.seq,
+            media: &self.media,
+            linked_keys: &keys,
+        };
+        edit_error_text(edit, e, &names)
+    }
+
     fn after_project_change(&mut self, cx: &mut Context<Self>) {
-        let seq = self.sequence();
-        let keep: Vec<ClipId> = self
-            .selection
-            .iter()
-            .copied()
-            .filter(|id| seq.clip(*id).is_some())
-            .collect();
-        self.selection = keep;
+        let seq = self
+            .project
+            .sequence(self.seq)
+            .expect("the open sequence exists");
+        self.selection.retain_existing(seq);
+        // A notice describes the state before this change; its Undo would undo this one.
+        if self.notices.clear() {
+            self.notice_task = None;
+        }
         self.prune_head_frames();
         self.reload_timeline_program();
         self.project_changed(cx);
@@ -785,13 +805,25 @@ impl Workspace {
         error: bool,
         cx: &mut Context<Self>,
     ) {
-        self.message = Some((text.into(), error));
-        // One timer to clear it; replaced (and so cancelled) by the next message.
-        self.message_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
+        let notice = if error {
+            Notice::error(text)
+        } else {
+            Notice::info(text)
+        };
+        self.show_notice(notice, cx);
+    }
+
+    /// Shows `notice` in the status bar in place of the last one. One one-shot timer clears it;
+    /// the next notice replaces (and so cancels) the timer.
+    pub fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        let lifetime = notice.lifetime();
+        let generation = self.notices.show(notice);
+        self.notice_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(lifetime).await;
             let _ = this.update(cx, |this, cx| {
-                this.message = None;
-                cx.notify();
+                if this.notices.expire(generation) {
+                    cx.notify();
+                }
             });
         }));
         cx.notify();
@@ -944,17 +976,9 @@ impl Workspace {
             vec![id]
         };
         if toggle {
-            if self.selection.contains(&id) {
-                self.selection.retain(|c| !group.contains(c));
-            } else {
-                for c in group {
-                    if !self.selection.contains(&c) {
-                        self.selection.push(c);
-                    }
-                }
-            }
-        } else if !self.selection.contains(&id) {
-            self.selection = group;
+            self.selection.toggle_group(id, &group);
+        } else if !self.selection.contains_clip(id) {
+            self.selection = TimelineSelection::clips_from(group);
         }
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         cx.notify();
@@ -1394,7 +1418,7 @@ impl Workspace {
                 .and_then(|id| self.sequence().clip(*id))
         {
             let end = first.timeline_end();
-            self.selection = created.clips.clone();
+            self.selection = TimelineSelection::clips_from(created.clips.clone());
             self.seek_timeline(end, cx);
             let width = f64::from(f32::from(self.tl.lanes.get().size.width));
             if width > 0.0 {
@@ -1413,6 +1437,7 @@ impl Workspace {
         let inside = |c: &Clip| c.timeline_start < at && at < c.timeline_end();
         let selected: Vec<ClipId> = self
             .selection
+            .clips()
             .iter()
             .copied()
             .filter(|id| seq.clip(*id).is_some_and(inside))
@@ -1449,13 +1474,19 @@ impl Workspace {
         }
     }
 
+    /// Delete: the selected clips leave a gap; a selected transition leaves a cut.
     pub fn delete_selection(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.is_empty() {
-            return;
-        }
-        let edit = Edit::Delete {
-            clips: self.selection.clone(),
-            with_linked: self.tl.linked,
+        let with_linked = self.tl.linked;
+        let edit = match &self.selection {
+            TimelineSelection::Clips(clips) => Edit::Delete {
+                clips: clips.clone(),
+                with_linked,
+            },
+            &TimelineSelection::Transition(transition) => Edit::RemoveTransition {
+                transition,
+                with_linked,
+            },
+            TimelineSelection::None | TimelineSelection::EditPoint { .. } => return,
         };
         if self.apply_edit(edit, cx).is_some() {
             self.selection.clear();
@@ -1465,7 +1496,11 @@ impl Workspace {
     /// Ripple-deletes every selected clip, as one undo step.
     pub fn ripple_delete(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let with_linked = self.tl.linked;
-        let clips = one_per_group(self.sequence(), with_linked, self.selection.clone());
+        let clips = one_per_group(
+            self.sequence(),
+            with_linked,
+            self.selection.clips().to_vec(),
+        );
         let edits = clips
             .into_iter()
             .map(|clip| Edit::RippleDelete { clip, with_linked })
@@ -1495,22 +1530,23 @@ impl Workspace {
     }
 
     pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.selection = self
-            .sequence()
-            .tracks()
-            .flat_map(|t| t.clips())
-            .map(|c| c.id)
-            .collect();
+        self.selection = TimelineSelection::clips_from(
+            self.sequence()
+                .tracks()
+                .flat_map(|t| t.clips())
+                .map(|c| c.id)
+                .collect(),
+        );
         cx.notify();
     }
 
+    /// Esc: cancels a drag without applying it, else clears the selection.
     pub fn deselect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.tl.drag.take().is_some() {
             cx.notify();
             return;
         }
-        if !self.selection.is_empty() {
-            self.selection.clear();
+        if self.selection.clear() {
             cx.notify();
         }
     }

@@ -3,9 +3,12 @@
 pub mod deliver;
 pub mod inspector;
 pub mod media_browser;
+pub mod menu;
 pub mod palette;
 pub mod shots;
+pub mod text_input;
 pub mod timeline;
+pub mod value_field;
 pub mod viewer_panel;
 
 use gpui::{
@@ -448,13 +451,18 @@ impl Workspace {
         let dragging = self.divider_drag.is_some()
             || self.tl.drag.is_some()
             || self.scrubbing_source
-            || self.grade.drag.is_some();
+            || self.grade.drag.is_some()
+            || self.values.scrub.is_some();
         if !dragging {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
             // The button was released outside the window.
-            self.end_drags(cx);
+            self.end_drags(window, cx);
+            return;
+        }
+        if self.values.scrub.is_some() {
+            self.value_scrub_move(e.position.x, e.modifiers.shift, cx);
             return;
         }
         if let Some(d) = self.divider_drag {
@@ -480,11 +488,11 @@ impl Workspace {
         }
     }
 
-    fn root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.end_drags(cx);
+    fn root_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_drags(window, cx);
     }
 
-    fn end_drags(&mut self, cx: &mut Context<Self>) {
+    fn end_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.divider_drag.take().is_some() {
             self.save_settings();
             cx.notify();
@@ -493,7 +501,10 @@ impl Workspace {
             self.timeline_drag_end(cx);
         }
         self.scrubbing_source = false;
-        if self.grade.drag.is_some() {
+        // A value field's scrub previews through the grade drag; it ends both.
+        if self.values.scrub.is_some() {
+            self.value_scrub_end(window, cx);
+        } else if self.grade.drag.is_some() {
             self.grade_drag_end(cx);
         }
     }
@@ -635,10 +646,10 @@ impl Workspace {
     fn render_status_bar(
         &mut self,
         theme: &Theme,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let battery = self.power.kind == fc_power::ProfileKind::Battery;
-        let message = self.message.clone();
+        let notice = self.notices.current().cloned();
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
         // A status item: icon and text, clickable when it has a handler.
@@ -702,17 +713,43 @@ impl Workspace {
                         )),
                 )
             })
+            // The notice, and its action as an accent text button right after it.
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .when_some(message, |d, (text, error)| {
-                        d.text_color(if error { theme.error } else { theme.text })
-                            .child(text)
+                    .when_some(notice, |d, n| {
+                        let accent = theme.accent_text;
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(if n.is_error() {
+                                    theme.error
+                                } else {
+                                    theme.text
+                                })
+                                .child(n.text.clone()),
+                        )
+                        .when_some(n.action, |d, action| {
+                            d.child(
+                                button("notice-action", action.label, theme)
+                                    .h(px(20.))
+                                    .text_color(accent)
+                                    .hover(move |s| s.text_color(accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        (action.run)(this, window, cx)
+                                    })),
+                            )
+                        })
                     }),
             )
             // Snapping and linked selection are switched in the timeline's header.
@@ -816,7 +853,7 @@ impl Workspace {
                                 .flex_none()
                                 .flex()
                                 .flex_col()
-                                .child(self.render_inspector(theme, cx)),
+                                .child(self.render_inspector(theme, window, cx)),
                         );
                 }
                 // Never taller than its tracks need: the viewer keeps the rest.
@@ -880,10 +917,15 @@ impl Render for Workspace {
             f32::from(size.width),
             f32::from(size.height) - TOP_BAR - STATUS_BAR,
         );
-        // A native video surface would cover the palette; hide it while the palette is open,
-        // and when there is no picture so the placeholder shows.
+        // A native video surface would cover the palette and a menu over the viewer; hide it
+        // while they are open, and when there is no picture so the placeholder shows.
+        let viewer = self.viewer_bounds.get();
+        let menu_over_video = self
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.bounds().intersects(&viewer));
         self.surface
-            .set_visible(self.palette.is_none() && self.viewer_has_picture());
+            .set_visible(self.palette.is_none() && !menu_over_video && self.viewer_has_picture());
         let title = self.file.window_title();
         if title != self.window_title {
             window.set_window_title(&title);
@@ -894,6 +936,7 @@ impl Render for Workspace {
         let body = self.render_body(layout, &theme, window, cx);
         let status = self.render_status_bar(&theme, cx);
         let palette = self.render_palette(&theme, cx);
+        let menu = self.render_menu(&theme, cx);
 
         let editor = div()
             .id("editor")
@@ -904,7 +947,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                if this.palette.is_none() {
+                if this.palette.is_none() && this.menu.is_none() {
                     window.focus(&this.editor_focus, cx);
                 }
             }))
@@ -928,7 +971,8 @@ impl Render for Workspace {
             .child(top_bar)
             .child(editor)
             .child(status)
-            .children(palette);
+            .children(palette)
+            .children(menu);
         commands::on_actions(root, cx)
     }
 }

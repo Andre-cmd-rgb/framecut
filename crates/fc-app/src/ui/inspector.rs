@@ -11,7 +11,7 @@ use fc_playback::grade::GradeParams;
 use fc_timeline::TrackKind;
 use gpui::{
     Context, CursorStyle, Div, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, canvas, div, linear_color_stop, linear_gradient,
+    ParentElement, SharedString, Styled, Window, canvas, div, linear_color_stop, linear_gradient,
     prelude::*, px, rgb,
 };
 
@@ -20,6 +20,7 @@ use crate::grade::{GradeField, LUT_INPUT_DISPLAY, LUT_INPUT_LOG};
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{rate_label, timecode};
+use crate::ui::value_field::ValueKey;
 use crate::ui::{
     TEXT_SMALL, TEXT_XS, action_tooltip, button, header_note, header_title, icon, icon_button,
     keycap, panel_header, toggle, tooltip,
@@ -238,12 +239,17 @@ impl Workspace {
     pub fn render_inspector(
         &mut self,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let mac = self.is_mac(cx);
         let rate = self.rate();
         let seq = self.sequence();
-        let clip = self.selection.first().and_then(|id| seq.clip(*id)).cloned();
+        let clip = self
+            .selection
+            .first_clip()
+            .and_then(|id| seq.clip(id))
+            .cloned();
         let color_page = self.page == Page::Color;
         let tab = if color_page {
             InspectorTab::Color
@@ -327,7 +333,7 @@ impl Workspace {
                         .filter_map(|id| seq.track_of(id).map(|t| self.track_label(t.id())))
                         .collect();
                     let speed = format!("{:.0}%", c.speed.to_f64() * 100.0);
-                    let selected = self.selection.len();
+                    let selected = self.selection.clips().len();
                     div()
                         .flex()
                         .flex_col()
@@ -364,7 +370,7 @@ impl Workspace {
                 }
                 None => self.render_sequence_overview(theme, mac).into_any_element(),
             },
-            InspectorTab::Color => self.render_color_tab(theme, cx).into_any_element(),
+            InspectorTab::Color => self.render_color_tab(theme, window, cx).into_any_element(),
             InspectorTab::Audio => div()
                 .flex()
                 .flex_col()
@@ -567,6 +573,7 @@ impl Workspace {
         field: GradeField,
         grade: &GradeParams,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let value = field.get(grade);
@@ -583,6 +590,7 @@ impl Workspace {
             .text_size(px(TEXT_SMALL))
             .child(
                 div()
+                    .id(("grade-label", field as usize))
                     .w(px(LABEL_W))
                     .flex_none()
                     .text_color(if changed {
@@ -590,7 +598,16 @@ impl Workspace {
                     } else {
                         theme.text_muted
                     })
-                    .child(field.label()),
+                    .child(field.label())
+                    // Double-click the label: back to neutral, as on the slider.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            if e.click_count >= 2 {
+                                this.change_grade(cx, |g| field.set(g, field.neutral()));
+                            }
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -628,7 +645,7 @@ impl Workspace {
                         }),
                     ),
             )
-            .child(value_box(field.display(value), changed, theme))
+            .child(self.render_value_field(ValueKey::Grade(field), window, theme, cx))
     }
 
     /// A small button that puts every slider of a section back to neutral, shown only when
@@ -655,7 +672,7 @@ impl Workspace {
         })
     }
 
-    fn render_color_tab(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn render_color_tab(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let mac = self.is_mac(cx);
         let Some(clip) = self
             .grade_target()
@@ -750,7 +767,7 @@ impl Workspace {
         );
         let mut balance = section_with("Balance", balance_reset, theme);
         for field in GradeField::BALANCE {
-            balance = balance.child(self.grade_slider(field, &g, theme, cx));
+            balance = balance.child(self.grade_slider(field, &g, theme, window, cx));
         }
 
         let lut_row = div()
@@ -839,10 +856,10 @@ impl Workspace {
                                 })),
                         ),
                 )
-                .child(self.grade_slider(GradeField::LutStrength, &g, theme, cx));
+                .child(self.grade_slider(GradeField::LutStrength, &g, theme, window, cx));
         }
         for field in GradeField::LOOK {
-            look = look.child(self.grade_slider(field, &g, theme, cx));
+            look = look.child(self.grade_slider(field, &g, theme, window, cx));
         }
 
         let compare_keys = command_for::<commands::ToggleGradeBypass>()

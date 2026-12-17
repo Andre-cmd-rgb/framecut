@@ -141,6 +141,7 @@ impl Workspace {
         let (time, play_rate) = self.viewer_time();
         let duration = self.viewer_duration();
         let surface = self.surface.clone();
+        let viewer_cell = Rc::clone(&self.viewer_bounds);
         let playing = !play_rate.is_zero();
         let clip_name = self.selected_item().map(|m| m.name.clone());
 
@@ -254,7 +255,10 @@ impl Workspace {
             .gap_1p5()
             .child(
                 canvas(
-                    move |bounds, window, _| surface.update_bounds(bounds, window),
+                    move |bounds, window, _| {
+                        viewer_cell.set(bounds);
+                        surface.update_bounds(bounds, window)
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()

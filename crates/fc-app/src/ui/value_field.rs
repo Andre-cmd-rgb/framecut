@@ -1,0 +1,537 @@
+//! The inspector's value box, made editable: drag left or right to scrub (one step per 2 px,
+//! Shift for a tenth of that), double-click to type a value, `↑`/`↓` to step while it has
+//! focus. A scrub previews live and applies one change on release, so it is one undo step.
+//!
+//! [`ValueScrub`] holds the drag arithmetic, which tests drive; the workspace owns which field
+//! is scrubbed, typed into or focused, and what a value means (see `grading.rs`).
+
+use gpui::{
+    AnyElement, Context, CursorStyle, Div, Entity, Focusable, KeyBinding, MouseButton,
+    MouseDownEvent, Pixels, SharedString, Styled, Subscription, Window, actions, div, prelude::*,
+    px,
+};
+
+use crate::grade::GradeField;
+use crate::theme::{Theme, mono_font};
+use crate::ui::TEXT_XS;
+use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
+use crate::workspace::Workspace;
+
+/// Width and height of a value box.
+pub const VALUE_W: f32 = 52.0;
+pub const VALUE_H: f32 = 20.0;
+/// Pointer travel per step while scrubbing.
+pub const PX_PER_STEP: f32 = 2.0;
+/// Shift scrubs and steps in tenths.
+pub const FINE: f64 = 0.1;
+
+actions!(value_field, [StepUp, StepDown, StepUpFine, StepDownFine]);
+
+pub const CONTEXT: &str = "ValueField";
+
+/// `↑`/`↓` step a focused value field. Bound in its own context, deeper than `Editor`, so the
+/// arrows go to the field while it has focus and to the timeline otherwise.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let c = Some(CONTEXT);
+    vec![
+        KeyBinding::new("up", StepUp, c),
+        KeyBinding::new("down", StepDown, c),
+        KeyBinding::new("shift-up", StepUpFine, c),
+        KeyBinding::new("shift-down", StepDownFine, c),
+    ]
+}
+
+/// A value's range and step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueSpec {
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+impl ValueSpec {
+    pub fn clamp(&self, v: f64) -> f64 {
+        if v.is_finite() {
+            v.clamp(self.min, self.max)
+        } else {
+            self.default
+        }
+    }
+
+    /// `v` on the grid of `unit` (a step, or a fine step), without float noise.
+    fn on_grid(v: f64, unit: f64) -> f64 {
+        let steps = (v / unit).round();
+        // Rounded to 1e-9 so 0.1 + 0.2 reads as 0.3 when compared or saved.
+        (steps * unit * 1e9).round() / 1e9
+    }
+
+    /// `value` moved by `steps` steps (fine: tenths), on the grid and in range.
+    pub fn stepped(&self, value: f64, steps: i32, fine: bool) -> f64 {
+        let unit = self.step * if fine { FINE } else { 1.0 };
+        self.clamp(Self::on_grid(value + f64::from(steps) * unit, unit))
+    }
+
+    pub fn is_default(&self, value: f64) -> bool {
+        (value - self.default).abs() < self.step * FINE * 0.5
+    }
+}
+
+/// One scrub of a value box, from mouse down to mouse up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueScrub {
+    pub spec: ValueSpec,
+    start: f64,
+    /// Where the current stretch began: Shift pressed or released re-anchors, so switching
+    /// to fine steps never jumps.
+    anchor_x: f32,
+    anchor_value: f64,
+    fine: bool,
+    value: f64,
+}
+
+impl ValueScrub {
+    pub fn begin(spec: ValueSpec, value: f64, x: f32, fine: bool) -> ValueScrub {
+        ValueScrub {
+            spec,
+            start: value,
+            anchor_x: x,
+            anchor_value: value,
+            fine,
+            value,
+        }
+    }
+
+    /// The pointer is at `x`. Returns the new value when it changed.
+    pub fn update(&mut self, x: f32, fine: bool) -> Option<f64> {
+        if fine != self.fine {
+            self.anchor_x = x;
+            self.anchor_value = self.value;
+            self.fine = fine;
+        }
+        let steps = ((x - self.anchor_x) / PX_PER_STEP).trunc() as i32;
+        let next = self.spec.stepped(self.anchor_value, steps, fine);
+        (next != self.value).then(|| {
+            self.value = next;
+            next
+        })
+    }
+
+    #[cfg(test)]
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+
+    /// The button was released: the value to apply, if it differs from where the scrub began.
+    /// This is the scrub's only change to the project.
+    pub fn finish(self) -> Option<f64> {
+        (self.value != self.start).then_some(self.value)
+    }
+}
+
+/// Parses a typed value: a number with an optional sign (`−` too), unit or `%`.
+pub fn parse_number(text: &str) -> Option<f64> {
+    let t = text
+        .trim()
+        .replace('\u{2212}', "-")
+        .replace(',', ".")
+        .trim_end_matches(|c: char| c.is_alphabetic() || c == '%' || c.is_whitespace())
+        .to_string();
+    let v: f64 = t.trim_start_matches('+').parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
+/// A value box: monospace, right-aligned, in the accent once its value is not the default.
+/// `focused` draws the accent border; `active` (scrubbing) brightens the text.
+pub fn value_box(
+    value: impl Into<SharedString>,
+    changed: bool,
+    focused: bool,
+    active: bool,
+    theme: &Theme,
+) -> Div {
+    div()
+        .w(px(VALUE_W))
+        .h(px(VALUE_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_end()
+        .px_1p5()
+        .rounded(px(3.))
+        .bg(theme.sunken)
+        .border_1()
+        .border_color(if focused || active {
+            theme.accent
+        } else {
+            theme.border_soft
+        })
+        .font(mono_font())
+        .text_size(px(TEXT_XS))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_color(if active {
+            theme.text
+        } else if changed {
+            theme.accent_text
+        } else {
+            theme.text_muted
+        })
+        .child(value.into())
+}
+
+/// What a value field edits. Each kind says what its value means in `value_of` and
+/// `set_value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKey {
+    Grade(GradeField),
+}
+
+impl ValueKey {
+    fn id(self) -> usize {
+        match self {
+            ValueKey::Grade(f) => f as usize,
+        }
+    }
+}
+
+/// A value being typed into: the field shows a text input until `Enter`, `Esc` or a click
+/// elsewhere.
+pub struct Typing {
+    pub key: ValueKey,
+    pub input: Entity<TextInput>,
+    _events: Subscription,
+}
+
+/// Which value field is scrubbed, typed into or has the keyboard.
+#[derive(Default)]
+pub struct ValueEdit {
+    pub focused: Option<ValueKey>,
+    pub scrub: Option<(ValueKey, ValueScrub)>,
+    pub typing: Option<Typing>,
+}
+
+impl Workspace {
+    /// The value's range and its value now (the live one while it is scrubbed), or `None`
+    /// when there is nothing to edit (no clip to grade).
+    pub fn value_of(&self, key: ValueKey) -> Option<(ValueSpec, f64)> {
+        match key {
+            ValueKey::Grade(field) => self.grade_value(field),
+        }
+    }
+
+    fn value_text(&self, key: ValueKey, value: f64) -> String {
+        match key {
+            ValueKey::Grade(field) => field.display(value),
+        }
+    }
+
+    fn value_from_text(&self, key: ValueKey, text: &str) -> Option<f64> {
+        match key {
+            ValueKey::Grade(field) => field.parse_display(text),
+        }
+    }
+
+    /// Sets the value as one undo step.
+    pub fn set_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
+        match key {
+            ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
+        }
+    }
+
+    /// Starts the live preview of a scrub. Returns false when there is nothing to scrub.
+    fn begin_value_preview(&mut self, key: ValueKey, cx: &mut Context<Self>) -> bool {
+        match key {
+            ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
+        }
+    }
+
+    fn preview_value(&mut self, key: ValueKey, value: f64) {
+        match key {
+            ValueKey::Grade(_) => self.grade_scrub_to(value),
+        }
+    }
+
+    /// Ends the live preview: applies it as one edit when `apply`, else drops it.
+    fn end_value_preview(&mut self, key: ValueKey, apply: bool, cx: &mut Context<Self>) {
+        match key {
+            ValueKey::Grade(_) => {
+                if apply {
+                    self.grade_drag_end(cx);
+                } else {
+                    self.grade.drag = None;
+                }
+            }
+        }
+    }
+
+    /// Mouse down on a value box: a scrub starts; a double click types instead.
+    pub fn value_mouse_down(
+        &mut self,
+        key: ValueKey,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if e.click_count >= 2 {
+            self.values.scrub = None;
+            self.start_typing(key, window, cx);
+            return;
+        }
+        let Some((spec, value)) = self.value_of(key) else {
+            return;
+        };
+        if !self.begin_value_preview(key, cx) {
+            return;
+        }
+        let x = f32::from(e.position.x);
+        self.values.scrub = Some((key, ValueScrub::begin(spec, value, x, e.modifiers.shift)));
+        cx.notify();
+    }
+
+    pub fn value_scrub_move(&mut self, x: Pixels, shift: bool, cx: &mut Context<Self>) {
+        let Some((key, scrub)) = self.values.scrub.as_mut() else {
+            return;
+        };
+        let key = *key;
+        if let Some(v) = scrub.update(f32::from(x), shift) {
+            self.preview_value(key, v);
+            cx.notify();
+        }
+    }
+
+    /// Mouse up: a scrub that changed the value applies it once; a click without a change
+    /// gives the field the keyboard for `↑`/`↓`.
+    pub fn value_scrub_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, scrub)) = self.values.scrub.take() else {
+            return;
+        };
+        let changed = scrub.finish().is_some();
+        self.end_value_preview(key, changed, cx);
+        if !changed {
+            self.values.focused = Some(key);
+            window.focus(&self.value_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// `↑`/`↓` on a focused field: one step (a tenth with Shift), one undo step.
+    pub fn step_value(&mut self, key: ValueKey, steps: i32, fine: bool, cx: &mut Context<Self>) {
+        let Some((spec, value)) = self.value_of(key) else {
+            return;
+        };
+        let next = spec.stepped(value, steps, fine);
+        if next != value {
+            self.set_value(key, next, cx);
+        }
+    }
+
+    fn start_typing(&mut self, key: ValueKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, value)) = self.value_of(key) else {
+            return;
+        };
+        let text = self.value_text(key, value);
+        let input =
+            cx.new(|cx| TextInput::new(TextModel::new(text, false), window, cx).with_mono());
+        let events = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
+            this.typing_event(key, event, window, cx)
+        });
+        input.update(cx, |i, cx| i.focus_all(window, cx));
+        self.values.typing = Some(Typing {
+            key,
+            input,
+            _events: events,
+        });
+        self.values.focused = Some(key);
+        cx.notify();
+    }
+
+    fn typing_event(
+        &mut self,
+        key: ValueKey,
+        event: &TextInputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .values
+            .typing
+            .as_ref()
+            .filter(|t| t.key == key)
+            .map(|t| t.input.clone())
+        else {
+            return;
+        };
+        // Still focused: Enter or Esc. Not: a click elsewhere took the keyboard.
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        match event {
+            TextInputEvent::Commit(text) => match self.value_from_text(key, text) {
+                Some(v) => {
+                    self.close_typing(focused, window, cx);
+                    if let Some((spec, old)) = self.value_of(key) {
+                        let v = spec.clamp(v);
+                        if v != old {
+                            self.set_value(key, v, cx);
+                        }
+                    }
+                }
+                // Not a number: say so with the border and keep the field, or drop the text
+                // when the user went elsewhere.
+                None if focused => input.update(cx, |i, cx| i.set_invalid(true, cx)),
+                None => self.close_typing(false, window, cx),
+            },
+            TextInputEvent::Cancel => self.close_typing(focused, window, cx),
+            TextInputEvent::Step(steps) => {
+                self.step_value(key, *steps, false, cx);
+                if let Some((_, v)) = self.value_of(key) {
+                    let text = self.value_text(key, v);
+                    input.update(cx, |i, cx| {
+                        i.model.set_text(text);
+                        i.model.select_all();
+                        i.set_invalid(false, cx);
+                        cx.notify();
+                    });
+                }
+            }
+            TextInputEvent::Changed => input.update(cx, |i, cx| i.set_invalid(false, cx)),
+        }
+    }
+
+    fn close_typing(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.values.typing.take().is_some() {
+            if refocus {
+                window.focus(&self.value_focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The value box for `key`: drag to scrub, double-click to type, `↑`/`↓` once clicked.
+    pub fn render_value_field(
+        &self,
+        key: ValueKey,
+        window: &Window,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(t) = self.values.typing.as_ref().filter(|t| t.key == key) {
+            return div()
+                .w(px(VALUE_W + 8.))
+                .flex_none()
+                .child(t.input.clone())
+                .into_any_element();
+        }
+        let Some((spec, value)) = self.value_of(key) else {
+            return value_box("\u{2014}", false, false, false, theme)
+                .opacity(0.6)
+                .into_any_element();
+        };
+        let has_focus = self.values.focused == Some(key);
+        let focused = has_focus && self.value_focus.is_focused(window);
+        let active = self.values.scrub.as_ref().is_some_and(|(k, _)| *k == key);
+        let el = value_box(
+            self.value_text(key, value),
+            !spec.is_default(value),
+            focused,
+            active,
+            theme,
+        )
+        .id(("value-field", key.id()))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .tooltip(crate::ui::tooltip(
+            "Drag to change (Shift for fine steps), double-click to type",
+            None,
+        ))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                this.value_mouse_down(key, e, window, cx);
+                cx.stop_propagation();
+            }),
+        );
+        if !has_focus {
+            return el.into_any_element();
+        }
+        el.track_focus(&self.value_focus)
+            .key_context(CONTEXT)
+            .on_action(
+                cx.listener(move |this, _: &StepUp, _, cx| this.step_value(key, 1, false, cx)),
+            )
+            .on_action(
+                cx.listener(move |this, _: &StepDown, _, cx| this.step_value(key, -1, false, cx)),
+            )
+            .on_action(
+                cx.listener(move |this, _: &StepUpFine, _, cx| this.step_value(key, 1, true, cx)),
+            )
+            .on_action(
+                cx.listener(move |this, _: &StepDownFine, _, cx| {
+                    this.step_value(key, -1, true, cx)
+                }),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERCENT: ValueSpec = ValueSpec {
+        default: 1.0,
+        min: 0.0,
+        max: 2.0,
+        step: 0.01,
+    };
+
+    #[test]
+    fn a_scrub_is_one_change_on_release() {
+        let mut s = ValueScrub::begin(PERCENT, 1.0, 100.0, false);
+        // Moves within one step change nothing.
+        assert_eq!(s.update(101.0, false), None);
+        // 10 px right is 5 steps.
+        assert_eq!(s.update(110.0, false), Some(1.05));
+        assert_eq!(s.update(111.0, false), None);
+        assert_eq!(s.update(90.0, false), Some(0.95));
+        // Back where it started: releasing applies nothing.
+        assert_eq!(s.update(100.0, false), Some(1.0));
+        assert_eq!(s.clone().finish(), None);
+        // Many moves, one value on release.
+        for x in 100..=310 {
+            s.update(x as f32, false);
+        }
+        assert_eq!(s.value(), 2.0, "clamped at the top");
+        assert_eq!(s.finish(), Some(2.0));
+    }
+
+    #[test]
+    fn shift_scrubs_in_tenths_without_jumping() {
+        let mut s = ValueScrub::begin(PERCENT, 1.0, 0.0, false);
+        assert_eq!(s.update(20.0, false), Some(1.1));
+        // Shift pressed at 20 px: the value stays, then moves a tenth as fast.
+        assert_eq!(s.update(20.0, true), None);
+        assert_eq!(s.update(40.0, true), Some(1.11));
+        // Released: coarse again from here.
+        assert_eq!(s.update(40.0, false), None);
+        assert_eq!(s.update(44.0, false), Some(1.13));
+        assert_eq!(s.finish(), Some(1.13));
+    }
+
+    #[test]
+    fn steps_typing_and_defaults() {
+        assert_eq!(PERCENT.stepped(1.0, 1, false), 1.01);
+        assert_eq!(PERCENT.stepped(1.0, -1, true), 0.999);
+        assert_eq!(PERCENT.stepped(0.0, -1, false), 0.0);
+        assert!(PERCENT.is_default(1.0));
+        assert!(!PERCENT.is_default(1.01));
+        assert_eq!(PERCENT.clamp(f64::NAN), 1.0);
+
+        assert_eq!(parse_number("+0.50"), Some(0.5));
+        assert_eq!(parse_number("\u{2212}1.25"), Some(-1.25));
+        assert_eq!(parse_number(" 85% "), Some(85.0));
+        assert_eq!(parse_number("-3.5 dB"), Some(-3.5));
+        assert_eq!(parse_number("1,5"), Some(1.5));
+        assert_eq!(parse_number("abc"), None);
+        assert_eq!(parse_number(""), None);
+        assert_eq!(parse_number("inf"), None);
+    }
+}

@@ -13,6 +13,7 @@ use fc_timeline::{Clip, TrackKind};
 use gpui::{Context, PathPromptOptions, Pixels, Window};
 
 use crate::grade::{self, GradeField};
+use crate::ui::value_field::ValueSpec;
 use crate::workspace::{Page, ViewerMode, Workspace};
 
 impl Workspace {
@@ -24,11 +25,16 @@ impl Workspace {
             seq.track_of(*id)
                 .is_some_and(|t| t.kind() == TrackKind::Video)
         };
-        self.selection.iter().copied().find(is_video).or_else(|| {
-            (self.page == Page::Color)
-                .then(|| seq.at(self.playhead).video.first().map(|l| l.clip))
-                .flatten()
-        })
+        self.selection
+            .clips()
+            .iter()
+            .copied()
+            .find(is_video)
+            .or_else(|| {
+                (self.page == Page::Color)
+                    .then(|| seq.at(self.playhead).video.first().map(|l| l.clip))
+                    .flatten()
+            })
     }
 
     fn grade_target_clip(&self) -> Option<Clip> {
@@ -96,6 +102,41 @@ impl Workspace {
         if self.grade.drag_to(fraction).is_some() {
             self.preview_grade();
             cx.notify();
+        }
+    }
+
+    /// A grade value for its value field: range, neutral and step (0.01, the precision values
+    /// are saved at), and the value shown now.
+    pub fn grade_value(&self, field: GradeField) -> Option<(ValueSpec, f64)> {
+        let clip = self.grade_target_clip()?;
+        let (min, max) = field.range();
+        let spec = ValueSpec {
+            default: field.neutral(),
+            min,
+            max,
+            step: 0.01,
+        };
+        Some((spec, field.get(&self.grade.shown(&clip))))
+    }
+
+    /// A value field starts scrubbing `field`: the live grade previews like a slider drag.
+    pub fn begin_grade_scrub(&mut self, field: GradeField, cx: &mut Context<Self>) -> bool {
+        let Some(clip) = self.grade_target_clip() else {
+            self.show_message("Select a video clip to grade", true, cx);
+            return false;
+        };
+        if self.grade.bypass {
+            self.grade.bypass = false;
+            self.reload_timeline_program();
+        }
+        let value = field.get(&grade::clip_grade(&clip));
+        self.grade.begin_at(&clip, field, value);
+        true
+    }
+
+    pub fn grade_scrub_to(&mut self, value: f64) {
+        if self.grade.set_live(value) {
+            self.preview_grade();
         }
     }
 

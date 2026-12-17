@@ -43,6 +43,28 @@ pub fn out_timecode(end: Time, rate: FrameRate) -> String {
     timecode_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0), rate)
 }
 
+/// A duration or offset in messages and readouts: `seconds:frames` below one minute (`1:00`,
+/// `0:12`), timecode from a minute on. Negative values start with `−`.
+pub fn copy_frames(index: i64, rate: FrameRate) -> String {
+    let fps = nominal_fps(rate);
+    let sign = if index < 0 { "\u{2212}" } else { "" };
+    let n = index.unsigned_abs() as i64;
+    if n < 60 * fps {
+        format!("{sign}{}:{:02}", n / fps, n % fps)
+    } else {
+        format!("{sign}{}", timecode_of_frame(n, rate))
+    }
+}
+
+/// [`copy_frames`] for a duration, in whole frames (rounded toward zero).
+pub fn copy_time(time: Time, rate: FrameRate) -> String {
+    let frames = rate.frame_at(
+        if time.is_negative() { -time } else { time },
+        Rounding::Down,
+    );
+    copy_frames(if time.is_negative() { -frames } else { frames }, rate)
+}
+
 /// Compact ruler label: `MM:SS` below an hour, `H:MM:SS` above, plus `:FF` when the label does
 /// not fall on a whole second.
 pub fn ruler_label(index: i64, rate: FrameRate) -> String {
@@ -125,5 +147,14 @@ mod tests {
         assert_eq!(rate_label(r), "24 fps");
         assert_eq!(rate_label(FrameRate::new(24000, 1001)), "23.976 fps");
         assert_eq!(rate_label(FrameRate::new(30000, 1001)), "29.97 fps");
+        assert_eq!(copy_frames(24, r), "1:00");
+        assert_eq!(copy_frames(12, r), "0:12");
+        assert_eq!(copy_frames(-12, r), "\u{2212}0:12");
+        assert_eq!(copy_frames(24 * 61 + 3, r), "00:01:01:03");
+        assert_eq!(copy_time(r.time_of_frame(36), r), "1:12");
+        assert_eq!(copy_time(-r.time_of_frame(5), r), "\u{2212}0:05");
+        // Part of a frame does not count.
+        let mid = r.time_of_frame(5) + Time::from_seconds(Rational::new(1, 100));
+        assert_eq!(copy_time(mid, r), "0:05");
     }
 }

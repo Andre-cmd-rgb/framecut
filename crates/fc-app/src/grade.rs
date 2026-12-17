@@ -115,6 +115,18 @@ impl GradeField {
     }
 }
 
+impl GradeField {
+    /// A typed value, read the way [`GradeField::display`] writes it: exposure in stops,
+    /// temperature and tint in hundredths, the rest in percent.
+    pub fn parse_display(self, text: &str) -> Option<f64> {
+        let v = crate::ui::value_field::parse_number(text)?;
+        Some(match self {
+            GradeField::Exposure => v,
+            _ => v / 100.0,
+        })
+    }
+}
+
 fn signed(v: f64, decimals: usize) -> String {
     let v = if v.abs() < 0.5 * 10f64.powi(-(decimals as i32)) {
         0.0
@@ -240,6 +252,27 @@ impl GradeEditor {
             live,
         });
         &self.drag.as_ref().expect("just set").live
+    }
+
+    /// Starts changing `field` of `clip`'s grade from `value` (a value field's scrub).
+    pub fn begin_at(&mut self, clip: &Clip, field: GradeField, value: f64) {
+        let mut live = clip_grade(clip);
+        field.set(&mut live, value);
+        self.drag = Some(GradeDrag {
+            clip: clip.id,
+            field,
+            live,
+        });
+    }
+
+    /// Sets the dragged field to `value`. Returns whether it changed.
+    pub fn set_live(&mut self, value: f64) -> bool {
+        let Some(d) = self.drag.as_mut() else {
+            return false;
+        };
+        let before = d.field.get(&d.live);
+        d.field.set(&mut d.live, value);
+        d.field.get(&d.live) != before
     }
 
     /// Moves the dragged slider. Returns the new live grade if it changed.
@@ -466,5 +499,36 @@ mod tests {
         assert_eq!(p.saturation, 2.0);
         GradeField::Tint.set(&mut p, f64::NAN);
         assert_eq!(p.tint, 0.0);
+    }
+
+    /// A value field types values the way the inspector shows them.
+    #[test]
+    fn typed_values_read_as_shown() {
+        for (field, value) in [
+            (GradeField::Exposure, -0.25),
+            (GradeField::Temperature, 0.12),
+            (GradeField::Tint, -0.4),
+            (GradeField::Saturation, 1.35),
+            (GradeField::LutStrength, 0.8),
+        ] {
+            let shown = field.display(value);
+            let back = field.parse_display(&shown).unwrap();
+            assert!((back - value).abs() < 1e-9, "{field:?}: {shown} -> {back}");
+        }
+        assert_eq!(GradeField::Contrast.parse_display("120"), Some(1.2));
+        assert_eq!(GradeField::Exposure.parse_display("1"), Some(1.0));
+        assert_eq!(GradeField::Exposure.parse_display("bright"), None);
+
+        // A scrub from a value field: one live change, one edit with it.
+        let (project, clip) = project();
+        let seq = project.sequence(0).unwrap();
+        let c = seq.clip(clip).unwrap();
+        let mut editor = GradeEditor::default();
+        editor.begin_at(c, GradeField::Exposure, 0.0);
+        assert!(!editor.set_live(0.0));
+        assert!(editor.set_live(0.5));
+        let edit = editor.finish(seq).expect("one edit");
+        assert!(matches!(edit, Edit::SetOperations { .. }));
+        assert!(editor.drag.is_none());
     }
 }
