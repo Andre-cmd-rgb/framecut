@@ -15,7 +15,8 @@
 //!
 //! For measurements, `--encoder-options` passes extra options to the video encoder by
 //! FFmpeg's names (for example `quality=balanced,preanalysis=0,async_depth=8` for AMD's
-//! encoders); options the encoder ignores are reported as warnings.
+//! encoders) by setting `FRAMECUT_ENCODER_OPTIONS`, which can also be set directly; options
+//! the encoder ignores are reported as warnings.
 //!
 //! Every export writes a summary to `traces/export/<run id>-<preset>-<script>.summary.json`
 //! (the run id is the UTC start time and the process id, so runs never overwrite each other)
@@ -37,7 +38,7 @@ use fc_export::{
     ExportContext, ExportEvent, ExportHandle, ExportJob, Preset, available_presets, export_threads,
     suggests_queueing,
 };
-use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
+use fc_ffmpeg::{DamagedAudio, ENCODER_OPTIONS_ENV, FfmpegProvider, encoder_options_from_env};
 use fc_media::ProviderRegistry;
 use fc_playback::ProbeResolver;
 use fc_playback::grade::GradeParams;
@@ -52,7 +53,7 @@ struct Args {
     profile: String,
     exclude: Vec<String>,
     lut: Option<PathBuf>,
-    encoder_options: Vec<(String, String)>,
+    encoder_options: Option<String>,
     out: PathBuf,
     keep: bool,
     list: bool,
@@ -67,7 +68,7 @@ fn parse_args() -> Result<Args, String> {
         profile: "auto".into(),
         exclude: Vec::new(),
         lut: None,
-        encoder_options: Vec::new(),
+        encoder_options: None,
         out: std::env::temp_dir().join("framecut-export"),
         keep: false,
         list: false,
@@ -103,17 +104,7 @@ fn parse_args() -> Result<Args, String> {
             "--profile" => a.profile = v()?,
             "--exclude" => a.exclude = v()?.split(',').map(str::to_string).collect(),
             "--lut" => a.lut = Some(PathBuf::from(v()?)),
-            "--encoder-options" => {
-                a.encoder_options = v()?
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|kv| {
-                        kv.split_once('=')
-                            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                            .ok_or_else(|| format!("--encoder-options: {kv} is not KEY=VALUE"))
-                    })
-                    .collect::<Result<_, _>>()?;
-            }
+            "--encoder-options" => a.encoder_options = Some(v()?),
             "--out" => a.out = PathBuf::from(v()?),
             "--keep" => a.keep = true,
             "--list" => a.list = true,
@@ -222,6 +213,11 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    if let Some(options) = &args.encoder_options {
+        // SAFETY: nothing else runs yet: no thread has started and no FFmpeg code has run.
+        unsafe { std::env::set_var(ENCODER_OPTIONS_ENV, options) };
+    }
+    let (extra_options, _) = encoder_options_from_env();
     let started_at = SystemTime::now();
     let run_id = format!("{}-{:x}", utc_stamp(started_at), std::process::id());
     let revision = revision();
@@ -229,9 +225,7 @@ fn run() -> Result<(), String> {
     let mut providers = ProviderRegistry::new();
     // An export must not skip sound it can't decode: it fails instead.
     providers.register(Arc::new(
-        FfmpegProvider::new()
-            .with_damaged_audio(DamagedAudio::Fail)
-            .with_encoder_options(args.encoder_options.clone()),
+        FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
     ));
 
     let observation = fc_platform::power_monitor().observe();
@@ -256,8 +250,8 @@ fn run() -> Result<(), String> {
             ""
         }
     );
-    if !args.encoder_options.is_empty() {
-        println!("extra encoder options: {:?}", args.encoder_options);
+    if !extra_options.is_empty() {
+        println!("extra encoder options: {extra_options:?}");
     }
 
     let ctx_prefs = fc_media::EncodePreferences {
@@ -500,7 +494,7 @@ fn run() -> Result<(), String> {
                         "audio": format!("{:?}", spec.audio),
                         "excluded": args.exclude,
                         "options": r.encoder_options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
-                        "extra_options": args.encoder_options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+                        "extra_options": extra_options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
                     },
                     "renderer": r.renderer,
                     "decode": r.decode,

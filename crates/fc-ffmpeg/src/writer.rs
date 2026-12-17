@@ -286,9 +286,9 @@ impl FfmpegWriter {
         path: &Path,
         spec: &WriterSpec,
         prefs: &EncodePreferences,
-        encoder_options: &[(String, String)],
     ) -> Result<FfmpegWriter, MediaError> {
         let v = &spec.video;
+        let (encoder_options, malformed) = crate::encoder_options_from_env();
         let cand = encode::choose(v, prefs).map_err(|reason| MediaError::PathUnavailable {
             path: "video encoder",
             reason: format!(
@@ -325,7 +325,7 @@ impl FfmpegWriter {
         let global = unsafe { (*(*oc).oformat).flags & ffi::AVFMT_GLOBALHEADER != 0 };
 
         let opened =
-            encode::open_encoder(cand, v, threads, global, encoder_options).map_err(|reason| {
+            encode::open_encoder(cand, v, threads, global, &encoder_options).map_err(|reason| {
                 MediaError::PathUnavailable {
                     path: "video encoder",
                     reason: format!("{}: {reason}", cand.name),
@@ -406,6 +406,12 @@ impl FfmpegWriter {
             warnings: unused
                 .iter()
                 .map(|(k, v)| format!("{} did not use the option {k}={v}", cand.name))
+                .chain(malformed.iter().map(|e| {
+                    format!(
+                        "ignored {e} in {}: not KEY=VALUE",
+                        crate::ENCODER_OPTIONS_ENV
+                    )
+                }))
                 .collect(),
         };
         Ok(FfmpegWriter {
