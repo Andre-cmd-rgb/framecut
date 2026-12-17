@@ -67,6 +67,8 @@ pub struct Script {
     pub sequence: usize,
     /// Media ids and their original files, for the resolver.
     pub media: Vec<(MediaId, PathBuf)>,
+    /// The originals the timeline actually uses, in order of first use.
+    pub sources: Vec<PathBuf>,
     pub description: String,
 }
 
@@ -119,8 +121,15 @@ pub fn build(
         media.push((id, path));
         ids.push(id);
     }
+    let media_paths = media.clone();
     let snap = |t: Time| rate.time_of_frame(rate.frame_at(t, Rounding::Down));
+    let mut sources: Vec<PathBuf> = Vec::new();
     let mut append = |media: MediaId, source_in: f64, dur: f64| -> Result<(), String> {
+        if let Some((_, path)) = media_paths.iter().find(|(id, _)| *id == media)
+            && !sources.contains(path)
+        {
+            sources.push(path.clone());
+        }
         let created = project
             .apply(
                 seq,
@@ -182,6 +191,7 @@ pub fn build(
         project,
         sequence: seq,
         media,
+        sources,
         description,
     })
 }
