@@ -53,8 +53,8 @@ _Last updated: 2026-12-17._
 - [ ] Clock handoff when the first audio clip is added, or the last removed, during playback
 - [ ] Renderer draw lock also covers parameter building and LUT work: move CPU work outside it
 - [ ] Software upload: two rotating upload textures instead of `UpdateSubresource` into an in-flight one
-- [ ] 🔍 One CPU budget for all active work (`WorkBudget::split`: playback reserved, then sessions, decoders, one on-screen worker, export, background; at risk → background 0) and composition ceilings (`composition_limits`) in fc-power
-- [ ] Adopt the budget in fc-app (owner of the split), fc-playback, fc-export, fc-catalog, fc-waveform
+- [x] One CPU budget for all active work (`WorkBudget::split`) and composition ceilings (`composition_limits`) in fc-power, reviewed (one decode capped at 16 threads)
+- [ ] Adopt the budget in fc-app (owner of the split), fc-playback, fc-export, fc-catalog, fc-waveform. Decide then: thumbnails and waveforms as separate demands (each service caps itself at 4 today); import probing as a demand; memory pressure should cut memory (queues, caches, surfaces), not threads (today it drops the total to 4); cap `decide()`'s `decoder_threads` at 16 with a bench run
 - [ ] 👤 Windowed bench with the real display and battery energy, unplugged: `cargo run --release -p fc-bench -- --script cuts --fps 24 --seconds 90` (then `--fps 60`)
 
 ## Milestone 2 — One graded shot
@@ -125,12 +125,12 @@ _Last updated: 2026-12-17._
 - [ ] J/L faster than 1×, reverse playback
 
 **Playback while editing**
-- [ ] Smooth playback during trims, moves, grade drags, scrubbing and J/K/L, with an editing scenario in the bench (Gemini 4 Neon, after the engine round)
+- [ ] ⏳ **Owner priority: much smoother, snappier timeline scrubbing and scrolling.** UI half (app UI agent): measure first (stress project 200 clips × 6 tracks), lanes and playhead as separate GPUI views so position updates don't rebuild clips, viewport culling with cached clip layout, optimistic playhead + at most one seek per frame (same-frame moves skipped), smooth trackpad scroll, zoom anchored at the pointer, vertical scroll
+- [ ] **Owner priority, engine half** (after the engine review): scrub mode decodes only the target frame (no lookahead fill while paused), stale seeks cancelled inside decode loops, PTS-indexed decoded-frame history, nearest keyframe shown at once while dragging fast then refined to the exact frame
+- [ ] Smooth playback during trims, moves, grade drags and J/K/L, with an editing scenario in the bench
   - Live grade while playing: keep decoded pictures, apply the newest grade at present (grade edits invalidate up to 18 queued frames today)
-  - Scrubbing: latest-request-wins seek mailbox, cancel inside decode loops, PTS-indexed decoded history in the cache budget
   - Reverse: decode a GOP forward, show it backward
   - 24 fps footage on a 60 fps timeline: reuse unchanged presented pictures instead of re-shading
-  - Timeline UI: draw only visible clips (binary search per track), cache static lanes apart from the playhead
 
 ## App and UI
 
