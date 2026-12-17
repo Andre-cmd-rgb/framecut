@@ -459,4 +459,90 @@ mod tests {
         assert_eq!(powercap_joules("1500000\n"), Some(1.5));
         assert_eq!(powercap_joules("denied"), None);
     }
+
+    #[test]
+    fn malformed_powercap_values() {
+        for bad in ["", "\n", "-5", "1.5", "0x10", "18446744073709551616", "nan"] {
+            assert_eq!(powercap_joules(bad), None, "{bad:?}");
+            // A range that can't be read means no wrap correction, not a wrong one.
+            let c = powercap_channel("intel-rapl:0", "package-0", Some(bad)).unwrap();
+            assert_eq!(c.wraps_at_joules, None, "{bad:?}");
+        }
+        assert_eq!(
+            powercap_channel("intel-rapl:0", "package-0", Some("0"))
+                .unwrap()
+                .wraps_at_joules,
+            None
+        );
+        // The largest counter value still parses.
+        assert_eq!(
+            powercap_joules("18446744073709551615"),
+            Some(u64::MAX as f64 / 1e6)
+        );
+    }
+
+    #[test]
+    fn malformed_supply_values() {
+        // Garbage in every attribute: nothing is invented from it.
+        let b = supply(&[
+            ("type", "Battery"),
+            ("present", "yes"),
+            ("status", "Exploding"),
+            ("capacity", "lots"),
+            ("energy_now", "-1"),
+            ("energy_full", ""),
+            ("power_now", "1e3"),
+            ("voltage_now", "12 V"),
+        ]);
+        assert_eq!(
+            (b.present, b.status, b.capacity_percent),
+            (None, Some(BatteryStatus::Unknown), None)
+        );
+        assert_eq!((b.energy_now_uwh, b.energy_full_uwh), (None, None));
+        assert_eq!((b.power_now_uw, b.voltage_now_uv), (None, None));
+        assert_eq!(battery(std::slice::from_ref(&b)), None);
+        let o = observation(std::slice::from_ref(&b), Some("\u{fffd}garbage"));
+        assert_eq!(
+            (o.source, o.battery_percent, o.os_mode),
+            (PowerSource::Unknown, None, OsPowerMode::Unknown)
+        );
+        // Out-of-range percentages are clamped; an unknown supply type is not an adapter.
+        let b = supply(&[("type", "Battery"), ("capacity", "250")]);
+        assert_eq!(b.capacity_percent, Some(100));
+        let b = supply(&[("type", "Battery"), ("capacity", "-3")]);
+        assert_eq!(b.capacity_percent, Some(0));
+        let odd = supply(&[("type", "Wireless"), ("online", "1")]);
+        assert_eq!(odd.kind, SupplyKind::Other);
+        assert_eq!(
+            source(&[odd, bat("Discharging", "1", "1")]),
+            PowerSource::Battery
+        );
+        // Charge and voltage too large to multiply in µWh still don't overflow.
+        let huge = supply(&[
+            ("type", "Battery"),
+            ("charge_now", "18446744073709551615"),
+            ("voltage_now", "18446744073709551615"),
+        ]);
+        assert_eq!(huge.charge_now_uah, None, "beyond i64, so not parsed");
+        let big = supply(&[
+            ("type", "Battery"),
+            ("charge_now", "9223372036854775807"),
+            ("voltage_now", "9223372036854775807"),
+        ]);
+        assert_eq!(battery(&[big]).map(|r| r.capacity_mwh), None);
+    }
+
+    #[test]
+    fn malformed_cpu_lists_and_uevents() {
+        assert_eq!(parse_cpu_list(" 0 - 1 , 3 "), [0, 1, 3]);
+        assert_eq!(parse_cpu_list("0-,-3,a-b,,4"), [4]);
+        // A range too large to be real is ignored rather than allocated.
+        assert_eq!(parse_cpu_list("0-4294967295"), Vec::<u32>::new());
+        let info = machine_info("0-1,junk", |c| (c == 0).then(|| "x".into()));
+        assert_eq!(info, None);
+        // Field names are matched whole, not as prefixes or values.
+        assert!(!is_power_supply_uevent(b"SUBSYSTEM=power_supply_x\0"));
+        assert!(!is_power_supply_uevent(b"X_SUBSYSTEM=power_supply\0"));
+        assert!(is_power_supply_uevent(b"SUBSYSTEM=power_supply"));
+    }
 }

@@ -255,10 +255,15 @@ fn watch(
     shared: Arc<Shared>,
     stop: UnixStream,
     uevents: Option<OwnedFd>,
-    profile: Option<fs::File>,
+    mut profile: Option<fs::File>,
 ) {
     let mut buf = vec![0u8; 16 * 1024];
+    // Reading arms the notification. A profile that can't be read is not watched: sysfs
+    // would report it ready on every poll.
     let mut last_profile = profile.as_ref().and_then(read_profile);
+    if last_profile.is_none() {
+        profile = None;
+    }
     loop {
         let mut fds = vec![PollFd {
             fd: stop.as_raw_fd(),
@@ -324,8 +329,14 @@ fn watch(
         if let Some(p) = &profile
             && fds[i].revents != 0
         {
-            // Reading from the start re-arms the notification.
+            // Reading from the start re-arms the notification. If the read fails (the
+            // profile driver went away), sysfs keeps reporting the file ready and nothing
+            // re-arms it, so stop watching it rather than spin; the mode is unknown now.
             let now = read_profile(p);
+            if now.is_none() {
+                eprintln!("framecut: platform profile unreadable; no longer watching it");
+                profile = None;
+            }
             changed |= now != last_profile;
             last_profile = now;
         }
