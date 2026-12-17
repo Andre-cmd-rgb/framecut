@@ -1,6 +1,6 @@
 [package]
 name = "fc-platform"
-description = "Platform adapters: everything that differs per OS. Windows is implemented; macOS and Linux fall back to neutral defaults until their adapters exist."
+description = "Platform adapters: everything that differs per OS. Power monitors for Windows, Linux and macOS, machine info and energy meters for measurements."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -4,14 +4,18 @@
 //! uses `cfg(target_os)`. Each platform lives in its own module and implements the engine's
 //! interfaces. Porting Framecut to a new OS means adding a module here, not editing the engine.
 //!
-//! | Platform | Power monitor | Machine info | Energy meter |
-//! |---|---|---|---|
-//! | Windows | Power-setting and effective-power-mode callbacks; memory pressure from resource notifications (no polling) | Physical cores from the OS | EMI (RAPL package and cores), battery |
-//! | macOS (todo) | `IOPSNotificationCreateRunLoopSource`, `NSProcessInfo` low power mode | `sysctl hw.physicalcpu` | |
-//! | Linux (todo) | UPower over D-Bus, or `/sys/class/power_supply` with udev events | `/sys/devices/system/cpu` topology | |
+//! | Platform | Power monitor | Pressure | Machine info | Energy meter |
+//! |---|---|---|---|---|
+//! | Windows | Power-setting and effective-power-mode callbacks | Memory: resource notifications. Thermal: none without polling (see `windows.rs`) | Physical cores from the OS | EMI (RAPL package and cores), battery |
+//! | Linux | `/sys/class/power_supply` with kernel uevents over netlink; `platform_profile` with sysfs notification | None yet | `/sys/devices/system/cpu` topology | Readable powercap zones, battery |
+//! | macOS | IOKit power sources on a run-loop thread; low power mode | Thermal: the OS thermal pressure level | `sysctl hw.physicalcpu` | Battery (`AppleSmartBattery`) |
 //!
-//! Until a platform has an adapter, it gets [`fc_power::FixedMonitor`], which reports a
-//! plugged-in machine. That is safe: the plugged-in profile is efficient too.
+//! Every adapter waits for the OS to report a change; none polls. The Linux and macOS
+//! adapters are compile-checked from Windows; their parsing and mapping run in the tests on
+//! every platform.
+//!
+//! Elsewhere, or when an adapter fails to start, the monitor is [`fc_power::FixedMonitor`],
+//! which reports a plugged-in machine. That is safe: the plugged-in profile is efficient too.
 
 use fc_power::{MachineInfo, PowerMonitor};
 
@@ -19,6 +23,17 @@ mod energy;
 
 pub use energy::{EnergyChannel, EnergyMeter, EnergyReading, EnergyUse, Rail};
 
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux_sysfs;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macos_map;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -41,18 +56,34 @@ pub fn power_monitor() -> Box<dyn PowerMonitor> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        return Box::new(linux::LinuxPowerMonitor::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match macos::MacPowerMonitor::new() {
+            Ok(m) => return Box::new(m),
+            Err(e) => {
+                eprintln!("framecut: power notifications unavailable ({e}); assuming plugged in")
+            }
+        }
+    }
+    #[allow(unreachable_code)]
     Box::new(fc_power::FixedMonitor(None))
 }
 
 /// CPU topology for budget scaling.
 pub fn machine_info() -> MachineInfo {
     #[cfg(windows)]
-    {
-        if let Some(info) = windows::machine_info() {
-            return info;
-        }
-    }
-    MachineInfo::detect()
+    let exact = windows::machine_info();
+    #[cfg(target_os = "linux")]
+    let exact = linux::machine_info();
+    #[cfg(target_os = "macos")]
+    let exact = macos::machine_info();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let exact: Option<MachineInfo> = None;
+    exact.unwrap_or_else(MachineInfo::detect)
 }
 
 /// Every energy counter this machine exposes to this user, for measurements (benches,
@@ -64,6 +95,15 @@ pub fn energy_meter() -> EnergyMeter {
     {
         sources.extend(windows_emi::sources());
         sources.extend(energy::BatterySource::open(windows_battery::read));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        sources.extend(linux::energy_sources());
+        sources.extend(energy::BatterySource::open(linux::battery));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sources.extend(energy::BatterySource::open(macos::battery));
     }
     EnergyMeter::from_sources(sources)
 }
