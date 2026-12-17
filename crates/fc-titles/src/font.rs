@@ -5,10 +5,10 @@
 
 use std::sync::OnceLock;
 
-use harfrust::{Feature, FontRef, ShaperData, ShaperInstance, Tag, UnicodeBuffer};
+use harfrust::{Direction, Feature, FontRef, ShaperData, ShaperInstance, Tag, UnicodeBuffer};
 use skrifa::MetadataProvider;
 use skrifa::instance::{Location, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
 
 static INTER: &[u8] = include_bytes!("../fonts/InterVariable.ttf");
 
@@ -74,6 +74,7 @@ pub(crate) struct Face {
     pub optical_size: f32,
     location: Location,
     shaper_instance: ShaperInstance,
+    outlines: OutlineGlyphCollection<'static>,
     pub units_per_em: f32,
     pub descent: f32,
     pub cap_height: f32,
@@ -124,12 +125,17 @@ impl Face {
             descent: -metrics.descent / upem,
             cap_height: metrics.cap_height.unwrap_or(metrics.ascent * 0.7) / upem,
             location,
+            outlines: font.outline_glyphs(),
         }
     }
 
-    /// Shapes `text` with kerning, ligatures and contextual forms. `tracking` (em) is added
-    /// after every glyph; `uppercase` turns on case-sensitive punctuation.
-    pub fn shape(&self, text: &str, tracking: f32, uppercase: bool) -> Vec<ShapedGlyph> {
+    /// Shapes one run of `text` in one direction with kerning, ligatures and contextual
+    /// forms. Glyphs come out in visual order (left to right), right-to-left runs too.
+    ///
+    /// `tracking` (em) is added after every cluster, so combining marks stay on their
+    /// letter; tracked text also turns off ligatures, which would swallow the spacing.
+    /// `uppercase` turns on case-sensitive punctuation.
+    pub fn shape(&self, text: &str, rtl: bool, tracking: f32, uppercase: bool) -> Vec<ShapedGlyph> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -140,44 +146,54 @@ impl Face {
             .build();
         let mut buffer = UnicodeBuffer::new();
         buffer.push_str(text);
+        buffer.set_direction(if rtl {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        });
         buffer.guess_segment_properties();
-        let features = [Feature::new(Tag::new(b"case"), 1, ..)];
-        let features: &[Feature] = if uppercase { &features } else { &[] };
+        let mut features = Vec::new();
+        if uppercase {
+            features.push(Feature::new(Tag::new(b"case"), 1, ..));
+        }
+        if tracking != 0.0 {
+            features.push(Feature::new(Tag::new(b"liga"), 0, ..));
+            features.push(Feature::new(Tag::new(b"clig"), 0, ..));
+        }
         let scale = self.units_per_em as i32 * SUBUNITS;
         let output = shaper.shape(
             buffer,
             harfrust::ShapeOptions::new()
                 .scale(Some(scale))
-                .features(features),
+                .features(&features),
         );
         let per_em = 1.0 / scale as f32;
+        let infos = output.glyph_infos();
         let mut x = 0.0f32;
-        output
-            .glyph_infos()
-            .iter()
-            .zip(output.glyph_positions())
-            .map(|(info, pos)| {
-                let advance = pos.x_advance as f32 * per_em + tracking;
-                let glyph = ShapedGlyph {
-                    id: info.glyph_id,
-                    cluster: info.cluster,
-                    x,
-                    x_offset: pos.x_offset as f32 * per_em,
-                    y_offset: pos.y_offset as f32 * per_em,
-                    advance,
-                };
-                x += advance;
-                glyph
-            })
-            .collect()
+        let mut glyphs = Vec::with_capacity(infos.len());
+        for (i, (info, pos)) in infos.iter().zip(output.glyph_positions()).enumerate() {
+            let cluster_ends = infos
+                .get(i + 1)
+                .is_none_or(|next| next.cluster != info.cluster);
+            let tracked = if cluster_ends { tracking } else { 0.0 };
+            let advance = pos.x_advance as f32 * per_em + tracked;
+            glyphs.push(ShapedGlyph {
+                id: info.glyph_id,
+                cluster: info.cluster,
+                x,
+                x_offset: pos.x_offset as f32 * per_em,
+                y_offset: pos.y_offset as f32 * per_em,
+                advance,
+            });
+            x += advance;
+        }
+        glyphs
     }
 
     /// Draws glyph `id` into `pen` in font units (y up), with this instance's variations.
     /// Returns false for glyphs without an outline (spaces).
     pub fn draw(&self, id: u32, pen: &mut impl OutlinePen) -> bool {
-        let font = font();
-        let outlines = font.outline_glyphs();
-        let Some(glyph) = outlines.get(skrifa::GlyphId::new(id)) else {
+        let Some(glyph) = self.outlines.get(skrifa::GlyphId::new(id)) else {
             return false;
         };
         glyph
@@ -238,7 +254,10 @@ mod tests {
     use super::*;
 
     fn width(face: &Face, text: &str) -> f32 {
-        face.shape(text, 0.0, false).iter().map(|g| g.advance).sum()
+        face.shape(text, false, 0.0, false)
+            .iter()
+            .map(|g| g.advance)
+            .sum()
     }
 
     #[test]
@@ -293,8 +312,8 @@ mod tests {
     #[test]
     fn tracking_is_added_after_each_glyph() {
         let face = Face::new(400.0, 20.0);
-        let plain = face.shape("MAROC", 0.0, true);
-        let tracked = face.shape("MAROC", 0.1, true);
+        let plain = face.shape("MAROC", false, 0.0, true);
+        let tracked = face.shape("MAROC", false, 0.1, true);
         assert_eq!(plain.len(), tracked.len());
         let sum = |g: &[ShapedGlyph]| g.iter().map(|g| g.advance).sum::<f32>();
         assert!((sum(&tracked) - sum(&plain) - 0.5).abs() < 1e-4);
@@ -302,17 +321,45 @@ mod tests {
     }
 
     #[test]
+    fn tracking_keeps_combining_marks_on_their_letter() {
+        // No precomposed q with an acute accent: the mark stays a separate glyph.
+        let face = Face::new(400.0, 20.0);
+        let plain = face.shape("q\u{301}x", false, 0.0, false);
+        let tracked = face.shape("q\u{301}x", false, 0.3, false);
+        assert_eq!(plain.len(), 3);
+        assert_eq!(tracked.len(), 3);
+        // The mark sits where it does without tracking; the spacing comes after it.
+        let mark = |g: &[ShapedGlyph]| g[1].x + g[1].x_offset - g[0].x;
+        assert!((mark(&tracked) - mark(&plain)).abs() < 1e-6);
+        assert!((tracked[2].x - plain[2].x - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn right_to_left_runs_come_out_in_visual_order() {
+        let face = Face::new(400.0, 20.0);
+        // Hebrew letters are missing from the font, but the run is still reversed: the
+        // first character's cluster ends up on the right.
+        let glyphs = face.shape("אבג", true, 0.0, false);
+        let clusters: Vec<u32> = glyphs.iter().map(|g| g.cluster).collect();
+        assert_eq!(clusters, [4, 2, 0]);
+        // Latin shaped left to right stays in reading order.
+        let glyphs = face.shape("abc", false, 0.0, false);
+        let clusters: Vec<u32> = glyphs.iter().map(|g| g.cluster).collect();
+        assert_eq!(clusters, [0, 1, 2]);
+    }
+
+    #[test]
     fn outlines_follow_the_weight() {
         let ink = |weight: f32| {
             let face = Face::new(weight, 20.0);
-            let id = face.shape("l", 0.0, false)[0].id;
+            let id = face.shape("l", false, 0.0, false)[0].id;
             let mut pen = BoundsPen::new();
             assert!(face.draw(id, &mut pen));
             pen.max[0] - pen.min[0]
         };
         assert!(ink(900.0) > ink(100.0) * 2.0);
         let face = Face::new(400.0, 20.0);
-        let space = face.shape(" ", 0.0, false)[0].id;
+        let space = face.shape(" ", false, 0.0, false)[0].id;
         let mut pen = BoundsPen::new();
         face.draw(space, &mut pen);
         assert!(pen.is_empty());

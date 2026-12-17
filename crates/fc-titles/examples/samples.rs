@@ -38,14 +38,21 @@ fn main() {
     right
         .lines
         .push(TitleLine::new("Interviewed 14 June").size(0.024));
+    // Arabic and Tifinagh aren't in the bundled font: they show as missing-glyph boxes, in
+    // right-to-left order, next to correctly ordered Latin text.
+    let mixed = TitleSpec::new(
+        Template::PlaceAndDate,
+        ["Essaouira · الصويرة · ⵙⵡⵉⵔⴰ", "12 June 2026"],
+    );
 
-    let samples: [(&str, &TitleSpec, u32, u32); 6] = [
+    let samples: [(&str, &TitleSpec, u32, u32); 7] = [
         ("centered_1920x1080", &centered, 1920, 1080),
         ("lower_third_1920x1080", &lower_third, 1920, 1080),
         ("place_and_date_1920x1080", &place, 1920, 1080),
         ("lower_third_portrait_1080x1920", &lower_third, 1080, 1920),
         ("centered_wrapped_4x3_1440x1080", &wrapped, 1440, 1080),
         ("lower_third_right_portrait_1080x1920", &right, 1080, 1920),
+        ("place_and_date_mixed_scripts_1920x1080", &mixed, 1920, 1080),
     ];
     for (name, spec, w, h) in samples {
         let image = render(spec, w, h, PixelFormat::Rgba16);
@@ -84,6 +91,18 @@ fn main() {
             times[0],
         );
     }
+    let mut times: Vec<f64> = (0..21)
+        .map(|_| {
+            let t = Instant::now();
+            std::hint::black_box(render(&centered, 3840, 2160, PixelFormat::Rgba16));
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "4K centered title with shadow Rgba16: median {:.2} ms",
+        times[times.len() / 2]
+    );
     let median = |mut v: Vec<f64>| {
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]

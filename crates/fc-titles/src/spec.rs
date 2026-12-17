@@ -2,8 +2,10 @@
 //!
 //! A [`TitleSpec`] is meant to live in a timeline generator clip. It is plain data, versioned
 //! and forgiving: missing fields take their defaults, fields this build doesn't know are kept
-//! in `extra` maps and written back unchanged, and an unknown template name survives a round
-//! trip (it renders as a centered title). Only a newer format version is refused.
+//! in `extra` maps and written back unchanged (except inside `safe_area`), and an unknown
+//! template name survives a round trip (it renders as a centered title). A newer format
+//! version, version 0 and values of the wrong type are refused. Out-of-range numbers are
+//! accepted and clamped when the title is laid out.
 //!
 //! Lengths are fractions of the frame height (sizes, padding, offsets, blur), except the safe
 //! area, whose left and right margins are fractions of the frame width. Colors are Rec.709
@@ -42,7 +44,8 @@ pub struct TitleSpec {
     pub template: Template,
     /// The text, one entry per styled line. The first line has the template's primary style
     /// (name, place, title); the others its secondary style (role, date, subtitle). A `\n`
-    /// inside a line forces a break; long lines wrap within the safe area.
+    /// inside a line forces a break; long lines wrap within the safe area. Only the first
+    /// [`MAX_TEXT_CHARS`](crate::MAX_TEXT_CHARS) characters are shown.
     pub lines: Vec<TitleLine>,
     /// Horizontal alignment of the lines and of the block. `None` uses the template's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,7 +161,12 @@ impl TitleSpec {
                 (elapsed.as_secs_f64() / length.as_secs_f64()).clamp(0.0, 1.0)
             }
         };
-        let x = ramp(t, self.fade_in).min(ramp(duration - t, self.fade_out));
+        let fade_out = match duration.checked_sub(t) {
+            Ok(remaining) => ramp(remaining, self.fade_out),
+            // Only absurdly distant times overflow; that far from the end, no fade applies.
+            Err(_) => 1.0,
+        };
+        let x = ramp(t, self.fade_in).min(fade_out);
         self.fade_curve.apply(x) as f32
     }
 
@@ -292,6 +300,7 @@ impl<'de> Deserialize<'de> for Template {
 
 /// One styled line of text. Unset fields take the template's style for the line's role.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TitleLine {
     pub text: String,
     /// Font weight, 100 (thin) to 900 (black). 400 is regular, 600 semibold, 700 bold.
@@ -413,7 +422,8 @@ impl<'de> Deserialize<'de> for Color {
 }
 
 /// Margins text and backing stay inside. Left and right are fractions of the frame width,
-/// top and bottom fractions of the frame height.
+/// top and bottom fractions of the frame height; each is clamped to `0..=0.45` for layout.
+/// Unlike the other parts of a title, unknown fields here are not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SafeArea {
@@ -633,6 +643,36 @@ mod tests {
         spec.fade_out = Time::ZERO;
         assert_eq!(spec.opacity_at(Time::ZERO, duration), 1.0);
         assert_eq!(spec.opacity_at(duration - secs(1, 24), duration), 1.0);
+    }
+
+    #[test]
+    fn fades_survive_extreme_times() {
+        let mut spec = TitleSpec::new(Template::CenteredTitle, ["Morocco"]);
+        spec.fade_out = secs(i64::MAX, 1);
+        spec.fade_in = secs(1, i64::MAX);
+        // `duration - t` overflows 64 bits here.
+        let duration = secs(i64::MAX, 1);
+        let t = secs(1, 3);
+        assert_eq!(spec.opacity_at(t, duration), 1.0);
+        assert_eq!(spec.opacity_at(secs(-i64::MAX, 1), duration), 0.0);
+        let x = spec.opacity_at(secs(i64::MAX - 1, 1), duration);
+        assert!((0.0..=1.0).contains(&x), "{x}");
+    }
+
+    #[test]
+    fn lines_without_text_or_with_odd_numbers_still_load() {
+        let json =
+            r#"{"lines": [{"weight": 700}, {"text": "x", "size": -1e39, "tracking": 1e39}]}"#;
+        let spec = TitleSpec::from_json(json).unwrap();
+        assert_eq!(spec.lines[0].text, "");
+        assert_eq!(spec.lines[0].weight, Some(700));
+        // Out-of-range numbers are kept as written and clamped at layout time.
+        assert_eq!(spec.lines[1].size, Some(f32::NEG_INFINITY));
+        let image = crate::render(&spec, 640, 360, crate::PixelFormat::Rgba8);
+        assert!(!image.is_empty());
+        // Wrong types are refused rather than guessed.
+        assert!(TitleSpec::from_json(r#"{"lines": [{"text": 5}]}"#).is_err());
+        assert!(TitleSpec::from_json(r#"{"lines": [{"weight": 70000}]}"#).is_err());
     }
 
     #[test]

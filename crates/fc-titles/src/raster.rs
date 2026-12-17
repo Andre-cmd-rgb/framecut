@@ -4,10 +4,12 @@
 //! `out = title + (1 - title_alpha) * picture`. Blending encoded values darkens and thins
 //! antialiased edges compared with blending light, so edge coverage is adjusted here: each
 //! edge pixel gets the alpha that makes a display-space blend emit the same light as a
-//! linear-light blend would. Over the title's own box or shadow the background is known;
-//! over the picture the adjustment assumes a contrasting background (dark under light text,
-//! light under dark text), which is where edge quality is most visible. Opacity (box and
-//! shadow opacity, fades) stays a plain display-space mix, like clip opacity.
+//! linear-light blend would. Over an opaque box the background is known exactly; where the
+//! picture shows through, the adjustment assumes a contrasting picture (dark under light
+//! text, light under dark text), which is where edge quality is most visible. One alpha
+//! serves all three channels, so it is computed on luma: exact for neutral colors, close
+//! for others. Opacity (box and shadow opacity, fades) stays a plain display-space mix,
+//! like clip opacity.
 //!
 //! Coverage is the exact area of each pixel covered by the outline, with no hinting, so the
 //! same title at 1080p and 4K is the same picture.
@@ -139,6 +141,10 @@ impl TitleImage {
     }
 }
 
+/// The largest frame width or height titles render for (16K is 15360 by 8640). Larger
+/// frames get an empty image rather than gigabytes of glyph buffers.
+pub const MAX_FRAME_SIDE: u32 = 16384;
+
 /// Lays out and renders `spec` for a `width` by `height` frame.
 pub fn render(spec: &TitleSpec, width: u32, height: u32, format: PixelFormat) -> TitleImage {
     let layout = layout(spec, width, height);
@@ -154,13 +160,18 @@ pub fn render_layout(
     height: u32,
     format: PixelFormat,
 ) -> TitleImage {
-    if width == 0 || height == 0 || layout.lines.is_empty() {
+    if width == 0
+        || height == 0
+        || width > MAX_FRAME_SIDE
+        || height > MAX_FRAME_SIDE
+        || layout.lines.is_empty()
+    {
         return TitleImage::empty(width, height, format);
     }
     let px = height as f32;
 
-    // Glyph outlines in frame pixels, grouped by text color.
-    let mut groups: Vec<TextGroup> = Vec::new();
+    // Glyph outlines in frame pixels, one layer per line.
+    let mut lines: Vec<LineLayer> = Vec::new();
     let mut faces: Vec<Face> = Vec::new();
     let mut text_bounds = IRect::EMPTY;
     for line in &layout.lines {
@@ -175,13 +186,7 @@ pub fn render_layout(
             }
         };
         let face = &faces[face];
-        let group = match groups.iter().position(|g| g.key == line.color) {
-            Some(i) => i,
-            None => {
-                groups.push(TextGroup::new(line.color));
-                groups.len() - 1
-            }
-        };
+        let mut layer = LineLayer::new(line.color);
         // Snap baselines to the pixel grid so horizontal strokes stay crisp; the shift is
         // at most half a pixel.
         let baseline = (line.baseline * px).round();
@@ -192,11 +197,15 @@ pub fn render_layout(
                 continue;
             }
             let rect = pen.pixel_rect();
-            text_bounds = text_bounds.union(rect);
-            groups[group].glyphs.push(GlyphPath {
+            layer.rect = layer.rect.union(rect);
+            layer.glyphs.push(GlyphPath {
                 segments: pen.segments,
                 rect,
             });
+        }
+        if !layer.glyphs.is_empty() {
+            text_bounds = text_bounds.union(layer.rect);
+            lines.push(layer);
         }
     }
 
@@ -208,8 +217,8 @@ pub fn render_layout(
     let shadow = spec
         .shadow
         .as_ref()
-        .filter(|s| s.opacity > 0.0)
-        .map(|s| ShadowLayer::new(s, px));
+        .map(|s| ShadowLayer::new(s, px))
+        .filter(|s| s.opacity > 0.0);
 
     // The pixels the title touches, clipped to the frame.
     let mut bounds = text_bounds;
@@ -230,76 +239,93 @@ pub fn render_layout(
     }
     let (w, h) = (bounds.width() as usize, bounds.height() as usize);
 
-    // Coverage planes over `bounds`.
+    // Coverage of each line over the pixels it touches, so memory follows the text's area
+    // however many lines and colors there are.
     let mut raster = Rasterizer::new(0, 0);
-    for group in &mut groups {
-        group.coverage = vec![0.0; w * h];
-        for glyph in &group.glyphs {
+    for layer in &mut lines {
+        layer.rect = layer.rect.intersect(bounds);
+        if layer.rect.is_empty() {
+            layer.rect = IRect::EMPTY;
+            continue;
+        }
+        layer.coverage = vec![0.0; layer.rect.area()];
+        for glyph in &layer.glyphs {
             rasterize(
                 &mut raster,
                 &glyph.segments,
                 glyph.rect,
-                bounds,
-                &mut group.coverage,
+                layer.rect,
+                &mut layer.coverage,
             );
         }
-        for c in &mut group.coverage {
+        for c in &mut layer.coverage {
             *c = clean(*c);
         }
+        layer.glyphs = Vec::new();
     }
-    let box_coverage = backing.as_ref().map(|b| b.coverage(&mut raster, bounds));
-    let shadow_coverage = shadow.as_ref().map(|s| s.coverage(&groups, bounds));
 
-    // Composite, then quantize.
-    let mut out = vec![0.0f32; w * h * 4];
-    let mut bg_cache = (f32::NAN, 0.0f32);
-    for i in 0..w * h {
-        let mut p = [0.0f32; 3];
-        let mut a = 0.0f32;
-        if let (Some(b), Some(cov)) = (&backing, &box_coverage) {
-            let c = cov[i];
+    // Composite bottom to top in display space: box, shadow, then the lines in order.
+    let mut out = vec![[0.0f32; 4]; w * h];
+    if let Some(b) = &backing {
+        let contrast = contrasting(b.luma);
+        let contrast_linear = decode(contrast);
+        let coverage = b.coverage(&mut raster, bounds);
+        for (px, &c) in out.iter_mut().zip(&coverage) {
             if c > 0.0 {
-                let contrast = contrasting(b.luma);
-                let ab = adjust(c, b.luma, b.linear, contrast, decode(contrast)) * b.opacity;
-                p = b.color.map(|v| v * ab);
-                a = ab;
+                let alpha = adjust(c, b.luma, b.linear, contrast, contrast_linear) * b.opacity;
+                over(px, b.color, alpha);
             }
         }
-        if let (Some(s), Some(cov)) = (&shadow, &shadow_coverage) {
-            let cs = cov[i] * s.opacity;
-            if cs > 0.0 {
-                p = std::array::from_fn(|k| s.color[k] * cs + p[k] * (1.0 - cs));
-                a = cs + a * (1.0 - cs);
+    }
+    if let Some(s) = &shadow {
+        let coverage = s.coverage(&lines, bounds);
+        for (px, &c) in out.iter_mut().zip(&coverage) {
+            if c > 0.0 {
+                over(px, s.color, c * s.opacity);
             }
         }
-        for g in &groups {
-            let c = g.coverage[i];
+    }
+    let mut bg_cache = (f32::NAN, 0.0f32);
+    for layer in &lines {
+        let r = layer.rect;
+        if r.is_empty() {
+            continue;
+        }
+        let lw = r.width() as usize;
+        let (ox, oy) = ((r.x0 - bounds.x0) as usize, (r.y0 - bounds.y0) as usize);
+        for (j, &c) in layer.coverage.iter().enumerate() {
             if c <= 0.0 {
                 continue;
             }
+            let i = (oy + j / lw) * w + ox + j % lw;
+            let px = &mut out[i];
             // What lies under this edge: the title's own layers over an assumed
             // contrasting picture.
-            let bg = (luma(p) + (1.0 - a) * contrasting(g.luma)).clamp(0.0, 1.0);
+            let under = luma([px[0], px[1], px[2]]);
+            let bg = (under + (1.0 - px[3]) * contrasting(layer.luma)).clamp(0.0, 1.0);
             if bg != bg_cache.0 {
                 bg_cache = (bg, decode(bg));
             }
-            let at = adjust(c, g.luma, g.linear, bg, bg_cache.1);
-            p = std::array::from_fn(|k| g.color[k] * at + p[k] * (1.0 - at));
-            a = at + a * (1.0 - at);
-        }
-        if a > 0.0 {
-            out[i * 4..i * 4 + 3].copy_from_slice(&p);
-            out[i * 4 + 3] = a;
+            let alpha = adjust(c, layer.luma, layer.linear, bg, bg_cache.1);
+            over(px, layer.color, alpha);
         }
     }
 
+    // Quantize, keeping every color sample at or below its alpha (premultiplied).
+    let mut samples = out.iter().flat_map(|px| {
+        let a = px[3].clamp(0.0, 1.0);
+        [px[0].min(a), px[1].min(a), px[2].min(a), a]
+    });
     let pixels = match format {
         PixelFormat::Rgba8 => {
-            Pixels::Rgba8(out.iter().map(|&v| quantize(v, 255.0) as u8).collect())
+            Pixels::Rgba8(samples.by_ref().map(|v| quantize(v, 255.0) as u8).collect())
         }
-        PixelFormat::Rgba16 => {
-            Pixels::Rgba16(out.iter().map(|&v| quantize(v, 65535.0) as u16).collect())
-        }
+        PixelFormat::Rgba16 => Pixels::Rgba16(
+            samples
+                .by_ref()
+                .map(|v| quantize(v, 65535.0) as u16)
+                .collect(),
+        ),
     };
     TitleImage {
         frame_width: width,
@@ -312,8 +338,22 @@ pub fn render_layout(
     }
 }
 
+/// Composites `color` at `alpha` over the premultiplied pixel `px` (display space).
+fn over(px: &mut [f32; 4], color: [f32; 3], alpha: f32) {
+    for k in 0..3 {
+        px[k] = color[k] * alpha + px[k] * (1.0 - alpha);
+    }
+    px[3] = alpha + px[3] * (1.0 - alpha);
+}
+
 fn quantize(v: f32, max: f32) -> f32 {
     (v.clamp(0.0, 1.0) * max + 0.5).floor()
+}
+
+/// Converts a pixel coordinate to an integer kept far from `i32` overflow, whatever the
+/// layout. NaN becomes 0.
+fn to_int(v: f32) -> i32 {
+    v.clamp(-16_777_216.0, 16_777_216.0) as i32
 }
 
 /// Rec.709 luma of display-encoded RGB.
@@ -357,27 +397,27 @@ fn clean(c: f32) -> f32 {
     }
 }
 
-struct TextGroup {
+/// One line of text: its outlines, then its coverage over `rect`.
+struct LineLayer {
     color: [f32; 3],
     luma: f32,
     linear: f32,
     glyphs: Vec<GlyphPath>,
+    rect: IRect,
     coverage: Vec<f32>,
-    /// The color lines are grouped by.
-    key: Color,
 }
 
-impl TextGroup {
-    fn new(color: Color) -> TextGroup {
+impl LineLayer {
+    fn new(color: Color) -> LineLayer {
         let rgb = color.to_f32();
         let luma = luma(rgb);
-        TextGroup {
+        LineLayer {
             color: rgb,
             luma,
             linear: decode(luma),
             glyphs: Vec::new(),
+            rect: IRect::EMPTY,
             coverage: Vec::new(),
-            key: color,
         }
     }
 }
@@ -421,6 +461,10 @@ impl IRect {
 
     fn height(&self) -> i32 {
         (self.y1 - self.y0).max(0)
+    }
+
+    fn area(&self) -> usize {
+        self.width() as usize * self.height() as usize
     }
 
     fn union(&self, o: IRect) -> IRect {
@@ -503,10 +547,10 @@ impl PathPen {
     /// Pixels the outline can touch, with a pixel of margin for the rasterizer.
     fn pixel_rect(&self) -> IRect {
         IRect {
-            x0: self.min.x.floor() as i32 - 1,
-            y0: self.min.y.floor() as i32 - 1,
-            x1: self.max.x.ceil() as i32 + 1,
-            y1: self.max.y.ceil() as i32 + 1,
+            x0: to_int(self.min.x.floor()) - 1,
+            y0: to_int(self.min.y.floor()) - 1,
+            x1: to_int(self.max.x.ceil()) + 1,
+            y1: to_int(self.max.y.ceil()) + 1,
         }
     }
 
@@ -652,10 +696,10 @@ impl BoxLayer {
     fn new(backing: &crate::spec::Backing, rect: Rect, px: f32) -> BoxLayer {
         let r = rect.to_pixels(px as u32);
         let rect = IRect {
-            x0: r.x0.round() as i32,
-            y0: r.y0.round() as i32,
-            x1: r.x1.round() as i32,
-            y1: r.y1.round() as i32,
+            x0: to_int(r.x0.round()),
+            y0: to_int(r.y0.round()),
+            x1: to_int(r.x1.round()),
+            y1: to_int(r.y1.round()),
         };
         let color = backing.color.to_f32();
         let luma = luma(color);
@@ -781,24 +825,29 @@ impl ShadowLayer {
             .expand(spread as i32 + 1)
     }
 
-    fn coverage(&self, groups: &[TextGroup], bounds: IRect) -> Vec<f32> {
+    /// The shadow's coverage over `bounds`: the lines' coverage, moved and blurred.
+    fn coverage(&self, lines: &[LineLayer], bounds: IRect) -> Vec<f32> {
         let (w, h) = (bounds.width() as usize, bounds.height() as usize);
         let mut plane = vec![0.0f32; w * h];
         let (dx, dy) = self.offset;
-        for y in 0..h as i32 {
-            let sy = y - dy;
-            if sy < 0 || sy >= h as i32 {
+        for layer in lines {
+            let r = layer.rect;
+            if r.is_empty() {
                 continue;
             }
-            for x in 0..w as i32 {
-                let sx = x - dx;
-                if sx < 0 || sx >= w as i32 {
-                    continue;
+            let lw = r.width() as usize;
+            let target = r.translate(dx, dy).intersect(bounds);
+            for y in target.y0..target.y1 {
+                let src = (y - dy - r.y0) as usize * lw;
+                let dst = (y - bounds.y0) as usize * w;
+                for x in target.x0..target.x1 {
+                    plane[dst + (x - bounds.x0) as usize] +=
+                        layer.coverage[src + (x - dx - r.x0) as usize];
                 }
-                let si = sy as usize * w + sx as usize;
-                let sum: f32 = groups.iter().map(|g| g.coverage[si]).sum();
-                plane[y as usize * w + x as usize] = sum.min(1.0);
             }
+        }
+        for c in &mut plane {
+            *c = c.min(1.0);
         }
         let mut scratch = vec![0.0f32; w * h];
         for &r in &self.radii {
@@ -946,7 +995,7 @@ mod tests {
         // Glyphs without overlapping contours: coverage sums to the exact outline area.
         for (text, weight) in [("I", 400.0), ("O", 700.0), ("o", 300.0)] {
             let face = Face::new(weight, 20.0);
-            let id = face.shape(text, 0.0, false)[0].id;
+            let id = face.shape(text, false, 0.0, false)[0].id;
             for size_px in [12.0f32, 37.5, 300.0] {
                 let mut pen = PathPen::new(size_px / face.units_per_em, 10.3, size_px + 5.6);
                 assert!(face.draw(id, &mut pen));
@@ -991,6 +1040,141 @@ mod tests {
         // Solid pixels and empty pixels are untouched.
         assert_eq!(adjust(0.0, 1.0, 1.0, 0.0, 0.0), 0.0);
         assert_eq!(adjust(1.0, 1.0, 1.0, 0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn edge_alpha_makes_display_blends_emit_linear_light() {
+        // For any text and background shade, blending display values with the adjusted
+        // alpha emits the light of blending linear light with the coverage.
+        let shades = (0..=16).map(|i| i as f32 / 16.0);
+        for fg in shades.clone() {
+            for bg in shades.clone() {
+                if (fg - bg).abs() < 1.0 / 64.0 {
+                    continue;
+                }
+                for i in 1..20 {
+                    let c = i as f32 / 20.0;
+                    let a = adjust(c, fg, decode(fg), bg, decode(bg));
+                    let shown = a * fg + (1.0 - a) * bg;
+                    let want = c * decode(fg) + (1.0 - c) * decode(bg);
+                    assert!(
+                        (decode(shown) - want).abs() < 2e-6,
+                        "fg {fg} bg {bg} c {c}: {} vs {want}",
+                        decode(shown)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_edges_over_an_opaque_box_blend_in_linear_light() {
+        // The same glyphs with and without an opaque box: over the box the background is
+        // known, so the displayed edge must carry exactly the coverage's share of light.
+        let mut boxed = TitleSpec::new(Template::LowerThird, ["Amina Haddad"]);
+        let box_color = Color::rgb(40, 40, 40);
+        boxed.backing = Some(Backing {
+            color: box_color,
+            opacity: 1.0,
+            corner_radius: 0.0,
+            ..Backing::default()
+        });
+        let l = layout(&boxed, 1920, 1080);
+        let mut bare = boxed.clone();
+        bare.backing = None;
+        let with = render_layout(&boxed, &l, 1920, 1080, PixelFormat::Rgba16);
+        let without = render_layout(&bare, &l, 1920, 1080, PixelFormat::Rgba16);
+        let box_linear = decode(box_color.to_f32()[0]);
+        let mut edges = 0;
+        for y in with.y..with.y + with.height {
+            for x in with.x..with.x + with.width {
+                let [_, _, _, a] = without.pixel(x, y);
+                if a <= 0.0 || a >= 1.0 {
+                    continue;
+                }
+                // White text judged against black: the alpha is the encoded coverage.
+                let c = decode(a);
+                let shown = with.pixel(x, y);
+                assert_eq!(shown[3], 1.0);
+                let want = c + (1.0 - c) * box_linear;
+                assert!(
+                    (decode(shown[0]) - want).abs() < 2e-4,
+                    "({x}, {y}) c {c}: {} vs {want}",
+                    decode(shown[0])
+                );
+                edges += 1;
+            }
+        }
+        assert!(edges > 200, "{edges}");
+    }
+
+    #[test]
+    fn colored_layers_stay_premultiplied() {
+        let mut spec = TitleSpec::new(Template::LowerThird, ["Amina Haddad", "Guide"]);
+        spec.lines[0].color = Some(Color::rgb(255, 40, 10));
+        spec.lines[1].color = Some(Color::rgb(10, 200, 255));
+        spec.shadow = Some(Shadow {
+            color: Color::rgb(0, 0, 90),
+            opacity: 0.8,
+            ..Shadow::default()
+        });
+        for format in [PixelFormat::Rgba8, PixelFormat::Rgba16] {
+            let img = render(&spec, 1280, 720, format);
+            for y in img.y..img.y + img.height {
+                for x in img.x..img.x + img.width {
+                    let [r, g, b, a] = img.pixel(x, y);
+                    assert!(r <= a && g <= a && b <= a, "{format:?} ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_glyphs_draw_boxes() {
+        // Arabic, Tifinagh and emoji aren't in the bundled font: they show as boxes rather
+        // than vanish, so the editor can see something is there.
+        for text in ["الصويرة", "ⵜⴰⵎⴰⵣⵉⵖⵜ", "👍🏽"] {
+            let spec = white_on_nothing(text, 0.1);
+            assert!(
+                render(&spec, 1920, 1080, PixelFormat::Rgba8)
+                    .visible_bounds()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_values_and_frames_do_not_panic() {
+        let mut spec = TitleSpec::new(Template::LowerThird, ["Big\u{0}", "", "x"]);
+        spec.lines[0].size = Some(f32::INFINITY);
+        spec.backing = Some(Backing {
+            padding_x: f32::NAN,
+            padding_y: -1.0,
+            corner_radius: 1e30,
+            opacity: f32::NAN,
+            ..Backing::default()
+        });
+        spec.shadow = Some(Shadow {
+            offset_x: -1e30,
+            offset_y: f32::NAN,
+            blur: 1e30,
+            opacity: 1e30,
+            ..Shadow::default()
+        });
+        let sides = [0, 1, 7, 1080, MAX_FRAME_SIDE, MAX_FRAME_SIDE + 1, u32::MAX];
+        for &w in &sides {
+            for &h in &[0, 1, 9, 720, MAX_FRAME_SIDE + 1, u32::MAX] {
+                if (w as u64) * (h as u64) > 1 << 26 {
+                    // Big enough frames: layout only (the cap below keeps memory bounded).
+                    let _ = layout(&spec, w, h);
+                    continue;
+                }
+                let img = render(&spec, w, h, PixelFormat::Rgba8);
+                assert!(img.x + img.width <= w && img.y + img.height <= h);
+            }
+        }
+        assert!(render(&spec, MAX_FRAME_SIDE + 1, 1080, PixelFormat::Rgba8).is_empty());
+        assert!(render(&spec, u32::MAX, 2, PixelFormat::Rgba8).is_empty());
     }
 
     #[test]

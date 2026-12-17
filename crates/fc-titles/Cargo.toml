@@ -18,6 +18,10 @@ harfrust = "0.12.0"
 skrifa = "0.44.0"
 # Exact-area coverage rasterization of outlines into f32 coverage. Apache-2.0.
 ab_glyph_rasterizer = "0.1.10"
+# Unicode bidirectional algorithm (right-to-left and mixed-direction lines). MIT OR Apache-2.0.
+unicode-bidi = "0.3.18"
+# Unicode line breaking opportunities (UAX #14). Apache-2.0.
+unicode-linebreak = "0.1.5"
 
 [dev-dependencies]
 # Writes sample images in the `samples` example only.

@@ -3,11 +3,30 @@
 //! Layout depends only on the frame's aspect ratio, never on its pixel size, so a title is
 //! the same picture at 1080p and 4K. Coordinates are in frame heights: (0, 0) is the top-left
 //! corner, y grows downwards, and the frame spans `0..aspect` by `0..1`.
+//!
+//! Each paragraph is split into runs by the Unicode bidirectional algorithm, so right-to-left
+//! words (Arabic, Hebrew) read right to left and mixed lines keep each part in order. Lines
+//! break where Unicode line breaking allows (spaces, after hyphens, between CJK characters,
+//! never at a no-break space). Characters the bundled font lacks (Arabic, Tifinagh, CJK,
+//! emoji) draw as the font's missing-glyph box.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
+
+use unicode_bidi::BidiInfo;
+use unicode_linebreak::linebreaks;
 
 use crate::font::{BoundsPen, Face, ShapedGlyph, clamp_weight, optical_size_for};
 use crate::spec::{Align, Color, Template, TitleLine, TitleSpec};
+
+/// Characters laid out per title, all lines together; any text beyond is not shown. A title
+/// is a few dozen words; the limit bounds the work a damaged or hostile project file can ask
+/// for.
+pub const MAX_TEXT_CHARS: usize = 4000;
+
+/// The largest font size, as a fraction of the frame height.
+const MAX_SIZE: f32 = 0.5;
 
 /// A rectangle in frame heights.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -240,7 +259,7 @@ fn resolve(spec: &TitleSpec, style: &Style, index: usize, line: &TitleLine) -> R
     };
     Resolved {
         weight: clamp_weight(line.weight.map_or(role.weight, f32::from)),
-        size: finite_or(line.size, role.size).clamp(0.002, 1.0),
+        size: finite_or(line.size, role.size).clamp(0.002, MAX_SIZE),
         tracking: finite_or(line.tracking, role.tracking).clamp(-0.2, 2.0),
         uppercase: line.uppercase.unwrap_or(role.uppercase),
         line_height: role.line_height,
@@ -268,9 +287,11 @@ pub fn safe_rect(spec: &TitleSpec, aspect: f32) -> Rect {
 
 /// Lays out `spec` for a frame `width` by `height` pixels (only the ratio matters).
 ///
-/// Lines wrap at spaces to fit the safe area (inside the backing's padding), with line
-/// lengths balanced so a wrapped title doesn't end in a lone word. Words never split: if a
-/// word or the whole block doesn't fit, all text shrinks uniformly until it does.
+/// Lines wrap where Unicode allows a break to fit the safe area (inside the backing's
+/// padding), with line lengths balanced so a wrapped title doesn't end in a lone word. If a
+/// word or the whole block doesn't fit, all text shrinks uniformly until it does; a word
+/// that would need to shrink below 30% of its size breaks between letters
+/// instead. At most [`MAX_TEXT_CHARS`] characters are laid out.
 pub fn layout(spec: &TitleSpec, width: u32, height: u32) -> TitleLayout {
     let aspect = if width > 0 && height > 0 {
         width as f32 / height as f32
@@ -284,10 +305,13 @@ pub fn layout(spec: &TitleSpec, width: u32, height: u32) -> TitleLayout {
         if attempt.fits {
             break;
         }
-        let next = scale * attempt.shrink.clamp(0.5, 0.995);
-        if next < MIN_SCALE {
-            scale = MIN_SCALE;
-            attempt = build(spec, aspect, scale, &mut ctx);
+        let mut next = scale * attempt.shrink.clamp(0.5, 0.995);
+        if scale > SPLIT_SCALE {
+            // Try breaking long words before shrinking any further.
+            next = next.max(SPLIT_SCALE);
+        }
+        let next = next.max(MIN_SCALE);
+        if next >= scale {
             break;
         }
         scale = next;
@@ -296,8 +320,13 @@ pub fn layout(spec: &TitleSpec, width: u32, height: u32) -> TitleLayout {
     attempt.layout
 }
 
-/// Text is never shrunk below this fraction of its specified size.
-const MIN_SCALE: f32 = 0.05;
+/// Below this fraction of their size, words too wide for the safe area break between
+/// letters rather than shrink further.
+const SPLIT_SCALE: f32 = 0.3;
+
+/// A floor for the shrink factor, far below anything readable: with at most
+/// [`MAX_TEXT_CHARS`] characters, text fits a frame of any common shape long before it.
+const MIN_SCALE: f32 = 0.001;
 
 /// Faces and glyph bounds reused across layout attempts.
 #[derive(Default)]
@@ -369,42 +398,37 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
             0.0
         }
     };
-    let pad_x = backing.map_or(0.0, |b| length(b.padding_x));
-    let pad_y = backing.map_or(0.0, |b| length(b.padding_y));
+    // The box's padding leaves at least half the safe area for text.
+    let pad_x = backing.map_or(0.0, |b| length(b.padding_x).min(0.25 * safe.width()));
+    let pad_y = backing.map_or(0.0, |b| length(b.padding_y).min(0.25 * safe.height()));
     let avail_w = (safe.width() - 2.0 * pad_x).max(1e-4);
+    let split_words = scale <= SPLIT_SCALE;
 
     // Wrap every line.
     let mut rows: Vec<Row> = Vec::new();
+    let mut budget = MAX_TEXT_CHARS;
     for (index, line) in spec.lines.iter().enumerate() {
         if line.text.trim().is_empty() {
             continue;
         }
+        if budget == 0 {
+            break;
+        }
         let r = resolve(spec, &style, index, line);
         let size = r.size * scale;
         let face = ctx.face(r.weight, optical_size_for(size));
-        let text = if r.uppercase {
-            line.text.to_uppercase()
-        } else {
-            line.text.clone()
-        };
-        let text = text.replace("\r\n", "\n");
-        for paragraph in text.split(['\n', '\r']) {
-            let words: Vec<&str> = paragraph
-                .split([' ', '\t'])
-                .filter(|w| !w.is_empty())
-                .collect();
-            for range in wrap(&ctx.faces[face], &words, &r, avail_w / size) {
-                let text = words[range.0..range.1].join(" ");
-                let glyphs = ctx.faces[face].shape(&text, r.tracking, r.uppercase);
-                let width_em = run_width(&glyphs, r.tracking);
+        let text = prepare_text(&line.text, r.uppercase, &mut budget);
+        for paragraph in text.split('\n') {
+            let face_ref = &ctx.faces[face];
+            for wrapped in wrap(face_ref, paragraph, &r, avail_w / size, split_words) {
                 rows.push(Row {
                     source: index,
-                    text,
+                    text: wrapped.text,
                     face,
                     style: r,
                     size,
-                    glyphs,
-                    width_em,
+                    glyphs: wrapped.glyphs,
+                    width_em: wrapped.width_em,
                 });
             }
         }
@@ -588,75 +612,259 @@ fn nudge(lo: f32, hi: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-/// Advance width of a shaped run in em, without the tracking after its last glyph.
-fn run_width(glyphs: &[ShapedGlyph], tracking: f32) -> f32 {
-    if glyphs.is_empty() {
-        return 0.0;
+/// The text of one title line as laid out: capitals if the style asks for them, tabs as
+/// spaces, every kind of line break as `\n`, other control characters dropped, and at most
+/// `budget` characters (the budget shrinks by what is used).
+fn prepare_text(text: &str, uppercase: bool, budget: &mut usize) -> String {
+    let mut out = String::with_capacity(text.len().min(*budget * 4));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if *budget == 0 {
+            break;
+        }
+        let c = match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                '\n'
+            }
+            '\n' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+            '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        out.push(c);
+        *budget -= 1;
     }
-    glyphs.iter().map(|g| g.advance).sum::<f32>() - tracking
+    if uppercase { out.to_uppercase() } else { out }
 }
 
-/// Splits `words` into lines no wider than `max_w` em (where possible), as `[start, end)`
-/// word ranges. A paragraph without words is one empty line.
-fn wrap(face: &Face, words: &[&str], style: &Resolved, max_w: f32) -> Vec<(usize, usize)> {
-    if words.len() <= 1 {
-        return vec![(0, words.len())];
+/// One line of a paragraph after wrapping, shaped in visual order.
+struct Wrapped {
+    text: String,
+    glyphs: Vec<ShapedGlyph>,
+    /// Advance width in em, without trailing tracking.
+    width_em: f32,
+}
+
+/// Text between two break opportunities: `start..end` is the word, `end..next` the spaces
+/// after it.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    start: usize,
+    end: usize,
+    next: usize,
+    /// Advance of the word and of its spaces, in em (tracking included).
+    width: f32,
+    space: f32,
+}
+
+/// Breaks one paragraph into lines no wider than `max_w` em where possible, balanced so
+/// the last line isn't a lone word, and shapes each line. Lines break only where Unicode
+/// line breaking allows; with `split_words`, a word wider than `max_w` also breaks between
+/// letters. A paragraph without text is one empty line.
+fn wrap(face: &Face, text: &str, style: &Resolved, max_w: f32, split_words: bool) -> Vec<Wrapped> {
+    let text = text.trim_matches(char::is_whitespace);
+    if text.is_empty() {
+        return vec![Wrapped {
+            text: String::new(),
+            glyphs: Vec::new(),
+            width_em: 0.0,
+        }];
     }
-    // Shape the paragraph once and measure each word and each space from its clusters.
-    let joined = words.join(" ");
-    let glyphs = face.shape(&joined, style.tracking, style.uppercase);
-    let mut starts = Vec::with_capacity(words.len());
-    let mut offset = 0usize;
-    for w in words {
-        starts.push(offset);
-        offset += w.len() + 1;
-    }
-    let mut word_w = vec![0.0f32; words.len()];
-    let mut space_w = vec![0.0f32; words.len()];
-    for g in &glyphs {
-        let cluster = g.cluster as usize;
-        let k = starts.partition_point(|&s| s <= cluster) - 1;
-        if cluster < starts[k] + words[k].len() {
-            word_w[k] += g.advance;
-        } else {
-            space_w[k] += g.advance;
+    let bidi = BidiInfo::new(text, None);
+    let clusters = measure_clusters(face, text, &bidi, style);
+
+    // Words between break opportunities, measured from the clusters they contain.
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for (pos, _) in linebreaks(text) {
+        if pos > start {
+            let end = start + text[start..pos].trim_end_matches(char::is_whitespace).len();
+            pieces.push(Piece {
+                start,
+                end,
+                next: pos,
+                width: 0.0,
+                space: 0.0,
+            });
+            start = pos;
         }
+    }
+    let mut k = 0;
+    for &(byte, advance) in &clusters {
+        while k + 1 < pieces.len() && byte >= pieces[k].next {
+            k += 1;
+        }
+        if byte < pieces[k].end {
+            pieces[k].width += advance;
+        } else {
+            pieces[k].space += advance;
+        }
+    }
+    if split_words {
+        pieces = split_wide_words(&pieces, &clusters, max_w + style.tracking);
     }
 
+    let fits = |width: f32, max_w: f32| width - style.tracking <= max_w + 1e-6;
     let greedy = |max_w: f32| -> Vec<(usize, usize)> {
         let mut lines = Vec::new();
-        let mut start = 0;
-        let mut width = word_w[0];
-        for k in 1..words.len() {
-            let candidate = width + space_w[k - 1] + word_w[k];
-            if candidate - style.tracking > max_w + 1e-6 {
-                lines.push((start, k));
-                start = k;
-                width = word_w[k];
-            } else {
+        let mut first = 0;
+        let mut width = pieces[0].width;
+        for k in 1..pieces.len() {
+            let candidate = width + pieces[k - 1].space + pieces[k].width;
+            if fits(candidate, max_w) {
                 width = candidate;
+            } else {
+                lines.push((first, k));
+                first = k;
+                width = pieces[k].width;
             }
         }
-        lines.push((start, words.len()));
+        lines.push((first, pieces.len()));
         lines
     };
 
-    let lines = greedy(max_w);
-    if lines.len() < 2 {
-        return lines;
-    }
-    // Balance: the narrowest width that still needs no more lines.
-    let widest_word = word_w.iter().fold(0.0f32, |a, &b| a.max(b)) - style.tracking;
-    let (mut lo, mut hi) = (widest_word.min(max_w), max_w);
-    for _ in 0..24 {
-        let mid = 0.5 * (lo + hi);
-        if greedy(mid).len() <= lines.len() {
-            hi = mid;
-        } else {
-            lo = mid;
+    let mut lines = greedy(max_w);
+    if lines.len() >= 2 {
+        // Balance: the narrowest width that still needs no more lines.
+        let widest = pieces.iter().fold(0.0f32, |a, p| a.max(p.width)) - style.tracking;
+        let (mut lo, mut hi) = (widest.min(max_w), max_w);
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            if greedy(mid).len() <= lines.len() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
         }
+        lines = greedy(hi);
     }
-    greedy(hi)
+    lines
+        .into_iter()
+        .map(|(first, last)| {
+            let range = pieces[first].start..pieces[last - 1].end;
+            shape_line(face, text, &bidi, range, style)
+        })
+        .collect()
+}
+
+/// The advance of every cluster of `text` in em, by the byte offset where the cluster
+/// starts, in text order. Each bidi run is shaped in its own direction.
+fn measure_clusters(
+    face: &Face,
+    text: &str,
+    bidi: &BidiInfo,
+    style: &Resolved,
+) -> Vec<(usize, f32)> {
+    let mut clusters: Vec<(usize, f32)> = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let level = bidi.levels[start];
+        let end = (start..text.len())
+            .find(|&i| bidi.levels[i] != level)
+            .unwrap_or(text.len());
+        let mut run: Vec<(usize, f32)> = face
+            .shape(
+                &text[start..end],
+                level.is_rtl(),
+                style.tracking,
+                style.uppercase,
+            )
+            .iter()
+            .map(|g| (start + g.cluster as usize, g.advance))
+            .collect();
+        run.sort_by_key(|&(byte, _)| byte);
+        for (byte, advance) in run {
+            match clusters.last_mut() {
+                Some(last) if last.0 == byte => last.1 += advance,
+                _ => clusters.push((byte, advance)),
+            }
+        }
+        start = end;
+    }
+    clusters
+}
+
+/// Splits words wider than `limit` em between clusters (letters with their marks).
+fn split_wide_words(pieces: &[Piece], clusters: &[(usize, f32)], limit: f32) -> Vec<Piece> {
+    let mut out = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        if piece.width <= limit {
+            out.push(*piece);
+            continue;
+        }
+        let first = clusters.partition_point(|c| c.0 < piece.start);
+        let mut start = piece.start;
+        let mut width = 0.0f32;
+        for &(byte, advance) in clusters[first..].iter().take_while(|c| c.0 < piece.end) {
+            if byte > start && width + advance > limit {
+                out.push(Piece {
+                    start,
+                    end: byte,
+                    next: byte,
+                    width,
+                    space: 0.0,
+                });
+                start = byte;
+                width = 0.0;
+            }
+            width += advance;
+        }
+        out.push(Piece {
+            start,
+            width,
+            ..*piece
+        });
+    }
+    out
+}
+
+/// Shapes the line `range` of a paragraph: its bidi runs in visual order, each in its own
+/// direction. A line broken at a soft hyphen shows a hyphen.
+fn shape_line(
+    face: &Face,
+    text: &str,
+    bidi: &BidiInfo,
+    range: Range<usize>,
+    style: &Resolved,
+) -> Wrapped {
+    let line = &text[range.clone()];
+    if line.is_empty() {
+        return Wrapped {
+            text: String::new(),
+            glyphs: Vec::new(),
+            width_em: 0.0,
+        };
+    }
+    let hyphenate = range.end < text.len() && line.ends_with('\u{ad}');
+    let (levels, runs) = bidi.visual_runs(&bidi.paragraphs[0], range.clone());
+    let mut glyphs: Vec<ShapedGlyph> = Vec::new();
+    let mut x = 0.0f32;
+    for run in runs {
+        let mut part = Cow::Borrowed(&text[run.clone()]);
+        if hyphenate && run.end == range.end {
+            part = Cow::Owned(format!("{}-", &part[..part.len() - '\u{ad}'.len_utf8()]));
+        }
+        let shaped = face.shape(
+            &part,
+            levels[run.start].is_rtl(),
+            style.tracking,
+            style.uppercase,
+        );
+        let advance: f32 = shaped.iter().map(|g| g.advance).sum();
+        glyphs.extend(shaped.into_iter().map(|g| ShapedGlyph { x: g.x + x, ..g }));
+        x += advance;
+    }
+    let width_em = if glyphs.is_empty() {
+        0.0
+    } else {
+        x - style.tracking
+    };
+    Wrapped {
+        text: line.to_owned(),
+        glyphs,
+        width_em,
+    }
 }
 
 #[cfg(test)]
@@ -811,5 +1019,193 @@ mod tests {
         let l = layout(&title, 1440, 1080);
         assert!(l.safe.contains(&l.backing.unwrap(), 1e-5));
         assert!(l.safe.contains(&l.ink, 1e-5));
+        // Absurd padding is held to a quarter of the safe area, so the text keeps its size.
+        title.backing.as_mut().unwrap().padding_x = 1e9;
+        title.backing.as_mut().unwrap().padding_y = 1e9;
+        let l = layout(&title, 1920, 1080);
+        assert_eq!(l.scale, 1.0);
+        assert!(l.safe.contains(&l.backing.unwrap(), 1e-5));
+    }
+
+    /// Glyph ids of `text` shaped alone, left to right, without spaces.
+    fn ids(line: &LayoutLine, text: &str) -> Vec<u32> {
+        let face = Face::new(line.weight, line.optical_size);
+        face.shape(text, false, 0.0, false)
+            .iter()
+            .map(|g| g.id)
+            .filter(|&id| {
+                let mut pen = BoundsPen::new();
+                face.draw(id, &mut pen);
+                !pen.is_empty()
+            })
+            .collect()
+    }
+
+    fn line_ids(line: &LayoutLine) -> Vec<u32> {
+        line.glyphs.iter().map(|g| g.id).collect()
+    }
+
+    #[test]
+    fn right_to_left_lines_keep_latin_words_in_reading_order() {
+        // An Arabic place name first makes the paragraph right to left: the Latin word sits
+        // on the left, spelled left to right, and the Arabic (missing-glyph boxes) on the
+        // right. Shaping the whole line right to left would spell "ariuoassE".
+        let title = spec(Template::CenteredTitle, &["الصويرة Essaouira"]);
+        let l = layout(&title, 1920, 1080);
+        assert_eq!(l.lines.len(), 1);
+        let line = &l.lines[0];
+        let latin = ids(line, "Essaouira");
+        let got = line_ids(line);
+        assert_eq!(got[..latin.len()], latin[..], "{got:?}");
+        assert_eq!(got[latin.len()..], [0; 7]);
+        assert!(line.glyphs.windows(2).all(|g| g[0].x < g[1].x));
+    }
+
+    #[test]
+    fn mixed_direction_lines_follow_the_bidi_algorithm() {
+        // In a left-to-right line, the Arabic word reads right to left and the year that
+        // follows it belongs to it (it shows on its left), as in any browser.
+        let title = spec(Template::CenteredTitle, &["Essaouira الصويرة 2026"]);
+        let l = layout(&title, 1920, 1080);
+        let line = &l.lines[0];
+        let mut want = ids(line, "Essaouira");
+        want.extend(ids(line, "2026"));
+        want.extend([0; 7]);
+        assert_eq!(line_ids(line), want);
+        // Hebrew takes the same path.
+        let title = spec(Template::LowerThird, &["ירושלים 3", "Old City"]);
+        let l = layout(&title, 1920, 1080);
+        assert_eq!(l.lines.len(), 2);
+        assert_eq!(l.lines[0].glyphs.len(), 8);
+    }
+
+    #[test]
+    fn cjk_text_wraps_between_characters() {
+        let text = "東京タワーから見た夜景はとても美しかったです東京タワーから見た夜景はとても美しかったです";
+        let title = spec(Template::CenteredTitle, &[text]);
+        let l = layout(&title, 1920, 1080);
+        assert_eq!(l.scale, 1.0, "wraps instead of shrinking");
+        assert!(l.lines.len() >= 2);
+        let joined: String = l.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(joined, text);
+        assert!(l.safe.contains(&l.ink, 1e-5));
+    }
+
+    #[test]
+    fn no_break_spaces_hold_words_together() {
+        let date = "12\u{a0}June\u{a0}2026";
+        let text = format!("Filmed on {date} in Essaouira, edited on {date} in Marrakesh");
+        for (w, h) in [(1080, 1920), (1440, 1080)] {
+            let title = spec(Template::LowerThird, &[&text]);
+            let l = layout(&title, w, h);
+            assert!(l.lines.len() >= 2);
+            let hits = l.lines.iter().filter(|l| l.text.contains(date)).count();
+            assert_eq!(
+                hits,
+                2,
+                "{:?}",
+                l.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn long_words_break_rather_than_vanish() {
+        // A web address breaks after its slashes at full size.
+        let url = "https://www.example.com/a/very/long/path/that/never/ends/and/keeps/going/on";
+        let l = layout(&spec(Template::CenteredTitle, &[url]), 1920, 1080);
+        assert_eq!(l.scale, 1.0);
+        assert!(l.lines.len() >= 2);
+        assert!(l.lines[0].text.ends_with('/'));
+        assert_eq!(
+            l.lines.iter().map(|l| l.text.as_str()).collect::<String>(),
+            url
+        );
+
+        // A word with no break opportunity shrinks to 30% of its size, then breaks between
+        // letters, and still fits the safe area.
+        let word = "abcdefghij".repeat(30);
+        let l = layout(&spec(Template::CenteredTitle, &[&word]), 1920, 1080);
+        assert_eq!(l.scale, SPLIT_SCALE);
+        assert!(l.lines.len() >= 2);
+        assert_eq!(
+            l.lines.iter().map(|l| l.text.as_str()).collect::<String>(),
+            word
+        );
+        assert!(l.safe.contains(&l.ink, 1e-5));
+    }
+
+    #[test]
+    fn soft_hyphens_show_only_where_a_line_breaks() {
+        let word = "Donaudampfschifffahrts\u{ad}gesellschafts\u{ad}kapitänsmützenabzeichen";
+        let l = layout(&spec(Template::CenteredTitle, &[word]), 1920, 1080);
+        assert!(l.lines.len() >= 2, "{:?}", l.lines.len());
+        let hyphen = ids(&l.lines[0], "-")[0];
+        for line in &l.lines[..l.lines.len() - 1] {
+            assert_eq!(line.glyphs.last().unwrap().id, hyphen);
+        }
+        assert_ne!(l.lines.last().unwrap().glyphs.last().unwrap().id, hyphen);
+    }
+
+    #[test]
+    fn enormous_text_is_capped() {
+        let text = "word ".repeat(20_000);
+        let l = layout(&spec(Template::CenteredTitle, &[&text]), 1920, 1080);
+        let chars: usize = l.lines.iter().map(|l| l.text.chars().count() + 1).sum();
+        assert!(chars <= MAX_TEXT_CHARS + 1, "{chars}");
+        assert!(l.safe.contains(&l.ink, 1e-5));
+        // Thousands of empty lines shrink to fit rather than run off the frame.
+        let blank = "\n".repeat(10_000) + "end";
+        let l = layout(
+            &spec(Template::CenteredTitle, &["start", &blank]),
+            1920,
+            1080,
+        );
+        assert!(l.safe.contains(&l.ink, 1e-5));
+    }
+
+    #[test]
+    fn controls_and_odd_breaks_are_cleaned() {
+        let title = spec(
+            Template::LowerThird,
+            &[
+                "Amina\tHaddad\u{7}",
+                "Guide\r\nEssaouira\u{2028}Morocco\rMaroc",
+            ],
+        );
+        let l = layout(&title, 1920, 1080);
+        let texts: Vec<&str> = l.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["Amina Haddad", "Guide", "Essaouira", "Morocco", "Maroc"]
+        );
+        // No missing-glyph boxes for the tab or the bell.
+        assert!(l.lines[0].glyphs.iter().all(|g| g.id != 0));
+    }
+
+    #[test]
+    fn hostile_numbers_are_clamped() {
+        let mut title = spec(Template::CenteredTitle, &["Big", "small"]);
+        title.lines[0].size = Some(1e30);
+        title.lines[0].tracking = Some(f32::NAN);
+        title.lines[1].size = Some(-3.0);
+        title.lines[1].tracking = Some(f32::INFINITY);
+        title.lines[1].weight = Some(u16::MAX);
+        title.safe_area.left = -5.0;
+        title.safe_area.right = f32::NAN;
+        title.safe_area.top = f32::INFINITY;
+        for (w, h) in [(1920, 1080), (0, 0), (1, 1), (u32::MAX, 1), (1, u32::MAX)] {
+            let l = layout(&title, w, h);
+            assert!(
+                l.lines
+                    .iter()
+                    .all(|l| l.size.is_finite() && l.x.is_finite())
+            );
+            if (w, h) == (1920, 1080) {
+                assert!(l.safe.contains(&l.ink, 1e-5));
+                assert!(l.lines[0].size <= MAX_SIZE);
+                assert_eq!(l.lines[1].weight, 900.0);
+            }
+        }
     }
 }

@@ -108,6 +108,43 @@ fn backing_and_custom_margins_stay_inside() {
 }
 
 #[test]
+fn any_script_and_odd_text_stays_inside() {
+    let long_word = "x".repeat(400);
+    let blank_lines = "\n".repeat(300) + "end";
+    let texts: Vec<Vec<&str>> = vec![
+        vec!["الصويرة Essaouira", "Mogador · موكادور 2026"],
+        vec!["ⵜⴰⵎⴰⵣⵉⵖⵜ ⵜⴰⵏⴰⵡⴰⵢⵜ", "Taghazout"],
+        vec![
+            "東京タワーから見た夜景はとても美しかったです東京タワーから見た夜景はとても美しかった",
+        ],
+        vec!["https://www.example.com/a/very/long/path/that/never/ends/and/keeps/going/on"],
+        vec![long_word.as_str(), "q\u{301}\u{323} Ǫ̃ Ṩ ǅ ŉ"],
+        vec!["start", blank_lines.as_str()],
+        vec![
+            "Morocco 🇲🇦 ☀️ 👍🏽",
+            "12\u{a0}June\u{a0}2026\u{ad}more\u{200b}text",
+        ],
+    ];
+    for template in [Template::CenteredTitle, Template::LowerThird] {
+        for lines in &texts {
+            let mut spec = TitleSpec::new(template.clone(), lines.iter().copied());
+            spec.shadow = None;
+            for (w, h, shape) in [(1920, 1080, "16:9"), (1080, 1920, "9:16")] {
+                check(
+                    &spec,
+                    w,
+                    h,
+                    &format!(
+                        "{template:?} {shape} {:?}",
+                        lines[0].chars().take(8).collect::<String>()
+                    ),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn portrait_text_wraps_rather_than_shrinks_when_it_can() {
     let spec = TitleSpec::new(
         Template::LowerThird,
