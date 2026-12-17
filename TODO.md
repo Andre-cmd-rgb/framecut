@@ -151,7 +151,9 @@ _Last updated: 2026-12-17._
 - [x] No video drawn while minimized or covered
 - [x] UI polish: icons, compact timeline with head frames, media grid with day labels, Source/Timeline switch, grouped inspector, color sliders that show what they change, shot strip on Color, Deliver lists real presets
 - [x] UI polish review: in-point frames on clips and shots, "Original (proxy being checked)" reasons, narrow-window transport, light-theme contrast ≥ 4.5:1, shot strip no longer copies every clip per redraw; idle window redraws 0 times in 10 s
-- [ ] ⏳ **Rare startup crash: heap corruption (0xc0000374) ~1 s after launch, 2 in ~45 launches, after a force-killed run** (investigation agent)
+- [ ] **Rare startup crash: heap corruption (0xc0000374) ~1 s after launch, 2 in ~45 launches.** Not reproduced in 81 more launches (30 under full page heap). Best lead, a confirmed bug: `D3d11Device::new` silently falls back to a device without video support; `open_decoder` then decodes on FFmpeg's own device but still hands GPU textures to the renderer, and `gpu_views` makes views of another device's texture (undefined in the driver, would hit at the first frame ~1 s in). Fix: never mix devices (software or CPU-copy fallback when the renderer's device lacks video), check the texture's device in `gpu_views`, log the fallback, add a test. Tools in `target/tools/crash-hunt/`
+- [ ] Thumbnails replaced without GPUI `drop_image` (atlas leak); `convert.rs` transmutes raw ints into FFmpeg enums (UB for unknown values); startup sometimes 5–16 s in the AMD driver while the GPU is busy
+- [ ] `hardware_decode_or_clean_fallback` counts 167 frames for C075 vs 166 in the manifest (fails on HEAD too)
 - [ ] Timeline can't scroll vertically when tracks overflow
 - [ ] On battery, proxies whose check was postponed aren't checked after plugging in
 - [ ] Scopes on Color (luma waveform, RGB parade): needs a reduced readback or GPU histogram from the engine
