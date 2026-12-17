@@ -115,42 +115,55 @@ struct Feed {
     read_total: u64,
     /// The last replacement of queued audio applied (see [`Shared::swap`]).
     swap_seen: u64,
+    /// Frames still to drop as they arrive: the device had already played further than an
+    /// applied replacement reached (it didn't fit in the ring), and the frames after it come
+    /// later through `push`. Dropping them keeps the ring in step with `frames_out`.
+    owed: u64,
 }
 
 /// No replacement published yet.
 const NO_SWAP: u64 = u64::MAX;
+/// No replacement being written.
+const NO_FENCE: u64 = u64::MAX;
 
 impl Feed {
-    /// Drops up to `frames` frames from the ring without playing them. Never blocks or
-    /// allocates.
-    fn skip(&mut self, frames: usize) {
-        let n = frames.min(self.consumer.slots() / self.channels);
-        if n > 0
-            && let Ok(chunk) = self.consumer.read_chunk(n * self.channels)
-        {
-            chunk.commit_all();
-            self.read_total += n as u64;
+    /// Drops up to `frames` frames from the ring without playing them, never past ring
+    /// position `end`. Returns how many it dropped. Never blocks or allocates.
+    fn skip(&mut self, frames: u64, end: u64) -> u64 {
+        let n = frames.min(end.saturating_sub(self.read_total));
+        if n == 0 {
+            return 0;
+        }
+        match self.consumer.read_chunk(n as usize * self.channels) {
+            Ok(chunk) => {
+                chunk.commit_all();
+                self.read_total += n;
+                n
+            }
+            Err(_) => 0,
         }
     }
 
     /// Applies a replacement the feeder published: new audio starting at ring position
     /// `ring`, whose first frame is frame `frame` after the clock base. Drops the old audio
     /// queued before it, then the new audio for frames the device has already played, so the
-    /// next frame out is the one after the device's last. Positions are compared modulo 2^32,
-    /// which holds as long as they are less than a day of audio apart.
-    fn apply_swap(&mut self, swap: u64) {
+    /// next frame out is the one after the device's last; what of that hasn't arrived yet is
+    /// owed. Reads nothing at or past ring position `end`. Positions are compared modulo
+    /// 2^32, which holds as long as they are less than a day of audio apart.
+    fn apply_swap(&mut self, swap: u64, end: u64) {
         let (ring, frame) = ((swap >> 32) as u32, swap as u32);
         let stale = ring.wrapping_sub(self.read_total as u32) as i32;
         if stale > 0 {
-            self.skip(stale as usize);
+            self.skip(stale as u64, end);
         }
-        // The frame the ring holds next: `frame`, or later if the old audio ran out and the
-        // callback already played into the new.
+        // The frame the ring holds next: `frame`, unless the old audio wasn't all there yet.
         let next = frame.wrapping_add((self.read_total as u32).wrapping_sub(ring));
         let behind = (self.frames_out as u32).wrapping_sub(next) as i32;
-        if behind > 0 {
-            self.skip(behind as usize);
-        }
+        self.owed = if behind > 0 {
+            behind as u64 - self.skip(behind as u64, end)
+        } else {
+            0
+        };
     }
 
     /// Whether this period's timing agrees with the previous one, so the device is running
@@ -191,6 +204,10 @@ pub(crate) struct Shared {
     /// (high 32 bits) and its first frame after the clock base (low 32 bits), or [`NO_SWAP`].
     /// Published after the new audio is in the ring; the callback applies it without a lock.
     swap: AtomicU64,
+    /// The ring position where the latest replacement starts, or [`NO_FENCE`]. Set before its
+    /// samples go in: until the callback sees the replacement's marker in `swap`, it never
+    /// reads at or past this position, so it can't play new audio as if it were old.
+    fence: AtomicU64,
     status: AtomicU8,
 }
 
@@ -228,15 +245,45 @@ impl Shared {
             out.fill(T::EQUILIBRIUM);
             return;
         }
-        let swap = self.swap.load(Ordering::Acquire);
+        // A consistent view: the latest replacement marker, what the ring holds, and the fence
+        // of a replacement still being written. Read in this order with no new marker in
+        // between, samples of a replacement are only ever seen together with its fence, and
+        // the fence with every marker published before it.
+        let mut view = None;
+        for _ in 0..4 {
+            let swap = self.swap.load(Ordering::Acquire);
+            let held = (feed.consumer.slots() / feed.channels) as u64;
+            let fence = self.fence.load(Ordering::Acquire);
+            if self.swap.load(Ordering::Acquire) == swap {
+                view = Some((swap, held, fence));
+                break;
+            }
+        }
+        // Replacements published faster than this period could look (never in practice):
+        // silent rather than a guess.
+        let Some((swap, held, fence)) = view else {
+            self.contended.fetch_add(1, Ordering::Relaxed);
+            out.fill(T::EQUILIBRIUM);
+            return;
+        };
+        // The audio this period may use ends where the ring's does, or where a replacement
+        // whose marker isn't out yet starts.
+        let mut end = feed.read_total + held;
+        if fence != NO_FENCE && (swap == NO_SWAP || (swap >> 32) as u32 != fence as u32) {
+            end = end.min(fence);
+        }
         if swap != feed.swap_seen {
             feed.swap_seen = swap;
-            feed.apply_swap(swap);
+            feed.apply_swap(swap, end);
+        }
+        if feed.owed > 0 {
+            let owed = feed.owed;
+            feed.owed -= feed.skip(owed, end);
         }
 
         let channels = feed.channels;
         let frames = out.len() / channels;
-        let real = frames.min(feed.consumer.slots() / channels);
+        let real = frames.min(end.saturating_sub(feed.read_total) as usize);
         if real > 0
             && let Ok(chunk) = feed.consumer.read_chunk(real * channels)
         {
@@ -389,6 +436,7 @@ impl Feeder {
                 last_origin_ns: 0,
                 read_total: 0,
                 swap_seen: NO_SWAP,
+                owed: 0,
             }),
             ending: AtomicBool::new(false),
             underrun_events: AtomicU64::new(0),
@@ -398,6 +446,7 @@ impl Feeder {
             device_xruns: AtomicU64::new(0),
             contended: AtomicU64::new(0),
             swap: AtomicU64::new(NO_SWAP),
+            fence: AtomicU64::new(NO_FENCE),
             status: AtomicU8::new(OutputStatus::Ok.to_u8()),
         });
         Feeder {
@@ -516,8 +565,11 @@ impl Feeder {
             chunk.commit_all();
             feed.read_total += (stale / usize::from(self.format.channels)) as u64;
         }
-        // A replacement not applied yet referred to the old base; it is gone with it.
+        // A replacement not applied yet referred to the old base; it is gone with it. This
+        // thread wrote every replacement, so the marker read here is the latest, and its
+        // fence no longer holds the callback back.
         feed.swap_seen = shared.swap.load(Ordering::Acquire);
+        feed.owed = 0;
         feed.frames_out = 0;
         feed.pad_run = 0;
         shared.ending.store(false, Ordering::Relaxed);
@@ -538,14 +590,31 @@ impl Feeder {
     ///
     /// The new audio goes into the ring after the old, then one atomic marker says where it
     /// starts; the callback drops the old audio, and the new audio for frames it has already
-    /// played, when it next runs. `start` must be at or before the device's read position (the
-    /// clock's time is). Returns how many frames of `samples` were taken: fewer when the ring
-    /// is full, in which case push the rest later from `start + taken`.
+    /// played, when it next runs. Until then it plays only old audio (a fence set before the
+    /// new samples keeps it out of them), so nothing plays twice even if the old audio runs
+    /// out meanwhile. `start` must be at or before the device's read position (the clock's
+    /// time is). Returns how many frames of `samples` were taken: fewer when the ring is full,
+    /// in which case push the rest later from `start + taken`; frames the device had already
+    /// played past the taken ones are dropped as they arrive.
     pub(crate) fn replace_queued(
         &mut self,
         start: Time,
         samples: &[f32],
     ) -> Result<usize, AudioError> {
+        let staged = self.stage_replacement(start, samples)?;
+        if let Some((marker, _)) = staged {
+            self.publish_replacement(marker);
+        }
+        Ok(staged.map_or(0, |(_, n)| n))
+    }
+
+    /// The first half of [`Feeder::replace_queued`]: the fence, then the new samples. Returns
+    /// the marker to publish and the frames taken, or `None` if nothing fit.
+    fn stage_replacement(
+        &mut self,
+        start: Time,
+        samples: &[f32],
+    ) -> Result<Option<(u64, usize)>, AudioError> {
         let channels = self.channels();
         if !samples.len().is_multiple_of(channels) {
             return Err(AudioError::PartialFrame {
@@ -555,19 +624,23 @@ impl Feeder {
         }
         let n = (samples.len() / channels).min(self.space_frames());
         if n == 0 {
-            return Ok(0);
+            return Ok(None);
         }
         let at = self.frame_index(start);
         let ring = self.written_total;
+        // Before the samples: a callback that can see them can see this too.
+        self.shared.fence.store(ring, Ordering::Release);
         let (written, _) = self.producer.push_partial_slice(&samples[..n * channels]);
         debug_assert_eq!(written.len(), n * channels);
         self.written_total += n as u64;
         self.next_frame = at + n as i64;
         self.shared.ending.store(false, Ordering::Relaxed);
-        // Only now: the callback must never drop the old audio before the new is there.
-        let swap = ((ring as u32 as u64) << 32) | (at as u32 as u64);
-        self.shared.swap.store(swap, Ordering::Release);
-        Ok(n)
+        Ok(Some((((ring as u32 as u64) << 32) | (at as u32 as u64), n)))
+    }
+
+    /// The second half: only now may the callback drop the old audio, the new being there.
+    fn publish_replacement(&self, marker: u64) {
+        self.shared.swap.store(marker, Ordering::Release);
     }
 
     /// Lets the callback consume audio (or not) and starts or freezes the clock. The device
@@ -902,6 +975,143 @@ mod tests {
         assert_eq!(rig.push(Time::from_secs_int(5), 480, 0.5), 480);
         let out = rig.period(40 * MS, PERIOD, 20 * MS);
         assert!(out.iter().all(|&s| s == 0.5));
+    }
+
+    /// Interleaved stereo samples for frames `first..first + n`, each holding its frame number.
+    fn numbered(first: usize, n: usize) -> Vec<f32> {
+        (first..first + n)
+            .flat_map(|f| [f as f32, f as f32])
+            .collect()
+    }
+
+    #[test]
+    fn a_replacement_shorter_than_what_the_device_played_stays_in_step() {
+        // A 100 ms ring. The device has read 1440 frames; the ring is topped up again, so only
+        // 440 frames of the new audio fit, fewer than the 1440 the device already played.
+        let mut rig = Rig::new(4800);
+        rig.push(Time::ZERO, 4800, 0.1);
+        rig.feeder.set_playing(true);
+        for p in 0..3u64 {
+            rig.period(p * 10 * MS, PERIOD, 20 * MS);
+        }
+        rig.push(frames(4800), 1000, 0.1);
+        let new = numbered(0, 4800);
+        assert_eq!(rig.feeder.replace_queued(Time::ZERO, &new).unwrap(), 440);
+        // Old audio and all 440 new frames dropped; 1000 more are owed, so the period pads.
+        let out = rig.period(30 * MS, PERIOD, 20 * MS);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(rig.feeder.push(frames(440), &new[440 * 2..]).unwrap(), 4360);
+        // The owed frames go as they arrive: playback continues right after the device's last.
+        let out = rig.period(40 * MS, PERIOD, 20 * MS);
+        assert_eq!(out[0], 1440.0, "in step with the frames played");
+        assert!(
+            out.chunks(2)
+                .enumerate()
+                .all(|(i, s)| s == [(1440 + i) as f32; 2])
+        );
+        assert_eq!(rig.feeder.buffered_frames(), 4360 - 1000 - PERIOD);
+        assert_eq!(rig.feeder.shared.underruns(), (1, PERIOD as u64));
+        rig.now(45 * MS);
+        rig.now(75 * MS);
+    }
+
+    #[test]
+    fn the_callback_never_plays_a_replacement_before_its_marker() {
+        let mut rig = Rig::new(RATE as usize);
+        rig.push(Time::ZERO, 960, 0.25);
+        rig.feeder.set_playing(true);
+        rig.period(0, PERIOD, 20 * MS);
+        // The new audio is in the ring, its marker not published yet.
+        let (marker, taken) = rig
+            .feeder
+            .stage_replacement(frames(240), &numbered(240, 2000))
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken, 2000);
+        let out = rig.period(10 * MS, PERIOD, 20 * MS);
+        assert!(out.iter().all(|&s| s == 0.25), "the old audio plays out");
+        // Out of old audio: silence, not the new audio from frame 240 (a repeat).
+        let out = rig.period(20 * MS, PERIOD, 20 * MS);
+        assert!(out.iter().all(|&s| s == 0.0), "{:?}", &out[..4]);
+        rig.feeder.publish_replacement(marker);
+        let out = rig.period(30 * MS, PERIOD, 20 * MS);
+        assert_eq!(out[0], 960.0, "the frame after the device's last");
+    }
+
+    #[test]
+    fn replacements_racing_the_callback_keep_every_frame_in_order() {
+        // Real threads: a fake device renders periods of random length as fast as it can
+        // while this thread replaces the queued audio again and again from just behind the
+        // device's position and tops the ring up. Every sample holds its frame number (plus
+        // one; zero is padding), so the device checks that each frame it plays is exactly the
+        // one after the last, across every seam, whatever the interleaving.
+        const RING: usize = 4096;
+        const WRAP: u64 = 1 << 22; // frame numbers stay exact in f32
+        let value = |f: u64| ((f % WRAP) + 1) as f32;
+        let clock = Arc::new(ClockCore::new(Time::ZERO, 1));
+        let mut feeder = Feeder::new(FORMAT, RING, clock, Time::ZERO);
+        feeder.set_playing(true);
+        let shared = feeder.shared().clone();
+        let played = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let device = {
+            let (played, stop) = (played.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+                let mut out = vec![0.0f32; 2 * 512];
+                let (mut next, mut padded) = (0u64, 0u64);
+                while !stop.load(Ordering::Acquire) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let out = &mut out[..2 * (32 + (seed % 480) as usize)];
+                    shared.render(out, MS);
+                    for f in out.as_chunks::<2>().0 {
+                        if f[0] == 0.0 {
+                            padded += 1;
+                            continue;
+                        }
+                        assert_eq!(*f, [value(next); 2], "after frame {next}");
+                        next += 1;
+                    }
+                    played.store(next, Ordering::Release);
+                }
+                (next, padded)
+            })
+        };
+        let fill = |buf: &mut Vec<f32>, first: u64, n: u64| {
+            buf.clear();
+            buf.extend((first..first + n).flat_map(|f| [value(f); 2]));
+        };
+        let (mut next, mut replaced, mut seed) = (0u64, 0u32, 0x2545_f491_4f6c_dd1du64);
+        let mut buf = Vec::new();
+        let started = std::time::Instant::now();
+        while replaced < 3000 && started.elapsed() < std::time::Duration::from_secs(10) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if seed % 3 != 0 {
+                fill(&mut buf, next, feeder.space_frames() as u64);
+                next += feeder.push(frames(next as i64), &buf).unwrap() as u64;
+            }
+            // From up to 30 ms behind what the device has played (the clock lags the device),
+            // a replacement of up to two rings: often more than fits.
+            let at = played.load(Ordering::Acquire).saturating_sub(seed % 1440);
+            fill(&mut buf, at, 1 + (seed >> 16) % (2 * RING as u64));
+            let taken = feeder.replace_queued(frames(at as i64), &buf).unwrap() as u64;
+            if taken > 0 {
+                next = at + taken;
+                replaced += 1;
+            }
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        let (played, padded) = device.join().unwrap();
+        assert!(replaced >= 100, "only {replaced} replacements");
+        assert!(
+            played > 20 * RING as u64,
+            "played {played} frames, {padded} padded"
+        );
     }
 
     #[test]
