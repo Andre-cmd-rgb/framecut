@@ -15,7 +15,7 @@ use fc_media::{
     AudioFormat, AudioSession, AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange,
     ColorTags, CpuPlanes, DecodePath, DecodePreferences, FrameData, MatrixCoefficients, MediaError,
     MediaProvider, PixelLayout, ProviderRegistry, Rect, SourceDescription, StreamDescription,
-    StreamKind, TransferCharacteristic, VideoFrame, VideoSession, VideoSessionInfo,
+    StreamKind, StreamTimes, TransferCharacteristic, VideoFrame, VideoSession, VideoSessionInfo,
     VideoStreamInfo,
 };
 use fc_power::{MachineInfo, PowerObservation, PowerProfile, PowerSource, UserOverride, decide};
@@ -245,6 +245,7 @@ fn layout() -> PixelLayout {
 pub struct Counters {
     pub probes: AtomicUsize,
     pub opens: AtomicUsize,
+    pub stream_times: AtomicUsize,
 }
 
 impl Counters {
@@ -255,16 +256,33 @@ impl Counters {
     pub fn opens(&self) -> usize {
         self.opens.load(Ordering::SeqCst)
     }
+
+    pub fn stream_times(&self) -> usize {
+        self.stream_times.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct FakeProvider {
     pub counters: Arc<Counters>,
+    pub supports_stream_times: bool,
 }
 
-/// A registry holding one fake provider, and its counters.
+/// A registry holding one fake provider (without `stream_times`), and its counters.
 pub fn fake_registry() -> (ProviderRegistry, Arc<Counters>) {
     let provider = FakeProvider::default();
+    let counters = Arc::clone(&provider.counters);
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider));
+    (registry, counters)
+}
+
+/// A registry holding one fake provider that implements `stream_times`, and its counters.
+pub fn fake_registry_with_stream_times() -> (ProviderRegistry, Arc<Counters>) {
+    let provider = FakeProvider {
+        counters: Arc::new(Counters::default()),
+        supports_stream_times: true,
+    };
     let counters = Arc::clone(&provider.counters);
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(provider));
@@ -343,6 +361,33 @@ impl MediaProvider for FakeProvider {
         _: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
         Err(MediaError::Unsupported("fake audio".into()))
+    }
+
+    fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        if !self.supports_stream_times {
+            return Err(MediaError::Unsupported(
+                "fake does not read packet times".into(),
+            ));
+        }
+        self.counters.stream_times.fetch_add(1, Ordering::SeqCst);
+        let file = read(path)?;
+        let _ = file
+            .description
+            .video()
+            .filter(|(s, _)| s.index == stream)
+            .ok_or(MediaError::NoSuchStream {
+                file: path.into(),
+                index: stream,
+            })?;
+        let first = *file.frames.first().ok_or_else(|| {
+            MediaError::Unsupported(format!("{} has no video frames", path.display()))
+        })?;
+        let last = *file.frames.last().unwrap_or(&first);
+        Ok(StreamTimes {
+            first,
+            last,
+            last_duration: None,
+        })
     }
 }
 

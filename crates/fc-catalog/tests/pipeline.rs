@@ -739,3 +739,84 @@ fn spans_reach_the_last_frame_when_the_duration_is_unknown() {
     let span = entry.original.frame_span.unwrap();
     assert_eq!(span.last, fc_core::FrameRate::FPS_24.time_of_frame(47));
 }
+
+#[test]
+fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
+    let (folder, cache) = (TempDir::new("pkt-battery"), TempDir::new("cache"));
+    card(&folder);
+    let (registry, counters) = common::fake_registry_with_stream_times();
+    let profiles = Arc::new(ProfileRegistry::with_builtins());
+    let importer = Importer::new(
+        registry,
+        Arc::clone(&profiles),
+        ProbeCache::new(cache.path()),
+    );
+
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (events, summary) = import(&importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    assert_eq!(summary.verified, 1, "{summary:?}");
+    assert_eq!(summary.not_usable, 1);
+    assert_eq!(summary.deferred, 0);
+    assert_eq!(counters.opens(), 0, "no video decoding needed");
+    assert_eq!(
+        counters.stream_times(),
+        2,
+        "original and proxy of the one metadata-matching clip"
+    );
+    // The clip arrived already verified on its Clip event, without waiting for a Verified event.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            ImportEvent::Clip { clip, .. }
+                if clip.path().ends_with("A001_06101310_C053.mov")
+                    && clip.proxy.as_ref().is_some_and(|p| p.usable_for_preview())
+        )),
+        "{events:?}"
+    );
+    let c053 = catalog
+        .get(by_name(&catalog, "A001_06101310_C053.mov"))
+        .unwrap();
+    assert_eq!(c053.preview_source().role, SourceRole::Proxy);
+
+    // Warm import reads cached spans without calling stream_times or decoding.
+    let (registry2, counters2) = common::fake_registry_with_stream_times();
+    let importer2 = Importer::new(
+        registry2,
+        Arc::clone(&profiles),
+        ProbeCache::new(cache.path()),
+    );
+    let (_, warm) = import(
+        &importer2,
+        &folder,
+        &on_battery(),
+        &mut Catalog::new(),
+        &mut IdAllocator::new(),
+    );
+    assert_eq!(warm.verified, 1);
+    assert_eq!(counters2.stream_times(), 0);
+    assert_eq!(counters2.opens(), 0);
+
+    // OnDemand policy still skips even packet-timestamp verification during import.
+    let cache2 = TempDir::new("cache-ondemand");
+    let (registry3, counters3) = common::fake_registry_with_stream_times();
+    let importer3 = Importer::new(registry3, profiles, ProbeCache::new(cache2.path()));
+    let job = importer3.import_folder(
+        folder.path(),
+        &plugged_in(),
+        ImportOptions {
+            verify: VerifyPolicy::OnDemand,
+            ..ImportOptions::default()
+        },
+    );
+    let mut cat3 = Catalog::new();
+    let mut ids3 = IdAllocator::new();
+    for e in job.wait() {
+        cat3.apply(&e, &mut ids3);
+    }
+    assert_eq!(counters3.stream_times(), 0);
+    assert_eq!(counters3.opens(), 0);
+    assert_eq!(
+        cat3.needs_verification(),
+        vec![by_name(&cat3, "A001_06101310_C053.mov")]
+    );
+}

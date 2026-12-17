@@ -5,9 +5,12 @@
 //! 1. [`check_metadata`] compares the probes: frame count, duration (within one frame),
 //!    nominal rate, stream start, rotation, displayed picture shape (pixel aspect ratio
 //!    applied) and color tags. Instant.
-//! 2. [`check_timestamps`] compares the decoded presentation times of the first and last
-//!    frames ([`decode_frame_span`]). That costs one frame plus the last group of pictures per
-//!    file, so it runs as background work or on demand, and its result is cached.
+//! 2. [`check_timestamps`] compares the presentation times of the first and last pictures.
+//!    When a provider supports [`fc_media::MediaProvider::stream_times`] ([`packet_frame_span`]),
+//!    those come directly from packet timestamps without decoding, which is cheap enough to run
+//!    eagerly during import in every power profile. Providers without it fall back to
+//!    [`decode_frame_span`], which decodes the first frame and the last group of pictures and
+//!    stays deferred on battery; results are cached in both cases.
 //!
 //! A pairing is usable for preview only when both stages pass. Then original and proxy times
 //! are the same ([`TimeMapping::IDENTITY`]).
@@ -357,6 +360,40 @@ pub fn check_timestamps(original: FrameSpan, proxy: FrameSpan) -> Vec<PairingIss
         });
     }
     issues
+}
+
+/// Reads the first and last presentation times of a video stream from packet timestamps,
+/// without decoding. Returns [`MediaError::Unsupported`] when no registered provider supports
+/// [`fc_media::MediaProvider::stream_times`].
+pub fn packet_frame_span(
+    registry: &ProviderRegistry,
+    path: &Path,
+    stream: u32,
+) -> Result<FrameSpan, MediaError> {
+    let times = registry.stream_times(path, stream)?;
+    Ok(FrameSpan {
+        first: times.first,
+        last: times.last,
+    })
+}
+
+/// First and last presentation times of a video stream: reads packet timestamps via
+/// [`packet_frame_span`] when a provider supports them, and falls back to
+/// [`decode_frame_span`] only when no provider supports packet-time scanning.
+pub fn read_frame_span(
+    registry: &ProviderRegistry,
+    path: &Path,
+    stream: u32,
+    end_hint: Option<Time>,
+    prefs: &DecodePreferences,
+) -> Result<FrameSpan, MediaError> {
+    match packet_frame_span(registry, path, stream) {
+        Ok(span) => Ok(span),
+        Err(MediaError::Unsupported(_)) => {
+            decode_frame_span(registry, path, stream, end_hint, prefs)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Decodes the first frame, then seeks past the end so the session returns the last frame.

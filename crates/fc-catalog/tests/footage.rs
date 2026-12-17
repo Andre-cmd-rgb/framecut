@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use common::{TempDir, plugged_in};
+use common::{TempDir, on_battery, plugged_in};
 use fc_catalog::thumbnail::render_thumbnail;
 use fc_catalog::{
     CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
@@ -259,6 +259,22 @@ fn imports_the_test_set() {
         assert_eq!(a.proxy, b.proxy);
         assert_eq!(a.recorded, b.recorded);
         assert_eq!(a.profile, b.profile);
+    }
+
+    // Battery import with FFmpeg still verifies all 9 proxies eagerly via packet timestamps.
+    let bat_cache = TempDir::new("footage-import-battery");
+    let bat = import(&importer(bat_cache.path()), &folder, &on_battery());
+    let bs = &bat.summary;
+    eprintln!(
+        "battery cold import: first clip after {:?}, all {} clips verified after {:?}",
+        bat.first_clip, bs.clips, bs.elapsed
+    );
+    assert_eq!(
+        (bs.clips, bs.proxies, bs.verified, bs.deferred),
+        (9, 9, 9, 0)
+    );
+    for e in bat.catalog.entries() {
+        assert_eq!(e.preview_source().role, SourceRole::Proxy);
     }
 }
 

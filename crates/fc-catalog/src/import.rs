@@ -6,11 +6,14 @@
 //! The job does its work on a few short-lived threads and then stops; nothing polls.
 //!
 //! Power: probing a folder the user dropped runs with the profile's `background_threads`
-//! workers. Decoding timestamps for proxy verification is background decode work: it runs
-//! during import only when the profile allows offscreen work
-//! (`background.thumbnails_offscreen`, true when plugged in); otherwise it is left for
-//! [`Importer::verify_pairing`] when a clip is opened. Results already in the cache are
-//! used in every profile, since they cost nothing.
+//! workers. When a provider supports packet-timestamp scanning
+//! ([`fc_media::MediaProvider::stream_times`]), proxy verification needs no decoding and runs
+//! eagerly right after probing in every power profile so preview uses the verified camera proxy
+//! immediately instead of falling back to software-decoding the original. Providers without
+//! `stream_times` fall back to decoding timestamps in a lower-priority lane only when the
+//! profile allows offscreen work (`background.thumbnails_offscreen`, true when plugged in); on
+//! battery they are left for [`Importer::verify_pairing`] when a clip is opened. Results
+//! already in the cache are used in every profile, since they cost nothing.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,7 +34,8 @@ use crate::discover::{self, DiscoveryHints, Found, WalkItem};
 use crate::error::CatalogError;
 use crate::file::{FileStamp, SourceFile, absolute, file_name_of, head_hash};
 use crate::pairing::{
-    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, decode_frame_span,
+    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, packet_frame_span,
+    read_frame_span,
 };
 use crate::pool::{WorkPool, panic_message};
 use crate::suggest::{ProfileSuggestion, suggest_profile};
@@ -137,7 +141,7 @@ pub struct ImportSummary {
     pub probed: usize,
     /// Files whose probe came from the cache.
     pub cache_hits: usize,
-    /// Timestamp spans decoded (each costs one frame plus one group of pictures).
+    /// Timestamp spans measured (from packet timestamps when supported, else decoded).
     pub decoded_spans: usize,
     pub skipped: usize,
     pub ignored: usize,
@@ -242,22 +246,39 @@ impl Importer {
         Ok((file, stats.probed == 0))
     }
 
-    fn probe_file_counted(
+    fn store_source_file(&self, file: &SourceFile) {
+        if self.cache.dir().is_none() {
+            return;
+        }
+        let record = ProbeRecord {
+            format: PROBE_CACHE_FORMAT,
+            key: self.key(file.path().to_path_buf(), file.stamp),
+            description: file.description.clone(),
+            head_hash: file.head_hash.clone(),
+            frame_span: file.frame_span,
+        };
+        let _ = self.cache.store(&record);
+    }
+
+    /// Probes one file through the cache without flushing a new/updated record to disk yet.
+    /// Returns `(file, dirty)` where `dirty` indicates the record should be written to cache.
+    fn probe_file_staged(
         &self,
         path: &Path,
         hash_head: bool,
         stats: &mut ProbeStats,
-    ) -> Result<SourceFile, CatalogError> {
+    ) -> Result<(SourceFile, bool), CatalogError> {
         let path = absolute(path);
         let stamp = FileStamp::read(&path).map_err(|e| CatalogError::io(&path, e))?;
         let key = self.key(path, stamp);
         if let Some(mut record) = self.cache.load(&key) {
+            let mut dirty = false;
             if hash_head && record.head_hash.is_none() {
                 record.head_hash = head_hash(&key.path).ok();
-                let _ = self.cache.store(&record);
+                dirty = true;
             }
             stats.cache_hits += 1;
-            return Ok(record.source_file());
+            return Ok((record.source_file(), dirty));
         }
         stats.probed += 1;
         let description = self.registry.probe(&key.path)?;
@@ -273,8 +294,35 @@ impl Importer {
             head_hash: head,
             frame_span: None,
         };
-        let _ = self.cache.store(&record);
-        Ok(record.source_file())
+        Ok((record.source_file(), true))
+    }
+
+    fn probe_file_counted(
+        &self,
+        path: &Path,
+        hash_head: bool,
+        stats: &mut ProbeStats,
+    ) -> Result<SourceFile, CatalogError> {
+        let (file, dirty) = self.probe_file_staged(path, hash_head, stats)?;
+        if dirty {
+            self.store_source_file(&file);
+        }
+        Ok(file)
+    }
+
+    /// Reads `file.frame_span` from packet timestamps (no decoding) when not already set.
+    /// Returns `Ok(true)` if freshly read, `Ok(false)` if already known, or
+    /// `Err(MediaError::Unsupported(_))` when no provider supports packet-time scanning.
+    fn try_packet_frame_span(&self, file: &mut SourceFile) -> Result<bool, MediaError> {
+        if file.frame_span.is_some() {
+            return Ok(false);
+        }
+        let (stream, _) = file.video().ok_or_else(|| {
+            MediaError::Unsupported(format!("{} has no video", file.path().display()))
+        })?;
+        let span = packet_frame_span(&self.registry, file.path(), stream.index)?;
+        file.frame_span = Some(span);
+        Ok(true)
     }
 
     /// Builds the catalog data for one original and its proxy (if any), synchronously. Runs the
@@ -284,29 +332,82 @@ impl Importer {
         original: &Path,
         proxy: Option<&Path>,
     ) -> Result<ImportedClip, CatalogError> {
-        self.import_clip_counted(original, proxy, &mut ProbeStats::default())
+        self.import_clip_counted(original, proxy, false, &mut ProbeStats::default(), &mut 0)
     }
 
     fn import_clip_counted(
         &self,
         original: &Path,
         proxy: Option<&Path>,
+        eager_packet_verify: bool,
         stats: &mut ProbeStats,
+        spans_measured: &mut usize,
     ) -> Result<ImportedClip, CatalogError> {
-        let file = self.probe_file_counted(original, true, stats)?;
-        let desc = &file.description;
-        if desc.video().is_none() && desc.audio().is_none() {
+        let (mut file, mut orig_dirty) = self.probe_file_staged(original, true, stats)?;
+        if file.description.video().is_none() && file.description.audio().is_none() {
+            if orig_dirty {
+                self.store_source_file(&file);
+            }
             return Err(CatalogError::NotMedia(file.path().to_path_buf()));
         }
-        let proxy = match proxy {
-            Some(p) if desc.video().is_some() => {
-                Some(match self.probe_file_counted(p, false, stats) {
-                    Ok(pf) => ProxyPairing::new(&file, pf.path().to_path_buf(), pf),
+        let mut proxy_dirty = false;
+        let mut proxy = match proxy {
+            Some(p) if file.description.video().is_some() => {
+                Some(match self.probe_file_staged(p, false, stats) {
+                    Ok((pf, dirty)) => {
+                        proxy_dirty = dirty;
+                        ProxyPairing::new(&file, pf.path().to_path_buf(), pf)
+                    }
                     Err(e) => ProxyPairing::unreadable(absolute(p), e.to_string()),
                 })
             }
             _ => None,
         };
+        if eager_packet_verify
+            && let Some(pairing) = proxy.as_mut()
+            && pairing.needs_verification()
+            && let Some(pf) = pairing.file.as_mut()
+        {
+            // Check the proxy first (cheaper); if no provider supports packet-time scanning,
+            // leave the pairing unverified so the decode fallback follows the power profile.
+            match self.try_packet_frame_span(pf) {
+                Ok(fresh_p) => {
+                    if fresh_p {
+                        proxy_dirty = true;
+                        *spans_measured += 1;
+                    }
+                    match self.try_packet_frame_span(&mut file) {
+                        Ok(fresh_o) => {
+                            if fresh_o {
+                                orig_dirty = true;
+                                *spans_measured += 1;
+                            }
+                            if let (Some(a), Some(b)) = (file.frame_span, pf.frame_span) {
+                                pairing.issues = check_timestamps(a, b);
+                                pairing.timestamps_verified = pairing.issues.is_empty();
+                            }
+                        }
+                        Err(MediaError::Unsupported(_)) => {}
+                        Err(e) => pairing.issues.push(PairingIssue::Unreadable {
+                            side: Side::Original,
+                            message: e.to_string(),
+                        }),
+                    }
+                }
+                Err(MediaError::Unsupported(_)) => {}
+                Err(e) => pairing.issues.push(PairingIssue::Unreadable {
+                    side: Side::Proxy,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        if orig_dirty {
+            self.store_source_file(&file);
+        }
+        if proxy_dirty && let Some(pf) = proxy.as_ref().and_then(|p| p.file.as_ref()) {
+            self.store_source_file(pf);
+        }
+        let desc = &file.description;
         let mut tags: BTreeMap<String, String> = desc
             .video()
             .map(|(s, _)| s.tags.clone())
@@ -323,8 +424,9 @@ impl Importer {
         })
     }
 
-    /// The decoded first and last frame times of a file, from the cache or by decoding (and
-    /// then caching). Returns whether it had to decode.
+    /// The first and last presentation times of a file, from the cache, from packet timestamps
+    /// when a provider supports them, or by decoding as a fallback (and then caching). Returns
+    /// whether it had to measure the span.
     pub fn frame_span(
         &self,
         file: &mut SourceFile,
@@ -342,13 +444,9 @@ impl Importer {
             .duration
             .or(file.description.duration)
             .map(|d| stream.start.unwrap_or_default().max(fc_core::Time::ZERO) + d);
-        let span = decode_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
+        let span = read_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
         file.frame_span = Some(span);
-        let key = self.key(file.path().to_path_buf(), file.stamp);
-        if let Some(mut record) = self.cache.load(&key) {
-            record.frame_span = Some(span);
-            let _ = self.cache.store(&record);
-        }
+        self.store_source_file(file);
         Ok((span, true))
     }
 
@@ -586,13 +684,20 @@ impl Shared {
 
     fn probe(&self, pool: &WorkPool<ImportTask>, found: Found) {
         let mut stats = ProbeStats::default();
-        let result =
-            self.importer
-                .import_clip_counted(&found.original, found.proxy.as_deref(), &mut stats);
+        let mut spans_measured = 0usize;
+        let eager_packet_verify = self.options.verify != VerifyPolicy::OnDemand;
+        let result = self.importer.import_clip_counted(
+            &found.original,
+            found.proxy.as_deref(),
+            eager_packet_verify,
+            &mut stats,
+            &mut spans_measured,
+        );
         {
             let mut s = self.summary();
             s.probed += stats.probed;
             s.cache_hits += stats.cache_hits;
+            s.decoded_spans += spans_measured;
         }
         match result {
             Ok(clip) => {
