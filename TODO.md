@@ -99,15 +99,18 @@ _Last updated: 2026-12-17._
 - [x] Transitions in the model: cross-dissolve, dip to black/white, handle limits
 - [x] Generator clips (titles, solid color), opacity, audio gain and fades in the model
 - [x] Transitions model review: exact handles at fractional rates and speeds, no flash frames, −3 dB crossfades, 20k damaged files without a panic; `composite_into`/`audio_parts_into` reuse the caller's list
-- [ ] 🔍 Stale transitions dropped on load and reported (`Project::dropped_transitions()`)
-- [ ] 🔍 Roll edit (`Edit::Roll`) keeps the transition on the cut
-- [ ] 🔍 Every dip reaches pure color at the frame nearest its midpoint
+- [x] Stale transitions dropped on load and reported (`Project::dropped_transitions()`), fuzzed
+- [ ] Show `dropped_transitions()` in the app and clear it after a save
+- [x] Roll edit (`Edit::Roll`) keeps the transition on the cut; source frames identical across the cut at fractional rates and speeds
+- [x] Every dip reaches pure color at the frame nearest its midpoint (`TransitionLayer::weights()` is the only entry point)
+- [ ] Playback must cope with a loaded transition whose tail reads past the end of shorter media (kept loadable by design)
 - [ ] Locked linked track refuses the whole transition edit with `with_linked`: fine by design, explain it in the UI
 - [x] Title rendering (`fc-titles`): Inter font, lower thirds, place-and-date, safe areas, fades
 - [x] Titles review: right-to-left and mixed-script lines, Unicode line breaking (CJK, URLs, soft hyphens), hostile specs bounded, per-line buffers (4K lower third ~6 ms)
-- [ ] 🔍 Fallback fonts: Noto Sans Arabic + Tifinagh bundled (+201 KB), per-script fallback, licenses packaged
+- [x] Fallback fonts: Noto Sans Arabic + Tifinagh bundled (+201 KB), per-script fallback, licenses packaged; 4K lower third still ~5 ms
+- [ ] Arabic-ending lines in tracked styles can wrap one tracking width late (title shrinks slightly instead)
 - [ ] More fallback scripts: Hebrew, CJK (large: load on demand), emoji; a heavier Arabic weight to match Inter semibold
-- [ ] 🔍 Right-to-left lines mirror the template's default alignment
+- [x] Right-to-left lines mirror the template's default alignment
 - [ ] **Compositing in playback** (design done: `docs/design/compositing.md` by GPT-6.3 Astra; waves: 1a fc-render passes · 1b fc-power ceilings · 1c fc-audio lock-free mix kernel · 1d fc-bench dissolve scripts + energy gate → 2 fc-playback plan/evaluator/run cursors → 3a D3D11 `draw_plan` · 3b timeline audio → 4a switch playback · 4b switch export → 5 bench matrix): dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
   - One immutable evaluated frame plan shared by playback and export; direct path for one opaque layer; dedicated two-source dissolve
