@@ -427,17 +427,37 @@ fn verification_cost() {
     ];
     for (label, prefs) in &configs {
         let mut totals = [Duration::ZERO; 2];
+        let mut per_clip = Vec::new();
         for c in clips() {
+            let mut times = [Duration::ZERO; 3];
             for (i, role) in ["original", "proxy"].into_iter().enumerate() {
                 let path = media.join(c[role]["file"].as_str().unwrap());
                 let t = Instant::now();
                 fc_catalog::pairing::decode_frame_span(&registry, &path, 0, None, prefs).unwrap();
-                totals[i] += t.elapsed();
+                times[i] = t.elapsed();
+                totals[i] += times[i];
+                if role == "original" {
+                    // Opening and decoding the first frame alone; the rest is the last GOP.
+                    let t = Instant::now();
+                    let mut s = registry.open_video(&path, 0, prefs).unwrap();
+                    s.next_frame().unwrap();
+                    times[2] = t.elapsed();
+                }
             }
+            per_clip.push(format!(
+                "{} {:.0}/{:.0}/{:.0} ms",
+                c["id"].as_str().unwrap(),
+                times[0].as_secs_f64() * 1e3,
+                times[2].as_secs_f64() * 1e3,
+                times[1].as_secs_f64() * 1e3
+            ));
         }
         eprintln!(
-            "{label}: originals {:?}, proxies {:?} (9 clips)",
-            totals[0], totals[1]
+            "{label}: originals {:?}, proxies {:?} (9 clips)\n  per clip (original span/original \
+             first frame/proxy span): {}",
+            totals[0],
+            totals[1],
+            per_clip.join(", ")
         );
     }
 }
