@@ -72,6 +72,27 @@ pub struct VideoSessionInfo {
     pub fallback_reason: Option<String>,
 }
 
+/// Where a stream's pictures start and end, read from packet timestamps without decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamTimes {
+    /// Presentation time of the first picture shown (the earliest one of the first group of
+    /// pictures, ignoring packets the container marks to be dropped, such as frames before
+    /// an edit list's start).
+    pub first: Time,
+    /// Presentation time of the last picture shown.
+    pub last: Time,
+    /// How long the last picture is shown, when the container records it. The stream ends at
+    /// `last + last_duration`.
+    pub last_duration: Option<Time>,
+}
+
+impl StreamTimes {
+    /// End of the last picture, if its duration is known.
+    pub fn end(&self) -> Option<Time> {
+        self.last_duration.map(|d| self.last + d)
+    }
+}
+
 /// Sequential video decoding with exact seeking.
 pub trait VideoSession: Send + Debug {
     fn info(&self) -> &VideoSessionInfo;
@@ -108,6 +129,17 @@ pub trait MediaProvider: Send + Sync + Debug {
         stream: u32,
         format: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError>;
+    /// First and last presentation times of video stream `stream`, from packet timestamps
+    /// (the first group of pictures, then the last one), without decoding. Cheaper and more
+    /// exact than the container's declared duration. Providers that can't do this report
+    /// [`MediaError::Unsupported`].
+    fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        let _ = (path, stream);
+        Err(MediaError::Unsupported(format!(
+            "{} does not read packet times",
+            self.name()
+        )))
+    }
     /// This provider's encoder candidates for `video` in preference order, each verified by
     /// opening it and encoding a test picture. Providers that don't encode report none.
     fn probe_encoder(
@@ -175,6 +207,29 @@ impl ProviderRegistry {
         format: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
         self.first_ok(|p| p.open_audio(path, stream, format))
+    }
+
+    /// See [`MediaProvider::stream_times`]. Providers that don't support it are skipped.
+    pub fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        let unsupported = |e: &MediaError| matches!(e, MediaError::Unsupported(_));
+        let mut first_err: Option<MediaError> = None;
+        for p in &self.providers {
+            match p.stream_times(path, stream) {
+                Ok(t) => return Ok(t),
+                // The first error, except that a provider that tried explains more than one
+                // without the feature.
+                Err(e) => {
+                    if first_err
+                        .as_ref()
+                        .is_none_or(|old| unsupported(old) && !unsupported(&e))
+                    {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_err
+            .unwrap_or_else(|| MediaError::Unsupported("no media providers registered".into())))
     }
 
     fn first_ok<T>(
@@ -264,6 +319,67 @@ mod tests {
         assert_eq!(reg.probe(Path::new("x.mxf")).unwrap().probed_by, "b");
         let err = reg.probe(Path::new("x.avi")).unwrap_err().to_string();
         assert!(err.contains("a rejects"), "{err}");
+    }
+
+    #[derive(Debug)]
+    struct Timed;
+
+    impl MediaProvider for Timed {
+        fn name(&self) -> &'static str {
+            "timed"
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn probe(&self, _: &Path) -> Result<SourceDescription, MediaError> {
+            Err(MediaError::Unsupported("no probe".into()))
+        }
+        fn open_video(
+            &self,
+            _: &Path,
+            _: u32,
+            _: &DecodePreferences,
+        ) -> Result<Box<dyn VideoSession>, MediaError> {
+            Err(MediaError::Unsupported("no video".into()))
+        }
+        fn open_audio(
+            &self,
+            _: &Path,
+            _: u32,
+            _: AudioFormat,
+        ) -> Result<Box<dyn AudioSession>, MediaError> {
+            Err(MediaError::Unsupported("no audio".into()))
+        }
+        fn stream_times(&self, path: &Path, _: u32) -> Result<StreamTimes, MediaError> {
+            if path.exists() {
+                return Ok(StreamTimes {
+                    first: Time::ZERO,
+                    last: Time::from_secs_int(2),
+                    last_duration: Some(Time::from_secs_int(1)),
+                });
+            }
+            Err(MediaError::NotFound(path.into()))
+        }
+    }
+
+    #[test]
+    fn stream_times_skip_providers_without_the_feature() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(Arc::new(Fake {
+            name: "a",
+            accepts: "mov",
+        }));
+        let err = reg.stream_times(Path::new("x.mov"), 0).unwrap_err();
+        assert!(matches!(err, MediaError::Unsupported(_)), "{err}");
+        reg.register(Arc::new(Timed));
+        let here = std::env::current_dir().unwrap();
+        let t = reg.stream_times(&here, 0).unwrap();
+        assert_eq!(t.end(), Some(Time::from_secs_int(3)));
+        // The provider that tried explains the failure, not the one without the feature.
+        let err = reg
+            .stream_times(Path::new("missing-file.mov"), 0)
+            .unwrap_err();
+        assert!(matches!(err, MediaError::NotFound(_)), "{err}");
     }
 
     #[test]

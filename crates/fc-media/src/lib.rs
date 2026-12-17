@@ -22,7 +22,7 @@ pub use frame::{
 };
 pub use provider::{
     DecodePath, DecodePreferences, HardwarePreference, MediaProvider, ProviderRegistry,
-    VideoSession, VideoSessionInfo,
+    StreamTimes, VideoSession, VideoSessionInfo,
 };
 pub use source::{
     AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients,
