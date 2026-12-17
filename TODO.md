@@ -70,7 +70,7 @@ _Last updated: 2026-12-17._
 - [x] Folder import, clips appear as probed, probe cache, recording days
 - [x] Verified camera-proxy pairing; thumbnails; relinking
 - [x] Audio waveform summaries with a power-aware background service
-- [ ] ⏳ Near-free proxy verification and cheaper thumbnails for ~600-clip folders (Gemini 4 Neon)
+- [ ] ⏳ Near-free proxy verification (eager at import in every profile, so preview never falls back to software-decoding 4K originals) and cheaper thumbnails for ~600-clip folders (Gemini 4 Neon)
 - [ ] Proxy generation for footage without camera proxies (plugged in: background; battery: on request)
 - [ ] Prune old probe/thumbnail/waveform caches; normalize path case on Windows; import cancel handle
 
@@ -98,7 +98,11 @@ _Last updated: 2026-12-17._
 - [x] Status bar: power profile, preview quality, decode path
 - [x] App name and logo removed from the top bar; sequence name shown once
 - [x] No video drawn while minimized or covered
-- [ ] ⏳ UI polish pass with screenshots (UI agent, the only one on screen)
+- [x] UI polish: icons, compact timeline with head frames, media grid with day labels, Source/Timeline switch, grouped inspector, color sliders that show what they change, shot strip on Color, Deliver lists real presets
+- [ ] 🔍 UI polish review (on screen, via the lock)
+- [ ] Scopes on Color (luma waveform, RGB parade): needs a reduced readback or GPU histogram from the engine
+- [ ] Clip head thumbnails at each clip's in-point (needs a catalog thumbnail-at-time call)
+- [ ] Track names ("B-roll", "Music"): needs a name field and edit in fc-timeline
 - [ ] Prompt to recover autosaved copies at startup
 - [ ] Tooltips over the video are hidden by the native viewer window
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
