@@ -6,7 +6,7 @@ The coordinator keeps this file current as work lands; agents report back instea
 
 _Last updated: 2026-12-17._
 
-**Where we are:** milestones 0–2 essentially done, milestone 3 about half. Missing for a real film: dissolves, titles and layers on screen and in exports, and their UI.
+**Where we are:** milestones 0–2 essentially done, milestone 3 about half. Missing for a real film: dissolves, titles and layers on screen and in exports, and their UI. The GPT-6.3 Astra performance review (2026-12-17) is folded in below. Its order: protect export files and find the cut stalls, then GPU P010 export and live grading, then AMF texture input and present pacing.
 
 ---
 
@@ -40,8 +40,15 @@ _Last updated: 2026-12-17._
 - [ ] ⏳ "When a frame is at risk": pause background work, step preview resolution down (engine agent)
 - [ ] ⏳ No video stall when editing during playback (engine agent)
 - [ ] ⏳ Remaining 60 fps present hitches (engine agent)
+- [ ] ⏳ Cut stalls: prewarm resolves the next clip on the decode thread 1.5 s before the cut (106–119 ms gaps); move to the opener, prewarm at real clip boundaries, reuse a *compatible* idle decoder (engine agent, from the Astra review)
+- [ ] ⏳ Audio: edits swap queued audio under a lock (silence on contention); last ~17–42 ms of audio cut at the timeline end (engine agent)
 - [ ] ⏳ Windows memory/thermal pressure; energy meter for plugged-in runs (platform agent)
 - [ ] First-use hardware decoder creation still costs 20–40 ms on a new format at 60 fps
+- [ ] Present pacing: wake with a measured render lead; frame-latency waitable swap chain (`SetMaximumFrameLatency(1)`); DXGI present statistics for real displayed cadence
+- [ ] Clock handoff when the first audio clip is added, or the last removed, during playback
+- [ ] Renderer draw lock also covers parameter building and LUT work: move CPU work outside it
+- [ ] Software upload: two rotating upload textures instead of `UpdateSubresource` into an in-flight one
+- [ ] One power-policy budget for all active work (playback, export, thumbnails, waveforms); background work pauses first when playback health drops
 - [ ] 👤 Windowed bench with the real display and battery energy, unplugged: `cargo run --release -p fc-bench -- --script cuts --fps 24 --seconds 90` (then `--fps 60`)
 
 ## Milestone 2 — One graded shot
@@ -57,9 +64,15 @@ _Last updated: 2026-12-17._
 - [x] Export validated by probing before publishing; never writes over a source
 - [x] Export and FFmpeg review: resampler, packet leak, macOS EAGAIN, seeks with B-frames, audio pre-roll at cuts, never overwrite a source, quiet encoder probes, shared D3D11 lock
 - [x] Stream start/end times from packet timestamps (no decode); GPU-rejected formats remembered
-- [ ] Export thread budget: decode and encode each get the full budget (up to ~2× on battery) — decide with the power policy
-- [ ] Resampler tail not flushed at end of file (a few samples lost when the source isn't 48 kHz)
-- [ ] Faster 4K HEVC export: Y′CbCr conversion on the GPU (now 0.63× real time, target >1×)
+- [ ] ⏳ **Export can delete an unrelated `*.framecut-partial.*` file**: unique exclusive temp, publish atomically, protect all project sources (export agent)
+- [ ] ⏳ Export thread budget: decode and encode share one budget, measured 2/4/6/8 threads (export agent)
+- [ ] ⏳ Resampler tail flushed at end of file; audio packet errors reported in export (export agent)
+- [ ] ⏳ Writer spawns up to 8 threads per frame for the gain pass → persistent pool (export agent)
+- [ ] ⏳ Export timing split per stage, unique run ids in summaries, AMF tuning table (export agent)
+- [ ] Faster 4K HEVC export, step 1: Y′CbCr P010 conversion on the GPU (WGSL pass after the grade), pooled P010 readback, no CPU gain pass (−62% readback bytes; now ~0.5–0.6× real time, target >1×)
+- [ ] Faster 4K HEVC export, step 2: render into a D3D11 `hw_frames_ctx` P010 pool and hand textures to AMF directly; `MediaWriter` negotiates planar/GPU inputs
+- [ ] `GpuSurface`/`GpuDevice` raw pointers behind safe traits → unsafe contract or typed lease; verify device identity on import, fall back to CPU frames
+- [ ] Export rejects unsupported operations and missing LUTs before rendering (no silent grade fallback)
 - [ ] 👤 Export a graded clip and compare on the PC and the iPhone
 - [ ] Verify the Apple Log limited-range reading against a grey chart or Apple's LUT
 - [ ] Input profile override control in the UI
@@ -84,12 +97,21 @@ _Last updated: 2026-12-17._
 - [ ] 🔍 Titles review
 - [ ] **Compositing in playback**: dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
+  - One immutable evaluated frame plan shared by playback and export; direct path for one opaque layer; dedicated two-source dissolve
+  - Multi-entry GPU LUT cache (one entry thrashes in a dissolve between two grades)
+  - Cursors per source-time run, so a dissolve between two parts of the same file doesn't seek back and forth
+  - Mixer: per-sample gain envelopes and crossfades; speed-changed audio is skipped today
 - [ ] **App UI**: transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
 - [ ] Deliver page wired to export: presets (call `available_presets` off the UI thread, ~0.6 s first time), progress, cancel, queue on battery
 - [ ] J/L faster than 1×, reverse playback
 
 **Playback while editing**
 - [ ] Smooth playback during trims, moves, grade drags, scrubbing and J/K/L, with an editing scenario in the bench (Gemini 4 Neon, after the engine round)
+  - Live grade while playing: keep decoded pictures, apply the newest grade at present (grade edits invalidate up to 18 queued frames today)
+  - Scrubbing: latest-request-wins seek mailbox, cancel inside decode loops, PTS-indexed decoded history in the cache budget
+  - Reverse: decode a GOP forward, show it backward
+  - 24 fps footage on a 60 fps timeline: reuse unchanged presented pictures instead of re-shading
+  - Timeline UI: draw only visible clips (binary search per track), cache static lanes apart from the playhead
 
 ## App and UI
 
@@ -124,6 +146,12 @@ _Last updated: 2026-12-17._
 - [ ] ⏳ macOS and Linux power readers (platform agent; compile-checked)
 - [ ] macOS: Metal presentation + VideoToolbox import adapter
 - [ ] Linux: Vulkan presentation + VAAPI/Vulkan Video import adapter
+
+## Measurement
+
+- [ ] Bench: cold-resolution and pre-resolved variants; trace resolver, decoder preparation and lock waits
+- [ ] Energy as idle-adjusted Wh per playback minute and joules per export (the saved "battery" trace ran on AC)
+- [ ] Three runs per configuration plus a 10-minute sustained run; acceptance: 4K HEVC 24 fps export >1×, warm seek <80 ms p95, grade response <33 ms p95, A/V drift < 1 frame
 
 ## Release
 
