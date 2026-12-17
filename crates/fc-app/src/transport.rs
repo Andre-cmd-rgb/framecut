@@ -24,7 +24,7 @@ pub enum Slot {
 }
 
 /// What a transport plays.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Program {
     /// A snapshot of the sequence. Reloaded after every edit; the time is kept.
     Timeline(Sequence),
@@ -67,7 +67,12 @@ pub type Listener = Box<dyn Fn(TransportStatus) + Send + Sync>;
 
 /// Implemented by the playback engine.
 pub trait Transport {
+    /// Plays `program` from now on, keeping the time. Loading the program already loaded
+    /// changes nothing.
     fn load(&self, program: Program);
+    /// Forgets the program (no clip selected, another project opened) and pauses: the
+    /// viewer shows nothing rather than what was loaded before.
+    fn unload(&self);
     /// Starts or changes playback at `rate` (1 is real time, -2 is double speed backwards).
     fn play(&self, rate: Rational);
     fn pause(&self);
@@ -272,6 +277,9 @@ impl Transport for StubTransport {
     fn load(&self, program: Program) {
         let changed = {
             let mut s = self.state.borrow_mut();
+            if s.rate_grid == program.frame_rate() && s.duration == program.duration() {
+                return;
+            }
             s.rate_grid = program.frame_rate();
             s.duration = program.duration();
             let clamped = s.time.min(s.last_frame_start()).max(Time::ZERO);
@@ -285,6 +293,12 @@ impl Transport for StubTransport {
         if changed {
             StubTransport::emit(&self.state);
         }
+    }
+
+    fn unload(&self) {
+        self.pause();
+        self.state.borrow_mut().duration = Time::ZERO;
+        self.seek(Time::ZERO);
     }
 
     fn play(&self, rate: Rational) {

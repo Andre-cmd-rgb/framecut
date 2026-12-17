@@ -613,20 +613,22 @@ impl Workspace {
     }
 
     fn reload_source_program(&mut self) {
-        let rate = self.rate();
-        let program = self.selected_item().map(|m| Program::Source {
+        let Some(m) = self.selected_item() else {
+            // Nothing selected (an empty project): show nothing, not the last clip.
+            self.source_transport.unload();
+            return;
+        };
+        let program = Program::Source {
             media: m.id,
-            frame_rate: rate,
+            frame_rate: self.rate(),
             duration: m.duration.unwrap_or_default(),
             has_audio: self
                 .library
                 .catalog
                 .get(m.id)
                 .is_some_and(|e| e.original.description.audio().is_some()),
-        });
-        if let Some(p) = program {
-            self.source_transport.load(p);
-        }
+        };
+        self.source_transport.load(program);
     }
 
     /// Puts the program the viewer shows into the engine.
@@ -1478,10 +1480,13 @@ impl Workspace {
         self.autosave_task = None;
         self.timeline_marks = Marks::default();
         self.selected_media = self.media.first().map(|m| m.id);
+        self.viewer_mode = ViewerMode::Timeline;
         self.tl.fitted = false;
         self.tl.scale = TimeScale::new(self.rate());
         self.playhead = Time::ZERO;
         self.source_time = Time::ZERO;
+        // Media ids restart in every project: the new (empty) catalog goes to the engine
+        // before the new programs, so no id ever resolves to the old project's files.
         self.refresh_resolver(None);
         self.reload_timeline_program();
         self.reload_source_program();

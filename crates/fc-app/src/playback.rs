@@ -199,29 +199,25 @@ struct Routing {
     next_id: u64,
 }
 
-/// Delivers an engine position to the active program's listeners.
+/// Delivers an engine position to the active program's listeners. Runs on the present thread
+/// for every presented frame, so it allocates nothing: listeners only queue the status for
+/// the UI and never touch the routing, so they are called under its lock.
 fn route(routing: &Mutex<Routing>, time: Time, state: PlaybackState) {
-    let (listeners, status) = {
-        let mut r = lock(routing);
-        let Some(slot) = r.active else { return };
-        if let Some(expected) = r.expect {
-            if state != PlaybackState::Playing && time != expected {
-                return;
-            }
-            r.expect = None;
+    let mut r = lock(routing);
+    let Some(slot) = r.active else { return };
+    if let Some(expected) = r.expect {
+        if state != PlaybackState::Playing && time != expected {
+            return;
         }
-        let rate = if state == PlaybackState::Playing {
-            Rational::ONE
-        } else {
-            Rational::ZERO
-        };
-        let listeners: Vec<_> = r.listeners[slot as usize]
-            .iter()
-            .map(|(_, l)| Arc::clone(l))
-            .collect();
-        (listeners, TransportStatus { time, rate })
+        r.expect = None;
+    }
+    let rate = if state == PlaybackState::Playing {
+        Rational::ONE
+    } else {
+        Rational::ZERO
     };
-    for l in listeners {
+    let status = TransportStatus { time, rate };
+    for (_, l) in &r.listeners[slot as usize] {
         l(status);
     }
 }
@@ -383,6 +379,14 @@ impl Transport for EngineTransport {
         let hub = &self.hub;
         let (loaded, active) = {
             let mut st = hub.state.borrow_mut();
+            // The same program again (an edit or a catalog report that changed nothing it
+            // shows): the engine already has it, so nothing is decoded again.
+            if st.programs[self.slot as usize]
+                .as_ref()
+                .is_some_and(|l| l.program == program)
+            {
+                return;
+            }
             let loaded = build(program, &st.resolver);
             st.programs[self.slot as usize] = loaded.clone();
             (loaded, st.active == Some(self.slot))
@@ -403,6 +407,18 @@ impl Transport for EngineTransport {
                 hub.engine.set_timeline(l.seq, l.resolver);
             }
             None => hub.engine.pause(),
+        }
+    }
+
+    fn unload(&self) {
+        let active = {
+            let mut st = self.hub.state.borrow_mut();
+            st.programs[self.slot as usize] = None;
+            st.active == Some(self.slot)
+        };
+        if active {
+            // The engine keeps its last frame, but with no program the viewer hides it.
+            self.hub.engine.pause();
         }
     }
 
@@ -703,7 +719,7 @@ mod tests {
 
         let rate = FrameRate::FPS_24;
         let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true).unwrap();
-        timeline.load(Program::Timeline(seq));
+        timeline.load(Program::Timeline(seq.clone()));
         source.load(Program::Source {
             media: MediaId(3),
             frame_rate: rate,
@@ -735,6 +751,21 @@ mod tests {
         wait_for(Slot::Timeline, rate.time_of_frame(48));
         assert_eq!(source.status().time, rate.time_of_frame(30));
         assert!(sink.gaps.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        // The same program again keeps it; unloading leaves nothing to show or play, and the
+        // playhead stays where it was.
+        timeline.load(Program::Timeline(seq));
+        assert!(hub.active_has_program());
+        timeline.unload();
+        assert!(!hub.active_has_program());
+        timeline.play(Rational::ONE);
+        assert_eq!(
+            timeline.status(),
+            TransportStatus {
+                time: rate.time_of_frame(48),
+                rate: Rational::ZERO
+            }
+        );
 
         // Only 1x forward is native.
         assert!(timeline.supports_rate(Rational::ONE));
