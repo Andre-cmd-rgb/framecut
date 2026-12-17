@@ -28,16 +28,18 @@ Notes for anyone changing the code, human or agent. Read [README.md](README.md) 
 |---|---|---|
 | `fc-core` | Exact rational time, time bases, frame rates, stable IDs | — |
 | `fc-timeline` | Project, sequences, tracks, clips, edits, undo, versioned saves | `fc-core` |
-| `fc-media` | Provider contracts: source descriptions, frames, audio blocks, registry | `fc-core` |
+| `fc-media` | Provider contracts: source descriptions, frames, audio blocks, encoders and writers, registry | `fc-core` |
 | `fc-color` | CPU reference color math: YUV matrices, primaries, transfer curves, input profiles, `.cube` LUTs | — |
 | `fc-power` | Efficiency-first power policy and profiles | — |
 | `fc-platform` | OS adapters: power monitor and machine info (Windows now) | `fc-power` |
-| `fc-ffmpeg` | FFmpeg provider: probe, software and hardware decode (on the renderer's device), audio | `fc-core`, `fc-media` |
+| `fc-ffmpeg` | FFmpeg provider: probe, software and hardware decode (on the renderer's device), audio, verified encoders and the MP4/MOV writer | `fc-core`, `fc-media` |
 | `fc-catalog` | Media catalog: folder import, probe cache, proxy pairing and verification, recording days, input profile suggestion, thumbnails, relinking | `fc-media`, `fc-color`, `fc-power` |
 | `fc-audio` | Audio output (cpal), lock-free sample ring, audio and monotonic clocks, mixer | `fc-media` |
 | `fc-render` | Portable rendering description: the grade shader (`shaders/grade.wgsl`), shader parameters, plane layouts, viewer geometry, a CPU mirror of the shader | `fc-color`, `fc-media` |
 | `fc-playback` | Playback engine: decode and present threads, audio feed, clocks, timeline audio mixing, source resolution, traces | `fc-timeline`, `fc-media`, `fc-render`, `fc-audio`, `fc-power` |
 | `fc-gpu-d3d11` | Windows adapter: D3D11 device shared with decoders, zero-copy frame import, grade renderer, viewer child window with its own swap chain, offscreen sink and 16-bit readback | `fc-render`, `fc-playback` |
+| `fc-export` | Export: presets, encoder availability, original-quality render jobs through a `FrameRenderer`, timeline audio, validation by probing, publish after validation, progress and cancel (D3D11 glue in `d3d11.rs`) | `fc-timeline`, `fc-media`, `fc-playback`, `fc-render`, `fc-power` |
+| `fc-export-cli` | `framecut-export`: headless export of scripted test timelines with speed, CPU and validation reports | most crates |
 | `fc-bench` | `framecut-bench`: scripted playback runs with traces, CPU and battery energy, regression check | most crates |
 | `fc-app` | `framecut`: the GPUI desktop app | most crates |
 

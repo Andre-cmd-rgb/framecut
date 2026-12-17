@@ -6,7 +6,7 @@
 //! 16-bit picture is 66 MB) and makes the faster side wait for the slower one instead of
 //! spinning. Nothing polls: both sides block on the queue.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
@@ -24,13 +24,19 @@ use fc_render::{OutputEncoding, RenderLook};
 use crate::cursor::Sources;
 use crate::job::sample_at;
 use crate::validate::{Validation, validate};
-use crate::{CancelToken, ExportContext, ExportError, ExportJob, FrameRenderer, Preset, export_threads};
+use crate::{
+    CancelToken, ExportContext, ExportError, ExportJob, FrameRenderer, Preset, export_threads,
+};
 
 /// Progress, sent while an export runs.
 #[derive(Debug, Clone)]
 pub enum ExportEvent {
     /// The output file is open and frames are about to render.
-    Started { frames: u64, encoder: EncoderInfo, pixel_format: String },
+    Started {
+        frames: u64,
+        encoder: EncoderInfo,
+        pixel_format: String,
+    },
     Progress(ExportProgress),
     /// All frames are encoded; the file is being finished and checked.
     Validating,
@@ -90,8 +96,14 @@ pub struct ExportReport {
 /// The temporary file an export writes before validation, next to the output so the final
 /// rename never crosses volumes.
 pub fn temp_path(output: &Path) -> PathBuf {
-    let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
-    let ext = output.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".into());
+    let ext = output
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
     output.with_file_name(format!("{stem}.framecut-partial.{ext}"))
 }
 
@@ -130,12 +142,25 @@ fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32)) -> EncodeTh
                 let t = Instant::now();
                 let r = match msg {
                     Msg::Video(pts, pixels) => {
-                        let r = writer.write_video(pts, Rgba16Picture { width: size.0, height: size.1, pixels: &pixels });
+                        let r = writer.write_video(
+                            pts,
+                            Rgba16Picture {
+                                width: size.0,
+                                height: size.1,
+                                pixels: &pixels,
+                            },
+                        );
                         let _ = back_tx.send(pixels);
                         r
                     }
                     Msg::Audio(samples) => writer.write_audio(&samples),
-                    Msg::Abort => return (Err(MediaError::Unsupported("aborted".into())), busy, Duration::ZERO),
+                    Msg::Abort => {
+                        return (
+                            Err(MediaError::Unsupported("aborted".into())),
+                            busy,
+                            Duration::ZERO,
+                        );
+                    }
                 };
                 busy += t.elapsed();
                 if let Err(e) = r {
@@ -187,11 +212,17 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
     }
     let output = std::path::absolute(&job.output).unwrap_or_else(|_| job.output.clone());
     for m in media {
-        let src = ctx.resolver.original(m).ok_or(ExportError::MediaOffline(m))?;
+        let src = ctx
+            .resolver
+            .original(m)
+            .ok_or(ExportError::MediaOffline(m))?;
         if !src.path.exists() {
             return Err(ExportError::MediaOffline(m));
         }
-        let same = match (std::fs::canonicalize(&src.path), std::fs::canonicalize(&output)) {
+        let same = match (
+            std::fs::canonicalize(&src.path),
+            std::fs::canonicalize(&output),
+        ) {
             (Ok(a), Ok(b)) => a == b,
             _ => std::path::absolute(&src.path).is_ok_and(|a| a == output),
         };
@@ -225,49 +256,81 @@ pub fn export(
 
     let probe = ctx.providers.probe_encoder(&spec.video, &prefs);
     if !probe.is_available() {
-        return Err(ExportError::PresetUnavailable { preset: job.preset.label(), reason: probe.unavailable_reason() });
+        return Err(ExportError::PresetUnavailable {
+            preset: job.preset.label(),
+            reason: probe.unavailable_reason(),
+        });
     }
 
     let temp = temp_path(&job.output);
     let _ = std::fs::remove_file(&temp);
     if let Some(dir) = job.output.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|source| ExportError::Io { path: dir.to_path_buf(), source })?;
+        std::fs::create_dir_all(dir).map_err(|source| ExportError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
     }
     let mut guard = TempFile(Some(temp.clone()));
     let writer = ctx.providers.create_writer(&temp, &spec, &prefs)?;
     let info = writer.info().clone();
-    send(events, ExportEvent::Started { frames: count, encoder: info.video_encoder.clone(), pixel_format: info.pixel_format.clone() });
+    send(
+        events,
+        ExportEvent::Started {
+            frames: count,
+            encoder: info.video_encoder.clone(),
+            pixel_format: info.pixel_format.clone(),
+        },
+    );
 
     let size = job.preset.size();
     let enc = spawn_encoder(writer, size);
-    let result = render_frames(job, ctx, renderer, events, cancel, &enc, first, count, started, threads);
+    let result = render_frames(
+        job, ctx, renderer, events, cancel, &enc, first, count, started, threads,
+    );
     let (times, sources) = match result {
         Ok(r) => r,
         Err(e) => {
             let _ = enc.tx.send(Msg::Abort);
             drop(enc.tx);
-            let (r, _, _) = enc.handle.join().unwrap_or((Ok(WriteSummary::default()), Duration::ZERO, Duration::ZERO));
+            let (r, _, _) = enc.handle.join().unwrap_or((
+                Ok(WriteSummary::default()),
+                Duration::ZERO,
+                Duration::ZERO,
+            ));
             // An encoder error explains a failed send better than the send does.
             return Err(match (e, r) {
                 (ExportError::Cancelled, _) => ExportError::Cancelled,
-                (_, Err(we)) if !matches!(&we, MediaError::Unsupported(m) if m == "aborted") => ExportError::Write(we),
+                (_, Err(we)) if !matches!(&we, MediaError::Unsupported(m) if m == "aborted") => {
+                    ExportError::Write(we)
+                }
                 (e, _) => e,
             });
         }
     };
     send(events, ExportEvent::Validating);
     drop(enc.tx);
-    let (summary, encode_time, finish_time) = enc.handle.join().map_err(|_| ExportError::Render("encode thread panicked".into()))?;
+    let (summary, encode_time, finish_time) = enc
+        .handle
+        .join()
+        .map_err(|_| ExportError::Render("encode thread panicked".into()))?;
     let summary = summary?;
-    let mut times = StageTimes { encode: encode_time, finish: finish_time, ..times };
+    let mut times = StageTimes {
+        encode: encode_time,
+        finish: finish_time,
+        ..times
+    };
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled);
     }
 
     let t = Instant::now();
-    let validation = validate(&temp, &ctx.providers, &spec, count).map_err(ExportError::Validation)?;
+    let validation =
+        validate(&temp, &ctx.providers, &spec, count).map_err(ExportError::Validation)?;
     times.validate = t.elapsed();
-    std::fs::rename(&temp, &job.output).map_err(|source| ExportError::Io { path: job.output.clone(), source })?;
+    std::fs::rename(&temp, &job.output).map_err(|source| ExportError::Io {
+        path: job.output.clone(),
+        source,
+    })?;
     guard.0 = None;
 
     let wall = started.elapsed();
@@ -290,6 +353,127 @@ pub fn export(
     })
 }
 
+/// Sends finished pictures and their sound to the encode thread, in output order.
+struct Emitter<'a> {
+    job: &'a ExportJob,
+    ctx: &'a ExportContext,
+    enc: &'a EncodeThread,
+    events: Option<&'a Sender<ExportEvent>>,
+    mixer: TimelineAudio,
+    audio: Vec<f32>,
+    buffers: usize,
+    first: i64,
+    count: u64,
+    started: Instant,
+    last_progress: Instant,
+}
+
+impl Emitter<'_> {
+    /// A picture buffer: a returned one, a new one while fewer than four exist, or wait for
+    /// the encode thread to return one.
+    fn buffer(&mut self, times: &mut StageTimes) -> Result<Vec<u16>, ExportError> {
+        match self.enc.back.try_recv() {
+            Ok(b) => Ok(b),
+            Err(TryRecvError::Empty) if self.buffers < 4 => {
+                self.buffers += 1;
+                Ok(Vec::new())
+            }
+            Err(_) => {
+                let t = Instant::now();
+                let b = self
+                    .enc
+                    .back
+                    .recv()
+                    .map_err(|_| ExportError::Render("encode thread stopped".into()))?;
+                times.waiting_for_encoder += t.elapsed();
+                Ok(b)
+            }
+        }
+    }
+
+    /// Sends output frame `i` and its sound.
+    fn emit(
+        &mut self,
+        i: i64,
+        picture: Vec<u16>,
+        times: &mut StageTimes,
+    ) -> Result<(), ExportError> {
+        let seq = &self.job.sequence;
+        let rate = seq.frame_rate();
+        let t = Instant::now();
+        let sent = self.enc.tx.send(Msg::Video(rate.time_of_frame(i), picture));
+        times.waiting_for_encoder += t.elapsed();
+        if sent.is_err() {
+            return Err(ExportError::Render("encode thread stopped".into()));
+        }
+
+        // This frame's sound: exact sample positions from rational frame times.
+        let t = Instant::now();
+        let format = AudioFormat::STEREO_48K;
+        let sr = format.sample_rate;
+        let (s0, s1) = (sample_at(rate, sr, i), sample_at(rate, sr, i + 1));
+        let start =
+            rate.time_of_frame(self.first) + Time::from_seconds(Rational::new(s0, sr as i64));
+        let len = Time::from_seconds(Rational::new(s1 - s0, sr as i64));
+        self.mixer.render(
+            seq,
+            self.ctx.resolver.as_ref(),
+            format,
+            start,
+            len,
+            &mut self.audio,
+        );
+        times.audio += t.elapsed();
+        if self.enc.tx.send(Msg::Audio(self.audio.clone())).is_err() {
+            return Err(ExportError::Render("encode thread stopped".into()));
+        }
+
+        let done = i as u64 + 1;
+        if done == self.count || self.last_progress.elapsed() >= Duration::from_millis(250) {
+            self.last_progress = Instant::now();
+            let elapsed = self.started.elapsed();
+            send(
+                self.events,
+                ExportEvent::Progress(ExportProgress {
+                    frames_done: done,
+                    frames_total: self.count,
+                    elapsed,
+                    speed: rate.time_of_frame(done as i64).as_secs_f64()
+                        / elapsed.as_secs_f64().max(1e-9),
+                }),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Reads the oldest picture in flight and emits it.
+fn finish_one(
+    renderer: &mut dyn FrameRenderer,
+    pending: &mut VecDeque<i64>,
+    out: &mut Emitter<'_>,
+    times: &mut StageTimes,
+    size: (u32, u32),
+) -> Result<(), ExportError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut buf = out.buffer(times)?;
+    let i = pending.pop_front().expect("a picture in flight");
+    let t = Instant::now();
+    renderer.finish(&mut buf).map_err(ExportError::Render)?;
+    times.render += t.elapsed();
+    if buf.len() != (size.0 * size.1 * 4) as usize {
+        return Err(ExportError::Render(format!(
+            "renderer returned {} values for {}x{}",
+            buf.len(),
+            size.0,
+            size.1
+        )));
+    }
+    out.emit(i, buf, times)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frames(
     job: &ExportJob,
@@ -303,120 +487,144 @@ fn render_frames(
     started: Instant,
     threads: u16,
 ) -> Result<(StageTimes, Vec<String>), ExportError> {
+    // Output frames started on the renderer and not yet emitted, oldest first.
+    let mut pending = VecDeque::new();
+    let result = render_all(
+        job,
+        ctx,
+        renderer,
+        events,
+        cancel,
+        enc,
+        first,
+        count,
+        started,
+        threads,
+        &mut pending,
+    );
+    if result.is_err() {
+        // Leave the renderer with nothing in flight, so it can be used again.
+        let mut scratch = Vec::new();
+        for _ in pending.drain(..) {
+            let _ = renderer.finish(&mut scratch);
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_all(
+    job: &ExportJob,
+    ctx: &ExportContext,
+    renderer: &mut dyn FrameRenderer,
+    events: Option<&Sender<ExportEvent>>,
+    cancel: &CancelToken,
+    enc: &EncodeThread,
+    first: i64,
+    count: u64,
+    started: Instant,
+    threads: u16,
+    pending: &mut VecDeque<i64>,
+) -> Result<(StageTimes, Vec<String>), ExportError> {
     let seq = &job.sequence;
     let rate = seq.frame_rate();
-    let (w, h) = job.preset.size();
-    let format = AudioFormat::STEREO_48K;
-    let sr = format.sample_rate;
+    let size = job.preset.size();
     let device = renderer.device();
+    let depth = renderer.depth().max(1);
     let decode_prefs = DecodePreferences {
         hardware: HardwarePreference::Prefer,
         max_threads: threads,
         keep_on_gpu: device.is_some(),
         device,
-        // One frame is rendered at a time, plus the cursor's look-ahead.
-        frames_held: 2,
+        // Pictures in flight on the renderer, plus the cursor's look-ahead.
+        frames_held: depth as u16 + 1,
     };
     let mut sources = Sources::new(2);
-    let mut mixer = TimelineAudio::new(ctx.providers.clone(), true);
     let luts = LutCache::default();
     let mut times = StageTimes::default();
-    let mut audio = Vec::new();
-    let mut buffers = 0usize;
-    let mut last_progress = Instant::now();
-    let range_start = rate.time_of_frame(first);
-
+    let mut out = Emitter {
+        job,
+        ctx,
+        enc,
+        events,
+        mixer: TimelineAudio::new(ctx.providers.clone(), true),
+        audio: Vec::new(),
+        buffers: 0,
+        first,
+        count,
+        started,
+        last_progress: Instant::now(),
+    };
     for i in 0..count as i64 {
         if cancel.is_cancelled() {
             return Err(ExportError::Cancelled);
         }
-        // A picture buffer: a returned one, a new one while fewer than four exist, or wait.
-        let mut buf = match enc.back.try_recv() {
-            Ok(b) => b,
-            Err(TryRecvError::Empty) if buffers < 4 => {
-                buffers += 1;
-                Vec::new()
-            }
-            Err(_) => {
-                let t = Instant::now();
-                let b = enc.back.recv().map_err(|_| ExportError::Render("encode thread stopped".into()))?;
-                times.waiting_for_encoder += t.elapsed();
-                b
-            }
-        };
-
         let moment = seq.at(rate.time_of_frame(first + i));
-        match moment.video.first() {
-            // Gaps are black.
-            None => fill_black(&mut buf, w, h),
-            Some(layer) => {
-                let src = ctx.resolver.original(layer.media).ok_or(ExportError::MediaOffline(layer.media))?;
-                let grade = seq
-                    .clip(layer.clip)
-                    .and_then(|c| GradeParams::from_operations(&c.operations))
-                    .map(|g| luts.settings(&g))
-                    .unwrap_or_default();
-                let look = RenderLook {
-                    color: src.color.clone(),
-                    grade,
-                    rotation: src.rotation,
-                    pixel_aspect: src.pixel_aspect,
-                    output: OutputEncoding::Rec709,
-                };
-                let t = Instant::now();
-                let decode_err = |e: MediaError| ExportError::Decode { path: src.path.clone(), message: e.to_string() };
-                let cursor = sources.get(&ctx.providers, &src.path, src.stream, &decode_prefs).map_err(decode_err)?;
-                let at = src.start + layer.source_time;
-                let frame = cursor.frame_at(at).map_err(decode_err)?.ok_or_else(|| ExportError::Decode {
+        let Some(layer) = moment.video.first() else {
+            // Gaps are black. Earlier pictures go out first to keep the order.
+            while !pending.is_empty() {
+                finish_one(renderer, pending, &mut out, &mut times, size)?;
+            }
+            let mut buf = out.buffer(&mut times)?;
+            fill_black(&mut buf, size.0, size.1);
+            out.emit(i, buf, &mut times)?;
+            continue;
+        };
+        let src = ctx
+            .resolver
+            .original(layer.media)
+            .ok_or(ExportError::MediaOffline(layer.media))?;
+        let grade = seq
+            .clip(layer.clip)
+            .and_then(|c| GradeParams::from_operations(&c.operations))
+            .map(|g| luts.settings(&g))
+            .unwrap_or_default();
+        let look = RenderLook {
+            color: src.color.clone(),
+            grade,
+            rotation: src.rotation,
+            pixel_aspect: src.pixel_aspect,
+            output: OutputEncoding::Rec709,
+        };
+        let t = Instant::now();
+        let decode_err = |e: MediaError| ExportError::Decode {
+            path: src.path.clone(),
+            message: e.to_string(),
+        };
+        let cursor = sources
+            .get(&ctx.providers, &src.path, src.stream, &decode_prefs)
+            .map_err(decode_err)?;
+        let at = src.start + layer.source_time;
+        let frame =
+            cursor
+                .frame_at(at)
+                .map_err(decode_err)?
+                .ok_or_else(|| ExportError::Decode {
                     path: src.path.clone(),
                     message: format!("no frame at {at}"),
                 })?;
-                sources.note(&src.path);
-                times.decode += t.elapsed();
-                let t = Instant::now();
-                renderer.render(&frame, &look, w, h, &mut buf).map_err(ExportError::Render)?;
-                times.render += t.elapsed();
-                if buf.len() != (w * h * 4) as usize {
-                    return Err(ExportError::Render(format!("renderer returned {} values for {w}x{h}", buf.len())));
-                }
-            }
-        }
+        sources.note(&src.path);
+        times.decode += t.elapsed();
 
         let t = Instant::now();
-        let sent = enc.tx.send(Msg::Video(rate.time_of_frame(i), buf));
-        times.waiting_for_encoder += t.elapsed();
-        if sent.is_err() {
-            return Err(ExportError::Render("encode thread stopped".into()));
-        }
-
-        // This frame's sound: exact sample positions from rational frame times.
-        let t = Instant::now();
-        let (s0, s1) = (sample_at(rate, sr, i), sample_at(rate, sr, i + 1));
-        let start = range_start + Time::from_seconds(Rational::new(s0, sr as i64));
-        let len = Time::from_seconds(Rational::new(s1 - s0, sr as i64));
-        mixer.render(seq, ctx.resolver.as_ref(), format, start, len, &mut audio);
-        times.audio += t.elapsed();
-        if enc.tx.send(Msg::Audio(audio.clone())).is_err() {
-            return Err(ExportError::Render("encode thread stopped".into()));
-        }
-
-        let done = i as u64 + 1;
-        if done == count || last_progress.elapsed() >= Duration::from_millis(250) {
-            last_progress = Instant::now();
-            let elapsed = started.elapsed();
-            send(
-                events,
-                ExportEvent::Progress(ExportProgress {
-                    frames_done: done,
-                    frames_total: count,
-                    elapsed,
-                    speed: rate.time_of_frame(done as i64).as_secs_f64() / elapsed.as_secs_f64().max(1e-9),
-                }),
-            );
+        renderer
+            .begin(&frame, &look, size.0, size.1)
+            .map_err(ExportError::Render)?;
+        times.render += t.elapsed();
+        drop(frame);
+        pending.push_back(i);
+        if pending.len() >= depth {
+            finish_one(renderer, pending, &mut out, &mut times, size)?;
         }
     }
-    if mixer.decode_errors > 0 {
-        return Err(ExportError::Decode { path: PathBuf::new(), message: format!("{} audio decode errors", mixer.decode_errors) });
+    while !pending.is_empty() {
+        finish_one(renderer, pending, &mut out, &mut times, size)?;
+    }
+    if out.mixer.decode_errors > 0 {
+        return Err(ExportError::Decode {
+            path: PathBuf::new(),
+            message: format!("{} audio decode errors", out.mixer.decode_errors),
+        });
     }
     Ok((times, std::mem::take(&mut sources.used)))
 }
@@ -455,7 +663,11 @@ impl ExportHandle {
                 result
             })
             .expect("spawn export thread");
-        ExportHandle { events, cancel, thread }
+        ExportHandle {
+            events,
+            cancel,
+            thread,
+        }
     }
 
     pub fn events(&self) -> &Receiver<ExportEvent> {
@@ -469,6 +681,8 @@ impl ExportHandle {
 
     /// Waits for the job to end.
     pub fn wait(self) -> Result<ExportReport, ExportError> {
-        self.thread.join().unwrap_or_else(|_| Err(ExportError::Render("export thread panicked".into())))
+        self.thread
+            .join()
+            .unwrap_or_else(|_| Err(ExportError::Render("export thread panicked".into())))
     }
 }

@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1311,6 +1317,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fc-export-cli"
+version = "0.1.0"
+dependencies = [
+ "fc-color",
+ "fc-core",
+ "fc-export",
+ "fc-ffmpeg",
+ "fc-media",
+ "fc-platform",
+ "fc-playback",
+ "fc-power",
+ "fc-timeline",
+ "serde_json",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "fc-ffmpeg"
 version = "0.1.0"
 dependencies = [
@@ -1385,6 +1408,33 @@ name = "fc-timeline"
 version = "0.1.0"
 dependencies = [
  "fc-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fc-titles"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "fc-core",
+ "harfrust 0.12.0",
+ "png",
+ "serde",
+ "serde_json",
+ "skrifa 0.44.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fc-waveform"
+version = "0.1.0"
+dependencies = [
+ "fc-core",
+ "fc-ffmpeg",
+ "fc-media",
+ "fc-power",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

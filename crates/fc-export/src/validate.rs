@@ -35,8 +35,15 @@ fn within_frame(a: Time, b: Time, rate: FrameRate) -> bool {
 
 /// Probes `path` and compares it with `spec` and the expected frame count. Every mismatch is
 /// reported, not just the first.
-pub(crate) fn validate(path: &Path, providers: &ProviderRegistry, spec: &WriterSpec, frames: u64) -> Result<Validation, String> {
-    let desc = providers.probe(path).map_err(|e| format!("can't read it back: {e}"))?;
+pub(crate) fn validate(
+    path: &Path,
+    providers: &ProviderRegistry,
+    spec: &WriterSpec,
+    frames: u64,
+) -> Result<Validation, String> {
+    let desc = providers
+        .probe(path)
+        .map_err(|e| format!("can't read it back: {e}"))?;
     let v = &spec.video;
     let rate = v.frame_rate;
     let expected = rate.time_of_frame(frames as i64);
@@ -46,19 +53,35 @@ pub(crate) fn validate(path: &Path, providers: &ProviderRegistry, spec: &WriterS
         return Err("no video stream".into());
     };
     if vs.codec != v.codec.short_name() {
-        problems.push(format!("codec {} instead of {}", vs.codec, v.codec.short_name()));
+        problems.push(format!(
+            "codec {} instead of {}",
+            vs.codec,
+            v.codec.short_name()
+        ));
     }
     if (video.width, video.height) != (v.width, v.height) {
-        problems.push(format!("size {}x{} instead of {}x{}", video.width, video.height, v.width, v.height));
+        problems.push(format!(
+            "size {}x{} instead of {}x{}",
+            video.width, video.height, v.width, v.height
+        ));
     }
     if video.pixel.bit_depth != v.bit_depth {
-        problems.push(format!("{}-bit instead of {}-bit", video.pixel.bit_depth, v.bit_depth));
+        problems.push(format!(
+            "{}-bit instead of {}-bit",
+            video.pixel.bit_depth, v.bit_depth
+        ));
     }
     if video.pixel.chroma != v.chroma {
-        problems.push(format!("chroma {:?} instead of {:?}", video.pixel.chroma, v.chroma));
+        problems.push(format!(
+            "chroma {:?} instead of {:?}",
+            video.pixel.chroma, v.chroma
+        ));
     }
     if video.color != v.color {
-        problems.push(format!("color tags {:?} instead of {:?}", video.color, v.color));
+        problems.push(format!(
+            "color tags {:?} instead of {:?}",
+            video.color, v.color
+        ));
     }
     match vs.frame_count {
         Some(n) if n == frames => {}
@@ -71,7 +94,9 @@ pub(crate) fn validate(path: &Path, providers: &ProviderRegistry, spec: &WriterS
     }
     let brand = desc.tags.get("major_brand").map(|b| b.trim().to_string());
     match (spec.container, brand.as_deref()) {
-        (Container::Mov, Some(b)) if b != "qt" => problems.push(format!("container brand {b} instead of QuickTime")),
+        (Container::Mov, Some(b)) if b != "qt" => {
+            problems.push(format!("container brand {b} instead of QuickTime"))
+        }
         (Container::Mp4, Some("qt")) => problems.push("QuickTime container instead of MP4".into()),
         _ => {}
     }
@@ -84,7 +109,11 @@ pub(crate) fn validate(path: &Path, providers: &ProviderRegistry, spec: &WriterS
         }
         (Some(want), Some((s, a))) => {
             if s.codec != want.codec.short_name() {
-                problems.push(format!("audio codec {} instead of {}", s.codec, want.codec.short_name()));
+                problems.push(format!(
+                    "audio codec {} instead of {}",
+                    s.codec,
+                    want.codec.short_name()
+                ));
             }
             if (a.sample_rate, a.channels) != (want.format.sample_rate, want.format.channels) {
                 problems.push(format!(
@@ -96,7 +125,12 @@ pub(crate) fn validate(path: &Path, providers: &ProviderRegistry, spec: &WriterS
             if !within_frame(d, expected, rate) {
                 problems.push(format!("audio lasts {d} instead of {expected}"));
             }
-            Some(AudioCheck { codec: s.codec.clone(), sample_rate: a.sample_rate, channels: a.channels, duration: d })
+            Some(AudioCheck {
+                codec: s.codec.clone(),
+                sample_rate: a.sample_rate,
+                channels: a.channels,
+                duration: d,
+            })
         }
     };
 

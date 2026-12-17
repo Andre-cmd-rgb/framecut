@@ -18,7 +18,7 @@ use fc_media::{
     ChromaSubsampling, DecodePreferences, EncodePreferences, FrameData, GpuDevice,
     HardwarePreference, MediaProvider, ProviderRegistry, VideoFrame,
 };
-use fc_playback::{ProbeResolver, SourceResolver};
+use fc_playback::ProbeResolver;
 use fc_render::{GradeSettings, OutputEncoding, RenderLook};
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
@@ -27,7 +27,9 @@ static GPU: Mutex<()> = Mutex::new(());
 const C075: &str = "iphone/A001_06150832_C075.mov";
 
 fn c075() -> Option<PathBuf> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../media").join(C075);
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../media")
+        .join(C075);
     if p.exists() {
         Some(p)
     } else {
@@ -73,8 +75,28 @@ fn fixture(layout: impl FnOnce(&mut Project, usize, [TrackId; 2], MediaId)) -> O
     let path = c075()?;
     let mut project = Project::new();
     let seq = project.add_sequence("export test", FrameRate::FPS_24);
-    let v1 = project.apply(seq, Edit::AddTrack { kind: TrackKind::Video, index: None }).unwrap().track.unwrap();
-    let a1 = project.apply(seq, Edit::AddTrack { kind: TrackKind::Audio, index: None }).unwrap().track.unwrap();
+    let v1 = project
+        .apply(
+            seq,
+            Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: None,
+            },
+        )
+        .unwrap()
+        .track
+        .unwrap();
+    let a1 = project
+        .apply(
+            seq,
+            Edit::AddTrack {
+                kind: TrackKind::Audio,
+                index: None,
+            },
+        )
+        .unwrap()
+        .track
+        .unwrap();
     let media = project.add_media(&path);
     layout(&mut project, seq, [v1, a1], media);
     let providers = providers();
@@ -87,23 +109,47 @@ fn fixture(layout: impl FnOnce(&mut Project, usize, [TrackId; 2], MediaId)) -> O
     );
     Some(Fixture {
         seq: Arc::new(project.sequence(seq).unwrap().clone()),
-        ctx: ExportContext { providers, resolver: Arc::new(resolver), profile, excluded_encoders: Vec::new() },
+        ctx: ExportContext {
+            providers,
+            resolver: Arc::new(resolver),
+            profile,
+            excluded_encoders: Vec::new(),
+        },
         media,
     })
 }
 
 /// C075 from source 0 for three seconds.
 fn three_seconds(p: &mut Project, seq: usize, tracks: [TrackId; 2], media: MediaId) {
-    let clip = NewClip { media, source_in: Time::ZERO, duration: frames(72), speed: Rational::ONE };
-    p.apply(seq, Edit::Append { tracks: tracks.to_vec(), clip }).unwrap();
+    let clip = NewClip {
+        media,
+        source_in: Time::ZERO,
+        duration: frames(72),
+        speed: Rational::ONE,
+    };
+    p.apply(
+        seq,
+        Edit::Append {
+            tracks: tracks.to_vec(),
+            clip,
+        },
+    )
+    .unwrap();
 }
 
 fn software() -> DecodePreferences {
-    DecodePreferences { hardware: HardwarePreference::Avoid, keep_on_gpu: false, max_threads: 8, ..Default::default() }
+    DecodePreferences {
+        hardware: HardwarePreference::Avoid,
+        keep_on_gpu: false,
+        max_threads: 8,
+        ..Default::default()
+    }
 }
 
 fn decode_at(path: &Path, t: Time) -> VideoFrame {
-    let mut s = FfmpegProvider::new().open_video(path, 0, &software()).unwrap();
+    let mut s = FfmpegProvider::new()
+        .open_video(path, 0, &software())
+        .unwrap();
     s.seek(t).unwrap();
     s.next_frame().unwrap().unwrap()
 }
@@ -112,35 +158,55 @@ const TILES: usize = 4;
 
 /// Mean display RGB of a 4x4 grid of tiles, from a decoded BT.709 limited-range frame.
 fn tiles_of_decoded(f: &VideoFrame) -> Vec<[f64; 3]> {
-    let FrameData::Cpu(planes) = &f.data else { panic!("cpu frame") };
+    let FrameData::Cpu(planes) = &f.data else {
+        panic!("cpu frame")
+    };
     let depth = f.layout.bit_depth;
     let wide = depth > 8;
     let scale = f64::from(1u32 << (depth - 8));
     let read = |plane: usize, x: usize, y: usize| -> f64 {
         let row = &planes.plane(plane)[y * planes.stride(plane)..];
-        let v = if wide { u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]) as f64 } else { row[x] as f64 };
+        let v = if wide {
+            u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]) as f64
+        } else {
+            row[x] as f64
+        };
         v / scale
     };
     let (w, h) = (f.width as usize, f.height as usize);
-    let cy = |y: usize| if f.layout.chroma == ChromaSubsampling::Cs420 { y / 2 } else { y };
+    let cy = |y: usize| {
+        if f.layout.chroma == ChromaSubsampling::Cs420 {
+            y / 2
+        } else {
+            y
+        }
+    };
     tiles(w, h, |x, y| {
         let yy = (read(0, x, y) - 16.0) / 219.0;
         let cb = (read(1, x / 2, cy(y)) - 128.0) / 224.0;
         let cr = (read(2, x / 2, cy(y)) - 128.0) / 224.0;
-        [yy + 1.5748 * cr, yy - 0.187_324 * cb - 0.468_124 * cr, yy + 1.8556 * cb]
+        [
+            yy + 1.5748 * cr,
+            yy - 0.187_324 * cb - 0.468_124 * cr,
+            yy + 1.8556 * cb,
+        ]
     })
 }
 
 fn tiles_of_image(pixels: &[u16], w: usize, h: usize) -> Vec<[f64; 3]> {
     tiles(w, h, |x, y| {
         let p = &pixels[(y * w + x) * 4..];
-        [p[0] as f64 / 65535.0, p[1] as f64 / 65535.0, p[2] as f64 / 65535.0]
+        [
+            p[0] as f64 / 65535.0,
+            p[1] as f64 / 65535.0,
+            p[2] as f64 / 65535.0,
+        ]
     })
 }
 
 fn tiles(w: usize, h: usize, rgb: impl Fn(usize, usize) -> [f64; 3]) -> Vec<[f64; 3]> {
     let mut out = vec![[0.0; 3]; TILES * TILES];
-    let mut n = vec![0.0; TILES * TILES];
+    let mut n = [0.0; TILES * TILES];
     for y in (0..h).step_by(5) {
         for x in (0..w).step_by(5) {
             let t = (y * TILES / h) * TILES + x * TILES / w;
@@ -178,17 +244,30 @@ fn preview(fx: &Fixture, r: &mut D3d11FrameRenderer, t: Time, size: (u32, u32)) 
 #[test]
 fn exports_every_available_preset_from_the_original() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let (Some(fx), Some(mut r)) = (fixture(three_seconds), renderer()) else { return };
+    let (Some(fx), Some(mut r)) = (fixture(three_seconds), renderer()) else {
+        return;
+    };
     eprintln!("renderer: {}", r.describe());
-    let statuses = available_presets(&fx.ctx.providers, FrameRate::FPS_24, &fx.ctx.encode_preferences());
+    let statuses = available_presets(
+        &fx.ctx.providers,
+        FrameRate::FPS_24,
+        &fx.ctx.encode_preferences(),
+    );
     for s in &statuses {
         match s.encoder() {
-            Some(e) => eprintln!("{}: {} ({})", s.preset.label(), e.name, if e.hardware { "hardware" } else { "software" }),
+            Some(e) => eprintln!(
+                "{}: {} ({})",
+                s.preset.label(),
+                e.name,
+                if e.hardware { "hardware" } else { "software" }
+            ),
             None => eprintln!("{}: unavailable: {}", s.preset.label(), s.reason()),
         }
     }
     assert!(
-        statuses.iter().any(|s| s.preset == Preset::MasterProRes422Hq && s.is_available()),
+        statuses
+            .iter()
+            .any(|s| s.preset == Preset::MasterProRes422Hq && s.is_available()),
         "the ProRes master needs no hardware"
     );
 
@@ -198,11 +277,28 @@ fn exports_every_available_preset_from_the_original() {
         let mut job = ExportJob::whole(fx.seq.clone(), preset, &out);
         job.overwrite = true;
         let (tx, rx) = std::sync::mpsc::channel();
-        let report = fc_export::export(&job, &fx.ctx, &mut r, Some(&tx), &fc_export::CancelToken::new()).unwrap();
+        let report = fc_export::export(
+            &job,
+            &fx.ctx,
+            &mut r,
+            Some(&tx),
+            &fc_export::CancelToken::new(),
+        )
+        .unwrap();
         drop(tx);
         let events: Vec<ExportEvent> = rx.iter().collect();
-        assert!(matches!(events.first(), Some(ExportEvent::Started { frames: 72, .. })), "{events:?}");
-        assert!(events.iter().any(|e| matches!(e, ExportEvent::Progress(p) if p.frames_done == 72)));
+        assert!(
+            matches!(
+                events.first(),
+                Some(ExportEvent::Started { frames: 72, .. })
+            ),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ExportEvent::Progress(p) if p.frames_done == 72))
+        );
         eprintln!(
             "{}: {} frames with {} ({}) in {:.2} s = {:.2}x real time, {:.1} MB\n  decode {:?}\n  times {:?}",
             preset.label(),
@@ -219,19 +315,37 @@ fn exports_every_available_preset_from_the_original() {
         // What the file says about itself.
         let v = &report.validation;
         let spec = preset.writer_spec(FrameRate::FPS_24);
-        assert_eq!(report.encoder, *status.encoder().unwrap(), "the probed encoder is the one used");
+        assert_eq!(
+            report.encoder,
+            *status.encoder().unwrap(),
+            "the probed encoder is the one used"
+        );
         assert_eq!(v.codec, spec.video.codec.short_name());
         assert_eq!((v.width, v.height), preset.size());
         assert_eq!(v.frames, 72);
-        assert!((v.duration.as_secs_f64() - 3.0).abs() <= 1.0 / 24.0, "{:?}", v.duration);
+        assert!(
+            (v.duration.as_secs_f64() - 3.0).abs() <= 1.0 / 24.0,
+            "{:?}",
+            v.duration
+        );
         assert_eq!(v.color, REC709_LIMITED);
-        assert_eq!((v.bit_depth, v.chroma), (spec.video.bit_depth, spec.video.chroma));
+        assert_eq!(
+            (v.bit_depth, v.chroma),
+            (spec.video.bit_depth, spec.video.chroma)
+        );
         if preset == Preset::Master4kHevc10 {
             assert_eq!(v.profile.as_deref(), Some("Main 10"));
         }
         let a = v.audio.as_ref().expect("audio");
-        assert_eq!((a.codec.as_str(), a.sample_rate, a.channels), ("aac", 48_000, 2));
-        assert!((a.duration.as_secs_f64() - 3.0).abs() <= 1.0 / 24.0, "audio {:?}", a.duration);
+        assert_eq!(
+            (a.codec.as_str(), a.sample_rate, a.channels),
+            ("aac", 48_000, 2)
+        );
+        assert!(
+            (a.duration.as_secs_f64() - 3.0).abs() <= 1.0 / 24.0,
+            "audio {:?}",
+            a.duration
+        );
         assert!(out.exists() && !temp_path(&out).exists());
 
         // The middle frame decodes and matches the renderer's picture of the same frame.
@@ -246,7 +360,10 @@ fn exports_every_available_preset_from_the_original() {
             .zip(&want)
             .flat_map(|(g, w)| (0..3).map(move |c| (g[c] - w[c]).abs()))
             .fold(0.0, f64::max);
-        eprintln!("  middle frame: worst tile difference {:.4} (mean {:?} vs {:?})", worst, got[5], want[5]);
+        eprintln!(
+            "  middle frame: worst tile difference {:.4} (mean {:?} vs {:?})",
+            worst, got[5], want[5]
+        );
         assert!(worst < 0.01, "{preset:?}: tiles differ by {worst}");
         let _ = std::fs::remove_file(&out);
     }
@@ -260,7 +377,10 @@ impl FrameRenderer for NoRenderer {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         None
     }
-    fn render(&mut self, _: &VideoFrame, _: &RenderLook, _: u32, _: u32, _: &mut Vec<u16>) -> Result<(), String> {
+    fn begin(&mut self, _: &VideoFrame, _: &RenderLook, _: u32, _: u32) -> Result<(), String> {
+        panic!("nothing should render");
+    }
+    fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
         panic!("nothing should render");
     }
     fn describe(&self) -> String {
@@ -270,13 +390,18 @@ impl FrameRenderer for NoRenderer {
 
 #[test]
 fn a_missing_encoder_fails_clearly_and_affects_only_its_preset() {
-    let Some(mut fx) = fixture(three_seconds) else { return };
+    let Some(mut fx) = fixture(three_seconds) else {
+        return;
+    };
     let rate = FrameRate::FPS_24;
     let before = available_presets(&fx.ctx.providers, rate, &EncodePreferences::default());
     // Turn off every encoder the sharing preset could use, one after another.
     let mut excluded = Vec::new();
     loop {
-        let prefs = EncodePreferences { excluded: excluded.clone(), ..Default::default() };
+        let prefs = EncodePreferences {
+            excluded: excluded.clone(),
+            ..Default::default()
+        };
         let spec = Preset::Share1080pH264.writer_spec(rate);
         match fx.ctx.providers.probe_encoder(&spec.video, &prefs).chosen() {
             Some(e) => excluded.push(e.name.clone()),
@@ -296,21 +421,36 @@ fn a_missing_encoder_fails_clearly_and_affects_only_its_preset() {
 
     let out = out_dir().join("never.mp4");
     let job = ExportJob::whole(fx.seq.clone(), Preset::Share1080pH264, &out);
-    let err = fc_export::export(&job, &fx.ctx, &mut NoRenderer, None, &fc_export::CancelToken::new()).unwrap_err();
+    let err = fc_export::export(
+        &job,
+        &fx.ctx,
+        &mut NoRenderer,
+        None,
+        &fc_export::CancelToken::new(),
+    )
+    .unwrap_err();
     let msg = err.to_string();
     eprintln!("{msg}");
-    assert!(matches!(err, ExportError::PresetUnavailable { .. }), "{msg}");
+    assert!(
+        matches!(err, ExportError::PresetUnavailable { .. }),
+        "{msg}"
+    );
     assert!(msg.contains("1080p H.264"), "{msg}");
     for name in &excluded {
         assert!(msg.contains(&format!("{name}: excluded")), "{msg}");
     }
-    assert!(!out.exists() && !temp_path(&out).exists(), "nothing written, no other format");
+    assert!(
+        !out.exists() && !temp_path(&out).exists(),
+        "nothing written, no other format"
+    );
 }
 
 #[test]
 fn cancelling_leaves_no_file() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fx) = fixture(three_seconds) else { return };
+    let Some(fx) = fixture(three_seconds) else {
+        return;
+    };
     if renderer().is_none() {
         return;
     }
@@ -323,7 +463,10 @@ fn cancelling_leaves_no_file() {
         if matches!(e, ExportEvent::Progress(_)) {
             handle.cancel();
         }
-        let end = matches!(e, ExportEvent::Finished(_) | ExportEvent::Failed(_) | ExportEvent::Cancelled);
+        let end = matches!(
+            e,
+            ExportEvent::Finished(_) | ExportEvent::Failed(_) | ExportEvent::Cancelled
+        );
         last = Some(e);
         if end {
             break;
@@ -339,38 +482,81 @@ fn gaps_are_black_and_offline_media_stops_the_export() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     // Half a second of C075, a one-second gap, then another half second.
     let layout = |p: &mut Project, seq: usize, tracks: [TrackId; 2], media: MediaId| {
-        let clip = NewClip { media, source_in: Time::ZERO, duration: frames(12), speed: Rational::ONE };
-        p.apply(seq, Edit::Append { tracks: tracks.to_vec(), clip: clip.clone() }).unwrap();
-        p.apply(seq, Edit::Overwrite { tracks: tracks.to_vec(), at: frames(36), clip }).unwrap();
+        let clip = NewClip {
+            media,
+            source_in: Time::ZERO,
+            duration: frames(12),
+            speed: Rational::ONE,
+        };
+        p.apply(
+            seq,
+            Edit::Append {
+                tracks: tracks.to_vec(),
+                clip: clip.clone(),
+            },
+        )
+        .unwrap();
+        p.apply(
+            seq,
+            Edit::Overwrite {
+                tracks: tracks.to_vec(),
+                at: frames(36),
+                clip,
+            },
+        )
+        .unwrap();
     };
-    let (Some(fx), Some(mut r)) = (fixture(layout), renderer()) else { return };
+    let (Some(fx), Some(mut r)) = (fixture(layout), renderer()) else {
+        return;
+    };
     let preset = Preset::Share1080pH264;
-    if !available_presets(&fx.ctx.providers, FrameRate::FPS_24, &fx.ctx.encode_preferences())[1].is_available() {
+    if !available_presets(
+        &fx.ctx.providers,
+        FrameRate::FPS_24,
+        &fx.ctx.encode_preferences(),
+    )[1]
+    .is_available()
+    {
         eprintln!("skipping: no H.264 encoder");
         return;
     }
     let out = out_dir().join("gap.mp4");
     let mut job = ExportJob::whole(fx.seq.clone(), preset, &out);
     job.overwrite = true;
-    let report = fc_export::export(&job, &fx.ctx, &mut r, None, &fc_export::CancelToken::new()).unwrap();
+    let report =
+        fc_export::export(&job, &fx.ctx, &mut r, None, &fc_export::CancelToken::new()).unwrap();
     assert_eq!(report.frames, 48);
     let gap = tiles_of_decoded(&decode_at(&out, frames(24)));
-    assert!(gap.iter().flatten().all(|v| v.abs() < 0.01), "gap is black: {gap:?}");
+    assert!(
+        gap.iter().flatten().all(|v| v.abs() < 0.01),
+        "gap is black: {gap:?}"
+    );
     let picture = tiles_of_decoded(&decode_at(&out, frames(40)));
-    assert!(picture.iter().flatten().any(|v| *v > 0.05), "the second clip has picture");
+    assert!(
+        picture.iter().flatten().any(|v| *v > 0.05),
+        "the second clip has picture"
+    );
 
     // An existing file is not replaced unless asked.
     job.overwrite = false;
-    let err = fc_export::export(&job, &fx.ctx, &mut r, None, &fc_export::CancelToken::new()).unwrap_err();
+    let err =
+        fc_export::export(&job, &fx.ctx, &mut r, None, &fc_export::CancelToken::new()).unwrap_err();
     assert!(matches!(err, ExportError::OutputExists(_)), "{err}");
     let _ = std::fs::remove_file(&out);
 
     // A clip whose original can't be resolved stops the export before anything is written.
     let offline = ExportContext {
-        resolver: Arc::new(ProbeResolver::new(providers(), ProfileRegistry::with_builtins())),
+        resolver: Arc::new(ProbeResolver::new(
+            providers(),
+            ProfileRegistry::with_builtins(),
+        )),
         ..fx.ctx.clone()
     };
-    let err = fc_export::export(&job, &offline, &mut r, None, &fc_export::CancelToken::new()).unwrap_err();
-    assert!(matches!(err, ExportError::MediaOffline(m) if m == fx.media), "{err}");
+    let err = fc_export::export(&job, &offline, &mut r, None, &fc_export::CancelToken::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, ExportError::MediaOffline(m) if m == fx.media),
+        "{err}"
+    );
     assert!(!out.exists() && !temp_path(&out).exists());
 }

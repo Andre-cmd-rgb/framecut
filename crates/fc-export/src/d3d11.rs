@@ -1,5 +1,6 @@
 //! The Direct3D 11 renderer as an export [`FrameRenderer`]: the same device, shader and
-//! decoder-texture import as the viewer, rendering to a 16-bit target that is read back.
+//! decoder-texture import as the viewer, rendering to 16-bit targets that are read back
+//! with one frame of overlap.
 
 use std::sync::Arc;
 
@@ -42,10 +43,24 @@ impl FrameRenderer for D3d11FrameRenderer {
         Some(self.device.clone())
     }
 
-    fn render(&mut self, frame: &VideoFrame, look: &RenderLook, width: u32, height: u32, out: &mut Vec<u16>) -> Result<(), String> {
-        let image = self.renderer.render_to_image16(frame, look, width, height).map_err(|e| e.to_string())?;
-        *out = image.pixels;
-        Ok(())
+    fn begin(
+        &mut self,
+        frame: &VideoFrame,
+        look: &RenderLook,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.renderer
+            .begin_rgba16(frame, look, width, height)
+            .map_err(|e| e.to_string())
+    }
+
+    fn finish(&mut self, out: &mut Vec<u16>) -> Result<(), String> {
+        self.renderer.finish_rgba16(out).map_err(|e| e.to_string())
+    }
+
+    fn depth(&self) -> usize {
+        Renderer::PIPELINE_DEPTH
     }
 
     fn describe(&self) -> String {

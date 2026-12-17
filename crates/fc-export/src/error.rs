@@ -8,7 +8,10 @@ use fc_media::MediaError;
 pub enum ExportError {
     /// No working encoder for the preset on this machine. Nothing was written.
     #[error("{preset} is not available on this machine: {reason}")]
-    PresetUnavailable { preset: &'static str, reason: String },
+    PresetUnavailable {
+        preset: &'static str,
+        reason: String,
+    },
     #[error("nothing to export: the range holds no frames")]
     EmptyRange,
     /// The original of a clip in the range can't be found. Relink it, then export again.

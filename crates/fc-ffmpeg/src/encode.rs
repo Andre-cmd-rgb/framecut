@@ -14,8 +14,8 @@ use std::sync::{Mutex, OnceLock};
 
 use fc_media::{
     ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, EncodePreferences, EncoderCheck,
-    EncoderInfo, EncoderProbe, HardwarePreference, MatrixCoefficients, ProResProfile,
-    RateControl, TransferCharacteristic, VideoCodec, VideoEncoding,
+    EncoderInfo, EncoderProbe, HardwarePreference, MatrixCoefficients, ProResProfile, RateControl,
+    TransferCharacteristic, VideoCodec, VideoEncoding,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::ffi::AVPixelFormat as Pix;
@@ -45,11 +45,19 @@ pub(crate) struct Candidate {
 }
 
 const fn hw(name: &'static str, family: Family) -> Candidate {
-    Candidate { name, hardware: true, family }
+    Candidate {
+        name,
+        hardware: true,
+        family,
+    }
 }
 
 const fn sw(name: &'static str, family: Family) -> Candidate {
-    Candidate { name, hardware: false, family }
+    Candidate {
+        name,
+        hardware: false,
+        family,
+    }
 }
 
 /// Preference order per codec. Software HEVC and H.264 encoders under the GPL (x265, x264)
@@ -128,26 +136,39 @@ fn supported_formats(codec: *const ffi::AVCodec) -> Option<Vec<Pix>> {
 }
 
 /// The input layout to feed `codec` for this bit depth and chroma format.
-pub(crate) fn pick_format(codec: *const ffi::AVCodec, video: &VideoEncoding) -> Result<Pix, String> {
+pub(crate) fn pick_format(
+    codec: *const ffi::AVCodec,
+    video: &VideoEncoding,
+) -> Result<Pix, String> {
     let wanted = wanted_formats(video.bit_depth, video.chroma);
     if wanted.is_empty() {
-        return Err(format!("{}-bit {:?} is not supported", video.bit_depth, video.chroma));
+        return Err(format!(
+            "{}-bit {:?} is not supported",
+            video.bit_depth, video.chroma
+        ));
     }
     match supported_formats(codec) {
         None => Ok(wanted[0]),
-        Some(list) => wanted.iter().copied().find(|w| list.contains(w)).ok_or_else(|| {
-            format!(
-                "takes no {}-bit {} input (it offers {})",
-                video.bit_depth,
-                match video.chroma {
-                    ChromaSubsampling::Cs420 => "4:2:0",
-                    ChromaSubsampling::Cs422 => "4:2:2",
-                    ChromaSubsampling::Cs444 => "4:4:4",
-                    ChromaSubsampling::None => "RGB",
-                },
-                list.iter().map(|p| pix_name(*p)).collect::<Vec<_>>().join(", ")
-            )
-        }),
+        Some(list) => wanted
+            .iter()
+            .copied()
+            .find(|w| list.contains(w))
+            .ok_or_else(|| {
+                format!(
+                    "takes no {}-bit {} input (it offers {})",
+                    video.bit_depth,
+                    match video.chroma {
+                        ChromaSubsampling::Cs420 => "4:2:0",
+                        ChromaSubsampling::Cs422 => "4:2:2",
+                        ChromaSubsampling::Cs444 => "4:4:4",
+                        ChromaSubsampling::None => "RGB",
+                    },
+                    list.iter()
+                        .map(|p| pix_name(*p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }),
     }
 }
 
@@ -261,8 +282,15 @@ pub(crate) fn open_encoder(
     if codec.is_null() {
         return Err("not in this FFmpeg build".into());
     }
-    if video.width == 0 || video.height == 0 || video.width % 2 != 0 || video.height % 2 != 0 {
-        return Err(format!("size {}x{} must be even and non-zero", video.width, video.height));
+    if video.width == 0
+        || video.height == 0
+        || !video.width.is_multiple_of(2)
+        || !video.height.is_multiple_of(2)
+    {
+        return Err(format!(
+            "size {}x{} must be even and non-zero",
+            video.width, video.height
+        ));
     }
     let pix = pick_format(codec, video)?;
     // SAFETY: allocation; null is checked.
@@ -278,8 +306,14 @@ pub(crate) fn open_encoder(
         c.width = video.width as i32;
         c.height = video.height as i32;
         c.pix_fmt = pix;
-        c.time_base = ffi::AVRational { num: rate.den() as i32, den: rate.num() as i32 };
-        c.framerate = ffi::AVRational { num: rate.num() as i32, den: rate.den() as i32 };
+        c.time_base = ffi::AVRational {
+            num: rate.den() as i32,
+            den: rate.num() as i32,
+        };
+        c.framerate = ffi::AVRational {
+            num: rate.num() as i32,
+            den: rate.den() as i32,
+        };
         c.sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
         c.color_primaries = primaries(&video.color.primaries);
         c.color_trc = transfer(&video.color.transfer);
@@ -290,24 +324,32 @@ pub(crate) fn open_encoder(
         if video.keyframe_interval > 0 {
             c.gop_size = video.keyframe_interval as i32;
         }
-        if let RateControl::Vbr { average_bps, peak_bps } = video.rate {
+        if let RateControl::Vbr {
+            average_bps,
+            peak_bps,
+        } = video.rate
+        {
             c.bit_rate = average_bps as i64;
             c.rc_max_rate = peak_bps as i64;
             c.rc_buffer_size = peak_bps.min(i32::MAX as u64) as i32;
         }
-        c.thread_count = if cand.hardware { 1 } else { threads.max(1) as i32 };
+        c.thread_count = if cand.hardware {
+            1
+        } else {
+            threads.max(1) as i32
+        };
         if global_header {
             c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
         }
         match video.codec {
             VideoCodec::H264 if cand.family != Family::OpenH264 => {
-                c.profile = ffi::AV_PROFILE_H264_HIGH as i32;
+                c.profile = ffi::AV_PROFILE_H264_HIGH;
             }
             VideoCodec::Hevc => {
                 c.profile = if video.bit_depth > 8 {
-                    ffi::AV_PROFILE_HEVC_MAIN_10 as i32
+                    ffi::AV_PROFILE_HEVC_MAIN_10
                 } else {
-                    ffi::AV_PROFILE_HEVC_MAIN as i32
+                    ffi::AV_PROFILE_HEVC_MAIN
                 };
             }
             _ => {}
@@ -389,7 +431,7 @@ fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
         }
         let lines: [isize; 4] = std::array::from_fn(|i| f.linesize[i] as isize);
         ffi::av_image_fill_black(
-            f.data.as_ptr() as *const *mut u8,
+            f.data.as_ptr(),
             lines.as_ptr(),
             pix,
             ffi::AVColorRange::AVCOL_RANGE_MPEG,
@@ -414,7 +456,11 @@ fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
                 continue;
             }
             if r == ffi::AVERROR_EOF {
-                break if packets > 0 { Ok(()) } else { Err("test encode produced no data".into()) };
+                break if packets > 0 {
+                    Ok(())
+                } else {
+                    Err("test encode produced no data".into())
+                };
             }
             break Err(format!("test encode failed: {}", av_err(r)));
         };
@@ -437,7 +483,10 @@ fn verified(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
         return hit.clone();
     }
     let result = verify(cand, video);
-    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, result.clone());
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, result.clone());
     result
 }
 
@@ -459,7 +508,11 @@ pub(crate) fn probe(video: &VideoEncoding, prefs: &EncodePreferences) -> Encoder
             verified(cand, video)
         };
         probe.tried.push(EncoderCheck {
-            encoder: EncoderInfo { provider: PROVIDER, name: cand.name.to_string(), hardware: cand.hardware },
+            encoder: EncoderInfo {
+                provider: PROVIDER,
+                name: cand.name.to_string(),
+                hardware: cand.hardware,
+            },
             result,
         });
     }
@@ -467,10 +520,16 @@ pub(crate) fn probe(video: &VideoEncoding, prefs: &EncodePreferences) -> Encoder
 }
 
 /// The first verified candidate for `video`.
-pub(crate) fn choose(video: &VideoEncoding, prefs: &EncodePreferences) -> Result<&'static Candidate, String> {
+pub(crate) fn choose(
+    video: &VideoEncoding,
+    prefs: &EncodePreferences,
+) -> Result<&'static Candidate, String> {
     let probe = probe(video, prefs);
     match probe.chosen() {
-        Some(info) => Ok(candidates(video.codec).iter().find(|c| c.name == info.name).expect("candidate")),
+        Some(info) => Ok(candidates(video.codec)
+            .iter()
+            .find(|c| c.name == info.name)
+            .expect("candidate")),
         None => Err(probe.unavailable_reason()),
     }
 }

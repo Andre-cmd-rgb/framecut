@@ -28,8 +28,19 @@ pub struct ExportJob {
 }
 
 impl ExportJob {
-    pub fn new(sequence: Arc<Sequence>, range: Range<Time>, preset: Preset, output: impl Into<PathBuf>) -> ExportJob {
-        ExportJob { sequence, range, preset, output: output.into(), overwrite: false }
+    pub fn new(
+        sequence: Arc<Sequence>,
+        range: Range<Time>,
+        preset: Preset,
+        output: impl Into<PathBuf>,
+    ) -> ExportJob {
+        ExportJob {
+            sequence,
+            range,
+            preset,
+            output: output.into(),
+            overwrite: false,
+        }
     }
 
     /// The whole sequence.
@@ -48,7 +59,9 @@ impl ExportJob {
 
     /// Length of the output.
     pub fn duration(&self) -> Time {
-        self.sequence.frame_rate().time_of_frame(self.frames().1 as i64)
+        self.sequence
+            .frame_rate()
+            .time_of_frame(self.frames().1 as i64)
     }
 }
 
@@ -108,7 +121,8 @@ impl CancelToken {
 /// Index of the first audio sample of output frame `i`, rounded to the nearest sample. The
 /// samples of frame `i` are `sample_at(i)..sample_at(i + 1)`, so chunks tile exactly.
 pub(crate) fn sample_at(rate: fc_core::FrameRate, sample_rate: u32, i: i64) -> i64 {
-    rate.time_of_frame(i).to_ticks(TimeBase::new(1, sample_rate as i64), Rounding::Nearest)
+    rate.time_of_frame(i)
+        .to_ticks(TimeBase::new(1, sample_rate as i64), Rounding::Nearest)
 }
 
 #[cfg(test)]
@@ -133,8 +147,18 @@ mod tests {
 
     #[test]
     fn power_budget_comes_from_the_profile() {
-        let machine = MachineInfo { physical_cores: 8, logical_cpus: 16 };
-        let battery = decide(&PowerObservation { source: PowerSource::Battery, ..PowerObservation::DESKTOP }, UserOverride::Automatic, machine);
+        let machine = MachineInfo {
+            physical_cores: 8,
+            logical_cpus: 16,
+        };
+        let battery = decide(
+            &PowerObservation {
+                source: PowerSource::Battery,
+                ..PowerObservation::DESKTOP
+            },
+            UserOverride::Automatic,
+            machine,
+        );
         let plugged = decide(&PowerObservation::DESKTOP, UserOverride::Automatic, machine);
         assert!(suggests_queueing(&battery));
         assert!(!suggests_queueing(&plugged));

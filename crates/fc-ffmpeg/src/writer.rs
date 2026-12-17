@@ -88,7 +88,13 @@ unsafe extern "C" fn borrowed(_: *mut std::ffi::c_void, _: *mut u8) {}
 
 /// Converts `pixels` (16-bit RGBA, `width * 4` values per row) into `dst` through the slice
 /// API, which runs on the context's threads; plain `sws_scale` would use only one.
-fn scale_into(sws: &Scaler, pixels: &[u16], width: u32, height: u32, dst: &OwnedFrame) -> Result<(), MediaError> {
+fn scale_into(
+    sws: &Scaler,
+    pixels: &[u16],
+    width: u32,
+    height: u32,
+    dst: &OwnedFrame,
+) -> Result<(), MediaError> {
     let src = OwnedFrame::alloc();
     // SAFETY: `src` borrows `pixels` for the duration of this call through a buffer reference
     // whose free callback does nothing, so swscale takes a reference instead of a copy; the
@@ -100,7 +106,13 @@ fn scale_into(sws: &Scaler, pixels: &[u16], width: u32, height: u32, dst: &Owned
         s.format = ffi::AVPixelFormat::AV_PIX_FMT_RGBA64LE as i32;
         s.data[0] = pixels.as_ptr() as *mut u8;
         s.linesize[0] = (width * 8) as i32;
-        s.buf[0] = ffi::av_buffer_create(s.data[0], pixels.len() * 2, Some(borrowed), ptr::null_mut(), ffi::AV_BUFFER_FLAG_READONLY);
+        s.buf[0] = ffi::av_buffer_create(
+            s.data[0],
+            pixels.len() * 2,
+            Some(borrowed),
+            ptr::null_mut(),
+            ffi::AV_BUFFER_FLAG_READONLY,
+        );
         if s.buf[0].is_null() {
             return Err(ff_err("color conversion", "out of memory"));
         }
@@ -164,7 +176,10 @@ unsafe impl Send for FfmpegWriter {}
 
 impl std::fmt::Debug for FfmpegWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FfmpegWriter").field("path", &self.path).field("info", &self.info).finish()
+        f.debug_struct("FfmpegWriter")
+            .field("path", &self.path)
+            .field("info", &self.info)
+            .finish()
     }
 }
 
@@ -198,13 +213,18 @@ fn scaler(spec: &WriterSpec, pix: ffi::AVPixelFormat, threads: u16) -> Result<Sc
         // Left-sited chroma: horizontally on the even luma sample; for 4:2:0 vertically
         // halfway between the two rows. Units are 1/256 of a luma sample.
         c.dst_h_chr_pos = 0;
-        c.dst_v_chr_pos = if v.chroma == ChromaSubsampling::Cs420 { 128 } else { 0 };
+        c.dst_v_chr_pos = if v.chroma == ChromaSubsampling::Cs420 {
+            128
+        } else {
+            0
+        };
         let r = ffi::sws_init_context(s.0, ptr::null_mut(), ptr::null_mut());
         if r < 0 {
             return Err(err("color conversion", r));
         }
         let table = ffi::sws_getCoefficients(encode::sws_matrix(&v.color));
-        let r = ffi::sws_setColorspaceDetails(s.0, table, 1, table, c.dst_range, 0, 1 << 16, 1 << 16);
+        let r =
+            ffi::sws_setColorspaceDetails(s.0, table, 1, table, c.dst_range, 0, 1 << 16, 1 << 16);
         if r < 0 {
             return Err(err("color conversion matrix", r));
         }
@@ -213,7 +233,11 @@ fn scaler(spec: &WriterSpec, pix: ffi::AVPixelFormat, threads: u16) -> Result<Sc
 }
 
 impl FfmpegWriter {
-    pub fn create(path: &Path, spec: &WriterSpec, prefs: &EncodePreferences) -> Result<FfmpegWriter, MediaError> {
+    pub fn create(
+        path: &Path,
+        spec: &WriterSpec,
+        prefs: &EncodePreferences,
+    ) -> Result<FfmpegWriter, MediaError> {
         let v = &spec.video;
         let cand = encode::choose(v, prefs).map_err(|reason| MediaError::PathUnavailable {
             path: "video encoder",
@@ -223,7 +247,9 @@ impl FfmpegWriter {
             ),
         })?;
         let threads = match prefs.max_threads {
-            0 => std::thread::available_parallelism().map_or(4, |n| n.get()).min(u16::MAX as usize) as u16,
+            0 => std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(u16::MAX as usize) as u16,
             n => n,
         };
         let c_path = CString::new(path.to_string_lossy().as_bytes())
@@ -234,7 +260,14 @@ impl FfmpegWriter {
         };
         let mut oc = ptr::null_mut();
         // SAFETY: out-parameter allocation of a muxer context.
-        let r = unsafe { ffi::avformat_alloc_output_context2(&mut oc, ptr::null(), format_name.as_ptr(), c_path.as_ptr()) };
+        let r = unsafe {
+            ffi::avformat_alloc_output_context2(
+                &mut oc,
+                ptr::null(),
+                format_name.as_ptr(),
+                c_path.as_ptr(),
+            )
+        };
         if r < 0 || oc.is_null() {
             return Err(err("output format", r));
         }
@@ -242,9 +275,11 @@ impl FfmpegWriter {
         // SAFETY: the output format is set by the allocation above.
         let global = unsafe { (*(*oc).oformat).flags & ffi::AVFMT_GLOBALHEADER != 0 };
 
-        let (venc, pix) = encode::open_encoder(cand, v, threads, global).map_err(|reason| MediaError::PathUnavailable {
-            path: "video encoder",
-            reason: format!("{}: {reason}", cand.name),
+        let (venc, pix) = encode::open_encoder(cand, v, threads, global).map_err(|reason| {
+            MediaError::PathUnavailable {
+                path: "video encoder",
+                reason: format!("{}: {reason}", cand.name),
+            }
         })?;
         // SAFETY: a new stream on our muxer, described by the open encoder.
         let vstream = unsafe {
@@ -292,7 +327,7 @@ impl FfmpegWriter {
 
         // SAFETY: opening the file into the muxer's I/O context, then writing the header.
         unsafe {
-            let r = ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE as i32);
+            let r = ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE);
             if r < 0 {
                 return Err(MediaError::Io {
                     path: path.to_path_buf(),
@@ -310,7 +345,11 @@ impl FfmpegWriter {
         }
 
         let info = WriterInfo {
-            video_encoder: EncoderInfo { provider: PROVIDER, name: cand.name.to_string(), hardware: cand.hardware },
+            video_encoder: EncoderInfo {
+                provider: PROVIDER,
+                name: cand.name.to_string(),
+                hardware: cand.hardware,
+            },
             pixel_format: pix_name(pix),
             audio_encoder: audio.as_ref().map(|_| "aac".to_string()),
             threads,
@@ -355,7 +394,14 @@ impl FfmpegWriter {
                     return Ok(());
                 }
                 if r < 0 {
-                    return Err(err(if audio { "encode audio" } else { "encode video" }, r));
+                    return Err(err(
+                        if audio {
+                            "encode audio"
+                        } else {
+                            "encode video"
+                        },
+                        r,
+                    ));
                 }
                 let st = *(*self.out.0).streams.add(stream as usize);
                 ffi::av_packet_rescale_ts(self.pkt.0, (*enc).time_base, (*st).time_base);
@@ -391,7 +437,11 @@ impl FfmpegWriter {
             for c in 0..a.channels {
                 let dst = std::slice::from_raw_parts_mut(*f.extended_data.add(c) as *mut f32, n);
                 for (i, d) in dst.iter_mut().enumerate() {
-                    *d = if i < take { a.fifo[i * a.channels + c] } else { 0.0 };
+                    *d = if i < take {
+                        a.fifo[i * a.channels + c]
+                    } else {
+                        0.0
+                    };
                 }
             }
             a.fifo.drain(..take * a.channels);
@@ -406,13 +456,20 @@ impl FfmpegWriter {
     }
 }
 
-fn open_audio(oc: *mut ffi::AVFormatContext, a: &fc_media::AudioEncoding, global: bool) -> Result<AudioOut, MediaError> {
+fn open_audio(
+    oc: *mut ffi::AVFormatContext,
+    a: &fc_media::AudioEncoding,
+    global: bool,
+) -> Result<AudioOut, MediaError> {
     let AudioCodec::Aac = a.codec;
     // SAFETY: FFmpeg's native AAC encoder (LGPL), configured for planar float input.
     unsafe {
         let codec = ffi::avcodec_find_encoder(ffi::AVCodecID::AV_CODEC_ID_AAC);
         if codec.is_null() {
-            return Err(MediaError::PathUnavailable { path: "audio encoder", reason: "no AAC encoder in this FFmpeg build".into() });
+            return Err(MediaError::PathUnavailable {
+                path: "audio encoder",
+                reason: "no AAC encoder in this FFmpeg build".into(),
+            });
         }
         let enc = CodecCtx(ffi::avcodec_alloc_context3(codec));
         if enc.0.is_null() {
@@ -423,7 +480,10 @@ fn open_audio(oc: *mut ffi::AVFormatContext, a: &fc_media::AudioEncoding, global
         c.sample_rate = a.format.sample_rate as i32;
         ffi::av_channel_layout_default(&mut c.ch_layout, a.format.channels as i32);
         c.bit_rate = a.bitrate as i64;
-        c.time_base = ffi::AVRational { num: 1, den: a.format.sample_rate as i32 };
+        c.time_base = ffi::AVRational {
+            num: 1,
+            den: a.format.sample_rate as i32,
+        };
         if global {
             c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
         }
@@ -440,12 +500,17 @@ fn open_audio(oc: *mut ffi::AVFormatContext, a: &fc_media::AudioEncoding, global
             return Err(err("audio stream", r));
         }
         (*st).time_base = c.time_base;
-        let frame_size = if c.frame_size > 0 { c.frame_size as usize } else { 1024 };
+        let frame_size = if c.frame_size > 0 {
+            c.frame_size as usize
+        } else {
+            1024
+        };
         Ok(AudioOut {
             stream: (*st).index,
             channels: a.format.channels.max(1) as usize,
             frame_size,
-            small_last_frame: (*codec).capabilities as u32 & ffi::AV_CODEC_CAP_SMALL_LAST_FRAME != 0,
+            small_last_frame: (*codec).capabilities as u32 & ffi::AV_CODEC_CAP_SMALL_LAST_FRAME
+                != 0,
             fifo: Vec::with_capacity(frame_size * 8),
             next_pts: 0,
             enc,
@@ -468,11 +533,15 @@ impl MediaWriter for FfmpegWriter {
         }
         let row = v.width as usize * 4;
         if picture.pixels.len() < row * v.height as usize {
-            return Err(MediaError::Unsupported("picture has fewer pixels than its size".into()));
+            return Err(MediaError::Unsupported(
+                "picture has fewer pixels than its size".into(),
+            ));
         }
         let ticks = pts.to_ticks(v.tb, Rounding::Nearest);
         if v.last_pts.is_some_and(|last| ticks <= last) {
-            return Err(MediaError::Unsupported(format!("video time {pts} does not advance by a frame")));
+            return Err(MediaError::Unsupported(format!(
+                "video time {pts} does not advance by a frame"
+            )));
         }
         v.last_pts = Some(ticks);
         let pixels = &picture.pixels[..row * v.height as usize];
@@ -504,10 +573,14 @@ impl MediaWriter for FfmpegWriter {
 
     fn write_audio(&mut self, samples: &[f32]) -> Result<(), MediaError> {
         let Some(a) = self.audio.as_mut() else {
-            return Err(MediaError::Unsupported("this file has no audio stream".into()));
+            return Err(MediaError::Unsupported(
+                "this file has no audio stream".into(),
+            ));
         };
-        if samples.len() % a.channels != 0 {
-            return Err(MediaError::Unsupported("audio samples are not whole frames".into()));
+        if !samples.len().is_multiple_of(a.channels) {
+            return Err(MediaError::Unsupported(
+                "audio samples are not whole frames".into(),
+            ));
         }
         a.fifo.extend_from_slice(samples);
         self.summary.audio_frames += (samples.len() / a.channels) as u64;
@@ -522,8 +595,10 @@ impl MediaWriter for FfmpegWriter {
     }
 
     fn finish(mut self: Box<Self>) -> Result<WriteSummary, MediaError> {
-        if let Some((left, small, frame_size)) =
-            self.audio.as_ref().map(|a| (a.fifo.len() / a.channels, a.small_last_frame, a.frame_size))
+        if let Some((left, small, frame_size)) = self
+            .audio
+            .as_ref()
+            .map(|a| (a.fifo.len() / a.channels, a.small_last_frame, a.frame_size))
         {
             if left > 0 {
                 // A short last frame keeps the exact duration; encoders that can't take one
@@ -627,43 +702,92 @@ mod tests {
     /// BT.709 limited-range 10-bit code values for display RGB.
     fn ycbcr10(rgb: [f64; 3]) -> [f64; 3] {
         let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-        [64.0 + 876.0 * y, 512.0 + 896.0 * (rgb[2] - y) / 1.8556, 512.0 + 896.0 * (rgb[0] - y) / 1.5748]
+        [
+            64.0 + 876.0 * y,
+            512.0 + 896.0 * (rgb[2] - y) / 1.8556,
+            512.0 + 896.0 * (rgb[0] - y) / 1.5748,
+        ]
     }
 
     fn picture(w: u32, h: u32, color: impl Fn(u32) -> [f64; 3]) -> Vec<u16> {
         (0..h)
-            .flat_map(|_| (0..w).flat_map(|x| {
-                let c = color(x).map(|v| (v * 65535.0).round() as u16);
-                [c[0], c[1], c[2], 65535]
-            }))
+            .flat_map(|_| {
+                (0..w).flat_map(|x| {
+                    let c = color(x).map(|v| (v * 65535.0).round() as u16);
+                    [c[0], c[1], c[2], 65535]
+                })
+            })
             .collect::<Vec<_>>()
     }
 
     #[test]
     fn flat_colors_convert_with_bt709_limited_range() {
-        for rgb in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.8, 0.7, 0.1], [0.25, 0.5, 0.75], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+        for rgb in [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.8, 0.7, 0.1],
+            [0.25, 0.5, 0.75],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ] {
             let pic = picture(64, 16, |_| rgb);
             let want = ycbcr10(rgb);
             // P010: 10 bits in the high bits; chroma interleaved Cb, Cr.
-            let f = convert(&spec(64, 16, 10, ChromaSubsampling::Cs420), ffi::AVPixelFormat::AV_PIX_FMT_P010LE, &pic);
-            let got = [sample(&f, 0, 20, 6), sample(&f, 1, 20, 6), sample(&f, 1, 21, 6)];
+            let f = convert(
+                &spec(64, 16, 10, ChromaSubsampling::Cs420),
+                ffi::AVPixelFormat::AV_PIX_FMT_P010LE,
+                &pic,
+            );
+            let got = [
+                sample(&f, 0, 20, 6),
+                sample(&f, 1, 20, 6),
+                sample(&f, 1, 21, 6),
+            ];
             for c in 0..3 {
-                assert!((got[c] - want[c]).abs() <= 0.6, "P010 {rgb:?}: got {got:?}, want {want:?}");
+                assert!(
+                    (got[c] - want[c]).abs() <= 0.6,
+                    "P010 {rgb:?}: got {got:?}, want {want:?}"
+                );
             }
             // Planar 4:2:2, 10 bits in the low bits.
-            let f = convert(&spec(64, 16, 10, ChromaSubsampling::Cs422), ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE, &pic);
-            let got = [sample(&f, 0, 20, 0), sample(&f, 1, 10, 0), sample(&f, 2, 10, 0)];
+            let f = convert(
+                &spec(64, 16, 10, ChromaSubsampling::Cs422),
+                ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE,
+                &pic,
+            );
+            let got = [
+                sample(&f, 0, 20, 0),
+                sample(&f, 1, 10, 0),
+                sample(&f, 2, 10, 0),
+            ];
             for c in 0..3 {
-                assert!((got[c] - want[c]).abs() <= 0.6, "4:2:2 {rgb:?}: got {got:?}, want {want:?}");
+                assert!(
+                    (got[c] - want[c]).abs() <= 0.6,
+                    "4:2:2 {rgb:?}: got {got:?}, want {want:?}"
+                );
             }
             // NV12: 8 bits, chroma interleaved.
-            let f = convert(&spec(64, 16, 8, ChromaSubsampling::Cs420), ffi::AVPixelFormat::AV_PIX_FMT_NV12, &pic);
+            let f = convert(
+                &spec(64, 16, 8, ChromaSubsampling::Cs420),
+                ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+                &pic,
+            );
             let fr = f.get();
             // SAFETY: reading row 0 of each plane.
-            let got = unsafe { [*fr.data[0].add(20) as f64, *fr.data[1].add(20) as f64, *fr.data[1].add(21) as f64] };
+            let got = unsafe {
+                [
+                    *fr.data[0].add(20) as f64,
+                    *fr.data[1].add(20) as f64,
+                    *fr.data[1].add(21) as f64,
+                ]
+            };
             for c in 0..3 {
                 let w8 = want[c] / 4.0;
-                assert!((got[c] - w8).abs() <= 0.6, "NV12 {rgb:?}: got {got:?}, want {:?}", want.map(|v| v / 4.0));
+                assert!(
+                    (got[c] - w8).abs() <= 0.6,
+                    "NV12 {rgb:?}: got {got:?}, want {:?}",
+                    want.map(|v| v / 4.0)
+                );
             }
         }
     }
@@ -676,16 +800,36 @@ mod tests {
         let red = [1.0, 0.0, 0.0];
         let blue = [0.0, 0.0, 1.0];
         for (pix, depth, chroma, planar) in [
-            (ffi::AVPixelFormat::AV_PIX_FMT_P010LE, 10, ChromaSubsampling::Cs420, false),
-            (ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE, 10, ChromaSubsampling::Cs422, true),
+            (
+                ffi::AVPixelFormat::AV_PIX_FMT_P010LE,
+                10,
+                ChromaSubsampling::Cs420,
+                false,
+            ),
+            (
+                ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE,
+                10,
+                ChromaSubsampling::Cs422,
+                true,
+            ),
         ] {
             let s = spec(32, 8, depth, chroma);
-            let f = convert(&s, pix, &picture(32, 8, |x| if x <= 8 { red } else { blue }));
+            let f = convert(
+                &s,
+                pix,
+                &picture(32, 8, |x| if x <= 8 { red } else { blue }),
+            );
             let (r, b) = (ycbcr10(red), ycbcr10(blue));
             let want_cr = 0.75 * r[2] + 0.25 * b[2];
-            let got_cr = if planar { sample(&f, 2, 4, 0) } else { sample(&f, 1, 4 * 2 + 1, 6) };
-            assert!((got_cr - want_cr).abs() <= 1.0, "{pix:?}: Cr {got_cr}, want {want_cr}");
+            let got_cr = if planar {
+                sample(&f, 2, 4, 0)
+            } else {
+                sample(&f, 1, 4 * 2 + 1, 6)
+            };
+            assert!(
+                (got_cr - want_cr).abs() <= 1.0,
+                "{pix:?}: Cr {got_cr}, want {want_cr}"
+            );
         }
     }
 }
-

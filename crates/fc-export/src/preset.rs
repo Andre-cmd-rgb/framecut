@@ -92,11 +92,28 @@ impl Preset {
         let (w, h) = self.size();
         let vbr = |low: u64, high: u64| {
             let avg = if high_rate { high } else { low } * 1_000_000;
-            RateControl::Vbr { average_bps: avg, peak_bps: avg * 3 / 2 }
+            RateControl::Vbr {
+                average_bps: avg,
+                peak_bps: avg * 3 / 2,
+            }
         };
         let (codec, bit_depth, chroma, rate_control, keyframes, audio_bps) = match self {
-            Preset::Master4kHevc10 => (VideoCodec::Hevc, 10, ChromaSubsampling::Cs420, vbr(60, 100), fps, 320_000),
-            Preset::Share1080pH264 => (VideoCodec::H264, 8, ChromaSubsampling::Cs420, vbr(12, 20), fps * 2, 192_000),
+            Preset::Master4kHevc10 => (
+                VideoCodec::Hevc,
+                10,
+                ChromaSubsampling::Cs420,
+                vbr(60, 100),
+                fps,
+                320_000,
+            ),
+            Preset::Share1080pH264 => (
+                VideoCodec::H264,
+                8,
+                ChromaSubsampling::Cs420,
+                vbr(12, 20),
+                fps * 2,
+                192_000,
+            ),
             Preset::MasterProRes422Hq => (
                 VideoCodec::ProRes(ProResProfile::Hq),
                 10,
@@ -119,7 +136,11 @@ impl Preset {
                 rate: rate_control,
                 keyframe_interval: keyframes,
             },
-            audio: Some(AudioEncoding { codec: AudioCodec::Aac, format: AudioFormat::STEREO_48K, bitrate: audio_bps }),
+            audio: Some(AudioEncoding {
+                codec: AudioCodec::Aac,
+                format: AudioFormat::STEREO_48K,
+                bitrate: audio_bps,
+            }),
             fast_start: true,
         }
     }
@@ -187,7 +208,10 @@ mod tests {
     #[test]
     fn specs_match_the_delivery_formats() {
         let m = Preset::Master4kHevc10.writer_spec(FrameRate::FPS_24);
-        assert_eq!((m.video.width, m.video.height, m.video.bit_depth), (3840, 2160, 10));
+        assert_eq!(
+            (m.video.width, m.video.height, m.video.bit_depth),
+            (3840, 2160, 10)
+        );
         assert_eq!(m.video.codec, VideoCodec::Hevc);
         assert_eq!(m.video.chroma, ChromaSubsampling::Cs420);
         assert_eq!(m.video.color, REC709_LIMITED);
@@ -195,11 +219,23 @@ mod tests {
         assert_eq!(m.video.keyframe_interval, 24);
         assert!(m.fast_start);
         let a = m.audio.unwrap();
-        assert_eq!((a.codec, a.format), (AudioCodec::Aac, AudioFormat::STEREO_48K));
+        assert_eq!(
+            (a.codec, a.format),
+            (AudioCodec::Aac, AudioFormat::STEREO_48K)
+        );
 
         let s = Preset::Share1080pH264.writer_spec(FrameRate::new(60000, 1001));
-        assert_eq!((s.video.width, s.video.height, s.video.bit_depth), (1920, 1080, 8));
-        assert_eq!(s.video.rate, RateControl::Vbr { average_bps: 20_000_000, peak_bps: 30_000_000 });
+        assert_eq!(
+            (s.video.width, s.video.height, s.video.bit_depth),
+            (1920, 1080, 8)
+        );
+        assert_eq!(
+            s.video.rate,
+            RateControl::Vbr {
+                average_bps: 20_000_000,
+                peak_bps: 30_000_000
+            }
+        );
         assert_eq!(s.video.keyframe_interval, 120);
 
         let p = Preset::MasterProRes422Hq.writer_spec(FrameRate::FPS_25);

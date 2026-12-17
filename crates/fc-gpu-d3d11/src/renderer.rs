@@ -113,6 +113,10 @@ pub struct Renderer {
     uploads: Vec<UploadPlane>,
     tick: u64,
     readback_targets: Option<ReadbackTargets>,
+    /// Pipelined export readback: pictures submitted and not yet read, oldest first, and
+    /// targets ready for reuse.
+    in_flight: std::collections::VecDeque<ReadbackTargets>,
+    spare_targets: Vec<ReadbackTargets>,
 }
 
 pub(crate) fn compile(entry: &str, target: &str) -> Result<ID3DBlob, RenderError> {
@@ -223,6 +227,8 @@ impl Renderer {
                 uploads: Vec::new(),
                 tick: 0,
                 readback_targets: None,
+                in_flight: std::collections::VecDeque::new(),
+                spare_targets: Vec::new(),
             })
         }
     }
@@ -466,9 +472,27 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Rgba16Image, RenderError> {
-        let bytes = self.readback(frame, look, width, height, DXGI_FORMAT_R16G16B16A16_UNORM, 8, None)?;
-        let pixels = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let mut pixels = Vec::new();
+        self.render_to_rgba16(frame, look, width, height, &mut pixels)?;
         Ok(Rgba16Image { width, height, pixels })
+    }
+
+    /// [`Renderer::render_to_image16`] into `out` (resized to `width * height * 4` values,
+    /// RGBA rows). Reusing `out` between frames, export reads back without allocating or
+    /// converting: rows are copied straight from the mapped texture.
+    pub fn render_to_rgba16(
+        &mut self,
+        frame: &VideoFrame,
+        look: &RenderLook,
+        width: u32,
+        height: u32,
+        out: &mut Vec<u16>,
+    ) -> Result<(), RenderError> {
+        out.resize(width as usize * height as usize * 4, 0);
+        // SAFETY: any bytes are a valid u16; the texture holds little-endian values, the
+        // byte order of every machine Direct3D 11 runs on.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 2) };
+        self.readback_into(frame, look, width, height, DXGI_FORMAT_R16G16B16A16_UNORM, 8, None, bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -482,64 +506,109 @@ impl Renderer {
         bytes_per_pixel: usize,
         dither_bits: Option<u8>,
     ) -> Result<Vec<u8>, RenderError> {
-        let d = &self.dev.device.clone();
+        let mut pixels = vec![0; width as usize * height as usize * bytes_per_pixel];
+        self.readback_into(frame, look, width, height, format, bytes_per_pixel, dither_bits, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// Draws into the readback target, copies it to the staging texture and reads `height`
+    /// rows of `width * bytes_per_pixel` bytes into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn readback_into(
+        &mut self,
+        frame: &VideoFrame,
+        look: &RenderLook,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        bytes_per_pixel: usize,
+        dither_bits: Option<u8>,
+        out: &mut [u8],
+    ) -> Result<(), RenderError> {
         let reuse = self.readback_targets.as_ref().is_some_and(|t| t.size == (width, height) && t.format == format);
         if !reuse {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..desc
-            };
-            // SAFETY: valid descriptors.
-            unsafe {
-                let mut target = None;
-                d.CreateTexture2D(&desc, None, Some(&mut target))?;
-                let target = target.unwrap();
-                let mut rtv = None;
-                d.CreateRenderTargetView(&target, None, Some(&mut rtv))?;
-                let mut staging = None;
-                d.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-                self.readback_targets = Some(ReadbackTargets {
-                    size: (width, height),
-                    format,
-                    target,
-                    rtv: rtv.unwrap(),
-                    staging: staging.unwrap(),
-                });
-            }
+            self.readback_targets = Some(ReadbackTargets::new(&self.dev.device, (width, height), format)?);
         }
         let t = self.readback_targets.as_ref().unwrap();
         let (target, rtv, staging) = (t.target.clone(), t.rtv.clone(), t.staging.clone());
         self.draw(frame, look, &rtv, (width, height), dither_bits, [0.0, 0.0, 0.0, 1.0])?;
         let row_bytes = width as usize * bytes_per_pixel;
+        assert!(out.len() >= row_bytes * height as usize, "readback buffer too small");
         // SAFETY: the staging texture is mapped for reading `height` rows of `row_bytes`.
         unsafe {
             let ctx = &self.dev.context;
             ctx.CopyResource(&staging, &target);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let mut pixels = Vec::with_capacity(row_bytes * height as usize);
-            for row in 0..height as usize {
+            for (row, dst) in out.chunks_exact_mut(row_bytes).take(height as usize).enumerate() {
                 let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                pixels.extend_from_slice(std::slice::from_raw_parts(src, row_bytes));
+                dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
             }
             ctx.Unmap(&staging, 0);
-            Ok(pixels)
+            Ok(())
         }
     }
+
+    /// Starts rendering `frame` like [`Renderer::render_to_rgba16`] without waiting for the
+    /// GPU: the picture is drawn, copied to a staging texture and submitted. Read it with
+    /// [`Renderer::finish_rgba16`]; pictures come back in the order they were started. With
+    /// one picture in flight the GPU renders the next frame while the CPU reads the last.
+    /// At most [`Renderer::PIPELINE_DEPTH`] pictures can be in flight.
+    pub fn begin_rgba16(&mut self, frame: &VideoFrame, look: &RenderLook, width: u32, height: u32) -> Result<(), RenderError> {
+        if self.in_flight.len() >= Self::PIPELINE_DEPTH {
+            return Err(RenderError::Unsupported("too many pictures in flight; finish one first".into()));
+        }
+        let format = DXGI_FORMAT_R16G16B16A16_UNORM;
+        let slot = match self.spare_targets.iter().position(|t| t.size == (width, height) && t.format == format) {
+            Some(i) => self.spare_targets.swap_remove(i),
+            None => ReadbackTargets::new(&self.dev.device, (width, height), format)?,
+        };
+        if let Err(e) = self.draw(frame, look, &slot.rtv, (width, height), None, [0.0, 0.0, 0.0, 1.0]) {
+            self.spare_targets.push(slot);
+            return Err(e);
+        }
+        // SAFETY: copying between our own textures, then submitting the recorded work.
+        unsafe {
+            self.dev.context.CopyResource(&slot.staging, &slot.target);
+            self.dev.context.Flush();
+        }
+        self.in_flight.push_back(slot);
+        Ok(())
+    }
+
+    /// Waits for the oldest picture started with [`Renderer::begin_rgba16`] and reads it into
+    /// `out` (resized to `width * height * 4` values, RGBA rows).
+    pub fn finish_rgba16(&mut self, out: &mut Vec<u16>) -> Result<(), RenderError> {
+        let slot = self.in_flight.pop_front().ok_or_else(|| RenderError::Unsupported("no picture in flight".into()))?;
+        let (width, height) = slot.size;
+        let row_bytes = width as usize * 8;
+        out.resize(width as usize * height as usize * 4, 0);
+        // SAFETY: as in `render_to_rgba16`; the staging texture is mapped for reading
+        // `height` rows of `row_bytes`.
+        let result = unsafe {
+            let bytes = std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 2);
+            let ctx = &self.dev.context;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&slot.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map(|()| {
+                for (row, dst) in bytes.chunks_exact_mut(row_bytes).enumerate() {
+                    let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                    dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
+                }
+                ctx.Unmap(&slot.staging, 0);
+            })
+        };
+        self.spare_targets.push(slot);
+        self.spare_targets.truncate(Self::PIPELINE_DEPTH);
+        Ok(result?)
+    }
+
+    /// Pictures started with [`Renderer::begin_rgba16`] and not yet finished.
+    pub fn pictures_in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Pictures that can be in flight at once.
+    pub const PIPELINE_DEPTH: usize = 2;
 }
 
 struct ReadbackTargets {
@@ -548,6 +617,41 @@ struct ReadbackTargets {
     target: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     staging: ID3D11Texture2D,
+}
+
+impl ReadbackTargets {
+    /// A render target and a CPU-readable staging copy of it.
+    fn new(d: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<ReadbackTargets, RenderError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..desc
+        };
+        // SAFETY: valid descriptors.
+        unsafe {
+            let mut target = None;
+            d.CreateTexture2D(&desc, None, Some(&mut target))?;
+            let target = target.unwrap();
+            let mut rtv = None;
+            d.CreateRenderTargetView(&target, None, Some(&mut rtv))?;
+            let mut staging = None;
+            d.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+            Ok(ReadbackTargets { size, format, target, rtv: rtv.unwrap(), staging: staging.unwrap() })
+        }
+    }
 }
 
 /// A 16-bit-per-channel RGBA image read back from the GPU, for export.

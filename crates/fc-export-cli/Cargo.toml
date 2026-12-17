@@ -1,0 +1,29 @@
+[package]
+name = "fc-export-cli"
+description = "framecut-export: headless export of scripted test timelines from the test media, reporting speed, CPU use and validation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "framecut-export"
+path = "src/main.rs"
+
+[dependencies]
+fc-color.workspace = true
+fc-core.workspace = true
+fc-export = { path = "../fc-export" }
+fc-ffmpeg.workspace = true
+fc-media.workspace = true
+fc-platform.workspace = true
+fc-playback.workspace = true
+fc-power.workspace = true
+fc-timeline.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

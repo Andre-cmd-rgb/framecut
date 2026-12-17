@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use fc_core::{Rational, Time};
-use fc_media::{DecodePath, DecodePreferences, MediaError, ProviderRegistry, VideoFrame, VideoSession};
+use fc_media::{
+    DecodePath, DecodePreferences, MediaError, ProviderRegistry, VideoFrame, VideoSession,
+};
 
 /// How far ahead a jump may be before seeking beats decoding through.
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
@@ -60,11 +62,21 @@ impl Cursor {
         let info = self.session.info();
         let path = match &info.path {
             DecodePath::Hardware { device, gpu_frames } => {
-                format!("{} on {device}{}", info.decoder, if *gpu_frames { " (GPU frames)" } else { "" })
+                format!(
+                    "{} on {device}{}",
+                    info.decoder,
+                    if *gpu_frames { " (GPU frames)" } else { "" }
+                )
             }
-            DecodePath::Software { threads } => format!("{} in software, {threads} threads", info.decoder),
+            DecodePath::Software { threads } => {
+                format!("{} in software, {threads} threads", info.decoder)
+            }
         };
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         match &info.fallback_reason {
             Some(r) => format!("{name}: {path} ({r})"),
             None => format!("{name}: {path}"),
@@ -84,7 +96,12 @@ pub(crate) struct Sources {
 
 impl Sources {
     pub fn new(max_open: usize) -> Sources {
-        Sources { open: Vec::new(), max_open: max_open.max(1), tick: 0, used: Vec::new() }
+        Sources {
+            open: Vec::new(),
+            max_open: max_open.max(1),
+            tick: 0,
+            used: Vec::new(),
+        }
     }
 
     pub fn get(
@@ -100,7 +117,9 @@ impl Sources {
             return Ok(&mut self.open[i]);
         }
         if self.open.len() >= self.max_open {
-            let oldest = (0..self.open.len()).min_by_key(|&i| self.open[i].last_use).expect("open session");
+            let oldest = (0..self.open.len())
+                .min_by_key(|&i| self.open[i].last_use)
+                .expect("open session");
             self.open.swap_remove(oldest);
         }
         let session = providers.open_video(path, stream, prefs)?;

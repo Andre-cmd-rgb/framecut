@@ -367,7 +367,10 @@ mod tests {
 
     #[test]
     fn codec_names_read_well() {
-        assert_eq!(VideoCodec::ProRes(ProResProfile::Hq).to_string(), "ProRes 422 HQ");
+        assert_eq!(
+            VideoCodec::ProRes(ProResProfile::Hq).to_string(),
+            "ProRes 422 HQ"
+        );
         assert_eq!(VideoCodec::Hevc.to_string(), "HEVC");
         assert_eq!(Container::Mov.extension(), "mov");
     }
