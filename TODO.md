@@ -80,7 +80,10 @@ _Last updated: 2026-12-17._
 - [ ] `GpuSurface`/`GpuDevice` raw pointers behind safe traits → unsafe contract or typed lease; verify device identity on import, fall back to CPU frames
 - [ ] Export rejects unsupported operations and missing LUTs before rendering (no silent grade fallback)
 - [ ] 👤 Export a graded clip and compare on the PC and the iPhone
-- [ ] ⏳ Verify the Apple Log limited-range reading against Apple's paper and LUT, plus real footage stats (color agent)
+- [x] Apple Log reading verified: formula exact to 1e-12 over every code (Apple ACES IDT + colour-science), limited range confirmed on footage (camera clip piles at code 940), 18% grey → code 492 → Rec.709 0.409; tests in `fc-color/tests/apple_log.rs`
+- [ ] 👤 Run the Apple LUT comparison (needs an Apple Account to download `AppleLogLUTsv1.zip`): `FRAMECUT_APPLE_LOG_LUT=<cube> cargo test -p fc-color`
+- [ ] Super-whites (codes 941–1023, up to +7 stops) show as plain white in the neutral view: consider reaching display white at the top code
+- [ ] Apple Log 2 (iPhone 17 Pro): same curve, Apple Wide Gamut primaries; needs its own input profile
 - [ ] Input profile override control in the UI
 
 ## Milestone 3 — Assemble a film
