@@ -8,20 +8,24 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use fc_media::VideoFrame;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_FRAME_STATISTICS, DXGI_MWA_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassExW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowThreadProcessId, HTTRANSPARENT, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNA,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT,
+    WNDCLASSEXW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{Interface, w};
@@ -55,8 +59,9 @@ struct State {
     visible: bool,
 }
 
-/// A child window that shows video. Create it on the parent window's UI thread; `show` and
-/// `redraw` may be called from any thread.
+/// A child window that shows video. Create it on the parent window's UI thread and call
+/// `set_bounds` and `set_visible` there; `show`, `regrade` and `clear` may be called from any
+/// thread. It may be dropped on any thread.
 pub struct Viewer {
     hwnd: isize,
     device: Arc<D3d11Device>,
@@ -148,6 +153,12 @@ impl Viewer {
                 Flags: 0,
             };
             let swapchain = factory.CreateSwapChainForHwnd(&device.device, hwnd, &desc, None, None)?;
+            // A child window never goes fullscreen; keep DXGI out of the UI thread's message
+            // queue (no Alt+Enter handling, no window monitoring).
+            let _ = factory.MakeWindowAssociation(
+                hwnd,
+                DXGI_MWA_FLAGS(DXGI_MWA_NO_ALT_ENTER.0 | DXGI_MWA_NO_WINDOW_CHANGES.0),
+            );
             let renderer = Renderer::new(device.clone())?;
             Ok(Arc::new(Viewer {
                 hwnd: hwnd.0 as isize,
@@ -182,11 +193,11 @@ impl Viewer {
             let _ = SetWindowPos(self.hwnd(), None, x, y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let mut s = self.lock();
-        if s.size != (w, h) {
-            s.pending_size = Some((w, h));
-            if s.visible && s.last.is_some() {
-                let _ = Self::render_last(&mut s);
-            }
+        // Replaces any size still pending, including with "no change" when the bounds went
+        // back to the current size before the next present.
+        s.pending_size = (s.size != (w, h)).then_some((w, h));
+        if s.pending_size.is_some() && s.visible && s.last.is_some() {
+            let _ = Self::render_last(&mut s);
         }
     }
 
@@ -209,7 +220,9 @@ impl Viewer {
         Self::render_last(&mut s)
     }
 
-    /// Re-presents the current frame with a new look, for grading while paused.
+    /// Re-presents the current frame with a new look, for grading while paused. While playing,
+    /// give the look to the engine instead: a regrade presents an extra frame between the
+    /// engine's, off the source cadence.
     pub fn regrade(&self, look: RenderLook) -> Result<Option<PresentInfo>, RenderError> {
         let mut s = self.lock();
         let Some(last) = s.last.as_mut() else { return Ok(None) };
@@ -254,8 +267,13 @@ impl Viewer {
     fn prepare_target(s: &mut State) -> Result<(), RenderError> {
         if let Some(size) = s.pending_size.take() {
             s.rtv = None;
-            // SAFETY: all back buffer references (the RTV) were released above.
-            unsafe { s.swapchain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))? };
+            // SAFETY: the only back buffer reference (the RTV) was released above and draws
+            // unbind it. Flushing runs Direct3D 11's deferred destruction of that view, without
+            // which ResizeBuffers can fail.
+            unsafe {
+                s.renderer.device().context.Flush();
+                s.swapchain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            }
             s.size = size;
         }
         if s.rtv.is_none() {
@@ -286,22 +304,20 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        // SAFETY: destroying our own window. Must run on the creating thread to succeed; if
-        // not, the window goes away with its parent.
+        // The last reference often goes on a playback or regrade thread, where DestroyWindow
+        // fails (only the creating thread may destroy a window) and the child, possibly still
+        // visible with its last picture, would stay over the UI. There, ask the owner thread
+        // to close it: WM_CLOSE's default handling destroys the window. Posting never blocks.
+        // SAFETY: our own window; both calls are allowed from any thread.
         unsafe {
-            let _ = DestroyWindow(self.hwnd());
+            let owner = GetWindowThreadProcessId(self.hwnd(), None);
+            if owner == GetCurrentThreadId() {
+                let _ = DestroyWindow(self.hwnd());
+            } else if owner != 0 {
+                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
     }
-}
-
-#[allow(dead_code)]
-fn client_rect(hwnd: HWND) -> RECT {
-    let mut r = RECT::default();
-    // SAFETY: plain out-parameter call.
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut r);
-    }
-    r
 }
 
 impl fc_playback::VideoSink for Viewer {
