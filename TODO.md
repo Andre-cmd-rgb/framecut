@@ -53,7 +53,8 @@ _Last updated: 2026-12-17._
 - [ ] Clock handoff when the first audio clip is added, or the last removed, during playback
 - [ ] Renderer draw lock also covers parameter building and LUT work: move CPU work outside it
 - [ ] Software upload: two rotating upload textures instead of `UpdateSubresource` into an in-flight one
-- [ ] One power-policy budget for all active work (playback, export, thumbnails, waveforms); background work pauses first when playback health drops
+- [ ] 🔍 One CPU budget for all active work (`WorkBudget::split`: playback reserved, then sessions, decoders, one on-screen worker, export, background; at risk → background 0) and composition ceilings (`composition_limits`) in fc-power
+- [ ] Adopt the budget in fc-app (owner of the split), fc-playback, fc-export, fc-catalog, fc-waveform
 - [ ] 👤 Windowed bench with the real display and battery energy, unplugged: `cargo run --release -p fc-bench -- --script cuts --fps 24 --seconds 90` (then `--fps 60`)
 
 ## Milestone 2 — One graded shot
