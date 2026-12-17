@@ -17,6 +17,7 @@ use ffmpeg_next::ffi;
 
 use crate::encode::{self, CodecCtx, Dict, Packet, pix_name};
 use crate::frames::OwnedFrame;
+use crate::gain::GainPool;
 use crate::{AVERROR_EAGAIN, PROVIDER, av_err, c_path, ff_err};
 
 /// Most pictures kept for the encoder at once. Encoders hold on to the pictures they were
@@ -99,6 +100,8 @@ struct VideoOut {
     last_pts: Option<i64>,
     /// The picture scaled by [`GAIN_CORRECTION`].
     scratch: Vec<u16>,
+    /// Threads that scale pictures, started with the first RGB picture.
+    gain: Option<GainPool>,
     threads: u16,
 }
 
@@ -189,22 +192,6 @@ fn scale_into(
         }
     }
     Ok(())
-}
-
-/// `dst = src * gain / 65536`, rounded, on up to `threads` threads.
-fn apply_gain(src: &[u16], dst: &mut Vec<u16>, gain: u32, threads: u16) {
-    dst.resize(src.len(), 0);
-    let parts = (threads.clamp(1, 8) as usize).min(src.len() / 65536 + 1);
-    let chunk = src.len().div_ceil(parts).next_multiple_of(4);
-    std::thread::scope(|s| {
-        for (d, s_) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
-            s.spawn(move || {
-                for (o, &i) in d.iter_mut().zip(s_) {
-                    *o = ((u32::from(i) * gain + 32768) >> 16) as u16;
-                }
-            });
-        }
-    });
 }
 
 struct AudioOut {
@@ -417,6 +404,7 @@ impl FfmpegWriter {
                 height: v.height,
                 last_pts: None,
                 scratch: Vec::new(),
+                gain: None,
                 threads,
             },
             audio,
@@ -603,7 +591,12 @@ impl MediaWriter for FfmpegWriter {
         v.last_pts = Some(ticks);
         let i = free_picture(&mut v.pictures, &v.format)?;
         let pixels = &picture.pixels[..row * v.height as usize];
-        apply_gain(pixels, &mut v.scratch, GAIN_CORRECTION, v.threads);
+        let threads = v.threads;
+        v.gain.get_or_insert_with(|| GainPool::new(threads)).apply(
+            pixels,
+            &mut v.scratch,
+            GAIN_CORRECTION,
+        );
         let pixels = &v.scratch[..];
         let frame = &v.pictures[i];
         scale_into(&v.sws, pixels, v.width, v.height, frame)?;
@@ -718,7 +711,7 @@ mod tests {
     fn convert(spec: &WriterSpec, pix: ffi::AVPixelFormat, pixels: &[u16]) -> OwnedFrame {
         let v = &spec.video;
         let mut scratch = Vec::new();
-        apply_gain(pixels, &mut scratch, GAIN_CORRECTION, 2);
+        GainPool::new(2).apply(pixels, &mut scratch, GAIN_CORRECTION);
         let pixels = &scratch[..];
         // Two threads, so slice boundaries are exercised as in the writer.
         let sws = scaler(spec, pix, 2).unwrap();

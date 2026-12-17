@@ -16,6 +16,7 @@ mod audio;
 mod convert;
 mod encode;
 mod frames;
+mod gain;
 mod hw;
 mod log;
 mod probe;
