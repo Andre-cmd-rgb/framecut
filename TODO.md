@@ -109,7 +109,7 @@ _Last updated: 2026-12-17._
   - Multi-entry GPU LUT cache (one entry thrashes in a dissolve between two grades)
   - Cursors per source-time run, so a dissolve between two parts of the same file doesn't seek back and forth
   - Mixer: per-sample gain envelopes and crossfades; speed-changed audio is skipped today
-- [ ] **App UI** (spec done: `docs/design/editing-ui.md` by Claude Fable 5.2, 17 chunks; wave 1 = shared pieces → model edits + generator clips → transition chips, track headers, levels, title editor, recovery): transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
+- [ ] **App UI** (⏳ wave 1 running: shared pieces, recovery, transport · spec: `docs/design/editing-ui.md` by Claude Fable 5.2, 17 chunks; wave 1 = shared pieces → model edits + generator clips → transition chips, track headers, levels, title editor, recovery): transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
 - [ ] Deliver page wired to export: presets (call `available_presets` off the UI thread, ~0.6 s first time), progress, cancel, queue on battery
 - [ ] J/L faster than 1×, reverse playback
 
@@ -129,11 +129,14 @@ _Last updated: 2026-12-17._
 - [x] App name and logo removed from the top bar; sequence name shown once
 - [x] No video drawn while minimized or covered
 - [x] UI polish: icons, compact timeline with head frames, media grid with day labels, Source/Timeline switch, grouped inspector, color sliders that show what they change, shot strip on Color, Deliver lists real presets
-- [ ] 🔍 UI polish review (on screen, via the lock)
+- [x] UI polish review: in-point frames on clips and shots, "Original (proxy being checked)" reasons, narrow-window transport, light-theme contrast ≥ 4.5:1, shot strip no longer copies every clip per redraw; idle window redraws 0 times in 10 s
+- [ ] ⏳ **Rare startup crash: heap corruption (0xc0000374) ~1 s after launch, 2 in ~45 launches, after a force-killed run** (investigation agent)
+- [ ] Timeline can't scroll vertically when tracks overflow
+- [ ] On battery, proxies whose check was postponed aren't checked after plugging in
 - [ ] Scopes on Color (luma waveform, RGB parade): needs a reduced readback or GPU histogram from the engine
-- [ ] Clip head thumbnails at each clip's in-point (needs a catalog thumbnail-at-time call)
+- [x] Clip head thumbnails at each clip's in-point (UI review)
 - [ ] Track names ("B-roll", "Music"): needs a name field and edit in fc-timeline
-- [ ] Prompt to recover autosaved copies at startup
+- [ ] ⏳ Recovery bar for autosaved copies at startup (app UI wave 1)
 - [ ] Tooltips over the video are hidden by the native viewer window
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
 - [ ] Verify DPI changes and moving between monitors
