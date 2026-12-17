@@ -74,6 +74,14 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 - **Heavy commands go through the queue.** Wrap every cargo build, test, clippy, bench or export run in `scripts/heavy.sh` (e.g. `scripts/heavy.sh cargo test -p fc-timeline`). At most two run at once, first come, first served. Start them in the background and keep working while they wait; only block when you have nothing else to do. Timing-sensitive runs (benches) use `scripts/heavy.sh --exclusive` so nothing else runs beside them. `scripts/heavy.sh --status` shows the queue.
 - Stay inside the crate you own for the task. If you need a change in a shared contract, make it in the same change as every implementation, or ask.
 - Run `cargo fmt -p <crate>`, not a workspace-wide format, while others are working.
+- **Commit with a private index, never the shared one.** Others' files sit modified in the same checkout, and anything staged in `.git/index` lands in the next plain `git commit`, which can silently undo another agent's commit. Use:
+  ```
+  GIT_INDEX_FILE=.git/<you>-index git read-tree HEAD
+  GIT_INDEX_FILE=.git/<you>-index git add <your paths>
+  GIT_INDEX_FILE=.git/<you>-index git commit -m "..."
+  git reset -q -- <your paths>
+  ```
+  Never `git add` without `GIT_INDEX_FILE`, never `git reset --soft`/`--hard` or `--amend` (others commit on the same branch), and don't push; the coordinator does.
 - A new crate needs its `Cargo.toml` and `src/lib.rs` written together: the workspace loads every member under `crates/`, so a half-created crate breaks everyone's build.
 
 ## Packaging (Windows)
