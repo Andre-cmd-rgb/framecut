@@ -262,6 +262,10 @@ pub struct WriterInfo {
     pub audio_encoder: Option<String>,
     /// Encoder or conversion threads in use.
     pub threads: u16,
+    /// Encoder options set beyond the spec, by the provider's names, for reports.
+    pub encoder_options: Vec<(String, String)>,
+    /// Problems that didn't stop the writer, for example encoder options it ignored.
+    pub warnings: Vec<String>,
 }
 
 /// Where a writer's time went while pictures and sound were written, summed over the file
