@@ -63,14 +63,36 @@ pub fn init() {
     });
 }
 
-/// The FFmpeg provider. Stateless; sessions own their FFmpeg contexts.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FfmpegProvider;
+/// What an audio session does with a packet its decoder refuses (damaged data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DamagedAudio {
+    /// Skip the packet and go on: a moment of silence is better than losing the rest of the
+    /// sound. For playback and previews.
+    #[default]
+    Skip,
+    /// Report the decoder's error from the next block instead. For export, where a dropout
+    /// must not pass unnoticed.
+    Fail,
+}
+
+/// The FFmpeg provider. Sessions own their FFmpeg contexts; the provider only holds
+/// settings for the sessions and writers it opens.
+#[derive(Debug, Default, Clone)]
+pub struct FfmpegProvider {
+    damaged_audio: DamagedAudio,
+}
 
 impl FfmpegProvider {
+    /// Damaged audio is skipped ([`DamagedAudio::Skip`]).
     pub fn new() -> FfmpegProvider {
         init();
-        FfmpegProvider
+        FfmpegProvider::default()
+    }
+
+    /// Audio sessions opened by this provider handle damaged packets per `policy`.
+    pub fn with_damaged_audio(mut self, policy: DamagedAudio) -> FfmpegProvider {
+        self.damaged_audio = policy;
+        self
     }
 }
 
@@ -128,7 +150,10 @@ impl MediaProvider for FfmpegProvider {
     ) -> Result<Box<dyn AudioSession>, MediaError> {
         init();
         Ok(Box::new(audio::FfmpegAudioSession::open(
-            path, stream, format,
+            path,
+            stream,
+            format,
+            self.damaged_audio,
         )?))
     }
 

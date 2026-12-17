@@ -537,6 +537,21 @@ pub fn export(
     })
 }
 
+/// Fails when the mixer couldn't open or decode the sound of a clip. (Its providers decide
+/// what counts: one that skips damaged packets reports none for them.)
+fn audio_errors(mixer: &TimelineAudio) -> Result<(), ExportError> {
+    if mixer.decode_errors == 0 {
+        return Ok(());
+    }
+    Err(ExportError::Decode {
+        path: PathBuf::new(),
+        message: format!(
+            "the sound of a clip could not be read ({} audio decode errors)",
+            mixer.decode_errors
+        ),
+    })
+}
+
 /// Sends finished pictures and their sound to the encode thread, in output order.
 struct Emitter<'a> {
     job: &'a ExportJob,
@@ -611,6 +626,8 @@ impl Emitter<'_> {
                 &mut self.audio,
             );
             times.audio += t.elapsed();
+            // Sound that couldn't be read would leave a silent gap: stop now, not at the end.
+            audio_errors(&self.mixer)?;
             if self.enc.tx.send(Msg::Audio(self.audio.clone())).is_err() {
                 return Err(ExportError::Render("encode thread stopped".into()));
             }
@@ -809,12 +826,7 @@ fn render_all(
     while !pending.is_empty() {
         finish_one(renderer, pending, &mut out, &mut times, size)?;
     }
-    if out.mixer.decode_errors > 0 {
-        return Err(ExportError::Decode {
-            path: PathBuf::new(),
-            message: format!("{} audio decode errors", out.mixer.decode_errors),
-        });
-    }
+    audio_errors(&out.mixer)?;
     Ok((times, std::mem::take(&mut sources.used)))
 }
 

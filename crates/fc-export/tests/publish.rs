@@ -11,7 +11,7 @@ use fc_export::{
     CancelToken, ExportContext, ExportError, ExportJob, FrameRenderer, PARTIAL_MARKER, Preset,
     is_partial_of,
 };
-use fc_ffmpeg::FfmpegProvider;
+use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
     AudioFormat, AudioSession, DecodePreferences, EncodePreferences, EncoderProbe, GpuDevice,
     MediaError, MediaProvider, MediaWriter, ProviderRegistry, SourceDescription, StreamTimes,
@@ -107,7 +107,9 @@ fn gap_job(seq: Arc<Sequence>, out: &Path) -> ExportJob {
 }
 
 fn ffmpeg_context() -> ExportContext {
-    let providers = registry(Arc::new(FfmpegProvider::new()));
+    let providers = registry(Arc::new(
+        FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
+    ));
     let resolver = ProbeResolver::new(providers.clone(), ProfileRegistry::with_builtins());
     context(providers, Arc::new(resolver))
 }

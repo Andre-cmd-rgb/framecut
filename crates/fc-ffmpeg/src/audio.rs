@@ -13,8 +13,12 @@ use ffmpeg_next::packet::Ref as _;
 use crate::convert::{self, NOPTS};
 use crate::frames::OwnedFrame;
 use crate::{
-    AVERROR_EAGAIN, av_err, discard_other_streams, ff_err, open_input_for_decoding, read_packet,
+    AVERROR_EAGAIN, DamagedAudio, av_err, discard_other_streams, ff_err, open_input_for_decoding,
+    read_packet,
 };
+
+/// Output frames asked of the resampler per call when emptying it at the end of a stream.
+const FLUSH_FRAMES: usize = 4096;
 
 /// Samples decoded before a seek target, at least: transform codecs like AAC rebuild each
 /// frame from its overlap with the one before, so the first frame after a jump is wrong.
@@ -69,6 +73,7 @@ pub struct FfmpegAudioSession {
     /// Where the next block starts if its frame carries no timestamp: the end of the last
     /// block (or the stream start, or where a seek went).
     next_start: Time,
+    damaged: DamagedAudio,
 }
 
 /// Start of a block whose first decoded sample has timestamp `ts` (`NOPTS` when the frame
@@ -105,6 +110,7 @@ impl FfmpegAudioSession {
         path: &Path,
         stream: u32,
         format: AudioFormat,
+        damaged: DamagedAudio,
     ) -> Result<FfmpegAudioSession, MediaError> {
         if format.channels == 0 || format.sample_rate == 0 {
             return Err(MediaError::Unsupported(format!(
@@ -159,6 +165,7 @@ impl FfmpegAudioSession {
             seek_target: None,
             preroll,
             next_start: start,
+            damaged,
         })
     }
 
@@ -180,15 +187,29 @@ impl FfmpegAudioSession {
                 match read_packet(&mut self.packet, &mut self.input) {
                     Ok(()) if self.packet.stream() != self.stream => continue,
                     Ok(()) => {
-                        // A packet the decoder refuses (damaged) is skipped: a moment of
-                        // silence is better than losing the rest of the sound.
                         // SAFETY: valid decoder and packet.
-                        unsafe {
+                        let r = unsafe {
                             ffi::avcodec_send_packet(
                                 self.decoder.as_mut_ptr(),
                                 self.packet.as_ptr(),
                             )
                         };
+                        // A packet the decoder refuses (damaged) is skipped when playing: a
+                        // moment of silence is better than losing the rest of the sound.
+                        if r < 0 && self.damaged == DamagedAudio::Fail {
+                            let at = self
+                                .packet
+                                .pts()
+                                .and_then(|pts| convert::ts(pts, self.tb))
+                                .map_or_else(
+                                    || "a packet".to_string(),
+                                    |t| format!("the packet at {:.3} s", t.as_secs_f64()),
+                                );
+                            return Err(ff_err(
+                                &format!("decode audio: {at} was refused"),
+                                av_err(r),
+                            ));
+                        }
                         break;
                     }
                     Err(ffmpeg_next::Error::Eof) => {
@@ -291,6 +312,48 @@ impl FfmpegAudioSession {
             samples: Arc::from(out),
         })
     }
+
+    /// At the end of the stream: the samples still inside the resampler (a rate converter
+    /// holds back the last few for its filter), as a block right after the last one. Asks
+    /// with no input until the resampler gives nothing more, as FFmpeg's contract says.
+    /// `None` when it held nothing; the resampler is gone afterwards.
+    fn flush(&mut self) -> Result<Option<AudioBlock>, MediaError> {
+        let Some(swr) = self.swr.take() else {
+            return Ok(None);
+        };
+        let ch = self.format.channels as usize;
+        let mut out: Vec<f32> = Vec::new();
+        loop {
+            let at = out.len();
+            out.resize(at + FLUSH_FRAMES * ch, 0.0);
+            let out_ptr = out[at..].as_mut_ptr() as *mut u8;
+            // SAFETY: valid resampler; the output holds `FLUSH_FRAMES` frames; no input.
+            let n =
+                unsafe { ffi::swr_convert(swr.ctx, &out_ptr, FLUSH_FRAMES as i32, ptr::null(), 0) };
+            if n < 0 {
+                return Err(ff_err("resample", av_err(n)));
+            }
+            out.truncate(at + n as usize * ch);
+            if n == 0 {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        let rate = self.format.sample_rate;
+        let start = self.next_start;
+        let frames = (out.len() / ch) as i64;
+        self.next_start = start
+            .checked_add(Time::from_seconds(Rational::new(frames, i64::from(rate))))
+            .map_err(|e| ff_err("audio time", e))?;
+        Ok(Some(AudioBlock {
+            stream: self.stream as u32,
+            start,
+            format: self.format,
+            samples: Arc::from(out),
+        }))
+    }
 }
 
 impl AudioSession for FfmpegAudioSession {
@@ -339,10 +402,13 @@ impl AudioSession for FfmpegAudioSession {
 
     fn next_block(&mut self) -> Result<Option<AudioBlock>, MediaError> {
         loop {
-            let Some(frame) = self.receive()? else {
-                return Ok(None);
+            let mut block = match self.receive()? {
+                Some(frame) => self.convert(&frame)?,
+                None => match self.flush()? {
+                    Some(tail) => tail,
+                    None => return Ok(None),
+                },
             };
-            let mut block = self.convert(&frame)?;
             if block.samples.is_empty() {
                 continue;
             }
@@ -390,5 +456,131 @@ mod tests {
         );
         // A damaged timestamp is an error, not a panic.
         assert!(block_start(i64::MAX, TimeBase::new(1001, 48_000), 0, 48_000, at(0)).is_err());
+    }
+
+    /// Writes a WAV file of interleaved 32-bit float `samples`, then `extra` bytes of data:
+    /// fewer than one sample frame, which the decoder refuses as a damaged packet.
+    fn write_wav(path: &Path, rate: u32, channels: u16, samples: &[f32], extra: usize) {
+        let data = samples.len() * 4 + extra;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&((36 + data + data % 2) as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * u32::from(channels) * 4).to_le_bytes());
+        b.extend_from_slice(&(channels * 4).to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(data as u32).to_le_bytes());
+        for s in samples {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        b.resize(b.len() + extra + data % 2, 0);
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn temp_wav(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("fc-ffmpeg-{name}-{}.wav", std::process::id()))
+    }
+
+    /// Every block until the end (or the first error), checking they follow each other.
+    /// (Within a sample: when resampling, a block's start comes from its frame's timestamp,
+    /// which falls between output samples.)
+    fn read_all(s: &mut FfmpegAudioSession) -> (Vec<f32>, Result<(), MediaError>) {
+        let mut out = Vec::new();
+        let mut next: Option<Time> = None;
+        loop {
+            match s.next_block() {
+                Ok(Some(b)) => {
+                    if let Some(t) = next {
+                        let gap = (b.start - t).as_secs_f64().abs();
+                        assert!(
+                            gap * f64::from(b.format.sample_rate) < 1.0,
+                            "blocks follow each other: {} after {t}",
+                            b.start
+                        );
+                    }
+                    next = Some(
+                        b.start
+                            + Time::from_seconds(Rational::new(
+                                b.frames() as i64,
+                                i64::from(b.format.sample_rate),
+                            )),
+                    );
+                    out.extend_from_slice(&b.samples);
+                }
+                Ok(None) => return (out, Ok(())),
+                Err(e) => return (out, Err(e)),
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_keeps_the_last_samples() {
+        crate::init();
+        // One second at 44.1 kHz with a click on the first and the last sample.
+        let n = 44_100;
+        let mut samples = vec![0f32; n * 2];
+        for i in [0, n - 1] {
+            samples[i * 2] = 1.0;
+            samples[i * 2 + 1] = 1.0;
+        }
+        let path = temp_wav("resample-tail");
+        write_wav(&path, 44_100, 2, &samples, 0);
+        let mut s = FfmpegAudioSession::open(&path, 0, AudioFormat::STEREO_48K, DamagedAudio::Fail)
+            .unwrap();
+        let (out, end) = read_all(&mut s);
+        let _ = std::fs::remove_file(&path);
+        end.unwrap();
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        // Exactly one second at 48 kHz, give or take a sample of rounding.
+        assert!(
+            left.len().abs_diff(48_000) <= 1,
+            "{} frames instead of 48000",
+            left.len()
+        );
+        let peak = |range: std::ops::Range<usize>| {
+            range
+                .map(|i| (i, left[i].abs()))
+                .fold((0, 0f32), |a, b| if b.1 > a.1 { b } else { a })
+        };
+        // The first click at output sample 0, the last at 44099 * 48000 / 44100 = 47998.9.
+        let (at, v) = peak(0..16);
+        assert!(at <= 1 && v > 0.5, "first click: {v} at {at}");
+        let (at, v) = peak(left.len() - 16..left.len());
+        assert!(
+            (47_997..=47_999).contains(&at) && v > 0.5,
+            "last click: {v} at {at}"
+        );
+        // Silence in between.
+        let (at, v) = peak(64..left.len() - 64);
+        assert!(v < 1e-3, "{v} at {at}");
+        // Nothing more after the end.
+        assert!(s.next_block().unwrap().is_none());
+    }
+
+    #[test]
+    fn damaged_packets_are_skipped_or_reported() {
+        crate::init();
+        // 8192 frames (64 KiB, whole packets) and then a stray byte: a last packet too short
+        // for one sample frame, which the decoder refuses.
+        let samples: Vec<f32> = (0..8192 * 2).map(|i| (i % 7) as f32 / 8.0).collect();
+        let path = temp_wav("damaged");
+        write_wav(&path, 48_000, 2, &samples, 1);
+        let open =
+            |policy| FfmpegAudioSession::open(&path, 0, AudioFormat::STEREO_48K, policy).unwrap();
+        let (skipped, end) = read_all(&mut open(DamagedAudio::Skip));
+        let (failed, err) = read_all(&mut open(DamagedAudio::Fail));
+        let _ = std::fs::remove_file(&path);
+        // Playback skips it and keeps everything else.
+        end.unwrap();
+        assert_eq!(skipped, samples);
+        // Export hears about it, after every good sample.
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(failed, samples);
     }
 }

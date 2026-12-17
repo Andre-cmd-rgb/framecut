@@ -13,7 +13,7 @@ use fc_export::{
     ExportContext, ExportError, ExportEvent, ExportHandle, ExportJob, FrameRenderer, Preset,
     REC709_LIMITED, available_presets, is_partial_of,
 };
-use fc_ffmpeg::FfmpegProvider;
+use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
     ChromaSubsampling, DecodePreferences, EncodePreferences, FrameData, GpuDevice,
     HardwarePreference, MediaProvider, ProviderRegistry, VideoFrame,
@@ -63,7 +63,9 @@ fn renderer() -> Option<D3d11FrameRenderer> {
 
 fn providers() -> ProviderRegistry {
     let mut p = ProviderRegistry::new();
-    p.register(Arc::new(FfmpegProvider::new()));
+    p.register(Arc::new(
+        FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
+    ));
     p
 }
 

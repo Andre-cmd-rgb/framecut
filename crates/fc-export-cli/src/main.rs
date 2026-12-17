@@ -32,7 +32,7 @@ use fc_export::{
     ExportContext, ExportEvent, ExportHandle, ExportJob, Preset, available_presets, export_threads,
     suggests_queueing,
 };
-use fc_ffmpeg::FfmpegProvider;
+use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::ProviderRegistry;
 use fc_playback::ProbeResolver;
 use fc_playback::grade::GradeParams;
@@ -209,7 +209,10 @@ fn run() -> Result<(), String> {
     let revision = revision();
     println!("run {run_id}, revision {revision}");
     let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(FfmpegProvider::new()));
+    // An export must not skip sound it can't decode: it fails instead.
+    providers.register(Arc::new(
+        FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
+    ));
 
     let observation = fc_platform::power_monitor().observe();
     let user = match args.profile.as_str() {
