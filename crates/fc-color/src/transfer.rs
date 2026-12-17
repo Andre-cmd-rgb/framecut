@@ -161,17 +161,20 @@ impl Bt1886 {
 /// ```
 ///
 /// Source: Apple Inc., *Apple Log Profile White Paper* (2023),
-/// <https://developer.apple.com/download/all/?q=Apple%20log%20profile>. The constants in
-/// [`AppleLog::PUBLISHED`] are cross-checked against the ACES IDT Apple ships
+/// <https://developer.apple.com/download/all/?q=Apple%20log%20profile> (Apple Account
+/// sign-in). The constants in [`AppleLog::PUBLISHED`] are cross-checked against the ACES
+/// IDT Apple ships
 /// (<https://github.com/ampas/aces-dev/blob/528c78fe2c0f4e7eb322581e98aba05de79466cb/transforms/ctl/idt/vendorSupplied/apple/IDT.Apple.AppleLog_BT2020.ctl>)
 /// and colour-science's implementation, whose doctest maps 0.18 to 0.4882724585.
 ///
 /// `P` is the normalized signal after the Y′CbCr matrix and range expansion, so the file's
-/// range tag decides its code values. iPhone files are tagged limited range: `P = 0` is
-/// 10-bit code 64, 18% grey is code 492 and `P = 1` (reflectance 12.0) is code 940. The
-/// curve itself is defined on `P` in `[0, 1]`; reading that as the tagged video range is
-/// what tools that honor the range tag do, but it has not been checked against Apple
-/// reference images here.
+/// range tag decides its code values. The paper quotes code values on the full 0–1023
+/// scale of `P` (18% grey is 500). iPhone files are captured in video-range pixel formats
+/// and tagged limited range, so in the file `P = 0` is 10-bit code 64, 18% grey is code
+/// 492 and `P = 1` (reflectance 12.0) is code 940. The camera also writes super-whites
+/// above 940 (`P > 1`); they decode on the log segment, up to reflectance 25.9 at code
+/// 1023. `tests/apple_log.rs` checks this curve against the paper over every 10-bit code,
+/// and `testdata/apple-log.md` records the sources and what real footage shows.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppleLog {

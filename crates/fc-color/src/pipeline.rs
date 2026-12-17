@@ -470,7 +470,11 @@ mod tests {
             assert!((shown - s.powf(2.4)).abs() < 1e-12, "{s}: {shown}");
         }
         // Black, white and out-of-range signals.
-        assert_close(rec709_to_srgb_display([0.0, 1.0, -0.1]), [0.0, 1.0, 0.0], 1e-15);
+        assert_close(
+            rec709_to_srgb_display([0.0, 1.0, -0.1]),
+            [0.0, 1.0, 0.0],
+            1e-15,
+        );
         assert!((rec709_to_srgb_display([1.2; 3])[0] - 1.0).abs() < 1e-15);
         // Grey (Rec.709 0.409) is sent darker than the raw signal: 0.376.
         let grey = rec709_to_srgb_display([rec709_oetf(0.18); 3])[0];
