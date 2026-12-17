@@ -74,6 +74,17 @@ Decode each source through its input profile into floating-point scene light in 
 
 An input profile is data, not code. It holds a name, a transfer function (a built-in curve family with parameters, or a 1D table), primaries and white point, the default YUV matrix and range, and rules that match it to camera metadata. Apple Log is the first profile. S-Log3, V-Log or D-Log are new files. A profile that needs a new curve family adds one shader function, its CPU reference and reference patches.
 
+## Compositing, transitions and titles
+
+Milestone 3 adds layers. The design keeps the single-clip path as cheap as it is today.
+
+- **Timeline model.** A transition is an explicit object between two adjacent clips on one track: kind (cross-dissolve, dip to black, dip to white), duration, and alignment (centered on the cut by default). It may only use source frames that exist beyond each clip's edit point (handles); an edit that would need more is refused, as Resolve does. Generator clips (titles, solid colors) are clips whose media is a versioned generator spec instead of a file, so they edit, link, trim and undo like any clip. Each video clip gets an opacity, stored as an operation next to its grade.
+- **Query.** `Sequence::at(t)` reports, per video track top first, the clip or the two clips of a running transition with the transition's progress. Fully opaque layers hide everything below, so the engine stops there: covered layers are never decoded.
+- **Order of operations.** Each source is graded on its own (input profile, grade, look) into the display signal, as today. Layers then blend bottom to top in display space, which matches Resolve's default behavior for dissolves. Titles and other generators are drawn in display space after the grade and are never graded. One compositing pass on the GPU per output frame; with a single opaque layer it is skipped entirely and the grade writes straight to the target.
+- **Playback.** A queued frame holds every layer it needs. Near a dissolve the decode thread keeps two cursors in step and prepares the incoming clip's decoder as for a cut. Titles rasterize once per output size (`fc-titles`) and upload once as a texture.
+- **Export** uses the same compositor and the same order, so preview and export match.
+- **Audio** follows the picture: dissolves crossfade linked audio by default; audio gain and fades are per-clip operations mixed by `TimelineAudio`.
+
 ## Choosing a playback path
 
 1. Probe the actual tracks. A MOV container can carry different codecs. Treat container reading, video decoding, audio decoding, encoding and container writing as separate capabilities. One provider may handle several steps internally to avoid extra copies. See [FFmpeg's pipeline overview](https://ffmpeg.org/ffmpeg.html#Detailed-description).
