@@ -286,7 +286,6 @@ impl FfmpegWriter {
         path: &Path,
         spec: &WriterSpec,
         prefs: &EncodePreferences,
-        encoder_options: &[(String, String)],
     ) -> Result<FfmpegWriter, MediaError> {
         let v = &spec.video;
         let cand = encode::choose(v, prefs).map_err(|reason| MediaError::PathUnavailable {
@@ -324,19 +323,12 @@ impl FfmpegWriter {
         // SAFETY: the output format is set by the allocation above.
         let global = unsafe { (*(*oc).oformat).flags & ffi::AVFMT_GLOBALHEADER != 0 };
 
-        let opened =
-            encode::open_encoder(cand, v, threads, global, encoder_options).map_err(|reason| {
-                MediaError::PathUnavailable {
-                    path: "video encoder",
-                    reason: format!("{}: {reason}", cand.name),
-                }
-            })?;
-        let encode::OpenEncoder {
-            ctx: venc,
-            pix,
-            options,
-            unused,
-        } = opened;
+        let (venc, pix) = encode::open_encoder(cand, v, threads, global).map_err(|reason| {
+            MediaError::PathUnavailable {
+                path: "video encoder",
+                reason: format!("{}: {reason}", cand.name),
+            }
+        })?;
         // SAFETY: a new stream on our muxer, described by the open encoder.
         let vstream = unsafe {
             let st = ffi::avformat_new_stream(oc, ptr::null());
@@ -402,11 +394,6 @@ impl FfmpegWriter {
             pixel_format: pix_name(pix),
             audio_encoder: audio.as_ref().map(|_| "aac".to_string()),
             threads,
-            encoder_options: options,
-            warnings: unused
-                .iter()
-                .map(|(k, v)| format!("{} did not use the option {k}={v}", cand.name))
-                .collect(),
         };
         Ok(FfmpegWriter {
             video: VideoOut {

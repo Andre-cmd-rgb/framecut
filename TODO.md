@@ -70,12 +70,12 @@ _Last updated: 2026-12-17._
 - [ ] ⏳ Resampler tail flushed at end of file; audio packet errors reported in export (export agent)
 - [ ] ⏳ Writer spawns up to 8 threads per frame for the gain pass → persistent pool (export agent)
 - [ ] ⏳ Export timing split per stage, unique run ids in summaries, AMF tuning table (export agent)
-- [ ] Faster 4K HEVC export, step 1: Y′CbCr P010 conversion on the GPU (WGSL pass after the grade), pooled P010 readback, no CPU gain pass (−62% readback bytes; now ~0.5–0.6× real time, target >1×)
+- [ ] Faster 4K HEVC export, step 1: Y′CbCr P010 conversion on the GPU (⏳ WGSL pass + CPU mirror in fc-render now; D3D11 wiring after the engine round), pooled P010 readback, no CPU gain pass (−62% readback bytes; now ~0.5–0.6× real time, target >1×)
 - [ ] Faster 4K HEVC export, step 2: render into a D3D11 `hw_frames_ctx` P010 pool and hand textures to AMF directly; `MediaWriter` negotiates planar/GPU inputs
 - [ ] `GpuSurface`/`GpuDevice` raw pointers behind safe traits → unsafe contract or typed lease; verify device identity on import, fall back to CPU frames
 - [ ] Export rejects unsupported operations and missing LUTs before rendering (no silent grade fallback)
 - [ ] 👤 Export a graded clip and compare on the PC and the iPhone
-- [ ] Verify the Apple Log limited-range reading against a grey chart or Apple's LUT
+- [ ] ⏳ Verify the Apple Log limited-range reading against Apple's paper and LUT, plus real footage stats (color agent)
 - [ ] Input profile override control in the UI
 
 ## Milestone 3 — Assemble a film
@@ -94,21 +94,22 @@ _Last updated: 2026-12-17._
 - [x] Transitions in the model: cross-dissolve, dip to black/white, handle limits
 - [x] Generator clips (titles, solid color), opacity, audio gain and fades in the model
 - [x] Transitions model review: exact handles at fractional rates and speeds, no flash frames, −3 dB crossfades, 20k damaged files without a panic; `composite_into`/`audio_parts_into` reuse the caller's list
-- [ ] ⏳ A 1.0 build editing a 1.1 file leaves stale transitions that 1.1 refuses (`TransitionNotAdjacent`): drop stale transitions on load instead
-- [ ] ⏳ Roll edit that keeps the transition (two trims in a batch remove it today)
-- [ ] ⏳ Odd-length dips starting or ending at the cut never reach pure color (a 3-frame dip still shows a third of the picture)
+- [ ] 🔍 Stale transitions dropped on load and reported (`Project::dropped_transitions()`)
+- [ ] 🔍 Roll edit (`Edit::Roll`) keeps the transition on the cut
+- [ ] 🔍 Every dip reaches pure color at the frame nearest its midpoint
 - [ ] Locked linked track refuses the whole transition edit with `with_linked`: fine by design, explain it in the UI
 - [x] Title rendering (`fc-titles`): Inter font, lower thirds, place-and-date, safe areas, fades
 - [x] Titles review: right-to-left and mixed-script lines, Unicode line breaking (CJK, URLs, soft hyphens), hostile specs bounded, per-line buffers (4K lower third ~6 ms)
-- [ ] ⏳ Fallback fonts for scripts Inter lacks (Arabic, Tifinagh, CJK, emoji show as boxes): bundle OFL Noto Arabic + Tifinagh now and ship their licenses in `package.ps1` (CJK is large: load on demand)
-- [ ] ⏳ Mirror the template's default alignment for right-to-left text
-- [ ] **Compositing in playback**: dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
+- [ ] 🔍 Fallback fonts: Noto Sans Arabic + Tifinagh bundled (+201 KB), per-script fallback, licenses packaged
+- [ ] More fallback scripts: Hebrew, CJK (large: load on demand), emoji; a heavier Arabic weight to match Inter semibold
+- [ ] 🔍 Right-to-left lines mirror the template's default alignment
+- [ ] **Compositing in playback** (⏳ design: `docs/design/compositing.md`, GPT-6.3 Astra): dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
   - One immutable evaluated frame plan shared by playback and export; direct path for one opaque layer; dedicated two-source dissolve
   - Multi-entry GPU LUT cache (one entry thrashes in a dissolve between two grades)
   - Cursors per source-time run, so a dissolve between two parts of the same file doesn't seek back and forth
   - Mixer: per-sample gain envelopes and crossfades; speed-changed audio is skipped today
-- [ ] **App UI**: transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
+- [ ] **App UI** (⏳ design: `docs/design/editing-ui.md`, Claude Fable 5.2): transitions on the timeline, title editor, opacity/gain controls, waveforms on audio clips, generator clip names, notice when edits remove transitions
 - [ ] Deliver page wired to export: presets (call `available_presets` off the UI thread, ~0.6 s first time), progress, cancel, queue on battery
 - [ ] J/L faster than 1×, reverse playback
 

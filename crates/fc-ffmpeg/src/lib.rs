@@ -80,11 +80,10 @@ pub enum DamagedAudio {
 #[derive(Debug, Default, Clone)]
 pub struct FfmpegProvider {
     damaged_audio: DamagedAudio,
-    encoder_options: Vec<(String, String)>,
 }
 
 impl FfmpegProvider {
-    /// Damaged audio is skipped ([`DamagedAudio::Skip`]); encoders get Framecut's settings.
+    /// Damaged audio is skipped ([`DamagedAudio::Skip`]).
     pub fn new() -> FfmpegProvider {
         init();
         FfmpegProvider::default()
@@ -93,15 +92,6 @@ impl FfmpegProvider {
     /// Audio sessions opened by this provider handle damaged packets per `policy`.
     pub fn with_damaged_audio(mut self, policy: DamagedAudio) -> FfmpegProvider {
         self.damaged_audio = policy;
-        self
-    }
-
-    /// Extra options for the video encoders of writers this provider opens, by FFmpeg's
-    /// names, applied after (and overriding) Framecut's own settings. For measuring encoder
-    /// tuning; options the encoder doesn't use are reported in [`fc_media::WriterInfo`]'s
-    /// warnings. Encoder checks ([`MediaProvider::probe_encoder`]) don't use them.
-    pub fn with_encoder_options(mut self, options: Vec<(String, String)>) -> FfmpegProvider {
-        self.encoder_options = options;
         self
     }
 }
@@ -188,12 +178,7 @@ impl MediaProvider for FfmpegProvider {
         prefs: &fc_media::EncodePreferences,
     ) -> Result<Box<dyn fc_media::MediaWriter>, MediaError> {
         init();
-        Ok(Box::new(writer::FfmpegWriter::create(
-            path,
-            spec,
-            prefs,
-            &self.encoder_options,
-        )?))
+        Ok(Box::new(writer::FfmpegWriter::create(path, spec, prefs)?))
     }
 }
 

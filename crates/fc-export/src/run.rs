@@ -99,10 +99,6 @@ pub struct ExportReport {
     pub decode: Vec<String>,
     pub renderer: String,
     pub threads: u16,
-    /// Encoder options the writer set beyond the preset, for reports.
-    pub encoder_options: Vec<(String, String)>,
-    /// Problems that didn't stop the export, for example encoder options that were ignored.
-    pub warnings: Vec<String>,
     pub bytes: u64,
     /// From the call to the published file, everything included.
     pub wall: Duration,
@@ -532,8 +528,6 @@ pub fn export(
         decode: sources,
         renderer: renderer.describe(),
         threads,
-        encoder_options: info.encoder_options,
-        warnings: info.warnings,
         bytes: summary.bytes,
         wall,
         speed: duration.as_secs_f64() / wall.as_secs_f64().max(1e-9),

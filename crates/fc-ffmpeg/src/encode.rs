@@ -289,99 +289,13 @@ fn with_reason(message: String, logged: &[String]) -> String {
     }
 }
 
-/// An open encoder and the options it was opened with.
-pub(crate) struct OpenEncoder {
-    pub ctx: CodecCtx,
-    pub pix: Pix,
-    /// Options set beyond the codec context's fields, in the order they were set.
-    pub options: Vec<(String, String)>,
-    /// Options the encoder didn't take (unknown to it, or not applicable).
-    pub unused: Vec<(String, String)>,
-}
-
-/// Framecut's options for an encoder family (FFmpeg's names).
-fn family_options(cand: &Candidate, video: &VideoEncoding) -> Vec<(&'static str, String)> {
-    let vbr = matches!(video.rate, RateControl::Vbr { .. });
-    let mut o: Vec<(&'static str, String)> = Vec::new();
-    let mut set = |k: &'static str, v: &str| o.push((k, v.to_string()));
-    match cand.family {
-        Family::Amf => {
-            set("usage", "transcoding");
-            set("quality", "quality");
-            if vbr {
-                set("rc", "vbr_peak");
-            }
-        }
-        Family::Nvenc => {
-            set("preset", "p5");
-            set("tune", "hq");
-            if vbr {
-                set("rc", "vbr");
-            }
-        }
-        Family::Qsv => {
-            set("preset", "medium");
-        }
-        Family::MediaFoundation => {
-            // Hardware only: Windows' software MFTs are slower than our software encoders
-            // and would hide that the GPU path failed.
-            set("hw_encoding", "1");
-            if vbr {
-                set("rate_control", "pc_vbr");
-            }
-        }
-        Family::OpenH264 => {
-            set("rc_mode", "bitrate");
-        }
-        Family::Kvazaar => {}
-        Family::ProResKs => {
-            if let VideoCodec::ProRes(p) = video.codec {
-                set(
-                    "profile",
-                    match p {
-                        ProResProfile::Proxy => "proxy",
-                        ProResProfile::Lt => "lt",
-                        ProResProfile::Standard => "standard",
-                        ProResProfile::Hq => "hq",
-                    },
-                );
-            }
-            // Apple's vendor code, which some players check.
-            set("vendor", "apl0");
-        }
-        Family::SvtAv1 => {
-            set("preset", "8");
-        }
-    }
-    o
-}
-
-/// The entries of `dict`, in order.
-fn dict_entries(dict: &Dict) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut e: *const ffi::AVDictionaryEntry = ptr::null();
-    loop {
-        // SAFETY: iterating a valid (possibly empty) dictionary from the previous entry; an
-        // empty key with IGNORE_SUFFIX matches every entry.
-        e = unsafe { ffi::av_dict_get(dict.0, c"".as_ptr(), e, ffi::AV_DICT_IGNORE_SUFFIX) };
-        if e.is_null() {
-            return out;
-        }
-        // SAFETY: entries hold NUL-terminated key and value.
-        let (k, v) = unsafe { (cstr((*e).key), cstr((*e).value)) };
-        out.push((k.unwrap_or_default(), v.unwrap_or_default()));
-    }
-}
-
 /// Opens `cand` with the settings of `video`. `threads` bounds software encoder threads.
-/// `extra` options (FFmpeg's names) are set after Framecut's own and override them.
 pub(crate) fn open_encoder(
     cand: &Candidate,
     video: &VideoEncoding,
     threads: u16,
     global_header: bool,
-    extra: &[(String, String)],
-) -> Result<OpenEncoder, String> {
+) -> Result<(CodecCtx, Pix), String> {
     let name = CString::new(cand.name).unwrap();
     // SAFETY: lookup by name.
     let codec = unsafe { ffi::avcodec_find_encoder_by_name(name.as_ptr()) };
@@ -461,18 +375,55 @@ pub(crate) fn open_encoder(
             _ => {}
         }
     }
-    let mut options: Vec<(String, String)> = family_options(cand, video)
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-    for (k, v) in extra {
-        match options.iter_mut().find(|(key, _)| key == k) {
-            Some(o) => o.1 = v.clone(),
-            None => options.push((k.clone(), v.clone())),
+    let vbr = matches!(video.rate, RateControl::Vbr { .. });
+    match cand.family {
+        Family::Amf => {
+            opts.set("usage", "transcoding");
+            opts.set("quality", "quality");
+            if vbr {
+                opts.set("rc", "vbr_peak");
+            }
         }
-    }
-    for (k, v) in &options {
-        opts.set(k, v);
+        Family::Nvenc => {
+            opts.set("preset", "p5");
+            opts.set("tune", "hq");
+            if vbr {
+                opts.set("rc", "vbr");
+            }
+        }
+        Family::Qsv => {
+            opts.set("preset", "medium");
+        }
+        Family::MediaFoundation => {
+            // Hardware only: Windows' software MFTs are slower than our software encoders
+            // and would hide that the GPU path failed.
+            opts.set("hw_encoding", "1");
+            if vbr {
+                opts.set("rate_control", "pc_vbr");
+            }
+        }
+        Family::OpenH264 => {
+            opts.set("rc_mode", "bitrate");
+        }
+        Family::Kvazaar => {}
+        Family::ProResKs => {
+            if let VideoCodec::ProRes(p) = video.codec {
+                opts.set(
+                    "profile",
+                    match p {
+                        ProResProfile::Proxy => "proxy",
+                        ProResProfile::Lt => "lt",
+                        ProResProfile::Standard => "standard",
+                        ProResProfile::Hq => "hq",
+                    },
+                );
+            }
+            // Apple's vendor code, which some players check.
+            opts.set("vendor", "apl0");
+        }
+        Family::SvtAv1 => {
+            opts.set("preset", "8");
+        }
     }
     // SAFETY: opening a configured context; options left in `opts` were not recognized.
     let (r, logged) = log::capture(|| unsafe { ffi::avcodec_open2(ctx.0, codec, &mut opts.0) });
@@ -482,18 +433,12 @@ pub(crate) fn open_encoder(
             &logged,
         ));
     }
-    let unused = dict_entries(&opts);
-    Ok(OpenEncoder {
-        ctx,
-        pix,
-        options,
-        unused,
-    })
+    Ok((ctx, pix))
 }
 
 /// Opens the candidate and encodes one black picture.
 fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
-    let OpenEncoder { ctx, pix, .. } = open_encoder(cand, video, 1, true, &[])?;
+    let (ctx, pix) = open_encoder(cand, video, 1, true)?;
     let frame = OwnedFrame::alloc();
     let pkt = Packet::alloc();
     // SAFETY: a fresh frame sized for the encoder; filled black before sending.
