@@ -84,7 +84,7 @@ _Last updated: 2026-12-17._
 - [ ] ⏳ Resampler tail flushed at end of file; audio packet errors reported in export (export agent)
 - [ ] ⏳ Writer spawns up to 8 threads per frame for the gain pass → persistent pool (export agent)
 - [ ] ⏳ Export timing split per stage, unique run ids in summaries, AMF tuning table (export agent)
-- [ ] Faster 4K HEVC export, step 1: Y′CbCr P010 conversion on the GPU (⏳ WGSL pass + CPU mirror in fc-render now; D3D11 wiring after the engine round), pooled P010 readback, no CPU gain pass (−62% readback bytes; now ~0.5–0.6× real time, target >1×)
+- [ ] Faster 4K HEVC export, step 1: P010 conversion on the GPU. Shader done (`daac926`, needs review): `fc_render::CONVERT_WGSL`, `fs_luma` → R16, `fs_chroma` → RG16, fixed-point so GPU = CPU mirror bit for bit (checked on the 780M), swscale-identical siting, within 1 code of swscale. Next: D3D11 wiring (build.rs translation, two passes after the grade, 25 MB readback instead of 66 MB), writer accepts P010 planes and skips gain and swscale
 - [ ] Faster 4K HEVC export, step 2: render into a D3D11 `hw_frames_ctx` P010 pool and hand textures to AMF directly; `MediaWriter` negotiates planar/GPU inputs
 - [ ] `GpuSurface`/`GpuDevice` raw pointers behind safe traits → unsafe contract or typed lease; verify device identity on import, fall back to CPU frames
 - [ ] Export rejects unsupported operations and missing LUTs before rendering (no silent grade fallback)
