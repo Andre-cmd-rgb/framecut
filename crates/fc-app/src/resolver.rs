@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn rotation_and_unusable_proxies() {
+    fn rotation_and_anamorphic_proxies() {
         let Some((catalog, ids)) =
             catalog_of(&["A001_06150834_C076.mov", "A001_07201956_C119.mov"])
         else {
@@ -239,12 +239,14 @@ mod tests {
             .unwrap();
         assert!(portrait.is_proxy);
         assert_eq!(portrait.rotation, 90);
-        // A proxy with another picture shape fails pairing: preview falls back to the original.
-        let h264 = r
+        // C119's proxy is stored 16:9 with 3:4 pixels and shows the original's 4:3 picture:
+        // it pairs, and preview uses it with its own pixel aspect.
+        let anamorphic = r
             .preview(ids[1], PreviewCeiling::ProxyAtViewerSize)
             .unwrap();
-        assert!(!h264.is_proxy);
-        assert_eq!(h264.path, catalog.get(ids[1]).unwrap().path());
+        assert!(anamorphic.is_proxy);
+        assert_eq!(anamorphic.pixel_aspect, (3, 4));
+        assert_ne!(anamorphic.path, catalog.get(ids[1]).unwrap().path());
     }
 
     #[test]

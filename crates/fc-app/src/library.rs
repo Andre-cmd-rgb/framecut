@@ -475,10 +475,11 @@ mod tests {
         assert!(item.day.ends_with("-06-15"), "{}", item.day);
         // Without decoding, the proxy's timestamps are still to be checked.
         assert_eq!(item.proxy_status, "Proxy unchecked");
-        let Some(bad) = entry("A001_07201956_C119.mov") else {
+        // An anamorphic proxy that shows the same picture pairs like any other.
+        let Some(anamorphic) = entry("A001_07201956_C119.mov") else {
             return;
         };
-        assert_eq!(proxy_status(&bad), "Proxy not usable");
+        assert_eq!(proxy_status(&anamorphic), "Proxy unchecked");
     }
 
     fn on_battery() -> PowerProfile {
