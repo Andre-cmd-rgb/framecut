@@ -70,6 +70,7 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 
 ## Working in parallel
 
+- **`TODO.md` is the tracker, kept by the coordinator.** Read it to see what's done, running and next. Don't edit it; put new findings and leftovers in your final report instead.
 - **Heavy commands go through the queue.** Wrap every cargo build, test, clippy, bench or export run in `scripts/heavy.sh` (e.g. `scripts/heavy.sh cargo test -p fc-timeline`). At most two run at once, first come, first served. Start them in the background and keep working while they wait; only block when you have nothing else to do. Timing-sensitive runs (benches) use `scripts/heavy.sh --exclusive` so nothing else runs beside them. `scripts/heavy.sh --status` shows the queue.
 - Stay inside the crate you own for the task. If you need a change in a shared contract, make it in the same change as every implementation, or ask.
 - Run `cargo fmt -p <crate>`, not a workspace-wide format, while others are working.
