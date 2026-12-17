@@ -126,13 +126,14 @@ impl Workspace {
         let rate = self.viewer_rate();
         let (time, play_rate) = self.viewer_time();
         let duration = self.viewer_duration();
+        // The timeline panel's header names the sequence; the viewer names only the clip.
         let (title, subtitle) = match mode {
             ViewerMode::Source => (
                 "Source",
                 self.selected_item()
                     .map_or_else(|| "No clip selected".to_string(), |m| m.name.clone()),
             ),
-            ViewerMode::Timeline => ("Timeline", self.sequence().name().to_string()),
+            ViewerMode::Timeline => ("Timeline", String::new()),
         };
         let state = if play_rate.is_zero() {
             "Paused".to_string()

@@ -24,8 +24,8 @@ use fc_timeline::{Clip, Created, Edit, NewClip, Project, Sequence, TrackFlags, T
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
-    App, Bounds, Context, FocusHandle, Image, ImageFormat, PathPromptOptions, Pixels, RenderImage,
-    SharedString, Subscription, Task, Window,
+    App, Bounds, Context, FocusHandle, PathPromptOptions, Pixels, RenderImage, SharedString,
+    Subscription, Task, Window,
 };
 
 use crate::demo;
@@ -178,7 +178,6 @@ pub struct Workspace {
     pub scrubbing_source: bool,
     /// Source trim bar bounds from the last layout, in window coordinates.
     pub scrub_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub icon: Arc<Image>,
     pub palette: Option<PaletteState>,
     pub inspector_tab: InspectorTab,
     pub power: PowerProfile,
@@ -369,10 +368,6 @@ impl Workspace {
             divider_drag: None,
             scrubbing_source: false,
             scrub_bounds: Rc::new(Cell::new(Bounds::default())),
-            icon: Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../../assets/framecut.png").to_vec(),
-            )),
             palette: None,
             inspector_tab: InspectorTab::Cut,
             power,

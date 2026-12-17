@@ -10,7 +10,7 @@ pub mod viewer_panel;
 use gpui::{
     Action, AnyElement, AnyView, App, Context, CursorStyle, Div, ElementId, ExternalPaths,
     FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, Stateful, Styled, Window, div, img, prelude::*, px,
+    ParentElement, Render, SharedString, Stateful, Styled, Window, div, prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
@@ -301,9 +301,7 @@ impl Workspace {
                     .gap_2()
                     .px_3()
                     .min_w_0()
-                    .child(img(self.icon.clone()).size(px(18.)).flex_none())
-                    .child(header_title("Framecut"))
-                    .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+                    // The native title bar already names the app: only the breadcrumb here.
                     .child(
                         div()
                             .flex()
