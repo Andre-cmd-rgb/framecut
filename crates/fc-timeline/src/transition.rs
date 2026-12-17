@@ -82,6 +82,11 @@ impl TransitionKind {
     /// to the color over the first half and the incoming one up from it over the second.
     /// Otherwise the two weights sum to 1.
     ///
+    /// At frame times a dip shows its color alone on the frame at its midpoint, which exists
+    /// when the midpoint falls on a frame start: for a dip centered on a cut on the frame grid
+    /// (its midpoint is the cut), and for one starting or ending at the cut that lasts an even
+    /// number of frames. An odd one only gets close.
+    ///
     /// Shared by preview and export so they blend identically.
     pub fn weights(&self, progress: f32) -> (f32, f32) {
         let p = progress.clamp(0.0, 1.0);

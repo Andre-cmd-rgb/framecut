@@ -757,3 +757,29 @@ fn transitions_go_on_audio_tracks_too() {
     assert_eq!(transitions(&fx, a1), [id]);
     assert_eq!(fx.seq().track(a1).unwrap().kind(), TrackKind::Audio);
 }
+
+#[test]
+fn linked_splits_respect_the_sound_crossfade() {
+    let mut fx = fx();
+    let (va, aa) = fx.append_av(10, 4);
+    fx.append_av(30, 4);
+    let short = TransitionSpec::cross_dissolve(t(1, 2));
+    let video = fx.edit(add_edit(va, short, false)).transitions[0];
+    let sound = fx.edit(add_edit(aa, dissolve(2), false)).transitions[0];
+    // 3.5 s is outside the picture's dissolve (3.75..4.25 s) but inside the sound's
+    // crossfade (3..5 s), so cutting the sound there is refused.
+    let split = |with_linked| Edit::Split {
+        clip: va,
+        at: t(7, 2),
+        with_linked,
+    };
+    let err = fx.refused(split(true));
+    let EditError::TransitionDoesNotFit { transition, clip } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(transition, sound);
+    assert_eq!(err.to_string(), format!("{sound} does not fit in {clip}"));
+    let right = fx.edit(split(false)).clips[0];
+    assert_eq!(fx.seq().transition(video).unwrap().from, right);
+    assert_eq!(fx.seq().transition(sound).unwrap().from, aa);
+}

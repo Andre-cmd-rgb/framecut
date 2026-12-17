@@ -282,8 +282,8 @@ pub struct Created {
     pub track: Option<TrackId>,
     /// Transitions [`Edit::AddTransition`] added: the named cut's first, then the linked ones.
     pub transitions: Vec<TransitionId>,
-    /// Transitions the edit removed: those [`Edit::RemoveTransition`] named, and those whose
-    /// clips no longer meet after the edit.
+    /// Transitions the edit removed: those [`Edit::RemoveTransition`] named, those on a track
+    /// [`Edit::RemoveTrack`] removed, and those whose clips no longer meet after the edit.
     pub removed_transitions: Vec<TransitionId>,
 }
 

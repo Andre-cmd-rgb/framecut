@@ -178,6 +178,16 @@ impl Sequence {
     /// and opacity. Stops after the first opaque layer.
     pub fn composite_at(&self, time: Time) -> Composite<'_> {
         let mut layers = Vec::new();
+        self.composite_into(time, &mut layers);
+        Composite { time, layers }
+    }
+
+    /// [`Sequence::composite_at`] into a list the caller keeps: `layers` is cleared and
+    /// refilled, so drawing frame after frame from one sequence allocates nothing once the
+    /// list has room for the deepest stack. The frame is covered when the last layer is
+    /// opaque.
+    pub fn composite_into<'a>(&'a self, time: Time, layers: &mut Vec<VideoLayer<'a>>) {
+        layers.clear();
         for track in self.active_tracks(TrackKind::Video).rev() {
             if let Some(layer) = video_layer(track, time) {
                 let opaque = layer.opaque;
@@ -187,7 +197,6 @@ impl Sequence {
                 }
             }
         }
-        Composite { time, layers }
     }
 
     /// [`Sequence::composite_at`] the start of frame `index`.
@@ -199,6 +208,14 @@ impl Sequence {
     /// time order, with its envelope. During a crossfade both clips are listed.
     pub fn audio_parts(&self, range: Range<Time>) -> Vec<AudioPart> {
         let mut out = Vec::new();
+        self.audio_parts_into(range, &mut out);
+        out
+    }
+
+    /// [`Sequence::audio_parts`] into a list the caller keeps: `out` is cleared and refilled,
+    /// so a mixer asking block after block allocates nothing once the list has grown.
+    pub fn audio_parts_into(&self, range: Range<Time>, out: &mut Vec<AudioPart>) {
+        out.clear();
         for track in self.active_tracks(TrackKind::Audio) {
             // The clip before the first one under the range may cross-fade into it.
             let first = track
@@ -232,7 +249,6 @@ impl Sequence {
                 });
             }
         }
-        out
     }
 }
 

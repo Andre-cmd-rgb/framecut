@@ -337,3 +337,109 @@ fn shortened_media_keeps_projects_loadable_and_editable() {
     );
     loaded.apply(0, set(t(1, 2))).unwrap();
 }
+
+/// JSON pointers to every scalar in `value`.
+fn scalar_paths(value: &Value, path: String, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                scalar_paths(item, format!("{path}/{i}"), out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                scalar_paths(item, format!("{path}/{key}"), out);
+            }
+        }
+        _ => out.push(path),
+    }
+}
+
+/// Damaged files (any scalar replaced by an extreme or wrong value) are refused or load;
+/// nothing panics, and what loads can be queried, edited, saved and loaded again.
+#[test]
+fn damaged_files_never_panic() {
+    let base = sample_json();
+    let mut paths = Vec::new();
+    scalar_paths(&base, String::new(), &mut paths);
+    let values = [
+        json!(0),
+        json!(1),
+        json!(-1),
+        json!(2),
+        json!(1001),
+        json!(i64::MAX),
+        json!(i64::MIN),
+        json!(u64::MAX),
+        json!(0.5),
+        json!(1e300),
+        json!("wipe"),
+        json!(null),
+    ];
+    // xorshift64*: deterministic, no dependencies.
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = move |n: usize| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+    };
+    let mut loaded = 0;
+    for _ in 0..1500 {
+        let mut json = base.clone();
+        for _ in 0..=next(2) {
+            let path = &paths[next(paths.len())];
+            *json.pointer_mut(path).unwrap() = values[next(values.len())].clone();
+        }
+        let text = json.to_string();
+        let outcome = std::panic::catch_unwind(|| {
+            let Ok(mut project) = Project::from_json(&text) else {
+                return false;
+            };
+            let seq = project.sequence(0).unwrap().clone();
+            let rate = seq.frame_rate();
+            for n in -1..150 {
+                for layer in seq.composite_at_frame(n).layers {
+                    if let LayerContent::Transition(tr) = layer.content {
+                        tr.weights();
+                    }
+                }
+                let start = rate.time_of_frame(n);
+                for part in seq.audio_parts(start..start + t(1, 25)) {
+                    part.envelope.gain_at(start);
+                }
+            }
+            let clips: Vec<ClipId> = seq
+                .tracks()
+                .flat_map(|t| t.clips().iter().map(|c| c.id))
+                .collect();
+            for clip in clips {
+                for edit in [
+                    Edit::Split {
+                        clip,
+                        at: t(5, 2),
+                        with_linked: true,
+                    },
+                    Edit::AddTransition {
+                        clip,
+                        transition: TransitionSpec::cross_dissolve(t(1, 2)),
+                        with_linked: true,
+                    },
+                    Edit::RippleDelete {
+                        clip,
+                        with_linked: true,
+                    },
+                ] {
+                    let _ = project.apply(0, edit);
+                }
+            }
+            Project::from_json(&project.to_json().unwrap()).expect("saved projects load");
+            true
+        });
+        match outcome {
+            Ok(ok) => loaded += usize::from(ok),
+            Err(_) => panic!("panicked on {text}"),
+        }
+    }
+    assert!(loaded > 50, "only {loaded} damaged files loaded");
+}

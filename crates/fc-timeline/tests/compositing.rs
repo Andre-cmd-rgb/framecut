@@ -6,8 +6,9 @@ mod common;
 use common::{Fx, secs, t};
 use fc_core::{ClipId, FrameRate, Rational, Rounding, Time, TrackId};
 use fc_timeline::{
-    Alignment, ClipLayer, ClipSource, Composite, Edit, Gain, Generator, LayerContent, NewClip,
-    Opacity, Placement, TrackFlags, TrackKind, TransitionKind, TransitionLayer, TransitionSpec,
+    Alignment, ClipLayer, ClipSource, Composite, Edge, Edit, EditError, Gain, Generator,
+    LayerContent, NewClip, Opacity, Placement, TrackFlags, TrackKind, TransitionKind,
+    TransitionLayer, TransitionSpec,
 };
 use serde_json::json;
 
@@ -449,4 +450,218 @@ fn gain_and_fades_shape_the_envelope() {
         },
     });
     assert!(fx.seq().audio_parts(secs(0)..secs(4)).is_empty());
+}
+
+/// A 25 frame dissolve centered on a cut at 23.976 fps, from a clip at 3/2 speed into one at
+/// 1/2 whose in point leaves exactly the head the dissolve plays: one tick less is refused,
+/// and every frame maps both clips exactly, the blend running half a frame off the grid.
+#[test]
+fn dissolve_between_speed_changes_at_23_976() {
+    let rate = FrameRate::new(24000, 1001);
+    let f = |n| rate.time_of_frame(n);
+    let (fast, slow) = (Rational::new(3, 2), Rational::new(1, 2));
+    // 12.5 frames before the cut, at half speed.
+    let head = f(25).scale(Rational::new(1, 4));
+    let build = |head: Time| {
+        let mut fx = Fx::new(rate);
+        let (v1, shot) = (fx.v1, fx.shot);
+        let clip = |source_in, speed| NewClip::new(shot, source_in, f(48)).with_speed(speed);
+        let a = append_clip(&mut fx, v1, clip(secs(10), fast));
+        let b = append_clip(&mut fx, v1, clip(head, slow));
+        let add = Edit::AddTransition {
+            clip: a,
+            transition: TransitionSpec::cross_dissolve(f(25)),
+            with_linked: false,
+        };
+        (fx, a, b, add)
+    };
+    let (mut fx, _, b, add) = build(head - t(1, 90_000));
+    let err = fx.refused(add);
+    assert!(
+        matches!(err, EditError::NotEnoughHandles { clip, edge: Edge::In, needed, .. }
+            if clip == b && needed == f(25).scale(Rational::new(1, 2))),
+        "{err:?}"
+    );
+
+    let (mut fx, a, b, add) = build(head);
+    fx.edit(add);
+    // The span is frames 35.5..60.5: frames 36 to 60 blend, at progress (k + 1/2) / 25.
+    for n in 32..64 {
+        let time = f(n);
+        let m = fx.seq().composite_at(time);
+        if (36..=60).contains(&n) {
+            let tr = running(&m, 0);
+            assert_eq!(
+                tr.progress,
+                Rational::new(2 * (n - 36) + 1, 50),
+                "frame {n}"
+            );
+            assert_eq!(tr.outgoing.source_time, secs(10) + time.scale(fast));
+            assert_eq!(tr.incoming.source_time, head + (time - f(48)).scale(slow));
+            assert!(!tr.incoming.source_time.is_negative());
+        } else {
+            let layer = single(&m, 0);
+            assert_eq!(layer.clip, if n < 48 { a } else { b }, "frame {n}");
+            let clip = fx.clip(layer.clip);
+            assert_eq!(Some(layer.source_time), clip.source_time_at(time));
+        }
+    }
+}
+
+/// The tail a transition plays past the out point is measured at the clip's speed, exactly:
+/// at 29.97 fps and double speed, a dissolve starting at the cut may last half as many
+/// timeline frames as there are source frames left, and its last frame shows the file's end.
+#[test]
+fn tails_are_exact_at_29_97_and_double_speed() {
+    let rate = FrameRate::new(30000, 1001);
+    let f = |n| rate.time_of_frame(n);
+    let mut fx = Fx::new(rate);
+    let (v1, shot) = (fx.v1, fx.shot);
+    // 30 frames at double speed ending 30 source frames before the end of the 60 s file.
+    let fast = NewClip::new(shot, secs(60) - f(90), f(30)).with_speed(Rational::from_int(2));
+    let a = append_clip(&mut fx, v1, fast);
+    let b = append_clip(&mut fx, v1, NewClip::new(shot, secs(20), f(30)));
+    let start = |n| TransitionSpec::cross_dissolve(f(n)).with_alignment(Alignment::StartAtCut);
+    let err = fx.refused(Edit::AddTransition {
+        clip: a,
+        transition: start(16),
+        with_linked: false,
+    });
+    assert!(
+        matches!(err, EditError::NotEnoughHandles { clip, edge: Edge::Out, needed, available, .. }
+            if clip == a && needed == f(16) && available == f(15)),
+        "{err:?}"
+    );
+    fx.edit(Edit::AddTransition {
+        clip: a,
+        transition: start(15),
+        with_linked: false,
+    });
+    let first = fx.seq().composite_at_frame(30);
+    let first = running(&first, 0);
+    assert_eq!(first.progress, Rational::ZERO);
+    assert_eq!(first.outgoing.source_time, secs(60) - f(30));
+    assert_eq!(first.incoming.source_time, secs(20));
+    let last = fx.seq().composite_at_frame(44);
+    let last = running(&last, 0);
+    assert_eq!(last.progress, Rational::new(14, 15));
+    assert_eq!(last.outgoing.source_time, secs(60) - f(2));
+    assert_eq!(last.incoming.source_time, secs(20) + f(14));
+    assert_eq!(single(&fx.seq().composite_at_frame(45), 0).clip, b);
+}
+
+/// A dip shows only its color on its middle frame (the cut, when centered), the frames either
+/// side fade symmetrically, and the sound is silent at the same instant.
+#[test]
+fn dips_reach_their_color_on_the_middle_frame() {
+    let rate = FrameRate::new(24000, 1001);
+    let f = |n| rate.time_of_frame(n);
+    for (frames, alignment, middle) in [
+        (25, Alignment::Center, 96),
+        (24, Alignment::Center, 96),
+        (24, Alignment::EndAtCut, 84),
+        (12, Alignment::StartAtCut, 102),
+    ] {
+        let mut fx = Fx::new(rate);
+        let (v1, a1, shot) = (fx.v1, fx.a1, fx.shot);
+        let dip =
+            TransitionSpec::new(TransitionKind::DipToBlack, f(frames)).with_alignment(alignment);
+        for track in [v1, a1] {
+            let a = append_clip(&mut fx, track, NewClip::new(shot, f(240), f(96)));
+            append_clip(&mut fx, track, NewClip::new(shot, f(720), f(96)));
+            fx.edit(Edit::AddTransition {
+                clip: a,
+                transition: dip.clone(),
+                with_linked: false,
+            });
+        }
+        let m = fx.seq().composite_at_frame(middle);
+        let tr = running(&m, 0);
+        assert_eq!(tr.progress, Rational::new(1, 2), "{frames} {alignment:?}");
+        assert_eq!(tr.weights(), (0.0, 0.0));
+        assert!(m.layers[0].opaque, "the color covers what is below");
+        let before = running(&fx.seq().composite_at_frame(middle - 1), 0).weights();
+        let after = running(&fx.seq().composite_at_frame(middle + 1), 0).weights();
+        assert!(before.0 > 0.0 && before.1 == 0.0, "{before:?}");
+        assert!(after.0 == 0.0 && close(after.1, before.0), "{after:?}");
+
+        let parts = fx.seq().audio_parts(f(middle - 1)..f(middle + 1));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].timeline.end, f(middle));
+        assert_eq!(parts[1].timeline.start, f(middle));
+        for part in &parts {
+            assert_eq!(part.envelope.gain_at(f(middle)), 0.0);
+        }
+    }
+}
+
+/// Each side of a crossfade keeps its own gain: at the midpoint it is 3 dB below that gain,
+/// and the two sides' powers, relative to their gains, always sum to one.
+#[test]
+fn crossfades_scale_with_each_clips_gain() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let a1 = fx.a1;
+    let a = append(&mut fx, a1, 10, 4);
+    let b = append(&mut fx, a1, 30, 4);
+    fx.edit(Edit::SetGain {
+        clip: a,
+        gain: Gain::new(-6.0),
+    });
+    fx.edit(Edit::SetGain {
+        clip: b,
+        gain: Gain::new(4.5),
+    });
+    fx.edit(Edit::AddTransition {
+        clip: a,
+        transition: TransitionSpec::cross_dissolve(secs(2)),
+        with_linked: false,
+    });
+    let parts = fx.seq().audio_parts(secs(3)..secs(5));
+    let (out, inc) = (parts[0].envelope, parts[1].envelope);
+    assert!(close(out.gain, Gain::new(-6.0).linear() as f32));
+    assert!(close(inc.gain, Gain::new(4.5).linear() as f32));
+    let db = |x: f32, gain: f32| 20.0 * (x / gain).log10();
+    assert!((db(out.gain_at(secs(4)), out.gain) + 3.0103).abs() < 1e-3);
+    assert!((db(inc.gain_at(secs(4)), inc.gain) + 3.0103).abs() < 1e-3);
+    for n in 0..=16 {
+        let time = secs(3) + t(n, 8);
+        let (x, y) = (out.gain_at(time) / out.gain, inc.gain_at(time) / inc.gain);
+        assert!((x * x + y * y - 1.0).abs() < 1e-5, "{time}: {x} {y}");
+    }
+}
+
+/// The queries that refill a caller's list give the same answers and, once the list has
+/// room, allocate nothing.
+#[test]
+fn queries_into_reused_lists_match() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let (v1, v2, a1) = (fx.v1, fx.v2, fx.a1);
+    let a = append(&mut fx, v1, 10, 4);
+    append(&mut fx, v1, 30, 4);
+    let s = append(&mut fx, a1, 10, 4);
+    append(&mut fx, a1, 30, 4);
+    for clip in [a, s] {
+        fx.edit(Edit::AddTransition {
+            clip,
+            transition: TransitionSpec::cross_dissolve(secs(1)),
+            with_linked: false,
+        });
+    }
+    fx.edit(Edit::PlaceGenerator {
+        tracks: vec![v2],
+        placement: Placement::Overwrite(secs(2)),
+        generator: Generator::title(1, json!({ "text": "Hi" })),
+        duration: secs(4),
+    });
+    let seq = fx.seq();
+    let (mut layers, mut parts) = (Vec::with_capacity(2), Vec::with_capacity(2));
+    for n in 0..200 {
+        let time = FrameRate::FPS_24.time_of_frame(n);
+        seq.composite_into(time, &mut layers);
+        assert_eq!(layers, seq.composite_at(time).layers, "frame {n}");
+        let range = time..time + t(1, 24);
+        seq.audio_parts_into(range.clone(), &mut parts);
+        assert_eq!(parts, seq.audio_parts(range), "frame {n}");
+    }
+    assert_eq!((layers.capacity(), parts.capacity()), (2, 2));
 }

@@ -70,7 +70,10 @@ pub enum EditError {
     EmptyTransition,
     #[error("{0} joins clips that do not meet on its track")]
     TransitionNotAdjacent(TransitionId),
-    #[error("{transition} does not fit in {clip} beside its other transition")]
+    /// The part of `transition` on `clip`, with the clip's other transition, would be longer
+    /// than the clip. After a cut inside the transition `clip` may be the new piece, which
+    /// the refused edit did not keep.
+    #[error("{transition} does not fit in {clip}")]
     TransitionDoesNotFit {
         transition: TransitionId,
         clip: ClipId,
