@@ -12,21 +12,35 @@
 //!   edit is one undo step. A failed edit returns an [`EditError`] and changes nothing.
 //! - [`Sequence`] clones are cheap (tracks are shared copy-on-write), so playback and export
 //!   can hold an immutable snapshot while editing continues.
+//! - Compositing: [`Transition`]s join adjacent clips on a track, generator clips
+//!   ([`Generator`]) draw titles and colors, and clips carry an [`Opacity`] or a [`Gain`] with
+//!   fades. [`Sequence::composite_at`] and [`Sequence::audio_parts`] report what to blend and
+//!   mix; [`Sequence::at`] and [`Sequence::audible`] remain for single-layer playback.
 
+mod composite;
 mod edit;
 mod error;
 mod file;
+mod generator;
 mod history;
+mod levels;
 mod math;
 mod model;
 mod query;
+mod transition;
 mod validate;
 
-pub use edit::{Created, Edge, Edit, NewClip};
+pub use composite::{
+    AudioPart, ClipLayer, Composite, Envelope, LayerContent, Ramp, TransitionLayer, VideoLayer,
+};
+pub use edit::{Created, Edge, Edit, NewClip, Placement};
 pub use error::{EditError, FileError};
+pub use generator::{ClipSource, Generator, NO_MEDIA};
 pub use history::DEFAULT_UNDO_LIMIT;
+pub use levels::{Gain, Opacity};
 pub use model::{
     Clip, FormatVersion, LinkGroup, MediaRef, Operation, Project, Sequence, Track, TrackFlags,
     TrackKind,
 };
 pub use query::{AudibleRange, Layer, Moment};
+pub use transition::{Alignment, Transition, TransitionId, TransitionKind, TransitionSpec};

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 
-use crate::{FormatVersion, TrackKind};
+use crate::{Edge, FormatVersion, TrackKind, TransitionId};
 
 /// Why an edit was refused. A refused edit leaves the project unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -60,6 +60,43 @@ pub enum EditError {
     InvalidSampleRate(u32),
     #[error("saved IDs reach {0}, beyond the supported range")]
     IdOutOfRange(u64),
+    #[error("no clip starts where {0} ends")]
+    NotAdjacent(ClipId),
+    #[error("{0} is already on that cut")]
+    TransitionExists(TransitionId),
+    #[error("{0} does not exist")]
+    NoSuchTransition(TransitionId),
+    #[error("a transition must last longer than zero")]
+    EmptyTransition,
+    #[error("{0} joins clips that do not meet on its track")]
+    TransitionNotAdjacent(TransitionId),
+    #[error("{transition} does not fit in {clip} beside its other transition")]
+    TransitionDoesNotFit {
+        transition: TransitionId,
+        clip: ClipId,
+    },
+    /// The source material beyond `clip`'s edit point (its handle) is shorter than the part
+    /// of the transition that plays it. Times are timeline durations.
+    #[error(
+        "{transition} needs {needed} beyond the {edge:?} point of {clip}, which has {available}"
+    )]
+    NotEnoughHandles {
+        transition: TransitionId,
+        clip: ClipId,
+        edge: Edge,
+        needed: Time,
+        available: Time,
+    },
+    #[error("{0} is not a generator clip")]
+    NotAGenerator(ClipId),
+    #[error("generator {0:?} has invalid parameters")]
+    InvalidGenerator(String),
+    #[error("opacity of {clip} must be between 0 and 1")]
+    InvalidOpacity { clip: ClipId },
+    #[error("gain of {clip} must be finite and at most +24 dB")]
+    InvalidGain { clip: ClipId },
+    #[error("fades of {clip} must not be negative or together longer than the clip")]
+    InvalidFade { clip: ClipId },
 }
 
 /// Why a project could not be saved or loaded.

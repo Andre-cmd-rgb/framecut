@@ -86,6 +86,18 @@ impl Fx {
         assert_eq!(self.p.undo_label(), label);
     }
 
+    /// Applies `edit`, expects an error, checks nothing changed and returns the error.
+    pub fn refused(&mut self, edit: Edit) -> EditError {
+        let before = self.seq().clone();
+        let label = self.p.undo_label();
+        let err = self
+            .apply(edit.clone())
+            .expect_err(&format!("{edit:?} was applied"));
+        assert_eq!(*self.seq(), before);
+        assert_eq!(self.p.undo_label(), label);
+        err
+    }
+
     /// `dur` seconds of the shot starting at source second `src`.
     pub fn shot(&self, src: i64, dur: i64) -> NewClip {
         NewClip::new(self.shot, secs(src), secs(dur))
@@ -131,7 +143,7 @@ impl Fx {
 }
 
 /// Clips sorted and non-overlapping with positive durations and speeds; every link group has
-/// at least two members.
+/// at least two members; transitions join clips that meet, in cut order, and fit in them.
 pub fn assert_invariants(seq: &Sequence) {
     let mut groups = HashMap::new();
     for track in seq.tracks() {
@@ -146,12 +158,36 @@ pub fn assert_invariants(seq: &Sequence) {
             assert!(c.duration.seconds().is_positive(), "{c:?}");
             assert!(c.speed.is_positive(), "{c:?}");
             assert!(
-                !c.timeline_start.is_negative() && !c.source_in.is_negative(),
+                !c.timeline_start.is_negative() && (c.is_generator() || !c.source_in.is_negative()),
                 "{c:?}"
             );
             if let Some(g) = c.link {
                 *groups.entry(g).or_insert(0) += 1;
             }
+        }
+        let clips = track.clips();
+        let mut last = None;
+        let mut used = vec![Time::ZERO; clips.len()];
+        for tr in track.transitions() {
+            let i = clips
+                .iter()
+                .position(|c| c.id == tr.from)
+                .expect("outgoing clip");
+            assert_eq!(clips[i + 1].id, tr.to, "{tr:?}");
+            assert_eq!(
+                clips[i].timeline_end(),
+                clips[i + 1].timeline_start,
+                "{tr:?}"
+            );
+            assert!(last < Some(i), "transitions out of order on {}", track.id());
+            last = Some(i);
+            let (before, after) = tr.around_cut();
+            assert_eq!(before + after, tr.duration);
+            used[i] += before;
+            used[i + 1] += after;
+        }
+        for (c, used) in clips.iter().zip(used) {
+            assert!(used <= c.duration, "transitions overfill {c:?}");
         }
     }
     assert!(

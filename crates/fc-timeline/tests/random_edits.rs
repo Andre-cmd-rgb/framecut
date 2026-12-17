@@ -7,7 +7,11 @@ use std::collections::HashSet;
 
 use common::{Fx, assert_invariants, t};
 use fc_core::{ClipId, FrameRate, Rational, Time, TrackId};
-use fc_timeline::{Edge, Edit, NewClip, Operation, Project, Sequence, TrackFlags, TrackKind};
+use fc_timeline::{
+    Alignment, ClipSource, Edge, Edit, Gain, Generator, LayerContent, NewClip, Opacity, Operation,
+    Placement, Project, Sequence, TrackFlags, TrackKind, TransitionId, TransitionKind,
+    TransitionSpec,
+};
 use serde_json::json;
 
 /// xorshift64*: deterministic, no dependencies.
@@ -46,6 +50,15 @@ impl Rng {
         t(n, 24)
     }
 
+    /// A fade: usually none, sometimes up to two seconds, rarely negative.
+    fn fade(&mut self) -> Time {
+        if self.chance(50) {
+            Time::ZERO
+        } else {
+            t(self.below(49) as i64 - 1, 24)
+        }
+    }
+
     fn speed(&mut self) -> Rational {
         *[
             Rational::ONE,
@@ -59,7 +72,7 @@ impl Rng {
     }
 }
 
-const EVERY_EDIT: [&str; 16] = [
+const EVERY_EDIT: [&str; 23] = [
     "Edits",
     "Append",
     "Insert",
@@ -76,6 +89,13 @@ const EVERY_EDIT: [&str; 16] = [
     "Link",
     "Unlink",
     "Change effects",
+    "Add transition",
+    "Change transition",
+    "Remove transition",
+    "Add generator",
+    "Change generator",
+    "Change opacity",
+    "Change gain",
 ];
 
 fn clips(seq: &Sequence) -> Vec<ClipId> {
@@ -114,8 +134,11 @@ fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
     } else {
         rng.speed()
     };
+    let mut generator = None;
     if rng.chance(10) {
         new.media = fx.music;
+    } else if rng.chance(25) {
+        generator = Some(random_generator(rng));
     }
     let targets = match rng.below(3) {
         0 => vec![track],
@@ -136,21 +159,36 @@ fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
         _ => vec![track, track],
     };
     let with_linked = rng.chance(80);
-    match rng.below(17) {
-        0 | 1 => Edit::Append {
-            tracks: targets,
-            clip: new,
-        },
-        2 | 3 => Edit::Insert {
-            tracks: targets,
-            at: rng.time(30),
-            clip: new,
-        },
-        4 => Edit::Overwrite {
-            tracks: targets,
-            at: rng.time(30),
-            clip: new,
-        },
+    match rng.below(24) {
+        0..=4 => {
+            let placement = match rng.below(5) {
+                0 | 1 => Placement::Append,
+                2 | 3 => Placement::Insert(rng.time(30)),
+                _ => Placement::Overwrite(rng.time(30)),
+            };
+            match (generator, placement) {
+                (Some(generator), placement) => Edit::PlaceGenerator {
+                    tracks: targets,
+                    placement,
+                    generator,
+                    duration: new.duration,
+                },
+                (None, Placement::Append) => Edit::Append {
+                    tracks: targets,
+                    clip: new,
+                },
+                (None, Placement::Insert(at)) => Edit::Insert {
+                    tracks: targets,
+                    at,
+                    clip: new,
+                },
+                (None, Placement::Overwrite(at)) => Edit::Overwrite {
+                    tracks: targets,
+                    at,
+                    clip: new,
+                },
+            }
+        }
         5 => Edit::Split {
             clip,
             at: rng.time(30),
@@ -213,12 +251,103 @@ fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
                 operations: ops.collect(),
             }
         }
+        16 | 17 => {
+            // Mostly a clip that has a neighbour starting where it ends.
+            let cuts: Vec<ClipId> = seq
+                .tracks()
+                .flat_map(|t| t.clips().windows(2))
+                .filter(|w| w[0].timeline_end() == w[1].timeline_start)
+                .map(|w| w[0].id)
+                .collect();
+            let clip = rng.pick(&cuts).filter(|_| rng.chance(85)).unwrap_or(clip);
+            Edit::AddTransition {
+                clip,
+                transition: random_transition(rng),
+                with_linked,
+            }
+        }
+        18 => Edit::SetTransition {
+            transition: random_transition_id(rng, seq),
+            spec: random_transition(rng),
+            with_linked,
+        },
+        19 => Edit::RemoveTransition {
+            transition: random_transition_id(rng, seq),
+            with_linked,
+        },
+        20 => {
+            let generators: Vec<ClipId> = seq
+                .tracks()
+                .flat_map(|t| t.clips())
+                .filter(|c| c.is_generator())
+                .map(|c| c.id)
+                .collect();
+            Edit::SetGenerator {
+                clip: rng
+                    .pick(&generators)
+                    .filter(|_| rng.chance(90))
+                    .unwrap_or(clip),
+                generator: random_generator(rng),
+            }
+        }
+        21 => {
+            let value = [0.0, 0.5, 1.0, 1.5][rng.below(4) as usize];
+            Edit::SetOpacity {
+                clip,
+                opacity: Opacity::new(value).with_fades(rng.fade(), rng.fade()),
+            }
+        }
+        22 => {
+            let db = [-6.0, 0.0, 3.0, 30.0][rng.below(4) as usize];
+            Edit::SetGain {
+                clip,
+                gain: Gain::new(db).with_fades(rng.fade(), rng.fade()),
+            }
+        }
         _ => Edit::Unlink { clips: vec![clip] },
     }
 }
 
-/// Every layer `at` reports matches the clip's own mapping.
+fn random_transition(rng: &mut Rng) -> TransitionSpec {
+    let kind = match rng.below(4) {
+        0 => TransitionKind::DipToBlack,
+        1 => TransitionKind::DipToWhite,
+        2 => TransitionKind::Other("wipe".into()),
+        _ => TransitionKind::CrossDissolve,
+    };
+    let alignment = [
+        Alignment::Center,
+        Alignment::StartAtCut,
+        Alignment::EndAtCut,
+    ][rng.below(3) as usize];
+    TransitionSpec::new(kind, rng.time(2)).with_alignment(alignment)
+}
+
+fn random_transition_id(rng: &mut Rng, seq: &Sequence) -> TransitionId {
+    let ids: Vec<TransitionId> = seq
+        .tracks()
+        .flat_map(|t| t.transitions())
+        .map(|tr| tr.id)
+        .collect();
+    rng.pick(&ids).unwrap_or(TransitionId(0))
+}
+
+fn random_generator(rng: &mut Rng) -> Generator {
+    match rng.below(5) {
+        0 => Generator::solid_color([0.2, 0.4, 0.6]),
+        1 => Generator::new(Generator::SOLID_COLOR, 1, json!({ "rgb": [2, 0, 0] })),
+        2 => Generator::new("particles", 4, json!({ "seed": rng.below(9) })),
+        _ => Generator::title(1, json!({ "text": format!("Title {}", rng.below(9)) })),
+    }
+}
+
+/// Every layer the queries report matches the clip's own mapping, and the compositing query
+/// stops at the first opaque layer.
 fn check_queries(rng: &mut Rng, seq: &Sequence) {
+    // The source time `clip` shows at `time`, extended past its ends into its handles.
+    let mapped = |clip: &fc_timeline::Clip, time: Time| {
+        clip.source_in + (time - clip.timeline_start).scale(clip.speed)
+    };
     for _ in 0..4 {
         let time = rng.time(40).max(Time::ZERO);
         let moment = seq.at(time);
@@ -226,6 +355,62 @@ fn check_queries(rng: &mut Rng, seq: &Sequence) {
             let clip = seq.clip(layer.clip).unwrap();
             assert_eq!(Some(layer.source_time), clip.source_time_at(time));
             assert_eq!(seq.track_of(layer.clip).unwrap().id(), layer.track);
+            assert!(!clip.is_generator());
+        }
+
+        let composite = seq.composite_at(time);
+        let mut covered = false;
+        for layer in &composite.layers {
+            assert!(!covered, "a layer below an opaque one: {composite:?}");
+            covered = layer.opaque;
+            assert_eq!(seq.track(layer.track).unwrap().kind(), TrackKind::Video);
+            for part in layer.clips() {
+                let clip = seq.clip(part.clip).unwrap();
+                assert_eq!(seq.track_of(part.clip).unwrap().id(), layer.track);
+                assert_eq!(part.source_time, mapped(clip, time));
+                assert!((0.0..=1.0).contains(&part.opacity), "{part:?}");
+                match part.source {
+                    ClipSource::Media(m) => assert_eq!(m, clip.media),
+                    ClipSource::Generator(g) => assert_eq!(Some(g), clip.generator.as_ref()),
+                }
+            }
+            match &layer.content {
+                LayerContent::Clip(c) => assert!(seq.clip(c.clip).unwrap().contains(time)),
+                LayerContent::Transition(tr) => {
+                    assert!(
+                        tr.progress >= Rational::ZERO && tr.progress < Rational::ONE,
+                        "{tr:?}"
+                    );
+                    let t = seq.transition(tr.transition).unwrap();
+                    assert_eq!((t.from, t.to), (tr.outgoing.clip, tr.incoming.clip));
+                    assert!(seq.transition_span(t.id).unwrap().contains(&time));
+                }
+            }
+        }
+        // Every visible file-backed clip `at` reports is in the composite unless covered.
+        if !covered {
+            let reported: HashSet<ClipId> = composite
+                .layers
+                .iter()
+                .flat_map(|l| l.clips().map(|c| c.clip))
+                .collect();
+            for layer in &moment.video {
+                assert!(reported.contains(&layer.clip), "{layer:?} missing");
+            }
+        }
+
+        let end = time + t(1, 10);
+        for part in seq.audio_parts(time..end) {
+            let clip = seq.clip(part.clip).unwrap();
+            assert_eq!(seq.track_of(part.clip).unwrap().kind(), TrackKind::Audio);
+            assert!(time <= part.timeline.start && part.timeline.start < part.timeline.end);
+            assert!(part.timeline.end <= end);
+            assert_eq!(part.source.start, mapped(clip, part.timeline.start));
+            assert_eq!(part.source.end, mapped(clip, part.timeline.end));
+            for at in [part.timeline.start, part.timeline.end] {
+                let g = part.envelope.gain_at(at);
+                assert!((0.0..=part.envelope.gain).contains(&g), "{part:?}");
+            }
         }
     }
 }

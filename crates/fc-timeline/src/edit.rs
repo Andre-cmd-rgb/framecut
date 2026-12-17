@@ -3,6 +3,13 @@
 //! Ripple edits shift the edited tracks and, transitively, the tracks of clips linked to
 //! anything that moves. Unlinked tracks (music, ambience) stay anchored. If a ripple would make
 //! clips overlap, the edit is refused.
+//!
+//! Transitions follow the clips they join. An edit that leaves a transition's two clips no
+//! longer meeting (one was deleted, moved, trimmed away from the cut, or an insert came between
+//! them) removes it and reports it in [`Created::removed_transitions`]. An edit that leaves
+//! them meeting keeps it, and is refused if the transition no longer fits: a split or overwrite
+//! inside its span, a trim or speed change that leaves a clip too short for it or without the
+//! handle it plays. A split of the outgoing clip hands the transition to the right piece.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,8 +17,15 @@ use std::sync::Arc;
 
 use fc_core::{ClipId, IdAllocator, MediaId, Rational, Time, TrackId};
 
+use crate::generator::{Generator, NO_MEDIA};
+use crate::levels::{
+    GAIN, Gain, Level, LevelKind, OPACITY, Opacity, drop_fades, gain_level, opacity_level,
+};
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
-use crate::validate::{check_clip_shape, check_locks, check_operations, check_sequence};
+use crate::transition::{Transition, TransitionId, TransitionSpec};
+use crate::validate::{
+    check_clip_shape, check_handles, check_locks, check_operations, check_sequence,
+};
 use crate::{EditError, math};
 
 /// A source range to place on the timeline.
@@ -40,6 +54,17 @@ impl NewClip {
         self.speed = speed;
         self
     }
+}
+
+/// Where [`Edit::PlaceGenerator`] puts its clip, as the file placement edits do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// After the last clip of all target tracks, like [`Edit::Append`].
+    Append,
+    /// At a time, pushing later material right, like [`Edit::Insert`].
+    Insert(Time),
+    /// At a time, replacing what is underneath, like [`Edit::Overwrite`].
+    Overwrite(Time),
 }
 
 /// Which end of a clip a trim moves.
@@ -139,10 +164,63 @@ pub enum Edit {
     Unlink {
         clips: Vec<ClipId>,
     },
-    /// Replaces a clip's operations. Operation IDs must be unique within the clip.
+    /// Replaces a clip's operations. Operation IDs must be unique within the clip, and the
+    /// opacity and gain operations this build reads must hold valid values.
     SetOperations {
         clip: ClipId,
         operations: Vec<Operation>,
+    },
+    /// Adds a transition at the out point of `clip`, into the clip that starts exactly where
+    /// it ends on the same track. Refused if either clip lacks the source material beyond its
+    /// edit point (the handle) that the transition plays, or is too short for it.
+    ///
+    /// With `with_linked`, the clips linked to both sides get the same transition wherever
+    /// they also meet on another track (a picture dissolve crossfades its sound), unless that
+    /// cut already has one. The new transitions are listed in [`Created::transitions`], the
+    /// named cut's first.
+    AddTransition {
+        clip: ClipId,
+        transition: TransitionSpec,
+        with_linked: bool,
+    },
+    /// Changes a transition's kind, duration and alignment. With `with_linked`, also the
+    /// transitions joining the clips linked to its two clips.
+    SetTransition {
+        transition: TransitionId,
+        spec: TransitionSpec,
+        with_linked: bool,
+    },
+    /// Removes a transition, leaving a cut. With `with_linked`, also the transitions joining
+    /// the clips linked to its two clips.
+    RemoveTransition {
+        transition: TransitionId,
+        with_linked: bool,
+    },
+    /// Places a generator clip (a title, a solid color) lasting `duration` on video `tracks`,
+    /// as [`Edit::Append`], [`Edit::Insert`] or [`Edit::Overwrite`] place a file clip. Its
+    /// clock starts at 0; it has no length limit.
+    PlaceGenerator {
+        tracks: Vec<TrackId>,
+        placement: Placement,
+        generator: Generator,
+        duration: Time,
+    },
+    /// Replaces what a generator clip draws (a title's text, a color).
+    SetGenerator {
+        clip: ClipId,
+        generator: Generator,
+    },
+    /// Sets a video clip's opacity and fades. The fades together may not be longer than the
+    /// clip. Stored as the clip's `video.opacity` operation; the default removes it.
+    SetOpacity {
+        clip: ClipId,
+        opacity: Opacity,
+    },
+    /// Sets an audio clip's gain and fades. The fades together may not be longer than the
+    /// clip. Stored as the clip's `audio.gain` operation; the default removes it.
+    SetGain {
+        clip: ClipId,
+        gain: Gain,
     },
     /// Applies `edits` in order as one undo step, for example ripple-deleting every selected
     /// clip or splitting every track at the playhead. Each edit sees the result of the ones
@@ -176,6 +254,13 @@ impl Edit {
             Edit::Link { .. } => "Link",
             Edit::Unlink { .. } => "Unlink",
             Edit::SetOperations { .. } => "Change effects",
+            Edit::AddTransition { .. } => "Add transition",
+            Edit::SetTransition { .. } => "Change transition",
+            Edit::RemoveTransition { .. } => "Remove transition",
+            Edit::PlaceGenerator { .. } => "Add generator",
+            Edit::SetGenerator { .. } => "Change generator",
+            Edit::SetOpacity { .. } => "Change opacity",
+            Edit::SetGain { .. } => "Change gain",
             // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
             Edit::Batch { edits } => match edits.split_first() {
                 Some((first, rest)) if rest.iter().all(|e| e.label() == first.label()) => {
@@ -195,11 +280,26 @@ pub struct Created {
     pub clips: Vec<ClipId>,
     /// The track [`Edit::AddTrack`] added; in a batch, the last one added.
     pub track: Option<TrackId>,
+    /// Transitions [`Edit::AddTransition`] added: the named cut's first, then the linked ones.
+    pub transitions: Vec<TransitionId>,
+    /// Transitions the edit removed: those [`Edit::RemoveTransition`] named, and those whose
+    /// clips no longer meet after the edit.
+    pub removed_transitions: Vec<TransitionId>,
 }
 
 impl Created {
     fn clips(clips: Vec<ClipId>) -> Created {
-        Created { clips, track: None }
+        Created {
+            clips,
+            ..Created::default()
+        }
+    }
+
+    fn extend(&mut self, step: Created) {
+        self.clips.extend(step.clips);
+        self.track = step.track.or(self.track);
+        self.transitions.extend(step.transitions);
+        self.removed_transitions.extend(step.removed_transitions);
     }
 }
 
@@ -218,7 +318,7 @@ pub(crate) fn apply_checked(
     edit: &Edit,
 ) -> Result<(Sequence, Created), EditError> {
     let mut work = old.clone();
-    let created = apply(
+    let mut created = apply(
         &mut Cx {
             seq: &mut work,
             ids,
@@ -230,9 +330,13 @@ pub(crate) fn apply_checked(
     // whole batch instead would refuse unlocking a track, editing it and locking it again,
     // which the same edits applied one by one allow.
     if !matches!(edit, Edit::Batch { .. }) {
+        created
+            .removed_transitions
+            .extend(work.reconcile_transitions());
         work.normalize_links();
         check_locks(old, &work)?;
         check_sequence(&work, media)?;
+        check_handles(old, &work, media)?;
     }
     Ok((work, created))
 }
@@ -241,47 +345,26 @@ pub(crate) fn apply_checked(
 fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
     match edit {
         Edit::Append { tracks, clip } => {
-            let targets = cx.seq.target_tracks(tracks)?;
-            check_new_clip(cx.media, clip)?;
-            let mut at = Time::ZERO;
-            for &ti in &targets {
-                at = at.max(
-                    cx.seq.tracks[ti]
-                        .clips
-                        .last()
-                        .map_or(Ok(Time::ZERO), Clip::try_end)?,
-                );
-            }
-            place(cx, &targets, at, clip)
+            let placed = Placed::file(clip);
+            placed.append(cx, tracks)
         }
-        Edit::Insert { tracks, at, clip } => {
-            let at = *at;
-            let targets = cx.seq.target_tracks(tracks)?;
-            check_new_clip(cx.media, clip)?;
-            check_time(at)?;
-            let ripple = cx.seq.ripple_tracks(&targets, at)?;
-            let mut groups = Vec::new();
-            for &ti in &ripple {
-                if let Some(ci) = cx.seq.tracks[ti].spanning(at)? {
-                    groups.extend(cx.seq.tracks[ti].clips[ci].link);
-                    cx.seq.split_clip(ti, ci, at, cx.ids)?;
-                }
+        Edit::Insert { tracks, at, clip } => Placed::file(clip).insert(cx, tracks, *at),
+        Edit::Overwrite { tracks, at, clip } => Placed::file(clip).overwrite(cx, tracks, *at),
+        Edit::PlaceGenerator {
+            tracks,
+            placement,
+            generator,
+            duration,
+        } => {
+            let placed = Placed {
+                clip: NewClip::new(NO_MEDIA, Time::ZERO, *duration),
+                generator: Some(generator),
+            };
+            match *placement {
+                Placement::Append => placed.append(cx, tracks),
+                Placement::Insert(at) => placed.insert(cx, tracks, at),
+                Placement::Overwrite(at) => placed.overwrite(cx, tracks, at),
             }
-            cx.seq.regroup(&groups, at, cx.ids);
-            for &ti in &ripple {
-                cx.seq.shift_from(ti, at, clip.duration, &[])?;
-            }
-            place(cx, &targets, at, clip)
-        }
-        Edit::Overwrite { tracks, at, clip } => {
-            let targets = cx.seq.target_tracks(tracks)?;
-            check_new_clip(cx.media, clip)?;
-            check_time(*at)?;
-            let end = math::add(*at, clip.duration)?;
-            for &ti in &targets {
-                cx.seq.clear_range(ti, *at, end, cx.ids)?;
-            }
-            place(cx, &targets, *at, clip)
         }
         Edit::Split {
             clip,
@@ -329,12 +412,15 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
                     Edge::Out => c.duration = math::add(c.duration, *delta)?,
                 }
                 check_clip_shape(&c)?;
-                check_extension(
-                    cx.media,
-                    c.media,
-                    old_source,
-                    c.source_in..c.try_source_out()?,
-                )?;
+                // Generators have no length limit.
+                if !c.is_generator() {
+                    check_extension(
+                        cx.media,
+                        c.media,
+                        old_source,
+                        c.source_in..c.try_source_out()?,
+                    )?;
+                }
                 cx.seq.track_mut(ti).clips[ci] = c;
             }
             Ok(Created::default())
@@ -467,14 +553,17 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             };
             cx.seq.tracks.insert(pos, Arc::new(Track::new(id, *kind)));
             Ok(Created {
-                clips: Vec::new(),
                 track: Some(id),
+                ..Created::default()
             })
         }
         Edit::RemoveTrack { track } => {
             let ti = cx.seq.track_index(*track)?;
-            cx.seq.tracks.remove(ti);
-            Ok(Created::default())
+            let removed = cx.seq.tracks.remove(ti);
+            Ok(Created {
+                removed_transitions: removed.transitions.iter().map(|tr| tr.id).collect(),
+                ..Created::default()
+            })
         }
         Edit::SetTrackFlags { track, flags } => {
             let ti = cx.seq.track_index(*track)?;
@@ -521,6 +610,91 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             Ok(Created::default())
         }
+        Edit::AddTransition {
+            clip,
+            transition,
+            with_linked,
+        } => {
+            transition.check()?;
+            let (ti, ci) = cx.seq.locate(*clip)?;
+            let to = cx
+                .seq
+                .next_adjacent(ti, ci)?
+                .ok_or(EditError::NotAdjacent(*clip))?;
+            let mut added = vec![cx.seq.add_transition(ti, *clip, to, transition, cx.ids)?];
+            if *with_linked {
+                for (tj, from, to) in cx.seq.linked_cuts(ti, ci)? {
+                    if cx.seq.tracks[tj].transition_from(from).is_none() {
+                        added.push(cx.seq.add_transition(tj, from, to, transition, cx.ids)?);
+                    }
+                }
+            }
+            Ok(Created {
+                transitions: added,
+                ..Created::default()
+            })
+        }
+        Edit::SetTransition {
+            transition,
+            spec,
+            with_linked,
+        } => {
+            spec.check()?;
+            let kind = spec.normalized_kind();
+            for (ti, id) in cx.seq.transition_group(*transition, *with_linked)? {
+                let same = |tr: &Transition| {
+                    tr.kind == kind
+                        && tr.duration == spec.duration
+                        && tr.alignment == spec.alignment
+                };
+                let i = cx.seq.tracks[ti].transition_index(id)?;
+                if !same(&cx.seq.tracks[ti].transitions[i]) {
+                    let tr = &mut cx.seq.track_mut(ti).transitions[i];
+                    tr.kind = kind.clone();
+                    tr.duration = spec.duration;
+                    tr.alignment = spec.alignment;
+                }
+            }
+            Ok(Created::default())
+        }
+        Edit::RemoveTransition {
+            transition,
+            with_linked,
+        } => {
+            let mut removed = Vec::new();
+            for (ti, id) in cx.seq.transition_group(*transition, *with_linked)? {
+                let i = cx.seq.tracks[ti].transition_index(id)?;
+                cx.seq.track_mut(ti).transitions.remove(i);
+                removed.push(id);
+            }
+            Ok(Created {
+                removed_transitions: removed,
+                ..Created::default()
+            })
+        }
+        Edit::SetGenerator { clip, generator } => {
+            let (ti, ci) = cx.seq.locate(*clip)?;
+            let current = &cx.seq.tracks[ti].clips[ci].generator;
+            if current.is_none() {
+                return Err(EditError::NotAGenerator(*clip));
+            }
+            generator.check()?;
+            if current.as_ref() != Some(generator) {
+                cx.seq.track_mut(ti).clips[ci].generator = Some(generator.clone());
+            }
+            Ok(Created::default())
+        }
+        Edit::SetOpacity { clip, opacity } => {
+            let level = opacity_level(opacity);
+            cx.seq
+                .set_level(*clip, TrackKind::Video, &OPACITY, &level)?;
+            Ok(Created::default())
+        }
+        Edit::SetGain { clip, gain } => {
+            let level = gain_level(gain);
+            cx.seq.set_level(*clip, TrackKind::Audio, &GAIN, &level)?;
+            Ok(Created::default())
+        }
         Edit::Batch { edits } => {
             if edits.is_empty() {
                 return Err(EditError::NoTarget);
@@ -529,12 +703,16 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             for edit in edits {
                 let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
                 *cx.seq = next;
-                created.clips.extend(step.clips);
-                created.track = step.track.or(created.track);
+                created.extend(step);
             }
             Ok(created)
         }
     }
+}
+
+/// Transition IDs share the project's ID space so they never collide with saved ones.
+fn new_transition_id(ids: &mut IdAllocator) -> TransitionId {
+    TransitionId(ids.clip().0)
 }
 
 /// Link groups share the project's ID space so they never collide with saved ones.
@@ -592,34 +770,114 @@ fn check_extension(
     Ok(())
 }
 
-fn check_new_clip(media: &[MediaRef], clip: &NewClip) -> Result<(), EditError> {
-    find_media(media, clip.media)?;
-    if !clip.duration.seconds().is_positive() {
-        return Err(EditError::EmptyClip);
-    }
-    if !clip.speed.is_positive() {
-        return Err(EditError::InvalidSpeed(clip.speed));
-    }
-    let end = math::add(clip.source_in, math::mul(clip.duration, clip.speed)?)?;
-    check_source(media, clip.media, clip.source_in, end)
+/// A clip being placed: a source range, or a generator (whose `clip` names [`NO_MEDIA`]).
+struct Placed<'a> {
+    clip: NewClip,
+    generator: Option<&'a Generator>,
 }
 
-/// One clip per target track at `at`, linked together when there is more than one.
-fn place(
-    cx: &mut Cx<'_>,
-    targets: &[usize],
-    at: Time,
-    clip: &NewClip,
-) -> Result<Created, EditError> {
-    check_time(at)?;
-    let link = (targets.len() > 1).then(|| new_group(cx.ids));
-    let mut created = Vec::with_capacity(targets.len());
-    for &ti in targets {
-        let c = Clip::new(cx.ids.clip(), clip, at, link);
-        created.push(c.id);
-        cx.seq.track_mut(ti).insert_sorted(c);
+impl Placed<'_> {
+    fn file(clip: &NewClip) -> Placed<'static> {
+        Placed {
+            clip: clip.clone(),
+            generator: None,
+        }
     }
-    Ok(Created::clips(created))
+
+    /// Checks the clip and returns the target track indices: distinct, existing, and video
+    /// tracks for a generator.
+    fn targets(&self, cx: &Cx<'_>, tracks: &[TrackId]) -> Result<Vec<usize>, EditError> {
+        let targets = cx.seq.target_tracks(tracks)?;
+        let clip = &self.clip;
+        match self.generator {
+            Some(generator) => generator.check()?,
+            None => {
+                find_media(cx.media, clip.media)?;
+            }
+        }
+        if !clip.duration.seconds().is_positive() {
+            return Err(EditError::EmptyClip);
+        }
+        if !clip.speed.is_positive() {
+            return Err(EditError::InvalidSpeed(clip.speed));
+        }
+        let end = math::add(clip.source_in, math::mul(clip.duration, clip.speed)?)?;
+        if self.generator.is_none() {
+            check_source(cx.media, clip.media, clip.source_in, end)?;
+        } else if let Some(&ti) = targets
+            .iter()
+            .find(|&&ti| cx.seq.tracks[ti].kind != TrackKind::Video)
+        {
+            return Err(EditError::WrongTrackKind {
+                track: cx.seq.tracks[ti].id,
+                expected: TrackKind::Video,
+            });
+        }
+        Ok(targets)
+    }
+
+    /// After the last clip of all `tracks`.
+    fn append(&self, cx: &mut Cx<'_>, tracks: &[TrackId]) -> Result<Created, EditError> {
+        let targets = self.targets(cx, tracks)?;
+        let mut at = Time::ZERO;
+        for &ti in &targets {
+            at = at.max(
+                cx.seq.tracks[ti]
+                    .clips
+                    .last()
+                    .map_or(Ok(Time::ZERO), Clip::try_end)?,
+            );
+        }
+        self.place(cx, &targets, at)
+    }
+
+    /// At `at`, splitting a clip under it and pushing later material right.
+    fn insert(&self, cx: &mut Cx<'_>, tracks: &[TrackId], at: Time) -> Result<Created, EditError> {
+        let targets = self.targets(cx, tracks)?;
+        check_time(at)?;
+        let ripple = cx.seq.ripple_tracks(&targets, at)?;
+        let mut groups = Vec::new();
+        for &ti in &ripple {
+            if let Some(ci) = cx.seq.tracks[ti].spanning(at)? {
+                groups.extend(cx.seq.tracks[ti].clips[ci].link);
+                cx.seq.split_clip(ti, ci, at, cx.ids)?;
+            }
+        }
+        cx.seq.regroup(&groups, at, cx.ids);
+        for &ti in &ripple {
+            cx.seq.shift_from(ti, at, self.clip.duration, &[])?;
+        }
+        self.place(cx, &targets, at)
+    }
+
+    /// At `at`, replacing whatever is underneath.
+    fn overwrite(
+        &self,
+        cx: &mut Cx<'_>,
+        tracks: &[TrackId],
+        at: Time,
+    ) -> Result<Created, EditError> {
+        let targets = self.targets(cx, tracks)?;
+        check_time(at)?;
+        let end = math::add(at, self.clip.duration)?;
+        for &ti in &targets {
+            cx.seq.clear_range(ti, at, end, cx.ids)?;
+        }
+        self.place(cx, &targets, at)
+    }
+
+    /// One clip per target track at `at`, linked together when there is more than one.
+    fn place(&self, cx: &mut Cx<'_>, targets: &[usize], at: Time) -> Result<Created, EditError> {
+        check_time(at)?;
+        let link = (targets.len() > 1).then(|| new_group(cx.ids));
+        let mut created = Vec::with_capacity(targets.len());
+        for &ti in targets {
+            let c = Clip::new(cx.ids.clip(), &self.clip, self.generator, at, link);
+            created.push(c.id);
+            cx.seq.track_mut(ti).insert_sorted(c);
+        }
+        Ok(Created::clips(created))
+    }
 }
 
 impl Track {
@@ -631,6 +889,49 @@ impl Track {
             _ => Ok(None),
         }
     }
+
+    /// Sorts transitions by the position of their outgoing clip, which is cut order for
+    /// transitions that join meeting clips.
+    pub(crate) fn sort_transitions(&mut self) {
+        let positions = self.clip_positions();
+        self.transitions
+            .sort_by_key(|tr| positions.get(&tr.from).copied().unwrap_or(usize::MAX));
+    }
+
+    /// Hands the transition at the out point of `old` to `new`, the right piece of a cut.
+    fn hand_over(&mut self, old: ClipId, new: ClipId) {
+        for tr in self.transitions.iter_mut().filter(|tr| tr.from == old) {
+            tr.from = new;
+        }
+    }
+
+    fn transition_index(&self, id: TransitionId) -> Result<usize, EditError> {
+        self.transitions
+            .iter()
+            .position(|tr| tr.id == id)
+            .ok_or(EditError::NoSuchTransition(id))
+    }
+
+    /// Clip index by ID, for tracks with transitions.
+    pub(crate) fn clip_positions(&self) -> HashMap<ClipId, usize> {
+        self.clips
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id, i))
+            .collect()
+    }
+
+    /// Whether `tr` still joins two clips that meet: its outgoing clip followed directly by its
+    /// incoming one, ending exactly where it starts.
+    fn joins(&self, positions: &HashMap<ClipId, usize>, tr: &Transition) -> bool {
+        let Some(&fi) = positions.get(&tr.from) else {
+            return false;
+        };
+        let from = &self.clips[fi];
+        self.clips.get(fi + 1).is_some_and(|to| {
+            to.id == tr.to && from.try_end().is_ok_and(|end| end == to.timeline_start)
+        })
+    }
 }
 
 impl Sequence {
@@ -639,6 +940,171 @@ impl Sequence {
             .iter()
             .position(|t| t.id == id)
             .ok_or(EditError::NoSuchTrack(id))
+    }
+
+    /// The clip right after clip `(ti, ci)` if it starts exactly where that one ends.
+    fn next_adjacent(&self, ti: usize, ci: usize) -> Result<Option<ClipId>, EditError> {
+        let clips = &self.tracks[ti].clips;
+        let end = clips[ci].try_end()?;
+        Ok(clips
+            .get(ci + 1)
+            .filter(|next| next.timeline_start == end)
+            .map(|next| next.id))
+    }
+
+    /// Adds a transition from `from` to `to` (adjacent on track `ti`) and returns its ID.
+    fn add_transition(
+        &mut self,
+        ti: usize,
+        from: ClipId,
+        to: ClipId,
+        spec: &TransitionSpec,
+        ids: &mut IdAllocator,
+    ) -> Result<TransitionId, EditError> {
+        let track = &self.tracks[ti];
+        if let Some(existing) = track.transition_from(from).or(track.transition_to(to)) {
+            return Err(EditError::TransitionExists(existing.id));
+        }
+        let id = new_transition_id(ids);
+        let track = self.track_mut(ti);
+        track.transitions.push(Transition::new(id, from, to, spec));
+        track.sort_transitions();
+        Ok(id)
+    }
+
+    /// Cuts on other tracks between clips linked to clip `(ti, ci)` and to the clip after it:
+    /// (track index, outgoing clip, incoming clip).
+    fn linked_cuts(&self, ti: usize, ci: usize) -> Result<Vec<(usize, ClipId, ClipId)>, EditError> {
+        let clips = &self.tracks[ti].clips;
+        let (Some(a), Some(b)) = (clips[ci].link, clips[ci + 1].link) else {
+            return Ok(Vec::new());
+        };
+        let mut cuts = Vec::new();
+        for (tj, track) in self.tracks.iter().enumerate().filter(|(tj, _)| *tj != ti) {
+            for pair in track.clips.windows(2) {
+                if pair[0].link == Some(a)
+                    && pair[1].link == Some(b)
+                    && pair[0].try_end()? == pair[1].timeline_start
+                {
+                    cuts.push((tj, pair[0].id, pair[1].id));
+                }
+            }
+        }
+        Ok(cuts)
+    }
+
+    /// Transition `id` as (track index, ID), followed, with `with_linked`, by the transitions
+    /// on other tracks joining clips linked to its outgoing and incoming clips.
+    fn transition_group(
+        &self,
+        id: TransitionId,
+        with_linked: bool,
+    ) -> Result<Vec<(usize, TransitionId)>, EditError> {
+        let (ti, tr) = self
+            .tracks
+            .iter()
+            .enumerate()
+            .find_map(|(ti, t)| {
+                t.transitions
+                    .iter()
+                    .find(|tr| tr.id == id)
+                    .map(|tr| (ti, tr))
+            })
+            .ok_or(EditError::NoSuchTransition(id))?;
+        let mut out = vec![(ti, id)];
+        if !with_linked {
+            return Ok(out);
+        }
+        let link = |track: &Track, clip: ClipId| {
+            track
+                .clips
+                .iter()
+                .find(|c| c.id == clip)
+                .and_then(|c| c.link)
+        };
+        let (Some(a), Some(b)) = (
+            link(&self.tracks[ti], tr.from),
+            link(&self.tracks[ti], tr.to),
+        ) else {
+            return Ok(out);
+        };
+        for (tj, track) in self.tracks.iter().enumerate().filter(|(tj, _)| *tj != ti) {
+            for other in &track.transitions {
+                if link(track, other.from) == Some(a) && link(track, other.to) == Some(b) {
+                    out.push((tj, other.id));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes an opacity or gain to clip `id`, which must be on a track of `kind`.
+    fn set_level(
+        &mut self,
+        id: ClipId,
+        kind: TrackKind,
+        level_kind: &LevelKind,
+        level: &Level,
+    ) -> Result<(), EditError> {
+        let (ti, ci) = self.locate(id)?;
+        if self.tracks[ti].kind != kind {
+            return Err(EditError::WrongTrackKind {
+                track: self.tracks[ti].id,
+                expected: kind,
+            });
+        }
+        level_kind.check(id, level)?;
+        let clip = &self.tracks[ti].clips[ci];
+        if math::add(level.fade_in, level.fade_out)? > clip.duration {
+            return Err(EditError::InvalidFade { clip: id });
+        }
+        let mut operations = clip.operations.clone();
+        level_kind.write(&mut operations, level);
+        if operations != clip.operations {
+            self.track_mut(ti).clips[ci].operations = operations;
+        }
+        Ok(())
+    }
+
+    /// Removes transitions whose clips no longer meet on their track and keeps the others in
+    /// cut order. Touches only tracks that change. Returns the removed IDs.
+    pub(crate) fn reconcile_transitions(&mut self) -> Vec<TransitionId> {
+        let mut removed = Vec::new();
+        for ti in 0..self.tracks.len() {
+            let track = &self.tracks[ti];
+            if track.transitions.is_empty() {
+                continue;
+            }
+            let positions = track.clip_positions();
+            let gone: Vec<TransitionId> = track
+                .transitions
+                .iter()
+                .filter(|tr| !track.joins(&positions, tr))
+                .map(|tr| tr.id)
+                .collect();
+            let key = |tr: &Transition| positions.get(&tr.from).copied();
+            let sorted = track
+                .transitions
+                .windows(2)
+                .all(|w| key(&w[0]) < key(&w[1]));
+            if gone.is_empty() && sorted {
+                continue;
+            }
+            let track = self.track_mut(ti);
+            track.transitions.retain(|tr| !gone.contains(&tr.id));
+            track.sort_transitions();
+            removed.extend(gone);
+        }
+        removed
+    }
+
+    /// Puts every track's transitions in cut order (for loading).
+    pub(crate) fn sort_transitions(&mut self) {
+        for ti in 0..self.tracks.len() {
+            if self.tracks[ti].transitions.len() > 1 {
+                self.track_mut(ti).sort_transitions();
+            }
+        }
     }
 
     /// Indices of distinct, existing tracks.
@@ -748,7 +1214,8 @@ impl Sequence {
     }
 
     /// Cuts clip `(ti, ci)` at `at`, which must be strictly inside it. The right piece gets a
-    /// new ID and keeps the link group and operations.
+    /// new ID, keeps the link group and operations, and takes over the transition at the out
+    /// point. The new edges at the cut have no fades.
     fn split_clip(
         &mut self,
         ti: usize,
@@ -767,10 +1234,13 @@ impl Sequence {
         right.timeline_start = at;
         right.duration = math::sub(end, at)?;
         right.source_in = math::add(c.source_in, math::mul(offset, c.speed)?)?;
-        let id = right.id;
+        drop_fades(&mut right.operations, Edge::In);
+        let (old, id) = (c.id, right.id);
         let track = self.track_mut(ti);
         track.clips[ci].duration = offset;
+        drop_fades(&mut track.clips[ci].operations, Edge::Out);
         track.clips.insert(ci + 1, right);
+        track.hand_over(old, id);
         Ok(id)
     }
 
@@ -794,6 +1264,8 @@ impl Sequence {
     }
 
     /// Removes material in `a..b` from track `ti`, trimming or splitting clips that cross it.
+    /// Edges made at `a` and `b` have no fades; a clip cut in two hands the transition at its
+    /// out point to the right piece.
     fn clear_range(
         &mut self,
         ti: usize,
@@ -815,17 +1287,20 @@ impl Sequence {
             return Ok(());
         };
         let mut pieces = Vec::new();
+        let mut handed = None;
         for c in &clips[first..last] {
             let end = c.try_end()?;
             if c.timeline_start < a {
                 let mut left = c.clone();
                 left.duration = math::sub(a, c.timeline_start)?;
+                drop_fades(&mut left.operations, Edge::Out);
                 pieces.push(left);
             }
             if end > b {
                 let mut right = c.clone();
                 if c.timeline_start < a {
                     right.id = ids.clip();
+                    handed = Some((c.id, right.id));
                 }
                 right.timeline_start = b;
                 right.duration = math::sub(end, b)?;
@@ -833,10 +1308,15 @@ impl Sequence {
                     c.source_in,
                     math::mul(math::sub(b, c.timeline_start)?, c.speed)?,
                 )?;
+                drop_fades(&mut right.operations, Edge::In);
                 pieces.push(right);
             }
         }
-        self.track_mut(ti).clips.splice(first..last, pieces);
+        let track = self.track_mut(ti);
+        track.clips.splice(first..last, pieces);
+        if let Some((old, new)) = handed {
+            track.hand_over(old, new);
+        }
         Ok(())
     }
 

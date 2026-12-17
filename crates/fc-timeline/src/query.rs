@@ -22,8 +22,9 @@ pub struct Layer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moment {
     pub time: Time,
-    /// Visible video, top layer first. Hidden tracks are left out; covered layers are not, the
-    /// compositor decides what is covered.
+    /// Visible file-backed video, top layer first. Hidden tracks are left out; covered layers
+    /// are not, the compositor decides what is covered. Generator clips (titles, colors) are
+    /// left out too: see [`Sequence::composite_at`].
     pub video: Vec<Layer>,
     /// Audible clips in track order (A1 first).
     pub audio: Vec<Layer>,
@@ -52,10 +53,12 @@ impl Sequence {
             .time_of_frame(self.frame_rate.frame_at(time, rounding))
     }
 
-    /// Visible video layers and audible clips at `time`, with exact source times.
+    /// Visible video layers and audible clips at `time`, with exact source times: the clip
+    /// under `time` on each track, as if every transition were a cut, without generator
+    /// clips. [`Sequence::composite_at`] reports transitions, generators and opacity.
     pub fn at(&self, time: Time) -> Moment {
         let layer = |t: &Track| {
-            let clip = t.clip_at(time)?;
+            let clip = t.clip_at(time).filter(|c| !c.is_generator())?;
             Some(Layer {
                 track: t.id,
                 clip: clip.id,
@@ -81,7 +84,9 @@ impl Sequence {
         self.at(self.frame_rate.time_of_frame(index))
     }
 
-    /// Audible clip parts within `range`, in track order and then time order.
+    /// Audible clip parts within `range`, in track order and then time order: each clip's own
+    /// range at full level, as if every transition were a cut. [`Sequence::audio_parts`] adds
+    /// crossfades, gains and fades.
     pub fn audible(&self, range: Range<Time>) -> Vec<AudibleRange> {
         let mut out = Vec::new();
         for track in self.active_tracks(TrackKind::Audio) {
@@ -101,10 +106,12 @@ impl Sequence {
     }
 
     /// Tracks of `kind` that are not muted and, if any track of that kind is soloed, soloed.
-    fn active_tracks(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
+    pub(crate) fn active_tracks(&self, kind: TrackKind) -> impl DoubleEndedIterator<Item = &Track> {
         let solo = self.tracks_of(kind).any(|t| t.solo);
-        self.tracks_of(kind)
-            .filter(move |t| !t.muted && (t.solo || !solo))
+        self.tracks
+            .iter()
+            .map(|t| &**t)
+            .filter(move |t| t.kind == kind && !t.muted && (t.solo || !solo))
     }
 }
 

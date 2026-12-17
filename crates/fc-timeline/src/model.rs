@@ -13,13 +13,20 @@ use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::generator::{ClipSource, Generator, is_no_media, no_media};
 use crate::history::History;
+use crate::levels::{Gain, Opacity};
+use crate::transition::{Transition, TransitionId};
 use crate::{EditError, NewClip, math};
 
 /// Version of the saved project format.
 ///
 /// A file with a newer major version is refused. A newer minor version loads, and the fields
 /// this build does not know are written back unchanged.
+///
+/// - 1.0: media, sequences, tracks, clips, operations.
+/// - 1.1: transitions on tracks, generator clips (`generator`, no `media`), and the
+///   `video.opacity` and `audio.gain` clip operations. 1.0 files load unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FormatVersion {
     pub major: u32,
@@ -28,7 +35,7 @@ pub struct FormatVersion {
 
 impl FormatVersion {
     /// The version this build writes.
-    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 0 };
+    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 1 };
 }
 
 impl fmt::Display for FormatVersion {
@@ -136,6 +143,7 @@ impl Project {
     pub(crate) fn validate_loaded(&mut self) -> Result<(), EditError> {
         for seq in &mut self.sequences {
             seq.normalize_links();
+            seq.sort_transitions();
         }
         let mut max = 0;
         let mut seen_media = HashSet::new();
@@ -146,6 +154,7 @@ impl Project {
             max = max.max(m.id.0);
         }
         let (mut seen_tracks, mut seen_clips) = (HashSet::new(), HashSet::new());
+        let mut seen_transitions = HashSet::new();
         for seq in &self.sequences {
             for track in &seq.tracks {
                 if !seen_tracks.insert(track.id) {
@@ -157,6 +166,12 @@ impl Project {
                         return Err(EditError::DuplicateId(clip.id.to_string()));
                     }
                     max = max.max(clip.id.0).max(clip.link.map_or(0, |g| g.0));
+                }
+                for transition in &track.transitions {
+                    if !seen_transitions.insert(transition.id) {
+                        return Err(EditError::DuplicateId(transition.id.to_string()));
+                    }
+                    max = max.max(transition.id.0);
                 }
             }
             crate::validate::check_sequence(seq, &self.media)?;
@@ -254,6 +269,20 @@ impl Sequence {
         self.tracks().find(|t| t.clips.iter().any(|c| c.id == id))
     }
 
+    pub fn transition(&self, id: TransitionId) -> Option<&Transition> {
+        self.tracks()
+            .flat_map(|t| &t.transitions)
+            .find(|tr| tr.id == id)
+    }
+
+    /// The timeline range transition `id` covers.
+    pub fn transition_span(&self, id: TransitionId) -> Option<Range<Time>> {
+        self.tracks().find_map(|track| {
+            let tr = track.transitions.iter().find(|tr| tr.id == id)?;
+            track.transition_span(tr)
+        })
+    }
+
     /// Clip `id` and every clip linked to it, in track order. Empty if `id` does not exist.
     pub fn linked(&self, id: ClipId) -> Vec<ClipId> {
         match self.clip(id).map(|c| c.link) {
@@ -319,7 +348,8 @@ pub struct TrackFlags {
     pub locked: bool,
 }
 
-/// A track: clips of one kind, sorted by start and never overlapping.
+/// A track: clips of one kind, sorted by start and never overlapping, and the transitions
+/// between them, sorted by cut.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub(crate) id: TrackId,
@@ -332,6 +362,8 @@ pub struct Track {
     pub(crate) locked: bool,
     #[serde(default)]
     pub(crate) clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) transitions: Vec<Transition>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -345,8 +377,32 @@ impl Track {
             solo: false,
             locked: false,
             clips: Vec::new(),
+            transitions: Vec::new(),
             extra: Map::new(),
         }
+    }
+
+    /// Transitions between this track's clips, in timeline order. Their spans never overlap.
+    pub fn transitions(&self) -> &[Transition] {
+        &self.transitions
+    }
+
+    /// The transition at the out point of clip `id`.
+    pub fn transition_from(&self, id: ClipId) -> Option<&Transition> {
+        self.transitions.iter().find(|tr| tr.from == id)
+    }
+
+    /// The transition at the in point of clip `id`.
+    pub fn transition_to(&self, id: ClipId) -> Option<&Transition> {
+        self.transitions.iter().find(|tr| tr.to == id)
+    }
+
+    /// The timeline range `transition` covers, if it belongs to this track.
+    pub fn transition_span(&self, transition: &Transition) -> Option<Range<Time>> {
+        let from = self.clips.iter().find(|c| c.id == transition.from)?;
+        let (before, after) = transition.try_around_cut().ok()?;
+        let cut = from.try_end().ok()?;
+        Some(math::sub(cut, before).ok()?..math::add(cut, after).ok()?)
     }
 
     pub fn id(&self) -> TrackId {
@@ -399,9 +455,14 @@ pub struct LinkGroup(pub u64);
 /// The clip shows source times `source_in .. source_in + duration * speed` over timeline times
 /// `timeline_start .. timeline_start + duration`. Fields are read-only in practice: clips are
 /// changed only through edits.
+///
+/// A generator clip (a title, a solid color) has a `generator` and [`crate::NO_MEDIA`] as its
+/// media; its source times are the generator's own clock and have no limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
+    /// The source file, or [`crate::NO_MEDIA`] for a generator clip.
+    #[serde(default = "no_media", skip_serializing_if = "is_no_media")]
     pub media: MediaId,
     pub timeline_start: Time,
     /// Length on the timeline.
@@ -413,9 +474,13 @@ pub struct Clip {
     pub speed: Rational,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkGroup>,
-    /// Effects and grades in order. Unknown kinds are kept unchanged.
+    /// Effects and grades in order, including the clip's opacity ([`Opacity`]) and gain
+    /// ([`Gain`]). Unknown kinds are kept unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operations: Vec<Operation>,
+    /// What a generator clip draws instead of decoding `media`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<Generator>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -425,7 +490,13 @@ fn one() -> Rational {
 }
 
 impl Clip {
-    pub(crate) fn new(id: ClipId, spec: &NewClip, at: Time, link: Option<LinkGroup>) -> Clip {
+    pub(crate) fn new(
+        id: ClipId,
+        spec: &NewClip,
+        generator: Option<&Generator>,
+        at: Time,
+        link: Option<LinkGroup>,
+    ) -> Clip {
         Clip {
             id,
             media: spec.media,
@@ -435,8 +506,31 @@ impl Clip {
             speed: spec.speed,
             link,
             operations: Vec::new(),
+            generator: generator.cloned(),
             extra: Map::new(),
         }
+    }
+
+    /// Where the clip's picture or sound comes from.
+    pub fn source(&self) -> ClipSource<'_> {
+        match &self.generator {
+            Some(g) => ClipSource::Generator(g),
+            None => ClipSource::Media(self.media),
+        }
+    }
+
+    pub fn is_generator(&self) -> bool {
+        self.generator.is_some()
+    }
+
+    /// The clip's opacity and fades (video clips).
+    pub fn opacity(&self) -> Opacity {
+        Opacity::from_operations(&self.operations)
+    }
+
+    /// The clip's gain and fades (audio clips).
+    pub fn gain(&self) -> Gain {
+        Gain::from_operations(&self.operations)
     }
 
     /// First timeline time after the clip.
@@ -483,6 +577,7 @@ impl Clip {
             speed,
             link: _,
             operations,
+            generator,
             extra,
         } = self;
         *id == other.id
@@ -492,6 +587,7 @@ impl Clip {
             && *source_in == other.source_in
             && *speed == other.speed
             && *operations == other.operations
+            && *generator == other.generator
             && *extra == other.extra
     }
 
