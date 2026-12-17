@@ -14,7 +14,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -47,7 +49,12 @@ fn create_window(size: (u32, u32), title: &str) -> windows::core::Result<HWND> {
         };
         RegisterClassExW(&class);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut rect = RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: size.0 as i32,
+            bottom: size.1 as i32,
+        };
         let _ = AdjustWindowRectEx(&mut rect, style, false, WINDOW_EX_STYLE(0));
         let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         CreateWindowExW(
@@ -73,7 +80,10 @@ fn tsc_hz() -> f64 {
         // SAFETY: reading the timestamp counter.
         let (c0, t0) = (unsafe { core::arch::x86_64::_rdtsc() }, Instant::now());
         std::thread::sleep(Duration::from_millis(200));
-        let (c1, dt) = (unsafe { core::arch::x86_64::_rdtsc() }, t0.elapsed().as_secs_f64());
+        let (c1, dt) = (
+            unsafe { core::arch::x86_64::_rdtsc() },
+            t0.elapsed().as_secs_f64(),
+        );
         (c1 - c0) as f64 / dt
     })
 }
@@ -100,7 +110,13 @@ struct EnergyLog {
 pub fn run(args: &Args) -> Result<RunReport, String> {
     tsc_hz();
     let root = repo_root();
-    let script = script::build(&args.script, args.fps, args.seconds, &root.join("media"), !args.silent)?;
+    let script = script::build(
+        &args.script,
+        args.fps,
+        args.seconds,
+        &root.join("media"),
+        !args.silent,
+    )?;
     eprintln!("script: {}", script.description);
 
     // Power state and profile.
@@ -112,7 +128,10 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         _ => UserOverride::Automatic,
     };
     let profile = fc_power::decide(&observation, user, fc_platform::machine_info());
-    eprintln!("power: {:?}, profile {:?}", observation.source, profile.kind);
+    eprintln!(
+        "power: {:?}, profile {:?}",
+        observation.source, profile.kind
+    );
 
     // Device, viewer and window.
     let adapter = match profile.gpu {
@@ -122,9 +141,13 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
     let device = D3d11Device::new(adapter).map_err(|e| format!("Direct3D 11: {e}"))?;
     // Headless: offscreen rendering, no window, no sound. Otherwise a real window and viewer.
     let (hwnd, sink): (Option<HWND>, Arc<dyn VideoSink>) = if args.headless {
-        (None, OffscreenSink::new(device.clone(), args.size).map_err(|e| e.to_string())?)
+        (
+            None,
+            OffscreenSink::new(device.clone(), args.size).map_err(|e| e.to_string())?,
+        )
     } else {
-        let hwnd = create_window(args.size, &format!("Framecut bench: {}", args.label)).map_err(|e| e.to_string())?;
+        let hwnd = create_window(args.size, &format!("Framecut bench: {}", args.label))
+            .map_err(|e| e.to_string())?;
         let viewer = Viewer::new(device.clone(), hwnd.0 as isize).map_err(|e| e.to_string())?;
         let mut client = RECT::default();
         // SAFETY: reading our window's client size.
@@ -144,7 +167,10 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         resolver.insert(*id, path);
     }
     let resolver: Arc<dyn SourceResolver> = Arc::new(resolver);
-    let config = EngineConfig { audio: !args.headless && !args.silent, ..EngineConfig::default() };
+    let config = EngineConfig {
+        audio: !args.headless && !args.silent,
+        ..EngineConfig::default()
+    };
     let engine = Arc::new(Engine::new(sink, providers, profile, config));
     let seq = Arc::new(script.project.sequence(script.sequence).unwrap().clone());
     let duration = seq.duration().as_secs_f64();
@@ -174,8 +200,12 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
             let t0 = Instant::now();
             energy.lock().unwrap().start_mwh = monitor.battery().map(|b| b.capacity_mwh);
             // The bench samples the battery every 2 s; the app itself never polls.
-            while t0.elapsed().as_secs_f64() < seconds - 0.5 && engine.state() == PlaybackState::Playing {
-                std::thread::sleep(Duration::from_secs(2).min(Duration::from_secs_f64((seconds - t0.elapsed().as_secs_f64()).max(0.05))));
+            while t0.elapsed().as_secs_f64() < seconds - 0.5
+                && engine.state() == PlaybackState::Playing
+            {
+                std::thread::sleep(Duration::from_secs(2).min(Duration::from_secs_f64(
+                    (seconds - t0.elapsed().as_secs_f64()).max(0.05),
+                )));
                 if let Some(b) = monitor.battery()
                     && let Some(r) = b.rate_mw
                 {
@@ -244,5 +274,6 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         wall_seconds: wall,
         audio_clock: audio_driven.load(Ordering::SeqCst),
         audio: engine.audio_stats(),
+        headless: args.headless,
     })
 }

@@ -8,10 +8,13 @@
 //! machine); presentation timing then excludes the display.
 //! ```
 //!
-//! Writes `traces/<label>.jsonl` (one line per presented frame) and
-//! `traces/<label>.summary.json`, compares with the previous summary of the same label and
-//! exits with code 2 on a regression (more dropped frames, underflows or hitches, or more
-//! than 10% more energy).
+//! Writes `traces/<label>.jsonl` (one line per presented frame) and compares the run with the
+//! saved baseline `traces/<label>.summary.json`. On a regression (more dropped frames,
+//! underflows or hitches, or more than 10% more battery power) it exits with code 2 and keeps
+//! the baseline, saving the run as `traces/<label>.regressed.summary.json`; otherwise the run
+//! becomes the new baseline. Runs of a different script, length, rate, profile or mode
+//! (headless or not) are not compared: the new run replaces the baseline. Delete the
+//! baseline to accept a regression on purpose.
 
 mod script;
 
@@ -60,7 +63,12 @@ fn parse_args() -> Result<Args, String> {
                     other => return Err(format!("unsupported --fps {other}")),
                 }
             }
-            "--seconds" => a.seconds = v()?.parse().map_err(|e| format!("--seconds: {e}"))?,
+            "--seconds" => {
+                a.seconds = v()?.parse().map_err(|e| format!("--seconds: {e}"))?;
+                if !(a.seconds >= 1.0 && a.seconds.is_finite()) {
+                    return Err("--seconds must be at least 1".into());
+                }
+            }
             "--label" => a.label = v()?,
             "--profile" => a.profile = v()?,
             "--silent" => a.silent = true,
@@ -68,17 +76,33 @@ fn parse_args() -> Result<Args, String> {
             "--size" => {
                 let s = v()?;
                 let (w, h) = s.split_once('x').ok_or("--size WxH")?;
-                a.size = (w.parse().map_err(|_| "--size")?, h.parse().map_err(|_| "--size")?);
+                a.size = (
+                    w.parse().map_err(|_| "--size")?,
+                    h.parse().map_err(|_| "--size")?,
+                );
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
+                println!(
+                    "{}",
+                    include_str!("main.rs")
+                        .lines()
+                        .take_while(|l| l.starts_with("//!"))
+                        .map(|l| l.trim_start_matches("//!").trim_start_matches(' '))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
         }
     }
     if a.label.is_empty() {
-        a.label = format!("{}-{:.0}fps-{}", a.script.replace(':', "-"), a.fps.as_f64(), a.profile);
+        a.label = format!(
+            "{}-{:.0}fps-{}",
+            a.script.replace(':', "-"),
+            a.fps.as_f64(),
+            a.profile
+        );
     }
     Ok(a)
 }
@@ -105,10 +129,36 @@ pub struct RunReport {
     pub audio_clock: bool,
     #[serde(default)]
     pub audio: Option<fc_playback::AudioStats>,
+    /// Rendered offscreen without a window or sound.
+    #[serde(default)]
+    pub headless: bool,
 }
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Why `now` measures different work from `prev`, if it does.
+fn incomparable(prev: &RunReport, now: &RunReport) -> Option<String> {
+    let differs = |what: &str, a: &dyn std::fmt::Display, b: &dyn std::fmt::Display| {
+        Some(format!("{what}: {a} -> {b}"))
+    };
+    if prev.script != now.script {
+        return differs("script", &prev.script, &now.script);
+    }
+    if prev.fps != now.fps {
+        return differs("fps", &prev.fps, &now.fps);
+    }
+    if prev.profile != now.profile {
+        return differs("profile", &prev.profile, &now.profile);
+    }
+    if prev.headless != now.headless {
+        return differs("headless", &prev.headless, &now.headless);
+    }
+    if prev.audio_clock != now.audio_clock {
+        return differs("audio clock", &prev.audio_clock, &now.audio_clock);
+    }
+    None
 }
 
 /// Compares with the previous run of the same label. Returns the reasons it regressed.
@@ -154,24 +204,140 @@ fn main() {
         };
         let dir = repo_root().join("traces");
         let summary_path = dir.join(format!("{}.summary.json", report.label));
-        let previous: Option<RunReport> =
-            std::fs::read_to_string(&summary_path).ok().and_then(|s| serde_json::from_str(&s).ok());
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        let previous: Option<RunReport> = std::fs::read_to_string(&summary_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let json = serde_json::to_string_pretty(&report).unwrap_or_default();
+        println!("{json}");
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&summary_path, serde_json::to_string_pretty(&report).unwrap());
-        if let Some(prev) = previous {
-            let r = regressions(&prev, &report);
-            if !r.is_empty() {
-                eprintln!("REGRESSION against the last {} run:\n  {}", report.label, r.join("\n  "));
+        match previous
+            .as_ref()
+            .map(|prev| (incomparable(prev, &report), regressions(prev, &report)))
+        {
+            Some((None, r)) if !r.is_empty() => {
+                // Keep the baseline, so running again can't hide the regression.
+                let rejected = dir.join(format!("{}.regressed.summary.json", report.label));
+                let _ = std::fs::write(&rejected, json);
+                eprintln!(
+                    "REGRESSION against the last {} run:\n  {}\nkept the baseline; this run is in {}",
+                    report.label,
+                    r.join("\n  "),
+                    rejected.display()
+                );
                 std::process::exit(2);
             }
-            eprintln!("no regression against the last {} run", report.label);
+            Some((None, _)) => eprintln!("no regression against the last {} run", report.label),
+            Some((Some(why), _)) => {
+                eprintln!(
+                    "not compared with the last {} run ({why}); this run is the new baseline",
+                    report.label
+                )
+            }
+            None => {}
         }
+        let _ = std::fs::write(&summary_path, json);
     }
     #[cfg(not(windows))]
     {
         let _ = args;
         eprintln!("framecut-bench: no viewer adapter for this platform yet");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(dropped: u32, hitches: u32) -> RunReport {
+        RunReport {
+            label: "cuts-24fps-auto".into(),
+            script: "31 segments (30 cuts) over 90.0 s, cycling all test clips".into(),
+            fps: 24.0,
+            adapter: "test".into(),
+            profile: "plugged-in".into(),
+            power_source: "Ac".into(),
+            trace: fc_playback::TraceSummary {
+                dropped,
+                hitches,
+                ..Default::default()
+            },
+            cpu_cores: 0.05,
+            battery_energy_mwh: None,
+            battery_power_mw: None,
+            wall_seconds: 89.5,
+            audio_clock: false,
+            audio: None,
+            headless: true,
+        }
+    }
+
+    #[test]
+    fn more_drops_or_hitches_regress_and_fewer_do_not() {
+        let base = report(0, 1);
+        assert!(regressions(&base, &report(0, 1)).is_empty());
+        assert!(regressions(&base, &report(0, 0)).is_empty());
+        assert_eq!(
+            regressions(&base, &report(2, 1)),
+            vec!["dropped frames: 0 -> 2"]
+        );
+        assert_eq!(regressions(&base, &report(0, 3)), vec!["hitches: 1 -> 3"]);
+        let hungry = RunReport {
+            battery_power_mw: Some(5600.0),
+            ..report(0, 1)
+        };
+        let frugal = RunReport {
+            battery_power_mw: Some(5000.0),
+            ..report(0, 1)
+        };
+        assert!(
+            regressions(&frugal, &hungry).len() == 1 && regressions(&hungry, &frugal).is_empty()
+        );
+    }
+
+    #[test]
+    fn runs_of_different_work_are_not_compared() {
+        let base = report(0, 0);
+        assert_eq!(incomparable(&base, &report(5, 5)), None);
+        let shorter = RunReport {
+            script: "11 segments (10 cuts) over 30.0 s, cycling all test clips".into(),
+            ..report(0, 0)
+        };
+        assert!(incomparable(&base, &shorter).is_some());
+        assert!(
+            incomparable(
+                &base,
+                &RunReport {
+                    fps: 60.0,
+                    ..report(0, 0)
+                }
+            )
+            .is_some()
+        );
+        assert!(
+            incomparable(
+                &base,
+                &RunReport {
+                    profile: "battery".into(),
+                    ..report(0, 0)
+                }
+            )
+            .is_some()
+        );
+        assert!(
+            incomparable(
+                &base,
+                &RunReport {
+                    headless: false,
+                    ..report(0, 0)
+                }
+            )
+            .is_some()
+        );
+        // Summaries saved before the field existed read as windowed runs.
+        let old = serde_json::to_string(&base)
+            .unwrap()
+            .replace(",\"headless\":true", "");
+        assert!(!serde_json::from_str::<RunReport>(&old).unwrap().headless);
     }
 }
