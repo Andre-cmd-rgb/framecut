@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use fc_core::{FrameRate, MediaId, Rational, Time};
 use fc_media::{
-    AudioFormat, DecodePreferences, EncoderInfo, HardwarePreference, MediaError, MediaWriter,
-    Rgba16Picture, WriteSummary, WriterTimes,
+    AudioFormat, DecodePath, DecodePreferences, EncodePreferences, EncoderInfo, HardwarePreference,
+    MediaError, MediaWriter, Rgba16Picture, VideoSession, WriteSummary, WriterTimes,
 };
 use fc_playback::TimelineAudio;
 use fc_playback::grade::{GradeParams, LutCache};
@@ -28,7 +28,8 @@ use crate::cursor::Sources;
 use crate::job::sample_at;
 use crate::validate::{Validation, validate};
 use crate::{
-    CancelToken, ExportContext, ExportError, ExportJob, FrameRenderer, Preset, export_threads,
+    CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, ExportWork, FrameRenderer,
+    Preset, export_threads,
 };
 
 /// Progress, sent while an export runs.
@@ -98,7 +99,8 @@ pub struct ExportReport {
     /// How each source was decoded.
     pub decode: Vec<String>,
     pub renderer: String,
-    pub threads: u16,
+    /// How CPU threads were shared between decoding and encoding.
+    pub threads: ExportThreads,
     /// Encoder options the writer set beyond the preset, for reports.
     pub encoder_options: Vec<(String, String)>,
     /// Problems that didn't stop the export, for example encoder options that were ignored.
@@ -369,7 +371,45 @@ fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
 
 /// Checks the job before any file is created: frames to export, every original in the range
 /// online, the output path free (unless overwriting) and not a file the sequence uses.
-fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportError> {
+/// Whether any of `media` decodes in software. Each source is opened the way the export will
+/// open it (on the renderer's device) and, unless it already says it decodes in software,
+/// decodes its first frame, since a hardware decoder can still give up on the first frame.
+/// Stops at the first software one. A source that can't be opened counts as software; the
+/// export reports its error when it gets there.
+fn decodes_in_software(
+    ctx: &ExportContext,
+    renderer: &dyn FrameRenderer,
+    media: &[MediaId],
+) -> bool {
+    let device = renderer.device();
+    let prefs = DecodePreferences {
+        hardware: HardwarePreference::Prefer,
+        max_threads: 1,
+        keep_on_gpu: device.is_some(),
+        device,
+        frames_held: renderer.depth().max(1) as u16 + 1,
+    };
+    let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
+    let mut seen = HashSet::new();
+    media.iter().any(|&m| {
+        let Some(src) = ctx.resolver.original(m) else {
+            return true;
+        };
+        if !seen.insert((src.path.clone(), src.stream)) {
+            return false;
+        }
+        match ctx.providers.open_video(&src.path, src.stream, &prefs) {
+            Ok(mut s) => software(s.as_ref()) || s.next_frame().is_err() || software(s.as_ref()),
+            Err(_) => true,
+        }
+    })
+}
+
+/// Returns the first frame, the number of frames, and the media shown in the range.
+fn preflight(
+    job: &ExportJob,
+    ctx: &ExportContext,
+) -> Result<(i64, u64, Vec<MediaId>), ExportError> {
     let (first, count) = job.frames();
     if count == 0 {
         return Err(ExportError::EmptyRange);
@@ -385,6 +425,7 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
             media.push(layer.media);
         }
     }
+    let video = media.clone();
     let range = rate.time_of_frame(first)..rate.time_of_frame(first + count as i64);
     for part in seq.audible(range) {
         if seen.insert(part.media) {
@@ -416,7 +457,7 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
     if job.output.exists() && !job.overwrite {
         return Err(ExportError::OutputExists(job.output.clone()));
     }
-    Ok((first, count))
+    Ok((first, count, video))
 }
 
 /// Runs `job` on this thread: renders every frame from the originals with `renderer`,
@@ -430,20 +471,31 @@ pub fn export(
     cancel: &CancelToken,
 ) -> Result<ExportReport, ExportError> {
     let started = Instant::now();
-    let (first, count) = preflight(job, ctx)?;
+    let (first, count, video) = preflight(job, ctx)?;
     let seq = &job.sequence;
     let rate = seq.frame_rate();
     let spec = job.preset.writer_spec(rate);
     let prefs = ctx.encode_preferences();
-    let threads = export_threads(&ctx.profile);
 
     let probe = ctx.providers.probe_encoder(&spec.video, &prefs);
-    if !probe.is_available() {
+    let Some(encoder) = probe.chosen() else {
         return Err(ExportError::PresetUnavailable {
             preset: job.preset.label(),
             reason: probe.unavailable_reason(),
         });
-    }
+    };
+    // Decoding and encoding share the budget by what each side does on the CPU.
+    let threads = ctx.threads.unwrap_or_else(|| {
+        let work = ExportWork {
+            software_decode: decodes_in_software(ctx, &*renderer, &video),
+            software_encode: !encoder.hardware,
+        };
+        ExportThreads::split(export_threads(&ctx.profile), work)
+    });
+    let prefs = EncodePreferences {
+        max_threads: threads.encode,
+        ..prefs
+    };
 
     if let Some(dir) = job.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|source| ExportError::Io {
@@ -696,7 +748,7 @@ fn render_frames(
     first: i64,
     count: u64,
     started: Instant,
-    threads: u16,
+    threads: ExportThreads,
 ) -> Result<(StageTimes, Vec<String>), ExportError> {
     // Output frames started on the renderer and not yet emitted, oldest first.
     let mut pending = VecDeque::new();
@@ -734,7 +786,7 @@ fn render_all(
     first: i64,
     count: u64,
     started: Instant,
-    threads: u16,
+    threads: ExportThreads,
     pending: &mut VecDeque<i64>,
 ) -> Result<(StageTimes, Vec<String>), ExportError> {
     let seq = &job.sequence;
@@ -744,7 +796,7 @@ fn render_all(
     let depth = renderer.depth().max(1);
     let decode_prefs = DecodePreferences {
         hardware: HardwarePreference::Prefer,
-        max_threads: threads,
+        max_threads: threads.decode,
         keep_on_gpu: device.is_some(),
         device,
         // Pictures in flight on the renderer, plus the cursor's look-ahead.

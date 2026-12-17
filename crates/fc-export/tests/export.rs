@@ -123,6 +123,7 @@ fn fixture(layout: impl FnOnce(&mut Project, usize, [TrackId; 2], MediaId)) -> O
             resolver: Arc::new(resolver),
             profile,
             excluded_encoders: Vec::new(),
+            threads: None,
         },
         media,
     })
@@ -614,6 +615,7 @@ fn never_writes_over_a_source() {
             fc_power::MachineInfo::detect(),
         ),
         excluded_encoders: Vec::new(),
+        threads: None,
     };
     let seq = Arc::new(project.sequence(seq).unwrap().clone());
 

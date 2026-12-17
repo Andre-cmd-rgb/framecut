@@ -74,9 +74,14 @@ pub struct ExportContext {
     pub profile: PowerProfile,
     /// Encoders the user turned off, by name. Presets that need them fail clearly.
     pub excluded_encoders: Vec<String>,
+    /// A split of CPU threads to use instead of the profile's budget split by
+    /// [`ExportThreads::split`] (for measurements).
+    pub threads: Option<ExportThreads>,
 }
 
 impl ExportContext {
+    /// Preferences for checking and opening encoders, within the profile's whole budget.
+    /// An export narrows `max_threads` to its encode side ([`ExportThreads`]).
     pub fn encode_preferences(&self) -> EncodePreferences {
         EncodePreferences {
             max_threads: export_threads(&self.profile),
@@ -86,13 +91,68 @@ impl ExportContext {
     }
 }
 
-/// CPU threads an export may use under `profile`. The two sides of the pipeline each stay
-/// within it: software decoding on the export thread, and color conversion plus software
-/// encoding on the encode thread. When both sides are CPU-bound (a format the GPU can't
-/// decode, written with a software encoder), they run side by side.
+/// CPU threads an export may use under `profile`, both sides of the pipeline together (see
+/// [`ExportThreads`]).
 pub fn export_threads(profile: &PowerProfile) -> u16 {
     match profile.export {
         ExportPolicy::Run { threads } | ExportPolicy::OfferToQueue { threads } => threads.max(1),
+    }
+}
+
+/// What the two sides of an export have to do on the CPU, which decides how they share the
+/// thread budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExportWork {
+    /// Some source in the range decodes in software (a format the GPU can't decode).
+    pub software_decode: bool,
+    /// The video encoder runs on the CPU.
+    pub software_encode: bool,
+}
+
+/// How an export divides its CPU threads between the two sides of the pipeline, which run
+/// at the same time: decoding on the export thread, and color conversion plus encoding on
+/// the encode thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExportThreads {
+    /// Software decoding of the originals. A hardware decoder uses one thread whatever this
+    /// says.
+    pub decode: u16,
+    /// Color conversion and software encoders. A hardware encoder needs one of its own.
+    pub encode: u16,
+}
+
+impl ExportThreads {
+    /// Shares `budget` threads between decoding and encoding by what each side has to do,
+    /// each side at least one (so a budget of one runs both sides on one thread each).
+    ///
+    /// Measured with 4K exports to the HEVC master on a hardware encoder: when the sources
+    /// decode in hardware (C128, H.264), conversion is the only CPU work and gets all but
+    /// one thread; when they decode in software (C075, 10-bit 4:2:2 HEVC), decoding is the
+    /// heavier side and gets five eighths (single runs bracket it: 6/2 and 3/5 both beat
+    /// 8 + 8). A software encoder splits the budget evenly, which is not measured yet.
+    pub fn split(budget: u16, work: ExportWork) -> ExportThreads {
+        let budget = budget.max(1);
+        let encode = match work {
+            ExportWork {
+                software_decode: false,
+                ..
+            } => budget - 1,
+            ExportWork {
+                software_encode: true,
+                ..
+            } => budget.div_ceil(2),
+            _ => (budget * 3 + 4) / 8,
+        };
+        let encode = encode.clamp(1, budget.saturating_sub(1).max(1));
+        ExportThreads {
+            decode: budget.saturating_sub(encode).max(1),
+            encode,
+        }
+    }
+
+    /// Both sides together.
+    pub fn total(self) -> u16 {
+        self.decode + self.encode
     }
 }
 
@@ -166,5 +226,71 @@ mod tests {
         assert!(!suggests_queueing(&plugged));
         assert_eq!(export_threads(&battery), 2);
         assert_eq!(export_threads(&plugged), 8);
+    }
+
+    const WORK: [ExportWork; 4] = [
+        ExportWork {
+            software_decode: false,
+            software_encode: false,
+        },
+        ExportWork {
+            software_decode: true,
+            software_encode: false,
+        },
+        ExportWork {
+            software_decode: false,
+            software_encode: true,
+        },
+        ExportWork {
+            software_decode: true,
+            software_encode: true,
+        },
+    ];
+
+    #[test]
+    fn decoding_and_encoding_share_one_budget() {
+        for budget in 0..=64 {
+            for work in WORK {
+                let s = ExportThreads::split(budget, work);
+                assert!(s.decode >= 1 && s.encode >= 1, "{budget} {work:?}: {s:?}");
+                assert_eq!(s.total(), budget.max(2), "{budget} {work:?}: {s:?}");
+                if !work.software_decode {
+                    assert_eq!(s.decode, 1, "{budget} {work:?}: {s:?}");
+                }
+            }
+        }
+        // The plugged-in budget of an 8-core machine, as measured.
+        let split = |d, e| ExportThreads::split(8, WORK[usize::from(d) + 2 * usize::from(e)]);
+        assert_eq!(
+            split(false, false),
+            ExportThreads {
+                decode: 1,
+                encode: 7
+            }
+        );
+        assert_eq!(
+            split(true, false),
+            ExportThreads {
+                decode: 5,
+                encode: 3
+            }
+        );
+        assert_eq!(
+            split(true, true),
+            ExportThreads {
+                decode: 4,
+                encode: 4
+            }
+        );
+        // On battery (two threads) each side gets one.
+        for work in WORK {
+            assert_eq!(
+                ExportThreads::split(2, work),
+                ExportThreads {
+                    decode: 1,
+                    encode: 1
+                }
+            );
+        }
     }
 }

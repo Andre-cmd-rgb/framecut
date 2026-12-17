@@ -5,7 +5,7 @@
 //! framecut-export [--script single:C075|cuts] [--seconds 10] [--fps 24|25|30|60|23.976|29.97|59.94]
 //!                 [--preset all|master-4k-hevc10|share-1080p-h264|master-4k-prores-hq]
 //!                 [--profile auto|battery|plugged] [--exclude ENCODER,...] [--lut FILE.cube]
-//!                 [--encoder-options KEY=VALUE,...]
+//!                 [--decode-threads N] [--encode-threads N] [--encoder-options KEY=VALUE,...]
 //!                 [--out DIR] [--keep] [--list]
 //! ```
 //!
@@ -13,18 +13,20 @@
 //! Files go to `--out` (default: `framecut-export` in the system temp folder) and are deleted
 //! after the report unless `--keep` is given.
 //!
-//! For measurements, `--encoder-options` passes extra options to the video encoder by
-//! FFmpeg's names (for example `quality=balanced,preanalysis=0,async_depth=8` for AMD's
-//! encoders) by setting `FRAMECUT_ENCODER_OPTIONS`, which can also be set directly; options
-//! the encoder ignores are reported as warnings.
+//! For measurements: `--decode-threads` and `--encode-threads` replace the split of the
+//! profile's thread budget (with one of them, the other side gets the rest), and
+//! `--encoder-options` passes extra options to the video encoder by FFmpeg's names (for
+//! example `quality=balanced,preanalysis=0,async_depth=8` for AMD's encoders) by setting
+//! `FRAMECUT_ENCODER_OPTIONS`, which can also be set directly; options the encoder ignores
+//! are reported as warnings.
 //!
 //! Every export writes a summary to `traces/export/<run id>-<preset>-<script>.summary.json`
 //! (the run id is the UTC start time and the process id, so runs never overwrite each other)
 //! and copies it to `traces/export-<preset>-<script>.summary.json`, the latest of its kind.
 //! A summary records the revision (git commit, `-dirty` with uncommitted changes, or the
-//! crate version without git), power source and profile, source files, LUT, encoder and
-//! its settings, totals and per-frame times of every stage, and both end-to-end and
-//! steady-state speed.
+//! crate version without git), power source and profile, thread split, source files, LUT,
+//! encoder and its settings, totals and per-frame times of every stage, and both
+//! end-to-end and steady-state speed.
 
 mod script;
 
@@ -35,8 +37,8 @@ use std::time::{Duration, Instant, SystemTime};
 use fc_color::ProfileRegistry;
 use fc_core::FrameRate;
 use fc_export::{
-    ExportContext, ExportEvent, ExportHandle, ExportJob, Preset, available_presets, export_threads,
-    suggests_queueing,
+    ExportContext, ExportEvent, ExportHandle, ExportJob, ExportThreads, Preset, available_presets,
+    export_threads, suggests_queueing,
 };
 use fc_ffmpeg::{DamagedAudio, ENCODER_OPTIONS_ENV, FfmpegProvider, encoder_options_from_env};
 use fc_media::ProviderRegistry;
@@ -53,6 +55,8 @@ struct Args {
     profile: String,
     exclude: Vec<String>,
     lut: Option<PathBuf>,
+    decode_threads: Option<u16>,
+    encode_threads: Option<u16>,
     encoder_options: Option<String>,
     out: PathBuf,
     keep: bool,
@@ -68,10 +72,18 @@ fn parse_args() -> Result<Args, String> {
         profile: "auto".into(),
         exclude: Vec::new(),
         lut: None,
+        decode_threads: None,
+        encode_threads: None,
         encoder_options: None,
         out: std::env::temp_dir().join("framecut-export"),
         keep: false,
         list: false,
+    };
+    let threads = |k: &str, v: String| -> Result<Option<u16>, String> {
+        match v.parse::<u16>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!("{k} needs a number of threads, not {v}")),
+        }
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -104,6 +116,8 @@ fn parse_args() -> Result<Args, String> {
             "--profile" => a.profile = v()?,
             "--exclude" => a.exclude = v()?.split(',').map(str::to_string).collect(),
             "--lut" => a.lut = Some(PathBuf::from(v()?)),
+            "--decode-threads" => a.decode_threads = threads(&k, v()?)?,
+            "--encode-threads" => a.encode_threads = threads(&k, v()?)?,
             "--encoder-options" => a.encoder_options = Some(v()?),
             "--out" => a.out = PathBuf::from(v()?),
             "--keep" => a.keep = true,
@@ -236,14 +250,27 @@ fn run() -> Result<(), String> {
         other => return Err(format!("unknown --profile {other}")),
     };
     let profile = fc_power::decide(&observation, user, fc_platform::machine_info());
+    let budget = export_threads(&profile);
+    // Set by hand: one side given, the other gets the rest of the budget.
+    let threads = match (args.decode_threads, args.encode_threads) {
+        (None, None) => None,
+        (d, e) => {
+            let decode = d.unwrap_or_else(|| budget.saturating_sub(e.unwrap_or(0)).max(1));
+            let encode = e.unwrap_or_else(|| budget.saturating_sub(decode).max(1));
+            Some(ExportThreads { decode, encode })
+        }
+    };
     println!(
-        "power: {:?}, profile {}, export threads {}{}",
+        "power: {:?}, profile {}, export threads {budget} ({}){}",
         observation.source,
         match profile.kind {
             ProfileKind::Battery => "battery",
             ProfileKind::PluggedIn => "plugged in",
         },
-        export_threads(&profile),
+        match threads {
+            Some(t) => format!("set by hand: {} decode, {} encode", t.decode, t.encode),
+            None => "shared by what each export decodes and encodes in software".into(),
+        },
         if suggests_queueing(&profile) {
             " (the app would offer to queue until plugged in)"
         } else {
@@ -307,6 +334,7 @@ fn run() -> Result<(), String> {
         resolver: Arc::new(resolver),
         profile,
         excluded_encoders: args.exclude.clone(),
+        threads,
     };
     let seq = Arc::new(
         script
@@ -364,6 +392,10 @@ fn run() -> Result<(), String> {
                 for d in &r.decode {
                     println!("  decode: {d}");
                 }
+                println!(
+                    "  threads: {} decode, {} encode",
+                    r.threads.decode, r.threads.encode
+                );
                 if !r.encoder_options.is_empty() {
                     let o: Vec<String> = r
                         .encoder_options
@@ -479,7 +511,10 @@ fn run() -> Result<(), String> {
                         "battery_percent": observation.battery_percent,
                         "requested_profile": args.profile,
                         "profile": format!("{:?}", profile.kind),
-                        "export_threads": export_threads(&profile),
+                        "export_threads": budget,
+                        "decode_threads": r.threads.decode,
+                        "encode_threads": r.threads.encode,
+                        "threads_set_by_hand": threads.is_some(),
                     },
                     "encoder": {
                         "name": r.encoder.name,
@@ -498,7 +533,6 @@ fn run() -> Result<(), String> {
                     },
                     "renderer": r.renderer,
                     "decode": r.decode,
-                    "threads": r.threads,
                     "warnings": r.warnings,
                     "wall_seconds": secs(wall),
                     "speed": r.speed,

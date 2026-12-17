@@ -81,6 +81,7 @@ fn context(providers: ProviderRegistry, resolver: Arc<dyn SourceResolver>) -> Ex
             fc_power::MachineInfo::detect(),
         ),
         excluded_encoders: Vec::new(),
+        threads: None,
     }
 }
 
