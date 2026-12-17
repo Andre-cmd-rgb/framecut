@@ -315,8 +315,10 @@ enum ColorPath {
 impl ColorPath {
     fn rgb(&self, codes: [f64; 3]) -> [f64; 3] {
         match self {
-            ColorPath::Managed(p) => p.process(codes),
-            ColorPath::Unmanaged(f) => yuv_codes_to_rgb(codes, f).map(|v| v.clamp(0.0, 1.0)),
+            // Thumbnails are shown on an sRGB monitor, like the viewer: re-encode the Rec.709
+            // signal for it, or the picture looks milky (see `rec709_to_srgb_display`).
+            ColorPath::Managed(p) => fc_color::pipeline::rec709_to_srgb_display(p.process(codes)),
+            ColorPath::Unmanaged(f) => fc_color::pipeline::rec709_to_srgb_display(yuv_codes_to_rgb(codes, f)),
         }
     }
 }
@@ -358,7 +360,8 @@ pub fn render_thumbnail(
             profile,
             profile.yuv_format(matrix, range, depth),
             Grade::NEUTRAL,
-            OutputTransform::rec709(),
+            // The same neutral view as the viewer, highlight roll-off included.
+            OutputTransform::rec709_view(&profile.transfer),
         )?)),
         None => ColorPath::Unmanaged(YuvFormat {
             matrix: matrix.unwrap_or(YuvMatrix::Bt709),
