@@ -48,7 +48,12 @@ impl Default for GradeParams {
 
 impl GradeParams {
     pub fn to_operation(&self, id: u64) -> Operation {
-        Operation::new(id, GRADE_KIND, GRADE_VERSION, serde_json::to_value(self).expect("grade params serialize"))
+        Operation::new(
+            id,
+            GRADE_KIND,
+            GRADE_VERSION,
+            serde_json::to_value(self).expect("grade params serialize"),
+        )
     }
 
     /// The grade on a clip, if any. Later versions are read as far as their known fields go.
@@ -80,12 +85,24 @@ impl LutCache {
             exposure_stops: params.exposure,
             temperature: params.temperature,
             tint: params.tint,
-            look: Look { contrast: params.contrast, pivot: 0.18, saturation: params.saturation },
-            lut: params.lut.as_deref().and_then(|p| self.get(p)).map(|lut| LutSetup {
-                lut,
-                strength: params.lut_strength,
-                input: if params.lut_input == "display" { LutInput::Display } else { LutInput::SourceLog },
-            }),
+            look: Look {
+                contrast: params.contrast,
+                pivot: 0.18,
+                saturation: params.saturation,
+            },
+            lut: params
+                .lut
+                .as_deref()
+                .and_then(|p| self.get(p))
+                .map(|lut| LutSetup {
+                    lut,
+                    strength: params.lut_strength,
+                    input: if params.lut_input == "display" {
+                        LutInput::Display
+                    } else {
+                        LutInput::SourceLog
+                    },
+                }),
         }
     }
 }
@@ -96,7 +113,11 @@ mod tests {
 
     #[test]
     fn round_trips_through_operations() {
-        let g = GradeParams { exposure: 0.5, saturation: 1.2, ..Default::default() };
+        let g = GradeParams {
+            exposure: 0.5,
+            saturation: 1.2,
+            ..Default::default()
+        };
         let op = g.to_operation(7);
         assert_eq!(GradeParams::from_operations(&[op]).unwrap(), g);
         assert!(GradeParams::from_operations(&[]).is_none());

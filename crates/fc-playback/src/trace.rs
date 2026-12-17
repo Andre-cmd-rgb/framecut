@@ -36,6 +36,9 @@ pub struct TraceEvent {
     pub decode_path: String,
     pub profile: String,
     pub error: Option<String>,
+    /// The first frame after a start, seek or edit: not continuous with the frame before.
+    #[serde(default)]
+    pub starts_run: bool,
 }
 
 /// Aggregates for one run.
@@ -43,7 +46,8 @@ pub struct TraceEvent {
 pub struct TraceSummary {
     pub frames: u32,
     pub dropped: u32,
-    /// Times the presenter found no decoded frame when one was due.
+    /// Frames still not decoded at their due time during continuous playback (each counted
+    /// once; the first frame after a start, seek or edit is not).
     pub underflows: u32,
     /// Presented more than half a frame interval late.
     pub late_frames: u32,
@@ -53,7 +57,8 @@ pub struct TraceSummary {
     pub p95_decode_ms: f64,
     pub max_decode_ms: f64,
     pub p95_present_ms: f64,
-    /// Wall-clock gaps between presents longer than 1.5 frame intervals (visible hitches).
+    /// Wall-clock gaps between consecutive presents longer than 1.5 frame intervals (visible
+    /// hitches), within continuous playback: a pause, seek or edit in between doesn't count.
     pub hitches: u32,
     pub frame_interval_ms: f64,
     pub duration_s: f64,
@@ -70,17 +75,37 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[i.min(sorted.len() - 1)]
 }
 
+/// Events a trace keeps: about 18 minutes at 60 fps. Older ones are dropped, so an app left
+/// playing for hours doesn't grow without bound.
+pub const MAX_EVENTS: usize = 1 << 16;
+
 #[derive(Debug)]
 pub(crate) struct Recorder {
     pub start: Instant,
     pub events: Vec<TraceEvent>,
     pub underflows: u32,
     pub frame_interval_ms: f64,
+    /// Engine epoch of the last recorded frame, to mark where runs start.
+    pub last_epoch: Option<u64>,
 }
 
 impl Recorder {
     pub fn new(frame_interval_ms: f64) -> Recorder {
-        Recorder { start: Instant::now(), events: Vec::new(), underflows: 0, frame_interval_ms }
+        Recorder {
+            start: Instant::now(),
+            events: Vec::new(),
+            underflows: 0,
+            frame_interval_ms,
+            last_epoch: None,
+        }
+    }
+
+    pub fn push(&mut self, event: TraceEvent) {
+        if self.events.len() >= MAX_EVENTS {
+            // Drop the oldest quarter at once rather than shifting on every frame.
+            self.events.drain(..MAX_EVENTS / 4);
+        }
+        self.events.push(event);
     }
 
     pub fn summary(&self) -> TraceSummary {
@@ -98,7 +123,7 @@ pub fn summarize(events: &[TraceEvent], underflows: u32, frame_interval_ms: f64)
     }
     let hitches = events
         .windows(2)
-        .filter(|w| w[1].index == w[0].index + 1 + w[1].dropped_before as i64)
+        .filter(|w| !w[1].starts_run && w[1].index == w[0].index + 1 + w[1].dropped_before as i64)
         .filter(|w| w[1].wall_ms - w[0].wall_ms > frame_interval_ms * 1.5)
         .count() as u32;
     let mut profiles: Vec<String> = events.iter().map(|e| e.profile.clone()).collect();
@@ -107,7 +132,10 @@ pub fn summarize(events: &[TraceEvent], underflows: u32, frame_interval_ms: f64)
         frames: events.len() as u32,
         dropped: events.iter().map(|e| e.dropped_before).sum(),
         underflows,
-        late_frames: events.iter().filter(|e| e.late_ms > frame_interval_ms / 2.0).count() as u32,
+        late_frames: events
+            .iter()
+            .filter(|e| e.late_ms > frame_interval_ms / 2.0)
+            .count() as u32,
         p50_late_ms: percentile(&late, 0.5),
         p95_late_ms: percentile(&late, 0.95),
         max_late_ms: late.last().copied().unwrap_or(0.0),
@@ -157,18 +185,76 @@ mod tests {
             decode_path: "hw:d3d11va".into(),
             profile: "PluggedIn".into(),
             error: None,
+            starts_run: false,
         }
     }
 
     #[test]
     fn counts_drops_and_hitches() {
         let i = 1000.0 / 24.0;
-        let events = vec![ev(0, 0.0, 1.0, 0), ev(1, i, 1.0, 0), ev(3, 3.0 * i, 30.0, 1), ev(4, 4.0 * i, 2.0, 0)];
+        let events = vec![
+            ev(0, 0.0, 1.0, 0),
+            ev(1, i, 1.0, 0),
+            ev(3, 3.0 * i, 30.0, 1),
+            ev(4, 4.0 * i, 2.0, 0),
+        ];
         let s = summarize(&events, 0, i);
         assert_eq!(s.frames, 4);
         assert_eq!(s.dropped, 1);
         assert_eq!(s.late_frames, 1);
         assert_eq!(s.hitches, 1);
         assert_eq!(s.max_late_ms, 30.0);
+        assert_eq!(s.duration_s, 4.0 * i / 1000.0);
+    }
+
+    #[test]
+    fn a_pause_between_frames_is_not_a_hitch() {
+        let i = 1000.0 / 60.0;
+        // Paused for five seconds after frame 1, then resumed with frame 2.
+        let resumed = TraceEvent {
+            starts_run: true,
+            ..ev(2, 5000.0, 0.5, 0)
+        };
+        let events = vec![
+            ev(0, 0.0, 0.5, 0),
+            ev(1, i, 0.5, 0),
+            resumed,
+            ev(3, 5000.0 + 2.0 * i, 0.5, 0),
+        ];
+        assert_eq!(
+            summarize(&events, 0, i).hitches,
+            1,
+            "only the slow frame after the resume"
+        );
+        // Old traces without the field read as continuous.
+        let json = serde_json::to_string(&ev(0, 0.0, 0.0, 0))
+            .unwrap()
+            .replace(",\"starts_run\":false", "");
+        assert!(
+            !serde_json::from_str::<TraceEvent>(&json)
+                .unwrap()
+                .starts_run
+        );
+    }
+
+    #[test]
+    fn percentiles_pick_the_nearest_rank() {
+        let sorted: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(percentile(&sorted, 0.5), 51.0);
+        assert_eq!(percentile(&sorted, 0.95), 95.0);
+        assert_eq!(percentile(&sorted, 1.0), 100.0);
+        assert_eq!(percentile(&[], 0.95), 0.0);
+        assert_eq!(summarize(&[], 3, 16.0).underflows, 3);
+    }
+
+    #[test]
+    fn the_recorder_keeps_the_most_recent_frames() {
+        let mut r = Recorder::new(1000.0 / 60.0);
+        for n in 0..(MAX_EVENTS + 10) as i64 {
+            r.push(ev(n, n as f64, 0.0, 0));
+        }
+        assert!(r.events.len() <= MAX_EVENTS);
+        assert_eq!(r.events.last().unwrap().index, (MAX_EVENTS + 9) as i64);
+        assert!(r.events.windows(2).all(|w| w[1].index == w[0].index + 1));
     }
 }

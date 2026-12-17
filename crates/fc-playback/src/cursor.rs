@@ -22,13 +22,24 @@ pub(crate) struct Cursor {
 
 impl std::fmt::Debug for Cursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cursor").field("path", &self.path).field("info", self.session.info()).finish()
+        f.debug_struct("Cursor")
+            .field("path", &self.path)
+            .field("info", self.session.info())
+            .finish()
     }
 }
 
 impl Cursor {
     pub fn new(path: PathBuf, session: Box<dyn VideoSession>) -> Cursor {
-        Cursor { path, session, current: None, next: None, at_end: false, decoded: 0, seeks: 0 }
+        Cursor {
+            path,
+            session,
+            current: None,
+            next: None,
+            at_end: false,
+            decoded: 0,
+            seeks: 0,
+        }
     }
 
     pub fn info(&self) -> &fc_media::VideoSessionInfo {
@@ -59,7 +70,19 @@ impl Cursor {
 
     /// The frame displayed at media time `t`: the last frame whose pts is at or before `t`
     /// (or the first frame if `t` is before it, or the last frame past the end).
+    ///
+    /// After an error the cursor forgets its position, so the next call seeks instead of
+    /// answering with the frame it held when decoding failed.
     pub fn frame_at(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
+        let result = self.advance(t);
+        if result.is_err() {
+            self.current = None;
+            self.next = None;
+        }
+        result
+    }
+
+    fn advance(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
         let jump = match &self.current {
             None => true,
             Some(cur) => t < cur.pts || (t - cur.pts).seconds() > MAX_DECODE_THROUGH,
