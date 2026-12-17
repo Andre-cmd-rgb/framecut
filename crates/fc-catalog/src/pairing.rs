@@ -3,7 +3,8 @@
 //! Two stages, so the cheap one never waits for the expensive one:
 //!
 //! 1. [`check_metadata`] compares the probes: frame count, duration (within one frame),
-//!    nominal rate, stream start, rotation, picture shape and color tags. Instant.
+//!    nominal rate, stream start, rotation, displayed picture shape (pixel aspect ratio
+//!    applied) and color tags. Instant.
 //! 2. [`check_timestamps`] compares the decoded presentation times of the first and last
 //!    frames ([`decode_frame_span`]). That costs one frame plus the last group of pictures per
 //!    file, so it runs as background work or on demand, and its result is cached.
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::file::SourceFile;
 
-/// Relative difference in picture aspect ratio still treated as the same shape. Covers
+/// Relative difference in displayed aspect ratio still treated as the same shape. Covers
 /// rounding to even sizes when a proxy is scaled down.
 pub const ASPECT_TOLERANCE: f64 = 0.005;
 
@@ -77,8 +78,9 @@ pub enum PairingIssue {
         original: u16,
         proxy: u16,
     },
-    /// The proxy's picture has a different shape, or the same displayed shape only through
-    /// different pixel aspect ratios (an anamorphic proxy of a square-pixel original).
+    /// The proxy displays a different picture shape. Only the displayed shape counts: a
+    /// proxy stored 16:9 with 3:4 pixels shows the same 4:3 picture as a square-pixel 4:3
+    /// original, and preview and thumbnails apply each file's own pixel aspect ratio.
     AspectRatio {
         original: PictureShape,
         proxy: PictureShape,
@@ -211,37 +213,19 @@ impl fmt::Display for PairingIssue {
                         format!("{}:{} pixels", s.pixel_aspect.0, s.pixel_aspect.1)
                     }
                 };
-                if close(o.display_aspect(), p.display_aspect()) {
-                    write!(
-                        f,
-                        "the proxy stores a {} picture ({}×{}) and relies on {} to show it as \
-                         {}, while the original is {} ({}×{}) with {}; previewing with it \
-                         would distort the picture wherever pixel aspect is not applied",
-                        ratio_name(p.width, p.height),
-                        p.width,
-                        p.height,
-                        pixels(p),
-                        ratio_name(pd.0, pd.1),
-                        ratio_name(od.0, od.1),
-                        o.width,
-                        o.height,
-                        pixels(o)
-                    )
-                } else {
-                    write!(
-                        f,
-                        "the proxy shows a {} picture ({}×{}, {}) but the original is {} \
-                         ({}×{}, {}); previewing with it would show a different picture shape",
-                        ratio_name(pd.0, pd.1),
-                        p.width,
-                        p.height,
-                        pixels(p),
-                        ratio_name(od.0, od.1),
-                        o.width,
-                        o.height,
-                        pixels(o)
-                    )
-                }
+                write!(
+                    f,
+                    "the proxy shows a {} picture ({}×{}, {}) but the original is {} \
+                     ({}×{}, {}); previewing with it would show a different picture shape",
+                    ratio_name(pd.0, pd.1),
+                    p.width,
+                    p.height,
+                    pixels(p),
+                    ratio_name(od.0, od.1),
+                    o.width,
+                    o.height,
+                    pixels(o)
+                )
             }
             Primaries { original, proxy } => write!(
                 f,
@@ -332,12 +316,11 @@ pub fn check_metadata(
             proxy: pv.rotation,
         });
     }
-    // The same displayed shape is not enough: a proxy that reaches it through different
-    // pixel aspect ratios is a differently built picture.
+    // Only the displayed shape counts: preview and thumbnails apply each file's own pixel
+    // aspect ratio, so an anamorphic proxy of a square-pixel original (or the reverse) shows
+    // the same picture.
     let (so, sp) = (PictureShape::of(ov), PictureShape::of(pv));
-    if !close(so.display_aspect(), sp.display_aspect())
-        || !close(so.storage_aspect(), sp.storage_aspect())
-    {
+    if !close(so.display_aspect(), sp.display_aspect()) {
         issues.push(PairingIssue::AspectRatio {
             original: so,
             proxy: sp,
@@ -559,24 +542,43 @@ mod tests {
             "{text}"
         );
 
-        // The test set's proxies are stored 16:9 with 3:4 pixels, so they display 4:3. Still
-        // a different picture: right only where pixel aspect is applied.
-        let mut anamorphic = video(1920, 1080, 124, FrameRate::FPS_24);
-        info(&mut anamorphic).sample_aspect_ratio = Some((3, 4));
-        let issues = check_metadata(&original, &anamorphic);
+        // A wrong squeeze is caught too: 16:9 storage with 4:3 pixels displays 64:27.
+        let mut wrong = video(1920, 1080, 124, FrameRate::FPS_24);
+        info(&mut wrong).sample_aspect_ratio = Some((4, 3));
+        let issues = check_metadata(&original, &wrong);
         assert_eq!(
             issues,
             vec![PairingIssue::AspectRatio {
                 original: shape(1920, 1440, (1, 1)),
-                proxy: shape(1920, 1080, (3, 4)),
+                proxy: shape(1920, 1080, (4, 3)),
             }]
         );
         let text = issues[0].to_string();
         assert!(
-            text.contains(
-                "stores a 16:9 picture (1920×1080) and relies on 3:4 pixels to show it as 4:3"
-            ),
+            text.contains("shows a 64:27") && text.contains("4:3 pixels"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn anamorphic_proxy_with_the_same_displayed_shape_passes() {
+        // The test set's C119/C120 proxies: stored 16:9 with 3:4 pixels, displayed 4:3 like
+        // their square-pixel 1920x1440 originals.
+        let original = video(1920, 1440, 124, FrameRate::FPS_24);
+        let mut anamorphic = video(1920, 1080, 124, FrameRate::FPS_24);
+        info(&mut anamorphic).sample_aspect_ratio = Some((3, 4));
+        assert_eq!(check_metadata(&original, &anamorphic), vec![]);
+        let shape = PictureShape::of(match &anamorphic.streams[0].kind {
+            fc_media::StreamKind::Video(v) => v,
+            _ => unreachable!(),
+        });
+        assert_eq!(shape.display_size(), (1440, 1080));
+        // And the reverse: a squeezed original with a square-pixel proxy of the same shape.
+        let mut squeezed = video(1440, 1080, 24, FrameRate::FPS_24);
+        info(&mut squeezed).sample_aspect_ratio = Some((4, 3));
+        assert_eq!(
+            check_metadata(&squeezed, &video(1280, 720, 24, FrameRate::FPS_24)),
+            vec![]
         );
     }
 

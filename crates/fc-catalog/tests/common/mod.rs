@@ -94,6 +94,8 @@ pub struct Fake {
     pub yuv: [u8; 3],
     /// Shift every frame time by this many 1/480 s ticks.
     pub pts_shift: i64,
+    /// Pixel (sample) aspect ratio; `None` for square pixels.
+    pub sar: Option<(u32, u32)>,
 }
 
 pub fn log_tags() -> ColorTags {
@@ -128,6 +130,7 @@ impl Fake {
             audio: true,
             yuv: [128, 128, 128],
             pts_shift: 0,
+            sar: None,
         }
     }
 
@@ -177,7 +180,7 @@ impl Fake {
                     average_rate: Some(self.rate),
                     pixel: layout(),
                     color: self.color.clone(),
-                    sample_aspect_ratio: None,
+                    sample_aspect_ratio: self.sar,
                 }),
                 tags: BTreeMap::new(),
             });

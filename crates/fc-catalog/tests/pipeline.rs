@@ -346,6 +346,50 @@ fn shifted_proxy_timestamps_are_caught() {
 }
 
 #[test]
+fn anamorphic_proxy_with_the_same_displayed_shape_is_used() {
+    // Like the test set's C119: a square-pixel 4:3 original and a proxy stored 16:9 with
+    // 3:4 pixels, which displays 4:3.
+    let (folder, cache) = (TempDir::new("anamorphic"), TempDir::new("cache"));
+    Fake {
+        color: rec709_tags(),
+        ..Fake::video(192, 144, 24)
+    }
+    .write(&folder.join("A001_07201956_C119.mov"));
+    Fake {
+        color: rec709_tags(),
+        sar: Some((3, 4)),
+        ..Fake::video(192, 108, 24)
+    }
+    .write(&folder.join("Proxy/A001_07201956_C119.mov"));
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (_, summary) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert_eq!(
+        (summary.verified, summary.not_usable),
+        (1, 0),
+        "{summary:?}"
+    );
+    let entry = catalog.entries().next().unwrap();
+    assert_eq!(
+        entry.proxy.as_ref().unwrap().status(),
+        PairingStatus::Verified
+    );
+    assert_eq!(entry.preview_source().role, SourceRole::Proxy);
+    assert!(entry.warnings().is_empty(), "{:?}", entry.warnings());
+
+    // The thumbnail comes from the proxy and shows the 4:3 picture.
+    let spec = catalog
+        .thumbnail_spec(entry.id, &s.profiles, None, ThumbnailSize::DEFAULT)
+        .unwrap();
+    assert_eq!(spec.role, SourceRole::Proxy);
+    assert_eq!(spec.sample_aspect_ratio, Some((3, 4)));
+    let (registry, _) = fake_registry();
+    let thumb =
+        fc_catalog::thumbnail::render_thumbnail(&spec, &registry, &AtomicBool::new(false)).unwrap();
+    assert_eq!((thumb.width, thumb.height), (144, 108));
+}
+
+#[test]
 fn import_files_finds_the_proxy_next_to_each_file() {
     let (folder, cache) = (TempDir::new("files"), TempDir::new("cache"));
     card(&folder);

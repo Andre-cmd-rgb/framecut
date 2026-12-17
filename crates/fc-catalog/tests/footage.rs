@@ -14,7 +14,7 @@ use common::{TempDir, plugged_in};
 use fc_catalog::thumbnail::render_thumbnail;
 use fc_catalog::{
     CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
-    PairingIssue, PairingStatus, PictureShape, ProbeCache, SourceRole, Thumbnail, ThumbnailEvent,
+    PairingStatus, PictureShape, ProbeCache, SourceRole, Thumbnail, ThumbnailEvent,
     ThumbnailPriority, ThumbnailSize, Thumbnailer,
 };
 use fc_color::ProfileRegistry;
@@ -141,12 +141,12 @@ fn imports_the_test_set() {
     );
     assert_eq!(s.clips, 9, "{s:?}");
     assert_eq!(s.proxies, 9);
-    assert_eq!(s.verified, 7);
-    assert_eq!(s.not_usable, 2);
+    assert_eq!(s.verified, 9);
+    assert_eq!(s.not_usable, 0);
     assert_eq!(s.probed, 18);
     assert_eq!(
-        s.decoded_spans, 14,
-        "7 metadata-matched pairs, two files each"
+        s.decoded_spans, 18,
+        "9 metadata-matched pairs, two files each"
     );
     assert_eq!((s.skipped, s.failed), (0, 0));
 
@@ -162,41 +162,46 @@ fn imports_the_test_set() {
         let name = c["id"].as_str().unwrap();
         let entry = catalog.get(id_of(catalog, &c)).unwrap();
         let pairing = entry.proxy.as_ref().expect("every clip has a camera proxy");
+        // Every camera proxy is usable, including C119/C120's: stored 16:9 with 3:4 pixels,
+        // they display the same 4:3 picture as their square-pixel 1920x1440 originals.
+        assert_eq!(pairing.status(), PairingStatus::Verified, "{name}");
+        let preview = entry.preview_source();
+        assert_eq!(preview.role, SourceRole::Proxy, "{name}");
+        assert_eq!(entry.thumbnail_source().0, SourceRole::Proxy, "{name}");
+        assert!(preview.mapping.is_identity());
+        let t = Time::from_secs_int(1);
+        assert_eq!(preview.mapping.to_proxy(t), t);
+        let (o, p) = (
+            entry.original.frame_span.unwrap(),
+            pairing.file.as_ref().unwrap().frame_span.unwrap(),
+        );
+        assert_eq!(o, p, "{name}");
+        assert_eq!(o.first, Time::ZERO, "{name}");
+        let proxy_shape = PictureShape::of(pairing.file.as_ref().unwrap().video().unwrap().1);
+        let original_shape = PictureShape::of(entry.video().unwrap());
         if name == "C119" || name == "C120" {
-            // Stored 16:9 with 3:4 pixels to display 4:3, for a square-pixel 4:3 original.
             assert_eq!(
-                pairing.issues,
-                [PairingIssue::AspectRatio {
-                    original: PictureShape {
+                (original_shape, proxy_shape),
+                (
+                    PictureShape {
                         width: 1920,
                         height: 1440,
                         pixel_aspect: (1, 1)
                     },
-                    proxy: PictureShape {
+                    PictureShape {
                         width: 1920,
                         height: 1080,
                         pixel_aspect: (3, 4)
-                    },
-                }],
+                    }
+                ),
                 "{name}"
             );
-            assert_eq!(entry.thumbnail_source().0, SourceRole::Original, "{name}");
-            assert_eq!(entry.preview_source().role, SourceRole::Original, "{name}");
-            eprintln!("{name}: {}", pairing.reasons()[0]);
-        } else {
-            assert_eq!(pairing.status(), PairingStatus::Verified, "{name}");
-            let preview = entry.preview_source();
-            assert_eq!(preview.role, SourceRole::Proxy, "{name}");
-            assert!(preview.mapping.is_identity());
-            let t = Time::from_secs_int(1);
-            assert_eq!(preview.mapping.to_proxy(t), t);
-            let (o, p) = (
-                entry.original.frame_span.unwrap(),
-                pairing.file.as_ref().unwrap().frame_span.unwrap(),
-            );
-            assert_eq!(o, p, "{name}");
-            assert_eq!(o.first, Time::ZERO, "{name}");
         }
+        assert!(
+            entry.warnings().is_empty(),
+            "{name}: {:?}",
+            entry.warnings()
+        );
         assert_eq!(
             entry.input_profile(),
             c["color"]["expected_profile"].as_str(),
@@ -243,7 +248,7 @@ fn imports_the_test_set() {
         (0, 18, 0),
         "{w:?}"
     );
-    assert_eq!((w.verified, w.not_usable), (7, 2));
+    assert_eq!((w.verified, w.not_usable), (9, 0));
     // Ids follow completion order, so compare by path.
     for a in cold.catalog.entries() {
         let b = warm
@@ -297,8 +302,9 @@ fn thumbnails_of_the_test_set() {
     let expected = [
         ("C075", (320, 180), SourceRole::Proxy),
         ("C076", (101, 180), SourceRole::Proxy),
-        ("C119", (240, 180), SourceRole::Original),
-        ("C120", (240, 180), SourceRole::Original),
+        // Anamorphic proxies: 1920x1080 stored, 4:3 displayed.
+        ("C119", (240, 180), SourceRole::Proxy),
+        ("C120", (240, 180), SourceRole::Proxy),
         ("C128", (101, 180), SourceRole::Proxy),
     ];
     let start = Instant::now();
