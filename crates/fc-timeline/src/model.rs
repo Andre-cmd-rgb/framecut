@@ -28,6 +28,8 @@ use crate::{EditError, NewClip, math};
 /// - 1.0: media, sequences, tracks, clips, operations.
 /// - 1.1: transitions on tracks, generator clips (`generator`, no `media`), and the
 ///   `video.opacity` and `audio.gain` clip operations. 1.0 files load unchanged.
+/// - 1.2: track names (an optional `name` on tracks, left out when the track has none). 1.0
+///   and 1.1 files load unchanged; a 1.1 build keeps a name as an unknown field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FormatVersion {
     pub major: u32,
@@ -36,7 +38,7 @@ pub struct FormatVersion {
 
 impl FormatVersion {
     /// The version this build writes.
-    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 1 };
+    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 2 };
 }
 
 impl fmt::Display for FormatVersion {
@@ -382,6 +384,13 @@ pub struct TrackFlags {
 pub struct Track {
     pub(crate) id: TrackId,
     pub(crate) kind: TrackKind,
+    /// The user's name for the track; never empty (an empty saved name reads as none).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_empty_name"
+    )]
+    pub(crate) name: Option<String>,
     #[serde(default)]
     pub(crate) muted: bool,
     #[serde(default)]
@@ -401,6 +410,7 @@ impl Track {
         Track {
             id,
             kind,
+            name: None,
             muted: false,
             solo: false,
             locked: false,
@@ -441,6 +451,12 @@ impl Track {
         self.kind
     }
 
+    /// The name the user gave the track ("Titles", "Music"), or `None` when it has none and
+    /// the app shows its default label (V1, A2). Never empty. Set with [`crate::Edit::RenameTrack`].
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     pub fn flags(&self) -> TrackFlags {
         TrackFlags {
             muted: self.muted,
@@ -471,6 +487,11 @@ impl Track {
             .partition_point(|c| c.timeline_start < clip.timeline_start);
         self.clips.insert(i, clip);
     }
+}
+
+/// Reads a saved track name; an empty one is no name, as [`crate::Edit::RenameTrack`] makes it.
+fn non_empty_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|name| !name.is_empty()))
 }
 
 /// Identifies clips that move and trim together, such as a shot's picture and its sound.

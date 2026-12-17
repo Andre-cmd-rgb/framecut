@@ -261,7 +261,9 @@ fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError>
 /// Refuses an edit that makes a transition play source material past the known end of its
 /// outgoing clip's media, beyond what it played before the edit. Like trims, it leaves alone
 /// a handle the catalog shortened after the transition was made, so projects stay editable.
-/// Tracks the edit did not change are skipped.
+/// Tracks the edit did not change are skipped, and so are transitions whose outgoing clip
+/// plays the same source range as before (a track's flags or name changed, or another clip
+/// on it moved), so an edit is only refused for what it changes.
 pub(crate) fn check_handles(
     old: &Sequence,
     new: &Sequence,
@@ -276,7 +278,7 @@ pub(crate) fn check_handles(
             let Some(from) = track.clips.iter().find(|c| c.id == tr.from) else {
                 continue;
             };
-            if from.is_generator() {
+            if from.is_generator() || old_track.is_some_and(|t| plays_as_before(t, tr, from)) {
                 continue;
             }
             let Some(duration) = media
@@ -314,6 +316,19 @@ pub(crate) fn check_handles(
         }
     }
     Ok(())
+}
+
+/// Whether `old` held transition `tr` unchanged with outgoing clip `from` playing the same
+/// source range at the same speed, so `tr` reaches exactly as far past it as before.
+fn plays_as_before(old: &Track, tr: &Transition, from: &Clip) -> bool {
+    old.transitions.iter().any(|o| o == tr)
+        && old.clips.iter().any(|c| {
+            c.id == from.id
+                && c.media == from.media
+                && c.source_in == from.source_in
+                && c.duration == from.duration
+                && c.speed == from.speed
+        })
 }
 
 /// A locked track must keep its clips and transitions and cannot be removed. Its flags may

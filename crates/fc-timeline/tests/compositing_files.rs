@@ -71,7 +71,7 @@ fn compositing_survives_save_and_load() {
     assert_eq!(loaded.to_json().unwrap(), json);
     assert_eq!(
         loaded.format_version(),
-        FormatVersion { major: 1, minor: 1 }
+        FormatVersion { major: 1, minor: 2 }
     );
 
     let value: Value = serde_json::from_str(&json).unwrap();
@@ -142,9 +142,10 @@ fn version_1_0_files_load_unchanged() {
     assert!(!clip.is_generator());
     assert_eq!(clip.opacity(), Opacity::default());
     assert_eq!(seq.linked(ClipId(5)), [ClipId(5), ClipId(6)]);
+    assert!(seq.tracks().all(|t| t.name().is_none()));
     // Saved again, only the version changes.
     let mut expected = old;
-    expected["format_version"]["minor"] = json!(1);
+    expected["format_version"]["minor"] = json!(2);
     let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
     assert_eq!(saved, expected);
 }
@@ -469,6 +470,61 @@ fn shortened_media_keeps_projects_loadable_and_editable() {
     loaded.apply(0, set(t(1, 2))).unwrap();
 }
 
+/// A saved transition so short that how far it reaches past its outgoing clip can't be
+/// computed blocks only the edits that change it or that clip (found by the damaged-file
+/// test): the track's flags and name still change, and other clips still move.
+#[test]
+fn unreachable_handles_block_only_the_edits_that_touch_them() {
+    let mut json = sample_json();
+    let tr = &mut v1(&mut json)["transitions"][0];
+    tr["alignment"] = json!("start_at_cut");
+    tr["duration"] = json!([1001, i64::MAX]);
+    let mut loaded = Project::from_json(&json.to_string()).unwrap();
+    assert!(loaded.dropped_transitions().is_empty());
+    let seq = loaded.sequence(0).unwrap();
+    let track = seq.tracks().next().unwrap();
+    let (id, outgoing) = (track.id(), track.clips()[0].id);
+    let incoming = track.clips()[1].id;
+    let flags = TrackFlags {
+        muted: true,
+        ..TrackFlags::default()
+    };
+    loaded
+        .apply(0, Edit::SetTrackFlags { track: id, flags })
+        .unwrap();
+    let name = Some("Picture".to_owned());
+    loaded
+        .apply(0, Edit::RenameTrack { track: id, name })
+        .unwrap();
+    let trim = Edit::Trim {
+        clip: incoming,
+        edge: Edge::Out,
+        delta: secs(-1),
+        with_linked: false,
+    };
+    loaded.apply(0, trim).unwrap();
+    // Rolling the cut changes the outgoing clip's out point.
+    let roll = Edit::Roll {
+        clip: outgoing,
+        delta: t(-1, 2),
+        with_linked: false,
+    };
+    assert_eq!(loaded.apply(0, roll.clone()), Err(EditError::Overflow));
+    let removed = Edit::RemoveTransition {
+        transition: loaded
+            .sequence(0)
+            .unwrap()
+            .tracks()
+            .next()
+            .unwrap()
+            .transitions()[0]
+            .id,
+        with_linked: false,
+    };
+    loaded.apply(0, removed).unwrap();
+    loaded.apply(0, roll).unwrap();
+}
+
 /// JSON pointers to every scalar in `value`.
 fn scalar_paths(value: &Value, path: String, out: &mut Vec<String>) {
     match value {
@@ -509,11 +565,18 @@ fn removable_paths(value: &Value, path: String, out: &mut Vec<String>) {
 }
 
 /// The sample with a third picture and sound pair joined to the second by a five-frame dip
-/// to black that starts at the cut (off the frame grid at 23.976 fps), on V1 and A1.
+/// to black that starts at the cut (off the frame grid at 23.976 fps), on V1 and A1, and
+/// names on V1 and A1.
 fn fuzz_sample() -> Value {
     let mut fx = sample();
     let vb = fx.ids(fx.v1)[1];
     fx.append_av(50, 3);
+    for (track, name) in [(fx.v1, "Picture"), (fx.a1, "Sound ♪")] {
+        fx.edit(Edit::RenameTrack {
+            track,
+            name: Some(name.to_owned()),
+        });
+    }
     let rate = fx.seq().frame_rate();
     fx.edit(Edit::AddTransition {
         clip: vb,
@@ -627,6 +690,11 @@ fn damaged_files_never_panic() {
                     panic!("{track} refuses a flag change: {e}");
                 }
                 assert!(project.undo());
+                let name = Some(format!("{track} renamed"));
+                if let Err(e) = project.apply(0, Edit::RenameTrack { track, name }) {
+                    panic!("{track} refuses a new name: {e}");
+                }
+                assert!(project.undo());
             }
             let seq = project.sequence(0).unwrap().clone();
             let rate = seq.frame_rate();
@@ -673,14 +741,51 @@ fn damaged_files_never_panic() {
                             .with_alignment(Alignment::EndAtCut),
                         with_linked: true,
                     },
+                    Edit::RippleTrim {
+                        clip,
+                        edge: Edge::Out,
+                        delta: t(-1, 3),
+                        with_linked: true,
+                    },
+                    Edit::RippleTrim {
+                        clip,
+                        edge: Edge::In,
+                        delta: t(-1, 2),
+                        with_linked: false,
+                    },
+                    Edit::Slip {
+                        clip,
+                        delta: t(1, 4),
+                        with_linked: true,
+                    },
+                    Edit::Slide {
+                        clip,
+                        delta: t(-1, 5),
+                        with_linked: true,
+                    },
                     Edit::RippleDelete {
                         clip,
                         with_linked: true,
                     },
                 ] {
-                    let _ = project.apply(0, edit);
+                    // A preview is what applying gives.
+                    let preview = project.preview(0, &edit);
+                    let result = project.apply(0, edit);
+                    let applied = result.map(|c| (project.sequence(0).unwrap().clone(), c));
+                    assert_eq!(preview, applied);
                 }
             }
+            project
+                .apply(
+                    0,
+                    Edit::PlaceGeneratorOnNewTrack {
+                        index: None,
+                        placement: Placement::Overwrite(t(1, 3)),
+                        generator: Generator::solid_color([1.0, 1.0, 1.0]),
+                        duration: t(5, 2),
+                    },
+                )
+                .expect("a new track always takes a generator");
             let saved =
                 Project::from_json(&project.to_json().unwrap()).expect("saved projects load");
             assert!(saved.dropped_transitions().is_empty());

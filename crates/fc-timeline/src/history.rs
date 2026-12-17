@@ -76,6 +76,23 @@ impl Project {
         Ok(created)
     }
 
+    /// What [`Project::apply`] would do with `edit` on sequence `sequence`, without doing it:
+    /// the sequence it would leave and the IDs it would create (the same IDs `apply` hands out
+    /// if called next), or the error it would return. The project and its undo history stay
+    /// as they are.
+    ///
+    /// Cheap enough to call on every step of a drag: it copies only the tracks the edit
+    /// changes (the result shares the others with the project, copy-on-write) and checks the
+    /// result as `apply` does. Nothing else in the project is copied.
+    pub fn preview(&self, sequence: usize, edit: &Edit) -> Result<(Sequence, Created), EditError> {
+        let old = self
+            .sequences
+            .get(sequence)
+            .ok_or(EditError::NoSuchSequence(sequence))?;
+        let mut ids = self.ids.clone();
+        edit::apply_checked(old, &mut ids, &self.media, edit)
+    }
+
     /// Reverts the last applied edit. Returns `false` if there is nothing to undo.
     pub fn undo(&mut self) -> bool {
         let Some(mut step) = self.history.undo.pop_back() else {

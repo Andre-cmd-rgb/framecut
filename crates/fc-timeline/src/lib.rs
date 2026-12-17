@@ -10,6 +10,7 @@
 //!   stream timestamps, including stream start offsets.
 //! - Every change to a sequence goes through [`Project::apply`] with an [`Edit`]. Each applied
 //!   edit is one undo step. A failed edit returns an [`EditError`] and changes nothing.
+//!   [`Project::preview`] shows what an edit would do (for drags) without applying it.
 //! - [`Sequence`] clones are cheap (tracks are shared copy-on-write), so playback and export
 //!   can hold an immutable snapshot while editing continues.
 //! - Compositing: [`Transition`]s join adjacent clips on a track, generator clips

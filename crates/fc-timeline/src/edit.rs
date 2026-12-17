@@ -10,8 +10,10 @@
 //! them meeting keeps it, and is refused if the transition no longer fits: a split or overwrite
 //! inside its span, a trim, roll or speed change that leaves a clip too short for it or without
 //! the handle it plays. A split of the outgoing clip hands the transition to the right piece.
-//! To move a cut and keep its transition, roll it ([`Edit::Roll`]). Trimming both sides, even
-//! in one batch, leaves a gap between the trims (which removes the transition) or an overlap
+//! To move a cut and keep its transition, roll it ([`Edit::Roll`]). Ripple trims
+//! ([`Edit::RippleTrim`]), slips ([`Edit::Slip`]) and slides ([`Edit::Slide`]) keep the cuts
+//! they change, so their transitions stay under the same checks. Trimming both sides, even in
+//! one batch, leaves a gap between the trims (which removes the transition) or an overlap
 //! (which is refused).
 
 use std::collections::HashMap;
@@ -139,6 +141,56 @@ pub enum Edit {
         delta: Time,
         with_linked: bool,
     },
+    /// Moves one edge of `clip` by `delta` (positive is later) as [`Edit::Trim`] does, and
+    /// moves the material after the clip by the change in its length, so no gap opens or
+    /// closes after it. Trimming the out point moves later material by `delta`. Trimming the
+    /// in point keeps the clip's start where it is: the clip shows other first frames and its
+    /// end and the later material move by `-delta`.
+    ///
+    /// Later material moves by the ripple rules above: each track holding a trimmed clip moves
+    /// from that clip's old end, and the tracks of clips linked to anything that moves follow;
+    /// unlinked tracks stay. With `with_linked`, the clips linked to `clip` are trimmed too.
+    ///
+    /// Every cut it touches still meets afterwards, so a transition on the trimmed edge stays
+    /// and is checked as after a roll: refused if a clip would need source material that is
+    /// not there ([`EditError::NotEnoughHandles`]) or get too short for its transitions
+    /// ([`EditError::TransitionDoesNotFit`]). Also refused where [`Edit::Trim`] is
+    /// ([`EditError::OutsideMedia`], [`EditError::EmptyClip`]), where later material would
+    /// overlap a clip that stays ([`EditError::Overlap`]) and on locked tracks.
+    RippleTrim {
+        clip: ClipId,
+        edge: Edge,
+        delta: Time,
+        with_linked: bool,
+    },
+    /// Moves the source range of `clip` by `delta` of timeline time (positive shows later
+    /// material): the clip keeps its place and length and shows at each time what it showed
+    /// `delta` later before. Its source in and out move by `delta * speed`. With
+    /// `with_linked`, the clips linked to it slip by the same `delta`.
+    ///
+    /// Refused past the start or the known end of the media ([`EditError::OutsideMedia`];
+    /// generators have no limit) and where a transition on either edge would then need
+    /// source material that is not there ([`EditError::NotEnoughHandles`]).
+    Slip {
+        clip: ClipId,
+        delta: Time,
+        with_linked: bool,
+    },
+    /// Moves `clip` by `delta` (positive is later) between its neighbors, keeping its frames:
+    /// the out point of the clip that ends where it starts and the in point of the clip that
+    /// starts where it ends move with it, so the timeline keeps its length. A side without a
+    /// clip meeting it moves into or away from the gap there. With `with_linked`, the clips
+    /// linked to it slide by the same `delta` between their own neighbors.
+    ///
+    /// Transitions on its two cuts stay, checked as after two rolls. Refused where a
+    /// neighbor would extend past its media ([`EditError::OutsideMedia`]), vanish
+    /// ([`EditError::EmptyClip`]) or lack the handles or length for a transition, and where
+    /// the clip would overlap or pass a clip beyond a gap ([`EditError::Overlap`]).
+    Slide {
+        clip: ClipId,
+        delta: Time,
+        with_linked: bool,
+    },
     /// Removes clips and leaves gaps.
     Delete {
         clips: Vec<ClipId>,
@@ -178,6 +230,13 @@ pub enum Edit {
     SetTrackFlags {
         track: TrackId,
         flags: TrackFlags,
+    },
+    /// Names a track ("Titles", "Music"). `None` or an empty name removes the name, so the
+    /// app shows the track's default label (V1, A2). Allowed on a locked track, like its
+    /// flags.
+    RenameTrack {
+        track: TrackId,
+        name: Option<String>,
     },
     /// Puts `clips` in one new link group. Other members of their old groups stay linked to
     /// each other.
@@ -228,6 +287,18 @@ pub enum Edit {
         generator: Generator,
         duration: Time,
     },
+    /// Adds a video track at `index` among the video tracks (`None` or past the end: on top),
+    /// as [`Edit::AddTrack`] does, and places a generator clip on it, as
+    /// [`Edit::PlaceGenerator`] does: one undo step, for adding a title where no track has
+    /// room. [`Created::track`] is the new track and [`Created::clips`] the new clip. A
+    /// [`Edit::Batch`] cannot do this, because a step cannot name a track an earlier step
+    /// made.
+    PlaceGeneratorOnNewTrack {
+        index: Option<usize>,
+        placement: Placement,
+        generator: Generator,
+        duration: Time,
+    },
     /// Replaces what a generator clip draws (a title's text, a color).
     SetGenerator {
         clip: ClipId,
@@ -268,6 +339,9 @@ impl Edit {
             Edit::Split { .. } => "Split",
             Edit::Trim { .. } => "Trim",
             Edit::Roll { .. } => "Roll",
+            Edit::RippleTrim { .. } => "Ripple trim",
+            Edit::Slip { .. } => "Slip",
+            Edit::Slide { .. } => "Slide",
             Edit::Delete { .. } => "Delete",
             Edit::RippleDelete { .. } => "Ripple delete",
             Edit::Move { .. } => "Move",
@@ -275,13 +349,14 @@ impl Edit {
             Edit::AddTrack { .. } => "Add track",
             Edit::RemoveTrack { .. } => "Remove track",
             Edit::SetTrackFlags { .. } => "Track settings",
+            Edit::RenameTrack { .. } => "Rename track",
             Edit::Link { .. } => "Link",
             Edit::Unlink { .. } => "Unlink",
             Edit::SetOperations { .. } => "Change effects",
             Edit::AddTransition { .. } => "Add transition",
             Edit::SetTransition { .. } => "Change transition",
             Edit::RemoveTransition { .. } => "Remove transition",
-            Edit::PlaceGenerator { .. } => "Add generator",
+            Edit::PlaceGenerator { .. } | Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator",
             Edit::SetGenerator { .. } => "Change generator",
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
@@ -302,7 +377,8 @@ pub struct Created {
     /// New clips: placed clips in the order of the edit's `tracks`, or the right-hand pieces
     /// of a split (the named clip's first). A batch lists each edit's clips in turn.
     pub clips: Vec<ClipId>,
-    /// The track [`Edit::AddTrack`] added; in a batch, the last one added.
+    /// The track [`Edit::AddTrack`] or [`Edit::PlaceGeneratorOnNewTrack`] added; in a batch,
+    /// the last one added.
     pub track: Option<TrackId>,
     /// Transitions [`Edit::AddTransition`] added: the named cut's first, then the linked ones.
     pub transitions: Vec<TransitionId>,
@@ -379,16 +455,22 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             placement,
             generator,
             duration,
+        } => Placed::generator(generator, *duration).place_at(cx, tracks, *placement),
+        Edit::PlaceGeneratorOnNewTrack {
+            index,
+            placement,
+            generator,
+            duration,
         } => {
-            let placed = Placed {
-                clip: NewClip::new(NO_MEDIA, Time::ZERO, *duration),
-                generator: Some(generator),
+            let add = Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: *index,
             };
-            match *placement {
-                Placement::Append => placed.append(cx, tracks),
-                Placement::Insert(at) => placed.insert(cx, tracks, at),
-                Placement::Overwrite(at) => placed.overwrite(cx, tracks, at),
-            }
+            let mut created = apply(cx, &add)?;
+            let track = created.track.ok_or(EditError::NoTarget)?;
+            let placed = Placed::generator(generator, *duration);
+            created.extend(placed.place_at(cx, &[track], *placement)?);
+            Ok(created)
         }
         Edit::Split {
             clip,
@@ -425,27 +507,83 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         } => {
             for id in cx.seq.with_partners(*clip, *with_linked)? {
                 let (ti, ci) = cx.seq.locate(id)?;
+                let c = trimmed(&cx.seq.tracks[ti].clips[ci], *edge, *delta, false, cx.media)?;
+                cx.seq.track_mut(ti).clips[ci] = c;
+            }
+            Ok(Created::default())
+        }
+        Edit::RippleTrim {
+            clip,
+            edge,
+            delta,
+            with_linked,
+        } => {
+            let members = cx.seq.with_partners(*clip, *with_linked)?;
+            if *delta == Time::ZERO {
+                return Ok(Created::default());
+            }
+            // Where later material starts on each trimmed clip's track: its old end (the
+            // earliest, should one link group hold two clips on a track).
+            let mut ends: Vec<(usize, Time)> = Vec::new();
+            for id in &members {
+                let (ti, ci) = cx.seq.locate(*id)?;
+                let old = &cx.seq.tracks[ti].clips[ci];
+                let end = old.try_end()?;
+                match ends.iter_mut().find(|(t, _)| *t == ti) {
+                    Some((_, e)) => *e = (*e).min(end),
+                    None => ends.push((ti, end)),
+                }
+                let c = trimmed(old, *edge, *delta, true, cx.media)?;
+                cx.seq.track_mut(ti).clips[ci] = c;
+            }
+            let shift = match edge {
+                Edge::Out => *delta,
+                Edge::In => math::sub(Time::ZERO, *delta)?,
+            };
+            // The named clip comes first.
+            let primary_end = ends[0].1;
+            let seed: Vec<usize> = ends.iter().map(|(t, _)| *t).collect();
+            for ti in cx.seq.ripple_tracks(&seed, primary_end)? {
+                let from = ends
+                    .iter()
+                    .find(|(t, _)| *t == ti)
+                    .map_or(primary_end, |(_, e)| *e);
+                cx.seq.shift_from(ti, from, shift, &members)?;
+            }
+            Ok(Created::default())
+        }
+        Edit::Slip {
+            clip,
+            delta,
+            with_linked,
+        } => {
+            let members = cx.seq.with_partners(*clip, *with_linked)?;
+            if *delta == Time::ZERO {
+                return Ok(Created::default());
+            }
+            for id in members {
+                let (ti, ci) = cx.seq.locate(id)?;
                 let mut c = cx.seq.tracks[ti].clips[ci].clone();
                 let old_source = c.source_in..c.try_source_out()?;
-                match edge {
-                    Edge::In => {
-                        c.timeline_start = math::add(c.timeline_start, *delta)?;
-                        c.duration = math::sub(c.duration, *delta)?;
-                        c.source_in = math::add(c.source_in, math::mul(*delta, c.speed)?)?;
-                    }
-                    Edge::Out => c.duration = math::add(c.duration, *delta)?,
-                }
+                c.source_in = math::add(c.source_in, math::mul(*delta, c.speed)?)?;
                 check_clip_shape(&c)?;
                 // Generators have no length limit.
                 if !c.is_generator() {
-                    check_extension(
-                        cx.media,
-                        c.media,
-                        old_source,
-                        c.source_in..c.try_source_out()?,
-                    )?;
+                    let new_source = c.source_in..c.try_source_out()?;
+                    check_extension(cx.media, c.media, old_source, new_source)?;
                 }
                 cx.seq.track_mut(ti).clips[ci] = c;
+            }
+            Ok(Created::default())
+        }
+        Edit::Slide {
+            clip,
+            delta,
+            with_linked,
+        } => {
+            for id in cx.seq.with_partners(*clip, *with_linked)? {
+                let (ti, ci) = cx.seq.locate(id)?;
+                cx.seq.slide_clip(ti, ci, *delta, cx.media)?;
             }
             Ok(Created::default())
         }
@@ -614,6 +752,14 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             if cx.seq.tracks[ti].flags() != *flags {
                 let t = cx.seq.track_mut(ti);
                 (t.muted, t.solo, t.locked) = (flags.muted, flags.solo, flags.locked);
+            }
+            Ok(Created::default())
+        }
+        Edit::RenameTrack { track, name } => {
+            let ti = cx.seq.track_index(*track)?;
+            let name = name.as_deref().filter(|n| !n.is_empty());
+            if cx.seq.tracks[ti].name.as_deref() != name {
+                cx.seq.track_mut(ti).name = name.map(str::to_owned);
             }
             Ok(Created::default())
         }
@@ -814,17 +960,67 @@ fn check_extension(
     Ok(())
 }
 
+/// `c` with one edge moved by `delta` (positive is later), checked: it keeps a length and
+/// stays inside its media where it grows (generators have no limit). The in point moves the
+/// clip's start with it, or, with `keep_start` (a ripple trim), its end the other way.
+fn trimmed(
+    c: &Clip,
+    edge: Edge,
+    delta: Time,
+    keep_start: bool,
+    media: &[MediaRef],
+) -> Result<Clip, EditError> {
+    let mut c = c.clone();
+    let old_source = c.source_in..c.try_source_out()?;
+    match edge {
+        Edge::In => {
+            if !keep_start {
+                c.timeline_start = math::add(c.timeline_start, delta)?;
+            }
+            c.duration = math::sub(c.duration, delta)?;
+            c.source_in = math::add(c.source_in, math::mul(delta, c.speed)?)?;
+        }
+        Edge::Out => c.duration = math::add(c.duration, delta)?,
+    }
+    check_clip_shape(&c)?;
+    if !c.is_generator() {
+        check_extension(media, c.media, old_source, c.source_in..c.try_source_out()?)?;
+    }
+    Ok(c)
+}
+
 /// A clip being placed: a source range, or a generator (whose `clip` names [`NO_MEDIA`]).
 struct Placed<'a> {
     clip: NewClip,
     generator: Option<&'a Generator>,
 }
 
-impl Placed<'_> {
+impl<'a> Placed<'a> {
     fn file(clip: &NewClip) -> Placed<'static> {
         Placed {
             clip: clip.clone(),
             generator: None,
+        }
+    }
+
+    /// A generator clip lasting `duration`; its clock starts at 0.
+    fn generator(generator: &'a Generator, duration: Time) -> Placed<'a> {
+        Placed {
+            clip: NewClip::new(NO_MEDIA, Time::ZERO, duration),
+            generator: Some(generator),
+        }
+    }
+
+    fn place_at(
+        &self,
+        cx: &mut Cx<'_>,
+        tracks: &[TrackId],
+        placement: Placement,
+    ) -> Result<Created, EditError> {
+        match placement {
+            Placement::Append => self.append(cx, tracks),
+            Placement::Insert(at) => self.insert(cx, tracks, at),
+            Placement::Overwrite(at) => self.overwrite(cx, tracks, at),
         }
     }
 
@@ -1029,6 +1225,47 @@ impl Sequence {
         let track = self.track_mut(ti);
         track.clips[ci] = left;
         track.clips[ci + 1] = right;
+        Ok(())
+    }
+
+    /// Moves clip `(ti, ci)` by `delta`, keeping its frames. The out point of the clip that
+    /// ends where it starts and the in point of the clip that starts where it ends move with
+    /// it, as trims do (so they stay inside their media and keep a length). Transitions on the
+    /// two cuts stay (they join the same clips) and are checked with the sequence.
+    fn slide_clip(
+        &mut self,
+        ti: usize,
+        ci: usize,
+        delta: Time,
+        media: &[MediaRef],
+    ) -> Result<(), EditError> {
+        if delta == Time::ZERO {
+            return Ok(());
+        }
+        let clips = &self.tracks[ti].clips;
+        let mut moved = clips[ci].clone();
+        let (start, end) = (moved.timeline_start, moved.try_end()?);
+        moved.timeline_start = math::add(start, delta)?;
+        check_clip_shape(&moved)?;
+        let mut before = None;
+        if let Some(p) = ci.checked_sub(1)
+            && clips[p].try_end()? == start
+        {
+            before = Some((p, trimmed(&clips[p], Edge::Out, delta, false, media)?));
+        }
+        let mut after = None;
+        if let Some(next) = clips.get(ci + 1)
+            && next.timeline_start == end
+        {
+            after = Some((ci + 1, trimmed(next, Edge::In, delta, false, media)?));
+        }
+        let track = self.track_mut(ti);
+        track.clips[ci] = moved;
+        for (i, c) in before.into_iter().chain(after) {
+            track.clips[i] = c;
+        }
+        // Not sorted again: a clip moved across a gap onto or past another clip overlaps its
+        // neighbor in the list, which the sequence check refuses.
         Ok(())
     }
 

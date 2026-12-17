@@ -2,9 +2,13 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
-use fc_timeline::{Clip, Created, Edit, EditError, NewClip, Project, Sequence, TrackKind};
+use fc_timeline::{
+    Clip, Created, Edit, EditError, Generator, NewClip, Placement, Project, Sequence, TrackFlags,
+    TrackKind, TransitionId, TransitionSpec,
+};
 
 pub fn secs(n: i64) -> Time {
     Time::from_secs_int(n)
@@ -140,6 +144,85 @@ impl Fx {
             .map(|c| c.id)
             .collect()
     }
+
+    /// Appends `clip` on `track` alone.
+    pub fn append_on(&mut self, track: TrackId, clip: NewClip) -> ClipId {
+        self.edit(Edit::Append {
+            tracks: vec![track],
+            clip,
+        })
+        .clips[0]
+    }
+
+    /// Appends a generator clip lasting `duration` on `track`.
+    pub fn append_generator(
+        &mut self,
+        track: TrackId,
+        generator: Generator,
+        duration: Time,
+    ) -> ClipId {
+        self.edit(Edit::PlaceGenerator {
+            tracks: vec![track],
+            placement: Placement::Append,
+            generator,
+            duration,
+        })
+        .clips[0]
+    }
+
+    /// Adds `spec` at the out point of `clip` and returns the new transitions, the named
+    /// cut's first.
+    pub fn add_transition(
+        &mut self,
+        clip: ClipId,
+        spec: TransitionSpec,
+        with_linked: bool,
+    ) -> Vec<TransitionId> {
+        self.edit(Edit::AddTransition {
+            clip,
+            transition: spec,
+            with_linked,
+        })
+        .transitions
+    }
+
+    pub fn set_locked(&mut self, track: TrackId, locked: bool) {
+        let flags = self.seq().track(track).unwrap().flags();
+        self.edit(Edit::SetTrackFlags {
+            track,
+            flags: TrackFlags { locked, ..flags },
+        });
+    }
+
+    /// Sets the speed of `clip` alone, moving later clips by the change in length.
+    pub fn set_speed(&mut self, clip: ClipId, speed: Rational) {
+        self.edit(Edit::SetSpeed {
+            clip,
+            speed,
+            ripple: true,
+            with_linked: false,
+        });
+    }
+
+    /// The source time every drawn clip shows at each frame start in `frames`, transitions
+    /// included: (frame, clip, source time).
+    pub fn shown(&self, frames: Range<i64>) -> Vec<(i64, ClipId, Time)> {
+        let mut out = Vec::new();
+        for n in frames {
+            for layer in self.seq().composite_at_frame(n).layers {
+                for c in layer.clips() {
+                    out.push((n, c.clip, c.source_time));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The source time `clip` (as it was) shows at `time` when it has moved `offset` later on the
+/// timeline, extended past its ends into its handles.
+pub fn mapped(clip: &Clip, time: Time, offset: Time) -> Time {
+    clip.source_in + (time - offset - clip.timeline_start).scale(clip.speed)
 }
 
 /// Clips sorted and non-overlapping with positive durations and speeds; every link group has

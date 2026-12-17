@@ -72,7 +72,7 @@ impl Rng {
     }
 }
 
-const EVERY_EDIT: [&str; 24] = [
+const EVERY_EDIT: [&str; 29] = [
     "Edits",
     "Append",
     "Insert",
@@ -97,7 +97,21 @@ const EVERY_EDIT: [&str; 24] = [
     "Change generator",
     "Change opacity",
     "Change gain",
+    "Ripple trim",
+    "Slip",
+    "Slide",
+    "Rename track",
+    // Labelled "Add generator"; told apart by `kind`.
+    "Add generator on a new track",
 ];
+
+/// The edit's label, telling a generator placed on a new track from one placed on a track.
+fn kind(edit: &Edit) -> &'static str {
+    match edit {
+        Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator on a new track",
+        _ => edit.label(),
+    }
+}
 
 fn clips(seq: &Sequence) -> Vec<ClipId> {
     seq.tracks().flat_map(|t| t.clips()).map(|c| c.id).collect()
@@ -160,7 +174,18 @@ fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
         _ => vec![track, track],
     };
     let with_linked = rng.chance(80);
-    match rng.below(24) {
+    // Mostly a clip on a cut, so cuts and their transitions are exercised.
+    let on_cuts: Vec<ClipId> = seq
+        .tracks()
+        .flat_map(|t| t.clips().windows(2))
+        .filter(|w| w[0].timeline_end() == w[1].timeline_start)
+        .flat_map(|w| [w[0].id, w[1].id])
+        .collect();
+    let near_cut = rng
+        .pick(&on_cuts)
+        .filter(|_| rng.chance(70))
+        .unwrap_or(clip);
+    match rng.below(29) {
         0..=4 => {
             let placement = match rng.below(5) {
                 0 | 1 => Placement::Append,
@@ -317,6 +342,44 @@ fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
                 gain: Gain::new(db).with_fades(rng.fade(), rng.fade()),
             }
         }
+        24 => Edit::RippleTrim {
+            clip: near_cut,
+            edge: if rng.chance(50) { Edge::In } else { Edge::Out },
+            delta: rng.delta(),
+            with_linked,
+        },
+        25 => Edit::Slip {
+            clip: near_cut,
+            delta: rng.delta(),
+            with_linked,
+        },
+        26 => Edit::Slide {
+            clip: near_cut,
+            delta: rng.delta(),
+            with_linked,
+        },
+        27 => {
+            let name = match rng.below(4) {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("Titles".to_owned()),
+                _ => Some(format!("Track ♪ {}", rng.below(3))),
+            };
+            Edit::RenameTrack { track, name }
+        }
+        28 => {
+            let placement = match rng.below(3) {
+                0 => Placement::Append,
+                1 => Placement::Insert(rng.time(30)),
+                _ => Placement::Overwrite(rng.time(30)),
+            };
+            Edit::PlaceGeneratorOnNewTrack {
+                index: rng.chance(50).then(|| rng.below(4) as usize),
+                placement,
+                generator: random_generator(rng),
+                duration: new.duration,
+            }
+        }
         _ => Edit::Unlink { clips: vec![clip] },
     }
 }
@@ -443,13 +506,20 @@ fn run(seed: u64, steps: usize) -> HashSet<&'static str> {
     for _ in 0..steps {
         let edit = random_edit(&mut rng, &fx);
         let before = fx.seq().clone();
-        match fx.apply(edit.clone()) {
+        // The preview is what applying gives, created IDs and errors included.
+        let preview = fx.p.preview(0, &edit);
+        let result = fx.apply(edit.clone());
+        match &result {
+            Ok(created) => assert_eq!(preview, Ok((fx.seq().clone(), created.clone()))),
+            Err(e) => assert_eq!(preview, Err(e.clone())),
+        }
+        match result {
             Ok(_) => {
                 assert_invariants(fx.seq());
                 if *fx.seq() != before {
                     states.push(fx.seq().clone());
                     applied += 1;
-                    kinds.insert(edit.label());
+                    kinds.insert(kind(&edit));
                 }
             }
             Err(_) => {
