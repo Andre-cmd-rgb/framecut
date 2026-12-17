@@ -126,12 +126,7 @@ pub fn build(
                 seq,
                 Edit::Append {
                     tracks: vec![v1, a1],
-                    clip: NewClip {
-                        media,
-                        source_in: secs(source_in),
-                        duration: snap(secs(dur)),
-                        speed: Rational::ONE,
-                    },
+                    clip: NewClip::new(media, secs(source_in), snap(secs(dur))),
                 },
             )
             .map_err(|e| e.to_string())?;

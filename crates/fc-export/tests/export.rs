@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fc_color::ProfileRegistry;
-use fc_core::{FrameRate, MediaId, Rational, Time, TrackId};
+use fc_core::{FrameRate, MediaId, Time, TrackId};
 use fc_export::d3d11::D3d11FrameRenderer;
 use fc_export::{
     ExportContext, ExportError, ExportEvent, ExportHandle, ExportJob, FrameRenderer, Preset,
@@ -121,12 +121,7 @@ fn fixture(layout: impl FnOnce(&mut Project, usize, [TrackId; 2], MediaId)) -> O
 
 /// C075 from source 0 for three seconds.
 fn three_seconds(p: &mut Project, seq: usize, tracks: [TrackId; 2], media: MediaId) {
-    let clip = NewClip {
-        media,
-        source_in: Time::ZERO,
-        duration: frames(72),
-        speed: Rational::ONE,
-    };
+    let clip = NewClip::new(media, Time::ZERO, frames(72));
     p.apply(
         seq,
         Edit::Append {
@@ -205,7 +200,7 @@ fn tiles_of_image(pixels: &[u16], w: usize, h: usize) -> Vec<[f64; 3]> {
 }
 
 fn tiles(w: usize, h: usize, rgb: impl Fn(usize, usize) -> [f64; 3]) -> Vec<[f64; 3]> {
-    let mut out = vec![[0.0; 3]; TILES * TILES];
+    let mut out = [[0.0; 3]; TILES * TILES];
     let mut n = [0.0; TILES * TILES];
     for y in (0..h).step_by(5) {
         for x in (0..w).step_by(5) {
@@ -222,7 +217,7 @@ fn tiles(w: usize, h: usize, rgb: impl Fn(usize, usize) -> [f64; 3]) -> Vec<[f64
             *v /= n[t];
         }
     }
-    out
+    out.to_vec()
 }
 
 /// The export's picture before encoding: the original frame at `t` through the same look.
@@ -482,12 +477,7 @@ fn gaps_are_black_and_offline_media_stops_the_export() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     // Half a second of C075, a one-second gap, then another half second.
     let layout = |p: &mut Project, seq: usize, tracks: [TrackId; 2], media: MediaId| {
-        let clip = NewClip {
-            media,
-            source_in: Time::ZERO,
-            duration: frames(12),
-            speed: Rational::ONE,
-        };
+        let clip = NewClip::new(media, Time::ZERO, frames(12));
         p.apply(
             seq,
             Edit::Append {
@@ -559,4 +549,86 @@ fn gaps_are_black_and_offline_media_stops_the_export() {
         "{err}"
     );
     assert!(!out.exists() && !temp_path(&out).exists());
+}
+
+#[test]
+fn never_writes_over_a_source() {
+    // A copy of a small clip stands in for the original, so even a failure here can't touch
+    // the test media.
+    let Some(c075) = c075() else {
+        return;
+    };
+    let proxy = c075
+        .parent()
+        .unwrap()
+        .join("Proxy")
+        .join(c075.file_name().unwrap());
+    if !proxy.exists() {
+        return;
+    }
+    let dir = out_dir();
+    let source = dir.join("source-copy.mov");
+    std::fs::copy(&proxy, &source).unwrap();
+    let before = std::fs::read(&source).unwrap();
+
+    let mut project = Project::new();
+    let seq = project.add_sequence("source", FrameRate::FPS_24);
+    let v1 = project
+        .apply(
+            seq,
+            Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: None,
+            },
+        )
+        .unwrap()
+        .track
+        .unwrap();
+    let media = project.add_media(&source);
+    project
+        .apply(
+            seq,
+            Edit::Append {
+                tracks: vec![v1],
+                clip: NewClip::new(media, Time::ZERO, frames(12)),
+            },
+        )
+        .unwrap();
+    let mut resolver = ProbeResolver::new(providers(), ProfileRegistry::with_builtins());
+    resolver.insert(media, &source);
+    let ctx = ExportContext {
+        providers: providers(),
+        resolver: Arc::new(resolver),
+        profile: fc_power::decide(
+            &fc_power::PowerObservation::DESKTOP,
+            fc_power::UserOverride::Automatic,
+            fc_power::MachineInfo::detect(),
+        ),
+        excluded_encoders: Vec::new(),
+    };
+    let seq = Arc::new(project.sequence(seq).unwrap().clone());
+
+    // Straight onto the source, even with overwriting allowed, and spelled differently.
+    for output in [source.clone(), dir.join(".").join("source-copy.mov")] {
+        let mut job = ExportJob::whole(seq.clone(), Preset::MasterProRes422Hq, &output);
+        job.overwrite = true;
+        let err =
+            fc_export::export(&job, &ctx, &mut NoRenderer, None, &Default::default()).unwrap_err();
+        assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
+    }
+    // Onto the name the export would use for its temporary file.
+    let mut job = ExportJob::whole(seq.clone(), Preset::MasterProRes422Hq, dir.join("x.mov"));
+    job.overwrite = true;
+    std::fs::rename(&source, temp_path(&job.output)).unwrap();
+    let mut resolver = ProbeResolver::new(providers(), ProfileRegistry::with_builtins());
+    resolver.insert(media, temp_path(&job.output));
+    let ctx = ExportContext {
+        resolver: Arc::new(resolver),
+        ..ctx
+    };
+    let err =
+        fc_export::export(&job, &ctx, &mut NoRenderer, None, &Default::default()).unwrap_err();
+    assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
+    assert_eq!(std::fs::read(temp_path(&job.output)).unwrap(), before);
+    let _ = std::fs::remove_file(temp_path(&job.output));
 }

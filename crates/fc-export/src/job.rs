@@ -86,8 +86,10 @@ impl ExportContext {
     }
 }
 
-/// CPU threads an export may use under `profile`: the decoder pool and the color
-/// conversion each stay within it.
+/// CPU threads an export may use under `profile`. The two sides of the pipeline each stay
+/// within it: software decoding on the export thread, and color conversion plus software
+/// encoding on the encode thread. When both sides are CPU-bound (a format the GPU can't
+/// decode, written with a software encoder), they run side by side.
 pub fn export_threads(profile: &PowerProfile) -> u16 {
     match profile.export {
         ExportPolicy::Run { threads } | ExportPolicy::OfferToQueue { threads } => threads.max(1),

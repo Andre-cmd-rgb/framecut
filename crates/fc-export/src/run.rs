@@ -96,15 +96,30 @@ pub struct ExportReport {
 /// The temporary file an export writes before validation, next to the output so the final
 /// rename never crosses volumes.
 pub fn temp_path(output: &Path) -> PathBuf {
-    let stem = output
+    let mut name = output
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
+        .map(std::ffi::OsString::from)
         .unwrap_or_else(|| "export".into());
-    let ext = output
-        .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    output.with_file_name(format!("{stem}.framecut-partial.{ext}"))
+    name.push(".framecut-partial");
+    // No trailing dot without an extension: Windows drops it, so the name would change.
+    if let Some(ext) = output.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    output.with_file_name(name)
+}
+
+/// Whether two paths name the same file. Both are made absolute; when both exist they are
+/// compared after resolving links (and, on case-insensitive file systems, case).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        // One of them doesn't exist, so they can only match by name.
+        _ => match (std::path::absolute(a), std::path::absolute(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+    }
 }
 
 /// Deletes the temporary file unless the export published it.
@@ -210,7 +225,9 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
             media.push(part.media);
         }
     }
-    let output = std::path::absolute(&job.output).unwrap_or_else(|_| job.output.clone());
+    // The export writes (and first deletes) the temporary file, then replaces the output:
+    // neither may be a file the edit reads.
+    let temp = temp_path(&job.output);
     for m in media {
         let src = ctx
             .resolver
@@ -219,16 +236,18 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
         if !src.path.exists() {
             return Err(ExportError::MediaOffline(m));
         }
-        let same = match (
-            std::fs::canonicalize(&src.path),
-            std::fs::canonicalize(&output),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => std::path::absolute(&src.path).is_ok_and(|a| a == output),
-        };
-        if same {
+        if same_file(&src.path, &job.output) {
             return Err(ExportError::WouldOverwriteSource(job.output.clone()));
         }
+        if same_file(&src.path, &temp) {
+            return Err(ExportError::WouldOverwriteSource(temp));
+        }
+    }
+    if job.output.is_dir() {
+        return Err(ExportError::Io {
+            path: job.output.clone(),
+            source: std::io::Error::other("a folder is in the way"),
+        });
     }
     if job.output.exists() && !job.overwrite {
         return Err(ExportError::OutputExists(job.output.clone()));
@@ -327,6 +346,11 @@ pub fn export(
     let validation =
         validate(&temp, &ctx.providers, &spec, count).map_err(ExportError::Validation)?;
     times.validate = t.elapsed();
+    // Something may have appeared at the output while the export ran; renaming replaces it
+    // silently, so look again.
+    if !job.overwrite && job.output.exists() {
+        return Err(ExportError::OutputExists(job.output.clone()));
+    }
     std::fs::rename(&temp, &job.output).map_err(|source| ExportError::Io {
         path: job.output.clone(),
         source,
@@ -360,6 +384,8 @@ struct Emitter<'a> {
     enc: &'a EncodeThread,
     events: Option<&'a Sender<ExportEvent>>,
     mixer: TimelineAudio,
+    /// The file's sound format; `None` writes no sound.
+    audio_format: Option<AudioFormat>,
     audio: Vec<f32>,
     buffers: usize,
     first: i64,
@@ -407,25 +433,27 @@ impl Emitter<'_> {
             return Err(ExportError::Render("encode thread stopped".into()));
         }
 
-        // This frame's sound: exact sample positions from rational frame times.
-        let t = Instant::now();
-        let format = AudioFormat::STEREO_48K;
-        let sr = format.sample_rate;
-        let (s0, s1) = (sample_at(rate, sr, i), sample_at(rate, sr, i + 1));
-        let start =
-            rate.time_of_frame(self.first) + Time::from_seconds(Rational::new(s0, sr as i64));
-        let len = Time::from_seconds(Rational::new(s1 - s0, sr as i64));
-        self.mixer.render(
-            seq,
-            self.ctx.resolver.as_ref(),
-            format,
-            start,
-            len,
-            &mut self.audio,
-        );
-        times.audio += t.elapsed();
-        if self.enc.tx.send(Msg::Audio(self.audio.clone())).is_err() {
-            return Err(ExportError::Render("encode thread stopped".into()));
+        // This frame's sound, in the file's audio format: exact sample positions from
+        // rational frame times.
+        if let Some(format) = self.audio_format {
+            let t = Instant::now();
+            let sr = format.sample_rate;
+            let (s0, s1) = (sample_at(rate, sr, i), sample_at(rate, sr, i + 1));
+            let start =
+                rate.time_of_frame(self.first) + Time::from_seconds(Rational::new(s0, sr as i64));
+            let len = Time::from_seconds(Rational::new(s1 - s0, sr as i64));
+            self.mixer.render(
+                seq,
+                self.ctx.resolver.as_ref(),
+                format,
+                start,
+                len,
+                &mut self.audio,
+            );
+            times.audio += t.elapsed();
+            if self.enc.tx.send(Msg::Audio(self.audio.clone())).is_err() {
+                return Err(ExportError::Render("encode thread stopped".into()));
+            }
         }
 
         let done = i as u64 + 1;
@@ -548,6 +576,7 @@ fn render_all(
         enc,
         events,
         mixer: TimelineAudio::new(ctx.providers.clone(), true),
+        audio_format: job.preset.writer_spec(rate).audio.map(|a| a.format),
         audio: Vec::new(),
         buffers: 0,
         first,
@@ -684,5 +713,37 @@ impl ExportHandle {
         self.thread
             .join()
             .unwrap_or_else(|_| Err(ExportError::Render("export thread panicked".into())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_file_sits_next_to_the_output() {
+        let out = Path::new("exports").join("film.mp4");
+        assert_eq!(
+            temp_path(&out),
+            Path::new("exports").join("film.framecut-partial.mp4")
+        );
+        // No trailing dot without an extension (Windows would drop it).
+        assert_eq!(
+            temp_path(Path::new("film")),
+            Path::new("film.framecut-partial")
+        );
+    }
+
+    #[test]
+    fn same_file_sees_through_spelling() {
+        let dir = std::env::temp_dir().join(format!("framecut-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("a.mov");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(same_file(&file, &dir.join("sub").join("..").join("a.mov")));
+        assert!(!same_file(&file, &dir.join("b.mov")));
+        // A file that doesn't exist yet matches only by name.
+        assert!(same_file(&dir.join("new.mp4"), &dir.join("new.mp4")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

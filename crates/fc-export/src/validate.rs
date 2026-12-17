@@ -65,6 +65,13 @@ pub(crate) fn validate(
             video.width, video.height, v.width, v.height
         ));
     }
+    // Pictures are rendered upright; a rotation tag would turn them again in players.
+    if video.rotation != 0 {
+        problems.push(format!("tagged to rotate by {}°", video.rotation));
+    }
+    if video.sample_aspect_ratio.is_some_and(|(n, d)| n != d) {
+        problems.push(format!("non-square pixels {:?}", video.sample_aspect_ratio));
+    }
     if video.pixel.bit_depth != v.bit_depth {
         problems.push(format!(
             "{}-bit instead of {}-bit",
