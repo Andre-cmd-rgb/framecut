@@ -11,7 +11,7 @@ use fc_core::{FrameRate, MediaId, Time, TrackId};
 use fc_export::d3d11::D3d11FrameRenderer;
 use fc_export::{
     ExportContext, ExportError, ExportEvent, ExportHandle, ExportJob, FrameRenderer, Preset,
-    REC709_LIMITED, available_presets, temp_path,
+    REC709_LIMITED, available_presets, is_partial_of,
 };
 use fc_ffmpeg::FfmpegProvider;
 use fc_media::{
@@ -36,6 +36,13 @@ fn c075() -> Option<PathBuf> {
         eprintln!("skipping: {} missing", p.display());
         None
     }
+}
+
+/// No temporary file of an export to `out` is left next to it.
+fn no_partials(out: &Path) -> bool {
+    std::fs::read_dir(out.parent().unwrap())
+        .map(|d| d.flatten().all(|e| !is_partial_of(&e.path(), out)))
+        .unwrap_or(true)
 }
 
 fn out_dir() -> PathBuf {
@@ -341,7 +348,7 @@ fn exports_every_available_preset_from_the_original() {
             "audio {:?}",
             a.duration
         );
-        assert!(out.exists() && !temp_path(&out).exists());
+        assert!(out.exists() && no_partials(&out));
 
         // The middle frame decodes and matches the renderer's picture of the same frame.
         let t = frames(36);
@@ -435,7 +442,7 @@ fn a_missing_encoder_fails_clearly_and_affects_only_its_preset() {
         assert!(msg.contains(&format!("{name}: excluded")), "{msg}");
     }
     assert!(
-        !out.exists() && !temp_path(&out).exists(),
+        !out.exists() && no_partials(&out),
         "nothing written, no other format"
     );
 }
@@ -469,7 +476,7 @@ fn cancelling_leaves_no_file() {
     }
     assert!(matches!(last, Some(ExportEvent::Cancelled)), "{last:?}");
     assert!(matches!(handle.wait(), Err(ExportError::Cancelled)));
-    assert!(!out.exists() && !temp_path(&out).exists());
+    assert!(!out.exists() && no_partials(&out));
 }
 
 #[test]
@@ -548,7 +555,7 @@ fn gaps_are_black_and_offline_media_stops_the_export() {
         matches!(err, ExportError::MediaOffline(m) if m == fx.media),
         "{err}"
     );
-    assert!(!out.exists() && !temp_path(&out).exists());
+    assert!(!out.exists() && no_partials(&out));
 }
 
 #[test]
@@ -616,19 +623,8 @@ fn never_writes_over_a_source() {
             fc_export::export(&job, &ctx, &mut NoRenderer, None, &Default::default()).unwrap_err();
         assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
     }
-    // Onto the name the export would use for its temporary file.
-    let mut job = ExportJob::whole(seq.clone(), Preset::MasterProRes422Hq, dir.join("x.mov"));
-    job.overwrite = true;
-    std::fs::rename(&source, temp_path(&job.output)).unwrap();
-    let mut resolver = ProbeResolver::new(providers(), ProfileRegistry::with_builtins());
-    resolver.insert(media, temp_path(&job.output));
-    let ctx = ExportContext {
-        resolver: Arc::new(resolver),
-        ..ctx
-    };
-    let err =
-        fc_export::export(&job, &ctx, &mut NoRenderer, None, &Default::default()).unwrap_err();
-    assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
-    assert_eq!(std::fs::read(temp_path(&job.output)).unwrap(), before);
-    let _ = std::fs::remove_file(temp_path(&job.output));
+    // (Temporary files are always new files, so they can't be a source; `tests/publish.rs`
+    // covers them.)
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+    let _ = std::fs::remove_file(&source);
 }

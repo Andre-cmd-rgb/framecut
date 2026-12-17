@@ -8,6 +8,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,7 +20,9 @@ use fc_media::{
 };
 use fc_playback::TimelineAudio;
 use fc_playback::grade::{GradeParams, LutCache};
+use fc_power::PreviewCeiling;
 use fc_render::{OutputEncoding, RenderLook};
+use fc_timeline::{NO_MEDIA, Sequence};
 
 use crate::cursor::Sources;
 use crate::job::sample_at;
@@ -93,20 +96,108 @@ pub struct ExportReport {
     pub validation: Validation,
 }
 
-/// The temporary file an export writes before validation, next to the output so the final
-/// rename never crosses volumes.
-pub fn temp_path(output: &Path) -> PathBuf {
+/// What every temporary export file has in its name, between the output's stem and its
+/// extension, followed by a token unique to the job.
+pub const PARTIAL_MARKER: &str = ".framecut-partial-";
+
+/// A temporary file name for `output` with `token`, next to it so publishing never crosses
+/// volumes.
+fn temp_candidate(output: &Path, token: &str) -> PathBuf {
     let mut name = output
         .file_stem()
         .map(std::ffi::OsString::from)
         .unwrap_or_else(|| "export".into());
-    name.push(".framecut-partial");
+    name.push(PARTIAL_MARKER);
+    name.push(token);
     // No trailing dot without an extension: Windows drops it, so the name would change.
     if let Some(ext) = output.extension() {
         name.push(".");
         name.push(ext);
     }
     output.with_file_name(name)
+}
+
+/// Whether `path` is a temporary file of an export to `output`, finished or not.
+pub fn is_partial_of(path: &Path, output: &Path) -> bool {
+    let (Some(name), Some(stem)) = (
+        path.file_name().and_then(|n| n.to_str()),
+        output.file_stem().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    path.parent() == output.parent()
+        && name
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with(PARTIAL_MARKER))
+}
+
+/// Creates a new, empty temporary file for `output` with the first of `tokens` whose name is
+/// free. Creation is exclusive, so the file can't be anyone else's: an existing file with
+/// that name, or another export's temporary file, is skipped and never touched.
+fn reserve_temp_with(
+    output: &Path,
+    tokens: impl IntoIterator<Item = String>,
+) -> Result<PathBuf, ExportError> {
+    let mut last = None;
+    for token in tokens {
+        let path = temp_candidate(output, &token);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(path),
+            Err(source) => return Err(ExportError::Io { path, source }),
+        }
+    }
+    Err(ExportError::Io {
+        path: last.unwrap_or_else(|| output.to_path_buf()),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free name for the temporary file",
+        ),
+    })
+}
+
+/// Reserves a temporary file for `output`, named after this process and a per-process
+/// counter.
+fn reserve_temp(output: &Path) -> Result<PathBuf, ExportError> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    reserve_temp_with(
+        output,
+        (0..64).map(|_| format!("{pid:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))),
+    )
+}
+
+/// Moves the finished temporary file to `output`. Without `overwrite` an existing file at
+/// `output` is never replaced, even one that appeared while the export ran: the file is
+/// linked to its new name, which fails atomically when the name is taken. File systems
+/// without hard links fall back to checking first, then renaming.
+///
+/// Returns whether the temporary name still exists (as a second name of the published
+/// file), for the caller to remove.
+fn publish(temp: &Path, output: &Path, overwrite: bool) -> Result<bool, ExportError> {
+    let io = |source| ExportError::Io {
+        path: output.to_path_buf(),
+        source,
+    };
+    if overwrite {
+        return std::fs::rename(temp, output).map(|()| false).map_err(io);
+    }
+    match std::fs::hard_link(temp, output) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(ExportError::OutputExists(output.to_path_buf()))
+        }
+        Err(_) => {
+            if std::fs::symlink_metadata(output).is_ok() {
+                return Err(ExportError::OutputExists(output.to_path_buf()));
+            }
+            std::fs::rename(temp, output).map(|()| false).map_err(io)
+        }
+    }
 }
 
 /// Whether two paths name the same file. Both are made absolute; when both exist they are
@@ -122,7 +213,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Deletes the temporary file unless the export published it.
+/// Deletes the temporary file this job created, unless it was published under the output's
+/// name.
 struct TempFile(Option<PathBuf>);
 
 impl Drop for TempFile {
@@ -201,8 +293,34 @@ fn fill_black(buf: &mut Vec<u16>, w: u32, h: u32) {
     buf.extend(std::iter::repeat_n([0u16, 0, 0, 65535], (w * h) as usize).flatten());
 }
 
-/// Checks the job before any file is created: frames to export, every original online, the
-/// output path free and not a source.
+/// Files of every clip in `seq`, inside the export range or not: each media's original and
+/// its preview sources (camera or generated proxies). An export must never replace one.
+fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
+    let media: HashSet<MediaId> = seq
+        .tracks()
+        .flat_map(|t| t.clips())
+        .map(|c| c.media)
+        .filter(|&m| m != NO_MEDIA)
+        .collect();
+    let mut files = Vec::new();
+    for m in media {
+        let sources = [
+            ctx.resolver.original(m),
+            ctx.resolver.preview(m, PreviewCeiling::ProxyAtViewerSize),
+            ctx.resolver
+                .preview(m, PreviewCeiling::OriginalsAtViewerSize),
+        ];
+        for src in sources.into_iter().flatten() {
+            if !files.contains(&src.path) {
+                files.push(src.path);
+            }
+        }
+    }
+    files
+}
+
+/// Checks the job before any file is created: frames to export, every original in the range
+/// online, the output path free (unless overwriting) and not a file the sequence uses.
 fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportError> {
     let (first, count) = job.frames();
     if count == 0 {
@@ -225,9 +343,6 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
             media.push(part.media);
         }
     }
-    // The export writes (and first deletes) the temporary file, then replaces the output:
-    // neither may be a file the edit reads.
-    let temp = temp_path(&job.output);
     for m in media {
         let src = ctx
             .resolver
@@ -236,11 +351,12 @@ fn preflight(job: &ExportJob, ctx: &ExportContext) -> Result<(i64, u64), ExportE
         if !src.path.exists() {
             return Err(ExportError::MediaOffline(m));
         }
-        if same_file(&src.path, &job.output) {
+    }
+    // Publishing replaces the output when overwriting is allowed: it may not be an original
+    // or a proxy of any clip in the sequence. (The temporary file is always a new file.)
+    for file in sequence_files(seq, ctx) {
+        if same_file(&file, &job.output) {
             return Err(ExportError::WouldOverwriteSource(job.output.clone()));
-        }
-        if same_file(&src.path, &temp) {
-            return Err(ExportError::WouldOverwriteSource(temp));
         }
     }
     if job.output.is_dir() {
@@ -281,14 +397,13 @@ pub fn export(
         });
     }
 
-    let temp = temp_path(&job.output);
-    let _ = std::fs::remove_file(&temp);
     if let Some(dir) = job.output.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|source| ExportError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
     }
+    let temp = reserve_temp(&job.output)?;
     let mut guard = TempFile(Some(temp.clone()));
     let writer = ctx.providers.create_writer(&temp, &spec, &prefs)?;
     let info = writer.info().clone();
@@ -346,16 +461,15 @@ pub fn export(
     let validation =
         validate(&temp, &ctx.providers, &spec, count).map_err(ExportError::Validation)?;
     times.validate = t.elapsed();
-    // Something may have appeared at the output while the export ran; renaming replaces it
-    // silently, so look again.
-    if !job.overwrite && job.output.exists() {
-        return Err(ExportError::OutputExists(job.output.clone()));
+    // A cancel during validation still wins: nothing is published.
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
     }
-    std::fs::rename(&temp, &job.output).map_err(|source| ExportError::Io {
-        path: job.output.clone(),
-        source,
-    })?;
-    guard.0 = None;
+    if !publish(&temp, &job.output, job.overwrite)? {
+        guard.0 = None;
+    }
+    // Otherwise the guard removes the temporary name; the file stays under the output's.
+    drop(guard);
 
     let wall = started.elapsed();
     let duration = rate.time_of_frame(count as i64);
@@ -720,18 +834,87 @@ impl ExportHandle {
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "framecut-run-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn temp_file_sits_next_to_the_output() {
         let out = Path::new("exports").join("film.mp4");
+        let temp = temp_candidate(&out, "1f-0");
         assert_eq!(
-            temp_path(&out),
-            Path::new("exports").join("film.framecut-partial.mp4")
+            temp,
+            Path::new("exports").join("film.framecut-partial-1f-0.mp4")
         );
+        assert!(is_partial_of(&temp, &out));
+        assert!(!is_partial_of(&out, &out));
+        assert!(!is_partial_of(
+            &Path::new("elsewhere").join("film.framecut-partial-1f-0.mp4"),
+            &out
+        ));
         // No trailing dot without an extension (Windows would drop it).
         assert_eq!(
-            temp_path(Path::new("film")),
-            Path::new("film.framecut-partial")
+            temp_candidate(Path::new("film"), "2"),
+            Path::new("film.framecut-partial-2")
         );
+    }
+
+    #[test]
+    fn reserving_never_touches_an_existing_file() {
+        let dir = scratch("reserve");
+        let out = dir.join("film.mp4");
+        // Someone's file sits at the first name, and the old fixed temporary name is taken.
+        let taken = temp_candidate(&out, "a");
+        std::fs::write(&taken, b"keep me").unwrap();
+        let old = dir.join("film.framecut-partial.mp4");
+        std::fs::write(&old, b"keep me too").unwrap();
+        let temp = reserve_temp_with(&out, ["a".to_string(), "b".to_string()]).unwrap();
+        assert_eq!(temp, temp_candidate(&out, "b"));
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(&old).unwrap(), b"keep me too");
+        // Every name taken: an error, still nothing touched.
+        assert!(reserve_temp_with(&out, ["a".to_string(), "b".to_string()]).is_err());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+        // The real names differ per call.
+        let (x, y) = (reserve_temp(&out).unwrap(), reserve_temp(&out).unwrap());
+        assert_ne!(x, y);
+        assert!(is_partial_of(&x, &out) && is_partial_of(&y, &out));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn publishing_replaces_only_when_asked() {
+        let dir = scratch("publish");
+        let out = dir.join("film.mp4");
+        std::fs::write(&out, b"old").unwrap();
+        let temp = reserve_temp(&out).unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        let err = publish(&temp, &out, false).unwrap_err();
+        assert!(matches!(err, ExportError::OutputExists(_)), "{err}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
+
+        assert!(!publish(&temp, &out, true).unwrap(), "moved");
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        assert!(!temp.exists());
+
+        // A free name: linked, and the caller removes the temporary name.
+        let free = dir.join("free.mp4");
+        let temp = reserve_temp(&free).unwrap();
+        std::fs::write(&temp, b"fresh").unwrap();
+        if publish(&temp, &free, false).unwrap() {
+            std::fs::remove_file(&temp).unwrap();
+        }
+        assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
+        assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub use job::{CancelToken, ExportContext, ExportJob, export_threads, suggests_qu
 pub use preset::{Preset, PresetStatus, REC709_LIMITED, available_presets};
 pub use render::FrameRenderer;
 pub use run::{
-    ExportEvent, ExportHandle, ExportProgress, ExportReport, StageTimes, export, temp_path,
+    ExportEvent, ExportHandle, ExportProgress, ExportReport, PARTIAL_MARKER, StageTimes, export,
+    is_partial_of,
 };
 pub use validate::{AudioCheck, Validation};
