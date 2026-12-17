@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use fc_power::Pressure;
+
+use crate::windows_map::{Signal, initial_pressure, pressure_after, waits_for};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
     CreateMemoryResourceNotification, HighMemoryResourceNotification,
@@ -54,37 +56,6 @@ impl Drop for Owned {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Signal {
-    Low,
-    High,
-}
-
-fn initial(low: bool, high: bool) -> Pressure {
-    if low {
-        Pressure::Severe
-    } else if high {
-        Pressure::None
-    } else {
-        Pressure::Moderate
-    }
-}
-
-fn waits_for(state: Pressure) -> &'static [Signal] {
-    match state {
-        Pressure::None => &[Signal::Low],
-        Pressure::Moderate => &[Signal::Low, Signal::High],
-        Pressure::Severe => &[Signal::High],
-    }
-}
-
-fn after(signal: Signal) -> Pressure {
-    match signal {
-        Signal::Low => Pressure::Severe,
-        Signal::High => Pressure::None,
-    }
-}
-
 /// The watching thread. Stops when dropped.
 pub struct MemoryWatch {
     stop: Arc<Owned>,
@@ -99,8 +70,8 @@ impl std::fmt::Debug for MemoryWatch {
 
 impl MemoryWatch {
     /// Reports the current pressure through `changed` right away, on this thread, then each
-    /// change from the watching thread. `None` if the OS objects or the thread are
-    /// unavailable; nothing is reported then.
+    /// change from the watching thread. `None` if the OS objects are unavailable (nothing is
+    /// reported then) or the thread can't start (the first report stays).
     pub fn start(changed: impl Fn(Pressure) + Send + 'static) -> Option<MemoryWatch> {
         // SAFETY: plain object creation; ownership passes to `Owned`.
         let (low, high, stop) = unsafe {
@@ -114,7 +85,9 @@ impl MemoryWatch {
                 Owned::new(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()))?,
             )
         };
-        let state = initial(low.signaled()?, high.signaled()?);
+        // Two queries, not one snapshot: if memory moves between them, the first wait sees
+        // the object that moved already signaled and corrects the state at once.
+        let state = initial_pressure(low.signaled()?, high.signaled()?);
         changed(state);
         let stop = Arc::new(stop);
         let thread_stop = Arc::clone(&stop);
@@ -150,7 +123,7 @@ fn run(stop: &Owned, low: &Owned, high: &Owned, mut state: Pressure, changed: im
             eprintln!("framecut: memory pressure wait failed ({woke}); no longer watching");
             return;
         };
-        let next = after(signal);
+        let next = pressure_after(signal);
         if next != state {
             state = next;
             changed(state);
@@ -175,19 +148,6 @@ impl Drop for MemoryWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn maps_conditions_with_hysteresis() {
-        assert_eq!(initial(true, false), Pressure::Severe);
-        assert_eq!(initial(false, true), Pressure::None);
-        assert_eq!(initial(false, false), Pressure::Moderate);
-        // Each state waits only for the condition that would change it, never for the one
-        // that put it there (that would spin while it stays signaled).
-        for signal in [Signal::Low, Signal::High] {
-            assert!(!waits_for(after(signal)).contains(&signal), "{signal:?}");
-        }
-        assert_eq!(waits_for(Pressure::Moderate), [Signal::Low, Signal::High]);
-    }
 
     #[test]
     fn watches_this_machine_and_stops() {

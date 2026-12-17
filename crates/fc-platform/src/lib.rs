@@ -11,8 +11,9 @@
 //! | macOS | IOKit power sources on a run-loop thread; low power mode | Thermal: the OS thermal pressure level | `sysctl hw.physicalcpu` | Battery (`AppleSmartBattery`) |
 //!
 //! Every adapter waits for the OS to report a change; none polls. The Linux and macOS
-//! adapters are compile-checked from Windows; their parsing and mapping run in the tests on
-//! every platform.
+//! adapters are compile-checked from Windows. Each platform's parsing and mapping
+//! (`windows_map`, `linux_sysfs`, `macos_map`) is plain code whose tests run on every
+//! platform.
 //!
 //! Elsewhere, or when an adapter fails to start, the monitor is [`fc_power::FixedMonitor`],
 //! which reports a plugged-in machine. That is safe: the plugged-in profile is efficient too.
@@ -29,6 +30,9 @@ mod linux_sysfs;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos_map;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_map;
 
 #[cfg(target_os = "linux")]
 mod linux;

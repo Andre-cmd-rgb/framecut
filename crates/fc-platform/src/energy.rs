@@ -88,7 +88,7 @@ pub struct EnergyReading {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnergyUse {
     pub seconds: f64,
-    /// Joules per channel, `None` where either reading failed.
+    /// Joules per channel, `None` where either reading failed or the counter was reset.
     pub joules: Vec<Option<f64>>,
 }
 
@@ -107,8 +107,9 @@ pub(crate) trait EnergySource: Send + Sync {
     fn read(&self, out: &mut Vec<Option<f64>>);
 }
 
-/// Reads every energy counter the platform exposes. Opening finds the channels once; reads
-/// are cheap (one call per device). See the module docs for what each platform offers.
+/// Reads every energy counter the platform exposes. Opening finds the channels once; a read
+/// is one call per device, plus finding and querying the batteries again, so sample every
+/// few seconds, not per frame. See the module docs for what each platform offers.
 pub struct EnergyMeter {
     channels: Vec<EnergyChannel>,
     sources: Vec<Box<dyn EnergySource>>,
@@ -150,6 +151,7 @@ impl EnergyMeter {
     }
 
     /// Energy used per channel from `from` to `to`, correcting one wrap of wrapping counters.
+    /// `None` for a channel that failed to read or whose counter was reset in between.
     pub fn used(&self, from: &EnergyReading, to: &EnergyReading) -> EnergyUse {
         energy_used(&self.channels, from, to)
     }
@@ -184,18 +186,25 @@ pub(crate) fn energy_used(
     let joules = channels
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let (a, b) = ((*from.joules.get(i)?)?, (*to.joules.get(i)?)?);
-            Some(match c.wraps_at_joules {
-                Some(range) if b < a => b + range - a,
-                _ => b - a,
-            })
-        })
+        .map(|(i, c)| counted(c, (*from.joules.get(i)?)?, (*to.joules.get(i)?)?))
         .collect();
     EnergyUse {
         seconds: to.at.saturating_duration_since(from.at).as_secs_f64(),
         joules,
     }
+}
+
+/// What channel `c` counted from `a` to `b`. Counters only grow, except the battery's (it
+/// charges) and wrapping ones, which went around once when they went down. Any other counter
+/// that went down was reset (a driver reload, a resume that cleared it), so the energy is
+/// unknown. A wrapping counter that was reset can't be told from one that wrapped; it is
+/// counted as a wrap.
+fn counted(c: &EnergyChannel, a: f64, b: f64) -> Option<f64> {
+    if b >= a || c.rail == Rail::Battery {
+        return Some(b - a);
+    }
+    let wrapped = b + c.wraps_at_joules? - a;
+    (wrapped >= 0.0).then_some(wrapped)
 }
 
 /// The battery as an energy channel: the negated remaining capacity, so differences are the
@@ -292,6 +301,40 @@ mod tests {
         assert_eq!(used.watts(0), Some(10.0));
         assert_eq!(used.watts(2), None);
         assert_eq!(used.watts(9), None);
+        // Readings taken in the wrong order have no duration.
+        assert_eq!(energy_used(&channels, &to, &from).seconds, 0.0);
+    }
+
+    #[test]
+    fn counters_that_go_down() {
+        let at = Instant::now();
+        let used = |c: EnergyChannel, a: f64, b: f64| {
+            let r = |j| EnergyReading {
+                at,
+                joules: vec![Some(j)],
+            };
+            energy_used(&[c], &r(a), &r(b)).joules[0]
+        };
+        // Powercap wraps at max_energy_range_uj, about 262143 J on Intel (a value exact in
+        // binary here so the sums compare exactly).
+        let range = 262_143.25;
+        let rapl = || channel("package-0", Some(range));
+        assert_eq!(used(rapl(), range - 1.0, 2.0), Some(3.0));
+        assert_eq!(used(rapl(), range, 0.0), Some(0.0));
+        assert_eq!(used(rapl(), 7.0, 7.0), Some(0.0));
+        // A value past the range can't have wrapped.
+        assert_eq!(used(rapl(), range + 10.0, 1.0), None);
+        // A counter that doesn't wrap and went down was reset: unknown, not negative.
+        assert_eq!(
+            used(channel("RAPL_Package0_PKG", None), 330_000.0, 12.0),
+            None
+        );
+        // The battery's negated capacity goes down while it charges.
+        let battery = EnergyChannel {
+            rail: Rail::Battery,
+            ..channel("battery", None)
+        };
+        assert_eq!(used(battery, -180_000.0, -183_600.0), Some(-3600.0));
     }
 
     #[test]

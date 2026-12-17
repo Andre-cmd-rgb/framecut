@@ -11,6 +11,7 @@ fn main() {
     let seconds: f64 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
+        .filter(|s: &f64| s.is_finite() && *s > 0.0)
         .unwrap_or(5.0);
     let meter = fc_platform::energy_meter();
     if meter.is_empty() {
