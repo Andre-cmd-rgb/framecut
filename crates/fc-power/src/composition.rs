@@ -60,8 +60,7 @@ impl CompositionLimits {
     pub const UNDER_PRESSURE: CompositionLimits = CompositionLimits {
         max_sessions: 2,
         max_extra_surfaces: 32,
-        min_queue_frames: 3,
-        submissions_in_flight: 2,
+        ..CompositionLimits::STARTING
     };
 
     /// Surfaces one run holds beyond its decoder's own pool with a decoded queue of `queue`
@@ -76,19 +75,21 @@ impl CompositionLimits {
 
     /// The decoded queue each of `runs` runs live at the same time may have, `wanted` frames
     /// when it fits (`ceil(ahead × rate)`), raised to [`min_queue_frames`](Self::min_queue_frames).
-    /// Size it against the peak overlap before opening, with idle sessions already evicted.
-    /// `None` is overload: more runs than sessions, or not even the minimum queue fits.
+    /// Size it against the peak overlap before opening, with idle sessions already evicted;
+    /// zero runs size it as one. `None` is overload: more runs than sessions, or not even the
+    /// minimum queue fits. Every answer fits: `runs × held_per_run(depth)` stays within
+    /// [`max_extra_surfaces`](Self::max_extra_surfaces).
     pub fn queue_depth(&self, runs: u16, wanted: u16) -> Option<u16> {
         let wanted = wanted.max(self.min_queue_frames);
-        if runs == 0 {
-            return Some(wanted);
-        }
+        let runs = runs.max(1);
         if runs > self.max_sessions {
             return None;
         }
         let per_run = self.max_extra_surfaces / runs;
-        let overhead = self.held_per_run(0);
-        let fits = per_run.checked_sub(overhead)?;
+        // In u32: held_per_run saturates, which would let an absurd F pass as fitting.
+        let overhead = u32::from(CURSOR_PAIR_AND_RETAINED) + u32::from(self.submissions_in_flight);
+        let fits = u32::from(per_run).checked_sub(overhead)?;
+        let fits = u16::try_from(fits).unwrap_or(u16::MAX);
         (fits >= self.min_queue_frames).then_some(wanted.min(fits))
     }
 
@@ -292,5 +293,80 @@ mod tests {
             ..normal
         };
         assert_eq!(tight.queue_depth(1, 18), None);
+        // Zero runs size a queue as one would, so the answer always fits.
+        for wanted in [0, 18, 43, 44, 1000] {
+            assert_eq!(normal.queue_depth(0, wanted), normal.queue_depth(1, wanted));
+        }
+        assert_eq!(normal.queue_depth(0, 1000), Some(43));
+    }
+
+    #[test]
+    fn held_per_run_is_the_designs_formula() {
+        // frames_held = Q + 2 (cursor pair) + 1 (retained) + F (submissions in flight).
+        for f in [0, 1, 2, 7, u16::MAX] {
+            let limits = CompositionLimits {
+                submissions_in_flight: f,
+                ..CompositionLimits::STARTING
+            };
+            for q in [0, 1, 3, 18, 36, 1000, u16::MAX - 3, u16::MAX] {
+                let expected = (u32::from(q) + 2 + 1 + u32::from(f)).min(u32::from(u16::MAX));
+                assert_eq!(u32::from(limits.held_per_run(q)), expected, "Q {q} F {f}");
+            }
+        }
+    }
+
+    #[test]
+    fn queue_depth_never_panics_never_goes_below_the_floor_and_always_fits() {
+        const NUMBERS: [u16; 7] = [0, 1, 2, 3, 7, 48, u16::MAX];
+        for max_sessions in NUMBERS {
+            for max_extra_surfaces in [0, 1, 7, 8, 32, 48, 1000, u16::MAX] {
+                for min_queue_frames in NUMBERS {
+                    for submissions_in_flight in NUMBERS {
+                        let limits = CompositionLimits {
+                            max_sessions,
+                            max_extra_surfaces,
+                            min_queue_frames,
+                            submissions_in_flight,
+                        };
+                        for runs in [0, 1, 2, 3, 4, 5, 1000, u16::MAX] {
+                            for wanted in [0, 1, 3, 18, 36, 1000, u16::MAX] {
+                                let depth = limits.queue_depth(runs, wanted);
+                                let runs = u32::from(runs.max(1));
+                                let overhead = 2 + 1 + u32::from(submissions_in_flight);
+                                let per_run = u32::from(max_extra_surfaces) / runs;
+                                let floor = u32::from(min_queue_frames);
+                                let ctx = || format!("{limits:?} runs {runs} wanted {wanted}");
+                                match depth {
+                                    Some(q) => {
+                                        let q = u32::from(q);
+                                        assert!(runs <= u32::from(max_sessions), "{}", ctx());
+                                        assert!(q >= floor, "{}", ctx());
+                                        assert!(
+                                            runs * (q + overhead) <= u32::from(max_extra_surfaces),
+                                            "{}",
+                                            ctx()
+                                        );
+                                        // Cut only as far as needed.
+                                        let fits = per_run - overhead;
+                                        assert_eq!(
+                                            q,
+                                            u32::from(wanted).max(floor).min(fits),
+                                            "{}",
+                                            ctx()
+                                        );
+                                    }
+                                    None => assert!(
+                                        runs > u32::from(max_sessions)
+                                            || per_run < overhead + floor,
+                                        "{}",
+                                        ctx()
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
