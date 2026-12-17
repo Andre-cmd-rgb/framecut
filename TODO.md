@@ -102,7 +102,9 @@ _Last updated: 2026-12-17._
 - [x] Folder import, clips appear as probed, probe cache, recording days
 - [x] Verified camera-proxy pairing; thumbnails; relinking
 - [x] Audio waveform summaries with a power-aware background service
-- [ ] 🔍 Near-free proxy verification by packet timestamps, eager in every profile (9.2 ms vs 1.5 s per clip); fast f32+LUT thumbnails with decoder reuse (30 visible: 781 → 424 ms); per-folder probe-cache bundles. 600-clip cold import 614 s → 22 s, 26× less CPU (Gemini 4 Neon, in review)
+- [x] Near-free proxy verification by packet timestamps, eager in every profile; fast f32+LUT thumbnails (within 1/255 over 4.9 M pixels) with decoder reuse; per-folder probe-cache bundles. Reviewed: bundle and store fixes, old caches migrate, thumbnail cache v2 (old milky thumbnails re-render), decoder reuse only between same-color streams. 600-clip import: 7–11 s cold, 59–84 ms warm
+- [ ] Decide: on battery, eager verification reads the first and last GOP of both files (~80 MB for 9 clips, ~5 GB for 600). Read times from the MOV sample tables in fc-ffmpeg (no media reads), or verify on open when on battery
+- [ ] `switch_source` can carry the previous clip's container colors to an untagged H.264 stream: fix in fc-ffmpeg (fc-playback reuses decoders at cuts)
 - [ ] ⏳ Probe without `avformat_find_stream_info` when headers suffice (~90% of cold import; 600 clips 22 s → ~3 s projected), identical results proven per file (Gemini 4 Neon)
 - [ ] Faster thumbnail decode: reduced-resolution or keyframe hint in `DecodePreferences`, or hardware decode for thumbnails when playback is idle (36 ms of 41 ms per thumbnail is decode)
 - [ ] Proxy generation for footage without camera proxies (plugged in: background; battery: on request)
