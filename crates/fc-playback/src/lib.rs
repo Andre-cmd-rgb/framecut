@@ -21,6 +21,8 @@ mod cursor;
 mod engine;
 pub mod grade;
 pub mod resolve;
+#[cfg(test)]
+mod test_support;
 pub mod trace;
 
 pub use clock::{Clock, MonotonicClock};
