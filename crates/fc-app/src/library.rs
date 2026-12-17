@@ -51,9 +51,9 @@ pub enum LibraryEvent {
 }
 
 /// Pending thumbnails, shared with the media browser's slots so a slot that scrolls into view
-/// can move its request to the front.
+/// can move its request to the front. Each ticket remembers whether it was moved already.
 #[derive(Clone, Default)]
-pub struct ThumbnailQueue(Rc<RefCell<HashMap<MediaId, ThumbnailTicket>>>);
+pub struct ThumbnailQueue(Rc<RefCell<HashMap<MediaId, (ThumbnailTicket, bool)>>>);
 
 impl std::fmt::Debug for ThumbnailQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,9 +65,13 @@ impl std::fmt::Debug for ThumbnailQueue {
 
 impl ThumbnailQueue {
     /// The slot for `media` is on screen: render its thumbnail first, in any power profile.
+    /// Called on every redraw of the slot; only the first call reaches the thumbnailer.
     pub fn on_screen(&self, media: MediaId) {
-        if let Some(t) = self.0.borrow().get(&media) {
+        if let Some((t, promoted)) = self.0.borrow_mut().get_mut(&media)
+            && !*promoted
+        {
             t.set_priority(ThumbnailPriority::Visible);
+            *promoted = true;
         }
     }
 
@@ -76,7 +80,7 @@ impl ThumbnailQueue {
     }
 
     fn insert(&self, media: MediaId, ticket: ThumbnailTicket) {
-        if let Some(old) = self.0.borrow_mut().insert(media, ticket) {
+        if let Some((old, _)) = self.0.borrow_mut().insert(media, (ticket, false)) {
             old.cancel();
         }
     }
@@ -86,7 +90,7 @@ impl ThumbnailQueue {
     }
 
     fn cancel_all(&self) {
-        for (_, t) in self.0.borrow_mut().drain() {
+        for (_, (t, _)) in self.0.borrow_mut().drain() {
             t.cancel();
         }
     }

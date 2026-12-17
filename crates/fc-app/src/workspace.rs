@@ -866,6 +866,8 @@ impl Workspace {
     fn apply_library_events(&mut self, events: Vec<LibraryEvent>, cx: &mut Context<Self>) {
         let mut changed: HashSet<MediaId> = HashSet::new();
         let mut project_changed = false;
+        // A thumbnail arrived; other reports (stale imports, failures) change nothing shown.
+        let mut redraw = false;
         for event in events {
             match event {
                 LibraryEvent::Import { generation, .. } if !self.library.is_current(generation) => {
@@ -898,6 +900,7 @@ impl Workspace {
                     if asked && let Some(item) = self.media.iter_mut().find(|m| m.id == media) {
                         item.thumbnail = Some(library::thumbnail(&thumbnail));
                         self.thumbnails.remove(&media);
+                        redraw = true;
                     }
                 }
                 LibraryEvent::Thumbnail(ThumbnailEvent::Failed { media, error, .. }) => {
@@ -907,7 +910,9 @@ impl Workspace {
             }
         }
         if changed.is_empty() {
-            cx.notify();
+            if redraw {
+                cx.notify();
+            }
             return;
         }
         for &id in &changed {
