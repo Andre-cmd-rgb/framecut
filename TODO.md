@@ -92,7 +92,9 @@ _Last updated: 2026-12-17._
 - [x] Folder import, clips appear as probed, probe cache, recording days
 - [x] Verified camera-proxy pairing; thumbnails; relinking
 - [x] Audio waveform summaries with a power-aware background service
-- [ ] ⏳ Near-free proxy verification (eager at import in every profile, so preview never falls back to software-decoding 4K originals) and cheaper thumbnails for ~600-clip folders (Gemini 4 Neon)
+- [ ] 🔍 Near-free proxy verification by packet timestamps, eager in every profile (9.2 ms vs 1.5 s per clip); fast f32+LUT thumbnails with decoder reuse (30 visible: 781 → 424 ms); per-folder probe-cache bundles. 600-clip cold import 614 s → 22 s, 26× less CPU (Gemini 4 Neon, in review)
+- [ ] ⏳ Probe without `avformat_find_stream_info` when headers suffice (~90% of cold import; 600 clips 22 s → ~3 s projected), identical results proven per file (Gemini 4 Neon)
+- [ ] Faster thumbnail decode: reduced-resolution or keyframe hint in `DecodePreferences`, or hardware decode for thumbnails when playback is idle (36 ms of 41 ms per thumbnail is decode)
 - [ ] Proxy generation for footage without camera proxies (plugged in: background; battery: on request)
 - [ ] Prune old probe/thumbnail/waveform caches; normalize path case on Windows; import cancel handle
 
