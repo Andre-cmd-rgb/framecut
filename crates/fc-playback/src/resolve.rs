@@ -95,7 +95,12 @@ fn color_hints(desc: &SourceDescription) -> SourceHints {
 
 impl ProbeResolver {
     pub fn new(providers: ProviderRegistry, profiles: ProfileRegistry) -> ProbeResolver {
-        ProbeResolver { providers, profiles, paths: HashMap::new(), cache: Mutex::new(HashMap::new()) }
+        ProbeResolver {
+            providers,
+            profiles,
+            paths: HashMap::new(),
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn insert(&mut self, media: MediaId, original: impl Into<PathBuf>) {
@@ -106,7 +111,13 @@ impl ProbeResolver {
         self.providers.probe(path).ok()
     }
 
-    fn resolve(&self, path: &Path, desc: &SourceDescription, color_from: &SourceDescription, is_proxy: bool) -> Option<ResolvedSource> {
+    fn resolve(
+        &self,
+        path: &Path,
+        desc: &SourceDescription,
+        color_from: &SourceDescription,
+        is_proxy: bool,
+    ) -> Option<ResolvedSource> {
         let (stream, video) = desc.video()?;
         let hints = color_hints(color_from);
         let selection = self.profiles.select(&hints, None).ok()?;
@@ -140,35 +151,54 @@ impl ProbeResolver {
         p.exists().then_some(p)
     }
 
+    /// Whether `proxy` may stand in for `original`: the same number of frames (known on both
+    /// sides) at the same rate, the same orientation and the same displayed shape (pixel
+    /// aspect included: anamorphic proxies are fine).
+    fn is_proxy_of(original: &SourceDescription, proxy: &SourceDescription) -> bool {
+        let (Some((os, ov)), Some((ps, pv))) = (original.video(), proxy.video()) else {
+            return false;
+        };
+        let shape = |v: &fc_media::VideoStreamInfo| {
+            let (n, d) = v.sample_aspect_ratio.unwrap_or((1, 1));
+            v.width as f64 * n as f64 / d as f64 / v.height.max(1) as f64
+        };
+        let same_aspect = (shape(ov) - shape(pv)).abs() < 0.01 * shape(ov);
+        os.frame_count.is_some()
+            && os.frame_count == ps.frame_count
+            && ov.nominal_rate == pv.nominal_rate
+            && ov.rotation == pv.rotation
+            && same_aspect
+    }
+
+    /// Resolves once per media and kind. Failures are remembered too: an offline or
+    /// unreadable file is probed once, not on every frame that asks for it.
     fn lookup(&self, media: MediaId, want_proxy: bool) -> Option<ResolvedSource> {
         let key = (media, want_proxy);
-        if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return hit.clone();
         }
         let original = self.paths.get(&media)?;
-        let odesc = self.probe(original)?;
-        let resolved = if want_proxy {
-            Self::camera_proxy(original).and_then(|proxy| {
-                let pdesc = self.probe(&proxy)?;
-                let (os, ov) = odesc.video()?;
-                let (ps, pv) = pdesc.video()?;
-                // Same frames, same orientation and the same displayed shape (pixel aspect
-                // included: anamorphic proxies are fine), or not a proxy.
-                let shape = |v: &fc_media::VideoStreamInfo| {
-                    let (n, d) = v.sample_aspect_ratio.unwrap_or((1, 1));
-                    v.width as f64 * n as f64 / d as f64 / v.height as f64
-                };
-                let same_aspect = (shape(ov) - shape(pv)).abs() < 0.01 * shape(ov);
-                if os.frame_count != ps.frame_count || ov.rotation != pv.rotation || !same_aspect {
-                    return None;
-                }
-                self.resolve(&proxy, &pdesc, &odesc, true)
-            })
-        } else {
-            None
-        }
-        .or_else(|| self.resolve(original, &odesc, &odesc, false));
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, resolved.clone());
+        let resolved = self.probe(original).and_then(|odesc| {
+            if want_proxy {
+                Self::camera_proxy(original).and_then(|proxy| {
+                    let pdesc = self.probe(&proxy)?;
+                    Self::is_proxy_of(&odesc, &pdesc)
+                        .then(|| self.resolve(&proxy, &pdesc, &odesc, true))?
+                })
+            } else {
+                None
+            }
+            .or_else(|| self.resolve(original, &odesc, &odesc, false))
+        });
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, resolved.clone());
         resolved
     }
 }
@@ -182,5 +212,101 @@ impl SourceResolver for ProbeResolver {
 
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.lookup(media, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use fc_core::FrameRate;
+    use fc_media::{
+        AudioFormat, AudioSession, DecodePreferences, MediaError, MediaProvider, VideoSession,
+    };
+
+    use super::*;
+    use crate::test_support::{video_desc, video_info_mut};
+
+    #[test]
+    fn proxies_need_the_same_known_frames_rate_orientation_and_shape() {
+        let rate = FrameRate::FPS_24;
+        let original = video_desc(3840, 2160, Some(240), rate);
+        let proxy = video_desc(1920, 1080, Some(240), rate);
+        assert!(ProbeResolver::is_proxy_of(&original, &proxy));
+
+        let shorter = video_desc(1920, 1080, Some(239), rate);
+        assert!(!ProbeResolver::is_proxy_of(&original, &shorter));
+        let unknown = video_desc(1920, 1080, None, rate);
+        assert!(
+            !ProbeResolver::is_proxy_of(&video_desc(3840, 2160, None, rate), &unknown),
+            "unverifiable"
+        );
+        let other_rate = video_desc(1920, 1080, Some(240), FrameRate::FPS_25);
+        assert!(!ProbeResolver::is_proxy_of(&original, &other_rate));
+        let mut rotated = proxy.clone();
+        video_info_mut(&mut rotated).rotation = 90;
+        assert!(!ProbeResolver::is_proxy_of(&original, &rotated));
+        let square = video_desc(1080, 1080, Some(240), rate);
+        assert!(!ProbeResolver::is_proxy_of(&original, &square));
+        // Anamorphic: half the width with 2:1 pixels shows the same shape.
+        let mut anamorphic = video_desc(960, 1080, Some(240), rate);
+        video_info_mut(&mut anamorphic).sample_aspect_ratio = Some((2, 1));
+        assert!(ProbeResolver::is_proxy_of(&original, &anamorphic));
+    }
+
+    /// Fails every probe and counts them.
+    #[derive(Debug, Default)]
+    struct Offline(AtomicU32);
+
+    impl MediaProvider for Offline {
+        fn name(&self) -> &'static str {
+            "offline"
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn probe(&self, path: &Path) -> Result<SourceDescription, MediaError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(MediaError::Unsupported(format!(
+                "{} is offline",
+                path.display()
+            )))
+        }
+        fn open_video(
+            &self,
+            _: &Path,
+            _: u32,
+            _: &DecodePreferences,
+        ) -> Result<Box<dyn VideoSession>, MediaError> {
+            Err(MediaError::Unsupported("offline".into()))
+        }
+        fn open_audio(
+            &self,
+            _: &Path,
+            _: u32,
+            _: AudioFormat,
+        ) -> Result<Box<dyn AudioSession>, MediaError> {
+            Err(MediaError::Unsupported("offline".into()))
+        }
+    }
+
+    #[test]
+    fn an_offline_file_is_probed_once() {
+        let offline = Arc::new(Offline::default());
+        let mut providers = ProviderRegistry::new();
+        providers.register(offline.clone());
+        let mut resolver = ProbeResolver::new(providers, ProfileRegistry::with_builtins());
+        let mut project = fc_timeline::Project::new();
+        let media = project.add_media("missing.mov");
+        resolver.insert(media, "missing.mov");
+        for _ in 0..10 {
+            assert!(
+                resolver
+                    .preview(media, PreviewCeiling::ProxyAtViewerSize)
+                    .is_none()
+            );
+        }
+        assert_eq!(offline.0.load(Ordering::SeqCst), 1);
     }
 }
