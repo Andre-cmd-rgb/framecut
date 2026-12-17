@@ -27,6 +27,9 @@ pub struct BackgroundJobs {
     pub waveforms: bool,
     /// Proxies for project media that has no camera proxy.
     pub proxies: bool,
+    /// Rendering timeline ranges into a cache in the background. Off in both profiles: a
+    /// cached preview is offered for a selected range when a frame is at risk, never started
+    /// just because power is available.
     pub render_cache: bool,
 }
 
@@ -134,7 +137,7 @@ pub fn decide(obs: &PowerObservation, user: UserOverride, machine: MachineInfo) 
                 thumbnails_offscreen: true,
                 waveforms: true,
                 proxies: true,
-                render_cache: true,
+                render_cache: false,
             },
             background_threads: (cores / 4).max(1),
             gpu: GpuPreference::DiscreteWhenBeneficial,
@@ -198,6 +201,11 @@ mod tests {
         assert_eq!(p.background_threads, 2);
         assert_eq!(p.export, ExportPolicy::Run { threads: 8 });
         assert_eq!(p.gpu, GpuPreference::DiscreteWhenBeneficial);
+        // Only the background work the plan lists: proxies, thumbnails, waveforms.
+        assert!(
+            p.background.proxies && p.background.thumbnails_offscreen && p.background.waveforms
+        );
+        assert!(!p.background.render_cache);
     }
 
     #[test]

@@ -13,13 +13,20 @@ struct State {
     profile: PowerProfile,
     listeners: Vec<(u64, Arc<Listener>)>,
     next_listener: u64,
+    /// Bumped on every profile change.
+    generation: u64,
+    /// A thread is calling listeners. Changes made meanwhile are delivered by that thread.
+    notifying: bool,
 }
 
 /// Holds the current profile. Cheap to clone; all clones share state.
 ///
 /// Changes are applied by consumers at their next safe point (next frame request, decoder
 /// session or background job). Listeners are called on the thread that reported the change
-/// and must not block.
+/// and must not block. Notifications never overlap: when changes arrive from several threads
+/// at once, one thread delivers them in order, and each listener's last call carries the
+/// current profile. A listener may read the policy or change it; such a change is delivered
+/// after the current round.
 #[derive(Clone)]
 pub struct PowerPolicy {
     machine: MachineInfo,
@@ -75,6 +82,8 @@ impl PowerPolicy {
                 profile,
                 listeners: Vec::new(),
                 next_listener: 1,
+                generation: 0,
+                notifying: false,
             })),
         }
     }
@@ -113,31 +122,51 @@ impl PowerPolicy {
     }
 
     fn update(&self, change: impl FnOnce(&mut State)) -> Option<PowerProfile> {
-        let (profile, listeners) = {
-            let mut s = self.lock();
-            change(&mut s);
-            let next = decide(&s.observation, s.user, self.machine);
-            if next == s.profile {
-                return None;
-            }
-            s.profile = next;
-            (
-                next,
-                s.listeners
-                    .iter()
-                    .map(|(_, l)| Arc::clone(l))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        // Notify outside the lock so listeners may read the policy.
-        for l in listeners {
-            l(&profile);
+        let mut s = self.lock();
+        change(&mut s);
+        let next = decide(&s.observation, s.user, self.machine);
+        if next == s.profile {
+            return None;
         }
-        Some(profile)
+        s.profile = next;
+        s.generation += 1;
+        if s.notifying {
+            // The thread already notifying delivers this change after its current round.
+            return Some(next);
+        }
+        s.notifying = true;
+        let mut delivering = Delivering(Some(&self.state));
+        loop {
+            let (generation, profile) = (s.generation, s.profile);
+            let listeners: Vec<_> = s.listeners.iter().map(|(_, l)| Arc::clone(l)).collect();
+            // Notify outside the lock so listeners may read or change the policy.
+            drop(s);
+            for l in listeners {
+                l(&profile);
+            }
+            s = self.lock();
+            if s.generation == generation {
+                break;
+            }
+        }
+        s.notifying = false;
+        delivering.0 = None;
+        Some(next)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Clears `notifying` if a listener panics, so later changes are still delivered.
+struct Delivering<'a>(Option<&'a Mutex<State>>);
+
+impl Drop for Delivering<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0 {
+            state.lock().unwrap_or_else(|e| e.into_inner()).notifying = false;
+        }
     }
 }
 
@@ -196,5 +225,75 @@ mod tests {
         drop(sub);
         policy.set_user_override(UserOverride::AlwaysBattery);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn changes_made_by_a_listener_arrive_after_the_current_one() {
+        let policy = PowerPolicy::new(PowerObservation::DESKTOP, UserOverride::Automatic, LAPTOP);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (p2, s2) = (policy.clone(), Arc::clone(&seen));
+        let _sub = policy.subscribe(move |profile| {
+            s2.lock().unwrap().push(profile.kind);
+            if profile.kind == ProfileKind::Battery {
+                // Delivered after this call returns: no nesting, no deadlock.
+                p2.set_user_override(UserOverride::AlwaysPluggedIn);
+                assert_eq!(s2.lock().unwrap().len(), 1);
+            }
+        });
+        policy.set_user_override(UserOverride::AlwaysBattery);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [ProfileKind::Battery, ProfileKind::PluggedIn]
+        );
+        assert_eq!(policy.current().kind, ProfileKind::PluggedIn);
+    }
+
+    #[test]
+    fn last_notification_matches_current_under_concurrent_changes() {
+        let policy = PowerPolicy::new(PowerObservation::DESKTOP, UserOverride::Automatic, LAPTOP);
+        let last = Arc::new(Mutex::new(None));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (l2, b2) = (Arc::clone(&last), Arc::clone(&busy));
+        let _sub = policy.subscribe(move |profile| {
+            assert_eq!(b2.fetch_add(1, Ordering::SeqCst), 0, "overlapping calls");
+            std::thread::yield_now();
+            *l2.lock().unwrap() = Some(profile.kind);
+            b2.fetch_sub(1, Ordering::SeqCst);
+        });
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let p = policy.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        p.set_user_override(if (i + t) % 2 == 0 {
+                            UserOverride::AlwaysBattery
+                        } else {
+                            UserOverride::AlwaysPluggedIn
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*last.lock().unwrap(), Some(policy.current().kind));
+    }
+
+    #[test]
+    fn a_panicking_listener_does_not_stop_later_notifications() {
+        let policy = PowerPolicy::new(PowerObservation::DESKTOP, UserOverride::Automatic, LAPTOP);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let _sub = policy.subscribe(move |_| {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first call panics");
+            }
+        });
+        let p2 = policy.clone();
+        let first = std::thread::spawn(move || p2.set_user_override(UserOverride::AlwaysBattery));
+        assert!(first.join().is_err());
+        policy.set_user_override(UserOverride::AlwaysPluggedIn);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
