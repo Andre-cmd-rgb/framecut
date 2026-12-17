@@ -160,3 +160,80 @@ fn software_422_original_renders() {
     assert_eq!(at(10, 450), &[0, 0, 0]);
     assert!(at(800, 450).iter().any(|&v| v > 10));
 }
+
+/// The viewer's encoding (the Rec.709 picture as a gamma 2.4 display shows it, re-encoded for
+/// an sRGB monitor) matches the CPU mirror, on a hardware frame drawn zero-copy.
+#[test]
+fn viewer_encoding_for_srgb_monitors_matches_cpu() {
+    let (Some(dev), Some(proxy)) = (device(), media("iphone/Proxy/A001_06150832_C075.mov")) else { return };
+    let gpu_prefs = DecodePreferences {
+        hardware: HardwarePreference::Require,
+        device: Some(dev.clone() as Arc<dyn GpuDevice>),
+        ..Default::default()
+    };
+    let sw_prefs = DecodePreferences { hardware: HardwarePreference::Avoid, max_threads: 4, keep_on_gpu: false, ..Default::default() };
+    let hw = first_frame(&proxy, &gpu_prefs, 20);
+    let sw = first_frame(&proxy, &sw_prefs, 20);
+    assert!(hw.is_gpu() && hw.pts == sw.pts);
+    let mut renderer = Renderer::new(dev).unwrap();
+    let viewer = RenderLook {
+        color: apple_log(),
+        grade: GradeSettings { exposure_stops: -0.4, ..Default::default() },
+        rotation: 0,
+        pixel_aspect: (1, 1),
+        output: OutputEncoding::Rec709OnSrgbDisplay,
+    };
+    let image = renderer.render_to_image(&hw, &viewer, hw.visible.width, hw.visible.height).unwrap();
+    let (median, p99) = compare(&image, &sw, &viewer, None);
+    eprintln!("sRGB-monitor viewer: median error {median:.2}/255, p99 {p99:.2}/255");
+    assert!(median <= 1.0 && p99 <= 4.0, "median {median} p99 {p99}");
+    // And it is a different picture from the plain Rec.709 signal (darker shadows), so the
+    // comparison above isn't vacuous.
+    let plain = RenderLook { output: OutputEncoding::Rec709, ..viewer.clone() };
+    let rec709 = renderer.render_to_image(&hw, &plain, hw.visible.width, hw.visible.height).unwrap();
+    let sum = |img: &fc_gpu_d3d11::RgbaImage| img.pixels.iter().map(|&v| u64::from(v)).sum::<u64>();
+    assert!(sum(&image) < sum(&rec709), "the viewer encoding darkens shadows and mids");
+}
+
+/// A display LUT whose input domain differs per channel (the shader once used the red
+/// channel's for all three) matches the CPU mirror, through the CPU upload path, for both
+/// output encodings and a partial strength.
+#[test]
+fn lut_with_a_different_domain_per_channel_matches_cpu() {
+    let (Some(dev), Some(proxy)) = (device(), media("iphone/Proxy/A001_06150832_C075.mov")) else { return };
+    let f = |[r, g, b]: [f64; 3]| [g * g, 0.2 + 0.5 * b, 1.0 - r];
+    let lattice = fc_color::Lut3d::from_fn(17, f).unwrap();
+    let domain = fc_color::lut::Domain { min: [0.0, -0.25, 0.1], max: [1.0, 1.25, 0.9] };
+    let lut = Arc::new(fc_color::Lut3d::new(17, lattice.table().to_vec(), domain, None).unwrap());
+    let sw_prefs = DecodePreferences { hardware: HardwarePreference::Avoid, max_threads: 4, keep_on_gpu: false, ..Default::default() };
+    let sw = first_frame(&proxy, &sw_prefs, 10);
+    let mut renderer = Renderer::new(dev).unwrap();
+    for (output, strength) in [
+        (OutputEncoding::Rec709, 1.0),
+        (OutputEncoding::Rec709OnSrgbDisplay, 1.0),
+        (OutputEncoding::Rec709, 0.4),
+    ] {
+        let grade = GradeSettings {
+            lut: Some(LutSetup { lut: lut.clone(), strength, input: LutInput::Display }),
+            ..Default::default()
+        };
+        let look = RenderLook { color: apple_log(), grade, rotation: 0, pixel_aspect: (1, 1), output };
+        let image = renderer.render_to_image(&sw, &look, sw.visible.width, sw.visible.height).unwrap();
+        let (median, p99) = compare(&image, &sw, &look, Some(&lut));
+        eprintln!("per-channel domain, {output:?} at {strength}: median {median:.2}/255, p99 {p99:.2}/255");
+        assert!(median <= 1.0 && p99 <= 5.0, "{output:?} {strength}: median {median} p99 {p99}");
+    }
+    // The same table over the unit domain renders differently: the domains are honored.
+    let unit = Arc::new(fc_color::Lut3d::new(17, lattice.table().to_vec(), fc_color::lut::Domain::UNIT, None).unwrap());
+    let render = |lut: &Arc<fc_color::Lut3d>, r: &mut Renderer| {
+        let grade = GradeSettings {
+            lut: Some(LutSetup { lut: lut.clone(), strength: 1.0, input: LutInput::Display }),
+            ..Default::default()
+        };
+        let look = RenderLook { color: apple_log(), grade, rotation: 0, pixel_aspect: (1, 1), output: OutputEncoding::Rec709 };
+        r.render_to_image(&sw, &look, 320, 180).unwrap()
+    };
+    let (a, b) = (render(&lut, &mut renderer), render(&unit, &mut renderer));
+    let differing = a.pixels.iter().zip(&b.pixels).filter(|(x, y)| x.abs_diff(**y) > 4).count();
+    assert!(differing > a.pixels.len() / 20, "only {differing} values differ");
+}
