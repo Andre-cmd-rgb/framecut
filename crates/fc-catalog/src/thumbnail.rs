@@ -1,11 +1,15 @@
 //! Thumbnails: one decoded frame, averaged down on the CPU, converted to a Rec.709 display
-//! signal through `fc_color`'s reference pipeline and the clip's input profile, rotated for
-//! display and cached on disk.
+//! signal through the clip's input profile, rotated for display and cached on disk.
 //!
 //! Decoding uses software with one thread: for a single small picture that is the cheapest
-//! path, needs no GPU device and keeps the GPU free for playback. The picture is averaged in
-//! code-value space before the color conversion, so only the output pixels go through the
-//! (exact, `f64`) reference math.
+//! path, needs no GPU device and keeps the GPU free for playback. Workers reuse their open
+//! decoder across consecutive clips of the same format via [`fc_media::VideoSession::switch_source`]
+//! and drop it as soon as the queue empties.
+//!
+//! The picture is averaged row-by-row in code-value space before color conversion, so only
+//! the output pixels go through color math. Color conversion uses `f32` arithmetic with
+//! precomputed 1D lookup tables for the transfer curves, matching `fc_color`'s `f64`
+//! [`ReferencePipeline`] within 1/255 per channel.
 //!
 //! [`Thumbnailer`] runs requests on a small pool with two priorities. Visible requests (on
 //! screen, or asked for explicitly) always run. Background requests (clips not on screen)
@@ -18,15 +22,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use fc_color::pipeline::{Grade, OutputTransform, ReferencePipeline};
+use fc_color::pipeline::{Grade, OutputTransform, ReferencePipeline, rec709_to_srgb_display};
+use fc_color::transfer::{AppleLog, TransferCurve, rec709_oetf};
 use fc_color::yuv::yuv_codes_to_rgb;
-use fc_color::{BitDepth, InputProfile, Range, YuvFormat, YuvMatrix};
+use fc_color::{BitDepth, InputProfile, Mat3, Range, YuvFormat, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{
     ChromaSubsampling, ColorTags, CpuPlanes, DecodePreferences, FrameData, HardwarePreference,
-    MediaError, ProviderRegistry, VideoFrame,
+    MediaError, ProviderRegistry, VideoFrame, VideoSession,
 };
 use fc_power::PowerProfile;
 use serde::Serialize;
@@ -268,7 +273,7 @@ impl<'a> Planes<'a> {
     }
 
     /// Sum of samples `index` (in sample units, with `step` between consecutive ones) over
-    /// columns `x0..x1` and rows `y0..y1` of a plane.
+    /// columns `x0..x1` and rows `y0..y1` of a plane. Used by the `f64` reference path.
     fn sum(
         &self,
         plane: (&[u8], usize),
@@ -307,20 +312,593 @@ fn covers((data, stride): (&[u8], usize), rows: u64, row_bytes: u64) -> bool {
                 .is_some_and(|n| n <= data.len() as u64))
 }
 
-enum ColorPath {
-    Managed(Box<ReferencePipeline>),
-    Unmanaged(YuvFormat),
+// ---------------------------------------------------------------------------------------
+// Fast f32 + 1D LUT color conversion (verified against `ReferencePipeline`)
+// ---------------------------------------------------------------------------------------
+
+const OUT_LUT_STEPS: usize = 4096;
+const IN_LUT_MIN: f32 = -0.25;
+const IN_LUT_MAX: f32 = 1.25;
+const IN_LUT_SCALE: f32 = 4096.0;
+const IN_LUT_STEPS: usize = 6144; // (1.25 - (-0.25)) * 4096; 0.0 and 1.0 land on exact indices.
+
+type OutLut = [f32; OUT_LUT_STEPS + 1];
+type InLutTable = [f32; IN_LUT_STEPS + 1];
+
+fn linear_rec709_to_srgb_lut() -> &'static OutLut {
+    static LUT: OnceLock<Box<OutLut>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0.0f32; OUT_LUT_STEPS + 1]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let l = i as f64 / OUT_LUT_STEPS as f64;
+            let srgb = rec709_to_srgb_display([rec709_oetf(l); 3])[0];
+            *slot = (srgb.clamp(0.0, 1.0) * 255.0) as f32;
+        }
+        table
+    })
 }
 
-impl ColorPath {
-    fn rgb(&self, codes: [f64; 3]) -> [f64; 3] {
-        match self {
-            // Thumbnails are shown on an sRGB monitor, like the viewer: re-encode the Rec.709
-            // signal for it, or the picture looks milky (see `rec709_to_srgb_display`).
-            ColorPath::Managed(p) => fc_color::pipeline::rec709_to_srgb_display(p.process(codes)),
-            ColorPath::Unmanaged(f) => fc_color::pipeline::rec709_to_srgb_display(yuv_codes_to_rgb(codes, f)),
+fn rec709_to_srgb_lut() -> &'static OutLut {
+    static LUT: OnceLock<Box<OutLut>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0.0f32; OUT_LUT_STEPS + 1]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f64 / OUT_LUT_STEPS as f64;
+            let srgb = rec709_to_srgb_display([v; 3])[0];
+            *slot = (srgb.clamp(0.0, 1.0) * 255.0) as f32;
+        }
+        table
+    })
+}
+
+fn build_in_lut(curve: &TransferCurve) -> Box<InLutTable> {
+    let mut table = Box::new([0.0f32; IN_LUT_STEPS + 1]);
+    for (i, slot) in table.iter_mut().enumerate() {
+        let v = f64::from(IN_LUT_MIN) + i as f64 / f64::from(IN_LUT_SCALE);
+        *slot = curve.to_linear(v) as f32;
+    }
+    table
+}
+
+fn apple_log_published_lut() -> &'static InLutTable {
+    static LUT: OnceLock<Box<InLutTable>> = OnceLock::new();
+    LUT.get_or_init(|| build_in_lut(&TransferCurve::AppleLog(AppleLog::PUBLISHED)))
+}
+
+fn rec709_in_lut() -> &'static InLutTable {
+    static LUT: OnceLock<Box<InLutTable>> = OnceLock::new();
+    LUT.get_or_init(|| build_in_lut(&TransferCurve::Rec709))
+}
+
+fn srgb_in_lut() -> &'static InLutTable {
+    static LUT: OnceLock<Box<InLutTable>> = OnceLock::new();
+    LUT.get_or_init(|| build_in_lut(&TransferCurve::Srgb))
+}
+
+#[inline(always)]
+fn sample_out_lut_u8(lut: &OutLut, v: f32) -> u8 {
+    let v = if v > 0.0 { v.min(1.0) } else { 0.0 };
+    let t = v * (OUT_LUT_STEPS as f32);
+    let i = (t as usize).min(OUT_LUT_STEPS - 1);
+    let frac = t - i as f32;
+    let out = lut[i] + frac * (lut[i + 1] - lut[i]);
+    (out + 0.5) as u8
+}
+
+#[inline(always)]
+fn sample_in_lut(lut: &InLutTable, curve: &TransferCurve, v: f32) -> f32 {
+    if (IN_LUT_MIN..=IN_LUT_MAX).contains(&v) {
+        let t = (v - IN_LUT_MIN) * IN_LUT_SCALE;
+        let i = (t as usize).min(IN_LUT_STEPS - 1);
+        let frac = t - i as f32;
+        lut[i] + frac * (lut[i + 1] - lut[i])
+    } else {
+        curve.to_linear(f64::from(v)) as f32
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FastYuv {
+    luma_zero: f32,
+    inv_luma_span: f32,
+    chroma_zero: f32,
+    cr_r: f32,
+    cb_g: f32,
+    cr_g: f32,
+    cb_b: f32,
+}
+
+impl FastYuv {
+    fn new(format: &YuvFormat) -> FastYuv {
+        let l = format.range.levels(format.depth);
+        let (kr, kb) = format.matrix.coefficients();
+        let kg = 1.0 - kr - kb;
+        let inv_c = 1.0 / l.chroma_span;
+        FastYuv {
+            luma_zero: l.luma_zero as f32,
+            inv_luma_span: (1.0 / l.luma_span) as f32,
+            chroma_zero: l.chroma_zero as f32,
+            cr_r: (2.0 * (1.0 - kr) * inv_c) as f32,
+            cb_g: (-2.0 * kb * (1.0 - kb) / kg * inv_c) as f32,
+            cr_g: (-2.0 * kr * (1.0 - kr) / kg * inv_c) as f32,
+            cb_b: (2.0 * (1.0 - kb) * inv_c) as f32,
         }
     }
+
+    #[inline(always)]
+    fn to_rgb(&self, y: f32, u: f32, v: f32) -> [f32; 3] {
+        let yp = (y - self.luma_zero) * self.inv_luma_span;
+        let cb = u - self.chroma_zero;
+        let cr = v - self.chroma_zero;
+        [
+            yp + self.cr_r * cr,
+            yp + self.cb_g * cb + self.cr_g * cr,
+            yp + self.cb_b * cb,
+        ]
+    }
+}
+
+enum InputTransfer {
+    Identity,
+    Static(&'static InLutTable, TransferCurve),
+    Owned(Box<InLutTable>, TransferCurve),
+}
+
+impl InputTransfer {
+    fn for_curve(curve: &TransferCurve) -> InputTransfer {
+        match curve {
+            TransferCurve::Linear => InputTransfer::Identity,
+            TransferCurve::Rec709 => InputTransfer::Static(rec709_in_lut(), TransferCurve::Rec709),
+            TransferCurve::Srgb => InputTransfer::Static(srgb_in_lut(), TransferCurve::Srgb),
+            TransferCurve::AppleLog(p) if *p == AppleLog::PUBLISHED => {
+                InputTransfer::Static(apple_log_published_lut(), curve.clone())
+            }
+            other => InputTransfer::Owned(build_in_lut(other), other.clone()),
+        }
+    }
+
+    #[inline(always)]
+    fn to_linear(&self, v: f32) -> f32 {
+        match self {
+            InputTransfer::Identity => v,
+            InputTransfer::Static(lut, curve) => sample_in_lut(lut, curve, v),
+            InputTransfer::Owned(lut, curve) => sample_in_lut(lut, curve, v),
+        }
+    }
+}
+
+enum FastColorPath {
+    /// Unmanaged or identity Rec.709 profile: Y′CbCr → R′G′B′ → Rec.709-to-sRGB display LUT.
+    DirectRec709 {
+        yuv: FastYuv,
+        out_lut: &'static OutLut,
+    },
+    /// General managed profile: Y′CbCr → input transfer LUT → combined primaries matrix →
+    /// optional highlight shoulder → linear-to-sRGB display LUT.
+    Managed {
+        yuv: FastYuv,
+        input: InputTransfer,
+        matrix: Option<[[f32; 3]; 3]>,
+        /// `(knee, scale_a, scale_a * scale_a)`
+        shoulder: Option<(f32, f32, f32)>,
+        out_lut: &'static OutLut,
+    },
+}
+
+impl FastColorPath {
+    fn new(
+        profile: Option<&InputProfile>,
+        matrix: Option<YuvMatrix>,
+        range: Option<Range>,
+        depth: BitDepth,
+    ) -> Result<FastColorPath, CatalogError> {
+        let Some(profile) = profile else {
+            let fmt = YuvFormat {
+                matrix: matrix.unwrap_or(YuvMatrix::Bt709),
+                range: range.unwrap_or(Range::Limited),
+                depth,
+            };
+            return Ok(FastColorPath::DirectRec709 {
+                yuv: FastYuv::new(&fmt),
+                out_lut: rec709_to_srgb_lut(),
+            });
+        };
+        let fmt = profile.yuv_format(matrix, range, depth);
+        let yuv = FastYuv::new(&fmt);
+        let to_working = profile.to_working_matrix()?;
+        let output = OutputTransform::rec709_view(&profile.transfer);
+        let combined = output.from_working * to_working;
+        let is_identity = combined.max_abs_diff(&Mat3::IDENTITY) < 1e-6;
+        let shoulder = output.shoulder.map(|s| {
+            let knee = s.knee as f32;
+            let a = s.scale() as f32;
+            (knee, a, a * a)
+        });
+        if is_identity && shoulder.is_none() && profile.transfer == TransferCurve::Rec709 {
+            return Ok(FastColorPath::DirectRec709 {
+                yuv,
+                out_lut: rec709_to_srgb_lut(),
+            });
+        }
+        let mat = if is_identity {
+            None
+        } else {
+            let r = combined.rows();
+            Some([
+                [r[0][0] as f32, r[0][1] as f32, r[0][2] as f32],
+                [r[1][0] as f32, r[1][1] as f32, r[1][2] as f32],
+                [r[2][0] as f32, r[2][1] as f32, r[2][2] as f32],
+            ])
+        };
+        Ok(FastColorPath::Managed {
+            yuv,
+            input: InputTransfer::for_curve(&profile.transfer),
+            matrix: mat,
+            shoulder,
+            out_lut: linear_rec709_to_srgb_lut(),
+        })
+    }
+
+    #[inline(always)]
+    fn rgba_u8(&self, y: f32, u: f32, v: f32) -> [u8; 4] {
+        match self {
+            FastColorPath::DirectRec709 { yuv, out_lut } => {
+                let rgb = yuv.to_rgb(y, u, v);
+                [
+                    sample_out_lut_u8(out_lut, rgb[0]),
+                    sample_out_lut_u8(out_lut, rgb[1]),
+                    sample_out_lut_u8(out_lut, rgb[2]),
+                    255,
+                ]
+            }
+            FastColorPath::Managed {
+                yuv,
+                input,
+                matrix,
+                shoulder,
+                out_lut,
+            } => {
+                let rgb = yuv.to_rgb(y, u, v);
+                let lin = [
+                    input.to_linear(rgb[0]),
+                    input.to_linear(rgb[1]),
+                    input.to_linear(rgb[2]),
+                ];
+                let disp = match matrix {
+                    Some(m) => [
+                        m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2],
+                        m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2],
+                        m[2][0] * lin[0] + m[2][1] * lin[1] + m[2][2] * lin[2],
+                    ],
+                    None => lin,
+                };
+                let encode = |mut c: f32| -> u8 {
+                    if c <= 0.0 || c.is_nan() {
+                        return 0;
+                    }
+                    if let Some((knee, a, a_sq)) = shoulder
+                        && c > *knee
+                    {
+                        c = *knee + *a - *a_sq / (*a + (c - *knee));
+                    }
+                    sample_out_lut_u8(out_lut, c)
+                };
+                [encode(disp[0]), encode(disp[1]), encode(disp[2]), 255]
+            }
+        }
+    }
+}
+
+/// Reusable scratch buffers for row-major box downscaling.
+#[derive(Default)]
+struct ScaleScratch {
+    cols: Vec<(usize, usize)>,
+    ccols: Vec<(usize, usize)>,
+    col_inv_w: Vec<f32>,
+    ccol_inv_w: Vec<f32>,
+    y_sums: Vec<u64>,
+    u_sums: Vec<u64>,
+    v_sums: Vec<u64>,
+}
+
+fn fill_spans(out: &mut Vec<(usize, usize)>, n: u32, start: u32, len: u32) {
+    out.clear();
+    out.reserve(n as usize);
+    for i in 0..n {
+        let a = u64::from(start) + u64::from(i) * u64::from(len) / u64::from(n);
+        let b = u64::from(start) + u64::from(i + 1) * u64::from(len) / u64::from(n);
+        out.push((a as usize, b.max(a + 1) as usize));
+    }
+}
+
+#[inline(always)]
+fn chroma_span((a, b): (usize, usize), s: u32) -> (usize, usize) {
+    let a2 = a >> s;
+    let b2 = ((b + (1 << s) - 1) >> s).max(a2 + 1);
+    (a2, b2)
+}
+
+fn accumulate_planar_rows(
+    (data, stride): (&[u8], usize),
+    wide: bool,
+    cols: &[(usize, usize)],
+    ys: (usize, usize),
+    sums: &mut [u64],
+) {
+    sums.fill(0);
+    if wide {
+        for y in ys.0..ys.1 {
+            let row = &data[y * stride..];
+            for (acc, &(x0, x1)) in sums.iter_mut().zip(cols) {
+                let slice = &row[x0 * 2..x1 * 2];
+                if slice.len() <= 131_070 {
+                    let mut s = 0u32;
+                    for pair in slice.chunks_exact(2) {
+                        s += u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                    *acc += u64::from(s);
+                } else {
+                    let mut s = 0u64;
+                    for pair in slice.chunks_exact(2) {
+                        s += u64::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                    *acc += s;
+                }
+            }
+        }
+    } else {
+        for y in ys.0..ys.1 {
+            let row = &data[y * stride..];
+            for (acc, &(x0, x1)) in sums.iter_mut().zip(cols) {
+                let mut s = 0u32;
+                for &b in &row[x0..x1] {
+                    s += u32::from(b);
+                }
+                *acc += u64::from(s);
+            }
+        }
+    }
+}
+
+fn accumulate_semi_chroma_rows(
+    (data, stride): (&[u8], usize),
+    wide: bool,
+    ccols: &[(usize, usize)],
+    cys: (usize, usize),
+    u_sums: &mut [u64],
+    v_sums: &mut [u64],
+) {
+    u_sums.fill(0);
+    v_sums.fill(0);
+    if wide {
+        for y in cys.0..cys.1 {
+            let row = &data[y * stride..];
+            for ((u_acc, v_acc), &(cx0, cx1)) in u_sums.iter_mut().zip(v_sums.iter_mut()).zip(ccols)
+            {
+                let slice = &row[cx0 * 4..cx1 * 4];
+                if slice.len() <= 262_140 {
+                    let (mut su, mut sv) = (0u32, 0u32);
+                    for quad in slice.chunks_exact(4) {
+                        su += u32::from(u16::from_le_bytes([quad[0], quad[1]]));
+                        sv += u32::from(u16::from_le_bytes([quad[2], quad[3]]));
+                    }
+                    *u_acc += u64::from(su);
+                    *v_acc += u64::from(sv);
+                } else {
+                    let (mut su, mut sv) = (0u64, 0u64);
+                    for quad in slice.chunks_exact(4) {
+                        su += u64::from(u16::from_le_bytes([quad[0], quad[1]]));
+                        sv += u64::from(u16::from_le_bytes([quad[2], quad[3]]));
+                    }
+                    *u_acc += su;
+                    *v_acc += sv;
+                }
+            }
+        }
+    } else {
+        for y in cys.0..cys.1 {
+            let row = &data[y * stride..];
+            for ((u_acc, v_acc), &(cx0, cx1)) in u_sums.iter_mut().zip(v_sums.iter_mut()).zip(ccols)
+            {
+                let slice = &row[cx0 * 2..cx1 * 2];
+                let (mut su, mut sv) = (0u32, 0u32);
+                for pair in slice.chunks_exact(2) {
+                    su += u32::from(pair[0]);
+                    sv += u32::from(pair[1]);
+                }
+                *u_acc += u64::from(su);
+                *v_acc += u64::from(sv);
+            }
+        }
+    }
+}
+
+fn thumbnail_decode_prefs() -> DecodePreferences {
+    DecodePreferences {
+        hardware: HardwarePreference::Avoid,
+        max_threads: 1,
+        ..Default::default()
+    }
+}
+
+fn decode_thumbnail_frame(
+    spec: &ThumbnailSpec,
+    registry: &ProviderRegistry,
+    session_slot: &mut Option<Box<dyn VideoSession>>,
+) -> Result<VideoFrame, CatalogError> {
+    if let Some(session) = session_slot.as_mut() {
+        let switched = session
+            .switch_source(&spec.path, spec.stream)
+            .unwrap_or(false);
+        if switched {
+            let sought = match spec.at {
+                Some(at) => session.seek(at),
+                None => Ok(()),
+            };
+            if sought.is_ok()
+                && let Ok(Some(frame)) = session.next_frame()
+            {
+                return Ok(frame);
+            }
+        }
+        *session_slot = None;
+    }
+    let prefs = thumbnail_decode_prefs();
+    let mut session = registry.open_video(&spec.path, spec.stream, &prefs)?;
+    if let Some(at) = spec.at {
+        session.seek(at)?;
+    }
+    let frame = session.next_frame()?.ok_or_else(|| {
+        MediaError::Unsupported(format!("{} has no video frames", spec.path.display()))
+    })?;
+    *session_slot = Some(session);
+    Ok(frame)
+}
+
+fn render_frame_fast(
+    spec: &ThumbnailSpec,
+    frame: &VideoFrame,
+    scratch: &mut ScaleScratch,
+) -> Result<Thumbnail, CatalogError> {
+    let FrameData::Cpu(cpu) = &frame.data else {
+        return Err(CatalogError::PixelLayout("GPU surface".into()));
+    };
+    let planes = Planes::new(frame, cpu.as_ref())?;
+    let depth = BitDepth::new(frame.layout.bit_depth)
+        .ok_or_else(|| CatalogError::PixelLayout(frame.layout.format.clone()))?;
+
+    let matrix = yuv_matrix(&frame.color.matrix).or_else(|| yuv_matrix(&spec.tagged.matrix));
+    let range = yuv_range(frame.color.range).or_else(|| yuv_range(spec.tagged.range));
+    let color = FastColorPath::new(spec.profile.as_ref(), matrix, range, depth)?;
+
+    let vis = frame.visible;
+    let (display, (ow, oh)) = fitted_size(
+        vis.width,
+        vis.height,
+        spec.sample_aspect_ratio,
+        spec.rotation,
+        spec.size,
+    );
+    let (ow_u, oh_u) = (ow as usize, oh as usize);
+    let (dw_u, dh_u) = (display.0 as usize, display.1 as usize);
+
+    fill_spans(&mut scratch.cols, ow, vis.x, vis.width);
+    scratch.ccols.clear();
+    scratch
+        .ccols
+        .extend(scratch.cols.iter().map(|&s| chroma_span(s, planes.sx)));
+    scratch.col_inv_w.clear();
+    scratch
+        .col_inv_w
+        .extend(scratch.cols.iter().map(|&(a, b)| 1.0f32 / (b - a) as f32));
+    scratch.ccol_inv_w.clear();
+    scratch
+        .ccol_inv_w
+        .extend(scratch.ccols.iter().map(|&(a, b)| 1.0f32 / (b - a) as f32));
+    scratch.y_sums.resize(ow_u, 0);
+    scratch.u_sums.resize(ow_u, 0);
+    scratch.v_sums.resize(ow_u, 0);
+
+    let inv_scale = 1.0f32 / (1u32 << planes.shift) as f32;
+    let mut rgba = vec![0u8; dw_u * dh_u * 4];
+    let rot = spec.rotation % 360;
+    let mut last_cys: Option<(usize, usize)> = None;
+
+    for oy in 0..oh {
+        let y0 = u64::from(vis.y) + u64::from(oy) * u64::from(vis.height) / u64::from(oh);
+        let y1 = u64::from(vis.y) + u64::from(oy + 1) * u64::from(vis.height) / u64::from(oh);
+        let ys = (y0 as usize, y1.max(y0 + 1) as usize);
+        let cys = chroma_span(ys, planes.sy);
+
+        accumulate_planar_rows(
+            planes.y,
+            planes.wide,
+            &scratch.cols,
+            ys,
+            &mut scratch.y_sums,
+        );
+        if last_cys != Some(cys) {
+            if planes.semi {
+                accumulate_semi_chroma_rows(
+                    planes.u,
+                    planes.wide,
+                    &scratch.ccols,
+                    cys,
+                    &mut scratch.u_sums,
+                    &mut scratch.v_sums,
+                );
+            } else {
+                accumulate_planar_rows(
+                    planes.u,
+                    planes.wide,
+                    &scratch.ccols,
+                    cys,
+                    &mut scratch.u_sums,
+                );
+                accumulate_planar_rows(
+                    planes.v,
+                    planes.wide,
+                    &scratch.ccols,
+                    cys,
+                    &mut scratch.v_sums,
+                );
+            }
+            last_cys = Some(cys);
+        }
+
+        let inv_y_rows = inv_scale / (ys.1 - ys.0) as f32;
+        let inv_c_rows = inv_scale / (cys.1 - cys.0) as f32;
+        let oy_u = oy as usize;
+
+        match rot {
+            90 => {
+                let dx = oh_u - 1 - oy_u;
+                for ox in 0..ow_u {
+                    let y = scratch.y_sums[ox] as f32 * scratch.col_inv_w[ox] * inv_y_rows;
+                    let u = scratch.u_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let v = scratch.v_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let dst = (ox * dw_u + dx) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&color.rgba_u8(y, u, v));
+                }
+            }
+            180 => {
+                let dy = oh_u - 1 - oy_u;
+                for ox in 0..ow_u {
+                    let y = scratch.y_sums[ox] as f32 * scratch.col_inv_w[ox] * inv_y_rows;
+                    let u = scratch.u_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let v = scratch.v_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let dst = (dy * dw_u + (ow_u - 1 - ox)) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&color.rgba_u8(y, u, v));
+                }
+            }
+            270 => {
+                let dx = oy_u;
+                for ox in 0..ow_u {
+                    let y = scratch.y_sums[ox] as f32 * scratch.col_inv_w[ox] * inv_y_rows;
+                    let u = scratch.u_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let v = scratch.v_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let dst = ((ow_u - 1 - ox) * dw_u + dx) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&color.rgba_u8(y, u, v));
+                }
+            }
+            _ => {
+                let row_out = &mut rgba[oy_u * dw_u * 4..(oy_u + 1) * dw_u * 4];
+                for (ox, px) in row_out.chunks_exact_mut(4).enumerate() {
+                    let y = scratch.y_sums[ox] as f32 * scratch.col_inv_w[ox] * inv_y_rows;
+                    let u = scratch.u_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    let v = scratch.v_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
+                    px.copy_from_slice(&color.rgba_u8(y, u, v));
+                }
+            }
+        }
+    }
+
+    Ok(Thumbnail {
+        width: display.0,
+        height: display.1,
+        rgba,
+        color: color_of(spec),
+    })
 }
 
 /// Renders a thumbnail, without the cache. `cancelled` is checked after decoding.
@@ -329,11 +907,53 @@ pub fn render_thumbnail(
     registry: &ProviderRegistry,
     cancelled: &AtomicBool,
 ) -> Result<Thumbnail, CatalogError> {
-    let prefs = DecodePreferences {
-        hardware: HardwarePreference::Avoid,
-        max_threads: 1,
-        ..Default::default()
-    };
+    let mut session = None;
+    let mut scratch = ScaleScratch::default();
+    render_thumbnail_with_state(spec, registry, cancelled, &mut session, &mut scratch)
+}
+
+fn render_thumbnail_with_state(
+    spec: &ThumbnailSpec,
+    registry: &ProviderRegistry,
+    cancelled: &AtomicBool,
+    session_slot: &mut Option<Box<dyn VideoSession>>,
+    scratch: &mut ScaleScratch,
+) -> Result<Thumbnail, CatalogError> {
+    let frame = decode_thumbnail_frame(spec, registry, session_slot)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(CatalogError::Cancelled);
+    }
+    let thumb = render_frame_fast(spec, &frame, scratch)?;
+    drop(frame);
+    Ok(thumb)
+}
+
+// ---------------------------------------------------------------------------------------
+// Exact f64 reference path (kept for accuracy verification tests)
+// ---------------------------------------------------------------------------------------
+
+enum ReferenceColorPath {
+    Managed(Box<ReferencePipeline>),
+    Unmanaged(YuvFormat),
+}
+
+impl ReferenceColorPath {
+    fn rgb(&self, codes: [f64; 3]) -> [f64; 3] {
+        match self {
+            ReferenceColorPath::Managed(p) => rec709_to_srgb_display(p.process(codes)),
+            ReferenceColorPath::Unmanaged(f) => rec709_to_srgb_display(yuv_codes_to_rgb(codes, f)),
+        }
+    }
+}
+
+/// Renders a thumbnail through `fc_color`'s exact `f64` [`ReferencePipeline`]. Kept so tests
+/// can verify the fast path stays within 1/255 per channel on real footage.
+pub fn render_thumbnail_reference(
+    spec: &ThumbnailSpec,
+    registry: &ProviderRegistry,
+    cancelled: &AtomicBool,
+) -> Result<Thumbnail, CatalogError> {
+    let prefs = thumbnail_decode_prefs();
     let frame = {
         let mut session = registry.open_video(&spec.path, spec.stream, &prefs)?;
         if let Some(at) = spec.at {
@@ -356,14 +976,13 @@ pub fn render_thumbnail(
     let matrix = yuv_matrix(&frame.color.matrix).or_else(|| yuv_matrix(&spec.tagged.matrix));
     let range = yuv_range(frame.color.range).or_else(|| yuv_range(spec.tagged.range));
     let color = match &spec.profile {
-        Some(profile) => ColorPath::Managed(Box::new(ReferencePipeline::new(
+        Some(profile) => ReferenceColorPath::Managed(Box::new(ReferencePipeline::new(
             profile,
             profile.yuv_format(matrix, range, depth),
             Grade::NEUTRAL,
-            // The same neutral view as the viewer, highlight roll-off included.
             OutputTransform::rec709_view(&profile.transfer),
         )?)),
-        None => ColorPath::Unmanaged(YuvFormat {
+        None => ReferenceColorPath::Unmanaged(YuvFormat {
             matrix: matrix.unwrap_or(YuvMatrix::Bt709),
             range: range.unwrap_or(Range::Limited),
             depth,
@@ -378,31 +997,18 @@ pub fn render_thumbnail(
         spec.rotation,
         spec.size,
     );
-    // Source columns and rows averaged into each output pixel.
-    let spans = |n: u32, start: u32, len: u32| -> Vec<(usize, usize)> {
-        (0..n)
-            .map(|i| {
-                let a = u64::from(start) + u64::from(i) * u64::from(len) / u64::from(n);
-                let b = u64::from(start) + u64::from(i + 1) * u64::from(len) / u64::from(n);
-                (a as usize, b.max(a + 1) as usize)
-            })
-            .collect()
-    };
-    let cols = spans(ow, vis.x, vis.width);
-    let rows = spans(oh, vis.y, vis.height);
-    let chroma = |(a, b): (usize, usize), s: u32| {
-        let a2 = a >> s;
-        let b2 = ((b + (1 << s) - 1) >> s).max(a2 + 1);
-        (a2, b2)
-    };
+    let mut cols = Vec::new();
+    let mut rows = Vec::new();
+    fill_spans(&mut cols, ow, vis.x, vis.width);
+    fill_spans(&mut rows, oh, vis.y, vis.height);
     let (cstep, uoff, voff) = if planes.semi { (2, 0, 1) } else { (1, 0, 0) };
     let scale = f64::from(1u32 << planes.shift);
 
     let mut rgba = Vec::with_capacity(ow as usize * oh as usize * 4);
     for &ys in &rows {
-        let cys = chroma(ys, planes.sy);
+        let cys = chroma_span(ys, planes.sy);
         for &xs in &cols {
-            let cxs = chroma(xs, planes.sx);
+            let cxs = chroma_span(xs, planes.sx);
             let n_luma = ((xs.1 - xs.0) * (ys.1 - ys.0)) as f64;
             let n_chroma = ((cxs.1 - cxs.0) * (cys.1 - cys.0)) as f64;
             let y = planes.sum(planes.y, xs, ys, 1, 0) as f64 / n_luma / scale;
@@ -534,6 +1140,12 @@ struct ThumbJob {
     cancelled: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct ThumbWorkerState {
+    session: Option<Box<dyn VideoSession>>,
+    scratch: ScaleScratch,
+}
+
 struct ThumbShared {
     registry: ProviderRegistry,
     cache: ThumbnailCache,
@@ -542,7 +1154,7 @@ struct ThumbShared {
 }
 
 impl ThumbShared {
-    fn run(&self, job: ThumbJob) {
+    fn run(&self, job: ThumbJob, state: &mut ThumbWorkerState) {
         if job.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -550,14 +1162,27 @@ impl ThumbShared {
         let result = match self.cache.load(&key, color_of(&job.spec)) {
             Some(t) => Ok((t, true)),
             // A decoder that panics on a damaged file still answers the request.
-            None => catch_unwind(AssertUnwindSafe(|| {
-                render_thumbnail(&job.spec, &self.registry, &job.cancelled)
-            }))
-            .unwrap_or_else(|panic| Err(CatalogError::Internal(panic_message(panic.as_ref()))))
-            .map(|t| {
-                let _ = self.cache.store(&key, &t);
-                (t, false)
-            }),
+            None => {
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    render_thumbnail_with_state(
+                        &job.spec,
+                        &self.registry,
+                        &job.cancelled,
+                        &mut state.session,
+                        &mut state.scratch,
+                    )
+                }));
+                match res {
+                    Ok(r) => r.map(|t| {
+                        let _ = self.cache.store(&key, &t);
+                        (t, false)
+                    }),
+                    Err(panic) => {
+                        state.session = None;
+                        Err(CatalogError::Internal(panic_message(panic.as_ref())))
+                    }
+                }
+            }
         };
         if job.cancelled.load(Ordering::Acquire) {
             return;
@@ -588,7 +1213,7 @@ impl ThumbShared {
 pub struct ThumbnailTicket {
     id: u64,
     cancelled: Arc<AtomicBool>,
-    pool: WorkPool<ThumbJob>,
+    pool: WorkPool<ThumbJob, ThumbWorkerState>,
 }
 
 impl fmt::Debug for ThumbnailTicket {
@@ -626,7 +1251,7 @@ impl ThumbnailTicket {
 
 /// Renders thumbnails on a small pool, visible requests first, within the power profile.
 pub struct Thumbnailer {
-    pool: WorkPool<ThumbJob>,
+    pool: WorkPool<ThumbJob, ThumbWorkerState>,
     next_ticket: AtomicU64,
 }
 
@@ -667,7 +1292,11 @@ impl Thumbnailer {
             cache: cache_dir.map_or_else(ThumbnailCache::disabled, ThumbnailCache::new),
             events: Mutex::new(tx),
         });
-        let pool = WorkPool::new("thumbnails", 2, move |job: ThumbJob, _| shared.run(job));
+        let pool = WorkPool::new_with_state(
+            "thumbnails",
+            2,
+            move |job: ThumbJob, _, state: &mut ThumbWorkerState| shared.run(job, state),
+        );
         let (threads, lanes) = thumbnail_limits(power);
         pool.set_limits(threads, &lanes);
         (
@@ -734,6 +1363,7 @@ impl Drop for Thumbnailer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fc_color::ProfileRegistry;
 
     #[test]
     fn fits_keeping_aspect_and_rotation() {
@@ -779,5 +1409,48 @@ mod tests {
         let r = rotate_cw(&sq, 2, 2, 270);
         let firsts: Vec<u8> = r.chunks(4).map(|p| p[0]).collect();
         assert_eq!(firsts, [2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn fast_color_matches_reference_across_code_grid() {
+        let profiles = ProfileRegistry::with_builtins();
+        for profile_id in [Some("apple-log"), Some("rec709"), None] {
+            let profile = profile_id.map(|id| profiles.get(id).unwrap());
+            let depth = BitDepth::TEN;
+            let fast = FastColorPath::new(profile, None, None, depth).unwrap();
+            let ref_path = match profile {
+                Some(p) => ReferenceColorPath::Managed(Box::new(
+                    ReferencePipeline::new(
+                        p,
+                        p.yuv_format(None, None, depth),
+                        Grade::NEUTRAL,
+                        OutputTransform::rec709_view(&p.transfer),
+                    )
+                    .unwrap(),
+                )),
+                None => ReferenceColorPath::Unmanaged(YuvFormat {
+                    matrix: YuvMatrix::Bt709,
+                    range: Range::Limited,
+                    depth,
+                }),
+            };
+            let mut max_err = 0u8;
+            for yi in (64..=940).step_by(29) {
+                for ui in (64..=960).step_by(64) {
+                    for vi in (64..=960).step_by(64) {
+                        let ref_rgb = ref_path.rgb([yi as f64, ui as f64, vi as f64]);
+                        let ref_u8 = ref_rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let fast_u8 = fast.rgba_u8(yi as f32, ui as f32, vi as f32);
+                        for c in 0..3 {
+                            max_err = max_err.max(ref_u8[c].abs_diff(fast_u8[c]));
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err <= 1,
+                "profile {profile_id:?}: max channel error {max_err}/255 exceeds 1/255"
+            );
+        }
     }
 }

@@ -14,13 +14,13 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-type RunFn<J> = dyn Fn(J, &WorkPool<J>) + Send + Sync;
+type RunFn<J, S> = dyn Fn(J, &WorkPool<J, S>, &mut S) + Send + Sync;
 
-pub(crate) struct WorkPool<J: Send + 'static> {
-    inner: Arc<Inner<J>>,
+pub(crate) struct WorkPool<J: Send + 'static, S: Default + 'static = ()> {
+    inner: Arc<Inner<J, S>>,
 }
 
-impl<J: Send + 'static> Clone for WorkPool<J> {
+impl<J: Send + 'static, S: Default + 'static> Clone for WorkPool<J, S> {
     fn clone(&self) -> Self {
         WorkPool {
             inner: Arc::clone(&self.inner),
@@ -28,7 +28,7 @@ impl<J: Send + 'static> Clone for WorkPool<J> {
     }
 }
 
-impl<J: Send + 'static> fmt::Debug for WorkPool<J> {
+impl<J: Send + 'static, S: Default + 'static> fmt::Debug for WorkPool<J, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.lock();
         f.debug_struct("WorkPool")
@@ -46,12 +46,12 @@ impl<J: Send + 'static> fmt::Debug for WorkPool<J> {
     }
 }
 
-struct Inner<J: Send + 'static> {
+struct Inner<J: Send + 'static, S: Default + 'static> {
     name: &'static str,
     state: Mutex<State<J>>,
     /// Signalled whenever a job finishes or a worker exits.
     changed: Condvar,
-    run: Box<RunFn<J>>,
+    run: Box<RunFn<J, S>>,
 }
 
 struct State<J> {
@@ -66,13 +66,25 @@ struct Lane<J> {
     limit: usize,
 }
 
-impl<J: Send + 'static> WorkPool<J> {
+impl<J: Send + 'static> WorkPool<J, ()> {
     /// A pool with `lanes` lanes, all paused until [`WorkPool::set_limits`].
     pub fn new(
         name: &'static str,
         lanes: usize,
-        run: impl Fn(J, &WorkPool<J>) + Send + Sync + 'static,
-    ) -> WorkPool<J> {
+        run: impl Fn(J, &WorkPool<J, ()>) + Send + Sync + 'static,
+    ) -> WorkPool<J, ()> {
+        WorkPool::new_with_state(name, lanes, move |job, pool, ()| run(job, pool))
+    }
+}
+
+impl<J: Send + 'static, S: Default + 'static> WorkPool<J, S> {
+    /// A pool whose workers each keep a thread-local `S` across consecutive jobs and drop it
+    /// as soon as the worker exits when idle.
+    pub fn new_with_state(
+        name: &'static str,
+        lanes: usize,
+        run: impl Fn(J, &WorkPool<J, S>, &mut S) + Send + Sync + 'static,
+    ) -> WorkPool<J, S> {
         WorkPool {
             inner: Arc::new(Inner {
                 name,
@@ -224,7 +236,8 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn worker<J: Send + 'static>(pool: WorkPool<J>) {
+fn worker<J: Send + 'static, S: Default + 'static>(pool: WorkPool<J, S>) {
+    let mut local = S::default();
     let mut s = pool.lock();
     loop {
         let picked = if s.threads > s.max_threads {
@@ -246,8 +259,15 @@ fn worker<J: Send + 'static>(pool: WorkPool<J>) {
         s.lanes[lane].running += 1;
         drop(s);
         // A panicking job must not leave the counts wrong; the panic message is still
-        // printed by the panic hook.
-        let _ = catch_unwind(AssertUnwindSafe(|| (pool.inner.run)(job, &pool)));
+        // printed by the panic hook. Drop worker-local state on panic so a broken decoder is
+        // never reused.
+        if catch_unwind(AssertUnwindSafe(|| {
+            (pool.inner.run)(job, &pool, &mut local)
+        }))
+        .is_err()
+        {
+            local = S::default();
+        }
         s = pool.lock();
         s.lanes[lane].running -= 1;
         pool.inner.changed.notify_all();

@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::{TempDir, on_battery, plugged_in};
-use fc_catalog::thumbnail::render_thumbnail;
+use fc_catalog::thumbnail::{render_thumbnail, render_thumbnail_reference};
 use fc_catalog::{
     CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
     PairingStatus, PictureShape, ProbeCache, SourceRole, Thumbnail, ThumbnailEvent,
@@ -403,6 +403,86 @@ fn thumbnails_of_the_test_set() {
             eprintln!("cached thumbnail after {:?}", t.elapsed());
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn fast_thumbnails_match_reference_pipeline_on_real_clips() {
+    let Some(folder) = test_set() else {
+        return;
+    };
+    let cache = TempDir::new("footage-thumb-acc");
+    let imported = import(&importer(cache.path()), &folder, &on_battery());
+    let catalog = &imported.catalog;
+    let profiles = ProfileRegistry::with_builtins();
+    let reg = registry();
+    let cancelled = AtomicBool::new(false);
+
+    // Every clip's proxy (10-bit 4:2:0, landscape/portrait/anamorphic, Apple Log + Rec.709),
+    // plus originals covering 10-bit 4:2:2 HEVC (C075), 8-bit 4:2:0 H.264 (C128) and ProRes (C120).
+    for c in clips() {
+        let name = c["id"].as_str().unwrap();
+        let id = id_of(catalog, &c);
+        let spec = catalog
+            .thumbnail_spec(id, &profiles, None, ThumbnailSize::DEFAULT)
+            .unwrap();
+        let fast = render_thumbnail(&spec, &reg, &cancelled).unwrap();
+        let reference = render_thumbnail_reference(&spec, &reg, &cancelled).unwrap();
+        assert_eq!(
+            (fast.width, fast.height),
+            (reference.width, reference.height),
+            "{name}"
+        );
+        assert_eq!(fast.color, reference.color, "{name}");
+        let max_err = fast
+            .rgba
+            .iter()
+            .zip(&reference.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_err <= 1,
+            "{name} proxy: max channel diff {max_err}/255 exceeds 1/255"
+        );
+    }
+
+    for name in ["C075", "C128", "C120"] {
+        let c = clips()
+            .into_iter()
+            .find(|c| c["id"].as_str() == Some(name))
+            .unwrap();
+        let id = id_of(catalog, &c);
+        let mut spec = catalog
+            .thumbnail_spec(id, &profiles, None, ThumbnailSize::DEFAULT)
+            .unwrap();
+        let entry = catalog.get(id).unwrap();
+        let (stream, video) = entry.original.video().unwrap();
+        spec.role = SourceRole::Original;
+        spec.path = entry.original.path().to_path_buf();
+        spec.stamp = entry.original.stamp;
+        spec.stream = stream.index;
+        spec.rotation = video.rotation;
+        spec.sample_aspect_ratio = video.sample_aspect_ratio;
+        spec.tagged = video.color.clone();
+        let fast = render_thumbnail(&spec, &reg, &cancelled).unwrap();
+        let reference = render_thumbnail_reference(&spec, &reg, &cancelled).unwrap();
+        assert_eq!(
+            (fast.width, fast.height),
+            (reference.width, reference.height),
+            "{name} orig"
+        );
+        let max_err = fast
+            .rgba
+            .iter()
+            .zip(&reference.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_err <= 1,
+            "{name} original: max channel diff {max_err}/255 exceeds 1/255"
+        );
     }
 }
 
