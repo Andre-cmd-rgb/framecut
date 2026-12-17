@@ -1295,6 +1295,48 @@ mod tests {
         assert!(l.safe.contains(&l.ink, 1e-5));
     }
 
+    /// Characters that belong to no script or to several stay with the Arabic around them:
+    /// vowel marks and a shadda on their letters, the Arabic comma, a zero-width non-joiner
+    /// in a Persian word and a zero-width joiner holding a letter in its joining form. Arabic
+    /// digits take the Arabic font and read left to right; Western digits stay in Inter.
+    #[test]
+    fn marks_joiners_and_shared_characters_stay_with_arabic() {
+        let arabic = font_id("Noto Sans Arabic");
+        let phrase = "مُحَمَّد، الصويرة";
+        let persian = "می\u{200C}خواهم";
+        let joined = "ل\u{200D}";
+        let digits = "١٢";
+        let text = format!("{phrase} {persian} {digits} 2026 {joined}");
+        let l = layout(&spec(Template::CenteredTitle, &[&text]), 1920, 1080);
+        assert_eq!(l.lines.len(), 1);
+        let line = &l.lines[0];
+        assert!(line.right_to_left);
+        assert!(line.glyphs.iter().all(|g| g.id != 0), "no boxes: {line:?}");
+        let glyphs = line_glyphs(line);
+        let contains = |part: &[(FontId, u32)]| glyphs.windows(part.len()).any(|w| w == part);
+        // Each part is one run of the Arabic font, shaped as a whole.
+        for (part, rtl) in [
+            (phrase, true),
+            (persian, true),
+            (joined, true),
+            (digits, false),
+        ] {
+            let alone = ids_in(line, arabic, part, rtl);
+            assert!(!alone.is_empty() && contains(&alone), "{part}: {glyphs:?}");
+        }
+        // The joiner keeps the lam in its initial form; the non-joiner breaks the word.
+        let lam = ids_in(line, arabic, "ل", true);
+        assert_ne!(ids_in(line, arabic, joined, true), lam);
+        let broken = [
+            ids_in(line, arabic, "خواهم", true),
+            ids_in(line, arabic, "می", true),
+        ];
+        assert_eq!(ids_in(line, arabic, persian, true), broken.concat());
+        // Only the Western year is in Inter.
+        let latin: Vec<_> = glyphs.iter().filter(|g| g.0 == INTER).copied().collect();
+        assert_eq!(latin, ids_in(line, INTER, "2026", false));
+    }
+
     #[test]
     fn default_alignment_is_mirrored_for_right_to_left_text() {
         let right_edge = |l: &TitleLayout, line: &LayoutLine| line.x + line.width - l.safe.x1;
