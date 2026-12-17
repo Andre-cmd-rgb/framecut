@@ -44,11 +44,21 @@ pub(crate) fn explain(lines: &[String]) -> Option<&str> {
     lines.last().map(String::as_str)
 }
 
-unsafe extern "C" fn route(avcl: *mut c_void, level: c_int, fmt: *const c_char, vl: ffi::va_list) {
+/// The log callback. Its last parameter is C's `va_list`, which the bindings spell per target
+/// (a pointer on Windows and macOS, `*mut __va_list_tag` on x86-64 Linux, a struct on ARM
+/// Linux), so it is generic: `install` instantiates it with exactly the type the bindings
+/// declare, and FFmpeg's functions that take the list back are called through pointers
+/// declared with that same type.
+unsafe extern "C" fn route<V>(avcl: *mut c_void, level: c_int, fmt: *const c_char, vl: V) {
     let capturing = CAPTURED.try_with(|c| c.borrow().is_some()).unwrap_or(false);
     if !capturing {
-        // SAFETY: forwarding FFmpeg's own arguments unchanged.
-        unsafe { ffi::av_log_default_callback(avcl, level, fmt, vl) };
+        // SAFETY: `av_log_default_callback` takes the callback's arguments, with `V` being
+        // the bindings' type for its `va_list` parameter; forwarded unchanged.
+        unsafe {
+            let default: unsafe extern "C" fn(*mut c_void, c_int, *const c_char, V) =
+                std::mem::transmute_copy(&(ffi::av_log_default_callback as *const c_void));
+            default(avcl, level, fmt, vl);
+        }
         return;
     }
     if level > ffi::AV_LOG_WARNING {
@@ -56,10 +66,22 @@ unsafe extern "C" fn route(avcl: *mut c_void, level: c_int, fmt: *const c_char, 
     }
     let mut line = [0 as c_char; 1024];
     // No "[context @ address]" prefix: the caller knows the context.
-    let mut print_prefix = 0;
-    // SAFETY: formats into our buffer; FFmpeg truncates and NUL-terminates.
+    let mut print_prefix: c_int = 0;
+    // SAFETY: as above, for `av_log_format_line2`; it formats into our buffer, truncating
+    // and NUL-terminating.
     unsafe {
-        ffi::av_log_format_line2(
+        type FormatLine<V> = unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            *const c_char,
+            V,
+            *mut c_char,
+            c_int,
+            *mut c_int,
+        ) -> c_int;
+        let format_line: FormatLine<V> =
+            std::mem::transmute_copy(&(ffi::av_log_format_line2 as *const c_void));
+        format_line(
             avcl,
             level,
             fmt,
@@ -67,8 +89,8 @@ unsafe extern "C" fn route(avcl: *mut c_void, level: c_int, fmt: *const c_char, 
             line.as_mut_ptr(),
             line.len() as c_int,
             &mut print_prefix,
-        )
-    };
+        );
+    }
     if let Some(text) = cstr(line.as_ptr()) {
         let _ = CAPTURED.try_with(|c| {
             if let Some(buf) = c.borrow_mut().as_mut() {

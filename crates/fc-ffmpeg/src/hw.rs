@@ -298,6 +298,9 @@ mod d3d11 {
     }
 
     /// The immediate context's `ID3D11Multithread`, when multithread protection is on.
+    /// `FRAMECUT_D3D11_PRIVATE_LOCK` set in the environment turns sharing it off (each session
+    /// then takes FFmpeg's own mutex), for comparing the two; on the 60 fps cuts bench they
+    /// measured the same.
     ///
     /// SAFETY: `context` is a live ID3D11DeviceContext.
     unsafe fn multithread_lock(context: *mut c_void) -> Option<*mut c_void> {
