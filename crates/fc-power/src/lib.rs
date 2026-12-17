@@ -8,10 +8,15 @@
 //! This crate is platform-independent. A platform adapter (see `fc-platform`) implements
 //! [`PowerMonitor`] and feeds observations to [`PowerPolicy`]. Every other module reads the
 //! current [`PowerProfile`] and reacts to changes; none checks the battery itself.
+//!
+//! A pure helper, [`composition_limits`], bounds the decoder sessions and surfaces composited
+//! playback holds.
 
+mod composition;
 mod policy;
 mod profile;
 
+pub use composition::{CompositionLimits, composition_limits};
 pub use policy::{PowerPolicy, Subscription};
 pub use profile::{
     BackgroundJobs, ExportPolicy, GpuPreference, MachineInfo, PowerProfile, PreviewCeiling,
