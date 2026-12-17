@@ -34,6 +34,7 @@ use crate::library::{self, Library, LibraryEvent};
 use crate::media::{Marks, MediaItem};
 use crate::playback::{PlaybackHub, Shown};
 use crate::power::PowerWatch;
+use crate::project_commands::SaveQueue;
 use crate::project_file::ProjectFile;
 use crate::resolver::CatalogResolver;
 use crate::settings::{Layout, Settings};
@@ -199,8 +200,8 @@ pub struct Workspace {
     pub(crate) hub: Option<Rc<PlaybackHub>>,
     pub(crate) autosave_task: Option<Task<()>>,
     pub(crate) save_task: Option<Task<()>>,
-    /// A save asked for while another was writing; runs when it finishes.
-    pub(crate) save_again: Option<PathBuf>,
+    /// Saves asked for while another was writing; each runs when the one before finishes.
+    pub(crate) save_queue: SaveQueue,
     pub(crate) window_title: String,
     settings_path: Option<PathBuf>,
     timeline_transport: Rc<dyn Transport>,
@@ -389,7 +390,7 @@ impl Workspace {
             hub,
             autosave_task: None,
             save_task: None,
-            save_again: None,
+            save_queue: SaveQueue::new(),
             window_title: String::new(),
             settings_path: init.settings_path,
             timeline_transport,

@@ -8,8 +8,8 @@
 //! clean or already autosaved. It writes a recovery copy in the app's data folder and never
 //! overwrites the user's file behind their back.
 
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Project files end in `.framecut`.
@@ -20,6 +20,9 @@ pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectFile {
+    /// Tells this open project from the next one, so a save that finishes after another
+    /// project was opened never marks the new one saved.
+    id: u64,
     path: Option<PathBuf>,
     name: String,
     generation: u64,
@@ -30,13 +33,20 @@ pub struct ProjectFile {
 impl ProjectFile {
     /// A project that has never been saved, with nothing to save yet.
     pub fn new(name: impl Into<String>) -> ProjectFile {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         ProjectFile {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             path: None,
             name: name.into(),
             generation: 0,
             saved: 0,
             autosaved: 0,
         }
+    }
+
+    /// Different for every project opened or created in this run.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// A project just read from `path`.
@@ -100,18 +110,26 @@ impl ProjectFile {
     }
 
     /// The recovery copy in `dir`: named after the project and, for saved projects, a hash of
-    /// its path, so two projects with the same name never share one.
+    /// its path, so two projects with the same name never share one. The hash is stable
+    /// across builds, so a project keeps its recovery file after an update.
     pub fn autosave_path(&self, dir: &Path) -> PathBuf {
         let stem = match &self.path {
-            Some(p) => {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                p.hash(&mut h);
-                format!("{}-{:08x}", self.name, h.finish() as u32)
-            }
+            Some(p) => format!("{}-{:08x}", self.name, stable_hash(&p.to_string_lossy())),
             None => self.name.clone(),
         };
         dir.join(format!("{stem}.{EXTENSION}"))
     }
+}
+
+/// 64-bit FNV-1a, truncated. Unlike `DefaultHasher`, its value never changes between Rust
+/// versions or platforms.
+fn stable_hash(text: &str) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h as u32
 }
 
 /// `<local data dir>/Framecut/Autosave`.
@@ -181,6 +199,15 @@ mod tests {
             ProjectFile::new("Untitled").autosave_path(dir),
             dir.join("Untitled.framecut")
         );
+        // Recovery names must not change between builds: FNV-1a's published test vector.
+        assert_eq!(stable_hash("a"), 0x8601_ec8c);
+        assert_eq!(
+            ProjectFile::opened(PathBuf::from("C:/films/Trip.framecut")).autosave_path(dir),
+            a
+        );
+        // Every project gets its own identity, so late saves can tell them apart.
+        assert_ne!(ProjectFile::new("A").id(), ProjectFile::new("A").id());
+        assert_eq!(f.clone().id(), f.id());
         assert_eq!(
             with_extension(PathBuf::from("a/b")),
             PathBuf::from("a/b.framecut")

@@ -1,9 +1,12 @@
 //! Project file commands: save, save as, open, autosave and the unsaved-changes prompt.
 //!
 //! Saves write a copy of the project on a background thread through `fc-timeline`'s atomic
-//! save, one at a time. Autosave is a single timer that exists only while there are changes
-//! no copy holds yet (see `project_file.rs`).
+//! save, one at a time (two writes to one file at once would share its temporary file), and
+//! never on the UI thread, including the save the unsaved-changes prompt asks for. Autosave is
+//! a single timer that exists only while there are changes no copy holds yet (see
+//! `project_file.rs`).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use fc_timeline::Project;
@@ -15,6 +18,20 @@ use crate::workspace::Workspace;
 
 /// What to do after the user agreed to leave the current project.
 pub type Then = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// One save: the project as it was when the save was asked for.
+pub(crate) struct SaveJob {
+    project: Project,
+    path: PathBuf,
+    /// The [`ProjectFile::id`] it belongs to.
+    file: u64,
+    generation: u64,
+    /// Runs after the save worked (the unsaved-changes prompt's next step).
+    then: Option<Then>,
+}
+
+/// Saves waiting for the one being written, oldest first.
+pub(crate) type SaveQueue = VecDeque<SaveJob>;
 
 impl Workspace {
     /// Records a change to the project and makes sure an autosave will follow.
@@ -65,17 +82,24 @@ impl Workspace {
 
     pub fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.file.path().map(Path::to_path_buf) {
-            Some(path) => self.write_project(path, cx),
+            Some(path) => self.write_project(path, None, window, cx),
             None => self.save_project_as(window, cx),
         }
     }
 
-    pub fn save_project_as(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_project_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as_then(None, window, cx);
+    }
+
+    /// Asks where to save, saves there, then runs `then` if the save worked.
+    fn save_as_then(&mut self, then: Option<Then>, window: &mut Window, cx: &mut Context<Self>) {
         let chosen =
             cx.prompt_for_new_path(&self.project_dir(), Some(&self.file.suggested_file_name()));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(path))) = chosen.await {
-                let _ = this.update(cx, |this, cx| this.write_project(with_extension(path), cx));
+                let _ = this.update_in(cx, move |this, window, cx| {
+                    this.write_project(with_extension(path), then, window, cx)
+                });
             }
         })
         .detach();
@@ -128,7 +152,7 @@ impl Workspace {
                 path: m.path.clone(),
                 duration: m.duration,
                 day: "Unknown".into(),
-                proxy_status: if m.path.exists() {
+                proxy_status: if m.path.is_file() {
                     "Reading…".into()
                 } else {
                     "Offline".into()
@@ -136,9 +160,10 @@ impl Workspace {
                 thumbnail: None,
             })
             .collect();
+        // Only files: a media path that names a folder must not import the whole folder.
         let present: Vec<PathBuf> = media
             .iter()
-            .filter(|m| m.path.exists())
+            .filter(|m| m.path.is_file())
             .map(|m| m.path.clone())
             .collect();
         let file = ProjectFile::opened(path);
@@ -157,64 +182,89 @@ impl Workspace {
         }
     }
 
-    /// Saves the project to `path` on a background thread. A save asked for while another is
-    /// writing runs right after it.
-    fn write_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Saves the project as it is now to `path` on a background thread, then runs `then` if
+    /// the save worked. A save asked for while another is writing waits for it.
+    fn write_project(
+        &mut self,
+        path: PathBuf,
+        then: Option<Then>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = SaveJob {
+            project: self.project.clone(),
+            path,
+            file: self.file.id(),
+            generation: self.file.generation(),
+            then,
+        };
         if self.save_task.is_some() {
-            self.save_again = Some(path);
-            return;
+            self.save_queue.push_back(job);
+        } else {
+            self.start_save(job, window, cx);
         }
-        let project = self.project.clone();
-        let generation = self.file.generation();
-        self.save_task = Some(cx.spawn(async move |this, cx| {
+    }
+
+    fn start_save(&mut self, job: SaveJob, window: &mut Window, cx: &mut Context<Self>) {
+        let SaveJob {
+            project,
+            path,
+            file,
+            generation,
+            then,
+        } = job;
+        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
             let target = path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { write(&project, &target) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, move |this, window, cx| {
                 this.save_task = None;
-                this.saved(generation, path, result, cx);
-                if let Some(next) = this.save_again.take() {
-                    this.write_project(next, cx);
+                let ok = this.saved(file, generation, path, result, cx);
+                if let Some(next) = this.save_queue.pop_front() {
+                    this.start_save(next, window, cx);
+                }
+                if ok && let Some(then) = then {
+                    then(this, window, cx);
                 }
             });
         }));
     }
 
+    /// A save finished. Only a save of the project still open changes its file state; one of
+    /// a project closed meanwhile is just reported. Returns whether it worked.
     fn saved(
         &mut self,
+        file: u64,
         generation: u64,
         path: PathBuf,
         result: Result<(), String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match result {
             Ok(()) => {
-                // The recovery copy of the old name is no longer needed.
-                let old_recovery =
-                    project_file::autosave_dir().map(|d| self.file.autosave_path(&d));
-                self.file.saved(generation, path);
-                if !self.file.is_dirty() {
-                    self.autosave_task = None;
-                    if let Some(p) = old_recovery {
-                        let _ = std::fs::remove_file(p);
+                if self.file.id() == file {
+                    // The recovery copy of the old name is no longer needed.
+                    let old_recovery =
+                        project_file::autosave_dir().map(|d| self.file.autosave_path(&d));
+                    self.file.saved(generation, path.clone());
+                    if !self.file.is_dirty() {
+                        self.autosave_task = None;
+                        if let Some(p) = old_recovery {
+                            let _ = std::fs::remove_file(p);
+                        }
                     }
                 }
-                let name = self.file.name().to_string();
+                let name = project_file::name_of(&path);
                 self.show_message(format!("Saved {name}"), false, cx);
+                true
             }
-            Err(e) => self.show_message(format!("Cannot save {}: {e}", path.display()), true, cx),
+            Err(e) => {
+                self.show_message(format!("Cannot save {}: {e}", path.display()), true, cx);
+                false
+            }
         }
-    }
-
-    /// Saves now, on this thread, for the unsaved-changes prompt. Returns whether it worked.
-    fn save_blocking(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        let generation = self.file.generation();
-        let result = write(&self.project, &path);
-        let ok = result.is_ok();
-        self.saved(generation, path, result, cx);
-        ok
     }
 
     /// Runs `then` once the user has saved or discarded unsaved changes. Without changes it
@@ -248,25 +298,13 @@ impl Workspace {
         .detach();
     }
 
+    /// Saves (asking where for a new project), then runs `then` once the file is written. If
+    /// the save fails or the user cancels the dialog, `then` never runs.
     fn save_then(&mut self, window: &mut Window, cx: &mut Context<Self>, then: Then) {
-        if let Some(path) = self.file.path().map(Path::to_path_buf) {
-            if self.save_blocking(path, cx) {
-                then(self, window, cx);
-            }
-            return;
+        match self.file.path().map(Path::to_path_buf) {
+            Some(path) => self.write_project(path, Some(then), window, cx),
+            None => self.save_as_then(Some(then), window, cx),
         }
-        let chosen =
-            cx.prompt_for_new_path(&self.project_dir(), Some(&self.file.suggested_file_name()));
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = chosen.await {
-                let _ = this.update_in(cx, move |this, window, cx| {
-                    if this.save_blocking(with_extension(path), cx) {
-                        then(this, window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     /// The window's close button: asks about unsaved changes, then quits.
