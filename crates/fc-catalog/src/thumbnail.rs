@@ -45,10 +45,11 @@ use crate::pool::{WorkPool, panic_message};
 use crate::qoi;
 use crate::suggest::{yuv_matrix, yuv_range};
 
-/// Version of the thumbnail cache. Bump when rendering changes.
-pub const THUMBNAIL_FORMAT: u32 = 1;
+/// Version of the thumbnail cache. Bump when rendering changes. 2: the viewer's highlight
+/// roll-off and sRGB monitor encoding (version 1 thumbnails clip and look milky).
+pub const THUMBNAIL_FORMAT: u32 = 2;
 /// Subfolder of the cache directory for thumbnails.
-pub const THUMBNAIL_DIR: &str = "thumb-v1";
+pub const THUMBNAIL_DIR: &str = "thumb-v2";
 
 /// The box a thumbnail must fit in. Pictures keep their display aspect ratio and are never
 /// enlarged.
@@ -138,8 +139,9 @@ pub enum ThumbnailColor {
     Unmanaged,
 }
 
-/// A small display-ready picture: RGBA8, rows top to bottom, already rotated. Values are a
-/// Rec.709 display signal, shown on an sRGB display as is, like the viewer does.
+/// A small display-ready picture: RGBA8, rows top to bottom, already rotated. Values are the
+/// neutral Rec.709 view re-encoded for an sRGB monitor, as the viewer draws it; show them as
+/// they are.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Thumbnail {
     pub width: u32,
@@ -721,15 +723,23 @@ fn thumbnail_decode_prefs() -> DecodePreferences {
     }
 }
 
+/// A decoder kept open between clips, and the color tags of the stream it was opened or
+/// switched for.
+type ReusedSession = (Box<dyn VideoSession>, ColorTags);
+
 fn decode_thumbnail_frame(
     spec: &ThumbnailSpec,
     registry: &ProviderRegistry,
-    session_slot: &mut Option<Box<dyn VideoSession>>,
+    session_slot: &mut Option<ReusedSession>,
 ) -> Result<VideoFrame, CatalogError> {
-    if let Some(session) = session_slot.as_mut() {
-        let switched = session
-            .switch_source(&spec.path, spec.stream)
-            .unwrap_or(false);
+    if let Some((session, tagged)) = session_slot.as_mut() {
+        // A switched decoder keeps the first stream's container color tags and stamps them
+        // on frames whose bitstream carries none, so only a stream tagged the same way may
+        // continue on it; anything else opens a decoder of its own.
+        let switched = *tagged == spec.tagged
+            && session
+                .switch_source(&spec.path, spec.stream)
+                .unwrap_or(false);
         if switched {
             let sought = match spec.at {
                 Some(at) => session.seek(at),
@@ -751,7 +761,7 @@ fn decode_thumbnail_frame(
     let frame = session.next_frame()?.ok_or_else(|| {
         MediaError::Unsupported(format!("{} has no video frames", spec.path.display()))
     })?;
-    *session_slot = Some(session);
+    *session_slot = Some((session, spec.tagged.clone()));
     Ok(frame)
 }
 
@@ -916,7 +926,7 @@ fn render_thumbnail_with_state(
     spec: &ThumbnailSpec,
     registry: &ProviderRegistry,
     cancelled: &AtomicBool,
-    session_slot: &mut Option<Box<dyn VideoSession>>,
+    session_slot: &mut Option<ReusedSession>,
     scratch: &mut ScaleScratch,
 ) -> Result<Thumbnail, CatalogError> {
     let frame = decode_thumbnail_frame(spec, registry, session_slot)?;
@@ -1147,7 +1157,7 @@ struct ThumbJob {
 
 #[derive(Default)]
 struct ThumbWorkerState {
-    session: Option<Box<dyn VideoSession>>,
+    session: Option<ReusedSession>,
     scratch: ScaleScratch,
 }
 
@@ -1416,6 +1426,80 @@ mod tests {
         assert_eq!(firsts, [2, 4, 1, 3]);
     }
 
+    /// A session that counts switch attempts and never switches.
+    #[derive(Debug)]
+    struct Switches(
+        Arc<std::sync::atomic::AtomicUsize>,
+        fc_media::VideoSessionInfo,
+    );
+
+    impl VideoSession for Switches {
+        fn info(&self) -> &fc_media::VideoSessionInfo {
+            &self.1
+        }
+        fn seek(&mut self, _: Time) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+            Ok(None)
+        }
+        fn switch_source(&mut self, _: &std::path::Path, _: u32) -> Result<bool, MediaError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+    }
+
+    /// A kept decoder carries its first stream's container color tags, so it may only
+    /// continue with a stream tagged the same way.
+    #[test]
+    fn decoders_are_reused_only_for_streams_tagged_alike() {
+        use fc_media::{ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristic};
+        let rec709 = ColorTags {
+            matrix: MatrixCoefficients::Bt709,
+            primaries: ColorPrimaries::Bt709,
+            transfer: TransferCharacteristic::Bt709,
+            range: ColorRange::Limited,
+        };
+        let wide = ColorTags {
+            matrix: MatrixCoefficients::Bt2020Ncl,
+            primaries: ColorPrimaries::Bt2020,
+            transfer: TransferCharacteristic::Unknown,
+            range: ColorRange::Limited,
+        };
+        let spec = |tagged: &ColorTags| ThumbnailSpec {
+            media: MediaId(1),
+            role: SourceRole::Proxy,
+            path: PathBuf::from("/card/Proxy/C001.mov"),
+            stamp: FileStamp {
+                size: 1,
+                modified: None,
+            },
+            stream: 0,
+            rotation: 0,
+            sample_aspect_ratio: None,
+            tagged: tagged.clone(),
+            profile: None,
+            at: None,
+            size: ThumbnailSize::DEFAULT,
+        };
+        // No providers: whatever is not switched fails to open, which is fine here.
+        let registry = ProviderRegistry::new();
+        for (next, tries) in [(&rec709, 1), (&wide, 0)] {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let info = fc_media::VideoSessionInfo {
+                provider: "test",
+                decoder: "test".into(),
+                path: fc_media::DecodePath::Software { threads: 1 },
+                fallback_reason: None,
+            };
+            let mut slot: Option<ReusedSession> =
+                Some((Box::new(Switches(Arc::clone(&count), info)), rec709.clone()));
+            assert!(decode_thumbnail_frame(&spec(next), &registry, &mut slot).is_err());
+            assert_eq!(count.load(Ordering::SeqCst), tries, "{next:?}");
+            assert!(slot.is_none());
+        }
+    }
+
     #[test]
     fn fast_color_matches_reference_across_code_grid() {
         let profiles = ProfileRegistry::with_builtins();
@@ -1457,5 +1541,151 @@ mod tests {
                 "profile {profile_id:?}: max channel error {max_err}/255 exceeds 1/255"
             );
         }
+    }
+
+    /// The fast path against the `f64` reference on every luma code (whole and halfway, as
+    /// averaged pixels are), chroma from the neutral axis to past both ends, a dense grey
+    /// ramp, limited and full range at 8, 10 and 12 bits, and every curve family a profile
+    /// can name. Codes below black and above white (Apple Log's toe, super-whites above 940)
+    /// are included.
+    #[test]
+    fn fast_color_matches_reference_on_full_code_grids() {
+        use fc_color::transfer::{Bt1886, LogLinearToe, TransferTable};
+        let builtins = ProfileRegistry::with_builtins();
+        let apple = builtins.get("apple-log").unwrap().clone();
+        let rec709 = builtins.get("rec709").unwrap().clone();
+        let with = |base: &InputProfile, id: &str, transfer: TransferCurve| InputProfile {
+            id: id.into(),
+            transfer,
+            ..base.clone()
+        };
+        let log_c = TransferCurve::LogLinearToe(LogLinearToe {
+            cut: 0.010_591,
+            a: 5.555_556,
+            b: 0.052_272,
+            c: 0.247_190,
+            d: 0.385_537,
+            e: 5.367_655,
+            f: 0.092_809,
+        });
+        let table = TransferCurve::Table(TransferTable {
+            values: (0..=32)
+                .map(|i| (f64::from(i) / 32.0).powf(2.2) * 4.0)
+                .collect(),
+        });
+        let mut profiles: Vec<Option<InputProfile>> = vec![None, Some(apple.clone())];
+        profiles.push(Some(rec709.clone()));
+        profiles.push(Some(with(&apple, "wide-linear", TransferCurve::Linear)));
+        profiles.push(Some(with(&apple, "wide-srgb", TransferCurve::Srgb)));
+        profiles.push(Some(with(
+            &rec709,
+            "lifted-1886",
+            TransferCurve::Bt1886(Bt1886 {
+                gamma: 2.4,
+                black: 0.001,
+            }),
+        )));
+        profiles.push(Some(with(&apple, "wide-logc", log_c.clone())));
+        profiles.push(Some(with(&rec709, "709-logc", log_c)));
+        profiles.push(Some(with(&apple, "wide-table", table)));
+        profiles.push(Some(with(
+            &rec709,
+            "709-apple-log",
+            TransferCurve::AppleLog(AppleLog::PUBLISHED),
+        )));
+
+        let mut worst = (0u8, String::new());
+        let mut off_by_one = 0usize;
+        let mut total = 0usize;
+        for profile in &profiles {
+            let matrices: &[YuvMatrix] = if profile.is_none() {
+                &[YuvMatrix::Bt601, YuvMatrix::Bt709, YuvMatrix::Bt2020Ncl]
+            } else {
+                &[YuvMatrix::Bt2020Ncl]
+            };
+            for &matrix in matrices {
+                for depth in [BitDepth::EIGHT, BitDepth::TEN, BitDepth::TWELVE] {
+                    for range in [Range::Limited, Range::Full] {
+                        let fast =
+                            FastColorPath::new(profile.as_ref(), Some(matrix), Some(range), depth)
+                                .unwrap();
+                        let fmt = YuvFormat {
+                            matrix,
+                            range,
+                            depth,
+                        };
+                        let reference = match profile {
+                            Some(p) => ReferenceColorPath::Managed(Box::new(
+                                ReferencePipeline::new(
+                                    p,
+                                    fmt,
+                                    Grade::NEUTRAL,
+                                    OutputTransform::rec709_view(&p.transfer),
+                                )
+                                .unwrap(),
+                            )),
+                            None => ReferenceColorPath::Unmanaged(fmt),
+                        };
+                        let max = depth.max_code();
+                        let l = range.levels(depth);
+                        let (z, s) = (l.chroma_zero, l.chroma_span);
+                        let chroma = [
+                            0.0,
+                            z - s / 2.0,
+                            z - s / 4.0,
+                            z,
+                            z + s / 4.0,
+                            z + s / 2.0,
+                            max,
+                        ];
+                        // Every code and the halfway point after it; 12-bit every eighth.
+                        let step = if depth == BitDepth::TWELVE { 4.0 } else { 0.5 };
+                        let mut check = |codes: [f64; 3]| {
+                            let want = reference
+                                .rgb(codes)
+                                .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                            let got =
+                                fast.rgba_u8(codes[0] as f32, codes[1] as f32, codes[2] as f32);
+                            total += 1;
+                            for c in 0..3 {
+                                let e = want[c].abs_diff(got[c]);
+                                off_by_one += usize::from(e == 1);
+                                if e > worst.0 {
+                                    worst = (
+                                        e,
+                                        format!(
+                                            "{:?} {matrix:?} {}-bit {range:?} codes {codes:?}: \
+                                             reference {want:?}, fast {got:?}",
+                                            profile.as_ref().map(|p| &p.id),
+                                            depth.bits()
+                                        ),
+                                    );
+                                }
+                            }
+                        };
+                        let mut y = 0.0;
+                        while y <= max {
+                            for &u in &chroma {
+                                for &v in &chroma {
+                                    check([y, u, v]);
+                                }
+                            }
+                            y += step;
+                        }
+                        // The grey ramp, finely.
+                        let mut y = 0.0;
+                        while y <= max {
+                            check([y, z, z]);
+                            y += step / 8.0;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{total} pixels, {off_by_one} channels off by one; worst {}: {}",
+            worst.0, worst.1
+        );
+        assert!(worst.0 <= 1, "{}", worst.1);
     }
 }

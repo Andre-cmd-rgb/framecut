@@ -238,6 +238,8 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 fn worker<J: Send + 'static, S: Default + 'static>(pool: WorkPool<J, S>) {
     let mut local = S::default();
+    // Whether `local` may hold something a job left (an open decoder).
+    let mut used = false;
     let mut s = pool.lock();
     loop {
         let picked = if s.threads > s.max_threads {
@@ -252,10 +254,21 @@ fn worker<J: Send + 'static, S: Default + 'static>(pool: WorkPool<J, S>) {
             })
         };
         let Some((lane, job)) = picked else {
+            if used {
+                // Drop what the jobs left before this worker counts as gone, so a returned
+                // `wait_idle` means it is closed. Unlocked, since closing a decoder can take
+                // a while; work queued meanwhile counts on this worker and is picked up next.
+                drop(s);
+                local = S::default();
+                used = false;
+                s = pool.lock();
+                continue;
+            }
             s.threads -= 1;
             pool.inner.changed.notify_all();
             return;
         };
+        used = true;
         s.lanes[lane].running += 1;
         drop(s);
         // A panicking job must not leave the counts wrong; the panic message is still
@@ -330,6 +343,38 @@ mod tests {
         pool.set_limits(1, &[1, 1]);
         pool.wait_idle();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![12, 1, 2, 10]);
+    }
+
+    /// What jobs leave in worker state (an open decoder) is gone once the pool is idle.
+    #[test]
+    fn worker_state_is_dropped_before_wait_idle_returns() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Default)]
+        struct Held(bool);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                if self.0 {
+                    // Closing takes a moment, which a racing `wait_idle` would miss.
+                    std::thread::yield_now();
+                    LIVE.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let pool = WorkPool::new_with_state("test", 1, |_: u32, _, held: &mut Held| {
+            if !held.0 {
+                held.0 = true;
+                LIVE.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        pool.set_limits(3, &[3]);
+        for round in 0..20 {
+            for n in 0..10 {
+                pool.push(0, n, false);
+            }
+            pool.wait_idle();
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0, "round {round}");
+            assert_eq!(pool.threads(), 0);
+        }
     }
 
     #[test]
