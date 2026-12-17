@@ -11,7 +11,7 @@ Notes for anyone changing the code, human or agent. Read [README.md](README.md) 
 - **Shared contracts.** Changing a type in `fc-core` or `fc-media` (or any crate other crates depend on) means updating its tests and every implementation in the same change.
 - **Exact time.** Use `fc_core::Time`, `TimeBase` and `FrameRate`. Never time media with floats or frame counts times nominal rate; use presentation timestamps.
 - **Footage is read-only and out of git.** See [testdata/README.md](testdata/README.md). The owner's originals live outside the repo and must never be touched.
-- **Headless by default.** The owner uses this machine while agents work. Never open windows, launch the app, take screenshots or play sound unless asked. Benches run with `--headless`; tests that would make sound are opt-in (`FRAMECUT_DEVICE_TESTS=1`).
+- **Headless by default; the screen is one-at-a-time.** The owner may be using this machine. Open windows, launch the app, take screenshots or play sound only when the owner has allowed screen use, and only through `scripts/screen.sh` (one holder machine-wide, first come, first served). Hold it for a whole visual check and close every window you opened before releasing it. Benches run with `--headless` unless a windowed run is the point; tests that would make sound are opt-in (`FRAMECUT_DEVICE_TESTS=1`).
 
 ## Setup (Windows)
 

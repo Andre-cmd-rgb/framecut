@@ -17,7 +17,7 @@
 
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
-queue="$root/target/.heavy/queue"
+queue="$root/target/.heavy/${FRAMECUT_HEAVY_QUEUE:-queue}"
 mkdir -p "$queue"
 slots="${FRAMECUT_HEAVY_SLOTS:-2}"
 
