@@ -19,8 +19,9 @@ use thiserror::Error;
 pub enum Interpolation {
     /// Blend the 8 surrounding lattice points.
     Trilinear,
-    /// Blend the 4 points of the enclosing tetrahedron; better on the neutral axis and
-    /// what Resolve uses by default.
+    /// Blend the 4 points of the enclosing tetrahedron; better on the neutral axis (Resolve
+    /// offers it as the higher-quality choice). The GPU shader samples LUTs with hardware
+    /// trilinear filtering, so compare GPU output with [`Interpolation::Trilinear`].
     #[default]
     Tetrahedral,
 }
@@ -308,6 +309,7 @@ impl CubeLut {
         let mut min: Option<[f64; 3]> = None;
         let mut max: Option<[f64; 3]> = None;
         let mut data: Vec<[f64; 3]> = Vec::new();
+        let mut surplus = 0usize;
 
         for (index, line) in text.lines().enumerate() {
             let line_no = index + 1;
@@ -329,7 +331,13 @@ impl CubeLut {
                 let rgb: [f64; 3] = values.try_into().map_err(|v: Vec<f64>| {
                     syntax(format!("expected 3 values, found {}", v.len()))
                 })?;
-                data.push(rgb);
+                // Count surplus rows instead of storing them, so an untrusted file can't make
+                // the table grow past what its size line promised.
+                if expected_entries(size_1d, size_3d).is_some_and(|n| data.len() >= n) {
+                    surplus += 1;
+                } else {
+                    data.push(rgb);
+                }
                 continue;
             }
             if !data.is_empty() {
@@ -352,12 +360,15 @@ impl CubeLut {
                     let size: usize = strip_comment(rest)
                         .parse()
                         .map_err(|_| syntax(format!("invalid {keyword} {rest:?}")))?;
-                    let slot = if keyword == "LUT_1D_SIZE" {
-                        &mut size_1d
+                    let (slot, max) = if keyword == "LUT_1D_SIZE" {
+                        (&mut size_1d, MAX_1D_SIZE)
                     } else {
-                        &mut size_3d
+                        (&mut size_3d, MAX_3D_SIZE)
                     };
                     set_once(slot.is_some())?;
+                    if !(2..=max).contains(&size) {
+                        return Err(CubeError::InvalidSize(size));
+                    }
                     *slot = Some(size);
                 }
                 "DOMAIN_MIN" | "DOMAIN_MAX" => {
@@ -386,6 +397,12 @@ impl CubeLut {
             }
         }
 
+        if surplus > 0 {
+            return Err(CubeError::WrongEntryCount {
+                expected: data.len(),
+                found: data.len() + surplus,
+            });
+        }
         let domain = Domain {
             min: min.unwrap_or(Domain::UNIT.min),
             max: max.unwrap_or(Domain::UNIT.max),
@@ -439,6 +456,16 @@ impl CubeLut {
 pub fn mix(original: [f64; 3], graded: [f64; 3], strength: f64) -> [f64; 3] {
     let s = strength.clamp(0.0, 1.0);
     std::array::from_fn(|c| (1.0 - s) * original[c] + s * graded[c])
+}
+
+/// Table rows the size line calls for, once exactly one (already range-checked) size is
+/// known.
+fn expected_entries(size_1d: Option<usize>, size_3d: Option<usize>) -> Option<usize> {
+    match (size_1d, size_3d) {
+        (Some(n), None) => Some(n),
+        (None, Some(n)) => Some(n * n * n),
+        _ => None,
+    }
 }
 
 fn strip_comment(s: &str) -> &str {
@@ -724,5 +751,44 @@ mod tests {
             err("LUT_1D_SIZE 2\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n"),
             CubeError::Syntax { line: 2, .. }
         ));
+        // Surplus rows are counted, not stored.
+        assert!(matches!(
+            err("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n1 1 1\n1 1 1\n"),
+            CubeError::WrongEntryCount {
+                expected: 2,
+                found: 4
+            }
+        ));
+        // Sizes are checked on their own line, before any table is collected.
+        assert!(matches!(
+            err("LUT_3D_SIZE 100000\n0 0 0\n"),
+            CubeError::InvalidSize(100_000)
+        ));
+        assert!(matches!(
+            err("LUT_1D_SIZE 18446744073709551616\n"),
+            CubeError::Syntax { line: 1, .. }
+        ));
+        assert!(matches!(
+            err("LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE 1 0\n0 0 0\n1 1 1\n"),
+            CubeError::InvalidDomain
+        ));
+    }
+
+    #[test]
+    fn domains_apply_per_channel() {
+        let lut = Lut3d::new(
+            2,
+            Lut3d::identity(2).unwrap().table().to_vec(),
+            Domain {
+                min: [0.0, -1.0, 0.5],
+                max: [1.0, 1.0, 1.5],
+            },
+            None,
+        )
+        .unwrap();
+        for interp in INTERPOLATIONS {
+            assert_close(lut.apply([0.25, 0.0, 1.0], interp), [0.25, 0.5, 0.5], 1e-15);
+            assert_close(lut.apply([2.0, -3.0, 0.0], interp), [1.0, 0.0, 0.0], 1e-15);
+        }
     }
 }

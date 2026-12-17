@@ -166,8 +166,12 @@ impl Bt1886 {
 /// (<https://github.com/ampas/aces-dev/blob/528c78fe2c0f4e7eb322581e98aba05de79466cb/transforms/ctl/idt/vendorSupplied/apple/IDT.Apple.AppleLog_BT2020.ctl>)
 /// and colour-science's implementation, whose doctest maps 0.18 to 0.4882724585.
 ///
-/// `P` is the normalized signal after the Y′CbCr matrix and range expansion: iPhone files
-/// are tagged limited range, so `P = 0` is 10-bit code 64 and `P = 1` is code 940.
+/// `P` is the normalized signal after the Y′CbCr matrix and range expansion, so the file's
+/// range tag decides its code values. iPhone files are tagged limited range: `P = 0` is
+/// 10-bit code 64, 18% grey is code 492 and `P = 1` (reflectance 12.0) is code 940. The
+/// curve itself is defined on `P` in `[0, 1]`; reading that as the tagged video range is
+/// what tools that honor the range tag do, but it has not been checked against Apple
+/// reference images here.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppleLog {
@@ -353,8 +357,12 @@ impl TransferTable {
         self.values.len() - 1
     }
 
-    /// Encoded value to linear light.
+    /// Encoded value to linear light. NaN for a table with fewer than 2 values (which
+    /// validation rejects).
     pub fn decode(&self, v: f64) -> f64 {
+        if self.values.len() < 2 {
+            return f64::NAN;
+        }
         let n = self.segments();
         let t = v * n as f64;
         // The float-to-int cast saturates (NaN gives 0), so the index is always in range.
@@ -363,8 +371,11 @@ impl TransferTable {
         lo + (t - i as f64) * (hi - lo)
     }
 
-    /// Linear light to encoded value.
+    /// Linear light to encoded value. NaN for a table with fewer than 2 values.
     pub fn encode(&self, l: f64) -> f64 {
+        if self.values.len() < 2 {
+            return f64::NAN;
+        }
         let n = self.segments();
         // Segment i spans values[i]..values[i + 1]; pick the first one whose end is ≥ l,
         // clamped to the first and last segment for extrapolation.
@@ -728,6 +739,11 @@ mod tests {
             .is_err()
         );
         assert!(TransferTable { values: vec![0.0] }.validate().is_err());
+        // Unvalidated tables (built in code or deserialized directly) must not panic.
+        for values in [vec![], vec![0.5]] {
+            let t = TransferTable { values };
+            assert!(t.decode(0.5).is_nan() && t.encode(0.5).is_nan());
+        }
     }
 
     #[test]
