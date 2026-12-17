@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::{TempDir, on_battery, plugged_in};
+use fc_catalog::pairing::{decode_frame_span, packet_frame_span};
 use fc_catalog::thumbnail::{render_thumbnail, render_thumbnail_reference};
 use fc_catalog::{
     CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
@@ -275,6 +276,31 @@ fn imports_the_test_set() {
     );
     for e in bat.catalog.entries() {
         assert_eq!(e.preview_source().role, SourceRole::Proxy);
+    }
+}
+
+/// Packet timestamps give the same first and last pictures as decoding, on every original and
+/// proxy: B-frames reorder all of them, and their MOV edit lists shift the timestamps.
+#[test]
+fn packet_spans_match_decoded_spans_on_the_test_set() {
+    let Some(_) = test_set() else {
+        return;
+    };
+    let reg = registry();
+    let prefs = fc_catalog::import::verification_preferences(&on_battery());
+    for c in clips() {
+        for role in ["original", "proxy"] {
+            let path = repo().join("media").join(c[role]["file"].as_str().unwrap());
+            let desc = reg.probe(&path).unwrap();
+            let (stream, _) = desc.video().unwrap();
+            let end = stream
+                .duration
+                .or(desc.duration)
+                .map(|d| stream.start.unwrap_or_default().max(Time::ZERO) + d);
+            let packets = packet_frame_span(&reg, &path, stream.index).unwrap();
+            let decoded = decode_frame_span(&reg, &path, stream.index, end, &prefs).unwrap();
+            assert_eq!(packets, decoded, "{} {role}", c["id"]);
+        }
     }
 }
 
@@ -556,4 +582,144 @@ fn verification_cost() {
             per_clip.join(", ")
         );
     }
+}
+
+/// Import and thumbnail timings: the test set cold and warm in both power profiles, a
+/// 600-clip folder of hard links to it (in Cargo's scratch folder, never in `media/`; the
+/// data then comes from the OS cache, so the import's own overhead shows), and 30
+/// thumbnails. Not a pass/fail test:
+/// `cargo test -p fc-catalog --release --test footage -- --ignored --nocapture timings`.
+#[test]
+#[ignore]
+fn import_and_thumbnail_timings() {
+    let Some(folder) = test_set() else {
+        return;
+    };
+    let report = |label: &str, folder: &Path, power: &PowerProfile, cache: &Path| {
+        let i = import(&importer(cache), folder, power);
+        let s = &i.summary;
+        eprintln!(
+            "{label}: {} clips, {} verified, {} deferred, {} spans measured, {} probed, {} \
+             cache hits; first clip {:?}, finished {:?}",
+            s.clips,
+            s.verified,
+            s.deferred,
+            s.decoded_spans,
+            s.probed,
+            s.cache_hits,
+            i.first_clip,
+            s.elapsed
+        );
+        i
+    };
+    let mut imported = None;
+    for (label, power) in [("plugged in", plugged_in()), ("on battery", on_battery())] {
+        let cache = TempDir::new("timing-cache");
+        report(
+            &format!("9 clips cold, {label}"),
+            &folder,
+            &power,
+            cache.path(),
+        );
+        imported = Some(report(
+            &format!("9 clips warm, {label}"),
+            &folder,
+            &power,
+            cache.path(),
+        ));
+    }
+
+    let big = TempDir::new("timing-600");
+    std::fs::create_dir_all(big.join("Proxy")).unwrap();
+    let media = repo().join("media");
+    let all = clips();
+    for n in 0..600 {
+        let c = &all[n % all.len()];
+        let name = format!("B{n:03}_{}.mov", c["id"].as_str().unwrap());
+        for (role, dir) in [("original", ""), ("proxy", "Proxy/")] {
+            let src = media.join(c[role]["file"].as_str().unwrap());
+            std::fs::hard_link(&src, big.join(&format!("{dir}{name}"))).unwrap();
+        }
+    }
+    for (label, power) in [("plugged in", plugged_in()), ("on battery", on_battery())] {
+        let cache = TempDir::new("timing-cache-600");
+        report(
+            &format!("600 clips cold, {label}"),
+            big.path(),
+            &power,
+            cache.path(),
+        );
+        report(
+            &format!("600 clips warm, {label}"),
+            big.path(),
+            &power,
+            cache.path(),
+        );
+    }
+    drop(big);
+
+    // 30 thumbnails: every proxy and original at its first frame, and the 12 next at 1 s.
+    let imported = imported.unwrap();
+    let catalog = &imported.catalog;
+    let profiles = ProfileRegistry::with_builtins();
+    let mut specs = Vec::new();
+    for c in &all {
+        let id = id_of(catalog, c);
+        let proxy = catalog
+            .thumbnail_spec(id, &profiles, None, ThumbnailSize::DEFAULT)
+            .unwrap();
+        let entry = catalog.get(id).unwrap();
+        let (stream, video) = entry.original.video().unwrap();
+        let mut original = proxy.clone();
+        original.role = SourceRole::Original;
+        original.path = entry.original.path().to_path_buf();
+        original.stamp = entry.original.stamp;
+        original.stream = stream.index;
+        original.rotation = video.rotation;
+        original.sample_aspect_ratio = video.sample_aspect_ratio;
+        original.tagged = video.color.clone();
+        specs.push(proxy);
+        specs.push(original);
+    }
+    for i in 0..12 {
+        let mut s = specs[i].clone();
+        s.at = Some(Time::from_secs_int(1));
+        specs.push(s);
+    }
+    assert_eq!(specs.len(), 30);
+    let reg = registry();
+    let cancelled = AtomicBool::new(false);
+    for spec in &specs {
+        // Warm the OS cache so both paths read the same way.
+        render_thumbnail(spec, &reg, &cancelled).unwrap();
+    }
+    let t = Instant::now();
+    for spec in &specs {
+        render_thumbnail_reference(spec, &reg, &cancelled).unwrap();
+    }
+    let reference = t.elapsed();
+    let t = Instant::now();
+    for spec in &specs {
+        render_thumbnail(spec, &reg, &cancelled).unwrap();
+    }
+    let fast = t.elapsed();
+    for (label, power) in [("plugged in", plugged_in()), ("on battery", on_battery())] {
+        let (thumbs, events) = Thumbnailer::new(registry(), None, &power);
+        let t = Instant::now();
+        for spec in &specs {
+            thumbs.request(spec.clone(), ThumbnailPriority::Visible);
+        }
+        for _ in 0..specs.len() {
+            assert!(matches!(
+                events.recv().unwrap(),
+                ThumbnailEvent::Ready { .. }
+            ));
+        }
+        eprintln!("30 thumbnails through the pool, {label}: {:?}", t.elapsed());
+        thumbs.wait_idle();
+    }
+    eprintln!(
+        "30 thumbnails one at a time: f64 reference with a fresh decoder each {reference:?}, \
+         fast path with a fresh decoder each {fast:?}"
+    );
 }
