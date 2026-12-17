@@ -1222,6 +1222,7 @@ dependencies = [
  "fc-catalog",
  "fc-color",
  "fc-core",
+ "fc-export",
  "fc-ffmpeg",
  "fc-gpu-d3d11",
  "fc-media",

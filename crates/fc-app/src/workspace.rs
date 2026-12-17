@@ -185,7 +185,13 @@ pub struct Workspace {
     pub power: PowerProfile,
     pub quality: Quality,
     pub wait_for_power: bool,
+    /// Index into `fc_export::Preset::ALL`.
     pub export_preset: usize,
+    /// Which presets this machine can export, checked when the Deliver page opens.
+    pub presets: crate::delivery::PresetCheck,
+    pub(crate) preset_task: Option<Task<()>>,
+    /// The media providers registered at startup, for checking export presets.
+    pub(crate) providers: ProviderRegistry,
     pub surface: SurfaceLink,
     pub message: Option<(SharedString, bool)>,
     /// The media catalog, its importer and thumbnailer.
@@ -263,7 +269,7 @@ impl Workspace {
         let hub = surface.sink().map(|sink| {
             PlaybackHub::new(
                 sink,
-                providers,
+                providers.clone(),
                 power,
                 Arc::clone(&resolver) as _,
                 EngineConfig::default(),
@@ -383,6 +389,9 @@ impl Workspace {
             quality: Quality::Proxy,
             wait_for_power: true,
             export_preset: 0,
+            presets: Default::default(),
+            preset_task: None,
+            providers: providers.clone(),
             surface,
             message: None,
             library,
@@ -825,6 +834,9 @@ impl Workspace {
             self.inspector_tab = InspectorTab::Color;
         } else if self.inspector_tab == InspectorTab::Color && page == Page::Edit {
             self.inspector_tab = InspectorTab::Cut;
+        }
+        if page == Page::Deliver {
+            self.check_export_presets(cx);
         }
         window.focus(&self.editor_focus, cx);
         cx.notify();

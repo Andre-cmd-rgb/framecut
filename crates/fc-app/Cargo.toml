@@ -23,6 +23,8 @@ fc-playback.workspace = true
 fc-catalog.workspace = true
 # The media provider registered at startup. It names no OS; FFmpeg picks the hardware path.
 fc-ffmpeg.workspace = true
+# Export presets and which of them this machine can encode, for the Deliver page.
+fc-export.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
