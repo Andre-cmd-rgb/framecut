@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::file::FileStamp;
+
 /// What discovery looks at. The defaults cover common camera and phone footage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryHints {
@@ -52,8 +54,13 @@ impl DiscoveryHints {
         }
         match path.extension() {
             Some(ext) => {
-                let ext = ext.to_string_lossy().to_ascii_lowercase();
-                self.media_extensions.contains(&ext) || self.probe_unknown
+                if self.probe_unknown {
+                    return true;
+                }
+                let ext = ext.to_string_lossy();
+                self.media_extensions
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&ext))
             }
             None => self.probe_unknown,
         }
@@ -64,11 +71,13 @@ impl DiscoveryHints {
     }
 }
 
-/// An original and the proxy found for it.
+/// An original and the proxy found for it, with directory-entry stamps when available.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Found {
     pub original: PathBuf,
+    pub original_stamp: Option<FileStamp>,
     pub proxy: Option<PathBuf>,
+    pub proxy_stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,11 +95,11 @@ fn stem_key(path: &Path) -> Option<String> {
     path.file_stem().map(|s| s.to_string_lossy().to_lowercase())
 }
 
-/// What a directory entry is. Symbolic links to files count as files; links to folders are
-/// never followed, so a link loop cannot trap a walk.
+/// What a directory entry is. Symbolic links to files count as files (without reusing the
+/// link's own metadata); links to folders are never followed, so a link loop cannot trap a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
-    File,
+    File(Option<FileStamp>),
     Dir,
     Other,
 }
@@ -98,72 +107,89 @@ enum EntryKind {
 fn entry_kind(entry: &std::fs::DirEntry) -> EntryKind {
     match entry.file_type() {
         Ok(t) if t.is_dir() => EntryKind::Dir,
-        Ok(t) if t.is_file() => EntryKind::File,
-        Ok(t) if t.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) => {
-            EntryKind::File
+        Ok(t) if t.is_file() => {
+            let stamp = entry.metadata().ok().map(|m| FileStamp::from_metadata(&m));
+            EntryKind::File(stamp)
+        }
+        Ok(t) if t.is_symlink() => {
+            if let Ok(meta) = std::fs::metadata(entry.path())
+                && meta.is_file()
+            {
+                EntryKind::File(Some(FileStamp::from_metadata(&meta)))
+            } else {
+                EntryKind::Other
+            }
         }
         _ => EntryKind::Other,
     }
 }
 
-/// Media candidates in a proxy folder, by exact name and by lowercase stem.
-struct ProxyIndex {
-    by_name: HashMap<std::ffi::OsString, PathBuf>,
-    by_stem: HashMap<String, Vec<PathBuf>>,
+struct DirFile {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
 }
 
-impl ProxyIndex {
-    fn new(files: Vec<PathBuf>) -> ProxyIndex {
-        let mut by_name = HashMap::new();
-        let mut by_stem: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for f in files {
-            if let Some(stem) = stem_key(&f) {
-                by_stem.entry(stem).or_default().push(f.clone());
+/// Media candidates in a proxy folder, indexed into a slice by exact name and lowercase stem.
+struct ProxyIndex<'a> {
+    by_name: HashMap<&'a std::ffi::OsStr, usize>,
+    by_stem: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> ProxyIndex<'a> {
+    fn new(files: &'a [DirFile]) -> ProxyIndex<'a> {
+        let mut by_name = HashMap::with_capacity(files.len());
+        let mut by_stem: HashMap<String, Vec<usize>> = HashMap::with_capacity(files.len());
+        for (i, f) in files.iter().enumerate() {
+            if let Some(stem) = stem_key(&f.path) {
+                by_stem.entry(stem).or_default().push(i);
             }
-            if let Some(name) = f.file_name() {
-                by_name.insert(name.to_os_string(), f);
+            if let Some(name) = f.path.file_name() {
+                by_name.insert(name, i);
             }
         }
         ProxyIndex { by_name, by_stem }
     }
 
-    /// The proxy with the original's file name, else the only proxy with its stem.
-    /// `stem_unique` says whether the original is the only candidate original with that stem:
-    /// `A.mov` and `A.wav` next to each other must not both claim `Proxy/A.mp4`.
-    fn find(&self, original: &Path, stem_unique: bool) -> Option<&PathBuf> {
-        if let Some(p) = original.file_name().and_then(|n| self.by_name.get(n)) {
-            return Some(p);
+    /// The index of the proxy with the original's file name, else the only proxy with its
+    /// stem. `stem_unique` says whether the original is the only candidate original with that
+    /// stem: `A.mov` and `A.wav` next to each other must not both claim `Proxy/A.mp4`.
+    fn find(&self, original: &Path, stem_unique: bool) -> Option<usize> {
+        if let Some(&idx) = original.file_name().and_then(|n| self.by_name.get(n)) {
+            return Some(idx);
         }
         if !stem_unique {
             return None;
         }
         match stem_key(original).and_then(|s| self.by_stem.get(&s)) {
-            Some(list) if list.len() == 1 => list.first(),
+            Some(list) if list.len() == 1 => list.first().copied(),
             _ => None,
         }
     }
 }
 
 /// The media candidates of `dir` and the candidates in its proxy folders.
-fn list_dir_with_proxies(dir: &Path, hints: &DiscoveryHints) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn list_dir_with_proxies(dir: &Path, hints: &DiscoveryHints) -> (Vec<DirFile>, Vec<DirFile>) {
     let (mut files, mut proxies) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         match entry_kind(&entry) {
             EntryKind::Dir if hints.is_proxy_dir(&entry.file_name().to_string_lossy()) => {
                 proxies.extend(list_files(&entry.path()));
             }
-            EntryKind::File => files.push(entry.path()),
+            EntryKind::File(stamp) => files.push(DirFile {
+                path: entry.path(),
+                stamp,
+            }),
             _ => {}
         }
     }
-    files.retain(|f| hints.is_candidate(f));
-    proxies.retain(|f| hints.is_candidate(f));
-    files.sort();
+    files.retain(|f| hints.is_candidate(&f.path));
+    proxies.retain(|f| hints.is_candidate(&f.path));
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     (files, proxies)
 }
 
 /// Lowercase stems that more than one of `files` share.
-fn shared_stems(files: &[PathBuf]) -> std::collections::HashSet<String> {
+fn shared_stems<'a>(files: impl Iterator<Item = &'a Path>) -> std::collections::HashSet<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for f in files {
         if let Some(s) = stem_key(f) {
@@ -178,6 +204,9 @@ fn shared_stems(files: &[PathBuf]) -> std::collections::HashSet<String> {
 }
 
 fn stem_unique(original: &Path, shared: &std::collections::HashSet<String>) -> bool {
+    if shared.is_empty() {
+        return true;
+    }
     stem_key(original).is_none_or(|s| !shared.contains(&s))
 }
 
@@ -185,10 +214,11 @@ fn stem_unique(original: &Path, shared: &std::collections::HashSet<String>) -> b
 /// folder walk would.
 pub(crate) fn proxy_for(original: &Path, hints: &DiscoveryHints) -> Option<PathBuf> {
     let (files, proxies) = list_dir_with_proxies(original.parent()?, hints);
-    let shared = shared_stems(&files);
-    ProxyIndex::new(proxies)
+    let shared = shared_stems(files.iter().map(|f| f.path.as_path()));
+    let index = ProxyIndex::new(&proxies);
+    index
         .find(original, stem_unique(original, &shared))
-        .cloned()
+        .map(|i| proxies[i].path.clone())
 }
 
 /// When `file` sits in a proxy folder, the original next to that folder that it is the
@@ -202,19 +232,25 @@ pub(crate) fn original_for_proxy(file: &Path, hints: &DiscoveryHints) -> Option<
     let stem = stem_key(file);
     files
         .into_iter()
-        .filter(|f| f.file_name() == file.file_name() || stem_key(f) == stem)
-        .find(|f| proxy_for(f, hints).as_deref() == Some(file))
+        .filter(|f| f.path.file_name() == file.file_name() || stem_key(&f.path) == stem)
+        .find(|f| proxy_for(&f.path, hints).as_deref() == Some(file))
+        .map(|f| f.path)
 }
 
-fn list_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+fn list_files(dir: &Path) -> Vec<DirFile> {
+    let mut files: Vec<DirFile> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| entry_kind(e) == EntryKind::File)
-        .map(|e| e.path())
+        .filter_map(|e| match entry_kind(&e) {
+            EntryKind::File(stamp) => Some(DirFile {
+                path: e.path(),
+                stamp,
+            }),
+            _ => None,
+        })
         .collect();
-    files.sort();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     files
 }
 
@@ -240,51 +276,64 @@ pub(crate) fn walk(
                 continue;
             }
         };
-        let mut files = Vec::new();
+        let mut files: Vec<(DirFile, bool)> = Vec::new();
         let mut subdirs = Vec::new();
         let mut proxy_files = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
             match entry_kind(&entry) {
-                EntryKind::Dir if hints.is_proxy_dir(&name) => {
-                    proxy_files.extend(list_files(&path));
+                EntryKind::Dir => {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if hints.is_proxy_dir(&name) {
+                        proxy_files.extend(list_files(&path));
+                    } else if recursive && !name.starts_with('.') {
+                        subdirs.push(path);
+                    }
                 }
-                EntryKind::Dir if recursive && !name.starts_with('.') => subdirs.push(path),
-                EntryKind::File => files.push(path),
-                _ => {}
+                EntryKind::File(stamp) => {
+                    let is_cand = hints.is_candidate(&path);
+                    files.push((DirFile { path, stamp }, is_cand));
+                }
+                EntryKind::Other => {}
             }
         }
-        files.sort();
-        proxy_files.retain(|p| hints.is_candidate(p));
-        let candidates: Vec<PathBuf> = files
-            .iter()
-            .filter(|f| hints.is_candidate(f))
-            .cloned()
-            .collect();
-        let shared = shared_stems(&candidates);
-        let index = ProxyIndex::new(proxy_files.clone());
-        let mut claimed = std::collections::HashSet::new();
-        for file in files {
+        files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        proxy_files.retain(|p| hints.is_candidate(&p.path));
+        let shared = shared_stems(
+            files
+                .iter()
+                .filter(|(_, cand)| *cand)
+                .map(|(f, _)| f.path.as_path()),
+        );
+        let index = ProxyIndex::new(&proxy_files);
+        let mut claimed = vec![false; proxy_files.len()];
+        for (file, is_cand) in files {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            if !hints.is_candidate(&file) {
-                emit(WalkItem::Ignored(file));
+            if !is_cand {
+                emit(WalkItem::Ignored(file.path));
                 continue;
             }
-            let proxy = index.find(&file, stem_unique(&file, &shared)).cloned();
-            if let Some(p) = &proxy {
-                claimed.insert(p.clone());
-            }
+            let proxy_idx = index.find(&file.path, stem_unique(&file.path, &shared));
+            let (proxy, proxy_stamp) = match proxy_idx {
+                Some(idx) => {
+                    claimed[idx] = true;
+                    (Some(proxy_files[idx].path.clone()), proxy_files[idx].stamp)
+                }
+                None => (None, None),
+            };
             emit(WalkItem::Clip(Found {
-                original: file,
+                original: file.path,
+                original_stamp: file.stamp,
                 proxy,
+                proxy_stamp,
             }));
         }
-        for p in proxy_files {
-            if !claimed.contains(&p) {
-                emit(WalkItem::OrphanProxy(p));
+        for (p, was_claimed) in proxy_files.into_iter().zip(claimed) {
+            if !was_claimed {
+                emit(WalkItem::OrphanProxy(p.path));
             }
         }
         // Depth-first in name order: pop takes the last pushed, so push in reverse.
@@ -316,27 +365,39 @@ mod tests {
 
     #[test]
     fn proxies_match_by_name_then_unambiguous_stem() {
-        let index = ProxyIndex::new(vec![
-            PathBuf::from("/a/Proxy/A001_C001.mov"),
-            PathBuf::from("/a/Proxy/A001_C002.mp4"),
-            PathBuf::from("/a/Proxy/A001_C003.mov"),
-            PathBuf::from("/a/Proxy/A001_C003.mp4"),
-        ]);
+        let files: Vec<DirFile> = [
+            "/a/Proxy/A001_C001.mov",
+            "/a/Proxy/A001_C002.mp4",
+            "/a/Proxy/A001_C003.mov",
+            "/a/Proxy/A001_C003.mp4",
+        ]
+        .into_iter()
+        .map(|p| DirFile {
+            path: PathBuf::from(p),
+            stamp: None,
+        })
+        .collect();
+        let index = ProxyIndex::new(&files);
+        let found = |p: &str, unique: bool| {
+            index
+                .find(Path::new(p), unique)
+                .map(|i| files[i].path.as_path())
+        };
         assert_eq!(
-            index.find(Path::new("/a/A001_C001.mov"), true),
-            Some(&PathBuf::from("/a/Proxy/A001_C001.mov"))
+            found("/a/A001_C001.mov", true),
+            Some(Path::new("/a/Proxy/A001_C001.mov"))
         );
         assert_eq!(
-            index.find(Path::new("/a/A001_C002.braw"), true),
-            Some(&PathBuf::from("/a/Proxy/A001_C002.mp4"))
+            found("/a/A001_C002.braw", true),
+            Some(Path::new("/a/Proxy/A001_C002.mp4"))
         );
-        assert_eq!(index.find(Path::new("/a/A001_C003.braw"), true), None);
-        assert_eq!(index.find(Path::new("/a/A001_C009.mov"), true), None);
+        assert_eq!(found("/a/A001_C003.braw", true), None);
+        assert_eq!(found("/a/A001_C009.mov", true), None);
         // Two originals sharing a stem: only an exact name claims the proxy.
-        assert_eq!(index.find(Path::new("/a/A001_C002.braw"), false), None);
+        assert_eq!(found("/a/A001_C002.braw", false), None);
         assert_eq!(
-            index.find(Path::new("/a/A001_C001.mov"), false),
-            Some(&PathBuf::from("/a/Proxy/A001_C001.mov"))
+            found("/a/A001_C001.mov", false),
+            Some(Path::new("/a/Proxy/A001_C001.mov"))
         );
     }
 
@@ -347,7 +408,7 @@ mod tests {
             PathBuf::from("/a/a.WAV"),
             PathBuf::from("/a/B.mov"),
         ];
-        let shared = shared_stems(&files);
+        let shared = shared_stems(files.iter().map(PathBuf::as_path));
         assert!(!stem_unique(&files[0], &shared));
         assert!(stem_unique(&files[2], &shared));
     }

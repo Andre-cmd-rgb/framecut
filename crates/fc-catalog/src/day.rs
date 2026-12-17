@@ -297,7 +297,23 @@ pub fn recording_day(
     file_name: Option<&str>,
     modified: Option<FileTime>,
 ) -> Option<RecordingDay> {
-    let parsed = |key: &str| tags.get(key).and_then(|v| parse_tag_datetime(v));
+    recording_day_from_maps(tags, None, file_name, modified)
+}
+
+/// Like [`recording_day`], checking `primary` (container tags) before `fallback` (stream tags)
+/// without allocating a merged map.
+pub(crate) fn recording_day_from_maps(
+    primary: &BTreeMap<String, String>,
+    fallback: Option<&BTreeMap<String, String>>,
+    file_name: Option<&str>,
+    modified: Option<FileTime>,
+) -> Option<RecordingDay> {
+    let parsed = |key: &str| {
+        primary
+            .get(key)
+            .or_else(|| fallback.and_then(|m| m.get(key)))
+            .and_then(|v| parse_tag_datetime(v))
+    };
 
     for key in LOCAL_TIME_TAGS {
         if let Some(dt) = parsed(key)

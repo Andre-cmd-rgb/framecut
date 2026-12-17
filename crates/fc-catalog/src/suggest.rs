@@ -17,39 +17,39 @@ pub const MAKE_TAGS: &[&str] = &["com.apple.quicktime.make", "make"];
 /// Container tags that name the camera model, best first.
 pub const MODEL_TAGS: &[&str] = &["com.apple.quicktime.model", "model"];
 
-pub(crate) fn primaries_tag(p: &ColorPrimaries) -> String {
+pub(crate) fn primaries_tag(p: &ColorPrimaries) -> &str {
     match p {
-        ColorPrimaries::Bt601 => "smpte170m".into(),
-        ColorPrimaries::Bt709 => "bt709".into(),
-        ColorPrimaries::Bt2020 => "bt2020".into(),
-        ColorPrimaries::DciP3 => "smpte431".into(),
-        ColorPrimaries::DisplayP3 => "smpte432".into(),
-        ColorPrimaries::Unknown => "unknown".into(),
-        ColorPrimaries::Other(s) => s.clone(),
+        ColorPrimaries::Bt601 => "smpte170m",
+        ColorPrimaries::Bt709 => "bt709",
+        ColorPrimaries::Bt2020 => "bt2020",
+        ColorPrimaries::DciP3 => "smpte431",
+        ColorPrimaries::DisplayP3 => "smpte432",
+        ColorPrimaries::Unknown => "unknown",
+        ColorPrimaries::Other(s) => s.as_str(),
     }
 }
 
-pub(crate) fn matrix_tag(m: &MatrixCoefficients) -> String {
+pub(crate) fn matrix_tag(m: &MatrixCoefficients) -> &str {
     match m {
-        MatrixCoefficients::Bt601 => "smpte170m".into(),
-        MatrixCoefficients::Bt709 => "bt709".into(),
-        MatrixCoefficients::Bt2020Ncl => "bt2020nc".into(),
-        MatrixCoefficients::Bt2020Cl => "bt2020c".into(),
-        MatrixCoefficients::Rgb => "gbr".into(),
-        MatrixCoefficients::Unknown => "unknown".into(),
-        MatrixCoefficients::Other(s) => s.clone(),
+        MatrixCoefficients::Bt601 => "smpte170m",
+        MatrixCoefficients::Bt709 => "bt709",
+        MatrixCoefficients::Bt2020Ncl => "bt2020nc",
+        MatrixCoefficients::Bt2020Cl => "bt2020c",
+        MatrixCoefficients::Rgb => "gbr",
+        MatrixCoefficients::Unknown => "unknown",
+        MatrixCoefficients::Other(s) => s.as_str(),
     }
 }
 
-pub(crate) fn transfer_tag(t: &TransferCharacteristic) -> String {
+pub(crate) fn transfer_tag(t: &TransferCharacteristic) -> &str {
     match t {
-        TransferCharacteristic::Bt709 => "bt709".into(),
-        TransferCharacteristic::Srgb => "iec61966-2-1".into(),
-        TransferCharacteristic::Linear => "linear".into(),
-        TransferCharacteristic::Pq => "smpte2084".into(),
-        TransferCharacteristic::Hlg => "arib-std-b67".into(),
-        TransferCharacteristic::Unknown => "unknown".into(),
-        TransferCharacteristic::Other(s) => s.clone(),
+        TransferCharacteristic::Bt709 => "bt709",
+        TransferCharacteristic::Srgb => "iec61966-2-1",
+        TransferCharacteristic::Linear => "linear",
+        TransferCharacteristic::Pq => "smpte2084",
+        TransferCharacteristic::Hlg => "arib-std-b67",
+        TransferCharacteristic::Unknown => "unknown",
+        TransferCharacteristic::Other(s) => s.as_str(),
     }
 }
 
@@ -105,7 +105,7 @@ pub fn source_hints(desc: &SourceDescription) -> SourceHints {
     let first_tag = |keys: &[&str]| {
         keys.iter()
             .find_map(|k| desc.tags.get(*k).filter(|v| !v.trim().is_empty()))
-            .cloned()
+            .map(String::as_str)
     };
     if let Some(make) = first_tag(MAKE_TAGS) {
         hints.insert(hint_keys::CAMERA_MAKE, make);

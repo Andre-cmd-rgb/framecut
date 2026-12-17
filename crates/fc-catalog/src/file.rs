@@ -1,6 +1,7 @@
 //! What the catalog records about a file on disk: its size and modified time (the cache
 //! identity), a hash of its first mebibyte (for relinking) and the probe result.
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,28 +54,38 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    pub fn read(path: &Path) -> std::io::Result<FileStamp> {
-        let meta = std::fs::metadata(path)?;
-        Ok(FileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp {
             size: meta.len(),
             modified: meta.modified().ok().map(FileTime::from_system),
-        })
+        }
+    }
+
+    pub fn read(path: &Path) -> std::io::Result<FileStamp> {
+        let meta = std::fs::metadata(path)?;
+        Ok(FileStamp::from_metadata(&meta))
     }
 }
 
 /// Hash of the first [`HEAD_HASH_BYTES`] of a file, as 32 hex digits. Cheap enough to take
 /// at import, and enough (with name, size and duration) to recognize a moved file.
 pub fn head_hash(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?.take(HEAD_HASH_BYTES);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut h = Fnv128::new();
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
+    thread_local! {
+        static READ_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
     }
+    let mut file = std::fs::File::open(path)?.take(HEAD_HASH_BYTES);
+    let mut h = Fnv128::new();
+    READ_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        Ok::<(), std::io::Error>(())
+    })?;
     Ok(h.hex())
 }
 

@@ -36,7 +36,7 @@ use fc_media::{
 use fc_power::PowerProfile;
 use serde::Serialize;
 
-use crate::cache::{key_bytes, providers_key, write_atomic};
+use crate::cache::{key_bytes, providers_key, write_atomic_cached};
 use crate::catalog::SourceRole;
 use crate::error::CatalogError;
 use crate::file::FileStamp;
@@ -426,7 +426,7 @@ impl FastYuv {
     }
 
     #[inline(always)]
-    fn to_rgb(&self, y: f32, u: f32, v: f32) -> [f32; 3] {
+    fn to_rgb(self, y: f32, u: f32, v: f32) -> [f32; 3] {
         let yp = (y - self.luma_zero) * self.inv_luma_span;
         let cb = u - self.chroma_zero;
         let cr = v - self.chroma_zero;
@@ -633,14 +633,14 @@ fn accumulate_planar_rows(
                 let slice = &row[x0 * 2..x1 * 2];
                 if slice.len() <= 131_070 {
                     let mut s = 0u32;
-                    for pair in slice.chunks_exact(2) {
-                        s += u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    for &pair in slice.as_chunks::<2>().0 {
+                        s += u32::from(u16::from_le_bytes(pair));
                     }
                     *acc += u64::from(s);
                 } else {
                     let mut s = 0u64;
-                    for pair in slice.chunks_exact(2) {
-                        s += u64::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    for &pair in slice.as_chunks::<2>().0 {
+                        s += u64::from(u16::from_le_bytes(pair));
                     }
                     *acc += s;
                 }
@@ -678,7 +678,7 @@ fn accumulate_semi_chroma_rows(
                 let slice = &row[cx0 * 4..cx1 * 4];
                 if slice.len() <= 262_140 {
                     let (mut su, mut sv) = (0u32, 0u32);
-                    for quad in slice.chunks_exact(4) {
+                    for &quad in slice.as_chunks::<4>().0 {
                         su += u32::from(u16::from_le_bytes([quad[0], quad[1]]));
                         sv += u32::from(u16::from_le_bytes([quad[2], quad[3]]));
                     }
@@ -686,7 +686,7 @@ fn accumulate_semi_chroma_rows(
                     *v_acc += u64::from(sv);
                 } else {
                     let (mut su, mut sv) = (0u64, 0u64);
-                    for quad in slice.chunks_exact(4) {
+                    for &quad in slice.as_chunks::<4>().0 {
                         su += u64::from(u16::from_le_bytes([quad[0], quad[1]]));
                         sv += u64::from(u16::from_le_bytes([quad[2], quad[3]]));
                     }
@@ -702,7 +702,7 @@ fn accumulate_semi_chroma_rows(
             {
                 let slice = &row[cx0 * 2..cx1 * 2];
                 let (mut su, mut sv) = (0u32, 0u32);
-                for pair in slice.chunks_exact(2) {
+                for &pair in slice.as_chunks::<2>().0 {
                     su += u32::from(pair[0]);
                     sv += u32::from(pair[1]);
                 }
@@ -883,11 +883,11 @@ fn render_frame_fast(
             }
             _ => {
                 let row_out = &mut rgba[oy_u * dw_u * 4..(oy_u + 1) * dw_u * 4];
-                for (ox, px) in row_out.chunks_exact_mut(4).enumerate() {
+                for (ox, px) in row_out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let y = scratch.y_sums[ox] as f32 * scratch.col_inv_w[ox] * inv_y_rows;
                     let u = scratch.u_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
                     let v = scratch.v_sums[ox] as f32 * scratch.ccol_inv_w[ox] * inv_c_rows;
-                    px.copy_from_slice(&color.rgba_u8(y, u, v));
+                    *px = color.rgba_u8(y, u, v);
                 }
             }
         }
@@ -1066,17 +1066,22 @@ fn rotate_cw(rgba: &[u8], w: u32, h: u32, degrees: u16) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct ThumbnailCache {
     dir: Option<PathBuf>,
+    dir_created: Arc<AtomicBool>,
 }
 
 impl ThumbnailCache {
     pub fn new(cache_dir: &std::path::Path) -> ThumbnailCache {
         ThumbnailCache {
             dir: Some(cache_dir.join(THUMBNAIL_DIR)),
+            dir_created: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn disabled() -> ThumbnailCache {
-        ThumbnailCache { dir: None }
+        ThumbnailCache {
+            dir: None,
+            dir_created: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn load(&self, key: &str, color: ThumbnailColor) -> Option<Thumbnail> {
@@ -1095,7 +1100,7 @@ impl ThumbnailCache {
             return Ok(());
         };
         let bytes = qoi::encode_rgba(thumb.width, thumb.height, &thumb.rgba);
-        write_atomic(dir, &format!("{key}.qoi"), &bytes)
+        write_atomic_cached(dir, &format!("{key}.qoi"), &bytes, &self.dir_created)
     }
 }
 

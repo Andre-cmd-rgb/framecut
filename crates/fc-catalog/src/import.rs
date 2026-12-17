@@ -15,7 +15,6 @@
 //! battery they are left for [`Importer::verify_pairing`] when a clip is opened. Results
 //! already in the cache are used in every profile, since they cost nothing.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -29,7 +28,7 @@ use fc_media::{DecodePreferences, MediaError, ProviderRegistry};
 use fc_power::PowerProfile;
 
 use crate::cache::{PROBE_CACHE_FORMAT, ProbeCache, ProbeKey, ProbeRecord, providers_key};
-use crate::day::{RecordingDay, recording_day};
+use crate::day::{RecordingDay, recording_day_from_maps};
 use crate::discover::{self, DiscoveryHints, Found, WalkItem};
 use crate::error::CatalogError;
 use crate::file::{FileStamp, SourceFile, absolute, file_name_of, head_hash};
@@ -246,30 +245,48 @@ impl Importer {
         Ok((file, stats.probed == 0))
     }
 
-    fn store_source_file(&self, file: &SourceFile) {
-        if self.cache.dir().is_none() {
-            return;
-        }
-        let record = ProbeRecord {
+    fn make_record(&self, file: &SourceFile) -> ProbeRecord {
+        ProbeRecord {
             format: PROBE_CACHE_FORMAT,
             key: self.key(file.path().to_path_buf(), file.stamp),
             description: file.description.clone(),
             head_hash: file.head_hash.clone(),
             frame_span: file.frame_span,
-        };
-        let _ = self.cache.store(&record);
+        }
+    }
+
+    fn store_source_file(&self, file: &SourceFile, bundled: bool) {
+        if self.cache.dir().is_none() {
+            return;
+        }
+        let record = self.make_record(file);
+        if bundled {
+            self.cache.stage_in_bundle(record);
+        } else {
+            let _ = self.cache.store(&record);
+        }
     }
 
     /// Probes one file through the cache without flushing a new/updated record to disk yet.
     /// Returns `(file, dirty)` where `dirty` indicates the record should be written to cache.
+    /// When `already_absolute` is true, `path` is used as-is without re-running `absolute()`.
     fn probe_file_staged(
         &self,
         path: &Path,
+        known_stamp: Option<FileStamp>,
+        already_absolute: bool,
         hash_head: bool,
         stats: &mut ProbeStats,
     ) -> Result<(SourceFile, bool), CatalogError> {
-        let path = absolute(path);
-        let stamp = FileStamp::read(&path).map_err(|e| CatalogError::io(&path, e))?;
+        let path = if already_absolute {
+            path.to_path_buf()
+        } else {
+            absolute(path)
+        };
+        let stamp = match known_stamp {
+            Some(s) => s,
+            None => FileStamp::read(&path).map_err(|e| CatalogError::io(&path, e))?,
+        };
         let key = self.key(path, stamp);
         if let Some(mut record) = self.cache.load(&key) {
             let mut dirty = false;
@@ -303,9 +320,9 @@ impl Importer {
         hash_head: bool,
         stats: &mut ProbeStats,
     ) -> Result<SourceFile, CatalogError> {
-        let (file, dirty) = self.probe_file_staged(path, hash_head, stats)?;
+        let (file, dirty) = self.probe_file_staged(path, None, false, hash_head, stats)?;
         if dirty {
-            self.store_source_file(&file);
+            self.store_source_file(&file, false);
         }
         Ok(file)
     }
@@ -332,35 +349,58 @@ impl Importer {
         original: &Path,
         proxy: Option<&Path>,
     ) -> Result<ImportedClip, CatalogError> {
-        self.import_clip_counted(original, proxy, false, &mut ProbeStats::default(), &mut 0)
+        self.import_clip_counted(
+            original,
+            None,
+            proxy,
+            None,
+            false,
+            false,
+            false,
+            &mut ProbeStats::default(),
+            &mut 0,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn import_clip_counted(
         &self,
         original: &Path,
+        original_stamp: Option<FileStamp>,
         proxy: Option<&Path>,
+        proxy_stamp: Option<FileStamp>,
+        already_absolute: bool,
         eager_packet_verify: bool,
+        bundled_cache: bool,
         stats: &mut ProbeStats,
         spans_measured: &mut usize,
     ) -> Result<ImportedClip, CatalogError> {
-        let (mut file, mut orig_dirty) = self.probe_file_staged(original, true, stats)?;
+        let (mut file, mut orig_dirty) =
+            self.probe_file_staged(original, original_stamp, already_absolute, true, stats)?;
         if file.description.video().is_none() && file.description.audio().is_none() {
             if orig_dirty {
-                self.store_source_file(&file);
+                self.store_source_file(&file, bundled_cache);
             }
             return Err(CatalogError::NotMedia(file.path().to_path_buf()));
         }
         let mut proxy_dirty = false;
         let mut proxy = match proxy {
-            Some(p) if file.description.video().is_some() => {
-                Some(match self.probe_file_staged(p, false, stats) {
+            Some(p) if file.description.video().is_some() => Some(
+                match self.probe_file_staged(p, proxy_stamp, already_absolute, false, stats) {
                     Ok((pf, dirty)) => {
                         proxy_dirty = dirty;
                         ProxyPairing::new(&file, pf.path().to_path_buf(), pf)
                     }
-                    Err(e) => ProxyPairing::unreadable(absolute(p), e.to_string()),
-                })
-            }
+                    Err(e) => ProxyPairing::unreadable(
+                        if already_absolute {
+                            p.to_path_buf()
+                        } else {
+                            absolute(p)
+                        },
+                        e.to_string(),
+                    ),
+                },
+            ),
             _ => None,
         };
         if eager_packet_verify
@@ -402,19 +442,16 @@ impl Importer {
             }
         }
         if orig_dirty {
-            self.store_source_file(&file);
+            self.store_source_file(&file, bundled_cache);
         }
         if proxy_dirty && let Some(pf) = proxy.as_ref().and_then(|p| p.file.as_ref()) {
-            self.store_source_file(pf);
+            self.store_source_file(pf, bundled_cache);
         }
         let desc = &file.description;
-        let mut tags: BTreeMap<String, String> = desc
-            .video()
-            .map(|(s, _)| s.tags.clone())
-            .unwrap_or_default();
-        tags.extend(desc.tags.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let video_tags = desc.video().map(|(s, _)| &s.tags);
         let name = file_name_of(file.path());
-        let recorded = recording_day(&tags, Some(&name), file.stamp.modified);
+        let recorded =
+            recording_day_from_maps(&desc.tags, video_tags, Some(&name), file.stamp.modified);
         let profile = suggest_profile(desc, &self.profiles);
         Ok(ImportedClip {
             original: file,
@@ -432,6 +469,15 @@ impl Importer {
         file: &mut SourceFile,
         prefs: &DecodePreferences,
     ) -> Result<(FrameSpan, bool), MediaError> {
+        self.frame_span_inner(file, prefs, false)
+    }
+
+    fn frame_span_inner(
+        &self,
+        file: &mut SourceFile,
+        prefs: &DecodePreferences,
+        bundled_cache: bool,
+    ) -> Result<(FrameSpan, bool), MediaError> {
         if let Some(span) = file.frame_span {
             return Ok((span, false));
         }
@@ -446,7 +492,7 @@ impl Importer {
             .map(|d| stream.start.unwrap_or_default().max(fc_core::Time::ZERO) + d);
         let span = read_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
         file.frame_span = Some(span);
-        self.store_source_file(file);
+        self.store_source_file(file, bundled_cache);
         Ok((span, true))
     }
 
@@ -459,7 +505,7 @@ impl Importer {
         pairing: &ProxyPairing,
         prefs: &DecodePreferences,
     ) -> (SourceFile, ProxyPairing) {
-        self.verify_counted(original, pairing, prefs).0
+        self.verify_counted(original, pairing, prefs, false).0
     }
 
     fn verify_counted(
@@ -467,6 +513,7 @@ impl Importer {
         original: &SourceFile,
         pairing: &ProxyPairing,
         prefs: &DecodePreferences,
+        bundled_cache: bool,
     ) -> ((SourceFile, ProxyPairing), usize) {
         let mut original = original.clone();
         let mut pairing = pairing.clone();
@@ -479,7 +526,7 @@ impl Importer {
         };
         // The proxy first: it is the cheap one, and if it cannot be read the expensive
         // original need not be decoded at all.
-        let b = match self.frame_span(proxy, prefs) {
+        let b = match self.frame_span_inner(proxy, prefs, bundled_cache) {
             Ok((span, fresh)) => {
                 decoded += usize::from(fresh);
                 span
@@ -492,7 +539,7 @@ impl Importer {
                 return ((original, pairing), decoded);
             }
         };
-        match self.frame_span(&mut original, prefs) {
+        match self.frame_span_inner(&mut original, prefs, bundled_cache) {
             Ok((a, fresh)) => {
                 decoded += usize::from(fresh);
                 pairing.issues = check_timestamps(a, b);
@@ -591,8 +638,15 @@ impl Importer {
             }
             clips += 1;
             let proxy = discover::proxy_for(&original, hints);
-            job.shared
-                .enqueue(&job.pool, ImportTask::Probe(Found { original, proxy }));
+            job.shared.enqueue(
+                &job.pool,
+                ImportTask::Probe(Found {
+                    original,
+                    original_stamp: None,
+                    proxy,
+                    proxy_stamp: None,
+                }),
+            );
         }
         job.shared.send(ImportEvent::ScanFinished { clips });
         job.shared.task_done();
@@ -647,6 +701,7 @@ impl Shared {
 
     fn task_done(&self) {
         if self.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.importer.cache().flush_bundles();
             let summary = {
                 let mut s = self.summary();
                 s.cancelled = self.cancelled.load(Ordering::Acquire);
@@ -688,8 +743,12 @@ impl Shared {
         let eager_packet_verify = self.options.verify != VerifyPolicy::OnDemand;
         let result = self.importer.import_clip_counted(
             &found.original,
+            found.original_stamp,
             found.proxy.as_deref(),
+            found.proxy_stamp,
+            true,
             eager_packet_verify,
+            true,
             &mut stats,
             &mut spans_measured,
         );
@@ -698,6 +757,10 @@ impl Shared {
             s.probed += stats.probed;
             s.cache_hits += stats.cache_hits;
             s.decoded_spans += spans_measured;
+            if stats.probed > 0 && s.probed % 256 < stats.probed {
+                drop(s);
+                self.importer.cache().flush_bundles();
+            }
         }
         match result {
             Ok(clip) => {
@@ -757,8 +820,9 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner())
             .1
             .clone();
-        let ((original, pairing), decoded) =
-            self.importer.verify_counted(original, pairing, &prefs);
+        let ((original, pairing), decoded) = self
+            .importer
+            .verify_counted(original, pairing, &prefs, true);
         {
             let mut s = self.summary();
             s.decoded_spans += decoded;
