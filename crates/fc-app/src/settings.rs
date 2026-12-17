@@ -35,6 +35,8 @@ impl Default for Layout {
 }
 
 pub const MIN_SIDE_PANEL: f32 = 180.0;
+/// The inspector holds the grade sliders, which need room for a label, a track and a value.
+pub const MIN_INSPECTOR: f32 = 240.0;
 pub const MIN_TIMELINE: f32 = 140.0;
 /// The viewer keeps at least this much of the window.
 pub const MIN_VIEWER_WIDTH: f32 = 320.0;
@@ -52,7 +54,9 @@ impl Layout {
 
         let side_room = (width - MIN_VIEWER_WIDTH).max(2.0 * MIN_SIDE_PANEL);
         self.media_width = self.media_width.clamp(MIN_SIDE_PANEL, side_room / 2.0);
-        self.inspector_width = self.inspector_width.clamp(MIN_SIDE_PANEL, side_room / 2.0);
+        self.inspector_width = self
+            .inspector_width
+            .clamp(MIN_INSPECTOR, (side_room / 2.0).max(MIN_INSPECTOR));
         let max_timeline = (height - MIN_VIEWER_HEIGHT).max(MIN_TIMELINE);
         self.timeline_height = self.timeline_height.clamp(MIN_TIMELINE, max_timeline);
         self
@@ -151,11 +155,12 @@ mod tests {
             ..Layout::default()
         }
         .clamped(1400.0, 800.0);
-        assert_eq!(l.inspector_width, MIN_SIDE_PANEL);
+        assert_eq!(l.inspector_width, MIN_INSPECTOR);
         assert!(l.media_width <= (1400.0 - MIN_VIEWER_WIDTH) / 2.0);
         assert_eq!(l.timeline_height, Layout::default().timeline_height);
         let tiny = Layout::default().clamped(200.0, 100.0);
         assert_eq!(tiny.timeline_height, MIN_TIMELINE);
         assert_eq!(tiny.media_width, MIN_SIDE_PANEL);
+        assert_eq!(tiny.inspector_width, MIN_INSPECTOR);
     }
 }

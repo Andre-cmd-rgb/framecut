@@ -26,10 +26,12 @@ pub const HEADER: f32 = 32.0;
 /// The Deliver panel holds presets and file details, so it is wider than the inspector.
 const DELIVER_PANEL_MIN: f32 = 380.0;
 
-/// Type scale: body text, secondary text, and small labels (timecode on rulers, badges).
+/// Type scale: body text, secondary text, small labels, and labels over pictures (badges on
+/// thumbnails, shot numbers) and ruler timecode.
 pub const TEXT: f32 = 13.0;
 pub const TEXT_SMALL: f32 = 12.0;
 pub const TEXT_XS: f32 = 11.0;
+pub const TEXT_TINY: f32 = 10.0;
 
 /// A tooltip: a label and, when there is one, the shortcut.
 pub struct TooltipView {
@@ -729,7 +731,8 @@ impl Workspace {
             Page::Media => {
                 // The browser takes what the viewer leaves; the grid fills that width.
                 const VIEWER_SHARE: f32 = 0.46;
-                let browser_w = f32::from(window.viewport_size().width) * (1.0 - VIEWER_SHARE);
+                let window_w = f32::from(window.viewport_size().width);
+                let browser_w = window_w * (1.0 - VIEWER_SHARE);
                 div()
                     .flex_1()
                     .min_h_0()
@@ -749,12 +752,24 @@ impl Workspace {
                             .flex_none()
                             .flex()
                             .flex_col()
-                            .child(self.render_viewer(theme, window, cx)),
+                            .child(self.render_viewer(theme, window_w * VIEWER_SHARE, cx)),
                     )
                     .into_any_element()
             }
             Page::Edit | Page::Color | Page::Deliver => {
                 let page = self.page;
+                // What the side panels leave the viewer (each with a 1 px divider).
+                let media_w =
+                    (page == Page::Edit && layout.media_open).then_some(layout.media_width + 1.0);
+                let side_w = if page == Page::Deliver {
+                    Some(layout.inspector_width.max(DELIVER_PANEL_MIN) + 1.0)
+                } else {
+                    (layout.inspector_open || page == Page::Color)
+                        .then_some(layout.inspector_width + 1.0)
+                };
+                let viewer_w = f32::from(window.viewport_size().width)
+                    - media_w.unwrap_or(0.0)
+                    - side_w.unwrap_or(0.0);
                 let mut top = div().flex_1().min_h_0().flex();
                 if page == Page::Edit && layout.media_open {
                     top = top
@@ -779,7 +794,7 @@ impl Workspace {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(self.render_viewer(theme, window, cx)),
+                        .child(self.render_viewer(theme, viewer_w, cx)),
                 );
                 if page == Page::Deliver {
                     top = top

@@ -15,8 +15,8 @@ use crate::media::{Marks, Thumbnail, day_label, group_by_day};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{out_timecode, short_duration, timecode};
 use crate::ui::{
-    TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, fit_name, header_note, header_title, icon, keycap,
-    labeled_button, panel_header, tooltip,
+    TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, fit_name, header_note, header_title,
+    icon, keycap, labeled_button, panel_header, tooltip,
 };
 use crate::workspace::Workspace;
 
@@ -82,7 +82,7 @@ fn badge(text: impl Into<gpui::SharedString>) -> Div {
         .rounded(px(2.))
         .bg(gpui::black().opacity(0.66))
         .text_color(gpui::white().opacity(0.92))
-        .text_size(px(10.))
+        .text_size(px(TEXT_TINY))
         .child(text.into())
 }
 
@@ -307,14 +307,22 @@ impl Workspace {
                 let select = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                     this.select_media(id, cx);
                 });
-                let tip = format!(
-                    "{}\n{}",
+                // The path, the day (the grid shows it without the year) and what the proxy
+                // state means for preview.
+                let mut tip = format!(
+                    "{}\n{} \u{00b7} {}",
                     item.path.display(),
-                    match &marked {
-                        Some(m) => format!("{} · marked {m}", item.proxy_status),
-                        None => item.proxy_status.clone(),
-                    }
+                    day_label(&day),
+                    item.proxy_status
                 );
+                if let Some(m) = &marked {
+                    tip.push_str(" \u{00b7} marked ");
+                    tip.push_str(m);
+                }
+                if let Some(help) = crate::library::proxy_status_help(&item.proxy_status) {
+                    tip.push('\n');
+                    tip.push_str(help);
+                }
                 let el = if grid {
                     let thumb = self.thumbnail(id, cell, thumb_h, theme);
                     div()
@@ -452,7 +460,7 @@ impl Workspace {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .font(mono_font())
-                                            .text_size(px(10.))
+                                            .text_size(px(TEXT_TINY))
                                             .text_color(theme.accent_text)
                                             .child(m),
                                     )

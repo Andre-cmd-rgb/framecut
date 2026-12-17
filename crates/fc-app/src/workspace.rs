@@ -24,13 +24,13 @@ use fc_timeline::{Clip, Created, Edit, NewClip, Project, Sequence, TrackFlags, T
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
-    App, Bounds, Context, FocusHandle, PathPromptOptions, Pixels, RenderImage, SharedString,
-    Subscription, Task, Window,
+    App, Bounds, Context, FocusHandle, PathPromptOptions, Pixels, RenderImage, ScrollHandle,
+    SharedString, Subscription, Task, Window,
 };
 
 use crate::demo;
 use crate::grade::{GradeEditor, GradeField};
-use crate::library::{self, Library, LibraryEvent};
+use crate::library::{self, HeadKey, Library, LibraryEvent};
 use crate::media::{Marks, MediaItem};
 use crate::playback::{PlaybackHub, Shown};
 use crate::power::PowerWatch;
@@ -174,6 +174,12 @@ pub struct Workspace {
     pub selected_media: Option<MediaId>,
     pub marks: HashMap<MediaId, Marks>,
     pub thumbnails: HashMap<MediaId, Arc<RenderImage>>,
+    /// Frames at clips' in points (timeline clips, the Color page's shots); `None` when the
+    /// frame could not be rendered, so it is not asked for again.
+    pub head_frames: HashMap<HeadKey, Option<Arc<RenderImage>>>,
+    /// The Color page's shot strip: its scroll, and the shot it last brought into view.
+    pub shots_scroll: ScrollHandle,
+    pub shots_shown: Option<ClipId>,
     pub tl: TimelineUi,
     pub layout: Layout,
     pub divider_drag: Option<DividerDrag>,
@@ -370,6 +376,9 @@ impl Workspace {
             media,
             marks: HashMap::new(),
             thumbnails: HashMap::new(),
+            head_frames: HashMap::new(),
+            shots_scroll: ScrollHandle::new(),
+            shots_shown: None,
             tl: TimelineUi {
                 scale: TimeScale::new(rate),
                 lanes: Rc::new(Cell::new(Bounds::default())),
@@ -527,6 +536,53 @@ impl Workspace {
             )
     }
 
+    /// The picture at a clip's in point: the media's poster when the clip starts at the
+    /// media's first frame, else a frame rendered for it. A missing frame is asked for only
+    /// with `request` and while nothing plays, so thumbnails never compete with playback; the
+    /// slot that shows it promotes it once on screen ([`library::ThumbnailQueue::on_screen`]).
+    pub fn head_frame(
+        &mut self,
+        media: MediaId,
+        source_in: Time,
+        request: bool,
+    ) -> Option<Arc<RenderImage>> {
+        if source_in <= Time::ZERO {
+            return self.thumbnail_image(media);
+        }
+        let key = (media, source_in);
+        if let Some(image) = self.head_frames.get(&key) {
+            return image.clone();
+        }
+        let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
+        // A project's media reach the catalog after it opens; ask once they are known.
+        let known = self.library.catalog.get(media).is_some();
+        if request
+            && known
+            && !playing
+            && let Err(e) = self.library.request_head_frame(key)
+        {
+            eprintln!("framecut: no frame at {source_in:?} of {media}: {e}");
+            self.head_frames.insert(key, None);
+        }
+        None
+    }
+
+    /// Forgets frames at in points no clip starts at any more (after trims, splits, deletes).
+    fn prune_head_frames(&mut self) {
+        if self.head_frames.is_empty() {
+            return;
+        }
+        let used: HashSet<HeadKey> = self
+            .project
+            .sequences()
+            .iter()
+            .flat_map(|s| s.tracks())
+            .flat_map(|t| t.clips())
+            .map(|c| (c.media, c.source_in))
+            .collect();
+        self.head_frames.retain(|k, _| used.contains(k));
+    }
+
     /// `V1`, `V2`, `A1`...
     pub fn track_label(&self, track: TrackId) -> String {
         let seq = self.sequence();
@@ -595,14 +651,30 @@ impl Workspace {
             ViewerMode::Source => self.selected_media,
             ViewerMode::Timeline => self.sequence().at(time).video.first().map(|l| l.media),
         };
-        let source = media
-            .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
-            .map(|proxy| if proxy { "Proxy" } else { "Original" });
+        let source = media.and_then(|m| {
+            let proxy = self.resolver.previews_proxy(m, self.power.preview)?;
+            Some(match (proxy, self.original_note(m)) {
+                (true, _) => "Proxy".to_string(),
+                (false, Some(note)) => format!("Original ({note})"),
+                (false, None) => "Original".to_string(),
+            })
+        });
         let decode = if gpu { "GPU decode" } else { "CPU decode" };
         Some(match source {
             Some(s) => format!("{s} {width}×{height} · {decode}"),
             None => format!("{width}×{height} · {decode}"),
         })
+    }
+
+    /// Why the original plays although proxies are preferred (see [`library::original_note`]);
+    /// `None` when originals were asked for.
+    fn original_note(&self, media: MediaId) -> Option<&'static str> {
+        if self.effective_quality() == Quality::Original {
+            return None;
+        }
+        let entry = self.library.catalog.get(media)?;
+        let checking = self.library.is_verifying(media) || self.library.is_importing();
+        library::original_note(entry, checking)
     }
 
     pub fn is_mac(&self, cx: &App) -> bool {
@@ -701,6 +773,7 @@ impl Workspace {
             .filter(|id| seq.clip(*id).is_some())
             .collect();
         self.selection = keep;
+        self.prune_head_frames();
         self.reload_timeline_program();
         self.project_changed(cx);
         cx.notify();
@@ -899,6 +972,27 @@ impl Workspace {
         // A thumbnail arrived; other reports (stale imports, failures) change nothing shown.
         let mut redraw = false;
         for event in events {
+            // Frames at clips' in points come back under their own tickets.
+            if let LibraryEvent::Thumbnail(t) = &event {
+                let ticket = match t {
+                    ThumbnailEvent::Ready { ticket, .. }
+                    | ThumbnailEvent::Failed { ticket, .. } => *ticket,
+                };
+                if let Some(key) = self.library.head_frame_finished(ticket) {
+                    let image = match t {
+                        ThumbnailEvent::Ready { thumbnail, .. } => {
+                            crate::ui::media_browser::render_image(&library::thumbnail(thumbnail))
+                        }
+                        ThumbnailEvent::Failed { error, .. } => {
+                            eprintln!("framecut: no frame at {:?} of {}: {error}", key.1, key.0);
+                            None
+                        }
+                    };
+                    self.head_frames.insert(key, image);
+                    redraw = true;
+                    continue;
+                }
+            }
             match event {
                 LibraryEvent::Import { generation, .. } if !self.library.is_current(generation) => {
                 }
@@ -915,6 +1009,7 @@ impl Workspace {
                         }
                     }
                     ImportEvent::Finished(summary) => {
+                        self.library.import_finished();
                         let (text, error) = import_message(&source, &summary);
                         self.show_message(text, error, cx);
                     }
@@ -924,17 +1019,24 @@ impl Workspace {
                     ImportEvent::ScanFinished { .. } | ImportEvent::Skipped { .. } => {}
                 },
                 LibraryEvent::Thumbnail(ThumbnailEvent::Ready {
-                    media, thumbnail, ..
+                    ticket,
+                    media,
+                    thumbnail,
+                    ..
                 }) => {
-                    let asked = self.library.thumbnail_finished(media);
+                    let asked = self.library.thumbnail_finished(media, ticket);
                     if asked && let Some(item) = self.media.iter_mut().find(|m| m.id == media) {
                         item.thumbnail = Some(library::thumbnail(&thumbnail));
                         self.thumbnails.remove(&media);
                         redraw = true;
                     }
                 }
-                LibraryEvent::Thumbnail(ThumbnailEvent::Failed { media, error, .. }) => {
-                    let _ = self.library.thumbnail_finished(media);
+                LibraryEvent::Thumbnail(ThumbnailEvent::Failed {
+                    ticket,
+                    media,
+                    error,
+                }) => {
+                    let _ = self.library.thumbnail_finished(media, ticket);
                     eprintln!("framecut: no thumbnail for {media}: {error}");
                 }
             }
@@ -1537,6 +1639,8 @@ impl Workspace {
         self.selection.clear();
         self.marks.clear();
         self.thumbnails.clear();
+        self.head_frames.clear();
+        self.shots_shown = None;
         self.library.clear();
         self.grade = GradeEditor::default();
         self.autosave_task = None;

@@ -104,6 +104,10 @@ commands! {
     ToggleGradeBypass, "Color: compare with ungraded (before / after)", ["shift-d"], EDITOR, Workspace::toggle_grade_bypass;
     ChooseLut, "Color: choose LUT…", [], EDITOR, Workspace::choose_lut;
     ResetGrade, "Color: reset grade", [], EDITOR, Workspace::reset_grade;
+    ResetBalance, "Color: reset balance (exposure, temperature, tint)", [], EDITOR, Workspace::reset_balance;
+    ResetLook, "Color: reset look (contrast, saturation)", [], EDITOR, Workspace::reset_look;
+    NextExportPreset, "Deliver: next preset", [], EDITOR, Workspace::next_export_preset;
+    ToggleWaitForPower, "Deliver: wait until plugged in (on / off)", [], EDITOR, Workspace::toggle_wait_for_power;
     ImportFolder, "Import media folder", ["secondary-i"], EDITOR, Workspace::import_folder;
     OpenProject, "Open project…", ["secondary-o"], WORKSPACE, Workspace::open_project;
     SaveProject, "Save project", ["secondary-s"], WORKSPACE, Workspace::save_project;

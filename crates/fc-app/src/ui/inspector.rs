@@ -143,6 +143,18 @@ fn slider_body(
     theme: &Theme,
 ) -> Div {
     let (lo, hi) = (at.min(neutral), at.max(neutral));
+    // A ring keeps a gradient's ends visible where they match the panel (white on the light
+    // theme, black on the dark one).
+    let ring = gradient.is_some().then(|| {
+        div()
+            .absolute()
+            .left(px(-1.))
+            .right(px(-1.))
+            .top(px(6.))
+            .h(px(6.))
+            .rounded(px(3.))
+            .bg(theme.border)
+    });
     let track = div()
         .absolute()
         .left_0()
@@ -170,6 +182,7 @@ fn slider_body(
     div()
         .size_full()
         .relative()
+        .children(ring)
         .child(track)
         // Neutral: where a double click returns the slider.
         .child(
@@ -619,11 +632,12 @@ impl Workspace {
     }
 
     /// A small button that puts every slider of a section back to neutral, shown only when
-    /// one of them moved.
+    /// one of them moved. `command` is the palette's command for the same reset.
     fn section_reset(
         &self,
         id: &'static str,
         fields: &'static [GradeField],
+        command: Option<&'static commands::Command>,
         grade: &GradeParams,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -631,17 +645,12 @@ impl Workspace {
         let changed = fields
             .iter()
             .any(|f| (f.get(grade) - f.neutral()).abs() > 1e-9);
+        let mac = self.is_mac(cx);
         changed.then(|| {
             icon_button(id, Icon::Reset, theme)
                 .size(px(20.))
-                .tooltip(tooltip("Reset this section", None))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_grade(cx, |g| {
-                        for f in fields {
-                            f.set(g, f.neutral());
-                        }
-                    })
-                }))
+                .tooltip(crate::ui::command_tooltip(command, mac))
+                .on_click(cx.listener(move |this, _, _, cx| this.reset_grade_fields(fields, cx)))
                 .into_any_element()
         })
     }
@@ -731,8 +740,14 @@ impl Workspace {
                 )),
         );
 
-        let balance_reset =
-            self.section_reset("reset-balance", &GradeField::BALANCE, &g, theme, cx);
+        let balance_reset = self.section_reset(
+            "reset-balance",
+            &GradeField::BALANCE,
+            command_for::<commands::ResetBalance>(),
+            &g,
+            theme,
+            cx,
+        );
         let mut balance = section_with("Balance", balance_reset, theme);
         for field in GradeField::BALANCE {
             balance = balance.child(self.grade_slider(field, &g, theme, cx));
@@ -777,7 +792,14 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.clear_lut(cx))),
                 )
             });
-        let look_reset = self.section_reset("reset-look", &GradeField::LOOK, &g, theme, cx);
+        let look_reset = self.section_reset(
+            "reset-look",
+            &GradeField::LOOK,
+            command_for::<commands::ResetLook>(),
+            &g,
+            theme,
+            cx,
+        );
         let mut look = section_with("Look", look_reset, theme).child(lut_row);
         if lut_name.is_some() {
             look = look

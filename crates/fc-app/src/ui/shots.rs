@@ -1,8 +1,9 @@
-//! The Color page's shot strip: every video clip in timeline order, as a poster frame with
-//! its number and name. The shot being graded is framed in the accent, graded shots carry a
-//! dot, and a click moves to a shot (as do Up and Down, the previous and next edit).
+//! The Color page's shot strip: every video clip in timeline order, as the frame at its in
+//! point with its number and name. The shot being graded is framed in the accent and kept in
+//! view, graded shots carry a dot, and a click moves to a shot (as do Up and Down, the previous
+//! and next edit).
 
-use fc_core::ClipId;
+use fc_core::{ClipId, MediaId, Time};
 use fc_timeline::TrackKind;
 use gpui::{
     Context, FontWeight, ImageSource, IntoElement, MouseButton, MouseDownEvent, ParentElement,
@@ -10,10 +11,13 @@ use gpui::{
 };
 
 use crate::commands::{self, command_for};
-use crate::grade::clip_grade;
+use crate::grade::is_graded;
 use crate::icons::Icon;
 use crate::theme::Theme;
-use crate::ui::{HEADER, TEXT_XS, fit_name, header_note, header_title, icon, keycap, panel_header};
+use crate::ui::timeline::Head;
+use crate::ui::{
+    HEADER, TEXT_TINY, TEXT_XS, fit_name, header_note, header_title, icon, keycap, panel_header,
+};
 use crate::workspace::Workspace;
 
 const THUMB_H: f32 = 68.0;
@@ -21,13 +25,25 @@ const THUMB_W: f32 = 121.0;
 /// The strip's height: its header and one row of shots.
 pub const SHOTS_H: f32 = HEADER + THUMB_H + 22.0;
 
+/// What a card shows, read before the pictures (which need `&mut Workspace`).
+struct Shot {
+    id: ClipId,
+    media: MediaId,
+    source_in: Time,
+    name: String,
+    graded: bool,
+}
+
+/// Video clips in timeline order, top track first where two start together.
+fn timeline_order(clips: &mut [(Time, usize, ClipId)]) {
+    clips.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+}
+
 impl Workspace {
-    /// Video clips in timeline order (then top track first where two start together).
-    fn shots(&self) -> Vec<ClipId> {
+    fn shots(&self) -> Vec<Shot> {
         let seq = self.sequence();
-        let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
-        let mut shots: Vec<_> = video
-            .iter()
+        let mut order: Vec<(Time, usize, ClipId)> = seq
+            .tracks_of(TrackKind::Video)
             .enumerate()
             .flat_map(|(level, t)| {
                 t.clips()
@@ -35,8 +51,20 @@ impl Workspace {
                     .map(move |c| (c.timeline_start, level, c.id))
             })
             .collect();
-        shots.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        shots.into_iter().map(|(_, _, id)| id).collect()
+        timeline_order(&mut order);
+        order
+            .into_iter()
+            .filter_map(|(_, _, id)| {
+                let c = seq.clip(id)?;
+                Some(Shot {
+                    id,
+                    media: c.media,
+                    source_in: c.source_in,
+                    name: self.clip_name(c),
+                    graded: is_graded(c),
+                })
+            })
+            .collect()
     }
 
     fn go_to_shot(&mut self, clip: ClipId, cx: &mut Context<Self>) {
@@ -66,30 +94,45 @@ impl Workspace {
         let mac = self.is_mac(cx);
         let shots = self.shots();
         let current = self.grade_target();
-        let position = current.and_then(|c| shots.iter().position(|s| *s == c));
-        let graded = shots
-            .iter()
-            .filter(|id| {
-                self.sequence()
-                    .clip(**id)
-                    .is_some_and(|c| clip_grade(c) != Default::default())
-            })
-            .count();
+        let position = current.and_then(|c| shots.iter().position(|s| s.id == c));
+        // Keep the shot being graded in view when it changes (Up and Down, playback), but
+        // leave the strip where the user scrolled it otherwise.
+        if current != self.shots_shown {
+            self.shots_shown = current;
+            if let Some(p) = position {
+                self.shots_scroll.scroll_to_item(p);
+            }
+        }
+        let graded = shots.iter().filter(|s| s.graded).count();
         let keys = |c: Option<&'static commands::Command>| {
             c.and_then(|c| commands::shortcut(c, mac))
                 .unwrap_or_default()
         };
 
-        let mut cards = Vec::new();
-        for (n, &id) in shots.iter().enumerate() {
-            let Some(clip) = self.sequence().clip(id).cloned() else {
-                continue;
-            };
-            let name = self.clip_name(&clip);
-            let is_graded = clip_grade(&clip) != Default::default();
+        let mut cards = Vec::with_capacity(shots.len());
+        for (n, shot) in shots.iter().enumerate() {
+            let id = shot.id;
             let active = Some(id) == current;
-            let thumb = self.thumbnail_image(clip.media);
-            let label = fit_name(&name, f64::from(THUMB_W) - 34.0, 6.0).unwrap_or_default();
+            let head = self.head(shot.media, shot.source_in);
+            let label = fit_name(&shot.name, f64::from(THUMB_W) - 34.0, 6.0).unwrap_or_default();
+            let picture = match &head {
+                Head::Image(image) => img(ImageSource::Render(image.clone()))
+                    .size_full()
+                    .into_any_element(),
+                pending => div()
+                    .size_full()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Film, 18., theme.text_dim))
+                    .children(
+                        pending
+                            .promoter(&self.library)
+                            .map(|p| p.absolute().size_full()),
+                    )
+                    .into_any_element(),
+            };
             cards.push(
                 div()
                     .id(("shot", id.0))
@@ -102,17 +145,7 @@ impl Workspace {
                     .overflow_hidden()
                     .bg(theme.sunken)
                     .cursor_pointer()
-                    .map(|d| match thumb {
-                        Some(image) => d.child(img(ImageSource::Render(image)).size_full()),
-                        None => d.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(Icon::Film, 18., theme.text_dim)),
-                        ),
-                    })
+                    .child(picture)
                     // Number and name over the picture.
                     .child(
                         div()
@@ -126,7 +159,7 @@ impl Workspace {
                             .items_center()
                             .gap_1()
                             .bg(gpui::black().opacity(0.6))
-                            .text_size(px(10.))
+                            .text_size(px(TEXT_TINY))
                             .text_color(gpui::white().opacity(0.92))
                             .child(
                                 div()
@@ -142,7 +175,7 @@ impl Workspace {
                                     .child(label),
                             ),
                     )
-                    .when(is_graded, |d| {
+                    .when(shot.graded, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -165,7 +198,15 @@ impl Workspace {
                                 .group_hover("shot", move |s| s.border_color(hover))
                         }
                     }))
-                    .tooltip(crate::ui::tooltip(format!("Shot {}: {name}", n + 1), None))
+                    .tooltip(crate::ui::tooltip(
+                        format!(
+                            "Shot {}: {}{}",
+                            n + 1,
+                            shot.name,
+                            if shot.graded { " (graded)" } else { "" }
+                        ),
+                        None,
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -193,11 +234,13 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_1()
                     .pr_1p5()
                     .text_size(px(TEXT_XS))
                     .text_color(theme.text_dim)
+                    .whitespace_nowrap()
                     .child(keycap(keys(command_for::<commands::PreviousEdit>()), theme))
                     .child(keycap(keys(command_for::<commands::NextEdit>()), theme))
                     .child("previous, next shot"),
@@ -215,6 +258,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_x_scroll()
+                    .track_scroll(&self.shots_scroll)
                     .flex()
                     .items_center()
                     .gap_2()
@@ -225,5 +269,24 @@ impl Workspace {
                             .child("No video on the timeline yet.")
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shots_run_in_timeline_order_top_track_first() {
+        let t = Time::from_secs_int;
+        let mut clips = vec![
+            (t(4), 0, ClipId(1)),
+            (t(0), 0, ClipId(2)),
+            (t(4), 1, ClipId(3)), // V2 over V1 at the same start
+            (t(2), 1, ClipId(4)),
+        ];
+        timeline_order(&mut clips);
+        let ids: Vec<u64> = clips.iter().map(|c| c.2.0).collect();
+        assert_eq!(ids, [2, 4, 3, 1]);
     }
 }

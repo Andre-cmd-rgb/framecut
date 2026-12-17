@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use fc_core::{Rounding, Time};
 use gpui::{
-    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Styled, Window,
-    canvas, div, prelude::*, px, rgb,
+    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Styled, canvas, div,
+    prelude::*, px,
 };
 
 use crate::commands;
@@ -18,6 +18,9 @@ use crate::ui::{
     labeled_button, panel_header, segment, segmented, separator,
 };
 use crate::workspace::{Page, ViewerMode, Workspace};
+
+/// Below this width the transport leaves Go to start and Go to end to Home and End.
+const COMPACT_VIEWER: f32 = 480.0;
 
 impl Workspace {
     pub fn source_scrub_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -123,12 +126,15 @@ impl Workspace {
             )
     }
 
+    /// `width`: the viewer's width on screen. A narrow viewer leaves Go to start and Go to end
+    /// to their keys, so the transport keeps its timecodes.
     pub fn render_viewer(
         &mut self,
         theme: &Theme,
-        _window: &mut Window,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let compact = width < COMPACT_VIEWER;
         let mac = self.is_mac(cx);
         let mode = self.effective_viewer();
         let rate = self.viewer_rate();
@@ -259,132 +265,144 @@ impl Workspace {
                     div()
                         .font(mono_font())
                         .text_size(px(26.))
-                        .text_color(rgb(0x8d939d))
+                        .text_color(theme.viewer_text)
                         .child(tc),
                 )
             })
             .child(
                 div()
+                    .px_4()
+                    .text_center()
                     .text_size(px(TEXT_SMALL))
-                    .text_color(rgb(0x676c76))
+                    .text_color(theme.viewer_text_dim)
                     .child(detail),
             );
 
         let source = mode == ViewerMode::Source;
         let transport_button = |id: &'static str, glyph: Icon| icon_button(id, glyph, theme);
         let active = theme.active;
-        let transport =
-            div()
-                .h(px(40.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .px_3()
-                .gap_2()
-                .bg(theme.panel)
-                .border_t_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .w(px(124.))
-                        .flex_none()
-                        .font(mono_font())
-                        .text_size(px(TEXT))
-                        .text_color(theme.accent_text)
-                        .child(timecode(time, rate)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(2.))
-                        .when(source, |d| {
-                            d.child(
-                                transport_button("mark-in", Icon::MarkIn)
-                                    .tooltip(action_tooltip::<commands::MarkIn>(mac))
-                                    .on_click(cx.listener(|this, _, w, cx| this.mark_in(w, cx))),
-                            )
-                            .child(separator(theme))
-                        })
-                        .child(
+        let transport = div()
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px_3()
+            .gap_2()
+            .bg(theme.panel)
+            .border_t_1()
+            .border_color(theme.border)
+            // The two sides share what the buttons leave, so the buttons stay centered.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font(mono_font())
+                    .text_size(px(TEXT))
+                    .text_color(theme.accent_text)
+                    .child(timecode(time, rate)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .when(source, |d| {
+                        d.child(
+                            transport_button("mark-in", Icon::MarkIn)
+                                .tooltip(action_tooltip::<commands::MarkIn>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.mark_in(w, cx))),
+                        )
+                        .child(separator(theme))
+                    })
+                    .when(!compact, |d| {
+                        d.child(
                             transport_button("go-start", Icon::GoStart)
                                 .tooltip(action_tooltip::<commands::GoToStart>(mac))
                                 .on_click(cx.listener(|this, _, w, cx| this.go_to_start(w, cx))),
                         )
-                        .child(
-                            transport_button("step-back", Icon::StepBack)
-                                .tooltip(action_tooltip::<commands::StepBack>(mac))
-                                .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("play")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .w(px(36.))
-                                .h(px(28.))
-                                .mx_1()
-                                .rounded(px(4.))
-                                .bg(theme.hover)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(active))
-                                .child(icon(
-                                    if playing { Icon::Pause } else { Icon::Play },
-                                    16.,
-                                    theme.text,
-                                ))
-                                .tooltip(action_tooltip::<commands::PlayPause>(mac))
-                                .on_click(cx.listener(|this, _, w, cx| this.play_pause(w, cx))),
-                        )
-                        .child(
-                            transport_button("step-forward", Icon::StepForward)
-                                .tooltip(action_tooltip::<commands::StepForward>(mac))
-                                .on_click(cx.listener(|this, _, w, cx| this.step_forward(w, cx))),
-                        )
-                        .child(
+                    })
+                    .child(
+                        transport_button("step-back", Icon::StepBack)
+                            .tooltip(action_tooltip::<commands::StepBack>(mac))
+                            .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("play")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .w(px(36.))
+                            .h(px(28.))
+                            .mx_1()
+                            .rounded(px(4.))
+                            .bg(theme.hover)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(active))
+                            .child(icon(
+                                if playing { Icon::Pause } else { Icon::Play },
+                                16.,
+                                theme.text,
+                            ))
+                            .tooltip(action_tooltip::<commands::PlayPause>(mac))
+                            .on_click(cx.listener(|this, _, w, cx| this.play_pause(w, cx))),
+                    )
+                    .child(
+                        transport_button("step-forward", Icon::StepForward)
+                            .tooltip(action_tooltip::<commands::StepForward>(mac))
+                            .on_click(cx.listener(|this, _, w, cx| this.step_forward(w, cx))),
+                    )
+                    .when(!compact, |d| {
+                        d.child(
                             transport_button("go-end", Icon::GoEnd)
                                 .tooltip(action_tooltip::<commands::GoToEnd>(mac))
                                 .on_click(cx.listener(|this, _, w, cx| this.go_to_end(w, cx))),
                         )
-                        .when(source, |d| {
-                            d.child(separator(theme)).child(
-                                transport_button("mark-out", Icon::MarkOut)
-                                    .tooltip(action_tooltip::<commands::MarkOut>(mac))
-                                    .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .w(px(124.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .map(|d| {
-                            if source {
-                                d.child(
-                                    accent_button("append", Icon::Append, "Append", false, theme)
-                                        .tooltip(action_tooltip::<commands::AppendToTimeline>(mac))
-                                        .on_click(cx.listener(|this, _, w, cx| {
+                    })
+                    .when(source, |d| {
+                        d.child(separator(theme)).child(
+                            transport_button("mark-out", Icon::MarkOut)
+                                .tooltip(action_tooltip::<commands::MarkOut>(mac))
+                                .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .map(|d| {
+                        if source {
+                            d.child(
+                                accent_button("append", Icon::Append, "Append", false, theme)
+                                    .tooltip(action_tooltip::<commands::AppendToTimeline>(mac))
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| {
                                             this.append_to_timeline(w, cx)
-                                        })),
-                                )
-                            } else {
-                                d.child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(TEXT_SMALL))
-                                        .text_color(theme.text_dim)
-                                        .child(timecode(duration, rate)),
-                                )
-                            }
-                        }),
-                );
+                                        }),
+                                    ),
+                            )
+                        } else {
+                            d.child(
+                                div()
+                                    .font(mono_font())
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(theme.text_dim)
+                                    .child(timecode(duration, rate)),
+                            )
+                        }
+                    }),
+            );
 
         let scrub = source.then(|| self.render_source_scrub(theme, cx));
         div()

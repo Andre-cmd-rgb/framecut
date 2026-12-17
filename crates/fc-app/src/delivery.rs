@@ -7,9 +7,9 @@
 use fc_core::FrameRate;
 use fc_export::{Preset, PresetStatus, available_presets, export_threads};
 use fc_media::{ChromaSubsampling, EncodePreferences};
-use gpui::Context;
+use gpui::{Context, Window};
 
-use crate::workspace::Workspace;
+use crate::workspace::{Page, Workspace};
 
 /// What is known about the presets on this machine.
 #[derive(Debug, Clone, Default)]
@@ -24,16 +24,23 @@ pub enum PresetCheck {
 }
 
 impl PresetCheck {
-    /// The status of `preset`, once checked.
-    pub fn status(&self, preset: Preset) -> Option<&PresetStatus> {
+    /// The status of `preset` at frame rate `rate`, once checked at that rate.
+    pub fn status(&self, preset: Preset, rate: FrameRate) -> Option<&PresetStatus> {
         match self {
-            PresetCheck::Done { statuses, .. } => statuses.iter().find(|s| s.preset == preset),
+            PresetCheck::Done { rate: r, statuses } if *r == rate => {
+                statuses.iter().find(|s| s.preset == preset)
+            }
             _ => None,
         }
     }
 
     pub fn is_checking(&self) -> bool {
         matches!(self, PresetCheck::Checking(_))
+    }
+
+    /// Whether the presets were checked, or are being checked, at `rate`.
+    pub fn covers(&self, rate: FrameRate) -> bool {
+        matches!(self, PresetCheck::Checking(r) | PresetCheck::Done { rate: r, .. } if *r == rate)
     }
 }
 
@@ -69,9 +76,8 @@ impl Workspace {
     /// the sequence's frame rate.
     pub fn check_export_presets(&mut self, cx: &mut Context<Self>) {
         let rate = self.rate();
-        match &self.presets {
-            PresetCheck::Checking(r) | PresetCheck::Done { rate: r, .. } if *r == rate => return,
-            _ => {}
+        if self.presets.covers(rate) {
+            return;
         }
         self.presets = PresetCheck::Checking(rate);
         let providers = self.providers.clone();
@@ -93,6 +99,22 @@ impl Workspace {
             });
         }));
     }
+
+    /// Chooses the next export preset (on the Deliver page, which it opens).
+    pub fn next_export_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Deliver {
+            self.export_preset = (self.export_preset + 1) % Preset::ALL.len();
+        }
+        self.set_page(Page::Deliver, window, cx);
+        cx.notify();
+    }
+
+    /// Turns "Wait until plugged in" on or off (on the Deliver page, which it opens).
+    pub fn toggle_wait_for_power(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wait_for_power = !self.wait_for_power;
+        self.set_page(Page::Deliver, window, cx);
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +128,20 @@ mod tests {
         let s = preset_summary(Preset::MasterProRes422Hq, FrameRate::FPS_24);
         assert!(s.ends_with("ProRes 422 HQ \u{00b7} MOV"), "{s}");
         assert_eq!(chroma_label(ChromaSubsampling::Cs422), "4:2:2");
+    }
+
+    #[test]
+    fn a_check_answers_only_for_its_frame_rate() {
+        let (a, b) = (FrameRate::FPS_24, FrameRate::FPS_60);
+        assert!(!PresetCheck::Unchecked.covers(a));
+        assert!(PresetCheck::Checking(a).covers(a));
+        assert!(!PresetCheck::Checking(a).covers(b));
+        let done = PresetCheck::Done {
+            rate: a,
+            statuses: Vec::new(),
+        };
+        assert!(done.covers(a) && !done.covers(b));
+        assert!(done.status(Preset::ALL[0], b).is_none());
+        assert!(!done.is_checking());
     }
 }

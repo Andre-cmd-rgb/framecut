@@ -197,6 +197,23 @@ impl Workspace {
         self.change_grade(cx, |g| *g = GradeParams::default());
     }
 
+    /// Puts `fields` back to neutral, as one undo step.
+    pub fn reset_grade_fields(&mut self, fields: &[GradeField], cx: &mut Context<Self>) {
+        self.change_grade(cx, |g| {
+            for f in fields {
+                f.set(g, f.neutral());
+            }
+        });
+    }
+
+    pub fn reset_balance(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_grade_fields(&GradeField::BALANCE, cx);
+    }
+
+    pub fn reset_look(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_grade_fields(&GradeField::LOOK, cx);
+    }
+
     /// Before/after: shows the timeline without grades, or with them again.
     pub fn toggle_grade_bypass(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.grade.bypass = !self.grade.bypass;

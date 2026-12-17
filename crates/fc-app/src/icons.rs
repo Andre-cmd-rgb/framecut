@@ -52,52 +52,53 @@ pub enum Icon {
 }
 
 impl Icon {
+    /// The asset path GPUI loads the icon by. Static, so drawing an icon allocates nothing.
     pub fn path(self) -> SharedString {
-        format!("icons/{}.svg", self.name()).into()
+        SharedString::new_static(self.asset())
     }
 
-    fn name(self) -> &'static str {
+    fn asset(self) -> &'static str {
         match self {
-            Icon::Play => "play",
-            Icon::Pause => "pause",
-            Icon::GoStart => "go-start",
-            Icon::GoEnd => "go-end",
-            Icon::StepBack => "step-back",
-            Icon::StepForward => "step-forward",
-            Icon::MarkIn => "mark-in",
-            Icon::MarkOut => "mark-out",
-            Icon::Append => "append",
-            Icon::Split => "split",
-            Icon::Undo => "undo",
-            Icon::Redo => "redo",
-            Icon::Trash => "trash",
-            Icon::Ripple => "ripple",
-            Icon::Magnet => "magnet",
-            Icon::Link => "link",
-            Icon::ZoomIn => "zoom-in",
-            Icon::ZoomOut => "zoom-out",
-            Icon::Fit => "fit",
-            Icon::Lock => "lock",
-            Icon::Eye => "eye",
-            Icon::EyeOff => "eye-off",
-            Icon::Speaker => "speaker",
-            Icon::SpeakerOff => "speaker-off",
-            Icon::Headphones => "headphones",
-            Icon::Folder => "folder",
-            Icon::FolderPlus => "folder-plus",
-            Icon::Compare => "compare",
-            Icon::Reset => "reset",
-            Icon::Export => "export",
-            Icon::Check => "check",
-            Icon::Plug => "plug",
-            Icon::Battery => "battery",
-            Icon::Monitor => "monitor",
-            Icon::Film => "film",
-            Icon::Search => "search",
-            Icon::Close => "close",
-            Icon::Clock => "clock",
-            Icon::Palette => "palette",
-            Icon::Sliders => "sliders",
+            Icon::Play => "icons/play.svg",
+            Icon::Pause => "icons/pause.svg",
+            Icon::GoStart => "icons/go-start.svg",
+            Icon::GoEnd => "icons/go-end.svg",
+            Icon::StepBack => "icons/step-back.svg",
+            Icon::StepForward => "icons/step-forward.svg",
+            Icon::MarkIn => "icons/mark-in.svg",
+            Icon::MarkOut => "icons/mark-out.svg",
+            Icon::Append => "icons/append.svg",
+            Icon::Split => "icons/split.svg",
+            Icon::Undo => "icons/undo.svg",
+            Icon::Redo => "icons/redo.svg",
+            Icon::Trash => "icons/trash.svg",
+            Icon::Ripple => "icons/ripple.svg",
+            Icon::Magnet => "icons/magnet.svg",
+            Icon::Link => "icons/link.svg",
+            Icon::ZoomIn => "icons/zoom-in.svg",
+            Icon::ZoomOut => "icons/zoom-out.svg",
+            Icon::Fit => "icons/fit.svg",
+            Icon::Lock => "icons/lock.svg",
+            Icon::Eye => "icons/eye.svg",
+            Icon::EyeOff => "icons/eye-off.svg",
+            Icon::Speaker => "icons/speaker.svg",
+            Icon::SpeakerOff => "icons/speaker-off.svg",
+            Icon::Headphones => "icons/headphones.svg",
+            Icon::Folder => "icons/folder.svg",
+            Icon::FolderPlus => "icons/folder-plus.svg",
+            Icon::Compare => "icons/compare.svg",
+            Icon::Reset => "icons/reset.svg",
+            Icon::Export => "icons/export.svg",
+            Icon::Check => "icons/check.svg",
+            Icon::Plug => "icons/plug.svg",
+            Icon::Battery => "icons/battery.svg",
+            Icon::Monitor => "icons/monitor.svg",
+            Icon::Film => "icons/film.svg",
+            Icon::Search => "icons/search.svg",
+            Icon::Close => "icons/close.svg",
+            Icon::Clock => "icons/clock.svg",
+            Icon::Palette => "icons/palette.svg",
+            Icon::Sliders => "icons/sliders.svg",
         }
     }
 
@@ -265,7 +266,7 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(Icon::ALL
             .iter()
-            .find(|i| i.path().as_ref() == path)
+            .find(|i| i.asset() == path)
             .map(|i| Cow::Owned(i.svg().into_bytes())))
     }
 
@@ -284,10 +285,15 @@ mod tests {
 
     #[test]
     fn every_icon_is_listed_once_and_parses() {
-        let mut names: Vec<&str> = Icon::ALL.iter().map(|i| i.name()).collect();
+        let mut names: Vec<&str> = Icon::ALL.iter().map(|i| i.asset()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), Icon::ALL.len());
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with("icons/") && n.ends_with(".svg"))
+        );
         for icon in Icon::ALL {
             let bytes = Assets.load(&icon.path()).unwrap().unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use fc_core::{ClipId, Rounding, Time, TrackId};
+use fc_core::{ClipId, MediaId, Rounding, Time, TrackId};
 use fc_timeline::{Edge, Edit, TrackFlags, TrackKind};
 use gpui::{
     Bounds, Context, CursorStyle, FontWeight, Hsla, ImageSource, IntoElement, Modifiers,
@@ -18,12 +18,13 @@ use gpui::{
 
 use crate::commands;
 use crate::icons::Icon;
+use crate::library::{HeadKey, Library};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
 use crate::ui::{
-    HEADER, TEXT_SMALL, TEXT_XS, action_tooltip, fit_name, header_note, header_title, icon_button,
-    icon_toggle, keycap, panel_header, separator, tooltip,
+    HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, fit_name, header_note, header_title,
+    icon_button, icon_toggle, keycap, panel_header, separator, tooltip,
 };
 use crate::workspace::{ViewerMode, Workspace};
 
@@ -74,6 +75,103 @@ struct Placement {
     track: TrackId,
     start: Time,
     duration: Time,
+}
+
+/// What a video clip shows at its head.
+#[derive(Clone)]
+pub(crate) enum Head {
+    None,
+    Image(Arc<RenderImage>),
+    /// Asked for: the slot promotes the request once it is on screen.
+    Pending(HeadKey),
+    /// The media's poster, asked for by the media browser.
+    PendingPoster(MediaId),
+}
+
+impl Head {
+    /// For a pending picture: a canvas filling its slot that moves the request to the front
+    /// of the thumbnailer's queue once the slot is on screen (as media browser slots do).
+    pub(crate) fn promoter(&self, library: &Library) -> Option<gpui::Canvas<()>> {
+        let promote: Box<dyn Fn()> = match *self {
+            Head::Pending(key) => {
+                let queue = library.head_frames().clone();
+                Box::new(move || queue.on_screen(key))
+            }
+            Head::PendingPoster(media) => {
+                let queue = library.thumbnails().clone();
+                Box::new(move || queue.on_screen(media))
+            }
+            Head::None | Head::Image(_) => return None,
+        };
+        Some(canvas(
+            move |b, window, _| {
+                if b.intersects(&window.content_mask().bounds) {
+                    promote();
+                }
+            },
+            |_, _, _, _| {},
+        ))
+    }
+}
+
+impl Workspace {
+    /// What a clip of `media` starting at source time `source_in` shows at its head (see
+    /// [`Workspace::head_frame`]).
+    pub(crate) fn head(&mut self, media: MediaId, source_in: Time) -> Head {
+        if let Some(image) = self.head_frame(media, source_in, true) {
+            return Head::Image(image);
+        }
+        if source_in <= Time::ZERO {
+            if self.library.thumbnails().is_pending(media) {
+                return Head::PendingPoster(media);
+            }
+        } else if self.library.head_frames().is_pending((media, source_in)) {
+            return Head::Pending((media, source_in));
+        }
+        Head::None
+    }
+}
+
+/// A clip's box in its lane, in whole pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipBox {
+    left: f32,
+    width: f32,
+    height: f32,
+    /// The picture at the clip's head, when there is room for one: width and height.
+    thumb: Option<(f32, f32)>,
+}
+
+/// The box of a clip from `start` lasting `duration` in a lane `lanes_w` pixels wide with rows
+/// `row_h` tall, or `None` when it is off screen. One pixel of lane shows between clips that
+/// touch, so every cut is visible.
+fn clip_box(
+    scale: &TimeScale,
+    start: Time,
+    duration: Time,
+    kind: TrackKind,
+    lanes_w: f64,
+    row_h: f32,
+) -> Option<ClipBox> {
+    let x = scale.x_of(start);
+    let w = scale.width_of(duration);
+    if x + w < -2.0 || x > lanes_w + 2.0 {
+        return None;
+    }
+    let left = x.max(-4.0).round();
+    let right = (x + w).min(lanes_w + 4.0).round() - 1.0;
+    let width = (right - left).max(1.0) as f32;
+    let height = row_h - 6.0;
+    let thumb_h = height - LABEL_H - 3.0;
+    let thumb_w = (thumb_h * 16.0 / 9.0).round();
+    let thumb = (kind == TrackKind::Video && thumb_h >= 26.0 && width > thumb_w + 12.0)
+        .then_some((thumb_w, thumb_h));
+    Some(ClipBox {
+        left: left as f32,
+        width,
+        height,
+        thumb,
+    })
 }
 
 impl Workspace {
@@ -573,24 +671,23 @@ impl Workspace {
         kind: TrackKind,
         row_h: f32,
         width: f64,
-        thumb: Option<Arc<RenderImage>>,
+        head: Head,
         ghost_origin: bool,
         dimmed: bool,
         locked: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let scale = self.tl.scale;
-        let x = scale.x_of(placement.start);
-        let w = scale.width_of(placement.duration);
-        if x + w < -2.0 || x > width + 2.0 {
-            return None;
-        }
-        let left = x.max(-4.0).round();
-        // One pixel of lane shows between clips that touch, so every cut is visible.
-        let right = (x + w).min(width + 4.0).round() - 1.0;
-        let clip_w = (right - left).max(1.0) as f32;
-        let clip_h = row_h - 6.0;
+        let b = clip_box(
+            &self.tl.scale,
+            placement.start,
+            placement.duration,
+            kind,
+            width,
+            row_h,
+        )?;
+        let w = f64::from(b.width);
+        let (left, clip_w, clip_h) = (b.left, b.width, b.height);
         let selected = self.selection.contains(&clip);
         let color = match (kind, selected) {
             (TrackKind::Video, false) => theme.clip_video,
@@ -604,14 +701,9 @@ impl Workspace {
             .map(|c| self.clip_name(c))
             .unwrap_or_default();
         let label = fit_name(&name, f64::from(clip_w) - 10.0, LABEL_CHAR_W);
-        // The media's poster frame at the head of video clips that have room for it.
-        let thumb_h = clip_h - LABEL_H - 3.0;
-        let thumb_w = (thumb_h * 16.0 / 9.0).round();
-        let thumb = thumb
-            .filter(|_| kind == TrackKind::Video && thumb_h >= 26.0 && clip_w > thumb_w + 12.0);
         let mut el = div()
             .absolute()
-            .left(px(left as f32))
+            .left(px(left))
             .top(px(3.))
             .h(px(clip_h))
             .w(px(clip_w))
@@ -647,18 +739,26 @@ impl Workspace {
                         ),
                 )
             })
-            .when_some(thumb, |d, image| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(1.))
-                        .top(px(LABEL_H))
-                        .w(px(thumb_w))
-                        .h(px(thumb_h))
-                        .rounded(px(2.))
-                        .overflow_hidden()
-                        .child(img(ImageSource::Render(image)).size_full()),
-                )
+            // The frame at the clip's in point, at the head of video clips with room for it.
+            .when_some(b.thumb, |d, (thumb_w, thumb_h)| {
+                let slot = div()
+                    .absolute()
+                    .left(px(1.))
+                    .top(px(LABEL_H))
+                    .w(px(thumb_w))
+                    .h(px(thumb_h))
+                    .rounded(px(2.))
+                    .overflow_hidden();
+                match &head {
+                    Head::Image(image) => {
+                        d.child(slot.child(img(ImageSource::Render(image.clone())).size_full()))
+                    }
+                    // On its way: rendered first once the slot is on screen.
+                    pending => match pending.promoter(&self.library) {
+                        Some(promote) => d.child(slot.child(promote.size_full())),
+                        None => d,
+                    },
+                }
             });
         if kind == TrackKind::Audio && w > 24.0 {
             // A quiet center line until waveforms arrive from the audio crate.
@@ -747,15 +847,27 @@ impl Workspace {
             .next()
             .map_or(0, |t| t.clips().len());
         let seq_duration = seq.duration();
-        // Poster frames for the clips on screen, converted once and cached.
-        let media: Vec<_> = seq
-            .tracks_of(TrackKind::Video)
-            .flat_map(|t| t.clips().iter().map(|c| c.media))
+        // The frame at the in point of each video clip on screen with room to show it.
+        let wanted: Vec<(ClipId, MediaId, Time)> = rows
+            .iter()
+            .filter(|r| r.1 == TrackKind::Video)
+            .filter_map(|&(id, kind, h)| Some((seq.track(id)?, kind, h)))
+            .flat_map(|(t, kind, h)| {
+                t.clips().iter().filter_map(move |c| {
+                    clip_box(&scale, c.timeline_start, c.duration, kind, width, h)?.thumb?;
+                    Some((c.id, c.media, c.source_in))
+                })
+            })
             .collect();
-        let thumbs: HashMap<_, _> = media
+        let heads: HashMap<ClipId, Head> = wanted
             .into_iter()
-            .filter_map(|m| self.thumbnail_image(m).map(|i| (m, i)))
+            .map(|(id, media, source_in)| (id, self.head(media, source_in)))
             .collect();
+        // A trim at the head changes the in point: its preview shows no frame until it lands.
+        let head_trim = matches!(
+            self.tl.drag,
+            Some(TimelineDrag::Trim { edge: Edge::In, .. })
+        );
 
         // Track headers.
         let headers = rows
@@ -791,7 +903,7 @@ impl Workspace {
                     kind,
                     h,
                     width,
-                    thumbs.get(&c.media).cloned(),
+                    heads.get(&c.id).cloned().unwrap_or(Head::None),
                     ghost_origin,
                     flags.muted,
                     flags.locked,
@@ -802,17 +914,21 @@ impl Workspace {
             // Previews of dragged clips that land on this track.
             for (&id, p) in &placements {
                 if p.track == track_id {
-                    let thumb = self
-                        .sequence()
-                        .clip(id)
-                        .and_then(|c| thumbs.get(&c.media).cloned());
+                    // A moved clip keeps its frame (looked up by its in point, which a move
+                    // does not change); requests wait for the drop.
+                    let head = match self.sequence().clip(id) {
+                        Some(c) if !head_trim => self
+                            .head_frame(c.media, c.source_in, false)
+                            .map_or(Head::None, Head::Image),
+                        _ => Head::None,
+                    };
                     clips.extend(self.render_clip(
                         id,
                         *p,
                         kind,
                         h,
                         width,
-                        thumb,
+                        head,
                         false,
                         flags.muted,
                         true,
@@ -1125,7 +1241,9 @@ fn paint_ruler(
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(text, px(10.), &[run], None);
+                let line = window
+                    .text_system()
+                    .shape_line(text, px(TEXT_TINY), &[run], None);
                 let _ = line.paint(
                     point(
                         bounds.origin.x + px(x as f32 + 4.0),
@@ -1140,5 +1258,49 @@ fn paint_ruler(
             }
         }
         f += minor;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fc_core::FrameRate;
+
+    #[test]
+    fn touching_clips_show_their_cut_and_heads_need_room() {
+        let mut scale = TimeScale::new(FrameRate::FPS_24);
+        scale.px_per_frame = 10.0; // one second is 240 px
+        let s = Time::from_secs_int;
+        let row = VIDEO_ROW * 1.8;
+        let a = clip_box(&scale, s(0), s(1), TrackKind::Video, 2000.0, row).unwrap();
+        let b = clip_box(&scale, s(1), s(1), TrackKind::Video, 2000.0, row).unwrap();
+        // One pixel of lane between the two.
+        assert_eq!(b.left - (a.left + a.width), 1.0);
+        assert_eq!((a.left, a.width), (0.0, 239.0));
+        // A tall video row has room for the frame at the head; audio and short rows do not.
+        let (w, h) = a.thumb.unwrap();
+        assert!(h >= 26.0 && w > h);
+        assert!(
+            clip_box(&scale, s(0), s(1), TrackKind::Audio, 2000.0, row)
+                .unwrap()
+                .thumb
+                .is_none()
+        );
+        assert!(
+            clip_box(&scale, s(0), s(1), TrackKind::Video, 2000.0, VIDEO_ROW)
+                .unwrap()
+                .thumb
+                .is_none()
+        );
+        // Too narrow for its frame: the label alone.
+        let narrow = FrameRate::FPS_24.time_of_frame(3);
+        assert!(
+            clip_box(&scale, s(0), narrow, TrackKind::Video, 2000.0, row)
+                .unwrap()
+                .thumb
+                .is_none()
+        );
+        // Off screen to the right: nothing to draw.
+        assert!(clip_box(&scale, s(10), s(1), TrackKind::Video, 2000.0, row).is_none());
     }
 }

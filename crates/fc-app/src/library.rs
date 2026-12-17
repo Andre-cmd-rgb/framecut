@@ -12,8 +12,9 @@
 //! Catalog entries use the project's [`MediaId`]s: a new original is registered with
 //! `Project::add_media` and the catalog entry takes the same id.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use fc_catalog::{
     Thumbnailer, UserOverrides,
 };
 use fc_color::ProfileRegistry;
-use fc_core::MediaId;
+use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
 use fc_timeline::Project;
@@ -50,12 +51,24 @@ pub enum LibraryEvent {
     Thumbnail(ThumbnailEvent),
 }
 
-/// Pending thumbnails, shared with the media browser's slots so a slot that scrolls into view
+/// Pending thumbnails, shared with the slots that show them so a slot that scrolls into view
 /// can move its request to the front. Each ticket remembers whether it was moved already.
-#[derive(Clone, Default)]
-pub struct ThumbnailQueue(Rc<RefCell<HashMap<MediaId, (ThumbnailTicket, bool)>>>);
+/// Keyed by media for posters, by [`HeadKey`] for frames at clips' in points.
+pub struct ThumbnailQueue<K = MediaId>(Rc<RefCell<HashMap<K, (ThumbnailTicket, bool)>>>);
 
-impl std::fmt::Debug for ThumbnailQueue {
+impl<K> Clone for ThumbnailQueue<K> {
+    fn clone(&self) -> Self {
+        ThumbnailQueue(Rc::clone(&self.0))
+    }
+}
+
+impl<K> Default for ThumbnailQueue<K> {
+    fn default() -> Self {
+        ThumbnailQueue(Rc::default())
+    }
+}
+
+impl<K> std::fmt::Debug for ThumbnailQueue<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThumbnailQueue")
             .field("pending", &self.0.borrow().len())
@@ -63,11 +76,11 @@ impl std::fmt::Debug for ThumbnailQueue {
     }
 }
 
-impl ThumbnailQueue {
-    /// The slot for `media` is on screen: render its thumbnail first, in any power profile.
+impl<K: Copy + Eq + Hash> ThumbnailQueue<K> {
+    /// The slot for `key` is on screen: render its thumbnail first, in any power profile.
     /// Called on every redraw of the slot; only the first call reaches the thumbnailer.
-    pub fn on_screen(&self, media: MediaId) {
-        if let Some((t, promoted)) = self.0.borrow_mut().get_mut(&media)
+    pub fn on_screen(&self, key: K) {
+        if let Some((t, promoted)) = self.0.borrow_mut().get_mut(&key)
             && !*promoted
         {
             t.set_priority(ThumbnailPriority::Visible);
@@ -75,18 +88,37 @@ impl ThumbnailQueue {
         }
     }
 
-    fn is_pending(&self, media: MediaId) -> bool {
-        self.0.borrow().contains_key(&media)
+    pub fn is_pending(&self, key: K) -> bool {
+        self.0.borrow().contains_key(&key)
     }
 
-    fn insert(&self, media: MediaId, ticket: ThumbnailTicket) {
-        if let Some((old, _)) = self.0.borrow_mut().insert(media, (ticket, false)) {
+    fn insert(&self, key: K, ticket: ThumbnailTicket) {
+        if let Some((old, _)) = self.0.borrow_mut().insert(key, (ticket, false)) {
             old.cancel();
         }
     }
 
-    fn done(&self, media: MediaId) -> bool {
-        self.0.borrow_mut().remove(&media).is_some()
+    /// Ends the request for `key` if thumbnailer ticket `id` is the one pending for it, so a
+    /// late answer to a replaced or cancelled request ends nothing.
+    fn done(&self, key: K, id: u64) -> bool {
+        let mut map = self.0.borrow_mut();
+        if map.get(&key).is_some_and(|(t, _)| t.id() == id) {
+            map.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes the request the thumbnailer answered with ticket `id`, if it is one of these.
+    fn take_ticket(&self, id: u64) -> Option<K> {
+        let mut map = self.0.borrow_mut();
+        let key = map
+            .iter()
+            .find(|(_, (t, _))| t.id() == id)
+            .map(|(k, _)| *k)?;
+        map.remove(&key);
+        Some(key)
     }
 
     fn cancel_all(&self) {
@@ -96,6 +128,27 @@ impl ThumbnailQueue {
     }
 }
 
+/// A frame at a clip's in point: the media and the clip's source time.
+pub type HeadKey = (MediaId, Time);
+
+/// Frames at clips' in points are drawn small: at the head of timeline clips and in the Color
+/// page's shot strip.
+const HEAD_FRAME_SIZE: ThumbnailSize = ThumbnailSize {
+    max_width: 256,
+    max_height: 144,
+};
+
+/// Where source time `source_in` sits on `entry`'s own clock, for the thumbnailer: source time
+/// zero is the original's first presentation time (camera proxies share that clock).
+pub fn head_frame_time(entry: &CatalogEntry, source_in: Time) -> Time {
+    let start = entry
+        .original
+        .video()
+        .and_then(|(s, _)| s.start)
+        .unwrap_or(Time::ZERO);
+    start + source_in
+}
+
 /// The catalog, its importer and thumbnailer.
 pub struct Library {
     pub catalog: Catalog,
@@ -103,9 +156,13 @@ pub struct Library {
     thumbnailer: Thumbnailer,
     profiles: Arc<ProfileRegistry>,
     thumbnails: ThumbnailQueue,
+    /// Frames at clips' in points, asked for by the timeline and the shot strip.
+    heads: ThumbnailQueue<HeadKey>,
     events: UnboundedSender<LibraryEvent>,
     power: PowerProfile,
     verifying: HashSet<MediaId>,
+    /// Imports of the current project that have not reported `Finished`.
+    imports: Cell<usize>,
     /// Bumped by [`Library::clear`]; running imports of an older generation stop.
     generation: Arc<AtomicU64>,
 }
@@ -145,9 +202,11 @@ impl Library {
             thumbnailer,
             profiles,
             thumbnails: ThumbnailQueue::default(),
+            heads: ThumbnailQueue::default(),
             events,
             power: *power,
             verifying: HashSet::new(),
+            imports: Cell::new(0),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -158,6 +217,15 @@ impl Library {
 
     pub fn thumbnails(&self) -> &ThumbnailQueue {
         &self.thumbnails
+    }
+
+    pub fn head_frames(&self) -> &ThumbnailQueue<HeadKey> {
+        &self.heads
+    }
+
+    /// Whether `media`'s proxy is having its timestamps checked right now (on demand).
+    pub fn is_verifying(&self, media: MediaId) -> bool {
+        self.verifying.contains(&media)
     }
 
     /// Imports folders (with subfolders) and files in the background. Each folder is one job;
@@ -186,7 +254,18 @@ impl Library {
         }
     }
 
+    /// Whether an import of this project is still running (its proxies are being checked).
+    pub fn is_importing(&self) -> bool {
+        self.imports.get() > 0
+    }
+
+    /// An import of the current project reported `Finished`.
+    pub fn import_finished(&self) {
+        self.imports.set(self.imports.get().saturating_sub(1));
+    }
+
     fn forward_job(&self, source: String, job: ImportJob) {
+        self.imports.set(self.imports.get() + 1);
         let tx = self.events.clone();
         let current = Arc::clone(&self.generation);
         let generation = current.load(Ordering::Acquire);
@@ -212,6 +291,7 @@ impl Library {
             });
         if let Err(e) = spawned {
             eprintln!("framecut: cannot follow the import: {e}");
+            self.import_finished();
         }
     }
 
@@ -264,10 +344,39 @@ impl Library {
         }
     }
 
-    /// A thumbnail result arrived. Returns whether it was asked for in this project (results of
-    /// requests cancelled by [`Library::clear`] are not).
-    pub fn thumbnail_finished(&self, media: MediaId) -> bool {
-        self.thumbnails.done(media)
+    /// Asks for the frame at source time `key.1` of media `key.0` unless it is on its way.
+    /// It waits at background priority until [`ThumbnailQueue::on_screen`] promotes it.
+    pub fn request_head_frame(&self, key: HeadKey) -> Result<(), String> {
+        if self.heads.is_pending(key) {
+            return Ok(());
+        }
+        let (media, source_in) = key;
+        let at = self
+            .catalog
+            .get(media)
+            .map(|e| head_frame_time(e, source_in))
+            .ok_or_else(|| format!("no catalog entry for {media}"))?;
+        let spec = self
+            .catalog
+            .thumbnail_spec(media, &self.profiles, Some(at), HEAD_FRAME_SIZE)
+            .map_err(|e| e.to_string())?;
+        let ticket = self
+            .thumbnailer
+            .request(spec, ThumbnailPriority::Background);
+        self.heads.insert(key, ticket);
+        Ok(())
+    }
+
+    /// The thumbnailer answered `ticket`: the head frame it was for, if it was one.
+    pub fn head_frame_finished(&self, ticket: u64) -> Option<HeadKey> {
+        self.heads.take_ticket(ticket)
+    }
+
+    /// A poster arrived (or failed) under thumbnailer ticket `ticket`. Returns whether it is
+    /// the one asked for in this project (results of requests cancelled by [`Library::clear`]
+    /// or replaced since are not).
+    pub fn thumbnail_finished(&self, media: MediaId, ticket: u64) -> bool {
+        self.thumbnails.done(media, ticket)
     }
 
     /// Whether an import event belongs to the current project.
@@ -323,9 +432,11 @@ impl Library {
     /// Forgets every entry (another project was opened).
     pub fn clear(&mut self) {
         self.thumbnails.cancel_all();
+        self.heads.cancel_all();
         self.thumbnailer.cancel_background();
         self.catalog = Catalog::new();
         self.verifying.clear();
+        self.imports.set(0);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -374,6 +485,36 @@ pub fn proxy_status(entry: &CatalogEntry) -> String {
         PairingStatus::NotUsable(_) => "Proxy not usable",
     }
     .into()
+}
+
+/// What a [`proxy_status`] means for preview, for tooltips; `None` when the proxy is used.
+pub fn proxy_status_help(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "Proxy unchecked" => "The original plays until the proxy's timestamps are checked",
+        "Proxy not usable" => "The proxy does not match the original, so the original plays",
+        "Proxy off" => "The proxy is turned off for this clip, so the original plays",
+        "No proxy" => "No camera proxy was found, so the original plays",
+        _ => return None,
+    })
+}
+
+/// Why preview shows `entry`'s original while camera proxies are preferred, in a few words
+/// for the status bar. `checking`: an import or an on-demand check is reading its timestamps
+/// right now.
+pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static str> {
+    entry.video()?;
+    let Some(proxy) = &entry.proxy else {
+        return Some("no proxy");
+    };
+    if entry.overrides.disable_proxy {
+        return Some("proxy off");
+    }
+    match proxy.status() {
+        PairingStatus::Verified => None,
+        PairingStatus::Unverified if checking => Some("proxy being checked"),
+        PairingStatus::Unverified => Some("proxy not checked yet"),
+        PairingStatus::NotUsable(_) => Some("proxy not usable"),
+    }
 }
 
 /// The browser's view of a catalog entry. The thumbnail is filled in when it arrives.
@@ -479,11 +620,46 @@ mod tests {
         assert!(item.day.ends_with("-06-15"), "{}", item.day);
         // Without decoding, the proxy's timestamps are still to be checked.
         assert_eq!(item.proxy_status, "Proxy unchecked");
+        assert!(proxy_status_help(&item.proxy_status).is_some());
+        // The status bar says why the original plays.
+        assert_eq!(original_note(&e, true), Some("proxy being checked"));
+        assert_eq!(original_note(&e, false), Some("proxy not checked yet"));
+        let mut off = e.clone();
+        off.overrides.disable_proxy = true;
+        assert_eq!(original_note(&off, false), Some("proxy off"));
+        let mut none = e.clone();
+        none.proxy = None;
+        assert_eq!(original_note(&none, true), Some("no proxy"));
+        // Head frames are asked for on the file's own clock.
+        let start = e
+            .original
+            .video()
+            .and_then(|(s, _)| s.start)
+            .unwrap_or(Time::ZERO);
+        let two = Time::from_secs_int(2);
+        assert_eq!(head_frame_time(&e, two), start + two);
         // An anamorphic proxy that shows the same picture pairs like any other.
         let Some(anamorphic) = entry("A001_07201956_C119.mov") else {
             return;
         };
         assert_eq!(proxy_status(&anamorphic), "Proxy unchecked");
+    }
+
+    #[test]
+    fn proxy_states_are_explained() {
+        for status in [
+            "Proxy unchecked",
+            "Proxy not usable",
+            "Proxy off",
+            "No proxy",
+        ] {
+            assert!(
+                proxy_status_help(status).is_some_and(|h| h.contains("original plays")),
+                "{status}"
+            );
+        }
+        assert_eq!(proxy_status_help("Camera proxy"), None);
+        assert_eq!(proxy_status_help("Audio"), None);
     }
 
     fn on_battery() -> PowerProfile {
@@ -498,8 +674,9 @@ mod tests {
     }
 
     /// A folder import through the forwarding threads, on battery: every clip is reported
-    /// with the current generation, proxies are left for later, and a thumbnail runs once its
-    /// slot is on screen. After `clear`, the old import's events no longer count.
+    /// with the current generation, every proxy is accounted for (checked from packet
+    /// timestamps during the import, or left for later), and a thumbnail runs once its slot is
+    /// on screen. After `clear`, the old import's events no longer count.
     #[test]
     fn folder_import_and_visible_thumbnails_on_battery() {
         use futures::StreamExt;
@@ -524,9 +701,6 @@ mod tests {
                             ImportEvent::Clip { clip, .. } => {
                                 clips.push(library.add_clip(&mut project, *clip).0)
                             }
-                            ImportEvent::Verified { .. } => {
-                                panic!("on battery, proxies are checked on demand")
-                            }
                             ImportEvent::Finished(s) => break s,
                             _ => {}
                         }
@@ -538,7 +712,14 @@ mod tests {
         assert!(clips.len() >= 3);
         assert_eq!(summary.clips, clips.len());
         assert_eq!(project.media().len(), clips.len());
-        assert!(summary.deferred > 0, "{summary:?}");
+        // The catalog checks proxies from packet timestamps in every profile when the
+        // provider can; only those it cannot are left for when a clip is opened.
+        assert!(summary.proxies > 0, "{summary:?}");
+        assert_eq!(
+            summary.verified + summary.not_usable + summary.deferred,
+            summary.proxies,
+            "{summary:?}"
+        );
         for id in &clips {
             let entry = library.catalog.get(*id).unwrap();
             assert_eq!(project.media_ref(*id).unwrap().path, entry.path());
@@ -552,11 +733,19 @@ mod tests {
         let thumb = crate::testing::block_on(async {
             loop {
                 if let LibraryEvent::Thumbnail(ThumbnailEvent::Ready {
-                    media, thumbnail, ..
+                    ticket,
+                    media,
+                    thumbnail,
+                    ..
                 }) = rx.next().await.expect("thumbnail event")
                 {
                     assert_eq!(media, first);
-                    assert!(library.thumbnail_finished(media));
+                    assert_eq!(library.head_frame_finished(ticket), None, "a poster");
+                    assert!(
+                        !library.thumbnail_finished(media, ticket + 1000),
+                        "not its ticket"
+                    );
+                    assert!(library.thumbnail_finished(media, ticket));
                     break thumbnail;
                 }
             }
@@ -567,11 +756,39 @@ mod tests {
             (thumb.width * thumb.height * 4) as usize
         );
 
+        // A frame at a clip's in point has its own ticket and does not end the poster's.
+        let key = (first, Time::from_secs_int(1));
+        library.request_head_frame(key).unwrap();
+        library.request_head_frame(key).unwrap(); // already on its way: no second request
+        library.head_frames().on_screen(key);
+        let head = crate::testing::block_on(async {
+            loop {
+                match rx.next().await.expect("thumbnail event") {
+                    LibraryEvent::Thumbnail(ThumbnailEvent::Ready {
+                        ticket,
+                        media,
+                        thumbnail,
+                        ..
+                    }) => {
+                        assert_eq!(media, first);
+                        assert_eq!(library.head_frame_finished(ticket), Some(key));
+                        assert_eq!(library.head_frame_finished(ticket), None);
+                        break thumbnail;
+                    }
+                    LibraryEvent::Thumbnail(ThumbnailEvent::Failed { error, .. }) => {
+                        panic!("{error}")
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert!(head.width <= 256 && head.height <= 144 && head.width > 0);
+
         library.clear();
         assert!(!library.is_current(0));
         assert!(library.catalog.is_empty());
         assert!(
-            !library.thumbnail_finished(first),
+            !library.thumbnail_finished(first, 0) && library.head_frame_finished(0).is_none(),
             "nothing pending any more"
         );
     }

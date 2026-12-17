@@ -41,6 +41,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let rate = self.rate();
+        // Another project (another frame rate) opened while this page was showing.
+        if !self.presets.covers(rate) {
+            self.check_export_presets(cx);
+        }
         let chosen = self.chosen_preset();
         let on_battery = self.power.kind == ProfileKind::Battery;
         let duration = self.sequence().duration();
@@ -63,7 +67,7 @@ impl Workspace {
             .gap_1()
             .children(Preset::ALL.iter().enumerate().map(|(i, &preset)| {
                 let active = preset == chosen;
-                let status = self.presets.status(preset);
+                let status = self.presets.status(preset, rate);
                 let available = status.is_none_or(|s| s.is_available());
                 let (badge, badge_color, badge_tip) = match status {
                     None if self.presets.is_checking() => {
@@ -190,7 +194,7 @@ impl Workspace {
         let spec = chosen.writer_spec(rate);
         let encoder = self
             .presets
-            .status(chosen)
+            .status(chosen, rate)
             .and_then(|s| s.encoder())
             .map(|e| e.name.clone());
         let file_name = format!(

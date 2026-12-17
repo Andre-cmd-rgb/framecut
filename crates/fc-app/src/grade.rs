@@ -139,6 +139,12 @@ pub fn clip_grade(clip: &Clip) -> GradeParams {
     GradeParams::from_operations(&clip.operations).unwrap_or_default()
 }
 
+/// Whether `clip` carries a grade. Cheap enough to ask on every redraw: a neutral grade has no
+/// operation ([`with_grade`] removes it), so this reads no parameters.
+pub fn is_graded(clip: &Clip) -> bool {
+    clip.operations.iter().any(|o| o.kind == GRADE_KIND)
+}
+
 /// `ops` with the grade set to `grade`: the grade operation in effect (the last one) is
 /// updated in place, keeping its id and any fields this build does not know; a neutral grade
 /// removes it; a first grade is added with a new id.
@@ -387,8 +393,10 @@ mod tests {
             lut_strength: 0.75,
             ..Default::default()
         };
+        assert!(!is_graded(clip(&p, id)), "only another build's operation");
         p.apply(0, grade_edit(clip(&p, id), &lut).unwrap()).unwrap();
         assert_eq!(clip_grade(clip(&p, id)), lut);
+        assert!(is_graded(clip(&p, id)));
 
         // A newer build added a field to the grade; editing keeps it.
         let mut ops = clip(&p, id).operations.clone();
@@ -416,6 +424,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clip(&p, id).operations.len(), 1);
+        assert!(
+            !is_graded(clip(&p, id)),
+            "the strip's dot goes with the grade"
+        );
         assert!(grade_edit(clip(&p, id), &GradeParams::default()).is_none());
     }
 
