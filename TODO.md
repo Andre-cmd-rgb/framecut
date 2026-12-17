@@ -93,14 +93,14 @@ _Last updated: 2026-12-17._
 - [x] Transitions in the model: cross-dissolve, dip to black/white, handle limits
 - [x] Generator clips (titles, solid color), opacity, audio gain and fades in the model
 - [x] Transitions model review: exact handles at fractional rates and speeds, no flash frames, −3 dB crossfades, 20k damaged files without a panic; `composite_into`/`audio_parts_into` reuse the caller's list
-- [ ] A 1.0 build editing a 1.1 file leaves stale transitions that 1.1 refuses (`TransitionNotAdjacent`): drop stale transitions on load instead
-- [ ] Roll edit that keeps the transition (two trims in a batch remove it today)
-- [ ] Odd-length dips starting or ending at the cut never reach pure color (a 3-frame dip still shows a third of the picture)
+- [ ] ⏳ A 1.0 build editing a 1.1 file leaves stale transitions that 1.1 refuses (`TransitionNotAdjacent`): drop stale transitions on load instead
+- [ ] ⏳ Roll edit that keeps the transition (two trims in a batch remove it today)
+- [ ] ⏳ Odd-length dips starting or ending at the cut never reach pure color (a 3-frame dip still shows a third of the picture)
 - [ ] Locked linked track refuses the whole transition edit with `with_linked`: fine by design, explain it in the UI
 - [x] Title rendering (`fc-titles`): Inter font, lower thirds, place-and-date, safe areas, fades
 - [x] Titles review: right-to-left and mixed-script lines, Unicode line breaking (CJK, URLs, soft hyphens), hostile specs bounded, per-line buffers (4K lower third ~6 ms)
-- [ ] Fallback fonts for scripts Inter lacks (Arabic, Tifinagh, CJK, emoji show as boxes): bundle OFL Noto fonts and ship their licenses in `package.ps1` (CJK is large: load on demand)
-- [ ] Mirror the template's default alignment for right-to-left text
+- [ ] ⏳ Fallback fonts for scripts Inter lacks (Arabic, Tifinagh, CJK, emoji show as boxes): bundle OFL Noto Arabic + Tifinagh now and ship their licenses in `package.ps1` (CJK is large: load on demand)
+- [ ] ⏳ Mirror the template's default alignment for right-to-left text
 - [ ] **Compositing in playback**: dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
   - One immutable evaluated frame plan shared by playback and export; direct path for one opaque layer; dedicated two-source dissolve
