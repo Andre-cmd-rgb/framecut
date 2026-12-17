@@ -1,7 +1,7 @@
 # Launches the app maximized, optionally sends keys, saves a screenshot of its window, then
 # closes it (unless -KeepOpen). Run it only through scripts/screen.sh:
 #   scripts/screen.sh powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ui-shot.ps1 `
-#       -Exe targeteleaseramecut.exe -AppArgs project.framecut -Keys " |sleep:2000" -Out shot.png
+#       -Exe target/release/framecut.exe -AppArgs project.framecut -Keys " |sleep:2000" -Out shot.png
 param(
     [string]$Exe,
     [string]$Out,
