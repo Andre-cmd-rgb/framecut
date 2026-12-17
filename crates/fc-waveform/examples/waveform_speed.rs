@@ -89,7 +89,7 @@ fn main() {
             &providers,
             format,
         );
-        let bytes = cache::encode(&key, &w).len() as u64;
+        let bytes = cache::encode(&key, &w).map_or(0, |b| b.len() as u64);
         let secs = w.duration().as_secs_f64();
         println!(
             "{:<28} {:>8.2} {:>10.1} {:>10.1} {:>9.1} {:>9.0} {:>9} {:>9.0}",

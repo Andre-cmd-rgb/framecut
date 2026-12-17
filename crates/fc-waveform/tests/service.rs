@@ -274,10 +274,10 @@ fn visible_first_then_background_with_promotion_and_cancel() {
     }
     let opened = fake.on_open();
     fake.gate.close();
-    let (service, rx) = WaveformService::new(fake.registry(), None, &one_at_a_time());
+    let (service, rx) = WaveformService::new(fake.registry(), None, &one_at_a_time_on_battery());
     let t0 = service.request(spec(&paths[0]), WaveformPriority::Visible);
     opened.recv_timeout(Duration::from_secs(10)).unwrap();
-    // The only worker is busy; these wait.
+    // The only visible worker is busy and background work is held; these wait.
     let t1 = service.request(spec(&paths[1]), WaveformPriority::Background);
     let t2 = service.request(spec(&paths[2]), WaveformPriority::Background);
     let t3 = service.request(spec(&paths[3]), WaveformPriority::Background);
@@ -287,11 +287,147 @@ fn visible_first_then_background_with_promotion_and_cancel() {
     t3.cancel();
     assert_eq!(service.queued(), 3);
     fake.gate.open();
-    let order: Vec<u64> = (0..4).map(|_| next_result(&rx).ticket()).collect();
-    assert_eq!(order, [t0.id(), t2.id(), t4.id(), t1.id()]);
+    let order: Vec<u64> = (0..3).map(|_| next_result(&rx).ticket()).collect();
+    assert_eq!(order, [t0.id(), t2.id(), t4.id()]);
+    service.wait_idle();
+    assert_eq!(service.queued(), 1);
+    // Plugged in, the background job runs.
+    service.set_power_profile(&one_at_a_time());
+    assert_eq!(next_result(&rx).ticket(), t1.id());
     service.wait_idle();
     assert!(rx.try_recv().is_err());
     assert_eq!(fake.opens(&paths[3]), 0);
+}
+
+/// Visible requests have workers of their own: one starts while background jobs fill
+/// every background worker.
+#[test]
+fn visible_requests_never_wait_for_background_work() {
+    let dir = TempDir::new("inversion");
+    let fake = FakeProvider::new("1");
+    let (a, b) = (dir.join("a.mov"), dir.join("b.mov"));
+    fake.add(&a, Synth::tones(1));
+    fake.add(&b, Synth::tones(1));
+    let opened = fake.on_open();
+    fake.gate.close();
+    let (service, rx) = WaveformService::new(fake.registry(), None, &one_at_a_time());
+    let background = service.request(spec(&a), WaveformPriority::Background);
+    assert_eq!(opened.recv_timeout(Duration::from_secs(10)).unwrap(), a);
+    let visible = service.request(spec(&b), WaveformPriority::Visible);
+    // Starts while the background job is still decoding.
+    assert_eq!(opened.recv_timeout(Duration::from_secs(10)).unwrap(), b);
+    fake.gate.open();
+    let mut got = [next_result(&rx).ticket(), next_result(&rx).ticket()];
+    got.sort();
+    assert_eq!(got, [background.id(), visible.id()]);
+    service.wait_idle();
+    assert_eq!(service.threads(), 0);
+}
+
+/// Background work stops at once when it is held, not after the job: a decoding background
+/// job parks after its current block and continues where it was.
+#[test]
+fn running_background_jobs_park_while_background_work_is_held() {
+    let dir = TempDir::new("park");
+    let fake = FakeProvider::new("1");
+    let paths: Vec<_> = (0..5).map(|i| dir.join(&format!("{i}.mov"))).collect();
+    for p in &paths {
+        fake.add(p, Synth::tones(20));
+    }
+    fake.add(&paths[1], Synth::tones(1));
+    let (service, rx) = WaveformService::new(fake.registry(), None, &one_at_a_time());
+
+    // Started, then a playback frame is at risk: it parks after its current block.
+    let opened = fake.on_open();
+    fake.gate.close();
+    let background = service.request(spec(&paths[0]), WaveformPriority::Background);
+    opened.recv_timeout(Duration::from_secs(10)).unwrap();
+    service.set_background_paused(true);
+    fake.gate.open();
+    service.wait_idle();
+    assert_eq!(service.threads(), 1, "parked, not exited");
+    assert!(rx.try_recv().is_err());
+    // Visible work runs beside it.
+    let visible = service.request(spec(&paths[1]), WaveformPriority::Visible);
+    ready(&rx, visible.id());
+    // Allowed again: it finishes without starting over.
+    service.set_background_paused(false);
+    assert!(!ready(&rx, background.id()).1);
+    assert_eq!(fake.opens(&paths[0]), 1);
+    service.wait_idle();
+    assert_eq!(service.threads(), 0);
+
+    // Unplugged mid-decode: parks; raising the ticket to visible lets it finish.
+    let park = |path: &std::path::Path| {
+        service.set_power_profile(&plugged_in());
+        let opened = fake.on_open();
+        fake.gate.close();
+        let ticket = service.request(spec(path), WaveformPriority::Background);
+        opened.recv_timeout(Duration::from_secs(10)).unwrap();
+        service.set_power_profile(&on_battery());
+        fake.gate.open();
+        service.wait_idle();
+        assert_eq!(service.threads(), 1);
+        ticket
+    };
+    let raised = park(&paths[2]);
+    raised.set_priority(WaveformPriority::Visible);
+    assert!(!ready(&rx, raised.id()).1);
+    assert_eq!(fake.opens(&paths[2]), 1);
+
+    // Parked, then cancelled: it stops, says nothing and leaves no thread.
+    let cancelled = park(&paths[3]);
+    cancelled.cancel();
+    service.wait_idle();
+    assert_eq!(service.threads(), 0);
+    assert!(rx.try_recv().is_err());
+
+    // Dropping the service stops a parked job: its worker exits, which closes the channel.
+    let dropped = park(&paths[4]);
+    drop((dropped, raised, cancelled, background, visible, service));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(10)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
+#[test]
+fn a_panicking_provider_fails_its_requests_without_hanging() {
+    let dir = TempDir::new("panic");
+    let fake = FakeProvider::new("1");
+    let (bad, good) = (dir.join("bad.mov"), dir.join("good.mov"));
+    let signal: common::Signal = Arc::new(|n, _| {
+        assert!(n < 5000, "a decoder bug");
+        0.1
+    });
+    fake.add(
+        &bad,
+        Synth {
+            signal,
+            ..Synth::tones(1)
+        },
+    );
+    fake.add(&good, Synth::tones(1));
+    let (service, rx) = WaveformService::new(fake.registry(), None, &plugged_in());
+    let a = service.request(spec(&bad), WaveformPriority::Visible);
+    let b = service.request(spec(&bad), WaveformPriority::Visible);
+    let mut failed = Vec::new();
+    for _ in 0..2 {
+        match next_result(&rx) {
+            WaveformEvent::Failed { ticket, error } => {
+                assert!(error.contains("panicked"), "{error}");
+                failed.push(ticket);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    failed.sort();
+    assert_eq!(failed, [a.id(), b.id()]);
+    service.wait_idle();
+    assert_eq!(service.threads(), 0);
+    // The service still works.
+    let ok = service.request(spec(&good), WaveformPriority::Visible);
+    ready(&rx, ok.id());
 }
 
 #[test]

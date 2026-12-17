@@ -20,10 +20,10 @@
 //! Each stream is decoded once: requests for it share one job, and later ones are answered
 //! from memory or the disk cache. Work runs on short-lived threads that exit when nothing
 //! is runnable; nothing polls. Visible requests (on screen, or asked for) run in every power
-//! profile. Background requests (project media not on screen) run only when the
-//! [`fc_power::PowerProfile`] allows background waveforms, with `background_threads`
-//! workers; on battery they wait, holding no thread. A new profile applies at the next job
-//! boundary.
+//! profile, on workers of their own. Background requests (project media not on screen) run
+//! only when the [`fc_power::PowerProfile`] allows background waveforms, with
+//! `background_threads` workers; on battery they wait, holding no thread, and one already
+//! decoding parks after its current block until it may continue.
 //!
 //! The crate names no codec, provider or operating system and builds on every platform.
 

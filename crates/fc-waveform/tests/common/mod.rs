@@ -77,6 +77,15 @@ pub fn one_at_a_time() -> PowerProfile {
     }
 }
 
+/// On battery with one visible worker: background requests wait, visible ones run one at
+/// a time, so their order is observable.
+pub fn one_at_a_time_on_battery() -> PowerProfile {
+    PowerProfile {
+        decoder_threads: 1,
+        ..on_battery()
+    }
+}
+
 /// The 800/48000 s start offset AAC has in the test clips.
 pub fn aac_start() -> Time {
     Time::from_seconds(Rational::new(800, 48_000))

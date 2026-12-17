@@ -124,5 +124,5 @@ pub fn summarize_session(
         builder.push(&block)?;
         progress(builder.summarized());
     }
-    Ok(builder.finish())
+    builder.finish()
 }

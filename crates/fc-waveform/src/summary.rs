@@ -198,6 +198,10 @@ pub struct Waveform {
     format: AudioFormat,
     start: Time,
     frames: u64,
+    /// `frames / sample_rate` and `start` plus that, checked when the summary is made so the
+    /// accessors can't overflow whatever start a provider or a cache file reports.
+    duration: Time,
+    end: Time,
     /// Base level first; the last level has at most one bucket.
     levels: Vec<Level>,
 }
@@ -216,7 +220,8 @@ impl fmt::Debug for Waveform {
 
 impl Waveform {
     /// Builds the coarser levels over `base` (channel after channel, `ceil(frames / span)`
-    /// buckets each). `None` if the sizes don't agree.
+    /// buckets each). `None` if the sizes don't agree or the end time doesn't fit in a
+    /// [`Time`].
     pub(crate) fn from_base(
         format: AudioFormat,
         start: Time,
@@ -228,6 +233,10 @@ impl Waveform {
         if format.sample_rate == 0 || channels == 0 || span == 0 {
             return None;
         }
+        let duration = Time::from_seconds(
+            Rational::try_new(i64::try_from(frames).ok()?, i64::from(format.sample_rate)).ok()?,
+        );
+        let end = start.checked_add(duration).ok()?;
         let span = u64::from(span);
         let len = usize::try_from(frames.div_ceil(span)).ok()?;
         if base.len() != len.checked_mul(channels)? {
@@ -250,6 +259,8 @@ impl Waveform {
             format,
             start,
             frames,
+            duration,
+            end,
             levels,
         })
     }
@@ -284,12 +295,12 @@ impl Waveform {
 
     /// Exactly `frames / sample_rate`.
     pub fn duration(&self) -> Time {
-        self.samples_to_time(self.frames)
+        self.duration
     }
 
     /// Presentation time just after the last sample.
     pub fn end(&self) -> Time {
-        self.start + self.duration()
+        self.end
     }
 
     /// Samples per base bucket: the finest detail a query can show.
@@ -300,7 +311,10 @@ impl Waveform {
     /// Duration of one base bucket. When a pixel is shorter than this, neighboring pixels
     /// show the same bucket.
     pub fn bucket_duration(&self) -> Time {
-        self.samples_to_time(self.levels[0].span)
+        Time::from_seconds(Rational::new(
+            i64::from(self.bucket_samples()),
+            i64::from(self.format.sample_rate),
+        ))
     }
 
     /// Number of levels, base level included.
@@ -327,13 +341,6 @@ impl Waveform {
             .iter()
             .map(|l| l.data.len() * std::mem::size_of::<Bucket>())
             .sum()
-    }
-
-    fn samples_to_time(&self, samples: u64) -> Time {
-        Time::from_seconds(Rational::new(
-            samples as i64,
-            i64::from(self.format.sample_rate),
-        ))
     }
 
     /// Min, max and RMS for each of `width` equal columns of `range` (source presentation
@@ -537,14 +544,21 @@ const JITTER: u64 = 2;
 /// Builds a [`Waveform`] from decoded blocks in presentation order.
 ///
 /// Blocks are placed by their timestamps: the first block's start is the waveform's start,
-/// a gap of up to one second is filled with silence and an overlap is trimmed. A jump of
-/// more than a second is a timestamp discontinuity, not a gap, and the audio is kept
-/// contiguous so nothing is lost.
+/// a gap of up to one second is filled with silence and an overlap of up to one second is
+/// trimmed, when the block still starts after the one before it. Anything else (a jump of
+/// more than a second, a block that starts at or before the previous one's start, as when
+/// a provider has no timestamps, or a time that doesn't fit) is a discontinuity: the audio
+/// is kept contiguous so nothing is lost, and later blocks are placed relative to where it
+/// continued.
 pub struct WaveformBuilder {
     format: AudioFormat,
     span: u32,
     start: Option<Time>,
     written: u64,
+    /// Samples added to every block's position since the last discontinuity.
+    shift: i64,
+    /// Where the previous block was meant to start, in samples after the first.
+    last_at: Option<i64>,
     fill: u32,
     acc: Vec<SampleAcc>,
     base: Vec<Vec<Bucket>>,
@@ -579,6 +593,8 @@ impl WaveformBuilder {
             span: samples_per_bucket,
             start: None,
             written: 0,
+            shift: 0,
+            last_at: None,
             fill: 0,
             acc: vec![SampleAcc::EMPTY; channels],
             base: vec![Vec::new(); channels],
@@ -612,24 +628,39 @@ impl WaveformBuilder {
         }
         let start = *self.start.get_or_insert(block.start);
         let rate = i64::from(self.format.sample_rate);
+        let written = i64::try_from(self.written).unwrap_or(i64::MAX);
+        // Where the block's first sample belongs, in samples after the waveform's first.
         let at = block
             .start
             .seconds()
             .checked_sub(start.seconds())
             .and_then(|d| d.checked_mul(Rational::from_int(rate)))
             .ok()
-            .map(Rational::round);
+            .map(Rational::round)
+            .and_then(|at| at.checked_add(self.shift));
+        let diff = at.and_then(|at| at.checked_sub(written));
         let mut skip = 0usize;
-        if let Some(diff) = at.and_then(|at| at.checked_sub(self.written as i64)) {
-            let size = diff.unsigned_abs();
-            if size > JITTER && size <= rate as u64 {
-                if diff > 0 {
-                    self.push_silence(size);
-                } else {
-                    skip = usize::try_from(size).unwrap_or(usize::MAX);
-                }
+        let placed = match (at, diff) {
+            (Some(at), Some(diff)) if diff.unsigned_abs() <= JITTER => at,
+            (Some(at), Some(diff)) if diff > 0 && diff <= rate => {
+                self.push_silence(diff.unsigned_abs());
+                at
             }
-        }
+            (Some(at), Some(diff))
+                if diff < 0 && -diff <= rate && self.last_at.is_some_and(|last| at > last) =>
+            {
+                skip = usize::try_from(diff.unsigned_abs()).unwrap_or(usize::MAX);
+                at
+            }
+            _ => {
+                // A discontinuity: continue right here, and place later blocks from here.
+                if let Some(shift) = diff.and_then(|d| self.shift.checked_sub(d)) {
+                    self.shift = shift;
+                }
+                written
+            }
+        };
+        self.last_at = Some(placed);
         if skip < frames {
             self.push_samples(&block.samples[skip * ch..frames * ch]);
         }
@@ -708,20 +739,20 @@ impl WaveformBuilder {
         self.fill = 0;
     }
 
-    /// The finished summary.
-    pub fn finish(mut self) -> Waveform {
+    /// The finished summary. Fails only when the stream's end time doesn't fit in a
+    /// [`Time`] (a corrupt first timestamp).
+    pub fn finish(mut self) -> Result<Waveform, WaveformError> {
         if self.fill > 0 {
             self.flush();
         }
+        let start = self.start.unwrap_or(Time::ZERO);
         let base: Vec<Bucket> = self.base.into_iter().flatten().collect();
-        Waveform::from_base(
-            self.format,
-            self.start.unwrap_or(Time::ZERO),
-            self.written,
-            self.span,
-            base,
-        )
-        .expect("the builder keeps one bucket per span per channel")
+        Waveform::from_base(self.format, start, self.written, self.span, base).ok_or_else(|| {
+            WaveformError::Format(format!(
+                "{} samples at {} Hz from {start:?} end past the longest time",
+                self.written, self.format.sample_rate
+            ))
+        })
     }
 }
 
@@ -777,7 +808,7 @@ mod tests {
             n += len;
             size = (size * 7 + 13) % 1500 + 1;
         }
-        b.finish()
+        b.finish().unwrap()
     }
 
     /// Exact quantized min/max and RMS of samples `a..b` of one channel.
@@ -1002,7 +1033,7 @@ mod tests {
         b.push(&constant(t(800 + 1664 + 1), 256, 0.5)).unwrap();
         // A ten-second jump is a discontinuity: kept contiguous.
         b.push(&constant(t(800 + 48_000 * 10), 256, 0.75)).unwrap();
-        let w = b.finish();
+        let w = b.finish().unwrap();
         assert_eq!(w.start(), t(800));
         assert_eq!(w.frames(), 1024 + 256 + 256 + 128 + 256 + 256);
         let buckets = w.buckets(0, 0);
@@ -1034,12 +1065,196 @@ mod tests {
 
     #[test]
     fn empty_streams_have_no_columns() {
-        let w = WaveformBuilder::new(STEREO, 256).unwrap().finish();
+        let w = WaveformBuilder::new(STEREO, 256).unwrap().finish().unwrap();
         assert_eq!(w.frames(), 0);
         assert_eq!(w.duration(), Time::ZERO);
         assert_eq!(
             w.peaks(Time::ZERO..Time::from_secs_int(1), 3, Channels::All),
             vec![None; 3]
         );
+    }
+
+    /// Mono blocks of one value at 48 kHz.
+    fn constant(start: Time, frames: usize, v: f32) -> AudioBlock {
+        AudioBlock {
+            stream: 0,
+            start,
+            format: AudioFormat {
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            samples: Arc::from(vec![v; frames]),
+        }
+    }
+
+    #[test]
+    fn blocks_without_timestamps_are_kept_and_jumps_rebase_later_blocks() {
+        let mono = AudioFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let mut b = WaveformBuilder::new(mono, 256).unwrap();
+        // A provider without timestamps stamps every block alike: none of it is an overlap.
+        for _ in 0..4 {
+            b.push(&constant(t(0), 512, 0.5)).unwrap();
+        }
+        assert_eq!(b.summarized(), t(2048));
+        // A ten-second jump continues contiguously...
+        let jump = 48_000 * 10;
+        b.push(&constant(t(jump), 256, 0.25)).unwrap();
+        // ...and later gaps and overlaps are measured from where it continued.
+        b.push(&constant(t(jump + 512), 256, 0.25)).unwrap();
+        b.push(&constant(t(jump + 768 - 128), 256, -0.25)).unwrap();
+        let w = b.finish().unwrap();
+        assert_eq!(w.frames(), 2048 + 256 + 256 + 256 + 128);
+        let q = quantize_peak;
+        let got: Vec<(i16, i16)> = w.buckets(0, 0).iter().map(|b| (b.min, b.max)).collect();
+        let mut want = vec![(q(0.5), q(0.5)); 8];
+        want.extend([
+            (q(0.25), q(0.25)),
+            (0, 0),
+            (q(0.25), q(0.25)),
+            (q(-0.25), q(-0.25)),
+        ]);
+        assert_eq!(got, want);
+    }
+
+    /// Builds `signal` in `format` from irregular blocks starting at `start`.
+    fn build_in(format: AudioFormat, frames: u64, start: Time) -> Waveform {
+        let ch = usize::from(format.channels);
+        let rate = i64::from(format.sample_rate);
+        let mut b = WaveformBuilder::new(format, base_bucket(format.sample_rate)).unwrap();
+        let (mut n, mut size) = (0, 7);
+        while n < frames {
+            let len = size.min(frames - n);
+            let samples: Vec<f32> = (n..n + len)
+                .flat_map(|i| (0..ch).map(move |c| signal(i, c)))
+                .collect();
+            b.push(&AudioBlock {
+                stream: 0,
+                start: start + Time::from_seconds(Rational::new(n as i64, rate)),
+                format,
+                samples: Arc::from(samples),
+            })
+            .unwrap();
+            n += len;
+            size = (size * 5 + 11) % 2000 + 1;
+        }
+        b.finish().unwrap()
+    }
+
+    /// The columns a query must return for a range of whole samples `s0..s0 + len` split
+    /// into `width` columns: each the combination of the base buckets under it.
+    fn expected_columns(w: &Waveform, s0: i64, len: i64, width: i64) -> Vec<Option<(i16, i16)>> {
+        let (span, frames) = (i64::from(w.bucket_samples()), w.frames() as i64);
+        (0..width)
+            .map(|i| {
+                let a = (s0 * width + len * i).div_euclid(width).max(0);
+                let b = (-(-(s0 * width + len * (i + 1))).div_euclid(width)).min(frames);
+                if a >= b {
+                    return None;
+                }
+                let (lo, hi) = ((a / span) as usize, ((b + span - 1) / span) as usize);
+                let (mut mn, mut mx) = (i16::MAX, i16::MIN);
+                for c in 0..w.channels() {
+                    for bk in &w.buckets(0, c)[lo..hi] {
+                        mn = mn.min(bk.min);
+                        mx = mx.max(bk.max);
+                    }
+                }
+                Some((mn, mx))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn other_rates_layouts_and_odd_time_denominators() {
+        // 44.1 kHz in six channels: 235-sample buckets, an odd frame count, and a start on
+        // a seventh of a second so every time has an odd denominator.
+        let format = AudioFormat {
+            sample_rate: 44_100,
+            channels: 6,
+        };
+        let frames = 44_100 * 2 + 17;
+        let start = Time::from_seconds(Rational::new(1, 7));
+        let w = build_in(format, frames, start);
+        assert_eq!((w.bucket_samples(), w.frames()), (235, frames));
+        assert_eq!(
+            w.end(),
+            start + Time::from_seconds(Rational::new(frames as i64, 44_100))
+        );
+        for c in 0..6 {
+            let buckets = w.buckets(0, c);
+            assert_eq!(buckets.len(), frames.div_ceil(235) as usize);
+            for (i, b) in buckets.iter().enumerate() {
+                let a = i as u64 * 235;
+                let (lo, hi, _) = brute(a, (a + 235).min(frames), usize::from(c));
+                assert_eq!((b.min, b.max), (lo, hi), "channel {c} bucket {i}");
+            }
+        }
+        let rate = Rational::from_int(44_100);
+        let at = |s: i64| start + Time::from_seconds(Rational::new(s, 1) / rate);
+        // A third of a second in (10/21 s from zero), for a second, over 37 columns; then
+        // ranges straddling the start and the end, zoomed in and out.
+        for (s0, len, width) in [
+            (14_700, 44_100, 37),
+            (-1000, 3000, 11),
+            (frames as i64 - 500, 2000, 9),
+            (5, 3, 40),
+            (-44_100 * 60, 44_100 * 3600, 7),
+        ] {
+            let got: Vec<Option<(i16, i16)>> = w
+                .peaks(at(s0)..at(s0 + len), width as u32, Channels::All)
+                .iter()
+                .map(|p| p.map(|p| (quantize_peak(p.min), quantize_peak(p.max))))
+                .collect();
+            assert_eq!(
+                got,
+                expected_columns(&w, s0, len, width),
+                "{s0} + {len} / {width}"
+            );
+        }
+        // Edges between samples, on a prime denominator: the first column still starts at
+        // the first sample, and the whole stream is covered once.
+        let tiny = Time::from_seconds(Rational::new(1, 1_000_003));
+        let cols = w.peaks(start + tiny..w.end() + tiny, 3, Channels::One(5));
+        assert!(cols.iter().all(Option::is_some));
+        let whole = w.peak(start..w.end(), Channels::One(5)).unwrap();
+        assert_eq!(
+            cols.iter().map(|p| p.unwrap().max).fold(-1.0, f32::max),
+            whole.max
+        );
+    }
+
+    #[test]
+    fn times_near_the_limits_never_panic() {
+        // A first timestamp so late that the end doesn't fit: an error, not a panic.
+        let mut b = WaveformBuilder::new(STEREO, 256).unwrap();
+        b.push(&block(Time::from_secs_int(i64::MAX - 1), 0, 1000, 2))
+            .unwrap();
+        assert!(matches!(b.finish(), Err(WaveformError::Format(_))));
+        // A block time that can't be measured from the first one is a discontinuity.
+        let mut b = WaveformBuilder::new(STEREO, 256).unwrap();
+        b.push(&block(Time::from_secs_int(-(i64::MAX - 1)), 0, 48_000, 2))
+            .unwrap();
+        b.push(&block(Time::from_secs_int(i64::MAX - 1), 48_000, 48_000, 2))
+            .unwrap();
+        let w = b.finish().unwrap();
+        assert_eq!(w.frames(), 96_000);
+        assert_eq!(w.end(), Time::from_secs_int(-(i64::MAX - 3)));
+
+        // Queries whose exact edges overflow fall back to floating point and stay sensible.
+        let w = build(48_000, 2, t(800));
+        let far = Time::from_seconds(Rational::new(i64::MAX - 2, 999_999_937));
+        let cols = w.peaks(-far..far, 10, Channels::All);
+        assert!(cols[5].is_some() && cols.iter().flatten().count() == 1);
+        let whole = w.peak(Time::from_secs_int(-1)..far, Channels::All).unwrap();
+        assert_eq!(whole, w.peak(w.start()..w.end(), Channels::All).unwrap());
+        // A sliver of the first sample on a huge odd denominator, in a thousand columns.
+        let w = build(48_000, 2, Time::ZERO);
+        let odd = Time::from_seconds(Rational::new(1, i64::MAX - 24));
+        let cols = w.peaks(odd..odd + odd, 1000, Channels::One(0));
+        let first = peak_value(w.buckets(0, 0)[0].max);
+        assert!(cols.iter().all(|c| c.is_some_and(|p| p.max == first)));
     }
 }
