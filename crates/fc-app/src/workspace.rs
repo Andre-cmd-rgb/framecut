@@ -1267,9 +1267,11 @@ impl Workspace {
         }
     }
 
-    /// Splits at the playhead: the selected clips under it, or else the top clip under it.
+    /// Splits at the playhead, as one undo step: every selected clip under it, or else the top
+    /// clip under it.
     pub fn split_at_playhead(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let at = self.playhead;
+        // Splits at the frame on screen, also while playing.
+        let at = self.live_time(ViewerMode::Timeline);
         let seq = self.sequence();
         let inside = |c: &Clip| c.timeline_start < at && at < c.timeline_end();
         let selected: Vec<ClipId> = self
@@ -1291,34 +1293,23 @@ impl Workspace {
                 .map(|c| vec![c.id])
                 .unwrap_or_default()
         } else {
-            // One split per link group; linked partners are cut with their clip.
-            let mut seen = Vec::new();
-            let mut out = Vec::new();
-            for id in selected {
-                if !seen.contains(&id) {
-                    seen.extend(seq.linked(id));
-                    out.push(id);
-                }
+            one_per_group(seq, self.tl.linked, selected)
+        };
+        let with_linked = self.tl.linked;
+        let edits = targets
+            .into_iter()
+            .map(|clip| Edit::Split {
+                clip,
+                at,
+                with_linked,
+            })
+            .collect();
+        match one_step(edits) {
+            Some(edit) => {
+                self.apply_edit(edit, cx);
             }
-            out
-        };
-        if targets.is_empty() {
-            self.show_message("No clip under the playhead to split", true, cx);
-            return;
+            None => self.show_message("No clip under the playhead to split", true, cx),
         }
-        if targets.len() > 1 {
-            self.show_message(
-                "Splitting the first selected clip; select one clip (or one linked group) to split it",
-                false,
-                cx,
-            );
-        }
-        let edit = Edit::Split {
-            clip: targets[0],
-            at,
-            with_linked: self.tl.linked,
-        };
-        self.apply_edit(edit, cx);
     }
 
     pub fn delete_selection(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1334,13 +1325,16 @@ impl Workspace {
         }
     }
 
+    /// Ripple-deletes every selected clip, as one undo step.
     pub fn ripple_delete(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(&clip) = self.selection.first() else {
+        let with_linked = self.tl.linked;
+        let clips = one_per_group(self.sequence(), with_linked, self.selection.clone());
+        let edits = clips
+            .into_iter()
+            .map(|clip| Edit::RippleDelete { clip, with_linked })
+            .collect();
+        let Some(edit) = one_step(edits) else {
             return;
-        };
-        let edit = Edit::RippleDelete {
-            clip,
-            with_linked: self.tl.linked,
         };
         if self.apply_edit(edit, cx).is_some() {
             self.selection.clear();
@@ -1535,6 +1529,37 @@ impl Workspace {
     }
 }
 
+/// `clips` in order, without repeats and, when `linked`, with one clip per link group: an edit
+/// with `with_linked` acts on the whole group, and naming a partner again would be refused.
+pub fn one_per_group(
+    seq: &Sequence,
+    linked: bool,
+    clips: impl IntoIterator<Item = ClipId>,
+) -> Vec<ClipId> {
+    let mut seen: Vec<ClipId> = Vec::new();
+    let mut out = Vec::new();
+    for id in clips {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if linked {
+            seen.extend(seq.linked(id));
+        }
+        out.push(id);
+    }
+    out
+}
+
+/// `edits` as one undo step: the edit itself when there is one, a batch for more.
+pub fn one_step(mut edits: Vec<Edit>) -> Option<Edit> {
+    match edits.len() {
+        0 => None,
+        1 => edits.pop(),
+        _ => Some(Edit::Batch { edits }),
+    }
+}
+
 /// A clip's own frame rate: the rate its container declares, else its average, if it is a
 /// picture rate (1 to 240 fps). Variable-rate files may declare a clock rate instead.
 pub fn clip_rate(video: &VideoStreamInfo) -> Option<FrameRate> {
@@ -1574,6 +1599,49 @@ pub fn import_message(source: &str, s: &ImportSummary) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ripple-deleting (or splitting) several clips is one undo step that names each link
+    /// group once when linked selection is on, and every clip when it is off.
+    #[test]
+    fn several_clips_are_one_step_naming_each_link_group_once() {
+        let mut project = crate::demo::demo().project;
+        let before = project.to_json().unwrap();
+        let seq = project.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let picture: Vec<ClipId> = v1.clips().iter().take(2).map(|c| c.id).collect();
+        let sound = seq
+            .linked(picture[0])
+            .into_iter()
+            .find(|c| *c != picture[0])
+            .expect("demo shots are linked to their sound");
+        let named = [picture[0], sound, picture[1], picture[0]];
+        assert_eq!(one_per_group(seq, true, named), picture);
+        assert_eq!(
+            one_per_group(seq, false, named),
+            vec![picture[0], sound, picture[1]]
+        );
+
+        let edits = one_per_group(seq, true, named)
+            .into_iter()
+            .map(|clip| Edit::RippleDelete {
+                clip,
+                with_linked: true,
+            })
+            .collect();
+        let edit = one_step(edits).unwrap();
+        assert_eq!(edit.label(), "Ripple delete");
+        project.apply(0, edit).unwrap();
+        let seq = project.sequence(0).unwrap();
+        assert!(
+            picture
+                .iter()
+                .chain([&sound])
+                .all(|c| seq.clip(*c).is_none())
+        );
+        assert!(project.undo());
+        assert_eq!(project.to_json().unwrap(), before, "one undo restores all");
+        assert!(one_step(Vec::new()).is_none());
+    }
 
     #[test]
     fn clips_play_at_their_own_picture_rate() {

@@ -126,4 +126,31 @@ mod tests {
         let (_, v) = t.apply((0.0, 1.0));
         assert!((v - 1080.0 / 1088.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn rotated_corners_stay_inside_the_visible_picture() {
+        // A 1920x1080 picture in a 1920x1088 decoder surface: every rotation maps the
+        // displayed corners onto the visible picture's corners, never into the padding.
+        let (sx, sy) = (1.0, 1080.0 / 1088.0);
+        let visible = [(0.0, 0.0), (sx, 0.0), (0.0, sy), (sx, sy)];
+        for rotation in [0, 90, 180, 270, 450] {
+            let t = UvTransform::new(rotation, (sx, sy));
+            let mut hit: Vec<(f32, f32)> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+                .map(|q| t.apply(q))
+                .to_vec();
+            hit.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mut want = visible.to_vec();
+            want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for (h, w) in hit.iter().zip(&want) {
+                assert!(
+                    (h.0 - w.0).abs() < 1e-6 && (h.1 - w.1).abs() < 1e-6,
+                    "{rotation}: {hit:?}"
+                );
+            }
+        }
+        // 90° clockwise: the displayed top row is the source's left column, read upward.
+        let t = UvTransform::new(90, (sx, sy));
+        assert_eq!(t.apply((0.0, 0.0)), (0.0, sy));
+        assert_eq!(t.apply((1.0, 0.0)), (0.0, 0.0));
+    }
 }
