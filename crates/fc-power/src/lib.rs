@@ -91,7 +91,8 @@ pub trait PowerMonitor: Send + Sync + std::fmt::Debug {
     /// watch stops when the returned guard is dropped.
     fn watch(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Result<Box<dyn WatchGuard>, String>;
     /// The battery's remaining energy and charge or discharge rate, for energy measurements.
-    /// `None` without a battery or where the platform has no reader yet.
+    /// `None` without a battery or where the platform has no reader yet. Plugged-in runs
+    /// need other counters: see `fc_platform::EnergyMeter`.
     fn battery(&self) -> Option<BatteryReading> {
         None
     }
