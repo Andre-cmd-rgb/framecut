@@ -4,10 +4,17 @@
 //!
 //! - IOKit's power source notification (`IOPSNotificationCreateRunLoopSource`): adapter
 //!   plugged or unplugged, battery level steps;
-//! - a notify(3) file descriptor for `com.apple.system.lowpowermode` (Low Power Mode, read
-//!   through `NSProcessInfo.isLowPowerModeEnabled`) and
-//!   `com.apple.system.thermalpressurelevel` (the OS thermal pressure level, its state);
+//! - a notify(3) file descriptor for `com.apple.system.thermalpressurelevel` (the OS thermal
+//!   pressure level, its state) and `com.apple.system.lowpowermode` (Low Power Mode);
 //! - a source the monitor signals to stop the thread.
+//!
+//! The thermal name and its levels are public API: `kOSThermalNotificationPressureLevelName`
+//! in `<libkern/OSThermalNotification.h>` (Apple's Libc, `sys/OSThermalNotification.c`
+//! defines it as `"com.apple.system.thermalpressurelevel"`). The Low Power Mode name is not:
+//! Apple documents only `NSProcessInfoPowerStateDidChangeNotification`, and the name is
+//! reported by others but absent from Apple's open source. So Low Power Mode itself is read
+//! through `NSProcessInfo.isLowPowerModeEnabled` on every observation: if the name is wrong,
+//! a toggle still shows with the next power source or thermal change, just not on its own.
 //!
 //! Everything is raw FFI to CoreFoundation, IOKit, libSystem and the Objective-C runtime; no
 //! crates. Memory pressure is not reported yet (it needs a dispatch source). Battery energy
@@ -47,7 +54,9 @@ const FOREVER: f64 = 1.0e10;
 /// `kCFRunLoopRunFinished`.
 const RUN_FINISHED: i32 = 1;
 
+/// Unverified; see the module docs.
 const LOW_POWER_MODE: &CStr = c"com.apple.system.lowpowermode";
+/// `kOSThermalNotificationPressureLevelName` (macOS 10.10+).
 const THERMAL_PRESSURE: &CStr = c"com.apple.system.thermalpressurelevel";
 const NOTIFY_REUSE: c_int = 1;
 const NOTIFY_STATUS_OK: u32 = 0;
@@ -388,6 +397,7 @@ type Listener = Arc<dyn Fn() + Send + Sync>;
 struct Shared {
     listeners: Mutex<Vec<(u64, Listener)>>,
     next_listener: AtomicU64,
+    /// Low Power Mode when last read, to tell whether a notification changed anything.
     low_power: AtomicBool,
     /// `OSThermalPressureLevel`, or `LEVEL_UNKNOWN`.
     thermal_level: AtomicU64,
@@ -513,8 +523,10 @@ fn run(shared: Arc<Shared>, ready: mpsc::Sender<Result<RunLoop, String>>) {
             thermal_token,
         };
         let (mut fd_ref, mut fd_source) = (std::ptr::null_mut(), std::ptr::null_mut());
-        if fd >= 0 {
-            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        // `on_notify` drains the descriptor until it would block, so it must not block: a
+        // blocking read would hang this thread and the monitor's `Drop` with it.
+        let flags = if fd >= 0 { fcntl(fd, F_GETFL) } else { -1 };
+        if flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 {
             let context = CFFileDescriptorContext {
                 version: 0,
                 info: &notify as *const NotifyContext as *mut c_void,
@@ -664,7 +676,8 @@ impl PowerMonitor for MacPowerMonitor {
         let level = self.shared.thermal_level.load(Ordering::SeqCst);
         macos_map::observation(
             &power_sources(),
-            self.shared.low_power.load(Ordering::SeqCst),
+            // Read now rather than cached: see the module docs.
+            low_power_mode(),
             (level != LEVEL_UNKNOWN).then_some(level),
         )
     }

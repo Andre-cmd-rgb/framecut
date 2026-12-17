@@ -29,7 +29,8 @@ pub struct PowerSources {
 }
 
 /// `OSThermalPressureLevel` from the `com.apple.system.thermalpressurelevel` notification
-/// state: nominal (0), moderate (1), heavy (2), trapping (3), sleeping (4).
+/// state. macOS numbers the levels nominal (0), moderate (1), heavy (2), trapping (3),
+/// sleeping (4) (`<libkern/OSThermalNotification.h>`; iOS uses 0, 10, 20, ... instead).
 pub fn thermal_pressure(level: u64) -> Pressure {
     match level {
         0 => Pressure::None,
