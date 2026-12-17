@@ -9,12 +9,14 @@
 //! [`PowerMonitor`] and feeds observations to [`PowerPolicy`]. Every other module reads the
 //! current [`PowerProfile`] and reacts to changes; none checks the battery itself.
 //!
-//! A pure helper, [`composition_limits`], bounds the decoder sessions and surfaces composited
-//! playback holds.
+//! Two pure helpers turn a profile into shared budgets: [`composition_limits`] bounds the
+//! decoder sessions and surfaces composited playback holds, and [`WorkBudget::split`] shares
+//! one CPU budget between playback, export and background work by priority.
 
 mod composition;
 mod policy;
 mod profile;
+mod work;
 
 pub use composition::{CompositionLimits, composition_limits};
 pub use policy::{PowerPolicy, Subscription};
@@ -22,6 +24,7 @@ pub use profile::{
     BackgroundJobs, ExportPolicy, GpuPreference, MachineInfo, PowerProfile, PreviewCeiling,
     ProfileKind, decide,
 };
+pub use work::{Claim, PLAYBACK_RESERVED, Share, WorkBudget, WorkDemand, WorkShares};
 
 /// Where the machine draws power from. Desktops report [`PowerSource::Ac`] permanently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
