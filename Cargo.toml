@@ -23,6 +23,9 @@ fc-gpu-d3d11 = { path = "crates/fc-gpu-d3d11" }
 fc-audio = { path = "crates/fc-audio" }
 fc-catalog = { path = "crates/fc-catalog" }
 fc-playback = { path = "crates/fc-playback" }
+fc-export = { path = "crates/fc-export" }
+fc-waveform = { path = "crates/fc-waveform" }
+fc-titles = { path = "crates/fc-titles" }
 
 # Third-party. Keep this list short; every addition must build on Windows, macOS and Linux
 # unless it is used only inside a platform adapter.

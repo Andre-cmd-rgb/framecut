@@ -68,7 +68,7 @@
     },
     {
       "id": "C119",
-      "purpose": "Second codec: H.264 8-bit 4:2:0, 4:3 frame. Proxy is 16:9 (1920x1080) for a 4:3 original: proxy pairing must catch the aspect mismatch",
+      "purpose": "Second codec: H.264 8-bit 4:2:0, 4:3 frame. Anamorphic proxy: 1920x1080 with 3:4 pixels, displaying the same 4:3 picture",
       "original": { "file": "iphone/A001_07201956_C119.mov", "size": 22607973, "sha256": "226f800b28eacda80f4ec45a4c7fa2cb42f7340833308ea121202f86ba8253f8",
         "codec": "h264", "profile": "Main", "width": 1920, "height": 1440, "pix_fmt": "yuv420p", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 124, "rotation": 0 },
       "proxy": { "file": "iphone/Proxy/A001_07201956_C119.mov", "size": 2358182, "sha256": "5095890448ee691f6ab3e8f6f21664a55ee60c5d428afbaecacb8f20ebd618a4",
@@ -86,7 +86,7 @@
     },
     {
       "id": "C120",
-      "purpose": "ProRes 422 HQ 10-bit, 4:3 frame; 16:9 proxy (aspect mismatch)",
+      "purpose": "ProRes 422 HQ 10-bit, 4:3 frame; anamorphic 1920x1080 proxy with 3:4 pixels",
       "original": { "file": "iphone/A001_07201958_C120.mov", "size": 94434364, "sha256": "56630da913baf327669e17d3db0ddd4d28a252ae3d31c5d9632691cdd098749a",
         "codec": "prores", "profile": "HQ", "width": 1920, "height": 1440, "pix_fmt": "yuv422p10le", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 86, "rotation": 0 },
       "proxy": { "file": "iphone/Proxy/A001_07201958_C120.mov", "size": 1836616, "sha256": "a7600c96d6cc81515f93596d6be24af80aa7c5145bdaaf5d23fcacae7d5915c1",

@@ -35,6 +35,7 @@ Notes for anyone changing the code, human or agent. Read [README.md](README.md) 
 | `fc-ffmpeg` | FFmpeg provider: probe, software and hardware decode (on the renderer's device), audio, verified encoders and the MP4/MOV writer | `fc-core`, `fc-media` |
 | `fc-catalog` | Media catalog: folder import, probe cache, proxy pairing and verification, recording days, input profile suggestion, thumbnails, relinking | `fc-media`, `fc-color`, `fc-power` |
 | `fc-audio` | Audio output (cpal), lock-free sample ring, audio and monotonic clocks, mixer | `fc-media` |
+| `fc-waveform` | Audio waveform summaries: multi-level min/max/RMS per channel, disk cache, prioritized background service that obeys the power profile | `fc-media`, `fc-power` |
 | `fc-render` | Portable rendering description: the grade shader (`shaders/grade.wgsl`), shader parameters, plane layouts, viewer geometry, a CPU mirror of the shader | `fc-color`, `fc-media` |
 | `fc-playback` | Playback engine: decode and present threads, audio feed, clocks, timeline audio mixing, source resolution, traces | `fc-timeline`, `fc-media`, `fc-render`, `fc-audio`, `fc-power` |
 | `fc-gpu-d3d11` | Windows adapter: D3D11 device shared with decoders, zero-copy frame import, grade renderer, viewer child window with its own swap chain, offscreen sink and 16-bit readback | `fc-render`, `fc-playback` |

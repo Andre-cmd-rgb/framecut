@@ -14,10 +14,10 @@ Nine iPhone 15 Pro clips from Blackmagic Camera, each with its camera proxy, plu
 | 120 fps slow motion | C451 |
 | H.264 | C119 (1920x1440), C128 (4K, tagged Rec.709, portrait) |
 | ProRes 422 HQ | C120 |
-| Proxy with a different aspect ratio than its original | C119, C120 |
+| Anamorphic proxy: 1920x1080 stored with 3:4 pixels, showing the 4:3 original | C119, C120 |
 | Creative LUT | `luts/Cinema Teal.cube` |
 
-Originals are 10-bit 4:2:2 HEVC (Rext) in Apple Log unless noted, tagged with BT.2020 primaries and matrix but no transfer. Proxies are 10-bit 4:2:0 HEVC at 1080p, or 720p for the 60 fps clips. Audio is 48 kHz stereo AAC starting 800/48000 s after the video.
+Originals are 10-bit 4:2:2 HEVC (Rext) in Apple Log unless noted, tagged with BT.2020 primaries and matrix but no transfer. Proxies are 10-bit 4:2:0 HEVC at 1080p, or 720p for the 60 fps clips. Audio is 48 kHz stereo AAC. Its first timestamp differs per clip (800/48000 s for C075, 7/1200 s for C053, 1/240 s for C057, 0 for several), so code must use each stream's own start time.
 
 ## Layout
 

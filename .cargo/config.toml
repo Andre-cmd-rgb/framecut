@@ -10,8 +10,8 @@ FFMPEG_DIR = { value = "third_party/ffmpeg", relative = true, force = false }
 # Needs: rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
 # Linux skips crates that link ALSA (fc-audio and its dependents): its build script needs
 # Linux headers, which a Windows host doesn't have. Run both before finishing a change.
-check-portable = "check --target aarch64-apple-darwin -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform -p fc-render -p fc-catalog -p fc-audio -p fc-playback -p fc-gpu-d3d11"
-check-portable-linux = "check --target x86_64-unknown-linux-gnu -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform -p fc-render -p fc-catalog"
+check-portable = "check --target aarch64-apple-darwin -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform -p fc-render -p fc-catalog -p fc-audio -p fc-playback -p fc-gpu-d3d11 -p fc-waveform"
+check-portable-linux = "check --target x86_64-unknown-linux-gnu -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform -p fc-render -p fc-catalog -p fc-waveform"
 
 # Windows only: run binaries and tests with the FFmpeg DLLs on PATH.
 [target.x86_64-pc-windows-msvc]
