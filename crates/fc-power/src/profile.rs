@@ -91,6 +91,10 @@ pub struct PowerProfile {
 
 const MIB: u64 = 1024 * 1024;
 
+/// Decoder threads per session on battery and under severe pressure. [`crate::WorkBudget`]'s
+/// lean total is built from it, so battery playback always fits.
+pub(crate) const LEAN_DECODER_THREADS: u16 = 2;
+
 /// The policy as a pure function, so it can be tested exhaustively.
 pub fn decide(obs: &PowerObservation, user: UserOverride, machine: MachineInfo) -> PowerProfile {
     let on_battery = match user {
@@ -108,7 +112,7 @@ pub fn decide(obs: &PowerObservation, user: UserOverride, machine: MachineInfo) 
         PowerProfile {
             kind: ProfileKind::Battery,
             preview: PreviewCeiling::ProxyAtViewerSize,
-            decoder_threads: cores.min(2),
+            decoder_threads: cores.min(LEAN_DECODER_THREADS),
             frame_cache_bytes: 256 * MIB,
             background: BackgroundJobs {
                 thumbnails_on_screen: true,
@@ -160,7 +164,7 @@ pub fn decide(obs: &PowerObservation, user: UserOverride, machine: MachineInfo) 
         profile.preview = PreviewCeiling::ProxyAtViewerSize;
         profile.background.proxies = false;
         profile.background.waveforms = false;
-        profile.decoder_threads = profile.decoder_threads.min(2);
+        profile.decoder_threads = profile.decoder_threads.min(LEAN_DECODER_THREADS);
     }
     profile
 }

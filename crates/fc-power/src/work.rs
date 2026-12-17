@@ -23,7 +23,31 @@
 //! work change (the app) asks again when the profile, the running work or playback health
 //! changes, and each consumer applies its share at its next safe boundary: a decoder or
 //! encoder opening, a job starting. Nothing resizes mid-frame and nothing polls.
+//!
+//! **Unmeasured starting values.** [`PLAYBACK_RESERVED`], the lean total, one thread per
+//! physical core plugged in and the per-session decode cap are reasoned, not measured.
+//! Replace them here, and only here, once the bench has measured playback beside an export
+//! in both profiles. [`WorkBudget`]'s fields are public so such a run can try other numbers.
+//!
+//! # Adopting it
+//!
+//! Nothing calls the split yet; each consumer still sizes itself from the profile. When the
+//! app passes shares instead:
+//!
+//! - Playback opens each software session with `per_software` as its
+//!   `DecodePreferences.max_threads` instead of `decoder_threads`. Hardware sessions need no
+//!   number. Its session and surface ceilings come from
+//!   [`composition_limits`](crate::composition_limits).
+//! - An export gives each hardware side one thread and each software side `per_software`,
+//!   the odd thread to the slower side, as its `ExportThreads`. `ExportThreads::split`
+//!   halves the whole share, which suits two software sides only: beside a hardware
+//!   decoder, half the share would go to a side that uses one thread.
+//! - Thumbnails and waveforms take `on_screen` and `background` as their lane limits
+//!   instead of deriving them from `decoder_threads` and `background_threads` (each service
+//!   clamps every lane to four workers today). The split counts both services together, so
+//!   the app divides each share between them, by the jobs each has waiting.
 
+use crate::profile::LEAN_DECODER_THREADS;
 use crate::{ExportPolicy, MachineInfo, PowerProfile, ProfileKind};
 
 /// Threads playback keeps for presenting frames and feeding audio while it runs, reserved
@@ -31,11 +55,18 @@ use crate::{ExportPolicy, MachineInfo, PowerProfile, ProfileKind};
 pub const PLAYBACK_RESERVED: u16 = 2;
 
 /// Battery, and any profile under pressure, runs at most this many threads at once:
-/// presentation, audio and two decoder threads, which is battery playback today. Plugged in
-/// runs one per physical core and never fewer than this, so every budget has room for
-/// presentation, audio, a decoder and one more job. On a one- or two-core machine those
-/// threads time-share: the budget bounds how many run at once, not how many cores there are.
-const LEAN_WORKERS: u16 = 4;
+/// presentation, audio and battery playback's decoder threads. Plugged in runs one per
+/// physical core and never fewer than this, so every budget has room for presentation,
+/// audio, a decoder and one more job. On a one- or two-core machine those threads
+/// time-share: the budget bounds how many run at once, not how many cores there are.
+const LEAN_WORKERS: u16 = PLAYBACK_RESERVED + LEAN_DECODER_THREADS;
+
+/// The most threads one software decode session gets, however many cores the machine has.
+/// A frame-threaded decoder holds a decoder context and a picture per thread and adds a
+/// frame of delay with each, and common decoders choose at most this many themselves and
+/// warn above it. An unmeasured starting value: measure decode scaling on a machine with
+/// more cores before changing it. An export's decode side gains no more past it.
+pub const DECODE_THREADS_MAX: u16 = 16;
 
 /// CPU threads all active work shares, and the most each consumer can use, under one
 /// profile. Build it with [`WorkBudget::for_profile`].
@@ -47,13 +78,14 @@ pub struct WorkBudget {
     /// Threads all active work shares, playback's reserved ones included.
     pub total: u16,
     /// The most threads one software decode session in playback uses: the profile's
-    /// `decoder_threads`.
+    /// `decoder_threads`, at most [`DECODE_THREADS_MAX`].
     pub per_decode: u16,
     /// The most threads an export uses, both sides of its pipeline together: the profile's
     /// export threads.
     pub export: u16,
-    /// The most workers for thumbnails and waveforms on screen: the profile's
-    /// `decoder_threads`, as the thumbnail and waveform services use today.
+    /// The most workers for thumbnails and waveforms on screen, both services together: the
+    /// profile's `decoder_threads`, which each service also derives its on-screen lane from
+    /// today.
     pub on_screen: u16,
     /// The most workers for other background jobs: the profile's `background_threads`.
     pub background: u16,
@@ -72,6 +104,7 @@ pub struct Claim {
 }
 
 impl Claim {
+    /// Hardware and software sessions together, saturating at `u16::MAX`.
     pub fn sessions(self) -> u16 {
         self.hardware.saturating_add(self.software)
     }
@@ -93,7 +126,8 @@ pub struct WorkDemand {
     /// Other background jobs the profile allows (offscreen thumbnails, background waveforms,
     /// proxies), waiting or running.
     pub background: u16,
-    /// Playback health is degraded (`PlaybackHealth::at_risk` in fc-playback).
+    /// Playback health is degraded (`PlaybackHealth::at_risk` in fc-playback). Ignored while
+    /// playback is stopped, so a stale flag never holds back work on screen.
     pub playback_at_risk: bool,
 }
 
@@ -126,9 +160,9 @@ pub struct WorkShares {
 
 impl WorkShares {
     /// Threads granted in all. At most the budget's total, unless running playback and
-    /// export need more than the total just to keep one thread per session (a composited
-    /// timeline and an export together on a small budget): then they get exactly that and
-    /// nothing else runs.
+    /// export need more than the total just for presentation, audio and one thread per
+    /// session (a composited timeline and an export together on a small budget): then they
+    /// get exactly that and nothing else runs.
     pub fn total(&self) -> u32 {
         u32::from(self.reserved)
             + u32::from(self.playback.threads)
@@ -141,7 +175,8 @@ impl WorkShares {
 impl WorkBudget {
     /// The budget under `profile` on `machine`. Plugged in, one thread per physical core
     /// (SMT siblings rarely pay for their energy) and at least four; on battery or under
-    /// pressure, four. Each consumer's ceiling is the one the profile already gives it.
+    /// pressure, four. Each consumer's ceiling is the one the profile already gives it,
+    /// except that one decode session gets at most [`DECODE_THREADS_MAX`].
     pub fn for_profile(profile: &PowerProfile, machine: MachineInfo) -> WorkBudget {
         let cores = machine.physical_cores.max(1);
         let lean = profile.kind == ProfileKind::Battery || profile.constrained;
@@ -155,7 +190,7 @@ impl WorkBudget {
         };
         WorkBudget {
             total,
-            per_decode: profile.decoder_threads.max(1),
+            per_decode: profile.decoder_threads.clamp(1, DECODE_THREADS_MAX),
             export: export.max(1),
             on_screen: profile.decoder_threads.max(1),
             background: profile.background_threads,
@@ -165,9 +200,9 @@ impl WorkBudget {
     /// Shares the budget between `demand`'s work by priority (see the module docs). Running
     /// playback and export always get at least one thread per session, and an export at
     /// least one in all; the total stays within [`total`](Self::total) whenever those floors
-    /// fit (see [`WorkShares::total`]).
+    /// fit (see [`WorkShares::total`]). Never panics, whatever the numbers.
     pub fn split(&self, demand: &WorkDemand) -> WorkShares {
-        let at_risk = demand.playback_at_risk;
+        let at_risk = demand.playback_at_risk && demand.playback.is_some();
         let reserved = if demand.playback.is_some() {
             PLAYBACK_RESERVED
         } else {
@@ -288,7 +323,17 @@ mod tests {
         physical_cores: 32,
         logical_cpus: 64,
     };
-    const MACHINES: [MachineInfo; 6] = [
+    /// A platform that reported nothing.
+    const NO_CORES: MachineInfo = MachineInfo {
+        physical_cores: 0,
+        logical_cpus: 0,
+    };
+    const SERVER: MachineInfo = MachineInfo {
+        physical_cores: 256,
+        logical_cpus: 512,
+    };
+    const MACHINES: [MachineInfo; 8] = [
+        NO_CORES,
         ONE_CORE,
         TWO_CORES,
         MachineInfo {
@@ -298,6 +343,7 @@ mod tests {
         SEVEN_CORES,
         LAPTOP,
         WORKSTATION,
+        SERVER,
     ];
     const PRESSURES: [Pressure; 3] = [Pressure::None, Pressure::Moderate, Pressure::Severe];
 
@@ -405,7 +451,7 @@ mod tests {
     #[test]
     fn small_and_large_machines() {
         // Every budget fits presentation, audio, a decoder and one more job.
-        for machine in [ONE_CORE, TWO_CORES] {
+        for machine in [NO_CORES, ONE_CORE, TWO_CORES] {
             for source in [PowerSource::Ac, PowerSource::Battery] {
                 let b = budget(machine, source);
                 assert_eq!(b.total, 4, "{machine:?} {source:?}");
@@ -443,9 +489,10 @@ mod tests {
         assert_eq!((s.on_screen, s.background), (0, 0));
         assert_eq!(s.total(), 6);
 
-        // A workstation plugged in uses every physical core, on battery four.
+        // A workstation plugged in uses every physical core, on battery four. One decode
+        // session gets at most 16 of them.
         let big = budget(WORKSTATION, PowerSource::Ac);
-        assert_eq!((big.total, big.per_decode, big.export), (32, 32, 32));
+        assert_eq!((big.total, big.per_decode, big.export), (32, 16, 32));
         assert_eq!(big.background, 8);
         assert_eq!(budget(WORKSTATION, PowerSource::Battery).total, 4);
         let s = big.split(&WorkDemand {
@@ -455,10 +502,25 @@ mod tests {
             background: 20,
             playback_at_risk: false,
         });
-        // 2 reserved, floors 2 + 2, playback's software decoder takes the remaining 26.
-        assert_eq!(s.playback, share(28, 27));
-        assert_eq!(s.export, share(2, 1));
+        // 2 reserved, floors 2 + 2, playback's software decoder takes 15 more (16 in all),
+        // one on-screen worker, and the export the last 10.
+        assert_eq!(s.playback, share(17, 16));
+        assert_eq!(s.on_screen, 1);
+        assert_eq!(s.export, share(12, 11));
+        assert_eq!(s.background, 0);
         assert_eq!(s.total(), 32);
+        // A lone software decode leaves the rest of a big machine idle rather than adding
+        // threads that would mostly hold memory.
+        for machine in [WORKSTATION, SERVER] {
+            let s = budget(machine, PowerSource::Ac).split(&playing(claim(0, 1)));
+            let most = DECODE_THREADS_MAX;
+            assert_eq!(s.playback, share(most, most), "{machine:?}");
+            assert_eq!(
+                s.total(),
+                u32::from(PLAYBACK_RESERVED + most),
+                "{machine:?}"
+            );
+        }
         // Without playback the export takes what it can, after one on-screen worker.
         let s = big.split(&WorkDemand {
             export: Some(claim(1, 1)),
@@ -596,6 +658,110 @@ mod tests {
             ..at_risk
         });
         assert_eq!(r.export, share(1, 1));
+        // A flag left over after playback stopped holds nothing back.
+        let stopped = WorkDemand {
+            playback: None,
+            ..at_risk
+        };
+        let s = ac.split(&stopped);
+        assert_eq!(s.export, share(7, 3));
+        assert_eq!(s.on_screen, 1);
+    }
+
+    #[test]
+    fn extreme_numbers_never_panic_and_keep_the_floors() {
+        const NUMBERS: [u16; 5] = [0, 1, 7, u16::MAX - 1, u16::MAX];
+        let mut claims = vec![None];
+        for hardware in NUMBERS {
+            for software in NUMBERS {
+                claims.push(Some(claim(hardware, software)));
+            }
+        }
+        let mut budgets = Vec::new();
+        for total in [0, 1, 4, u16::MAX] {
+            for per_decode in [0, 1, 16, u16::MAX] {
+                for export in [0, 1, u16::MAX] {
+                    for jobs in [0, u16::MAX] {
+                        budgets.push(WorkBudget {
+                            total,
+                            per_decode,
+                            export,
+                            on_screen: jobs,
+                            background: jobs,
+                        });
+                    }
+                }
+            }
+        }
+        for cores in [0, 256, u16::MAX] {
+            let machine = MachineInfo {
+                physical_cores: cores,
+                logical_cpus: cores,
+            };
+            for source in [PowerSource::Ac, PowerSource::Battery] {
+                budgets.push(budget(machine, source));
+            }
+        }
+        for b in &budgets {
+            for &playback in &claims {
+                for &export in &claims {
+                    for jobs in [0, u16::MAX] {
+                        for playback_at_risk in [false, true] {
+                            let d = WorkDemand {
+                                playback,
+                                export,
+                                on_screen: jobs,
+                                background: jobs,
+                                playback_at_risk,
+                            };
+                            let s = b.split(&d);
+                            let play = d.playback.unwrap_or_default();
+                            let (hw, sw) = (u32::from(play.hardware), u32::from(play.software));
+                            let export_floor = d.export.map_or(0, |e| e.sessions().max(1));
+                            let floors = u32::from(s.reserved)
+                                + u32::from(play.sessions())
+                                + u32::from(export_floor);
+                            let reserved = if d.playback.is_some() {
+                                PLAYBACK_RESERVED
+                            } else {
+                                0
+                            };
+                            assert_eq!(s.reserved, reserved, "{b:?} {d:?} → {s:?}");
+                            assert!(
+                                s.total() <= floors.max(u32::from(b.total)),
+                                "{b:?} {d:?} → {s:?}"
+                            );
+                            assert!(s.playback.threads >= play.sessions(), "{b:?} {d:?} → {s:?}");
+                            assert_eq!(
+                                s.playback.per_software == 0,
+                                sw == 0,
+                                "{b:?} {d:?} → {s:?}"
+                            );
+                            // Exact while the sessions themselves fit in a u16.
+                            if hw + sw <= u32::from(u16::MAX) {
+                                assert_eq!(
+                                    u32::from(s.playback.threads),
+                                    hw + sw * u32::from(s.playback.per_software),
+                                    "{b:?} {d:?} → {s:?}"
+                                );
+                            }
+                            match d.export {
+                                Some(_) => {
+                                    assert!(s.export.threads >= export_floor, "{b:?} {d:?} → {s:?}")
+                                }
+                                None => assert_eq!(s.export, Share::default()),
+                            }
+                            assert!(s.on_screen <= d.on_screen.min(b.on_screen));
+                            assert!(s.background <= d.background.min(b.background));
+                            if d.playback_at_risk && d.playback.is_some() {
+                                assert_eq!((s.on_screen, s.background), (0, 0));
+                                assert_eq!(s.export.threads, export_floor, "{b:?} {d:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -680,7 +846,11 @@ mod tests {
                 let ctx = format!("{b:?} {d:?} → {s:?}");
                 let play = d.playback.unwrap_or_default();
                 let export_floor = d.export.map_or(0, |e| e.sessions().max(1));
-                let reserved = if d.playback.is_some() { 2 } else { 0 };
+                let reserved = if d.playback.is_some() {
+                    PLAYBACK_RESERVED
+                } else {
+                    0
+                };
                 let floors = u32::from(reserved + play.sessions() + export_floor);
 
                 assert!(s.total() <= floors.max(u32::from(b.total)), "{ctx}");
@@ -701,7 +871,21 @@ mod tests {
                 assert!(s.export.threads <= b.export.max(export_floor), "{ctx}");
                 assert!(s.on_screen <= d.on_screen.min(b.on_screen), "{ctx}");
                 assert!(s.background <= d.background.min(b.background), "{ctx}");
-                if d.playback_at_risk {
+                // When even the floors don't fit, running work gets exactly them.
+                if floors >= u32::from(b.total) {
+                    assert_eq!(s.total(), floors, "{ctx}");
+                    assert_eq!(s.playback.threads, play.sessions(), "{ctx}");
+                    assert_eq!(s.export.threads, export_floor, "{ctx}");
+                    assert_eq!((s.on_screen, s.background), (0, 0), "{ctx}");
+                }
+                if d.playback_at_risk && d.playback.is_none() {
+                    // A stale flag with nothing playing changes nothing.
+                    let healthy = WorkDemand {
+                        playback_at_risk: false,
+                        ..d
+                    };
+                    assert_eq!(s, b.split(&healthy), "{ctx}");
+                } else if d.playback_at_risk {
                     assert_eq!((s.on_screen, s.background), (0, 0), "{ctx}");
                     assert_eq!(s.export.threads, export_floor, "{ctx}");
                     let healthy = b.split(&WorkDemand {
@@ -756,10 +940,21 @@ mod tests {
                     assert!(at_most(battery, ac), "{machine:?} {user:?} {thermal:?}");
                     for &more in &PRESSURES[i..] {
                         for source in [PowerSource::Ac, PowerSource::Battery] {
+                            let (calm, hot) = (of(source, thermal), of(source, more));
                             assert!(
-                                at_most(of(source, more), of(source, thermal)),
+                                at_most(hot, calm),
                                 "{machine:?} {user:?} {source:?} {thermal:?} → {more:?}"
                             );
+                            // The same work never gets more threads in all under more
+                            // pressure, and playback never more of its own.
+                            for d in demands() {
+                                let (c, h) = (calm.split(&d), hot.split(&d));
+                                assert!(h.total() <= c.total(), "{machine:?} {more:?} {d:?}");
+                                assert!(
+                                    h.playback.threads <= c.playback.threads,
+                                    "{machine:?} {more:?} {d:?}"
+                                );
+                            }
                         }
                     }
                     // The same work never gets fewer threads in all plugged in, and playback

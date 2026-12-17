@@ -24,7 +24,9 @@ pub use profile::{
     BackgroundJobs, ExportPolicy, GpuPreference, MachineInfo, PowerProfile, PreviewCeiling,
     ProfileKind, decide,
 };
-pub use work::{Claim, PLAYBACK_RESERVED, Share, WorkBudget, WorkDemand, WorkShares};
+pub use work::{
+    Claim, DECODE_THREADS_MAX, PLAYBACK_RESERVED, Share, WorkBudget, WorkDemand, WorkShares,
+};
 
 /// Where the machine draws power from. Desktops report [`PowerSource::Ac`] permanently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
