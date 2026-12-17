@@ -8,8 +8,11 @@
 //! longer meeting (one was deleted, moved, trimmed away from the cut, or an insert came between
 //! them) removes it and reports it in [`Created::removed_transitions`]. An edit that leaves
 //! them meeting keeps it, and is refused if the transition no longer fits: a split or overwrite
-//! inside its span, a trim or speed change that leaves a clip too short for it or without the
-//! handle it plays. A split of the outgoing clip hands the transition to the right piece.
+//! inside its span, a trim, roll or speed change that leaves a clip too short for it or without
+//! the handle it plays. A split of the outgoing clip hands the transition to the right piece.
+//! To move a cut and keep its transition, roll it ([`Edit::Roll`]). Trimming both sides, even
+//! in one batch, leaves a gap between the trims (which removes the transition) or an overlap
+//! (which is refused).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -113,6 +116,26 @@ pub enum Edit {
     Trim {
         clip: ClipId,
         edge: Edge,
+        delta: Time,
+        with_linked: bool,
+    },
+    /// Rolls the cut at the out point of `clip` by `delta` (positive is later): `clip`'s out
+    /// point and the in point of the clip that starts where it ends move together, so no
+    /// other clip moves and the timeline keeps its length. Both clips keep showing the same
+    /// source time at every timeline time they cover.
+    ///
+    /// A transition on the cut moves with it. The roll is refused if the transition would
+    /// then need source material beyond either clip's edit point that is not there
+    /// ([`EditError::NotEnoughHandles`]) or no longer fit a clip
+    /// ([`EditError::TransitionDoesNotFit`]), if a clip would extend past its media
+    /// ([`EditError::OutsideMedia`]) or vanish ([`EditError::EmptyClip`]), and if no clip
+    /// starts where `clip` ends ([`EditError::NotAdjacent`]).
+    ///
+    /// With `with_linked`, each cut on another track between a clip linked to `clip` and one
+    /// linked to the clip after it rolls by the same `delta`, wherever it is (a split edit's
+    /// sound cut too).
+    Roll {
+        clip: ClipId,
         delta: Time,
         with_linked: bool,
     },
@@ -244,6 +267,7 @@ impl Edit {
             Edit::Overwrite { .. } => "Overwrite",
             Edit::Split { .. } => "Split",
             Edit::Trim { .. } => "Trim",
+            Edit::Roll { .. } => "Roll",
             Edit::Delete { .. } => "Delete",
             Edit::RippleDelete { .. } => "Ripple delete",
             Edit::Move { .. } => "Move",
@@ -422,6 +446,26 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
                     )?;
                 }
                 cx.seq.track_mut(ti).clips[ci] = c;
+            }
+            Ok(Created::default())
+        }
+        Edit::Roll {
+            clip,
+            delta,
+            with_linked,
+        } => {
+            let (ti, ci) = cx.seq.locate(*clip)?;
+            if cx.seq.next_adjacent(ti, ci)?.is_none() {
+                return Err(EditError::NotAdjacent(*clip));
+            }
+            let mut cuts = vec![(ti, ci)];
+            if *with_linked {
+                for (_, from, _) in cx.seq.linked_cuts(ti, ci)? {
+                    cuts.push(cx.seq.locate(from)?);
+                }
+            }
+            for (tj, cj) in cuts {
+                cx.seq.roll_cut(tj, cj, *delta, cx.media)?;
             }
             Ok(Created::default())
         }
@@ -950,6 +994,42 @@ impl Sequence {
             .get(ci + 1)
             .filter(|next| next.timeline_start == end)
             .map(|next| next.id))
+    }
+
+    /// Moves the cut between clip `(ti, ci)` and the clip after it, which must meet, by
+    /// `delta`: the left clip's out point and the right clip's in point move together. The
+    /// clips must keep a length and stay inside their media where they grow. A transition on
+    /// the cut stays (it joins the same clips) and is checked with the sequence.
+    fn roll_cut(
+        &mut self,
+        ti: usize,
+        ci: usize,
+        delta: Time,
+        media: &[MediaRef],
+    ) -> Result<(), EditError> {
+        if delta == Time::ZERO {
+            return Ok(());
+        }
+        let clips = &self.tracks[ti].clips;
+        let mut left = clips[ci].clone();
+        let mut right = clips[ci + 1].clone();
+        let old_left = left.source_in..left.try_source_out()?;
+        let old_right = right.source_in..right.try_source_out()?;
+        left.duration = math::add(left.duration, delta)?;
+        right.timeline_start = math::add(right.timeline_start, delta)?;
+        right.duration = math::sub(right.duration, delta)?;
+        right.source_in = math::add(right.source_in, math::mul(delta, right.speed)?)?;
+        for (c, old) in [(&left, old_left), (&right, old_right)] {
+            check_clip_shape(c)?;
+            // Generators have no length limit.
+            if !c.is_generator() {
+                check_extension(media, c.media, old, c.source_in..c.try_source_out()?)?;
+            }
+        }
+        let track = self.track_mut(ti);
+        track.clips[ci] = left;
+        track.clips[ci + 1] = right;
+        Ok(())
     }
 
     /// Adds a transition from `from` to `to` (adjacent on track `ti`) and returns its ID.

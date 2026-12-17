@@ -8,7 +8,7 @@ use fc_core::{ClipId, Time};
 use crate::generator::NO_MEDIA;
 use crate::levels::check_levels;
 use crate::model::{Clip, MediaRef, Operation, Sequence, Track, TrackKind};
-use crate::transition::Transition;
+use crate::transition::{Transition, TransitionId};
 use crate::{Edge, EditError, math};
 
 /// Largest numerator and denominator of a sequence frame rate: FFmpeg's rational range, so
@@ -157,6 +157,86 @@ fn check_transitions(track: &Track) -> Result<(), EditError> {
         }
     }
     Ok(())
+}
+
+/// Transitions on `track` that no longer fit their clips, with the reason: their clips do not
+/// meet ([`EditError::TransitionNotAdjacent`]), the incoming clip lacks the handle before its
+/// in point ([`EditError::NotEnoughHandles`]), or a clip is too short for its transitions
+/// ([`EditError::TransitionDoesNotFit`]; the earlier cut keeps its transition).
+///
+/// A build that predates transitions keeps them as unknown fields while it moves, trims and
+/// deletes clips, so a file it saved can hold such transitions; loading drops them. Damage
+/// that no edit can cause (an empty duration, two transitions on one cut, overflow) is not
+/// listed, so [`check_sequence`] still refuses the file. Transitions must be in cut order.
+pub(crate) fn stale_transitions(track: &Track) -> Vec<(TransitionId, EditError)> {
+    let mut stale = Vec::new();
+    if track.transitions.is_empty() {
+        return stale;
+    }
+    let positions = track.clip_positions();
+    let n = track.clips.len();
+    // Timeline time kept transitions cover at each clip's in point, and which out points
+    // have one.
+    let (mut ins, mut outs) = (vec![Time::ZERO; n], vec![false; n]);
+    for tr in &track.transitions {
+        let Ok((before, after)) = tr.try_around_cut() else {
+            continue;
+        };
+        if !tr.duration.seconds().is_positive() {
+            continue;
+        }
+        let not_adjacent = (tr.id, EditError::TransitionNotAdjacent(tr.id));
+        let Some(&fi) = positions.get(&tr.from) else {
+            stale.push(not_adjacent);
+            continue;
+        };
+        let from = &track.clips[fi];
+        let Some(to) = track.clips.get(fi + 1).filter(|to| to.id == tr.to) else {
+            stale.push(not_adjacent);
+            continue;
+        };
+        match from.try_end() {
+            Ok(end) if end == to.timeline_start => {}
+            Ok(_) => {
+                stale.push(not_adjacent);
+                continue;
+            }
+            Err(_) => continue,
+        }
+        if outs[fi] {
+            continue;
+        }
+        match check_head(tr, to, before) {
+            Ok(()) => {}
+            Err(e @ EditError::NotEnoughHandles { .. }) => {
+                stale.push((tr.id, e));
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let does_not_fit = |clip: &Clip| {
+            let reason = EditError::TransitionDoesNotFit {
+                transition: tr.id,
+                clip: clip.id,
+            };
+            (tr.id, reason)
+        };
+        match math::add(ins[fi], before) {
+            Ok(used) if used > from.duration => {
+                stale.push(does_not_fit(from));
+                continue;
+            }
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+        if after > to.duration {
+            stale.push(does_not_fit(to));
+            continue;
+        }
+        outs[fi] = true;
+        ins[fi + 1] = after;
+    }
+    stale
 }
 
 /// The incoming file clip has `before` of timeline time of source material before its in

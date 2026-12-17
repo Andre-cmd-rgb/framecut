@@ -6,7 +6,7 @@ use common::{Fx, secs, t};
 use fc_core::{ClipId, FrameRate};
 use fc_timeline::{
     Edge, Edit, EditError, FileError, FormatVersion, Gain, Generator, LayerContent, Opacity,
-    Placement, Project, TrackFlags, TrackKind, TransitionKind, TransitionSpec,
+    Placement, Project, TrackFlags, TrackKind, TransitionId, TransitionKind, TransitionSpec,
 };
 use serde_json::{Value, json};
 
@@ -66,6 +66,7 @@ fn compositing_survives_save_and_load() {
     let json = fx.p.to_json().unwrap();
     let loaded = Project::from_json(&json).unwrap();
     assert_eq!(loaded.sequences(), fx.p.sequences());
+    assert!(loaded.dropped_transitions().is_empty());
     assert_eq!(loaded.to_json().unwrap(), json);
     assert_eq!(
         loaded.format_version(),
@@ -167,57 +168,82 @@ fn unknown_transition_kinds_and_fields_survive() {
     assert_eq!(saved, json);
 }
 
+/// Loads `json` after `change`, expecting V1's transition to be dropped, and returns why.
+/// Saved again, the project loads intact.
+fn dropped(change: impl FnOnce(&mut Value)) -> EditError {
+    let mut json = sample_json();
+    change(&mut json);
+    let loaded = Project::from_json(&json.to_string()).unwrap();
+    let seq = loaded.sequence(0).unwrap();
+    let v1 = seq.tracks().next().unwrap();
+    assert!(v1.transitions().is_empty());
+    assert_eq!(
+        seq.tracks().nth(2).unwrap().transitions().len(),
+        1,
+        "the sound's crossfade still fits"
+    );
+    let [d] = loaded.dropped_transitions() else {
+        panic!("{:?}", loaded.dropped_transitions());
+    };
+    assert_eq!((d.sequence, d.track), (0, v1.id()));
+    let saved = loaded.to_json().unwrap();
+    assert!(
+        Project::from_json(&saved)
+            .unwrap()
+            .dropped_transitions()
+            .is_empty()
+    );
+    d.reason.clone()
+}
+
+/// Transitions whose clips no longer meet, or that no longer fit them, are dropped and
+/// reported (a 1.0 build edits clips without knowing about transitions). Damage no edit can
+/// cause still refuses the file.
 #[test]
 fn transitions_are_validated_on_load() {
-    let err = refused(|j| {
+    let reason = dropped(|j| {
         let to = v1(j)["clips"][0]["id"].clone();
         v1(j)["transitions"][0]["to"] = to;
     });
     assert!(
-        matches!(err, FileError::Invalid(EditError::TransitionNotAdjacent(_))),
-        "{err}"
+        matches!(reason, EditError::TransitionNotAdjacent(_)),
+        "{reason}"
     );
-    let err = refused(|j| v1(j)["transitions"][0]["from"] = json!(99_999));
+    let reason = dropped(|j| v1(j)["transitions"][0]["from"] = json!(99_999));
     assert!(
-        matches!(err, FileError::Invalid(EditError::TransitionNotAdjacent(_))),
-        "{err}"
+        matches!(reason, EditError::TransitionNotAdjacent(_)),
+        "{reason}"
     );
     // A gap between the clips.
-    let err = refused(|j| v1(j)["clips"][1]["timeline_start"] = json!([5, 1]));
+    let reason = dropped(|j| v1(j)["clips"][1]["timeline_start"] = json!([5, 1]));
     assert!(
-        matches!(err, FileError::Invalid(EditError::TransitionNotAdjacent(_))),
-        "{err}"
+        matches!(reason, EditError::TransitionNotAdjacent(_)),
+        "{reason}"
     );
     // Clips on another track.
-    let err = refused(|j| {
+    let reason = dropped(|j| {
         let sound = j["sequences"][0]["tracks"][2]["clips"][1]["id"].clone();
         v1(j)["transitions"][0]["to"] = sound;
     });
     assert!(
-        matches!(err, FileError::Invalid(EditError::TransitionNotAdjacent(_))),
-        "{err}"
+        matches!(reason, EditError::TransitionNotAdjacent(_)),
+        "{reason}"
     );
     let err = refused(|j| v1(j)["transitions"][0]["duration"] = json!([0, 1]));
     assert!(
         matches!(err, FileError::Invalid(EditError::EmptyTransition)),
         "{err}"
     );
-    let err = refused(|j| v1(j)["transitions"][0]["duration"] = json!([10, 1]));
+    let reason = dropped(|j| v1(j)["transitions"][0]["duration"] = json!([10, 1]));
     assert!(
-        matches!(
-            err,
-            FileError::Invalid(EditError::TransitionDoesNotFit { .. })
-        ),
-        "{err}"
+        matches!(reason, EditError::TransitionDoesNotFit { .. }),
+        "{reason}"
     );
     // The incoming clip starting at the first frame of its file has no handle before it.
-    let err = refused(|j| v1(j)["clips"][1]["source_in"] = json!([0, 1]));
+    let reason = dropped(|j| v1(j)["clips"][1]["source_in"] = json!([0, 1]));
     assert!(
-        matches!(
-            err,
-            FileError::Invalid(EditError::NotEnoughHandles { edge: Edge::In, .. })
-        ),
-        "{err}"
+        matches!(reason, EditError::NotEnoughHandles { edge: Edge::In, .. }),
+        "{reason}"
     );
     // Two transitions on one cut.
     let err = refused(|j| {
@@ -239,8 +265,112 @@ fn transitions_are_validated_on_load() {
     );
     let err = refused(|j| v1(j)["transitions"][0]["alignment"] = json!("sideways"));
     assert!(matches!(err, FileError::Json(_)), "{err}");
-    let err = refused(|j| v1(j)["transitions"][0]["duration"] = json!([i64::MAX, 1]));
-    assert!(matches!(err, FileError::Invalid(_)), "{err}");
+    // Far longer than any handle.
+    let reason = dropped(|j| v1(j)["transitions"][0]["duration"] = json!([i64::MAX, 1]));
+    assert!(
+        matches!(reason, EditError::NotEnoughHandles { .. }),
+        "{reason}"
+    );
+}
+
+/// A 1.1 file as a 1.0 build saves it after editing: the transitions are kept as unknown
+/// fields, but the clips they join were moved, trimmed and deleted. Loading keeps the one
+/// transition that still fits, drops and reports the others, and saving writes only what
+/// was kept.
+#[test]
+fn stale_transitions_from_an_older_build_are_dropped() {
+    let file = json!({
+        "format_version": { "major": 1, "minor": 1 },
+        "ids": { "next": 40 },
+        "media": [{ "id": 1, "path": "shots/A001.mov", "duration": [60, 1] }],
+        "sequences": [{
+            "name": "Main",
+            "frame_rate": [24, 1],
+            "audio_sample_rate": 48000,
+            "tracks": [{
+                "id": 2,
+                "kind": "video",
+                "clips": [
+                    { "id": 10, "media": 1, "timeline_start": [0, 1], "duration": [4, 1], "source_in": [10, 1] },
+                    // Moved a second later: a gap after clip 10.
+                    { "id": 11, "media": 1, "timeline_start": [5, 1], "duration": [4, 1], "source_in": [30, 1] },
+                    // In point trimmed to the first frame of the file: no handle before it.
+                    { "id": 12, "media": 1, "timeline_start": [9, 1], "duration": [4, 1], "source_in": [0, 1] },
+                    { "id": 13, "media": 1, "timeline_start": [13, 1], "duration": [4, 1], "source_in": [20, 1] },
+                    // Trimmed to half a second, shorter than its half of the dissolve.
+                    { "id": 14, "media": 1, "timeline_start": [17, 1], "duration": [1, 2], "source_in": [40, 1] }
+                ],
+                "transitions": [
+                    { "id": 20, "from": 10, "to": 11, "kind": "cross_dissolve", "duration": [1, 1], "alignment": "center" },
+                    { "id": 21, "from": 11, "to": 12, "kind": "cross_dissolve", "duration": [1, 1], "alignment": "center" },
+                    { "id": 22, "from": 12, "to": 13, "kind": "dip_to_black", "duration": [1, 1], "alignment": "center" },
+                    { "id": 23, "from": 13, "to": 14, "kind": "cross_dissolve", "duration": [2, 1], "alignment": "center" },
+                    // Its outgoing clip was deleted.
+                    { "id": 24, "from": 15, "to": 10, "kind": "dip_to_white", "duration": [1, 1], "alignment": "end_at_cut" }
+                ]
+            }]
+        }]
+    });
+    let loaded = Project::from_json(&file.to_string()).unwrap();
+    let seq = loaded.sequence(0).unwrap();
+    let track = seq.tracks().next().unwrap();
+    let kept: Vec<u64> = track.transitions().iter().map(|tr| tr.id.0).collect();
+    assert_eq!(kept, [22]);
+    let dropped: Vec<(u64, &EditError)> = loaded
+        .dropped_transitions()
+        .iter()
+        .map(|d| {
+            assert_eq!((d.sequence, d.track), (0, track.id()));
+            (d.transition.id.0, &d.reason)
+        })
+        .collect();
+    assert!(
+        matches!(
+            dropped[..],
+            [
+                (20, EditError::TransitionNotAdjacent(TransitionId(20))),
+                (
+                    21,
+                    EditError::NotEnoughHandles {
+                        clip: ClipId(12),
+                        edge: Edge::In,
+                        ..
+                    }
+                ),
+                (
+                    23,
+                    EditError::TransitionDoesNotFit {
+                        transition: TransitionId(23),
+                        clip: ClipId(14)
+                    }
+                ),
+                (24, EditError::TransitionNotAdjacent(TransitionId(24))),
+            ]
+        ),
+        "{dropped:?}"
+    );
+    assert_eq!(
+        loaded.dropped_transitions()[3].transition.kind,
+        TransitionKind::DipToWhite,
+        "reported as saved"
+    );
+    // The kept dip plays.
+    let m = seq.composite_at(secs(13));
+    let LayerContent::Transition(dip) = &m.layers[0].content else {
+        panic!("{m:?}");
+    };
+    assert_eq!(dip.transition, TransitionId(22));
+    assert_eq!(dip.weights(), (0.0, 0.0));
+
+    let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
+    let transitions = saved["sequences"][0]["tracks"][0]["transitions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(transitions.len(), 1);
+    assert_eq!(transitions[0]["id"], 22);
+    let again = Project::from_json(&saved.to_string()).unwrap();
+    assert!(again.dropped_transitions().is_empty());
+    assert_eq!(again.sequences(), loaded.sequences());
 }
 
 #[test]

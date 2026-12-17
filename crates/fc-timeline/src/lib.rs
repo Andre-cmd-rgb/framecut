@@ -35,6 +35,7 @@ pub use composite::{
 };
 pub use edit::{Created, Edge, Edit, NewClip, Placement};
 pub use error::{EditError, FileError};
+pub use file::DroppedTransition;
 pub use generator::{ClipSource, Generator, NO_MEDIA};
 pub use history::DEFAULT_UNDO_LIMIT;
 pub use levels::{Gain, Opacity};

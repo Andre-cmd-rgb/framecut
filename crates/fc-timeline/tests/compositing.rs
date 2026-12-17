@@ -139,19 +139,35 @@ fn dissolve_at_59_94() {
 #[test]
 fn dips_pass_through_a_color() {
     let black = TransitionKind::DipToBlack;
-    assert_eq!(black.weights(0.0), (1.0, 0.0));
-    assert_eq!(black.weights(0.25), (0.5, 0.0));
-    assert_eq!(black.weights(0.5), (0.0, 0.0));
-    assert_eq!(black.weights(0.75), (0.0, 0.5));
-    assert_eq!(black.weights(2.0), (0.0, 1.0), "clamped");
+    assert_eq!(black.weights(0.0, 0.5), (1.0, 0.0));
+    assert_eq!(black.weights(0.25, 0.5), (0.5, 0.0));
+    assert_eq!(black.weights(0.5, 0.5), (0.0, 0.0));
+    assert_eq!(black.weights(0.75, 0.5), (0.0, 0.5));
+    assert_eq!(black.weights(2.0, 0.5), (0.0, 1.0), "clamped");
+    // A dip turning early fades out faster and in slower.
+    assert_eq!(black.weights(0.125, 0.25), (0.5, 0.0));
+    assert_eq!(black.weights(0.25, 0.25), (0.0, 0.0));
+    assert_eq!(black.weights(0.625, 0.25), (0.0, 0.5));
+    assert_eq!(
+        black.weights(0.0, 0.0),
+        (0.0, 0.0),
+        "a dip turning at its start"
+    );
     assert_eq!(black.dip_color(), Some([0.0; 3]));
     assert_eq!(TransitionKind::DipToWhite.dip_color(), Some([1.0; 3]));
-    assert_eq!(TransitionKind::CrossDissolve.weights(0.25), (0.75, 0.25));
+    assert_eq!(
+        TransitionKind::CrossDissolve.weights(0.25, 0.1),
+        (0.75, 0.25)
+    );
     assert_eq!(TransitionKind::CrossDissolve.dip_color(), None);
     let future = TransitionKind::from_name("wipe");
     assert_eq!(future, TransitionKind::Other("wipe".into()));
     assert_eq!(future.name(), "wipe");
-    assert_eq!(future.weights(0.25), (0.75, 0.25), "unknown kinds dissolve");
+    assert_eq!(
+        future.weights(0.25, 0.5),
+        (0.75, 0.25),
+        "unknown kinds dissolve"
+    );
 
     let mut fx = Fx::new(FrameRate::FPS_24);
     let v1 = fx.v1;
@@ -591,6 +607,84 @@ fn dips_reach_their_color_on_the_middle_frame() {
         assert_eq!(parts[1].timeline.start, f(middle));
         for part in &parts {
             assert_eq!(part.envelope.gain_at(f(middle)), 0.0);
+        }
+        assert_eq!(tr.turn, Rational::new(1, 2), "on the grid, the midpoint");
+    }
+}
+
+/// A dip of an odd number of frames starting or ending at the cut has its midpoint between
+/// two frames. It turns on the frame before the midpoint, so that frame shows only the
+/// color, at 23.976 and 29.97 fps alike: progress stays exact, the first frame is the
+/// outgoing picture alone and the last one already shows the incoming picture (no flash
+/// frame), the weights fall to the color and rise from it, and the sound is silent at the
+/// same instant. A one-frame dip is a frame of the color.
+#[test]
+fn odd_dips_starting_or_ending_at_the_cut_reach_their_color() {
+    for rate in [FrameRate::new(24000, 1001), FrameRate::new(30000, 1001)] {
+        let f = |n| rate.time_of_frame(n);
+        for frames in [1, 3, 5, 25, 31] {
+            for (alignment, first) in [
+                (Alignment::StartAtCut, 96),
+                (Alignment::EndAtCut, 96 - frames),
+            ] {
+                let mut fx = Fx::new(rate);
+                let (v1, a1, shot) = (fx.v1, fx.a1, fx.shot);
+                let dip = TransitionSpec::new(TransitionKind::DipToWhite, f(frames))
+                    .with_alignment(alignment);
+                for track in [v1, a1] {
+                    let a = append_clip(&mut fx, track, NewClip::new(shot, f(240), f(96)));
+                    append_clip(&mut fx, track, NewClip::new(shot, f(720), f(96)));
+                    fx.edit(Edit::AddTransition {
+                        clip: a,
+                        transition: dip.clone(),
+                        with_linked: false,
+                    });
+                }
+                let case = format!("{frames} frames {alignment:?} at {rate:?}");
+                let middle = first + (frames - 1) / 2;
+                assert_eq!(
+                    single(&fx.seq().composite_at_frame(first - 1), 0).opacity,
+                    1.0
+                );
+                assert_eq!(
+                    single(&fx.seq().composite_at_frame(first + frames), 0).opacity,
+                    1.0
+                );
+                let mut previous = (2.0, -1.0);
+                for n in first..first + frames {
+                    let m = fx.seq().composite_at_frame(n);
+                    let tr = running(&m, 0);
+                    assert_eq!(tr.progress, Rational::new(n - first, frames), "{case} {n}");
+                    assert_eq!(tr.turn, Rational::new((frames - 1) / 2, frames), "{case}");
+                    let (out, inc) = tr.weights();
+                    if n == middle {
+                        assert_eq!((out, inc), (0.0, 0.0), "{case}: the color alone");
+                    } else if n < middle {
+                        assert!(inc == 0.0 && out > 0.0 && out < previous.0, "{case} {n}");
+                    } else {
+                        assert!(out == 0.0 && inc > previous.1 && inc < 1.0, "{case} {n}");
+                    }
+                    previous = (out, inc);
+                }
+                if frames > 1 {
+                    let first_frame = fx.seq().composite_at_frame(first);
+                    assert_eq!(running(&first_frame, 0).weights(), (1.0, 0.0), "{case}");
+                    let last = fx.seq().composite_at_frame(first + frames - 1);
+                    assert!(running(&last, 0).weights().1 > 0.0, "{case}");
+                }
+
+                // The outgoing sound ends where the picture is the color alone, the incoming
+                // sound starts there.
+                let parts = fx.seq().audio_parts(f(first - 1)..f(first + frames));
+                assert_eq!(parts.len(), 2, "{case}");
+                assert_eq!(parts[0].timeline, f(first - 1)..f(middle), "{case}");
+                assert_eq!(parts[1].timeline, f(middle)..f(first + frames), "{case}");
+                for part in &parts {
+                    assert_eq!(part.envelope.gain_at(f(middle)), 0.0, "{case}");
+                }
+                assert!(parts[0].envelope.gain_at(f(middle - 1)) > 0.0, "{case}");
+                assert!(parts[1].envelope.gain_at(f(middle + 1)) > 0.0, "{case}");
+            }
         }
     }
 }

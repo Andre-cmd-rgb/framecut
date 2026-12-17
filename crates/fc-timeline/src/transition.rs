@@ -9,7 +9,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use fc_core::{ClipId, Rational, Time};
+use fc_core::{ClipId, FrameRate, Rational, Time};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -79,22 +79,25 @@ impl TransitionKind {
 
     /// Weights of the outgoing and incoming pictures at `progress` (0..1, clamped). For a dip
     /// the rest of the weight goes to [`TransitionKind::dip_color`]: the outgoing picture fades
-    /// to the color over the first half and the incoming one up from it over the second.
-    /// Otherwise the two weights sum to 1.
+    /// to the color until `turn` (the progress where the dip shows its color alone, see
+    /// [`crate::TransitionLayer::turn`]) and the incoming one up from it after. Otherwise the
+    /// two weights sum to 1 and `turn` does not matter.
     ///
-    /// At frame times a dip shows its color alone on the frame at its midpoint, which exists
-    /// when the midpoint falls on a frame start: for a dip centered on a cut on the frame grid
-    /// (its midpoint is the cut), and for one starting or ending at the cut that lasts an even
-    /// number of frames. An odd one only gets close.
-    ///
-    /// Shared by preview and export so they blend identically.
-    pub fn weights(&self, progress: f32) -> (f32, f32) {
+    /// Shared by preview and export so they blend identically; use
+    /// [`crate::TransitionLayer::weights`], which passes the right `turn`.
+    pub fn weights(&self, progress: f32, turn: f32) -> (f32, f32) {
         let p = progress.clamp(0.0, 1.0);
-        if self.is_dip() {
-            ((1.0 - 2.0 * p).max(0.0), (2.0 * p - 1.0).max(0.0))
-        } else {
-            (1.0 - p, p)
+        if !self.is_dip() {
+            return (1.0 - p, p);
         }
+        let turn = turn.clamp(0.0, 1.0);
+        let out = if p < turn { 1.0 - p / turn } else { 0.0 };
+        let inc = if p > turn {
+            (p - turn) / (1.0 - turn)
+        } else {
+            0.0
+        };
+        (out.clamp(0.0, 1.0), inc.clamp(0.0, 1.0))
     }
 }
 
@@ -218,6 +221,30 @@ impl Transition {
     pub fn span(&self, cut: Time) -> Range<Time> {
         let (before, after) = self.around_cut();
         cut - before..cut + after
+    }
+
+    /// Where a dip on a sequence at `rate` shows only its color (and its sound is silent),
+    /// for a cut at `cut`: the frame start nearest its midpoint, the earlier one on a tie, so
+    /// some frame always shows the pure color. That is the midpoint itself when it falls on a
+    /// frame start (a dip centered on a cut on the frame grid, or an even number of frames
+    /// starting or ending at one); an odd number of frames starting or ending at the cut
+    /// turns half a frame early. A dip shorter than two frames may turn on its first frame;
+    /// longer ones never do, so their first frame is the outgoing picture alone. Without a
+    /// frame start inside the dip, the midpoint. `None` only on overflow.
+    pub(crate) fn turn_at(&self, cut: Time, rate: FrameRate) -> Option<Time> {
+        let (before, after) = self.try_around_cut().ok()?;
+        let start = math::sub(cut, before).ok()?;
+        let end = math::add(cut, after).ok()?;
+        let mid = math::add(start, math::mul(self.duration, Rational::new(1, 2)).ok()?).ok()?;
+        let rate = rate.as_rational();
+        // Nearest frame index, halves down: ceil(mid * rate - 1/2).
+        let frames = mid.seconds().checked_mul(rate).ok()?;
+        let nearest = frames.checked_sub(Rational::new(1, 2)).ok()?.ceil();
+        let frame = Rational::from_int(nearest)
+            .checked_div(rate)
+            .ok()
+            .map(Time::from_seconds);
+        Some(frame.filter(|t| start <= *t && *t < end).unwrap_or(mid))
     }
 }
 

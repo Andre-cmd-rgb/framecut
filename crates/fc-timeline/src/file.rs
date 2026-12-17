@@ -5,10 +5,31 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fc_core::TrackId;
 use serde_json::Value;
 
-use crate::FileError;
 use crate::model::{FormatVersion, Project};
+use crate::transition::Transition;
+use crate::{EditError, FileError};
+
+/// A transition that loading removed because it no longer fit its clips.
+///
+/// A Framecut that predates transitions (format 1.0) keeps them as unknown fields when it
+/// edits a newer file, and saves them back unchanged after moving, trimming or deleting the
+/// clips they join. Rather than refuse such a project, loading drops each transition whose
+/// clips no longer meet or lack the handles or length it needs, and lists it here so the app
+/// can tell the user. Saving the project leaves them out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedTransition {
+    /// Index of the sequence it was in.
+    pub sequence: usize,
+    pub track: TrackId,
+    /// The transition as saved.
+    pub transition: Transition,
+    /// Why it no longer fit: [`EditError::TransitionNotAdjacent`],
+    /// [`EditError::NotEnoughHandles`] or [`EditError::TransitionDoesNotFit`].
+    pub reason: EditError,
+}
 
 impl Project {
     /// The project as pretty-printed JSON.
@@ -19,7 +40,8 @@ impl Project {
     /// Reads a project from JSON.
     ///
     /// Refuses newer major versions, keeps unknown operations and fields, checks the timeline
-    /// invariants and makes sure new IDs never collide with saved ones.
+    /// invariants and makes sure new IDs never collide with saved ones. Transitions that no
+    /// longer fit their clips are dropped and listed in [`Project::dropped_transitions`].
     pub fn from_json(json: &str) -> Result<Project, FileError> {
         let value: Value = serde_json::from_str(json)?;
         let version: FormatVersion = value
@@ -55,6 +77,13 @@ impl Project {
         let path = path.as_ref();
         let json = fs::read_to_string(path).map_err(io("read", path))?;
         Project::from_json(&json)
+    }
+
+    /// Transitions loading removed because they no longer fit their clips (see
+    /// [`DroppedTransition`]). Empty for a project made in this session or loaded intact.
+    /// The project then differs from its file, so the app should offer to save it.
+    pub fn dropped_transitions(&self) -> &[DroppedTransition] {
+        &self.dropped
     }
 
     /// Where [`Project::save`] keeps the previous version: `<file name>.bak` next to it.

@@ -13,6 +13,7 @@ use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::file::DroppedTransition;
 use crate::generator::{ClipSource, Generator, is_no_media, no_media};
 use crate::history::History;
 use crate::levels::{Gain, Opacity};
@@ -62,6 +63,9 @@ pub struct Project {
     pub(crate) extra: Map<String, Value>,
     #[serde(skip)]
     pub(crate) history: History,
+    /// What loading removed; not saved.
+    #[serde(skip)]
+    pub(crate) dropped: Vec<DroppedTransition>,
 }
 
 impl Default for Project {
@@ -79,6 +83,7 @@ impl Project {
             sequences: Vec::new(),
             extra: Map::new(),
             history: History::default(),
+            dropped: Vec::new(),
         }
     }
 
@@ -139,7 +144,8 @@ impl Project {
     }
 
     /// Checks invariants after loading, clears link groups with a single member (as every
-    /// edit does) and makes sure new IDs never collide with saved ones.
+    /// edit does), drops transitions that no longer fit their clips (listed in
+    /// [`Project::dropped_transitions`]) and makes sure new IDs never collide with saved ones.
     pub(crate) fn validate_loaded(&mut self) -> Result<(), EditError> {
         for seq in &mut self.sequences {
             seq.normalize_links();
@@ -174,8 +180,30 @@ impl Project {
                     max = max.max(transition.id.0);
                 }
             }
+        }
+        let mut dropped = Vec::new();
+        for (index, seq) in self.sequences.iter_mut().enumerate() {
+            for track in &mut seq.tracks {
+                let stale = crate::validate::stale_transitions(track);
+                if stale.is_empty() {
+                    continue;
+                }
+                let track = Arc::make_mut(track);
+                for (id, reason) in stale {
+                    let Some(i) = track.transitions.iter().position(|tr| tr.id == id) else {
+                        continue;
+                    };
+                    dropped.push(DroppedTransition {
+                        sequence: index,
+                        track: track.id,
+                        transition: track.transitions.remove(i),
+                        reason,
+                    });
+                }
+            }
             crate::validate::check_sequence(seq, &self.media)?;
         }
+        self.dropped = dropped;
         self.ids.observe(max);
         // Leave room for at least 2^52 new IDs, so no edit can exhaust the allocator.
         let highest = max.max(self.ids.next_id() - 1);

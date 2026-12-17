@@ -72,13 +72,14 @@ impl Rng {
     }
 }
 
-const EVERY_EDIT: [&str; 23] = [
+const EVERY_EDIT: [&str; 24] = [
     "Edits",
     "Append",
     "Insert",
     "Overwrite",
     "Split",
     "Trim",
+    "Roll",
     "Delete",
     "Ripple delete",
     "Move",
@@ -195,12 +196,24 @@ fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
             with_linked,
         },
         6 => {
-            let edge = if rng.chance(50) { Edge::In } else { Edge::Out };
-            Edit::Trim {
-                clip,
-                edge,
-                delta: rng.delta(),
-                with_linked,
+            let edge = match rng.below(3) {
+                0 => Some(Edge::In),
+                1 => Some(Edge::Out),
+                _ => None,
+            };
+            let delta = rng.delta();
+            match edge {
+                Some(edge) => Edit::Trim {
+                    clip,
+                    edge,
+                    delta,
+                    with_linked,
+                },
+                None => Edit::Roll {
+                    clip,
+                    delta,
+                    with_linked,
+                },
             }
         }
         7 => Edit::Delete {
