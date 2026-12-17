@@ -1,0 +1,84 @@
+//! Error types.
+
+use std::path::PathBuf;
+
+use fc_core::{ClipId, MediaId, Rational, Time, TrackId};
+
+use crate::{FormatVersion, TrackKind};
+
+/// Why an edit was refused. A refused edit leaves the project unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EditError {
+    #[error("sequence {0} does not exist")]
+    NoSuchSequence(usize),
+    #[error("{0} does not exist")]
+    NoSuchTrack(TrackId),
+    #[error("{0} does not exist")]
+    NoSuchClip(ClipId),
+    #[error("{0} is not in the project")]
+    NoSuchMedia(MediaId),
+    #[error("the edit names no tracks or clips")]
+    NoTarget,
+    #[error("{0} is named more than once")]
+    DuplicateTrack(TrackId),
+    #[error("{0} is locked")]
+    TrackLocked(TrackId),
+    #[error("{track} is not a {expected} track")]
+    WrongTrackKind { track: TrackId, expected: TrackKind },
+    #[error("{first} and {second} would overlap on {track}")]
+    Overlap {
+        track: TrackId,
+        first: ClipId,
+        second: ClipId,
+    },
+    #[error("a clip must last longer than zero")]
+    EmptyClip,
+    #[error("speed must be positive, got {0}")]
+    InvalidSpeed(Rational),
+    #[error("{0} is before the start of the timeline")]
+    NegativeTime(Time),
+    #[error("source range {start}..{end} is outside {media}")]
+    OutsideMedia {
+        media: MediaId,
+        start: Time,
+        end: Time,
+    },
+    #[error("{at} is not inside {clip}")]
+    NotInsideClip { clip: ClipId, at: Time },
+    #[error("linking needs at least two clips")]
+    LinkNeedsTwo,
+    #[error("operation {id} appears more than once on {clip}")]
+    DuplicateOperation { clip: ClipId, id: u64 },
+    #[error("{0} is used more than once")]
+    DuplicateId(String),
+    #[error("time arithmetic overflowed")]
+    Overflow,
+}
+
+/// Why a project could not be saved or loaded.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FileError {
+    #[error("cannot {action} {}: {source}", .path.display())]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("project file is not valid: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("project file has no readable format_version")]
+    MissingVersion,
+    #[error(
+        "project format {found} is newer than this Framecut supports ({supported}); update Framecut to open it"
+    )]
+    NewerVersion {
+        found: FormatVersion,
+        supported: FormatVersion,
+    },
+    #[error("project format {0} is not supported")]
+    UnsupportedVersion(FormatVersion),
+    #[error("project is inconsistent: {0}")]
+    Invalid(#[source] EditError),
+}

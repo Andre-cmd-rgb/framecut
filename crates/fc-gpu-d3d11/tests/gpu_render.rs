@@ -1,0 +1,162 @@
+//! GPU rendering against the CPU mirror, on the real test clips. Needs a Direct3D 11 GPU and
+//! `media/`; skips otherwise.
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use fc_color::{BitDepth, CubeLut, ProfileRegistry, Range, YuvMatrix};
+use fc_ffmpeg::FfmpegProvider;
+use fc_gpu_d3d11::{AdapterPreference, D3d11Device, RenderLook, Renderer};
+use fc_media::{DecodePreferences, FrameData, GpuDevice, HardwarePreference, MediaProvider, VideoFrame};
+use fc_render::{
+    ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding, PlaneSetup, UvTransform, build_params, cpu,
+};
+
+fn media(rel: &str) -> Option<PathBuf> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../media").join(rel);
+    if p.exists() {
+        Some(p)
+    } else {
+        eprintln!("skipping: {} missing", p.display());
+        None
+    }
+}
+
+fn device() -> Option<Arc<D3d11Device>> {
+    match D3d11Device::new(AdapterPreference::MinimumPower) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("skipping: no Direct3D 11 device ({e})");
+            None
+        }
+    }
+}
+
+fn apple_log() -> ColorSetup {
+    let profile = ProfileRegistry::with_builtins().get("apple-log").unwrap().clone();
+    ColorSetup::from_profile(&profile, Some(YuvMatrix::Bt2020Ncl), Some(Range::Limited), BitDepth::TEN)
+}
+
+fn first_frame(path: &Path, prefs: &DecodePreferences, skip: usize) -> VideoFrame {
+    let mut s = FfmpegProvider::new().open_video(path, 0, prefs).unwrap();
+    let mut f = s.next_frame().unwrap().unwrap();
+    for _ in 0..skip {
+        f = s.next_frame().unwrap().unwrap();
+    }
+    f
+}
+
+fn read_u16(plane: &[u8], stride: usize, x: usize, y: usize) -> f32 {
+    let i = y * stride + x * 2;
+    u16::from_le_bytes([plane[i], plane[i + 1]]) as f32
+}
+
+/// Compares a GPU render of `gpu_frame` at its native size with the CPU mirror evaluated on
+/// the software-decoded `cpu_frame` (same bitstream, so identical code values).
+fn compare(gpu: &fc_gpu_d3d11::RgbaImage, cpu_frame: &VideoFrame, look: &RenderLook, lut: Option<&fc_color::Lut3d>) -> (f32, f32) {
+    let FrameData::Cpu(planes) = &cpu_frame.data else { panic!("cpu frame") };
+    let setup = PlaneSetup::for_layout(&cpu_frame.layout).unwrap();
+    let params = build_params(
+        &setup,
+        &look.color,
+        &look.grade,
+        look.output,
+        UvTransform::new(0, (1.0, 1.0)),
+        (cpu_frame.width / 2, cpu_frame.height / setup.chroma_div.1),
+        None,
+    )
+    .unwrap();
+    let mut errors = Vec::new();
+    for gy in 0..32 {
+        for gx in 0..32 {
+            let x = (gx * 2 + 1) * gpu.width as usize / 64 & !1;
+            let y = (gy * 2 + 1) * gpu.height as usize / 64 & !1;
+            let luma = read_u16(planes.plane(0), planes.stride(0), x, y);
+            let cy = y / setup.chroma_div.1 as usize;
+            let cb = read_u16(planes.plane(1), planes.stride(1), x / 2, cy);
+            let cr = read_u16(planes.plane(2), planes.stride(2), x / 2, cy);
+            let expected = cpu::shade(&params, [luma, cb, cr], lut);
+            let px = &gpu.pixels[(y * gpu.width as usize + x) * 4..][..3];
+            for c in 0..3 {
+                errors.push((px[c] as f32 / 255.0 - expected[c].clamp(0.0, 1.0)).abs() * 255.0);
+            }
+        }
+    }
+    errors.sort_by(f32::total_cmp);
+    (errors[errors.len() / 2], errors[errors.len() * 99 / 100])
+}
+
+#[test]
+fn hardware_frames_render_zero_copy_and_match_cpu() {
+    let (Some(dev), Some(proxy)) = (device(), media("iphone/Proxy/A001_06150832_C075.mov")) else { return };
+    eprintln!("adapter: {}", dev.adapter_name());
+    let gpu_prefs = DecodePreferences {
+        hardware: HardwarePreference::Require,
+        device: Some(dev.clone() as Arc<dyn GpuDevice>),
+        ..Default::default()
+    };
+    let sw_prefs = DecodePreferences { hardware: HardwarePreference::Avoid, max_threads: 4, keep_on_gpu: false, ..Default::default() };
+    let hw = first_frame(&proxy, &gpu_prefs, 30);
+    let sw = first_frame(&proxy, &sw_prefs, 30);
+    assert!(hw.is_gpu(), "expected a GPU frame");
+    assert_eq!(hw.pts, sw.pts);
+
+    let mut renderer = Renderer::new(dev).unwrap();
+    let look = RenderLook { color: apple_log(), grade: GradeSettings::default(), rotation: 0, pixel_aspect: (1, 1), output: OutputEncoding::Rec709 };
+    let image = renderer.render_to_image(&hw, &look, hw.visible.width, hw.visible.height).unwrap();
+    let (median, p99) = compare(&image, &sw, &look, None);
+    eprintln!("neutral: median error {median:.2}/255, p99 {p99:.2}/255");
+    assert!(median <= 1.0 && p99 <= 4.0, "median {median} p99 {p99}");
+
+    // Timing: draw + present-free readback is not representative; time the draws only.
+    let t = Instant::now();
+    for _ in 0..50 {
+        renderer.render_to_image(&hw, &look, 960, 540).unwrap();
+    }
+    eprintln!("render+readback 960x540: {:.2} ms each", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+}
+
+#[test]
+fn creative_log_lut_matches_cpu() {
+    let (Some(dev), Some(proxy), Some(lut_path)) =
+        (device(), media("iphone/Proxy/A001_06150832_C075.mov"), media("luts/Cinema Teal.cube"))
+    else {
+        return;
+    };
+    let CubeLut::ThreeD(lut) = CubeLut::load(&lut_path).unwrap() else { panic!("3D LUT") };
+    let lut = Arc::new(lut);
+    let sw_prefs = DecodePreferences { hardware: HardwarePreference::Avoid, max_threads: 4, keep_on_gpu: false, ..Default::default() };
+    let sw = first_frame(&proxy, &sw_prefs, 10);
+    let mut renderer = Renderer::new(dev).unwrap();
+    let grade = GradeSettings {
+        exposure_stops: 0.3,
+        lut: Some(LutSetup { lut: lut.clone(), strength: 1.0, input: LutInput::SourceLog }),
+        ..Default::default()
+    };
+    let look = RenderLook { color: apple_log(), grade, rotation: 0, pixel_aspect: (1, 1), output: OutputEncoding::Rec709 };
+    // The software frame goes through the CPU upload path.
+    let image = renderer.render_to_image(&sw, &look, sw.visible.width, sw.visible.height).unwrap();
+    let (median, p99) = compare(&image, &sw, &look, Some(&lut));
+    eprintln!("Cinema Teal: median error {median:.2}/255, p99 {p99:.2}/255");
+    assert!(median <= 1.0 && p99 <= 5.0, "median {median} p99 {p99}");
+}
+
+#[test]
+fn software_422_original_renders() {
+    let (Some(dev), Some(orig)) = (device(), media("iphone/A001_06150834_C076.mov")) else { return };
+    let sw_prefs = DecodePreferences { hardware: HardwarePreference::Avoid, max_threads: 8, keep_on_gpu: false, ..Default::default() };
+    let frame = first_frame(&orig, &sw_prefs, 0);
+    assert_eq!(frame.layout.format, "yuv422p10le");
+    let mut renderer = Renderer::new(dev).unwrap();
+    // Portrait clip: rotation 90 gives a tall picture letterboxed into a wide target.
+    let look = RenderLook { color: apple_log(), grade: GradeSettings::default(), rotation: 90, pixel_aspect: (1, 1), output: OutputEncoding::Rec709 };
+    let t = Instant::now();
+    let image = renderer.render_to_image(&frame, &look, 1600, 900).unwrap();
+    eprintln!("4K 4:2:2 upload + render: {:?}", t.elapsed());
+    // Left and right margins stay background; the middle has picture.
+    let at = |x: u32, y: u32| &image.pixels[((y * image.width + x) * 4) as usize..][..3];
+    assert_eq!(at(10, 450), &[0, 0, 0]);
+    assert!(at(800, 450).iter().any(|&v| v > 10));
+}

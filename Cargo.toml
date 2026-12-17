@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+# Project license is an open decision (see PLAN.md). Keep it unset until chosen.
+
+[workspace.dependencies]
+# Framecut crates
+fc-core = { path = "crates/fc-core" }
+fc-timeline = { path = "crates/fc-timeline" }
+fc-media = { path = "crates/fc-media" }
+fc-power = { path = "crates/fc-power" }
+fc-color = { path = "crates/fc-color" }
+fc-ffmpeg = { path = "crates/fc-ffmpeg" }
+fc-platform = { path = "crates/fc-platform" }
+fc-render = { path = "crates/fc-render" }
+fc-gpu-d3d11 = { path = "crates/fc-gpu-d3d11" }
+fc-audio = { path = "crates/fc-audio" }
+fc-catalog = { path = "crates/fc-catalog" }
+fc-playback = { path = "crates/fc-playback" }
+
+# Third-party. Keep this list short; every addition must build on Windows, macOS and Linux
+# unless it is used only inside a platform adapter.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+windows-sys = "0.101.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+debug = "line-tables-only"

@@ -1,0 +1,15 @@
+[package]
+name = "fc-color"
+description = "CPU reference color math for Framecut: YUV, primaries, transfer curves, input profiles and .cube LUTs. No GPU, codec or platform code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "fc-export"
+description = "Export: presets, original-quality render jobs of a timeline snapshot, encoding through the provider registry, validation and atomic publishing. Platform-independent except the optional Direct3D 11 renderer glue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fc-core.workspace = true
+fc-media.workspace = true
+fc-playback.workspace = true
+fc-power.workspace = true
+fc-render.workspace = true
+fc-timeline.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fc-gpu-d3d11.workspace = true
+
+[dev-dependencies]
+fc-color.workspace = true
+fc-ffmpeg.workspace = true
+
+[lints]
+workspace = true

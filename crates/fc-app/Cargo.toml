@@ -1,0 +1,49 @@
+[package]
+name = "fc-app"
+description = "Framecut desktop app: GPUI panels, input, command palette, window presentation and startup wiring."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "framecut"
+path = "src/main.rs"
+
+[dependencies]
+fc-core.workspace = true
+fc-timeline.workspace = true
+fc-power.workspace = true
+fc-platform.workspace = true
+fc-media.workspace = true
+fc-color.workspace = true
+fc-render.workspace = true
+fc-playback.workspace = true
+fc-catalog.workspace = true
+# The media provider registered at startup. It names no OS; FFmpeg picks the hardware path.
+fc-ffmpeg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Zed's UI framework and the crate that picks its backend for the current OS.
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+# Already in GPUI's tree; named here for the window handle we pass to the video surface,
+# channels from engine threads, and building thumbnails as GPUI images.
+raw-window-handle = "=0.6.2"
+futures = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
+image = { version = "=0.25.10", default-features = false }
+# The user's config directory on every platform.
+dirs = "=6.0.0"
+
+# The Windows presentation adapter, chosen in `src/platform.rs`.
+[target.'cfg(windows)'.dependencies]
+fc-gpu-d3d11.workspace = true
+
+[build-dependencies]
+# Embeds the window and taskbar icon into the Windows executable. Does nothing elsewhere.
+embed-resource = "=3.0.12"
+
+[lints]
+workspace = true

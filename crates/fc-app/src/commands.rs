@@ -1,0 +1,277 @@
+//! Every user action: its GPUI action, label, default keys and handler.
+//!
+//! One table drives the key bindings, the command palette and button tooltips, so a shortcut
+//! shown anywhere is always the one that works. Editing keys are bound in the `Editor` context,
+//! which the command palette is not part of, so typing in the palette never edits.
+
+use std::rc::Rc;
+
+use gpui::{
+    Action, App, Context, Div, InteractiveElement, KeyBinding, KeyBindingContextPredicate,
+    Stateful, Window, actions,
+};
+
+use crate::workspace::Workspace;
+
+pub type Run = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
+/// A user action.
+pub struct Command {
+    pub label: &'static str,
+    /// GPUI keystrokes; the first is shown in the palette and tooltips. `secondary` is Ctrl,
+    /// or Cmd on macOS.
+    pub keys: &'static [&'static str],
+    pub context: &'static str,
+    pub action: fn() -> Box<dyn Action>,
+    pub run: Run,
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Command({})", self.label)
+    }
+}
+
+const WORKSPACE: &str = "Workspace";
+const EDITOR: &str = "Editor";
+
+macro_rules! commands {
+    ($( $action:ident, $label:literal, [$($key:literal),*], $ctx:expr, $run:path; )*) => {
+        actions!(framecut, [$($action),*]);
+
+        /// All commands, in palette order.
+        pub static COMMANDS: &[Command] = &[$(
+            Command {
+                label: $label,
+                keys: &[$($key),*],
+                context: $ctx,
+                action: || Box::new($action),
+                run: $run,
+            },
+        )*];
+
+        /// Handlers for every action, attached to the workspace root.
+        pub fn on_actions(div: Stateful<Div>, cx: &mut Context<Workspace>) -> Stateful<Div> {
+            div $(.on_action(cx.listener(|this, _: &$action, window, cx| $run(this, window, cx))))*
+        }
+
+        /// The command for an action type, for tooltips.
+        pub fn command_for<A: Action>() -> Option<&'static Command> {
+            let name = <A as Action>::name_for_type();
+            COMMANDS.iter().find(|c| (c.action)().name() == name)
+        }
+    };
+}
+
+commands! {
+    TogglePalette, "Show all commands", ["secondary-shift-p"], WORKSPACE, Workspace::toggle_palette;
+    ShowMediaPage, "Go to Media page", ["shift-2"], EDITOR, Workspace::show_media_page;
+    ShowEditPage, "Go to Edit page", ["shift-4"], EDITOR, Workspace::show_edit_page;
+    ShowColorPage, "Go to Color page", ["shift-6"], EDITOR, Workspace::show_color_page;
+    ShowDeliverPage, "Go to Deliver page", ["shift-8"], EDITOR, Workspace::show_deliver_page;
+    PlayPause, "Play / pause", ["space"], EDITOR, Workspace::play_pause;
+    ShuttleReverse, "Shuttle backwards (J)", ["j"], EDITOR, Workspace::shuttle_reverse;
+    ShuttleStop, "Stop (K)", ["k"], EDITOR, Workspace::shuttle_stop;
+    ShuttleForward, "Shuttle forwards (L)", ["l"], EDITOR, Workspace::shuttle_forward;
+    StepBack, "Step one frame back", ["left"], EDITOR, Workspace::step_back;
+    StepForward, "Step one frame forward", ["right"], EDITOR, Workspace::step_forward;
+    StepBackSecond, "Step one second back", ["shift-left"], EDITOR, Workspace::step_back_second;
+    StepForwardSecond, "Step one second forward", ["shift-right"], EDITOR, Workspace::step_forward_second;
+    PreviousEdit, "Go to previous edit", ["up"], EDITOR, Workspace::previous_edit;
+    NextEdit, "Go to next edit", ["down"], EDITOR, Workspace::next_edit;
+    GoToStart, "Go to start", ["home"], EDITOR, Workspace::go_to_start;
+    GoToEnd, "Go to end", ["end"], EDITOR, Workspace::go_to_end;
+    MarkIn, "Mark in", ["i"], EDITOR, Workspace::mark_in;
+    MarkOut, "Mark out", ["o"], EDITOR, Workspace::mark_out;
+    ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
+    AppendToTimeline, "Append to timeline", ["e"], EDITOR, Workspace::append_to_timeline;
+    SplitAtPlayhead, "Split at playhead", ["s"], EDITOR, Workspace::split_at_playhead;
+    DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
+    RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
+    Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;
+    Redo, "Redo", ["secondary-shift-z", "secondary-y"], EDITOR, Workspace::redo;
+    SelectAll, "Select all clips", ["secondary-a"], EDITOR, Workspace::select_all;
+    Deselect, "Deselect", ["escape"], EDITOR, Workspace::deselect;
+    ZoomIn, "Zoom in", ["=", "secondary-="], EDITOR, Workspace::zoom_in;
+    ZoomOut, "Zoom out", ["-", "secondary--"], EDITOR, Workspace::zoom_out;
+    ZoomToFit, "Zoom to fit", ["shift-z"], EDITOR, Workspace::zoom_to_fit;
+    ToggleSnapping, "Toggle snapping", ["n"], EDITOR, Workspace::toggle_snapping;
+    ToggleLinkedSelection, "Toggle linked selection", ["secondary-shift-l"], EDITOR, Workspace::toggle_linked_selection;
+    ToggleMediaBrowser, "Toggle media browser", ["secondary-b"], EDITOR, Workspace::toggle_media_browser;
+    ToggleInspector, "Toggle inspector", ["secondary-alt-b"], EDITOR, Workspace::toggle_inspector;
+    ToggleViewerSource, "Viewer: switch source / timeline", ["q"], EDITOR, Workspace::toggle_viewer_source;
+    TogglePreviewQuality, "Toggle preview quality (proxy / original)", [], EDITOR, Workspace::toggle_preview_quality;
+    ToggleGradeBypass, "Color: compare with ungraded (before / after)", ["shift-d"], EDITOR, Workspace::toggle_grade_bypass;
+    ChooseLut, "Color: choose LUT…", [], EDITOR, Workspace::choose_lut;
+    ResetGrade, "Color: reset grade", [], EDITOR, Workspace::reset_grade;
+    ImportFolder, "Import media folder", ["secondary-i"], EDITOR, Workspace::import_folder;
+    OpenProject, "Open project…", ["secondary-o"], WORKSPACE, Workspace::open_project;
+    SaveProject, "Save project", ["secondary-s"], WORKSPACE, Workspace::save_project;
+    SaveProjectAs, "Save project as…", ["secondary-shift-s"], WORKSPACE, Workspace::save_project_as;
+    LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
+    Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;
+}
+
+/// Key bindings for every command, with `secondary` resolved for the host OS.
+pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    for cmd in COMMANDS {
+        let predicate =
+            Rc::new(KeyBindingContextPredicate::parse(cmd.context).expect("valid key context"));
+        for key in cmd.keys {
+            match KeyBinding::load(
+                key,
+                (cmd.action)(),
+                Some(Rc::clone(&predicate)),
+                false,
+                None,
+                cx,
+            ) {
+                Ok(b) => bindings.push(b),
+                Err(e) => eprintln!("framecut: cannot bind {key:?} to {}: {e}", cmd.label),
+            }
+        }
+    }
+    bindings
+}
+
+/// Shortcut text for display: `Ctrl+Shift+P`, or `⌘⇧P` on macOS.
+pub fn display_keys(keys: &str, mac: bool) -> String {
+    keys.split_whitespace()
+        .map(|k| display_keystroke(k, mac))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn display_keystroke(stroke: &str, mac: bool) -> String {
+    let (mods, key) = if stroke == "-" {
+        ("", "-")
+    } else if let Some(m) = stroke.strip_suffix("--") {
+        (m, "-")
+    } else {
+        stroke.rsplit_once('-').unwrap_or(("", stroke))
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for m in mods.split('-').filter(|m| !m.is_empty()) {
+        let label = match (m, mac) {
+            ("secondary" | "cmd", true) => "⌘",
+            ("secondary" | "ctrl", false) => "Ctrl",
+            ("ctrl", true) => "⌃",
+            ("cmd", false) => "Win",
+            ("shift", true) => "⇧",
+            ("shift", false) => "Shift",
+            ("alt", true) => "⌥",
+            ("alt", false) => "Alt",
+            (other, _) => other,
+        };
+        parts.push(label.to_string());
+    }
+    let key = match key {
+        "space" => "Space".to_string(),
+        "left" => "←".to_string(),
+        "right" => "→".to_string(),
+        "up" => "↑".to_string(),
+        "down" => "↓".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "delete" => "Del".to_string(),
+        "backspace" => if mac { "⌫" } else { "Backspace" }.to_string(),
+        "escape" => "Esc".to_string(),
+        "enter" => "Enter".to_string(),
+        k if k.chars().count() == 1 => k.to_uppercase(),
+        k => {
+            let mut c = k.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
+    };
+    parts.push(key);
+    if mac { parts.concat() } else { parts.join("+") }
+}
+
+/// The first shortcut of `cmd` for display, if it has one.
+pub fn shortcut(cmd: &Command, mac: bool) -> Option<String> {
+    cmd.keys.first().map(|k| display_keys(k, mac))
+}
+
+/// Case-insensitive fuzzy match: every query character appears in order. Lower is better;
+/// `None` is no match. Word starts and consecutive runs score better.
+pub fn fuzzy_score(label: &str, query: &str) -> Option<u32> {
+    let query: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let label: Vec<char> = label.chars().flat_map(char::to_lowercase).collect();
+    let mut score = 0u32;
+    let mut qi = 0;
+    let mut last: Option<usize> = None;
+    for (i, &c) in label.iter().enumerate() {
+        if qi < query.len() && c == query[qi] {
+            let word_start = i == 0 || !label[i - 1].is_alphanumeric();
+            score += match last {
+                Some(l) if l + 1 == i => 0,
+                _ if word_start => 1,
+                _ => 3,
+            };
+            last = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == query.len()).then_some(score + label.len() as u32 / 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keystroke_display() {
+        assert_eq!(display_keys("secondary-shift-p", false), "Ctrl+Shift+P");
+        assert_eq!(display_keys("secondary-shift-p", true), "⌘⇧P");
+        assert_eq!(display_keys("shift-delete", false), "Shift+Del");
+        assert_eq!(display_keys("space", false), "Space");
+        assert_eq!(display_keys("-", false), "-");
+        assert_eq!(display_keys("secondary--", false), "Ctrl+-");
+        assert_eq!(display_keys("=", false), "=");
+        assert_eq!(display_keys("left", false), "←");
+        assert_eq!(display_keys("alt-x", true), "⌥X");
+        assert_eq!(display_keys("shift-2", false), "Shift+2");
+    }
+
+    #[test]
+    fn commands_are_unique_and_labelled() {
+        for (i, c) in COMMANDS.iter().enumerate() {
+            assert!(!c.label.is_empty());
+            for other in &COMMANDS[..i] {
+                assert_ne!(c.label, other.label);
+                assert_ne!((c.action)().name(), (other.action)().name());
+                for k in c.keys {
+                    assert!(
+                        !other.keys.contains(k) || other.context != c.context,
+                        "{k} is bound twice"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            command_for::<SplitAtPlayhead>().map(|c| c.label),
+            Some("Split at playhead")
+        );
+    }
+
+    #[test]
+    fn fuzzy() {
+        assert!(fuzzy_score("Split at playhead", "split").is_some());
+        assert!(fuzzy_score("Split at playhead", "sap").is_some());
+        assert!(fuzzy_score("Split at playhead", "xyz").is_none());
+        let a = fuzzy_score("Toggle snapping", "sn").unwrap();
+        let b = fuzzy_score("Show all commands", "sn").unwrap();
+        assert!(a < b, "{a} {b}");
+        assert_eq!(fuzzy_score("Anything", ""), Some(0));
+    }
+}

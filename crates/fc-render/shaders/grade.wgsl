@@ -1,0 +1,213 @@
+// Framecut's viewer and export shader: Y'CbCr planes to a graded display signal.
+//
+// Written once in WGSL and translated per platform (HLSL for Direct3D 11 today; MSL and
+// SPIR-V later). Every step mirrors a function in fc-color, and fc-render's `cpu` module
+// mirrors this file line by line so tests can compare both against the reference.
+//
+// Order: codes -> Y'PbPr -> R'G'B' -> input curve -> working space (with exposure and white
+// balance folded into the matrix) -> contrast -> saturation -> output (neutral Rec.709, or a
+// creative LUT fed with display or re-encoded log signal) -> dither.
+
+struct Params {
+    fmt: vec4<f32>,        // code scale Y, code scale C, plane count, dither amplitude
+    levels: vec4<f32>,     // luma zero, luma span, chroma zero, chroma span
+    yuv0: vec4<f32>,       // Y'PbPr -> R'G'B' rows
+    yuv1: vec4<f32>,
+    yuv2: vec4<f32>,
+    in_tf: vec4<f32>,      // input curve kind and parameters
+    in_tf2: vec4<f32>,
+    in0: vec4<f32>,        // source linear -> graded working rows
+    in1: vec4<f32>,
+    in2: vec4<f32>,
+    look: vec4<f32>,       // contrast, pivot, saturation, LUT strength
+    out0: vec4<f32>,       // working -> output primaries rows
+    out1: vec4<f32>,
+    out2: vec4<f32>,
+    output: vec4<f32>,     // output curve kind, LUT mode, LUT size, unused
+    log0: vec4<f32>,       // working -> LUT log space rows
+    log1: vec4<f32>,
+    log2: vec4<f32>,
+    log_tf: vec4<f32>,     // LUT log curve kind and parameters
+    log_tf2: vec4<f32>,
+    uv0: vec4<f32>,        // output uv -> source uv: a, b, tx, chroma offset x
+    uv1: vec4<f32>,        //                         c, d, ty, chroma offset y
+    lut_domain: vec4<f32>, // LUT input min, max
+};
+
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var plane_y: texture_2d_array<f32>;
+@group(0) @binding(2) var plane_u: texture_2d_array<f32>;
+@group(0) @binding(3) var plane_v: texture_2d_array<f32>;
+@group(0) @binding(4) var lut: texture_3d<f32>;
+@group(0) @binding(5) var samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    // One triangle covering the viewport; q is the output uv with a top-left origin.
+    let q = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    var o: VsOut;
+    o.pos = vec4<f32>(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(
+        p.uv0.x * q.x + p.uv0.y * q.y + p.uv0.z,
+        p.uv1.x * q.x + p.uv1.y * q.y + p.uv1.z,
+    );
+    return o;
+}
+
+// Curve kinds: 0 linear, 1 Rec.709 OETF, 2 sRGB, 3 BT.1886, 4 Apple Log, 5 log with linear toe.
+// Parameter packing (k, k2) per kind:
+//   3: k = (3, a, b, gamma)
+//   4: k = (4, r0, c, beta), k2 = (gamma, delta, encoded break, rt)
+//   5: k = (5, a, b, c),     k2 = (d, e, f, encoded break)
+fn tf_decode(v: f32, k: vec4<f32>, k2: vec4<f32>) -> f32 {
+    let kind = k.x;
+    if (kind < 0.5) {
+        return v;
+    }
+    if (kind < 1.5) {
+        if (v < 0.081) {
+            return v / 4.5;
+        }
+        return pow((v + 0.099) / 1.099, 1.0 / 0.45);
+    }
+    if (kind < 2.5) {
+        if (v <= 0.040449936) {
+            return v / 12.92;
+        }
+        return pow((v + 0.055) / 1.055, 2.4);
+    }
+    if (kind < 3.5) {
+        return k.y * pow(max(v + k.z, 0.0), k.w);
+    }
+    if (kind < 4.5) {
+        if (v >= k2.z) {
+            return exp2((v - k2.y) / k2.x) - k.w;
+        }
+        if (v >= 0.0) {
+            return sqrt(v / k.z) + k.y;
+        }
+        return k.y;
+    }
+    if (v > k2.w) {
+        return (pow(10.0, (v - k2.x) / k.w) - k.z) / k.y;
+    }
+    return (v - k2.z) / k2.y;
+}
+
+fn tf_encode(l: f32, k: vec4<f32>, k2: vec4<f32>) -> f32 {
+    let kind = k.x;
+    if (kind < 0.5) {
+        return l;
+    }
+    if (kind < 1.5) {
+        if (l < 0.018) {
+            return 4.5 * l;
+        }
+        return 1.099 * pow(l, 0.45) - 0.099;
+    }
+    if (kind < 2.5) {
+        if (l <= 0.0031308) {
+            return 12.92 * l;
+        }
+        return 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+    }
+    if (kind < 3.5) {
+        return pow(max(l, 0.0) / k.y, 1.0 / k.w) - k.z;
+    }
+    if (kind < 4.5) {
+        if (l >= k2.w) {
+            return k2.x * log2(l + k.w) + k2.y;
+        }
+        if (l >= k.y) {
+            return k.z * (l - k.y) * (l - k.y);
+        }
+        return 0.0;
+    }
+    let cut = (k2.w - k2.z) / k2.y;
+    if (l > cut) {
+        return k.w * log(k.y * l + k.z) / log(10.0) + k2.x;
+    }
+    return k2.y * l + k2.z;
+}
+
+fn tf_decode3(v: vec3<f32>, k: vec4<f32>, k2: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(tf_decode(v.x, k, k2), tf_decode(v.y, k, k2), tf_decode(v.z, k, k2));
+}
+
+fn tf_encode3(l: vec3<f32>, k: vec4<f32>, k2: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(tf_encode(l.x, k, k2), tf_encode(l.y, k, k2), tf_encode(l.z, k, k2));
+}
+
+fn mul3(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
+}
+
+fn lut_sample(v: vec3<f32>) -> vec3<f32> {
+    let n = p.output.z;
+    let t = clamp((v - vec3<f32>(p.lut_domain.x)) / (p.lut_domain.y - p.lut_domain.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    let coord = (t * (n - 1.0) + vec3<f32>(0.5)) / n;
+    return textureSampleLevel(lut, samp, coord, 0.0).rgb;
+}
+
+fn hash(pos: vec2<f32>) -> f32 {
+    return fract(sin(dot(pos, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+}
+
+@fragment
+fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
+    // 1. Code values.
+    let y = textureSample(plane_y, samp, v.uv, 0).r * p.fmt.x;
+    let cuv = v.uv + vec2<f32>(p.uv0.w, p.uv1.w);
+    var cb: f32;
+    var cr: f32;
+    if (p.fmt.z < 2.5) {
+        let c = textureSample(plane_u, samp, cuv, 0).rg * p.fmt.y;
+        cb = c.x;
+        cr = c.y;
+    } else {
+        cb = textureSample(plane_u, samp, cuv, 0).r * p.fmt.y;
+        cr = textureSample(plane_v, samp, cuv, 0).r * p.fmt.y;
+    }
+
+    // 2. Y'PbPr and R'G'B'.
+    let ypbpr = vec3<f32>(
+        (y - p.levels.x) / p.levels.y,
+        (cb - p.levels.z) / p.levels.w,
+        (cr - p.levels.z) / p.levels.w,
+    );
+    let rgb = mul3(p.yuv0, p.yuv1, p.yuv2, ypbpr);
+
+    // 3. Input curve, then working space with exposure and white balance.
+    let lin = tf_decode3(rgb, p.in_tf, p.in_tf2);
+    var w = mul3(p.in0, p.in1, p.in2, lin);
+
+    // 4. Contrast around the pivot, then saturation around Rec.2020 luma.
+    if (p.look.x != 1.0) {
+        w = sign(w) * p.look.y * pow(abs(w) / p.look.y, vec3<f32>(p.look.x));
+    }
+    if (p.look.z != 1.0) {
+        let luma = dot(w, vec3<f32>(0.2627, 0.6780, 0.0593));
+        w = vec3<f32>(luma) + (w - vec3<f32>(luma)) * p.look.z;
+    }
+
+    // 5. Output.
+    let display = clamp(mul3(p.out0, p.out1, p.out2, w), vec3<f32>(0.0), vec3<f32>(1.0));
+    var out = tf_encode3(display, vec4<f32>(p.output.x, 0.0, 0.0, 0.0), vec4<f32>(0.0));
+    if (p.output.y > 0.5) {
+        var lut_in = out;
+        if (p.output.y > 1.5) {
+            lut_in = tf_encode3(mul3(p.log0, p.log1, p.log2, w), p.log_tf, p.log_tf2);
+        }
+        out = mix(out, lut_sample(lut_in), p.look.w);
+    }
+
+    // 6. Dither before quantization to the swap chain.
+    let noise = hash(v.pos.xy) + hash(v.pos.yx + vec2<f32>(0.37, 0.71)) - 1.0;
+    out = out + vec3<f32>(noise * p.fmt.w);
+    return vec4<f32>(out, 1.0);
+}

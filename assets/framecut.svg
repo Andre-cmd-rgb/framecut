@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Framecut</title>
+  <desc>A silver filmstrip with a diagonal cut between amber and vermilion frames on a charcoal tile.</desc>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#323338"/>
+      <stop offset="1" stop-color="#161619"/>
+    </linearGradient>
+    <linearGradient id="film" x2="0" y2="1">
+      <stop stop-color="#f6f6f8"/>
+      <stop offset=".52" stop-color="#dedfe5"/>
+      <stop offset="1" stop-color="#c5c6cf"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="#ffce47"/>
+      <stop offset=".48" stop-color="#ffb222"/>
+      <stop offset="1" stop-color="#ff8b09"/>
+    </linearGradient>
+    <linearGradient id="coral" x1=".4" y1="0" x2="1" y2="1">
+      <stop stop-color="#ff8050"/>
+      <stop offset=".48" stop-color="#ff5736"/>
+      <stop offset="1" stop-color="#ed3340"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".26"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".12"/>
+    </linearGradient>
+    <clipPath id="bounds"><rect x="16" y="16" width="480" height="480" rx="96"/></clipPath>
+    <rect id="hole" width="26" height="24" rx="6"/>
+    <g id="perfs" fill="#25252b">
+      <use href="#hole" x="27" y="149"/><use href="#hole" x="77" y="149"/>
+      <use href="#hole" x="127" y="149"/><use href="#hole" x="177" y="149"/>
+      <use href="#hole" x="227" y="149"/>
+      <use href="#hole" x="27" y="367"/><use href="#hole" x="77" y="367"/>
+      <use href="#hole" x="127" y="367"/>
+    </g>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="url(#tile)"/>
+  <g clip-path="url(#bounds)">
+    <path d="M0 134H284L182 406H0ZM512 106H330L228 378H512Z" fill="url(#film)"/>
+    <path d="M0 188H87Q94 188 94 195V345Q94 352 87 352H0ZM512 160H425Q418 160 418 167V317Q418 324 425 324H512Z" fill="#25252b"/>
+    <path d="M264 188L202.5 352H124Q116 352 116 344V196Q116 188 124 188Z" fill="url(#amber)"/>
+    <path d="M248 324L309.5 160H388Q396 160 396 168V316Q396 324 388 324Z" fill="url(#coral)"/>
+    <use href="#perfs"/><use href="#perfs" transform="rotate(180 256 256)"/>
+  </g>
+  <rect x="18" y="18" width="476" height="476" rx="94" fill="none" stroke="url(#rim)" stroke-width="4"/>
+</svg>

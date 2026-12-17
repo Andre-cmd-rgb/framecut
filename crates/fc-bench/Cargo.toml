@@ -1,0 +1,38 @@
+[package]
+name = "fc-bench"
+description = "Playback and power bench: plays scripted timelines from the test media, records traces, measures CPU and battery energy, and compares with the last saved run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "framecut-bench"
+path = "src/main.rs"
+
+[dependencies]
+fc-color.workspace = true
+fc-core.workspace = true
+fc-ffmpeg.workspace = true
+fc-media.workspace = true
+fc-platform.workspace = true
+fc-playback.workspace = true
+fc-power.workspace = true
+fc-timeline.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fc-gpu-d3d11.workspace = true
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

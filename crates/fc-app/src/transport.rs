@@ -1,0 +1,563 @@
+//! Transport: play, pause, shuttle and seek one program (the timeline or a source clip).
+//!
+//! The playback engine implements [`Transport`] (see `playback.rs`). Where no video surface
+//! exists, [`StubTransport`] advances a clock with a GPUI timer while playing and does nothing
+//! at all while paused. Listeners may be called from any thread; [`pump_updates`] forwards them
+//! to the UI and redraws at most 30 times a second while playing, and only on change otherwise.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
+use fc_timeline::Sequence;
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedReceiver;
+use gpui::{BackgroundExecutor, ForegroundExecutor, Task};
+
+/// The two programs the viewer can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Timeline = 0,
+    Source = 1,
+}
+
+/// What a transport plays.
+#[derive(Debug, Clone)]
+pub enum Program {
+    /// A snapshot of the sequence. Reloaded after every edit; the time is kept.
+    Timeline(Sequence),
+    /// A source clip, shown on its own (Media page).
+    Source {
+        media: MediaId,
+        frame_rate: FrameRate,
+        duration: Time,
+        /// Play its sound too.
+        has_audio: bool,
+    },
+}
+
+impl Program {
+    pub fn frame_rate(&self) -> FrameRate {
+        match self {
+            Program::Timeline(seq) => seq.frame_rate(),
+            Program::Source { frame_rate, .. } => *frame_rate,
+        }
+    }
+
+    pub fn duration(&self) -> Time {
+        match self {
+            Program::Timeline(seq) => seq.duration(),
+            Program::Source { duration, .. } => *duration,
+        }
+    }
+}
+
+/// The transport's state, as sent to listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportStatus {
+    /// Start time of the frame on screen.
+    pub time: Time,
+    /// Playback speed: 0 paused, 1 normal, negative in reverse.
+    pub rate: Rational,
+}
+
+pub type Listener = Box<dyn Fn(TransportStatus) + Send + Sync>;
+
+/// Implemented by the playback engine.
+pub trait Transport {
+    fn load(&self, program: Program);
+    /// Starts or changes playback at `rate` (1 is real time, -2 is double speed backwards).
+    fn play(&self, rate: Rational);
+    fn pause(&self);
+    /// Shows the frame at `time` (clamped to the program).
+    fn seek(&self, time: Time);
+    fn status(&self) -> TransportStatus;
+    /// Calls `listener` on every change of time or rate, from any thread, until the returned
+    /// guard is dropped.
+    fn subscribe(&self, listener: Listener) -> TransportSubscription;
+    /// Whether [`Transport::play`] can run at `rate` natively. Callers map other shuttle
+    /// speeds to what is supported.
+    fn supports_rate(&self, _rate: Rational) -> bool {
+        true
+    }
+    /// The viewer now shows this program. Transports that share one output (the engine)
+    /// switch to it; others need nothing.
+    fn activate(&self) {}
+}
+
+/// Playhead redraws while playing are at most 30 per second.
+pub const REDRAW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
+
+/// Forwards transport updates to the UI. Every update queued since the last batch is applied
+/// at once (only the latest per program matters). While playing, the next batch waits
+/// [`REDRAW_INTERVAL`], so redraws stay at or below 30 a second whatever the frame rate;
+/// paused, nothing waits or wakes until the next update.
+///
+/// `apply` returns whether a program is playing, or `None` to stop (the UI is gone).
+pub async fn pump_updates<A, W, F>(
+    mut updates: UnboundedReceiver<(Slot, TransportStatus)>,
+    mut apply: A,
+    mut wait: W,
+) where
+    A: FnMut([Option<TransportStatus>; 2]) -> Option<bool>,
+    W: FnMut(Duration) -> F,
+    F: Future<Output = ()>,
+{
+    while let Some((slot, status)) = updates.next().await {
+        let mut latest = [None, None];
+        latest[slot as usize] = Some(status);
+        while let Ok((slot, status)) = updates.try_recv() {
+            latest[slot as usize] = Some(status);
+        }
+        let Some(playing) = apply(latest) else { break };
+        if playing {
+            // Throttle: let further updates queue up; only the latest is drawn.
+            wait(REDRAW_INTERVAL).await;
+        }
+    }
+}
+
+/// Unsubscribes when dropped.
+pub struct TransportSubscription(Option<Box<dyn FnOnce()>>);
+
+impl TransportSubscription {
+    pub fn new(unsubscribe: impl FnOnce() + 'static) -> Self {
+        TransportSubscription(Some(Box::new(unsubscribe)))
+    }
+}
+
+impl Drop for TransportSubscription {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl std::fmt::Debug for TransportSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TransportSubscription")
+    }
+}
+
+/// Stand-in for the playback engine: moves the playhead with a GPUI timer while playing.
+///
+/// Time comes from a monotonic clock measured from the moment playback started, converted
+/// exactly to a frame of the program, so it does not drift with timer jitter. It ticks once
+/// per frame, or 30 times a second for faster programs, and stops its timer completely when
+/// paused or at either end.
+pub struct StubTransport {
+    state: Rc<RefCell<StubState>>,
+    foreground: ForegroundExecutor,
+    background: BackgroundExecutor,
+}
+
+struct StubState {
+    rate_grid: FrameRate,
+    duration: Time,
+    time: Time,
+    rate: Rational,
+    /// Clock reading and program time when playback (re)started.
+    anchor: Option<(Instant, Time)>,
+    ticker: Option<Task<()>>,
+    listeners: Vec<(u64, Rc<Listener>)>,
+    next_listener: u64,
+}
+
+/// Shortest tick: 30 Hz.
+const MIN_TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
+
+impl StubTransport {
+    pub fn new(foreground: ForegroundExecutor, background: BackgroundExecutor) -> StubTransport {
+        StubTransport {
+            state: Rc::new(RefCell::new(StubState {
+                rate_grid: FrameRate::FPS_24,
+                duration: Time::ZERO,
+                time: Time::ZERO,
+                rate: Rational::ZERO,
+                anchor: None,
+                ticker: None,
+                listeners: Vec::new(),
+                next_listener: 1,
+            })),
+            foreground,
+            background,
+        }
+    }
+
+    fn emit(state: &Rc<RefCell<StubState>>) {
+        let (status, listeners) = {
+            let s = state.borrow();
+            let listeners: Vec<_> = s.listeners.iter().map(|(_, l)| Rc::clone(l)).collect();
+            (
+                TransportStatus {
+                    time: s.time,
+                    rate: s.rate,
+                },
+                listeners,
+            )
+        };
+        for l in listeners {
+            l(status);
+        }
+    }
+
+    fn start_ticker(&self) {
+        let weak = Rc::downgrade(&self.state);
+        let background = self.background.clone();
+        let interval = {
+            let s = self.state.borrow();
+            let frame = s.rate_grid.frame_duration().seconds() / s.rate.abs();
+            let nanos = (frame * Rational::from_int(1_000_000_000)).floor().max(1);
+            Duration::from_nanos(nanos as u64).max(MIN_TICK)
+        };
+        let task = self.foreground.spawn(async move {
+            loop {
+                background.timer(interval).await;
+                let Some(state) = weak.upgrade() else { break };
+                let done = state.borrow_mut().advance();
+                StubTransport::emit(&state);
+                if done {
+                    break;
+                }
+            }
+        });
+        self.state.borrow_mut().ticker = Some(task);
+    }
+}
+
+impl StubState {
+    /// Moves `time` to the frame the clock has reached. Returns true when it hit an end and
+    /// stopped.
+    fn advance(&mut self) -> bool {
+        let Some((start, start_time)) = self.anchor else {
+            return true;
+        };
+        let elapsed = start.elapsed();
+        let elapsed = Time::from_seconds(Rational::new(
+            elapsed.as_nanos().min(i64::MAX as u128) as i64,
+            1_000_000_000,
+        ));
+        let target = start_time + elapsed.scale(self.rate);
+        let last_frame = self.last_frame_start();
+        let (time, done) = if target <= Time::ZERO {
+            (Time::ZERO, self.rate.is_negative())
+        } else if target >= last_frame {
+            (last_frame, self.rate.is_positive())
+        } else {
+            (
+                self.rate_grid
+                    .time_of_frame(self.rate_grid.frame_at(target, Rounding::Down)),
+                false,
+            )
+        };
+        self.time = time;
+        if done {
+            self.rate = Rational::ZERO;
+            self.anchor = None;
+        }
+        done
+    }
+
+    /// Start of the last frame of the program (zero for an empty one).
+    fn last_frame_start(&self) -> Time {
+        let frames = self.rate_grid.frame_at(self.duration, Rounding::Up);
+        self.rate_grid.time_of_frame((frames - 1).max(0))
+    }
+}
+
+impl Transport for StubTransport {
+    fn load(&self, program: Program) {
+        let changed = {
+            let mut s = self.state.borrow_mut();
+            s.rate_grid = program.frame_rate();
+            s.duration = program.duration();
+            let clamped = s.time.min(s.last_frame_start()).max(Time::ZERO);
+            let changed = clamped != s.time;
+            s.time = clamped;
+            if s.anchor.is_some() {
+                s.anchor = Some((Instant::now(), s.time));
+            }
+            changed
+        };
+        if changed {
+            StubTransport::emit(&self.state);
+        }
+    }
+
+    fn play(&self, rate: Rational) {
+        if rate.is_zero() {
+            self.pause();
+            return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            let at_end = s.time >= s.last_frame_start() && rate.is_positive();
+            let at_start = s.time <= Time::ZERO && rate.is_negative();
+            if at_end || at_start {
+                return;
+            }
+            s.rate = rate;
+            s.anchor = Some((Instant::now(), s.time));
+            s.ticker = None;
+        }
+        self.start_ticker();
+        StubTransport::emit(&self.state);
+    }
+
+    fn pause(&self) {
+        let was_playing = {
+            let mut s = self.state.borrow_mut();
+            // Dropping the task cancels its timer: nothing runs while paused.
+            s.ticker = None;
+            s.anchor = None;
+            let was = !s.rate.is_zero();
+            s.rate = Rational::ZERO;
+            was
+        };
+        if was_playing {
+            StubTransport::emit(&self.state);
+        }
+    }
+
+    fn seek(&self, time: Time) {
+        {
+            let mut s = self.state.borrow_mut();
+            let last = s.last_frame_start();
+            s.time = s
+                .rate_grid
+                .time_of_frame(s.rate_grid.frame_at(time.max(Time::ZERO), Rounding::Down))
+                .min(last);
+            if s.anchor.is_some() {
+                s.anchor = Some((Instant::now(), s.time));
+            }
+        }
+        StubTransport::emit(&self.state);
+    }
+
+    fn status(&self) -> TransportStatus {
+        let s = self.state.borrow();
+        TransportStatus {
+            time: s.time,
+            rate: s.rate,
+        }
+    }
+
+    fn subscribe(&self, listener: Listener) -> TransportSubscription {
+        let id = {
+            let mut s = self.state.borrow_mut();
+            let id = s.next_listener;
+            s.next_listener += 1;
+            s.listeners.push((id, Rc::new(listener)));
+            id
+        };
+        let weak = Rc::downgrade(&self.state);
+        TransportSubscription::new(move || {
+            if let Some(state) = weak.upgrade() {
+                state.borrow_mut().listeners.retain(|(i, _)| *i != id);
+            }
+        })
+    }
+}
+
+/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops.
+pub fn shuttle(current: Rational, forward: bool) -> Rational {
+    let max = Rational::from_int(8);
+    if forward {
+        if current.is_positive() {
+            (current * Rational::from_int(2)).min(max)
+        } else {
+            Rational::ONE
+        }
+    } else if current.is_negative() {
+        (current * Rational::from_int(2)).max(-max)
+    } else {
+        -Rational::ONE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuttle_steps() {
+        let one = Rational::ONE;
+        assert_eq!(shuttle(Rational::ZERO, true), one);
+        assert_eq!(shuttle(one, true), Rational::from_int(2));
+        assert_eq!(shuttle(Rational::from_int(8), true), Rational::from_int(8));
+        assert_eq!(shuttle(Rational::from_int(4), false), -one);
+        assert_eq!(shuttle(-one, false), Rational::from_int(-2));
+        assert_eq!(shuttle(-one, true), one);
+    }
+
+    #[test]
+    fn stub_clock_lands_on_frames_and_stops_at_the_end() {
+        let mut s = StubState {
+            rate_grid: FrameRate::FPS_24,
+            duration: Time::from_secs_int(1),
+            time: Time::ZERO,
+            rate: Rational::ONE,
+            anchor: Some((Instant::now() - Duration::from_millis(500), Time::ZERO)),
+            ticker: None,
+            listeners: Vec::new(),
+            next_listener: 1,
+        };
+        assert!(!s.advance());
+        let frame = FrameRate::FPS_24.frame_at(s.time, Rounding::Down);
+        assert!((12..=14).contains(&frame), "{frame}");
+        assert_eq!(FrameRate::FPS_24.time_of_frame(frame), s.time);
+        s.anchor = Some((Instant::now() - Duration::from_secs(5), Time::ZERO));
+        assert!(s.advance());
+        assert_eq!(s.time, FrameRate::FPS_24.time_of_frame(23));
+        assert!(s.rate.is_zero());
+    }
+
+    /// Polls a future that never waits on anything outside the test to completion.
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..1_000_000 {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+        panic!("the pump did not finish");
+    }
+
+    fn status(frame: i64, playing: bool) -> TransportStatus {
+        TransportStatus {
+            time: FrameRate::FPS_60.time_of_frame(frame),
+            rate: if playing {
+                Rational::ONE
+            } else {
+                Rational::ZERO
+            },
+        }
+    }
+
+    /// Simulated time: a 60 fps program plays for two seconds (one engine position per
+    /// presented frame) and then pauses. Updates that arrive while the pump waits are queued.
+    #[test]
+    fn playing_redraws_at_most_30_times_a_second_and_paused_never_waits() {
+        use futures::channel::mpsc;
+        use std::cell::Cell;
+
+        const FRAMES: i64 = 120;
+        let frame = Duration::from_nanos(1_000_000_000 / 60);
+        let (tx, rx) = mpsc::unbounded();
+        let tx = RefCell::new(Some(tx));
+        let now = Cell::new(Duration::ZERO);
+        let sent = Cell::new(0i64);
+        // Queues every update due by `until`; after the last frame, the pause, then closes.
+        let deliver = |until: Duration| {
+            let mut tx = tx.borrow_mut();
+            let Some(sender) = tx.as_ref() else { return };
+            while sent.get() < FRAMES && frame * sent.get() as u32 <= until {
+                sender
+                    .unbounded_send((Slot::Timeline, status(sent.get(), true)))
+                    .unwrap();
+                sent.set(sent.get() + 1);
+            }
+            if sent.get() == FRAMES {
+                sender
+                    .unbounded_send((Slot::Timeline, status(FRAMES - 1, false)))
+                    .unwrap();
+                *tx = None;
+            }
+        };
+        deliver(Duration::ZERO);
+
+        let applied: RefCell<Vec<(Duration, bool)>> = RefCell::new(Vec::new());
+        let waits = Cell::new(0u32);
+        block_on(pump_updates(
+            rx,
+            |latest| {
+                let s = latest[Slot::Timeline as usize].expect("timeline update");
+                assert!(latest[Slot::Source as usize].is_none());
+                let playing = !s.rate.is_zero();
+                applied.borrow_mut().push((now.get(), playing));
+                Some(playing)
+            },
+            |d| {
+                waits.set(waits.get() + 1);
+                now.set(now.get() + d);
+                deliver(now.get());
+                std::future::ready(())
+            },
+        ));
+
+        let applied = applied.into_inner();
+        // 120 positions became about 60 redraws: at most one per interval over two seconds.
+        assert!(applied.len() <= 2 * 30 + 2, "{} redraws", applied.len());
+        assert!(applied.len() >= 50, "{} redraws", applied.len());
+        for pair in applied.windows(2) {
+            assert!(pair[1].0 - pair[0].0 >= REDRAW_INTERVAL);
+        }
+        // The last redraw shows the pause, and nothing waits after it.
+        assert_eq!(applied.last().map(|a| a.1), Some(false));
+        assert_eq!(waits.get() as usize, applied.len() - 1);
+    }
+
+    #[test]
+    fn paused_updates_redraw_once_each_and_silence_redraws_nothing() {
+        use futures::channel::mpsc;
+
+        // Nothing arrives: nothing is drawn and nothing waits.
+        let (tx, rx) = mpsc::unbounded::<(Slot, TransportStatus)>();
+        drop(tx);
+        let mut applied = 0;
+        let mut waits = 0;
+        block_on(pump_updates(
+            rx,
+            |_| {
+                applied += 1;
+                Some(false)
+            },
+            |_| {
+                waits += 1;
+                std::future::ready(())
+            },
+        ));
+        assert_eq!((applied, waits), (0, 0));
+
+        // A seek while paused: one redraw, no timer.
+        let (tx, rx) = mpsc::unbounded();
+        tx.unbounded_send((Slot::Source, status(10, false)))
+            .unwrap();
+        drop(tx);
+        let mut seen = Vec::new();
+        let mut waits = 0;
+        block_on(pump_updates(
+            rx,
+            |latest| {
+                seen.push(latest);
+                Some(false)
+            },
+            |_| {
+                waits += 1;
+                std::future::ready(())
+            },
+        ));
+        assert_eq!(seen, vec![[None, Some(status(10, false))]]);
+        assert_eq!(waits, 0);
+
+        // The UI is gone: the pump stops at once.
+        let (tx, rx) = mpsc::unbounded();
+        tx.unbounded_send((Slot::Timeline, status(1, true)))
+            .unwrap();
+        let mut calls = 0;
+        block_on(pump_updates(
+            rx,
+            |_| {
+                calls += 1;
+                None
+            },
+            |_| std::future::ready(()),
+        ));
+        assert_eq!(calls, 1);
+        drop(tx);
+    }
+}

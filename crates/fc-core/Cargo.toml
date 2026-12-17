@@ -1,0 +1,16 @@
+[package]
+name = "fc-core"
+description = "Shared basic types for Framecut: exact rational time and stable IDs. No platform, GPU or codec code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

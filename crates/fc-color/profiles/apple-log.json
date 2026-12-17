@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "id": "apple-log",
+  "name": "Apple Log",
+  "description": "iPhone 15 Pro and later log recording. Curve and constants from Apple's Apple Log Profile White Paper (2023): https://developer.apple.com/download/all/?q=Apple%20log%20profile",
+  "transfer": {
+    "family": "apple_log",
+    "r0": -0.05641088,
+    "rt": 0.01,
+    "c": 47.28711236,
+    "beta": 0.00964052,
+    "gamma": 0.08550479,
+    "delta": 0.69336945
+  },
+  "primaries": "rec2020",
+  "white_point": "d65",
+  "yuv": { "matrix": "bt2020_ncl", "range": "limited" },
+  "match": [
+    {
+      "description": "Apple camera with BT.2020 primaries and no transfer tag, which is how Apple Log clips are tagged",
+      "score": 80,
+      "all": [
+        { "keys": ["color_primaries"], "equals": ["bt2020"] },
+        { "keys": ["color_transfer"], "equals": ["unknown", "unspecified"], "or_missing": true },
+        {
+          "keys": [
+            "camera_make",
+            "camera_model",
+            "com.apple.quicktime.make",
+            "com.apple.quicktime.model",
+            "com.apple.proapps.manufacturer"
+          ],
+          "contains": ["apple", "iphone"]
+        }
+      ]
+    },
+    {
+      "description": "BT.2020 primaries with no transfer tag: possibly a log recording",
+      "score": 30,
+      "all": [
+        { "keys": ["color_primaries"], "equals": ["bt2020"] },
+        { "keys": ["color_transfer"], "equals": ["unknown", "unspecified"], "or_missing": true }
+      ]
+    }
+  ]
+}

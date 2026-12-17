@@ -1,0 +1,981 @@
+//! Every edit, its undo and redo, and the errors it returns.
+
+mod common;
+
+use common::{Fx, secs, t};
+use fc_core::{FrameRate, Rational, Time};
+use fc_timeline::{Edge, Edit, EditError, NewClip, Operation, TrackFlags, TrackKind};
+use serde_json::json;
+
+fn fx() -> Fx {
+    Fx::new(FrameRate::FPS_24)
+}
+
+#[test]
+fn append_places_clips_end_to_end() {
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 4),
+        })
+        .clips[0];
+    let b = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(10, 2),
+        })
+        .clips[0];
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(4)), (secs(4), secs(6))]);
+    assert_eq!(fx.ids(fx.v1), [a, b]);
+    assert_eq!(fx.clip(b).source_in, secs(10));
+    assert_eq!(fx.clip(b).link, None);
+    assert_eq!(fx.p.undo_label(), Some("Append"));
+}
+
+#[test]
+fn append_on_two_tracks_links_and_aligns() {
+    let mut fx = fx();
+    fx.edit(Edit::Append {
+        tracks: vec![fx.a1],
+        clip: NewClip::new(fx.music, secs(0), secs(5)),
+    });
+    let (v, a) = fx.append_av(0, 2);
+    // Both start after the longer track so picture and sound stay in sync.
+    assert_eq!(fx.clip(v).timeline_start, secs(5));
+    assert_eq!(fx.clip(a).timeline_start, secs(5));
+    assert!(fx.clip(v).link.is_some());
+    assert_eq!(fx.clip(v).link, fx.clip(a).link);
+    assert_eq!(fx.seq().linked(v), [v, a]);
+}
+
+#[test]
+fn insert_splits_and_ripples() {
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 4),
+        })
+        .clips[0];
+    let b = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(20, 4),
+        })
+        .clips[0];
+    let x = fx
+        .edit(Edit::Insert {
+            tracks: vec![fx.v1],
+            at: secs(2),
+            clip: fx.shot(40, 2),
+        })
+        .clips[0];
+    assert_eq!(
+        fx.spans(fx.v1),
+        [
+            (secs(0), secs(2)),
+            (secs(2), secs(4)),
+            (secs(4), secs(6)),
+            (secs(6), secs(10))
+        ]
+    );
+    let ids = fx.ids(fx.v1);
+    assert_eq!((ids[0], ids[1], ids[3]), (a, x, b));
+    let right = fx.clip(ids[2]);
+    assert_ne!(right.id, a);
+    assert_eq!(right.source_in, secs(2));
+    assert_eq!(fx.clip(b).source_in, secs(20));
+}
+
+#[test]
+fn insert_moves_linked_sound_but_not_unlinked_music() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let music = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.a2],
+            clip: NewClip::new(fx.music, secs(0), secs(30)),
+        })
+        .clips[0];
+    // Insert on V1 only: A1 follows because its clip is linked to one that moves.
+    fx.edit(Edit::Insert {
+        tracks: vec![fx.v1],
+        at: secs(0),
+        clip: fx.shot(30, 3),
+    });
+    assert_eq!(fx.clip(v).timeline_start, secs(3));
+    assert_eq!(fx.clip(a).timeline_start, secs(3));
+    assert_eq!(fx.clip(music).timeline_start, secs(0));
+}
+
+#[test]
+fn insert_through_linked_pair_keeps_each_side_linked() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    fx.edit(Edit::Insert {
+        tracks: vec![fx.v1, fx.a1],
+        at: secs(1),
+        clip: fx.shot(30, 2),
+    });
+    let vs = fx.ids(fx.v1);
+    let as_ = fx.ids(fx.a1);
+    assert_eq!(
+        fx.spans(fx.v1),
+        [(secs(0), secs(1)), (secs(1), secs(3)), (secs(3), secs(6))]
+    );
+    assert_eq!(fx.spans(fx.a1), fx.spans(fx.v1));
+    assert_eq!((vs[0], as_[0]), (v, a));
+    let link = |id| fx.clip(id).link.unwrap();
+    assert_eq!(link(vs[0]), link(as_[0]));
+    assert_eq!(link(vs[1]), link(as_[1]));
+    assert_eq!(link(vs[2]), link(as_[2]));
+    assert_ne!(link(vs[0]), link(vs[1]));
+    assert_ne!(link(vs[0]), link(vs[2]));
+}
+
+#[test]
+fn overwrite_replaces_the_middle_of_a_clip() {
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(10, 10),
+        })
+        .clips[0];
+    let x = fx
+        .edit(Edit::Overwrite {
+            tracks: vec![fx.v1],
+            at: secs(3),
+            clip: fx.shot(50, 2),
+        })
+        .clips[0];
+    assert_eq!(
+        fx.spans(fx.v1),
+        [(secs(0), secs(3)), (secs(3), secs(5)), (secs(5), secs(10))]
+    );
+    let ids = fx.ids(fx.v1);
+    assert_eq!((ids[0], ids[1]), (a, x));
+    assert_eq!(fx.clip(ids[2]).source_in, secs(15));
+    assert_eq!(fx.seq().duration(), secs(10));
+}
+
+#[test]
+fn overwrite_trims_both_neighbours_and_removes_covered_clips() {
+    let mut fx = fx();
+    for _ in 0..3 {
+        fx.edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 4),
+        });
+    }
+    let before = fx.ids(fx.v1);
+    fx.edit(Edit::Overwrite {
+        tracks: vec![fx.v1],
+        at: secs(2),
+        clip: fx.shot(30, 8),
+    });
+    assert_eq!(
+        fx.spans(fx.v1),
+        [
+            (secs(0), secs(2)),
+            (secs(2), secs(10)),
+            (secs(10), secs(12))
+        ]
+    );
+    let after = fx.ids(fx.v1);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[2], before[2]);
+    assert!(fx.seq().clip(before[1]).is_none());
+    assert_eq!(fx.clip(before[2]).source_in, secs(2));
+}
+
+#[test]
+fn overwrite_past_the_end_leaves_a_gap() {
+    let mut fx = fx();
+    fx.edit(Edit::Overwrite {
+        tracks: vec![fx.v1, fx.a1],
+        at: secs(5),
+        clip: fx.shot(0, 1),
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(5), secs(6))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(5), secs(6))]);
+}
+
+#[test]
+fn split_cuts_linked_clips_and_relinks_each_side() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(10, 4);
+    let created = fx
+        .edit(Edit::Split {
+            clip: v,
+            at: secs(1),
+            with_linked: true,
+        })
+        .clips;
+    assert_eq!(created.len(), 2);
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(1)), (secs(1), secs(4))]);
+    assert_eq!(fx.spans(fx.a1), fx.spans(fx.v1));
+    assert_eq!(fx.clip(created[0]).source_in, secs(11));
+    assert_eq!(fx.seq().linked(v), [v, a]);
+    assert_eq!(fx.seq().linked(created[0]), created);
+}
+
+#[test]
+fn split_without_linked_keeps_one_group() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let right = fx
+        .edit(Edit::Split {
+            clip: v,
+            at: secs(3),
+            with_linked: false,
+        })
+        .clips[0];
+    assert_eq!(fx.spans(fx.a1), [(secs(0), secs(4))]);
+    assert_eq!(fx.seq().linked(a), [v, right, a]);
+}
+
+#[test]
+fn split_outside_clip_is_refused() {
+    let mut fx = fx();
+    let (v, _) = fx.append_av(0, 4);
+    for at in [secs(0), secs(4), secs(9)] {
+        fx.refuse(
+            Edit::Split {
+                clip: v,
+                at,
+                with_linked: true,
+            },
+            EditError::NotInsideClip { clip: v, at },
+        );
+    }
+}
+
+#[test]
+fn split_slow_motion_maps_source_by_speed() {
+    let mut fx = fx();
+    let slow = fx.shot(0, 5).with_speed(Rational::new(2, 5));
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: slow,
+        })
+        .clips[0];
+    let b = fx
+        .edit(Edit::Split {
+            clip: a,
+            at: secs(1),
+            with_linked: true,
+        })
+        .clips[0];
+    assert_eq!(fx.clip(b).source_in, t(2, 5));
+    assert_eq!(fx.clip(b).source_out(), secs(2));
+}
+
+#[test]
+fn trim_moves_linked_edges_together() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(10, 4);
+    fx.edit(Edit::Trim {
+        clip: v,
+        edge: Edge::In,
+        delta: secs(1),
+        with_linked: true,
+    });
+    for id in [v, a] {
+        assert_eq!(
+            (
+                fx.clip(id).timeline_start,
+                fx.clip(id).duration,
+                fx.clip(id).source_in
+            ),
+            (secs(1), secs(3), secs(11))
+        );
+    }
+    fx.edit(Edit::Trim {
+        clip: a,
+        edge: Edge::Out,
+        delta: secs(2),
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(1), secs(6))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(1), secs(6))]);
+    // Extend the head back past the original in point.
+    fx.edit(Edit::Trim {
+        clip: v,
+        edge: Edge::In,
+        delta: secs(-1),
+        with_linked: true,
+    });
+    assert_eq!(fx.clip(v).source_in, secs(10));
+}
+
+#[test]
+fn trim_without_linked_makes_a_split_edit() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(10, 4);
+    fx.edit(Edit::Trim {
+        clip: a,
+        edge: Edge::Out,
+        delta: secs(-1),
+        with_linked: false,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(4))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(0), secs(3))]);
+    assert_eq!(fx.seq().linked(v), [v, a]);
+}
+
+#[test]
+fn trim_respects_media_and_neighbours() {
+    let mut fx = fx();
+    let (v, _) = fx.append_av(10, 4);
+    let next = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 1),
+        })
+        .clips[0];
+    let late = fx
+        .edit(Edit::Overwrite {
+            tracks: vec![fx.v2],
+            at: secs(20),
+            clip: fx.shot(1, 2),
+        })
+        .clips[0];
+    let trim = |clip, edge, delta| Edit::Trim {
+        clip,
+        edge,
+        delta,
+        with_linked: true,
+    };
+    fx.refuse(
+        trim(v, Edge::In, secs(-11)),
+        EditError::NegativeTime(secs(-11)),
+    );
+    fx.refuse(
+        trim(late, Edge::In, secs(-2)),
+        EditError::OutsideMedia {
+            media: fx.shot,
+            start: secs(-1),
+            end: secs(3),
+        },
+    );
+    fx.refuse(
+        trim(v, Edge::Out, secs(1)),
+        EditError::Overlap {
+            track: fx.v1,
+            first: v,
+            second: next,
+        },
+    );
+    fx.refuse(
+        trim(next, Edge::Out, secs(60)),
+        EditError::OutsideMedia {
+            media: fx.shot,
+            start: secs(0),
+            end: secs(61),
+        },
+    );
+    fx.refuse(trim(v, Edge::In, secs(4)), EditError::EmptyClip);
+    fx.refuse(trim(v, Edge::Out, secs(-5)), EditError::EmptyClip);
+    // Unknown media length: only the start of the source limits the trim.
+    let music = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.a2],
+            clip: NewClip::new(fx.music, secs(0), secs(1)),
+        })
+        .clips[0];
+    fx.edit(trim(music, Edge::Out, secs(3600)));
+}
+
+#[test]
+fn trim_at_speed_scales_the_source_change() {
+    let mut fx = fx();
+    let slow = fx.shot(0, 5).with_speed(Rational::new(2, 5));
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: slow,
+        })
+        .clips[0];
+    fx.edit(Edit::Trim {
+        clip: a,
+        edge: Edge::In,
+        delta: secs(1),
+        with_linked: true,
+    });
+    assert_eq!(fx.clip(a).source_in, t(2, 5));
+    assert_eq!(fx.clip(a).source_out(), secs(2));
+}
+
+#[test]
+fn delete_leaves_a_gap() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let (v2, _) = fx.append_av(10, 4);
+    fx.edit(Edit::Delete {
+        clips: vec![v],
+        with_linked: true,
+    });
+    assert!(fx.seq().clip(v).is_none() && fx.seq().clip(a).is_none());
+    assert_eq!(fx.clip(v2).timeline_start, secs(4));
+    fx.refuse(
+        Edit::Delete {
+            clips: vec![],
+            with_linked: true,
+        },
+        EditError::NoTarget,
+    );
+}
+
+#[test]
+fn ripple_delete_closes_the_gap_and_keeps_music_anchored() {
+    let mut fx = fx();
+    let music = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.a2],
+            clip: NewClip::new(fx.music, secs(0), secs(30)),
+        })
+        .clips[0];
+    let (a, _) = fx.append_av(0, 4);
+    let (b, _) = fx.append_av(10, 4);
+    let (c, c_audio) = fx.append_av(20, 4);
+    fx.edit(Edit::RippleDelete {
+        clip: b,
+        with_linked: true,
+    });
+    assert_eq!(fx.ids(fx.v1), [a, c]);
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(4)), (secs(4), secs(8))]);
+    assert_eq!(fx.spans(fx.a1), fx.spans(fx.v1));
+    assert_eq!(fx.clip(c_audio).source_in, secs(20));
+    assert_eq!(fx.spans(fx.a2), [(secs(0), secs(30))]);
+    assert_eq!(fx.clip(music).timeline_start, secs(0));
+}
+
+#[test]
+fn ripple_delete_refuses_to_break_sync() {
+    let mut fx = fx();
+    fx.append_av(0, 4);
+    let (b, b_audio) = fx.append_av(10, 4);
+    let (c, c_audio) = fx.append_av(20, 4);
+    // Removing only the picture of B would slide C's sound over B's sound.
+    fx.refuse(
+        Edit::RippleDelete {
+            clip: b,
+            with_linked: false,
+        },
+        EditError::Overlap {
+            track: fx.a1,
+            first: b_audio,
+            second: c_audio,
+        },
+    );
+    let _ = c;
+}
+
+#[test]
+fn ripple_delete_with_offset_sound() {
+    // Sound starts 1 s before its picture (a J-cut).
+    let mut fx = fx();
+    let (a, a_audio) = fx.append_av(0, 4);
+    fx.edit(Edit::Trim {
+        clip: a_audio,
+        edge: Edge::Out,
+        delta: secs(-1),
+        with_linked: false,
+    });
+    let (b, b_audio) = fx.append_av(10, 4);
+    fx.edit(Edit::Trim {
+        clip: b_audio,
+        edge: Edge::In,
+        delta: secs(-1),
+        with_linked: false,
+    });
+    let (c, c_audio) = fx.append_av(20, 4);
+    fx.edit(Edit::RippleDelete {
+        clip: b,
+        with_linked: true,
+    });
+    assert!(fx.seq().clip(b_audio).is_none());
+    assert_eq!(fx.clip(c).timeline_start, secs(4));
+    assert_eq!(fx.clip(c_audio).timeline_start, secs(4));
+    assert_eq!(fx.seq().linked(a), [a, a_audio]);
+}
+
+#[test]
+fn move_shifts_linked_clips_and_changes_track() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    fx.edit(Edit::Move {
+        clip: v,
+        to: secs(10),
+        track: None,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(10), secs(14))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(10), secs(14))]);
+    fx.edit(Edit::Move {
+        clip: v,
+        to: secs(12),
+        track: Some(fx.v2),
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v2), [(secs(12), secs(16))]);
+    assert!(fx.spans(fx.v1).is_empty());
+    assert_eq!(fx.clip(a).timeline_start, secs(12));
+    fx.edit(Edit::Move {
+        clip: a,
+        to: secs(0),
+        track: None,
+        with_linked: false,
+    });
+    assert_eq!(fx.clip(v).timeline_start, secs(12));
+    assert_eq!(fx.clip(a).timeline_start, secs(0));
+}
+
+#[test]
+fn move_errors() {
+    let mut fx = fx();
+    let (v, _) = fx.append_av(0, 4);
+    let (w, _) = fx.append_av(10, 4);
+    let mv = |clip, to, track| Edit::Move {
+        clip,
+        to,
+        track,
+        with_linked: true,
+    };
+    fx.refuse(
+        mv(v, secs(0), Some(fx.a2)),
+        EditError::WrongTrackKind {
+            track: fx.a2,
+            expected: TrackKind::Video,
+        },
+    );
+    fx.refuse(mv(v, secs(-1), None), EditError::NegativeTime(secs(-1)));
+    let err = fx.apply(mv(v, secs(2), None)).unwrap_err();
+    assert!(matches!(err, EditError::Overlap { .. }), "{err:?}");
+    let ghost = fc_core::ClipId(9999);
+    fx.refuse(mv(ghost, secs(0), None), EditError::NoSuchClip(ghost));
+    let _ = w;
+}
+
+#[test]
+fn set_speed_ripples_later_clips() {
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 2),
+        })
+        .clips[0];
+    let b = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(10, 2),
+        })
+        .clips[0];
+    let slow = Rational::new(2, 5);
+    fx.refuse(
+        Edit::SetSpeed {
+            clip: a,
+            speed: slow,
+            ripple: false,
+            with_linked: true,
+        },
+        EditError::Overlap {
+            track: fx.v1,
+            first: a,
+            second: b,
+        },
+    );
+    fx.edit(Edit::SetSpeed {
+        clip: a,
+        speed: slow,
+        ripple: true,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(5)), (secs(5), secs(7))]);
+    assert_eq!(fx.clip(a).source_range(), secs(0)..secs(2));
+    // Speeding up without ripple leaves a gap; with ripple it closes.
+    fx.edit(Edit::SetSpeed {
+        clip: a,
+        speed: Rational::from_int(2),
+        ripple: false,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(1)), (secs(5), secs(7))]);
+    fx.edit(Edit::SetSpeed {
+        clip: a,
+        speed: Rational::ONE,
+        ripple: true,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(2)), (secs(6), secs(8))]);
+}
+
+#[test]
+fn set_speed_rounds_duration_to_whole_frames() {
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 1),
+        })
+        .clips[0];
+    fx.edit(Edit::SetSpeed {
+        clip: a,
+        speed: Rational::from_int(7),
+        ripple: false,
+        with_linked: true,
+    });
+    // 1/7 s is 3.43 frames at 24 fps: three frames remain, showing 7/8 s of source.
+    assert_eq!(fx.clip(a).duration, t(3, 24));
+    assert_eq!(fx.clip(a).source_out(), t(7, 8));
+    fx.refuse(
+        Edit::SetSpeed {
+            clip: a,
+            speed: Rational::from_int(100),
+            ripple: false,
+            with_linked: true,
+        },
+        EditError::EmptyClip,
+    );
+    fx.refuse(
+        Edit::SetSpeed {
+            clip: a,
+            speed: Rational::ZERO,
+            ripple: false,
+            with_linked: true,
+        },
+        EditError::InvalidSpeed(Rational::ZERO),
+    );
+}
+
+#[test]
+fn set_speed_changes_linked_sound() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 2);
+    fx.edit(Edit::SetSpeed {
+        clip: v,
+        speed: Rational::new(1, 2),
+        ripple: true,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.a1), [(secs(0), secs(4))]);
+    assert_eq!(fx.clip(a).speed, Rational::new(1, 2));
+}
+
+#[test]
+fn add_and_remove_tracks() {
+    let mut fx = fx();
+    let below = fx
+        .edit(Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: Some(0),
+        })
+        .track
+        .unwrap();
+    let top = fx
+        .edit(Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: Some(99),
+        })
+        .track
+        .unwrap();
+    let a3 = fx
+        .edit(Edit::AddTrack {
+            kind: TrackKind::Audio,
+            index: None,
+        })
+        .track
+        .unwrap();
+    let videos: Vec<_> = fx
+        .seq()
+        .tracks_of(TrackKind::Video)
+        .map(|t| t.id())
+        .collect();
+    assert_eq!(videos, [below, fx.v1, fx.v2, top]);
+    let audios: Vec<_> = fx
+        .seq()
+        .tracks_of(TrackKind::Audio)
+        .map(|t| t.id())
+        .collect();
+    assert_eq!(audios, [fx.a1, fx.a2, a3]);
+
+    let (v, a) = fx.append_av(0, 4);
+    fx.edit(Edit::RemoveTrack { track: fx.a1 });
+    assert!(fx.seq().track(fx.a1).is_none());
+    assert!(fx.seq().clip(a).is_none());
+    assert_eq!(
+        fx.clip(v).link,
+        None,
+        "a link group with one member is cleared"
+    );
+    fx.refuse(
+        Edit::RemoveTrack { track: fx.a1 },
+        EditError::NoSuchTrack(fx.a1),
+    );
+}
+
+#[test]
+fn link_and_unlink() {
+    let mut fx = fx();
+    let v = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 4),
+        })
+        .clips[0];
+    let m = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.a2],
+            clip: NewClip::new(fx.music, secs(0), secs(4)),
+        })
+        .clips[0];
+    fx.refuse(Edit::Link { clips: vec![v, v] }, EditError::LinkNeedsTwo);
+    fx.edit(Edit::Link { clips: vec![v, m] });
+    assert_eq!(fx.seq().linked(m), [v, m]);
+    fx.edit(Edit::Move {
+        clip: v,
+        to: secs(2),
+        track: None,
+        with_linked: true,
+    });
+    assert_eq!(fx.clip(m).timeline_start, secs(2));
+    fx.edit(Edit::Unlink { clips: vec![v] });
+    assert_eq!(fx.clip(m).link, None);
+    assert_eq!(fx.seq().linked(m), [m]);
+}
+
+#[test]
+fn locked_tracks_refuse_changes() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let locked = TrackFlags {
+        locked: true,
+        ..TrackFlags::default()
+    };
+    fx.edit(Edit::SetTrackFlags {
+        track: fx.a1,
+        flags: locked,
+    });
+    assert!(fx.seq().track(fx.a1).unwrap().flags().locked);
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![fx.v1, fx.a1],
+            clip: fx.shot(0, 1),
+        },
+        EditError::TrackLocked(fx.a1),
+    );
+    // Rippling V1 would move the locked sound linked to it.
+    fx.refuse(
+        Edit::Insert {
+            tracks: vec![fx.v1],
+            at: secs(0),
+            clip: fx.shot(0, 1),
+        },
+        EditError::TrackLocked(fx.a1),
+    );
+    fx.refuse(
+        Edit::Move {
+            clip: v,
+            to: secs(5),
+            track: None,
+            with_linked: true,
+        },
+        EditError::TrackLocked(fx.a1),
+    );
+    fx.refuse(
+        Edit::RemoveTrack { track: fx.a1 },
+        EditError::TrackLocked(fx.a1),
+    );
+    // Picture alone can still move or go; its locked sound just loses the link.
+    fx.edit(Edit::Move {
+        clip: v,
+        to: secs(5),
+        track: None,
+        with_linked: false,
+    });
+    fx.edit(Edit::Delete {
+        clips: vec![v],
+        with_linked: false,
+    });
+    assert_eq!(fx.clip(a).link, None);
+    assert_eq!(fx.spans(fx.a1), [(secs(0), secs(4))]);
+    // Unlocked, the track can go.
+    fx.edit(Edit::SetTrackFlags {
+        track: fx.a1,
+        flags: TrackFlags::default(),
+    });
+    fx.edit(Edit::RemoveTrack { track: fx.a1 });
+}
+
+#[test]
+fn operations_are_set_and_copied_by_split() {
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 4),
+        })
+        .clips[0];
+    let grade = Operation::new(1, "color.grade", 3, json!({ "exposure": 0.5 }));
+    let future = Operation::new(
+        2,
+        "fx.unknown_from_the_future",
+        9,
+        json!({ "nested": [1, { "x": true }] }),
+    );
+    fx.edit(Edit::SetOperations {
+        clip: a,
+        operations: vec![grade.clone(), future.clone()],
+    });
+    let b = fx
+        .edit(Edit::Split {
+            clip: a,
+            at: secs(1),
+            with_linked: true,
+        })
+        .clips[0];
+    assert_eq!(fx.clip(b).operations, [grade.clone(), future]);
+    fx.refuse(
+        Edit::SetOperations {
+            clip: a,
+            operations: vec![grade.clone(), grade],
+        },
+        EditError::DuplicateOperation { clip: a, id: 1 },
+    );
+}
+
+#[test]
+fn bad_targets_are_refused() {
+    let mut fx = fx();
+    let clip = fx.shot(0, 1);
+    let ghost = fc_core::TrackId(4242);
+    let missing = fc_core::MediaId(777);
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![],
+            clip: clip.clone(),
+        },
+        EditError::NoTarget,
+    );
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![fx.v1, fx.v1],
+            clip: clip.clone(),
+        },
+        EditError::DuplicateTrack(fx.v1),
+    );
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![ghost],
+            clip: clip.clone(),
+        },
+        EditError::NoSuchTrack(ghost),
+    );
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![fx.v1],
+            clip: NewClip::new(missing, Time::ZERO, secs(1)),
+        },
+        EditError::NoSuchMedia(missing),
+    );
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 0),
+        },
+        EditError::EmptyClip,
+    );
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 1).with_speed(Rational::new(-1, 2)),
+        },
+        EditError::InvalidSpeed(Rational::new(-1, 2)),
+    );
+    fx.refuse(
+        Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(59, 2),
+        },
+        EditError::OutsideMedia {
+            media: fx.shot,
+            start: secs(59),
+            end: secs(61),
+        },
+    );
+    fx.refuse(
+        Edit::Insert {
+            tracks: vec![fx.v1],
+            at: secs(-2),
+            clip,
+        },
+        EditError::NegativeTime(secs(-2)),
+    );
+    assert_eq!(
+        fx.p.apply(3, Edit::RemoveTrack { track: fx.v1 }),
+        Err(EditError::NoSuchSequence(3))
+    );
+}
+
+#[test]
+fn undo_history_behaviour() {
+    let mut fx = fx();
+    // A no-op edit adds no step.
+    let label = fx.p.undo_label();
+    fx.apply(Edit::SetTrackFlags {
+        track: fx.v1,
+        flags: TrackFlags::default(),
+    })
+    .unwrap();
+    assert_eq!(fx.p.undo_label(), label);
+
+    // A new edit clears redo.
+    fx.append_av(0, 1);
+    assert!(fx.p.undo());
+    assert_eq!(fx.p.redo_label(), Some("Append"));
+    fx.apply(Edit::Append {
+        tracks: vec![fx.v2],
+        clip: fx.shot(0, 1),
+    })
+    .unwrap();
+    assert_eq!(fx.p.redo_label(), None);
+    assert!(!fx.p.redo());
+
+    // The limit drops the oldest steps.
+    fx.p.set_undo_limit(2);
+    for _ in 0..3 {
+        fx.apply(Edit::Append {
+            tracks: vec![fx.v2],
+            clip: fx.shot(0, 1),
+        })
+        .unwrap();
+    }
+    assert!(fx.p.undo() && fx.p.undo());
+    assert!(!fx.p.undo());
+    assert_eq!(fx.spans(fx.v2).len(), 2);
+}
+
+#[test]
+fn undo_and_redo_never_reuse_ids() {
+    let mut fx = fx();
+    let a = fx
+        .apply(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 1),
+        })
+        .unwrap()
+        .clips[0];
+    fx.p.undo();
+    let b = fx
+        .apply(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(0, 1),
+        })
+        .unwrap()
+        .clips[0];
+    assert!(b > a);
+}

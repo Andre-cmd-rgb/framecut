@@ -1,0 +1,75 @@
+//! Framecut's media catalog.
+//!
+//! The catalog knows every source a project uses: what each file is, when it was recorded,
+//! which camera proxy stands in for it, how to convert its colors, what its thumbnail looks
+//! like and where it went if it moved. It works only through the [`fc_media::ProviderRegistry`]
+//! and [`fc_color::ProfileRegistry`] it is given, so it never names a codec library, camera
+//! vendor or operating system, and it builds on every platform.
+//!
+//! - [`discover`]: folders to candidate files. Extensions are only hints; the probe decides.
+//!   Camera proxies in a `Proxy/` subfolder are paired, never imported on their own.
+//! - [`Importer`]: probes through an on-disk [`ProbeCache`] (keyed by path, size, modified
+//!   time and provider versions), so re-importing is instant, and reports each clip through
+//!   an [`ImportJob`]'s channel as soon as it is probed.
+//! - [`pairing`]: proxy checks in two stages, metadata then decoded first/last timestamps, and
+//!   the [`TimeMapping`] from original to proxy time once verified.
+//! - [`day`]: the recording day from local-time tags, the camera clip name or UTC tags.
+//! - [`suggest`]: input profile suggestion from color tags and raw container tags.
+//! - [`thumbnail`]: small display-ready pictures through `fc_color`'s reference pipeline,
+//!   cached on disk, requested with priority and cancellation through a [`Thumbnailer`].
+//! - [`relink`]: finding moved originals by name, size, duration and a head hash.
+//! - [`Catalog`]: the entries by stable [`fc_core::MediaId`], with user overrides kept apart
+//!   from probed data, grouped by recording day.
+//!
+//! # Work and power
+//!
+//! Work runs on short-lived threads that exit when their queue is empty; nothing polls.
+//! Background work follows the [`fc_power::PowerProfile`] it is given and applies a new one
+//! at the next job boundary:
+//!
+//! - Probing a folder uses `background_threads` workers in every profile, since the user
+//!   asked for the import and a probe reads only headers.
+//! - Decoding timestamps to verify proxies, and thumbnails for clips not on screen, run only
+//!   when the profile allows offscreen work (plugged in). On battery they wait or happen on
+//!   demand; cached results are used in every profile.
+//! - Visible thumbnails always run, one decoder thread each.
+
+pub mod cache;
+pub mod catalog;
+pub mod day;
+pub mod discover;
+pub mod error;
+pub mod file;
+mod hash;
+pub mod import;
+pub mod pairing;
+mod pool;
+pub mod qoi;
+pub mod relink;
+pub mod suggest;
+pub mod thumbnail;
+
+#[cfg(test)]
+mod test_support;
+
+pub use cache::{ProbeCache, ProbeKey, ProbeRecord, providers_key};
+pub use catalog::{
+    Catalog, CatalogEntry, DayGroup, EntryWarning, PreviewSource, SourceRole, UserOverrides,
+};
+pub use day::{CalendarDate, DaySource, RecordingDay};
+pub use discover::DiscoveryHints;
+pub use error::CatalogError;
+pub use file::{FileStamp, FileTime, SourceFile};
+pub use import::{
+    ImportEvent, ImportJob, ImportOptions, ImportSummary, ImportedClip, Importer, SkipReason,
+    VerifyPolicy,
+};
+pub use pairing::{
+    FrameSpan, PairingIssue, PairingStatus, PictureShape, ProxyPairing, Side, TimeMapping,
+};
+pub use relink::{Fingerprint, RelinkCandidate, RelinkMatch, RelinkResult};
+pub use suggest::{ProfileSuggestion, SuggestionReason};
+pub use thumbnail::{
+    Thumbnail, ThumbnailCache, ThumbnailColor, ThumbnailEvent, ThumbnailPriority, ThumbnailSize,
+    ThumbnailSpec, ThumbnailTicket, Thumbnailer,
+};

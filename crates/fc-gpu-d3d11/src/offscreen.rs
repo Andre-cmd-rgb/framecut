@@ -1,0 +1,85 @@
+//! A video output that renders offscreen: same decode, import and grade work as the viewer,
+//! without a window. For headless benches and tests.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use fc_media::VideoFrame;
+use fc_render::RenderLook;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+use crate::renderer::{RenderError, Renderer};
+use crate::D3d11Device;
+
+struct State {
+    renderer: Renderer,
+    rtv: ID3D11RenderTargetView,
+    size: (u32, u32),
+}
+
+/// Renders every shown frame into an offscreen target and flushes it to the GPU.
+pub struct OffscreenSink {
+    device: Arc<D3d11Device>,
+    state: Mutex<State>,
+}
+
+// SAFETY: D3D11 work is serialized by the mutex and the device's multithread protection.
+unsafe impl Send for OffscreenSink {}
+unsafe impl Sync for OffscreenSink {}
+
+impl std::fmt::Debug for OffscreenSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OffscreenSink").field("device", &self.device).finish()
+    }
+}
+
+impl OffscreenSink {
+    pub fn new(device: Arc<D3d11Device>, size: (u32, u32)) -> Result<Arc<OffscreenSink>, RenderError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        // SAFETY: valid descriptor; one RTV on the new texture.
+        let rtv = unsafe {
+            let mut tex = None;
+            device.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let mut rtv = None;
+            device.device.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))?;
+            rtv.unwrap()
+        };
+        let renderer = Renderer::new(device.clone())?;
+        Ok(Arc::new(OffscreenSink { device, state: Mutex::new(State { renderer, rtv, size }) }))
+    }
+}
+
+impl fc_playback::VideoSink for OffscreenSink {
+    fn device(&self) -> Option<Arc<dyn fc_media::GpuDevice>> {
+        Some(self.device.clone())
+    }
+
+    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<fc_playback::SinkPresent, String> {
+        let start = Instant::now();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (rtv, size) = (s.rtv.clone(), s.size);
+        let stats = s.renderer.draw(&frame, &look, &rtv, size, Some(8), [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.to_string())?;
+        // SAFETY: submitting recorded work.
+        unsafe { self.device.context.Flush() };
+        Ok(fc_playback::SinkPresent { cpu_time: start.elapsed(), zero_copy: stats.zero_copy })
+    }
+
+    fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: clearing our own target.
+        unsafe { self.device.context.ClearRenderTargetView(&s.rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        Ok(fc_playback::SinkPresent::default())
+    }
+}

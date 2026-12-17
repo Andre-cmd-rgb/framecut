@@ -1,0 +1,1555 @@
+//! The workspace: one project, the current page and everything the panels share (playhead,
+//! selection, marks, layout). Panels are drawn in `ui/`; this file holds state and commands.
+//! Project files are in `project_commands.rs`, grading in `grading.rs`.
+//!
+//! Every change to the timeline goes through [`Project::apply`], so each user action is one
+//! undo step, and reloads the timeline into the playback engine. The view redraws only after a
+//! real change (`cx.notify()`), never on a timer, except while the transport plays, when
+//! playhead updates are limited to 30 per second (see [`pump_updates`]).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
+use fc_media::ProviderRegistry;
+use fc_playback::EngineConfig;
+use fc_playback::grade::LutCache;
+use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
+use fc_timeline::{Clip, Created, Edit, NewClip, Project, Sequence, TrackFlags, TrackKind};
+use futures::StreamExt;
+use futures::channel::mpsc::{self, UnboundedReceiver};
+use gpui::{
+    App, Bounds, Context, FocusHandle, Image, ImageFormat, PathPromptOptions, Pixels, RenderImage,
+    SharedString, Subscription, Task, Window,
+};
+
+use crate::demo;
+use crate::grade::{GradeEditor, GradeField};
+use crate::library::{self, Library, LibraryEvent};
+use crate::media::{Marks, MediaItem};
+use crate::playback::{PlaybackHub, Shown};
+use crate::power::PowerWatch;
+use crate::project_file::ProjectFile;
+use crate::resolver::CatalogResolver;
+use crate::settings::{Layout, Settings};
+use crate::theme::Theme;
+use crate::timescale::{TimeScale, snap_to_frame};
+use crate::transport::{
+    Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, pump_updates,
+    shuttle,
+};
+use crate::ui::timeline::TimelineDrag;
+use crate::viewer::{SurfaceLink, VideoSurface};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Media,
+    Edit,
+    Color,
+    Deliver,
+}
+
+impl Page {
+    pub const ALL: [Page; 4] = [Page::Media, Page::Edit, Page::Color, Page::Deliver];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Media => "Media",
+            Page::Edit => "Edit",
+            Page::Color => "Color",
+            Page::Deliver => "Deliver",
+        }
+    }
+}
+
+/// What the viewer shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerMode {
+    /// The selected media clip, with its own playhead and marks.
+    Source,
+    /// The sequence at the timeline playhead.
+    Timeline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Cut,
+    Color,
+    Audio,
+    Title,
+}
+
+impl InspectorTab {
+    pub const ALL: [InspectorTab; 4] = [
+        InspectorTab::Cut,
+        InspectorTab::Color,
+        InspectorTab::Audio,
+        InspectorTab::Title,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InspectorTab::Cut => "Cut",
+            InspectorTab::Color => "Color",
+            InspectorTab::Audio => "Audio",
+            InspectorTab::Title => "Title",
+        }
+    }
+}
+
+/// The user's preview preference. Originals are used only when the power profile allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Proxy,
+    Original,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DividerKind {
+    Media,
+    Inspector,
+    Timeline,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DividerDrag {
+    pub kind: DividerKind,
+    pub start: gpui::Point<Pixels>,
+    pub start_value: f32,
+}
+
+/// Timeline view state that is not part of the project.
+pub struct TimelineUi {
+    pub scale: TimeScale,
+    /// Track area bounds from the last layout, in window coordinates.
+    pub lanes: Rc<Cell<Bounds<Pixels>>>,
+    pub drag: Option<TimelineDrag>,
+    pub snapping: bool,
+    pub linked: bool,
+    pub fitted: bool,
+}
+
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+pub struct WorkspaceInit {
+    pub settings: Settings,
+    pub settings_path: Option<PathBuf>,
+    pub surface: Box<dyn VideoSurface>,
+    pub demo: bool,
+    /// A project file to open at startup.
+    pub open: Option<PathBuf>,
+    pub power: PowerWatch,
+    pub power_changes: UnboundedReceiver<PowerProfile>,
+    /// The media providers registered at startup; the engine and catalog see only the registry.
+    pub providers: ProviderRegistry,
+}
+
+pub struct Workspace {
+    pub editor_focus: FocusHandle,
+    pub palette_focus: FocusHandle,
+    pub project: Project,
+    /// Where the project is saved and whether it has unsaved changes.
+    pub file: ProjectFile,
+    pub seq: usize,
+    pub page: Page,
+    pub viewer_mode: ViewerMode,
+    pub playhead: Time,
+    pub timeline_rate: Rational,
+    pub source_time: Time,
+    pub source_rate: Rational,
+    pub selection: Vec<ClipId>,
+    pub timeline_marks: Marks,
+    pub media: Vec<MediaItem>,
+    pub selected_media: Option<MediaId>,
+    pub marks: HashMap<MediaId, Marks>,
+    pub thumbnails: HashMap<MediaId, Arc<RenderImage>>,
+    pub tl: TimelineUi,
+    pub layout: Layout,
+    pub divider_drag: Option<DividerDrag>,
+    pub scrubbing_source: bool,
+    /// Source trim bar bounds from the last layout, in window coordinates.
+    pub scrub_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub icon: Arc<Image>,
+    pub palette: Option<PaletteState>,
+    pub inspector_tab: InspectorTab,
+    pub power: PowerProfile,
+    pub quality: Quality,
+    pub wait_for_power: bool,
+    pub export_preset: usize,
+    pub surface: SurfaceLink,
+    pub message: Option<(SharedString, bool)>,
+    /// The media catalog, its importer and thumbnailer.
+    pub library: Library,
+    /// The Color inspector's drag and before/after state.
+    pub grade: GradeEditor,
+    /// Grade slider tracks from the last layout, in window coordinates.
+    pub grade_sliders: Rc<RefCell<HashMap<GradeField, Bounds<Pixels>>>>,
+    /// What the viewer shows, from the engine's sink.
+    pub shown: Option<Shown>,
+    pub(crate) resolver: Arc<CatalogResolver>,
+    pub(crate) luts: LutCache,
+    pub(crate) hub: Option<Rc<PlaybackHub>>,
+    pub(crate) autosave_task: Option<Task<()>>,
+    pub(crate) save_task: Option<Task<()>>,
+    /// A save asked for while another was writing; runs when it finishes.
+    pub(crate) save_again: Option<PathBuf>,
+    pub(crate) window_title: String,
+    settings_path: Option<PathBuf>,
+    timeline_transport: Rc<dyn Transport>,
+    source_transport: Rc<dyn Transport>,
+    shuttle_hint_shown: bool,
+    message_task: Option<Task<()>>,
+    _power: PowerWatch,
+    _transport_subscriptions: Vec<TransportSubscription>,
+    _tasks: Vec<Task<()>>,
+    _appearance: Subscription,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, init: WorkspaceInit) -> Workspace {
+        let editor_focus = cx.focus_handle();
+        let palette_focus = cx.focus_handle();
+        window.focus(&editor_focus, cx);
+
+        let (project, media) = if init.demo {
+            let d = demo::demo();
+            (d.project, d.media)
+        } else {
+            (demo::empty(), Vec::new())
+        };
+        let file = ProjectFile::new(if init.demo { "Demo" } else { "Untitled" });
+
+        let power_watch = init.power;
+        let power = power_watch.policy.current();
+        let providers = init.providers;
+
+        // The catalog reports from its own threads; forward to the UI in batches.
+        let (library_tx, mut library_rx) = mpsc::unbounded::<LibraryEvent>();
+        let library = Library::new(
+            providers.clone(),
+            &power,
+            library_tx,
+            library::cache_dir().as_deref(),
+        );
+        let library_task = cx.spawn(async move |this, cx| {
+            while let Some(event) = library_rx.next().await {
+                let mut events = vec![event];
+                while let Ok(next) = library_rx.try_recv() {
+                    events.push(next);
+                }
+                if this
+                    .update(cx, |this, cx| this.apply_library_events(events, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // The engine presents into the platform surface. Without one, a stub clock stands in.
+        let surface = SurfaceLink::new(init.surface);
+        let resolver = Arc::new(CatalogResolver::default());
+        let hub = surface.sink().map(|sink| {
+            PlaybackHub::new(
+                sink,
+                providers,
+                power,
+                Arc::clone(&resolver) as _,
+                EngineConfig::default(),
+            )
+        });
+        let (timeline_transport, source_transport): (Rc<dyn Transport>, Rc<dyn Transport>) =
+            match &hub {
+                Some(h) => (
+                    Rc::new(h.transport(Slot::Timeline)),
+                    Rc::new(h.transport(Slot::Source)),
+                ),
+                None => {
+                    let make = |cx: &App| -> Rc<dyn Transport> {
+                        Rc::new(StubTransport::new(
+                            cx.foreground_executor().clone(),
+                            cx.background_executor().clone(),
+                        ))
+                    };
+                    (make(cx), make(cx))
+                }
+            };
+
+        // Transport updates may come from any thread; forward them to the UI.
+        let (status_tx, status_rx) = mpsc::unbounded::<(Slot, TransportStatus)>();
+        let mut subscriptions = Vec::new();
+        for (slot, transport) in [
+            (Slot::Timeline, &timeline_transport),
+            (Slot::Source, &source_transport),
+        ] {
+            let tx = status_tx.clone();
+            subscriptions.push(transport.subscribe(Box::new(move |status| {
+                let _ = tx.unbounded_send((slot, status));
+            })));
+        }
+        let transport_task = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            pump_updates(
+                status_rx,
+                |latest| {
+                    this.update(cx, |this, cx| this.apply_transport(latest, cx))
+                        .ok()
+                },
+                |d| executor.timer(d),
+            )
+            .await;
+        });
+
+        let mut power_rx = init.power_changes;
+        let power_task = cx.spawn(async move |this, cx| {
+            while let Some(mut profile) = power_rx.next().await {
+                while let Ok(next) = power_rx.try_recv() {
+                    profile = next;
+                }
+                if this
+                    .update(cx, |this, cx| this.set_power_profile(profile, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let appearance = cx.observe_window_appearance(window, |_, window, cx| {
+            cx.set_global(Theme::for_appearance(window.appearance()));
+            cx.notify();
+        });
+
+        // Closing the window with unsaved changes asks first.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |ws, cx| ws.should_close(window, cx))
+                .unwrap_or(true)
+        });
+
+        let rate = project
+            .sequence(0)
+            .map_or(FrameRate::FPS_24, Sequence::frame_rate);
+        let mut ws = Workspace {
+            editor_focus,
+            palette_focus,
+            project,
+            file,
+            seq: 0,
+            page: Page::Edit,
+            viewer_mode: ViewerMode::Timeline,
+            playhead: Time::ZERO,
+            timeline_rate: Rational::ZERO,
+            source_time: Time::ZERO,
+            source_rate: Rational::ZERO,
+            selection: Vec::new(),
+            timeline_marks: Marks::default(),
+            selected_media: media.first().map(|m| m.id),
+            media,
+            marks: HashMap::new(),
+            thumbnails: HashMap::new(),
+            tl: TimelineUi {
+                scale: TimeScale::new(rate),
+                lanes: Rc::new(Cell::new(Bounds::default())),
+                drag: None,
+                snapping: true,
+                linked: true,
+                fitted: false,
+            },
+            layout: init.settings.layout,
+            divider_drag: None,
+            scrubbing_source: false,
+            scrub_bounds: Rc::new(Cell::new(Bounds::default())),
+            icon: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/framecut.png").to_vec(),
+            )),
+            palette: None,
+            inspector_tab: InspectorTab::Cut,
+            power,
+            quality: Quality::Proxy,
+            wait_for_power: true,
+            export_preset: 0,
+            surface,
+            message: None,
+            library,
+            grade: GradeEditor::default(),
+            grade_sliders: Rc::new(RefCell::new(HashMap::new())),
+            shown: None,
+            resolver,
+            luts: LutCache::default(),
+            hub,
+            autosave_task: None,
+            save_task: None,
+            save_again: None,
+            window_title: String::new(),
+            settings_path: init.settings_path,
+            timeline_transport,
+            source_transport,
+            shuttle_hint_shown: false,
+            message_task: None,
+            _power: power_watch,
+            _transport_subscriptions: subscriptions,
+            _tasks: vec![transport_task, power_task, library_task],
+            _appearance: appearance,
+        };
+        ws.reload_timeline_program();
+        ws.reload_source_program();
+        ws.sync_viewer();
+        if let Some(path) = init.open {
+            ws.open_project_at(path, window, cx);
+        }
+        ws
+    }
+
+    // ----- Queries -----------------------------------------------------------------------
+
+    pub fn sequence(&self) -> &Sequence {
+        self.project
+            .sequence(self.seq)
+            .expect("the open sequence exists")
+    }
+
+    pub fn rate(&self) -> FrameRate {
+        self.sequence().frame_rate()
+    }
+
+    /// The viewer mode the current page actually uses.
+    pub fn effective_viewer(&self) -> ViewerMode {
+        match self.page {
+            Page::Media => ViewerMode::Source,
+            Page::Edit => self.viewer_mode,
+            Page::Color | Page::Deliver => ViewerMode::Timeline,
+        }
+    }
+
+    fn transport(&self, which: ViewerMode) -> &Rc<dyn Transport> {
+        match which {
+            ViewerMode::Source => &self.source_transport,
+            ViewerMode::Timeline => &self.timeline_transport,
+        }
+    }
+
+    /// Current time and rate of what the viewer shows.
+    pub fn viewer_time(&self) -> (Time, Rational) {
+        match self.effective_viewer() {
+            ViewerMode::Source => (self.source_time, self.source_rate),
+            ViewerMode::Timeline => (self.playhead, self.timeline_rate),
+        }
+    }
+
+    pub fn viewer_duration(&self) -> Time {
+        match self.effective_viewer() {
+            ViewerMode::Source => self
+                .selected_item()
+                .and_then(|m| m.duration)
+                .unwrap_or_default(),
+            ViewerMode::Timeline => self.sequence().duration(),
+        }
+    }
+
+    /// Whether the native video surface has a picture to show. Without one (no program, a gap
+    /// or an offline clip) it is hidden and GPUI's placeholder with the timecode shows.
+    pub fn viewer_has_picture(&self) -> bool {
+        self.hub.as_ref().is_some_and(|h| h.active_has_program())
+            && !matches!(self.shown, Some(Shown::Gap))
+    }
+
+    pub fn media_item(&self, id: MediaId) -> Option<&MediaItem> {
+        self.media.iter().find(|m| m.id == id)
+    }
+
+    pub fn selected_item(&self) -> Option<&MediaItem> {
+        self.selected_media.and_then(|id| self.media_item(id))
+    }
+
+    /// Display name of a clip: its media's name, or the file name.
+    pub fn clip_name(&self, clip: &Clip) -> String {
+        if let Some(item) = self.media_item(clip.media) {
+            return item.name.clone();
+        }
+        self.project
+            .media_ref(clip.media)
+            .and_then(|m| m.path.file_stem())
+            .map_or_else(
+                || clip.media.to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            )
+    }
+
+    /// `V1`, `V2`, `A1`...
+    pub fn track_label(&self, track: TrackId) -> String {
+        let seq = self.sequence();
+        let Some(kind) = seq.track(track).map(|t| t.kind()) else {
+            return String::new();
+        };
+        let n = seq
+            .tracks_of(kind)
+            .position(|t| t.id() == track)
+            .unwrap_or(0)
+            + 1;
+        match kind {
+            TrackKind::Video => format!("V{n}"),
+            TrackKind::Audio => format!("A{n}"),
+        }
+    }
+
+    fn first_track(&self, kind: TrackKind) -> Option<TrackId> {
+        self.sequence().tracks_of(kind).next().map(|t| t.id())
+    }
+
+    /// Clip starts and ends on every track, sorted, without duplicates.
+    pub fn edit_points(&self) -> Vec<Time> {
+        let mut points: Vec<Time> = self
+            .sequence()
+            .tracks()
+            .flat_map(|t| t.clips())
+            .flat_map(|c| [c.timeline_start, c.timeline_end()])
+            .collect();
+        points.push(Time::ZERO);
+        points.sort();
+        points.dedup();
+        points
+    }
+
+    pub fn effective_quality(&self) -> Quality {
+        match (self.quality, self.power.preview) {
+            (Quality::Original, PreviewCeiling::OriginalsAtViewerSize) => Quality::Original,
+            _ => Quality::Proxy,
+        }
+    }
+
+    pub fn quality_label(&self) -> &'static str {
+        match self.effective_quality() {
+            Quality::Proxy => "Camera proxy",
+            Quality::Original => "Original media",
+        }
+    }
+
+    pub fn power_label(&self) -> &'static str {
+        match self.power.kind {
+            ProfileKind::Battery => "On battery",
+            ProfileKind::PluggedIn => "Plugged in",
+        }
+    }
+
+    /// How the frame on screen was decoded, for the status bar: `Proxy · GPU decode`.
+    pub fn decode_label(&self) -> Option<String> {
+        let shown = self.shown?;
+        let (gpu, width, height) = match shown {
+            Shown::Gap => return None,
+            Shown::Frame { gpu, width, height } => (gpu, width, height),
+        };
+        let (time, _) = self.viewer_time();
+        let media = match self.effective_viewer() {
+            ViewerMode::Source => self.selected_media,
+            ViewerMode::Timeline => self.sequence().at(time).video.first().map(|l| l.media),
+        };
+        let source = media
+            .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
+            .map(|proxy| if proxy { "Proxy" } else { "Original" });
+        let decode = if gpu { "GPU decode" } else { "CPU decode" };
+        Some(match source {
+            Some(s) => format!("{s} {width}×{height} · {decode}"),
+            None => format!("{width}×{height} · {decode}"),
+        })
+    }
+
+    pub fn is_mac(&self, cx: &App) -> bool {
+        cx.platform_info().os == gpui::OperatingSystem::Mac
+    }
+
+    // ----- State changes -----------------------------------------------------------------
+
+    fn apply_transport(
+        &mut self,
+        latest: [Option<TransportStatus>; 2],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(s) = latest[Slot::Timeline as usize] {
+            changed |= self.playhead != s.time || self.timeline_rate != s.rate;
+            self.playhead = s.time;
+            self.timeline_rate = s.rate;
+            if !s.rate.is_zero() {
+                let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+                if width > 0.0 {
+                    self.tl.scale.reveal(s.time, width);
+                }
+            }
+        }
+        if let Some(s) = latest[Slot::Source as usize] {
+            changed |= self.source_time != s.time || self.source_rate != s.rate;
+            self.source_time = s.time;
+            self.source_rate = s.rate;
+        }
+        let shown = self.hub.as_ref().and_then(|h| h.shown());
+        changed |= shown != self.shown;
+        self.shown = shown;
+        if changed {
+            cx.notify();
+        }
+        !self.timeline_rate.is_zero() || !self.source_rate.is_zero()
+    }
+
+    pub(crate) fn reload_timeline_program(&mut self) {
+        // Before/after: the same timeline without grades.
+        let seq = self
+            .grade
+            .bypass
+            .then(|| crate::grade::without_grades(&self.project, self.seq))
+            .flatten()
+            .unwrap_or_else(|| self.sequence().clone());
+        self.timeline_transport.load(Program::Timeline(seq));
+    }
+
+    fn reload_source_program(&mut self) {
+        let rate = self.rate();
+        let program = self.selected_item().map(|m| Program::Source {
+            media: m.id,
+            frame_rate: rate,
+            duration: m.duration.unwrap_or_default(),
+            has_audio: self
+                .library
+                .catalog
+                .get(m.id)
+                .is_some_and(|e| e.original.description.audio().is_some()),
+        });
+        if let Some(p) = program {
+            self.source_transport.load(p);
+        }
+    }
+
+    /// Puts the program the viewer shows into the engine.
+    pub(crate) fn sync_viewer(&self) {
+        self.transport(self.effective_viewer()).activate();
+    }
+
+    /// Applies one edit as one undo step. Shows the error and returns `None` if refused.
+    pub fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) -> Option<Created> {
+        let label = edit.label();
+        match self.project.apply(self.seq, edit) {
+            Ok(created) => {
+                self.after_project_change(cx);
+                Some(created)
+            }
+            Err(e) => {
+                self.show_message(format!("{label}: {e}"), true, cx);
+                None
+            }
+        }
+    }
+
+    fn after_project_change(&mut self, cx: &mut Context<Self>) {
+        let seq = self.sequence();
+        let keep: Vec<ClipId> = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| seq.clip(*id).is_some())
+            .collect();
+        self.selection = keep;
+        self.reload_timeline_program();
+        self.project_changed(cx);
+        cx.notify();
+    }
+
+    pub fn show_message(
+        &mut self,
+        text: impl Into<SharedString>,
+        error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.message = Some((text.into(), error));
+        // One timer to clear it; replaced (and so cancelled) by the next message.
+        self.message_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.message = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn save_settings(&self) {
+        if let Some(path) = &self.settings_path {
+            let settings = Settings {
+                layout: self.layout,
+            };
+            if let Err(e) = settings.save(path) {
+                eprintln!("framecut: cannot save settings to {}: {e}", path.display());
+            }
+        }
+    }
+
+    /// Takes a new power profile: the engine, thumbnails and imports follow it at their next
+    /// safe point. While paused, the frame on screen is resolved again if the preview quality
+    /// changed; playback is never interrupted to switch.
+    fn set_power_profile(&mut self, profile: PowerProfile, cx: &mut Context<Self>) {
+        if profile == self.power {
+            return;
+        }
+        let quality = self.effective_quality();
+        self.power = profile;
+        if let Some(h) = &self.hub {
+            h.set_profile(profile);
+        }
+        self.library.set_power_profile(&profile);
+        let paused = self.timeline_rate.is_zero() && self.source_rate.is_zero();
+        if self.effective_quality() != quality && paused {
+            self.refresh_resolver(None);
+        }
+        cx.notify();
+    }
+
+    /// Rebuilds the resolver from the catalog and hands it to the engine. `changed` limits the
+    /// engine reload to programs that use those sources; `None` reloads the one on screen.
+    pub(crate) fn refresh_resolver(&mut self, changed: Option<&HashSet<MediaId>>) {
+        self.resolver = Arc::new(CatalogResolver::build(
+            &self.library.catalog,
+            self.library.profiles(),
+            self.quality == Quality::Original,
+        ));
+        if let Some(h) = &self.hub {
+            h.set_resolver(Arc::clone(&self.resolver) as _, changed);
+        }
+    }
+
+    /// Moves the timeline playhead (snapped to a frame) and shows the timeline.
+    pub fn seek_timeline(&mut self, time: Time, cx: &mut Context<Self>) {
+        let rate = self.rate();
+        let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
+        self.playhead = t;
+        self.timeline_transport.seek(t);
+        cx.notify();
+    }
+
+    pub fn seek_source(&mut self, time: Time, cx: &mut Context<Self>) {
+        let rate = self.rate();
+        let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
+        self.source_time = t;
+        self.source_transport.seek(t);
+        cx.notify();
+    }
+
+    fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+        match self.effective_viewer() {
+            ViewerMode::Source => self.seek_source(time, cx),
+            ViewerMode::Timeline => {
+                self.seek_timeline(time, cx);
+                let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+                if width > 0.0 {
+                    self.tl.scale.reveal(self.playhead, width);
+                }
+            }
+        }
+    }
+
+    /// Shows `mode` in the viewer (on the Edit page) and pauses the other transport.
+    pub fn set_viewer_mode(&mut self, mode: ViewerMode, cx: &mut Context<Self>) {
+        if self.viewer_mode != mode {
+            self.transport(self.viewer_mode).pause();
+            self.viewer_mode = mode;
+            self.sync_viewer();
+            cx.notify();
+        }
+    }
+
+    pub fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
+        let before = self.effective_viewer();
+        self.page = page;
+        if self.effective_viewer() != before {
+            self.transport(before).pause();
+            self.sync_viewer();
+        }
+        if page == Page::Color {
+            self.inspector_tab = InspectorTab::Color;
+        } else if self.inspector_tab == InspectorTab::Color && page == Page::Edit {
+            self.inspector_tab = InspectorTab::Cut;
+        }
+        window.focus(&self.editor_focus, cx);
+        cx.notify();
+    }
+
+    pub fn select_media(&mut self, id: MediaId, cx: &mut Context<Self>) {
+        if self.selected_media != Some(id) {
+            self.source_transport.pause();
+            self.selected_media = Some(id);
+            self.source_time = Time::ZERO;
+            self.reload_source_program();
+            self.source_transport.seek(Time::ZERO);
+        }
+        self.verify_when_opened(id);
+        self.set_viewer_mode(ViewerMode::Source, cx);
+        cx.notify();
+    }
+
+    /// On battery, proxies are checked when a clip is opened rather than during the import.
+    fn verify_when_opened(&mut self, id: MediaId) {
+        if !self.power.background.thumbnails_offscreen {
+            self.library.verify_on_demand(id);
+        }
+    }
+
+    /// Selects a clip (and its linked clips when linked selection is on). With `toggle`, adds
+    /// or removes it instead of replacing the selection.
+    pub fn select_clip(&mut self, id: ClipId, toggle: bool, cx: &mut Context<Self>) {
+        let group = if self.tl.linked {
+            self.sequence().linked(id)
+        } else {
+            vec![id]
+        };
+        if toggle {
+            if self.selection.contains(&id) {
+                self.selection.retain(|c| !group.contains(c));
+            } else {
+                for c in group {
+                    if !self.selection.contains(&c) {
+                        self.selection.push(c);
+                    }
+                }
+            }
+        } else if !self.selection.contains(&id) {
+            self.selection = group;
+        }
+        self.set_viewer_mode(ViewerMode::Timeline, cx);
+        cx.notify();
+    }
+
+    pub fn set_track_flags(&mut self, track: TrackId, flags: TrackFlags, cx: &mut Context<Self>) {
+        self.apply_edit(Edit::SetTrackFlags { track, flags }, cx);
+    }
+
+    /// Takes a batch of catalog reports: new and refreshed clips, proxy checks, thumbnails and
+    /// finished imports.
+    fn apply_library_events(&mut self, events: Vec<LibraryEvent>, cx: &mut Context<Self>) {
+        let mut changed: HashSet<MediaId> = HashSet::new();
+        let mut project_changed = false;
+        for event in events {
+            match event {
+                LibraryEvent::Import { generation, .. } if !self.library.is_current(generation) => {
+                }
+                LibraryEvent::Import { source, event, .. } => match event {
+                    ImportEvent::Clip { clip, .. } => {
+                        let (id, added) = self.library.add_clip(&mut self.project, *clip);
+                        project_changed |= added;
+                        changed.insert(id);
+                    }
+                    ImportEvent::Verified { original, pairing } => {
+                        if let Some(id) = self.library.catalog.set_verified(*original, *pairing) {
+                            self.library.verification_done(id);
+                            changed.insert(id);
+                        }
+                    }
+                    ImportEvent::Finished(summary) => {
+                        let (text, error) = import_message(&source, &summary);
+                        self.show_message(text, error, cx);
+                    }
+                    ImportEvent::Failed { path, error } => {
+                        eprintln!("framecut: cannot import {}: {error}", path.display());
+                    }
+                    ImportEvent::ScanFinished { .. } | ImportEvent::Skipped { .. } => {}
+                },
+                LibraryEvent::Thumbnail(ThumbnailEvent::Ready {
+                    media, thumbnail, ..
+                }) => {
+                    let asked = self.library.thumbnail_finished(media);
+                    if asked && let Some(item) = self.media.iter_mut().find(|m| m.id == media) {
+                        item.thumbnail = Some(library::thumbnail(&thumbnail));
+                        self.thumbnails.remove(&media);
+                    }
+                }
+                LibraryEvent::Thumbnail(ThumbnailEvent::Failed { media, error, .. }) => {
+                    let _ = self.library.thumbnail_finished(media);
+                    eprintln!("framecut: no thumbnail for {media}: {error}");
+                }
+            }
+        }
+        if changed.is_empty() {
+            cx.notify();
+            return;
+        }
+        for &id in &changed {
+            if let Some(entry) = self.library.catalog.get(id) {
+                project_changed |= library::sync_media_ref(&mut self.project, entry);
+            }
+            self.upsert_item(id);
+        }
+        let catalog = &self.library.catalog;
+        self.media.sort_by_cached_key(|m| {
+            (
+                m.day.clone(),
+                library::recording_order(catalog.get(m.id), &m.name),
+            )
+        });
+        if project_changed {
+            self.project_changed(cx);
+        }
+        self.refresh_resolver(Some(&changed));
+        if self.selected_media.is_some_and(|id| changed.contains(&id)) {
+            self.reload_source_program();
+        }
+        cx.notify();
+    }
+
+    /// Adds or refreshes the browser item for a catalog entry and asks for its thumbnail.
+    fn upsert_item(&mut self, id: MediaId) {
+        let Some(entry) = self.library.catalog.get(id) else {
+            return;
+        };
+        let mut item = library::media_item(entry);
+        match self.media.iter_mut().find(|m| m.id == id) {
+            Some(existing) => {
+                item.thumbnail = existing.thumbnail.take();
+                *existing = item;
+            }
+            None => self.media.push(item),
+        }
+        if self
+            .media_item(id)
+            .is_some_and(|m| m.thumbnail.is_none() && m.duration.is_some())
+            && entry.video().is_some()
+        {
+            self.library.request_thumbnail(id);
+        }
+        if self.selected_media.is_none() {
+            self.selected_media = Some(id);
+        }
+    }
+
+    /// Imports dropped or chosen folders and files through the catalog.
+    pub fn import_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.library.import(paths);
+        let what = match paths {
+            [one] => one.file_name().map_or_else(
+                || one.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            many => format!("{} items", many.len()),
+        };
+        self.show_message(format!("Importing {what}…"), false, cx);
+    }
+
+    fn step_frames(&mut self, frames: i64, cx: &mut Context<Self>) {
+        let mode = self.effective_viewer();
+        self.transport(mode).pause();
+        let rate = self.rate();
+        let (t, _) = self.viewer_time();
+        let index = rate.frame_at(t, Rounding::Down) + frames;
+        let mut target = rate.time_of_frame(index.max(0));
+        let end = self.viewer_duration();
+        if end > Time::ZERO {
+            let last = rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0));
+            target = target.min(last);
+        }
+        self.seek_viewer(target, cx);
+    }
+
+    /// J/K/L. The engine plays forwards at 1× only for now: L plays at 1×, and J steps back
+    /// one second per press instead of playing backwards.
+    fn shuttle_to(&mut self, forward: Option<bool>, cx: &mut Context<Self>) {
+        let mode = self.effective_viewer();
+        let transport = Rc::clone(self.transport(mode));
+        match forward {
+            None => transport.pause(),
+            Some(f) => {
+                let (_, rate) = self.viewer_time();
+                let next = shuttle(rate, f);
+                if transport.supports_rate(next) {
+                    transport.play(next);
+                } else if f {
+                    if rate != Rational::ONE {
+                        transport.play(Rational::ONE);
+                    }
+                    self.shuttle_hint(cx);
+                } else {
+                    let second = crate::timecode::nominal_fps(self.rate());
+                    self.step_frames(-second, cx);
+                    self.shuttle_hint(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn shuttle_hint(&mut self, cx: &mut Context<Self>) {
+        if !self.shuttle_hint_shown {
+            self.shuttle_hint_shown = true;
+            self.show_message(
+                "Playback runs at 1× for now: L plays, J steps back one second",
+                false,
+                cx,
+            );
+        }
+    }
+
+    // ----- Commands (see commands.rs for keys) ----------------------------------------------
+
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            window.focus(&self.editor_focus, cx);
+        } else {
+            self.palette = Some(PaletteState {
+                query: String::new(),
+                selected: 0,
+            });
+            window.focus(&self.palette_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn show_media_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page(Page::Media, window, cx);
+    }
+
+    pub fn show_edit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page(Page::Edit, window, cx);
+    }
+
+    pub fn show_color_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page(Page::Color, window, cx);
+    }
+
+    pub fn show_deliver_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page(Page::Deliver, window, cx);
+    }
+
+    pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.effective_viewer();
+        let transport = Rc::clone(self.transport(mode));
+        if transport.status().rate.is_zero() {
+            transport.play(Rational::ONE);
+        } else {
+            transport.pause();
+        }
+        cx.notify();
+    }
+
+    pub fn shuttle_reverse(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.shuttle_to(Some(false), cx);
+    }
+
+    pub fn shuttle_stop(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.shuttle_to(None, cx);
+    }
+
+    pub fn shuttle_forward(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.shuttle_to(Some(true), cx);
+    }
+
+    pub fn step_back(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_frames(-1, cx);
+    }
+
+    pub fn step_forward(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_frames(1, cx);
+    }
+
+    pub fn step_back_second(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let fps = crate::timecode::nominal_fps(self.rate());
+        self.step_frames(-fps, cx);
+    }
+
+    pub fn step_forward_second(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let fps = crate::timecode::nominal_fps(self.rate());
+        self.step_frames(fps, cx);
+    }
+
+    fn jump_points(&self) -> Vec<Time> {
+        match self.effective_viewer() {
+            ViewerMode::Timeline => self.edit_points(),
+            ViewerMode::Source => {
+                let marks = self
+                    .selected_media
+                    .and_then(|id| self.marks.get(&id))
+                    .copied()
+                    .unwrap_or_default();
+                let mut v: Vec<Time> = [Some(Time::ZERO), marks.mark_in, marks.mark_out]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            }
+        }
+    }
+
+    pub fn previous_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let (t, _) = self.viewer_time();
+        if let Some(p) = self.jump_points().into_iter().rev().find(|p| *p < t) {
+            self.transport(self.effective_viewer()).pause();
+            self.seek_viewer(p, cx);
+        }
+    }
+
+    pub fn next_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let (t, _) = self.viewer_time();
+        let end = self.viewer_duration();
+        if let Some(p) = self.jump_points().into_iter().find(|p| *p > t && *p < end) {
+            self.transport(self.effective_viewer()).pause();
+            self.seek_viewer(p, cx);
+        }
+    }
+
+    pub fn go_to_start(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.transport(self.effective_viewer()).pause();
+        self.seek_viewer(Time::ZERO, cx);
+    }
+
+    pub fn go_to_end(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.transport(self.effective_viewer()).pause();
+        let end = self.viewer_duration();
+        let rate = self.rate();
+        let last = rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0));
+        self.seek_viewer(last, cx);
+    }
+
+    pub fn mark_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_mark(true, cx);
+    }
+
+    pub fn mark_out(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_mark(false, cx);
+    }
+
+    fn set_mark(&mut self, is_in: bool, cx: &mut Context<Self>) {
+        let rate = self.rate();
+        match self.effective_viewer() {
+            ViewerMode::Source => {
+                let Some(id) = self.selected_media else {
+                    self.show_message("Select a clip in the media browser first", true, cx);
+                    return;
+                };
+                let t = self.source_time;
+                let marks = self.marks.entry(id).or_default();
+                if is_in {
+                    marks.mark_in = Some(t);
+                    if marks.mark_out.is_some_and(|o| o <= t) {
+                        marks.mark_out = None;
+                    }
+                } else {
+                    // Out is exclusive: it marks the end of the frame under the playhead.
+                    let out = t + rate.frame_duration();
+                    marks.mark_out = Some(out);
+                    if marks.mark_in.is_some_and(|i| i >= out) {
+                        marks.mark_in = None;
+                    }
+                }
+            }
+            ViewerMode::Timeline => {
+                let t = self.playhead;
+                let m = &mut self.timeline_marks;
+                if is_in {
+                    m.mark_in = Some(t);
+                    if m.mark_out.is_some_and(|o| o <= t) {
+                        m.mark_out = None;
+                    }
+                } else {
+                    let out = t + rate.frame_duration();
+                    m.mark_out = Some(out);
+                    if m.mark_in.is_some_and(|i| i >= out) {
+                        m.mark_in = None;
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_marks(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        match self.effective_viewer() {
+            ViewerMode::Source => {
+                if let Some(id) = self.selected_media {
+                    self.marks.remove(&id);
+                }
+            }
+            ViewerMode::Timeline => self.timeline_marks = Marks::default(),
+        }
+        cx.notify();
+    }
+
+    /// Appends the selected media clip's marked range to the end of V1 and A1, as one undo
+    /// step, and moves the playhead to the end of it.
+    pub fn append_to_timeline(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.selected_item().cloned() else {
+            self.show_message("Select a clip in the media browser first", true, cx);
+            return;
+        };
+        let marks = self.marks.get(&item.id).copied().unwrap_or_default();
+        let Some((start, end)) = marks.range(item.duration) else {
+            let why = if item.duration.is_none() {
+                "its length is not known yet; mark in and out first"
+            } else {
+                "the marked range is empty"
+            };
+            self.show_message(format!("Cannot append {}: {why}", item.name), true, cx);
+            return;
+        };
+        self.verify_when_opened(item.id);
+        let rate = self.rate();
+        // Whole sequence frames, so later edits stay on the grid.
+        let frames = rate.frame_at(end - start, Rounding::Down).max(1);
+        let duration = rate.time_of_frame(frames);
+        let tracks: Vec<TrackId> = [TrackKind::Video, TrackKind::Audio]
+            .into_iter()
+            .filter_map(|k| self.first_track(k))
+            .collect();
+        let edit = Edit::Append {
+            tracks,
+            clip: NewClip::new(item.id, start, duration),
+        };
+        if let Some(created) = self.apply_edit(edit, cx)
+            && let Some(first) = created
+                .clips
+                .first()
+                .and_then(|id| self.sequence().clip(*id))
+        {
+            let end = first.timeline_end();
+            self.selection = created.clips.clone();
+            self.seek_timeline(end, cx);
+            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+            if width > 0.0 {
+                self.tl.scale.reveal(end, width);
+            }
+            self.show_message(format!("Appended {}", item.name), false, cx);
+        }
+    }
+
+    /// Splits at the playhead: the selected clips under it, or else the top clip under it.
+    pub fn split_at_playhead(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.playhead;
+        let seq = self.sequence();
+        let inside = |c: &Clip| c.timeline_start < at && at < c.timeline_end();
+        let selected: Vec<ClipId> = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| seq.clip(*id).is_some_and(inside))
+            .collect();
+        let targets = if selected.is_empty() {
+            let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
+            let audio = seq.tracks_of(TrackKind::Audio);
+            video
+                .into_iter()
+                .rev()
+                .chain(audio)
+                .filter(|t| !t.flags().locked)
+                .filter_map(|t| t.clip_at(at))
+                .find(|c| inside(c))
+                .map(|c| vec![c.id])
+                .unwrap_or_default()
+        } else {
+            // One split per link group; linked partners are cut with their clip.
+            let mut seen = Vec::new();
+            let mut out = Vec::new();
+            for id in selected {
+                if !seen.contains(&id) {
+                    seen.extend(seq.linked(id));
+                    out.push(id);
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            self.show_message("No clip under the playhead to split", true, cx);
+            return;
+        }
+        if targets.len() > 1 {
+            self.show_message(
+                "Splitting the first selected clip; select one clip (or one linked group) to split it",
+                false,
+                cx,
+            );
+        }
+        let edit = Edit::Split {
+            clip: targets[0],
+            at,
+            with_linked: self.tl.linked,
+        };
+        self.apply_edit(edit, cx);
+    }
+
+    pub fn delete_selection(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let edit = Edit::Delete {
+            clips: self.selection.clone(),
+            with_linked: self.tl.linked,
+        };
+        if self.apply_edit(edit, cx).is_some() {
+            self.selection.clear();
+        }
+    }
+
+    pub fn ripple_delete(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(&clip) = self.selection.first() else {
+            return;
+        };
+        let edit = Edit::RippleDelete {
+            clip,
+            with_linked: self.tl.linked,
+        };
+        if self.apply_edit(edit, cx).is_some() {
+            self.selection.clear();
+        }
+    }
+
+    pub fn undo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let label = self.project.undo_label();
+        if self.project.undo() {
+            self.after_project_change(cx);
+            self.show_message(format!("Undo {}", label.unwrap_or("")), false, cx);
+        }
+    }
+
+    pub fn redo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let label = self.project.redo_label();
+        if self.project.redo() {
+            self.after_project_change(cx);
+            self.show_message(format!("Redo {}", label.unwrap_or("")), false, cx);
+        }
+    }
+
+    pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.selection = self
+            .sequence()
+            .tracks()
+            .flat_map(|t| t.clips())
+            .map(|c| c.id)
+            .collect();
+        cx.notify();
+    }
+
+    pub fn deselect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tl.drag.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if !self.selection.is_empty() {
+            self.selection.clear();
+            cx.notify();
+        }
+    }
+
+    fn zoom(&mut self, factor: f64, cx: &mut Context<Self>) {
+        let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+        let x = self.tl.scale.x_of(self.playhead);
+        let anchor = if (0.0..=width).contains(&x) {
+            x
+        } else {
+            width / 2.0
+        };
+        self.tl.scale.zoom_around(factor, anchor);
+        cx.notify();
+    }
+
+    pub fn zoom_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom(1.5, cx);
+    }
+
+    pub fn zoom_out(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom(1.0 / 1.5, cx);
+    }
+
+    pub fn zoom_to_fit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+        if width > 0.0 {
+            let d = self.sequence().duration();
+            self.tl.scale.fit(d, width);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_snapping(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.tl.snapping = !self.tl.snapping;
+        let state = if self.tl.snapping { "on" } else { "off" };
+        self.show_message(format!("Snapping {state}"), false, cx);
+    }
+
+    pub fn toggle_linked_selection(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.tl.linked = !self.tl.linked;
+        let state = if self.tl.linked { "on" } else { "off" };
+        self.show_message(format!("Linked selection {state}"), false, cx);
+    }
+
+    pub fn toggle_media_browser(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.layout.media_open = !self.layout.media_open;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn toggle_inspector(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.layout.inspector_open = !self.layout.inspector_open;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn toggle_viewer_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Edit {
+            self.set_page(Page::Edit, window, cx);
+        }
+        let next = match self.viewer_mode {
+            ViewerMode::Source => ViewerMode::Timeline,
+            ViewerMode::Timeline => ViewerMode::Source,
+        };
+        self.set_viewer_mode(next, cx);
+    }
+
+    pub fn toggle_preview_quality(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.quality = match self.quality {
+            Quality::Proxy => Quality::Original,
+            Quality::Original => Quality::Proxy,
+        };
+        if self.quality == Quality::Original && self.effective_quality() == Quality::Proxy {
+            self.show_message(
+                "Originals are used when plugged in; on battery the viewer stays on proxies",
+                false,
+                cx,
+            );
+        }
+        self.refresh_resolver(None);
+        cx.notify();
+    }
+
+    pub fn import_folder(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                let _ = this.update(cx, |this, cx| this.import_paths(&paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_demo_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard(
+            window,
+            cx,
+            Box::new(|this, window, cx| {
+                let d = demo::demo();
+                this.replace_project(d.project, ProjectFile::new("Demo"), d.media, window, cx);
+            }),
+        );
+    }
+
+    /// Replaces the open project and resets everything that belonged to the old one.
+    pub(crate) fn replace_project(
+        &mut self,
+        project: Project,
+        file: ProjectFile,
+        media: Vec<MediaItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.timeline_transport.pause();
+        self.source_transport.pause();
+        self.project = project;
+        self.file = file;
+        self.media = media;
+        self.seq = 0;
+        self.selection.clear();
+        self.marks.clear();
+        self.thumbnails.clear();
+        self.library.clear();
+        self.grade = GradeEditor::default();
+        self.autosave_task = None;
+        self.timeline_marks = Marks::default();
+        self.selected_media = self.media.first().map(|m| m.id);
+        self.tl.fitted = false;
+        self.tl.scale = TimeScale::new(self.rate());
+        self.playhead = Time::ZERO;
+        self.source_time = Time::ZERO;
+        self.refresh_resolver(None);
+        self.reload_timeline_program();
+        self.reload_source_program();
+        self.timeline_transport.seek(Time::ZERO);
+        self.source_transport.seek(Time::ZERO);
+        self.set_page(Page::Edit, window, cx);
+        self.sync_viewer();
+        cx.notify();
+    }
+
+    pub fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard(window, cx, Box::new(|_, _, cx| cx.quit()));
+    }
+}
+
+/// The status bar message for a finished import.
+pub fn import_message(source: &str, s: &ImportSummary) -> (String, bool) {
+    let clips = match s.clips {
+        1 => "1 clip".to_string(),
+        n => format!("{n} clips"),
+    };
+    let mut text = format!("Imported {clips} from {source}");
+    let checked = s.verified + s.not_usable;
+    if s.proxies > 0 {
+        text.push_str(&format!(" · {} camera proxies", s.proxies));
+        if s.deferred > 0 && checked < s.proxies {
+            text.push_str(", checked when opened or plugged in");
+        }
+    }
+    if s.failed > 0 {
+        text.push_str(&format!(" · {} could not be read", s.failed));
+    }
+    if s.cancelled {
+        text.push_str(" (stopped)");
+    }
+    (text, s.failed > 0 && s.clips == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_messages() {
+        let s = ImportSummary {
+            clips: 9,
+            proxies: 9,
+            verified: 2,
+            deferred: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            import_message("iphone", &s),
+            (
+                "Imported 9 clips from iphone · 9 camera proxies, checked when opened or plugged in"
+                    .to_string(),
+                false
+            )
+        );
+        let failed = ImportSummary {
+            failed: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            import_message("x.txt", &failed),
+            (
+                "Imported 0 clips from x.txt · 2 could not be read".to_string(),
+                true
+            )
+        );
+    }
+}

@@ -1,0 +1,324 @@
+//! A small work pool: lanes in priority order, a concurrency limit per lane, and threads that
+//! start when there is work and exit as soon as there is none.
+//!
+//! Nothing polls or sleeps. A worker takes the first runnable job from the highest-priority
+//! lane (lane 0 first); when no lane has one, it exits. Submitting work or raising a limit
+//! starts only as many workers as can do something. A lane with limit 0 is paused: its jobs
+//! wait, holding no thread, until the limit is raised or they are taken out.
+//!
+//! "Low priority" here means scheduling order and a small worker count. OS thread priorities
+//! are platform APIs and stay out of this crate.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+type RunFn<J> = dyn Fn(J, &WorkPool<J>) + Send + Sync;
+
+pub(crate) struct WorkPool<J: Send + 'static> {
+    inner: Arc<Inner<J>>,
+}
+
+impl<J: Send + 'static> Clone for WorkPool<J> {
+    fn clone(&self) -> Self {
+        WorkPool {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<J: Send + 'static> fmt::Debug for WorkPool<J> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = self.lock();
+        f.debug_struct("WorkPool")
+            .field("name", &self.inner.name)
+            .field("threads", &s.threads)
+            .field("max_threads", &s.max_threads)
+            .field(
+                "lanes",
+                &s.lanes
+                    .iter()
+                    .map(|l| (l.queue.len(), l.running, l.limit))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+struct Inner<J: Send + 'static> {
+    name: &'static str,
+    state: Mutex<State<J>>,
+    /// Signalled whenever a job finishes or a worker exits.
+    changed: Condvar,
+    run: Box<RunFn<J>>,
+}
+
+struct State<J> {
+    lanes: Vec<Lane<J>>,
+    threads: usize,
+    max_threads: usize,
+}
+
+struct Lane<J> {
+    queue: VecDeque<J>,
+    running: usize,
+    limit: usize,
+}
+
+impl<J: Send + 'static> WorkPool<J> {
+    /// A pool with `lanes` lanes, all paused until [`WorkPool::set_limits`].
+    pub fn new(
+        name: &'static str,
+        lanes: usize,
+        run: impl Fn(J, &WorkPool<J>) + Send + Sync + 'static,
+    ) -> WorkPool<J> {
+        WorkPool {
+            inner: Arc::new(Inner {
+                name,
+                state: Mutex::new(State {
+                    lanes: (0..lanes)
+                        .map(|_| Lane {
+                            queue: VecDeque::new(),
+                            running: 0,
+                            limit: 0,
+                        })
+                        .collect(),
+                    threads: 0,
+                    max_threads: 0,
+                }),
+                changed: Condvar::new(),
+                run: Box::new(run),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State<J>> {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sets the thread cap and each lane's concurrency limit. Takes effect at the next job
+    /// boundary; running jobs are never interrupted.
+    pub fn set_limits(&self, max_threads: usize, lane_limits: &[usize]) {
+        let mut s = self.lock();
+        s.max_threads = max_threads;
+        for (lane, &limit) in s.lanes.iter_mut().zip(lane_limits) {
+            lane.limit = limit;
+        }
+        self.spawn_needed(&mut s);
+    }
+
+    /// Queues a job at the back (or front) of a lane.
+    pub fn push(&self, lane: usize, job: J, front: bool) {
+        let mut s = self.lock();
+        let queue = &mut s.lanes[lane].queue;
+        if front {
+            queue.push_front(job);
+        } else {
+            queue.push_back(job);
+        }
+        self.spawn_needed(&mut s);
+    }
+
+    /// Takes queued jobs for which `take` returns true out of every lane. Running jobs are
+    /// not affected.
+    pub fn take_where(&self, mut take: impl FnMut(&J) -> bool) -> Vec<J> {
+        let mut s = self.lock();
+        let mut taken = Vec::new();
+        for lane in &mut s.lanes {
+            let mut kept = VecDeque::with_capacity(lane.queue.len());
+            for job in lane.queue.drain(..) {
+                if take(&job) {
+                    taken.push(job);
+                } else {
+                    kept.push_back(job);
+                }
+            }
+            lane.queue = kept;
+        }
+        if !taken.is_empty() {
+            self.inner.changed.notify_all();
+        }
+        taken
+    }
+
+    /// Takes every queued job out of one lane.
+    pub fn take_lane(&self, lane: usize) -> Vec<J> {
+        let mut s = self.lock();
+        let taken: Vec<J> = s.lanes[lane].queue.drain(..).collect();
+        if !taken.is_empty() {
+            self.inner.changed.notify_all();
+        }
+        taken
+    }
+
+    /// Moves queued jobs matching `pred` to the front of `lane`, keeping their order.
+    pub fn move_to_front(&self, lane: usize, pred: impl FnMut(&J) -> bool) -> usize {
+        let moved = self.take_where(pred);
+        let n = moved.len();
+        let mut s = self.lock();
+        for job in moved.into_iter().rev() {
+            s.lanes[lane].queue.push_front(job);
+        }
+        self.spawn_needed(&mut s);
+        n
+    }
+
+    /// Jobs waiting in all lanes, including paused ones.
+    pub fn queued(&self) -> usize {
+        self.lock().lanes.iter().map(|l| l.queue.len()).sum()
+    }
+
+    /// Live worker threads.
+    #[cfg(test)]
+    pub fn threads(&self) -> usize {
+        self.lock().threads
+    }
+
+    /// Blocks until every worker has exited, which happens once nothing runnable is left.
+    /// Jobs in paused lanes stay queued. Must not be called from inside a job.
+    pub fn wait_idle(&self) {
+        let mut s = self.lock();
+        while s.threads > 0 {
+            s = self
+                .inner
+                .changed
+                .wait(s)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn spawn_needed(&self, s: &mut State<J>) {
+        let runnable: usize = s
+            .lanes
+            .iter()
+            .map(|l| l.queue.len().min(l.limit.saturating_sub(l.running)))
+            .sum();
+        let busy: usize = s.lanes.iter().map(|l| l.running).sum();
+        // Threads between jobs will pick up work themselves.
+        let between = s.threads.saturating_sub(busy);
+        let want = runnable
+            .saturating_sub(between)
+            .min(s.max_threads.saturating_sub(s.threads));
+        for _ in 0..want {
+            let inner = Arc::clone(&self.inner);
+            let spawned = std::thread::Builder::new()
+                .name(format!("fc-catalog-{}", self.inner.name))
+                .spawn(move || worker(WorkPool { inner }));
+            match spawned {
+                Ok(_) => s.threads += 1,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn worker<J: Send + 'static>(pool: WorkPool<J>) {
+    let mut s = pool.lock();
+    loop {
+        let picked = if s.threads > s.max_threads {
+            None
+        } else {
+            s.lanes.iter_mut().enumerate().find_map(|(i, lane)| {
+                if lane.running < lane.limit {
+                    lane.queue.pop_front().map(|job| (i, job))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((lane, job)) = picked else {
+            s.threads -= 1;
+            pool.inner.changed.notify_all();
+            return;
+        };
+        s.lanes[lane].running += 1;
+        drop(s);
+        // A panicking job must not leave the counts wrong; the panic message is still
+        // printed by the panic hook.
+        let _ = catch_unwind(AssertUnwindSafe(|| (pool.inner.run)(job, &pool)));
+        s = pool.lock();
+        s.lanes[lane].running -= 1;
+        pool.inner.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    #[test]
+    fn runs_everything_then_threads_exit() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let d = Arc::clone(&done);
+        let pool = WorkPool::new("test", 1, move |n: usize, _| {
+            d.fetch_add(n, Ordering::SeqCst);
+        });
+        pool.set_limits(3, &[3]);
+        for n in 1..=100 {
+            pool.push(0, n, false);
+        }
+        pool.wait_idle();
+        assert_eq!(done.load(Ordering::SeqCst), 5050);
+        assert_eq!(pool.threads(), 0);
+        assert_eq!(pool.queued(), 0);
+    }
+
+    #[test]
+    fn paused_lane_holds_jobs_without_threads() {
+        let (tx, rx) = mpsc::channel();
+        let pool = WorkPool::new("test", 2, move |n: u32, _| tx.send(n).unwrap());
+        pool.set_limits(2, &[2, 0]);
+        pool.push(1, 7, false);
+        pool.push(0, 1, false);
+        pool.wait_idle();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(pool.queued(), 1);
+        assert_eq!(pool.threads(), 0);
+        // Raising the limit runs the parked job.
+        pool.set_limits(2, &[2, 1]);
+        pool.wait_idle();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![7]);
+    }
+
+    #[test]
+    fn higher_lanes_go_first_and_jobs_can_be_taken_or_promoted() {
+        let (tx, rx) = mpsc::channel();
+        let pool = WorkPool::new("test", 2, move |n: u32, _| tx.send(n).unwrap());
+        // Queue while paused so the order is decided by lanes, not timing.
+        for n in [10, 11, 12] {
+            pool.push(1, n, false);
+        }
+        for n in [1, 2] {
+            pool.push(0, n, false);
+        }
+        assert_eq!(pool.take_where(|&n| n == 11), vec![11]);
+        assert_eq!(pool.move_to_front(0, |&n| n == 12), 1);
+        pool.set_limits(1, &[1, 1]);
+        pool.wait_idle();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![12, 1, 2, 10]);
+    }
+
+    #[test]
+    fn jobs_can_queue_more_work_and_panics_do_not_wedge_the_pool() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&count);
+        let pool = WorkPool::new("test", 2, move |n: u32, pool: &WorkPool<u32>| {
+            if n == 0 {
+                panic!("job failed on purpose");
+            }
+            c.fetch_add(1, Ordering::SeqCst);
+            if n < 5 {
+                pool.push(1, n + 1, false);
+            }
+        });
+        pool.set_limits(2, &[2, 2]);
+        pool.push(0, 0, false);
+        pool.push(0, 1, false);
+        pool.wait_idle();
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+        assert_eq!(pool.threads(), 0);
+    }
+}

@@ -1,0 +1,744 @@
+//! The playback engine behind the [`Transport`] trait.
+//!
+//! One [`Engine`] presents into the viewer. The timeline and the source clip are two programs
+//! with their own playheads; only the program the viewer shows is loaded into the engine, the
+//! other keeps its time until it is shown again. Every edit reloads the timeline program
+//! (`Engine::set_timeline`), which redraws the frame under the playhead while paused and keeps
+//! playing otherwise.
+//!
+//! The engine plays forwards at 1× only. Faster or reverse shuttle is mapped by the workspace
+//! (see [`Transport::supports_rate`]).
+//!
+//! Positions come from the engine's present thread and are routed to the listeners of the
+//! program on screen. After a switch or seek, positions are ignored until the engine reports
+//! the requested frame, so a frame the previous program still had in flight never moves the
+//! new program's playhead.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
+use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
+use fc_playback::{
+    Engine, EngineConfig, PlaybackState, ResolvedSource, SinkPresent, SourceResolver, VideoSink,
+};
+use fc_power::{PowerProfile, PreviewCeiling};
+use fc_render::RenderLook;
+use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
+
+use crate::transport::{
+    Listener, Program, Slot, Transport, TransportStatus, TransportSubscription,
+};
+
+/// What the viewer shows now, as reported by the sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// A gap, an offline clip or a failed present.
+    Gap,
+    Frame {
+        /// Decoded to a GPU surface (hardware decode) rather than CPU planes.
+        gpu: bool,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Passes frames to the platform viewer and remembers what it showed, for the status bar.
+struct StatusSink {
+    inner: Arc<dyn VideoSink>,
+    shown: Arc<Mutex<Option<Shown>>>,
+}
+
+impl VideoSink for StatusSink {
+    fn device(&self) -> Option<Arc<dyn GpuDevice>> {
+        self.inner.device()
+    }
+
+    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+        let shown = Shown::Frame {
+            gpu: frame.is_gpu(),
+            width: frame.visible.width,
+            height: frame.visible.height,
+        };
+        let result = self.inner.show(frame, look);
+        *lock(&self.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
+        result
+    }
+
+    fn show_gap(&self) -> Result<SinkPresent, String> {
+        *lock(&self.shown) = Some(Shown::Gap);
+        self.inner.show_gap()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A source clip as a one-clip sequence, so the engine plays it like a timeline: the whole
+/// clip on V1 (and A1 when it has sound), in whole frames of `rate`. The sequence lives in its
+/// own small project, so the clip's media id is local; [`Remap`] translates it back.
+fn source_sequence(
+    rate: FrameRate,
+    duration: Time,
+    has_audio: bool,
+) -> Option<(Sequence, MediaId)> {
+    let frames = rate.frame_at(duration, Rounding::Down);
+    if frames < 1 {
+        return None;
+    }
+    let mut project = Project::new();
+    let local = project.add_media(Path::new("source"));
+    project.media_mut(local)?.duration = Some(duration);
+    let seq = project.add_sequence("Source", rate);
+    let mut tracks = Vec::new();
+    let kinds: &[TrackKind] = if has_audio {
+        &[TrackKind::Video, TrackKind::Audio]
+    } else {
+        &[TrackKind::Video]
+    };
+    for &kind in kinds {
+        let created = project
+            .apply(seq, Edit::AddTrack { kind, index: None })
+            .ok()?;
+        tracks.push(created.track?);
+    }
+    let clip = NewClip::new(local, Time::ZERO, rate.time_of_frame(frames));
+    project.apply(seq, Edit::Append { tracks, clip }).ok()?;
+    Some((project.sequence(seq)?.clone(), local))
+}
+
+/// Resolves a source program's local media id as the project's.
+#[derive(Debug)]
+struct Remap {
+    local: MediaId,
+    media: MediaId,
+    inner: Arc<dyn SourceResolver>,
+}
+
+impl SourceResolver for Remap {
+    fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource> {
+        (media == self.local)
+            .then(|| self.inner.preview(self.media, ceiling))
+            .flatten()
+    }
+
+    fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+        (media == self.local)
+            .then(|| self.inner.original(self.media))
+            .flatten()
+    }
+}
+
+/// A program ready for the engine.
+#[derive(Clone)]
+struct Loaded {
+    program: Program,
+    seq: Arc<Sequence>,
+    resolver: Arc<dyn SourceResolver>,
+}
+
+fn build(program: Program, resolver: &Arc<dyn SourceResolver>) -> Option<Loaded> {
+    let (seq, resolver) = match &program {
+        Program::Timeline(seq) => (Arc::new(seq.clone()), Arc::clone(resolver)),
+        Program::Source {
+            media,
+            frame_rate,
+            duration,
+            has_audio,
+        } => {
+            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio)?;
+            let remap: Arc<dyn SourceResolver> = Arc::new(Remap {
+                local,
+                media: *media,
+                inner: Arc::clone(resolver),
+            });
+            (Arc::new(seq), remap)
+        }
+    };
+    Some(Loaded {
+        program,
+        seq,
+        resolver,
+    })
+}
+
+/// Whether `program` shows or plays any of `media`.
+fn uses_any(program: &Program, media: &HashSet<MediaId>) -> bool {
+    match program {
+        Program::Timeline(seq) => seq
+            .tracks()
+            .flat_map(|t| t.clips())
+            .any(|c| media.contains(&c.media)),
+        Program::Source { media: m, .. } => media.contains(m),
+    }
+}
+
+/// The time of the frame the engine shows after a seek to `t` on `seq` (seeks snap down to
+/// the frame grid and clamp to the last frame).
+fn still_time(seq: &Sequence, t: Time) -> Time {
+    let rate = seq.frame_rate();
+    let end = rate.frame_at(seq.duration(), Rounding::Up);
+    let index = rate
+        .frame_at(t.max(Time::ZERO), Rounding::Down)
+        .clamp(0, (end - 1).max(0));
+    rate.time_of_frame(index)
+}
+
+/// Which program's listeners hear the engine. Shared with the engine's present thread.
+#[derive(Default)]
+struct Routing {
+    active: Option<Slot>,
+    /// After a switch or a seek: the time of the frame that was asked for. Paused positions
+    /// for other frames are stale and ignored until it arrives.
+    expect: Option<Time>,
+    listeners: [Vec<(u64, Arc<Listener>)>; 2],
+    next_id: u64,
+}
+
+/// Delivers an engine position to the active program's listeners.
+fn route(routing: &Mutex<Routing>, time: Time, state: PlaybackState) {
+    let (listeners, status) = {
+        let mut r = lock(routing);
+        let Some(slot) = r.active else { return };
+        if let Some(expected) = r.expect {
+            if state != PlaybackState::Playing && time != expected {
+                return;
+            }
+            r.expect = None;
+        }
+        let rate = if state == PlaybackState::Playing {
+            Rational::ONE
+        } else {
+            Rational::ZERO
+        };
+        let listeners: Vec<_> = r.listeners[slot as usize]
+            .iter()
+            .map(|(_, l)| Arc::clone(l))
+            .collect();
+        (listeners, TransportStatus { time, rate })
+    };
+    for l in listeners {
+        l(status);
+    }
+}
+
+struct HubState {
+    active: Option<Slot>,
+    programs: [Option<Loaded>; 2],
+    /// Each program's playhead while it is not in the engine.
+    times: [Time; 2],
+    resolver: Arc<dyn SourceResolver>,
+}
+
+/// The engine and the two programs that share it. UI thread only.
+pub struct PlaybackHub {
+    engine: Engine,
+    state: RefCell<HubState>,
+    routing: Arc<Mutex<Routing>>,
+    shown: Arc<Mutex<Option<Shown>>>,
+}
+
+impl std::fmt::Debug for PlaybackHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybackHub")
+            .field("engine", &self.engine)
+            .field("active", &self.state.borrow().active)
+            .finish()
+    }
+}
+
+impl PlaybackHub {
+    pub fn new(
+        sink: Arc<dyn VideoSink>,
+        providers: ProviderRegistry,
+        profile: PowerProfile,
+        resolver: Arc<dyn SourceResolver>,
+        config: EngineConfig,
+    ) -> Rc<PlaybackHub> {
+        let shown = Arc::new(Mutex::new(None));
+        let sink: Arc<dyn VideoSink> = Arc::new(StatusSink {
+            inner: sink,
+            shown: Arc::clone(&shown),
+        });
+        let engine = Engine::new(sink, providers, profile, config);
+        let routing = Arc::new(Mutex::new(Routing::default()));
+        let r = Arc::clone(&routing);
+        engine.on_position(move |time, state| route(&r, time, state));
+        Rc::new(PlaybackHub {
+            engine,
+            state: RefCell::new(HubState {
+                active: None,
+                programs: [None, None],
+                times: [Time::ZERO; 2],
+                resolver,
+            }),
+            routing,
+            shown,
+        })
+    }
+
+    pub fn transport(self: &Rc<Self>, slot: Slot) -> EngineTransport {
+        EngineTransport {
+            hub: Rc::clone(self),
+            slot,
+        }
+    }
+
+    /// Applies at the engine's next decoder session and resolved clip.
+    pub fn set_profile(&self, profile: PowerProfile) {
+        self.engine.set_profile(profile);
+    }
+
+    /// Uses `resolver` from now on (the catalog changed, or the preview quality). Reloads the
+    /// program on screen when it uses one of the `changed` sources (any, for `None`), so a
+    /// newly verified proxy shows at once while unrelated imports leave playback alone.
+    pub fn set_resolver(
+        &self,
+        resolver: Arc<dyn SourceResolver>,
+        changed: Option<&HashSet<MediaId>>,
+    ) {
+        let reload = {
+            let mut st = self.state.borrow_mut();
+            st.resolver = Arc::clone(&resolver);
+            for slot in &mut st.programs {
+                if let Some(l) = slot.take() {
+                    *slot = build(l.program, &resolver);
+                }
+            }
+            st.active
+                .and_then(|a| st.programs[a as usize].clone())
+                .filter(|l| changed.is_none_or(|c| uses_any(&l.program, c)))
+        };
+        if let Some(l) = reload {
+            self.engine.set_timeline(l.seq, l.resolver);
+        }
+    }
+
+    /// What the viewer shows now, if anything was presented yet.
+    pub fn shown(&self) -> Option<Shown> {
+        *lock(&self.shown)
+    }
+
+    /// Whether the program on screen has anything to show.
+    pub fn active_has_program(&self) -> bool {
+        let st = self.state.borrow();
+        st.active.is_some_and(|a| st.programs[a as usize].is_some())
+    }
+
+    fn is_active(&self, slot: Slot) -> bool {
+        self.state.borrow().active == Some(slot)
+    }
+
+    /// Puts `slot`'s program into the engine, at its own playhead.
+    fn activate(&self, slot: Slot) {
+        let (old, loaded, target) = {
+            let st = self.state.borrow();
+            if st.active == Some(slot) {
+                return;
+            }
+            (
+                st.active,
+                st.programs[slot as usize].clone(),
+                st.times[slot as usize],
+            )
+        };
+        if let Some(old) = old {
+            // Pausing reports the old program's position to its own listeners.
+            self.engine.pause();
+            self.state.borrow_mut().times[old as usize] = self.engine.position();
+        }
+        self.state.borrow_mut().active = Some(slot);
+        {
+            let mut r = lock(&self.routing);
+            r.active = Some(slot);
+            r.expect = loaded.as_ref().map(|l| still_time(&l.seq, target));
+        }
+        if let Some(l) = loaded {
+            self.engine.set_timeline(l.seq, l.resolver);
+            self.engine.seek(target);
+        }
+    }
+}
+
+/// One program on the shared engine.
+pub struct EngineTransport {
+    hub: Rc<PlaybackHub>,
+    slot: Slot,
+}
+
+impl std::fmt::Debug for EngineTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineTransport")
+            .field("slot", &self.slot)
+            .finish()
+    }
+}
+
+impl Transport for EngineTransport {
+    fn load(&self, program: Program) {
+        let hub = &self.hub;
+        let (loaded, active) = {
+            let mut st = hub.state.borrow_mut();
+            let loaded = build(program, &st.resolver);
+            st.programs[self.slot as usize] = loaded.clone();
+            (loaded, st.active == Some(self.slot))
+        };
+        if !active {
+            return;
+        }
+        match loaded {
+            Some(l) => {
+                {
+                    // A pending seek now lands on the new program's frame grid.
+                    let target = hub.state.borrow().times[self.slot as usize];
+                    let mut r = lock(&hub.routing);
+                    if r.expect.is_some() {
+                        r.expect = Some(still_time(&l.seq, target));
+                    }
+                }
+                hub.engine.set_timeline(l.seq, l.resolver);
+            }
+            None => hub.engine.pause(),
+        }
+    }
+
+    fn play(&self, rate: Rational) {
+        if !rate.is_positive() {
+            self.pause();
+            return;
+        }
+        self.hub.activate(self.slot);
+        if self.hub.active_has_program() {
+            self.hub.engine.play();
+        }
+    }
+
+    fn pause(&self) {
+        if self.hub.is_active(self.slot) {
+            self.hub.engine.pause();
+        }
+    }
+
+    fn seek(&self, time: Time) {
+        let hub = &self.hub;
+        let (active, loaded) = {
+            let mut st = hub.state.borrow_mut();
+            st.times[self.slot as usize] = time;
+            (
+                st.active == Some(self.slot),
+                st.programs[self.slot as usize].clone(),
+            )
+        };
+        if !active {
+            return;
+        }
+        if let Some(l) = loaded {
+            {
+                let mut r = lock(&hub.routing);
+                if r.expect.is_some() {
+                    r.expect = Some(still_time(&l.seq, time));
+                }
+            }
+            hub.engine.seek(time);
+        }
+    }
+
+    fn status(&self) -> TransportStatus {
+        if self.hub.is_active(self.slot) && self.hub.active_has_program() {
+            let rate = if self.hub.engine.state() == PlaybackState::Playing {
+                Rational::ONE
+            } else {
+                Rational::ZERO
+            };
+            TransportStatus {
+                time: self.hub.engine.position(),
+                rate,
+            }
+        } else {
+            TransportStatus {
+                time: self.hub.state.borrow().times[self.slot as usize],
+                rate: Rational::ZERO,
+            }
+        }
+    }
+
+    fn subscribe(&self, listener: Listener) -> TransportSubscription {
+        let id = {
+            let mut r = lock(&self.hub.routing);
+            let id = r.next_id;
+            r.next_id += 1;
+            r.listeners[self.slot as usize].push((id, Arc::new(listener)));
+            id
+        };
+        let routing = Arc::downgrade(&self.hub.routing);
+        let slot = self.slot;
+        TransportSubscription::new(move || {
+            if let Some(r) = routing.upgrade() {
+                lock(&r).listeners[slot as usize].retain(|(i, _)| *i != id);
+            }
+        })
+    }
+
+    fn supports_rate(&self, rate: Rational) -> bool {
+        rate.is_zero() || rate == Rational::ONE
+    }
+
+    fn activate(&self) {
+        self.hub.activate(self.slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use fc_power::{MachineInfo, PowerObservation, UserOverride, decide};
+
+    #[test]
+    fn source_programs_are_whole_frames_with_sound_when_there_is_some() {
+        let rate = FrameRate::FPS_24;
+        // 2.5 frames long: two whole frames.
+        let d = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
+        let (seq, local) = source_sequence(rate, d, true).unwrap();
+        assert_eq!(seq.duration(), rate.time_of_frame(2));
+        assert_eq!(seq.tracks_of(TrackKind::Video).count(), 1);
+        assert_eq!(seq.tracks_of(TrackKind::Audio).count(), 1);
+        let m = seq.at(rate.time_of_frame(1));
+        assert_eq!(m.video[0].media, local);
+        assert_eq!(m.video[0].source_time, rate.time_of_frame(1));
+        assert_eq!(m.audio.len(), 1);
+        let (silent, _) = source_sequence(rate, d, false).unwrap();
+        assert_eq!(silent.tracks_of(TrackKind::Audio).count(), 0);
+        // Shorter than a frame: nothing to play.
+        assert!(
+            source_sequence(rate, rate.frame_duration().scale(Rational::new(1, 2)), true).is_none()
+        );
+    }
+
+    #[derive(Debug)]
+    struct One(MediaId);
+    impl SourceResolver for One {
+        fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+            (media == self.0).then(|| ResolvedSource {
+                path: "x.mov".into(),
+                stream: 0,
+                rotation: 0,
+                color: fc_render::ColorSetup::from_profile(
+                    fc_color::ProfileRegistry::with_builtins()
+                        .get("rec709")
+                        .unwrap(),
+                    None,
+                    None,
+                    fc_color::BitDepth::new(8).unwrap(),
+                ),
+                start: Time::ZERO,
+                audio_stream: None,
+                pixel_aspect: (1, 1),
+                is_proxy: true,
+            })
+        }
+        fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+            self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+    }
+
+    #[test]
+    fn remap_resolves_only_the_local_id() {
+        let r = Remap {
+            local: MediaId(1),
+            media: MediaId(7),
+            inner: Arc::new(One(MediaId(7))),
+        };
+        assert!(
+            r.preview(MediaId(1), PreviewCeiling::ProxyAtViewerSize)
+                .is_some()
+        );
+        assert!(r.original(MediaId(1)).is_some());
+        assert!(
+            r.preview(MediaId(7), PreviewCeiling::ProxyAtViewerSize)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn still_times_snap_and_clamp() {
+        let rate = FrameRate::FPS_24;
+        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false).unwrap();
+        assert_eq!(
+            still_time(&seq, rate.time_of_frame(3) + Time::from_secs_int(0)),
+            rate.time_of_frame(3)
+        );
+        let mid = rate.time_of_frame(3) + rate.frame_duration().scale(Rational::new(1, 2));
+        assert_eq!(still_time(&seq, mid), rate.time_of_frame(3));
+        assert_eq!(
+            still_time(&seq, Time::from_secs_int(100)),
+            rate.time_of_frame(9)
+        );
+    }
+
+    fn recorder(routing: &Arc<Mutex<Routing>>, slot: Slot) -> mpsc::Receiver<TransportStatus> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        lock(routing).listeners[slot as usize].push((
+            0,
+            Arc::new(Box::new(move |s| {
+                let _ = lock(&tx).send(s);
+            }) as Listener),
+        ));
+        rx
+    }
+
+    #[test]
+    fn positions_go_to_the_program_on_screen_and_stale_ones_are_dropped() {
+        let routing = Arc::new(Mutex::new(Routing::default()));
+        let timeline = recorder(&routing, Slot::Timeline);
+        let source = recorder(&routing, Slot::Source);
+        let t = Time::from_secs_int;
+
+        // Nothing active: nobody hears anything.
+        route(&routing, t(1), PlaybackState::Paused);
+        assert!(timeline.try_recv().is_err() && source.try_recv().is_err());
+
+        lock(&routing).active = Some(Slot::Timeline);
+        route(&routing, t(2), PlaybackState::Playing);
+        assert_eq!(
+            timeline.try_recv().unwrap(),
+            TransportStatus {
+                time: t(2),
+                rate: Rational::ONE
+            }
+        );
+
+        // Switch to the source at 5 s: a late timeline frame (3 s) is dropped, the requested
+        // still is delivered, and after it everything flows again.
+        {
+            let mut r = lock(&routing);
+            r.active = Some(Slot::Source);
+            r.expect = Some(t(5));
+        }
+        route(&routing, t(3), PlaybackState::Paused);
+        assert!(source.try_recv().is_err() && timeline.try_recv().is_err());
+        route(&routing, t(5), PlaybackState::Paused);
+        assert_eq!(
+            source.try_recv().unwrap(),
+            TransportStatus {
+                time: t(5),
+                rate: Rational::ZERO
+            }
+        );
+        route(&routing, t(6), PlaybackState::Paused);
+        assert_eq!(source.try_recv().unwrap().time, t(6));
+        // Playing always counts: the program on screen is running.
+        lock(&routing).expect = Some(t(9));
+        route(&routing, t(7), PlaybackState::Playing);
+        assert_eq!(source.try_recv().unwrap().time, t(7));
+        assert!(lock(&routing).expect.is_none());
+    }
+
+    /// A sink that only counts, so the engine runs without a GPU or a window.
+    #[derive(Debug, Default)]
+    struct CountingSink {
+        gaps: std::sync::atomic::AtomicUsize,
+    }
+    impl VideoSink for CountingSink {
+        fn show(&self, _: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
+            Ok(SinkPresent::default())
+        }
+        fn show_gap(&self) -> Result<SinkPresent, String> {
+            self.gaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(SinkPresent::default())
+        }
+    }
+
+    #[test]
+    fn programs_switch_on_one_engine_and_keep_their_playheads() {
+        let profile = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let sink = Arc::new(CountingSink::default());
+        // No sources resolve: every frame is an offline gap, which is enough to follow the
+        // engine's positions without footage.
+        let resolver: Arc<dyn SourceResolver> = Arc::new(One(MediaId(999)));
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            profile,
+            resolver,
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let timeline = hub.transport(Slot::Timeline);
+        let source = hub.transport(Slot::Source);
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let _sub_t = timeline.subscribe(Box::new({
+            let tx = Mutex::new(lock(&tx).clone());
+            move |s| {
+                let _ = lock(&tx).send((Slot::Timeline, s));
+            }
+        }));
+        let _sub_s = source.subscribe(Box::new(move |s| {
+            let _ = lock(&tx).send((Slot::Source, s));
+        }));
+        let wait_for = |slot: Slot, time: Time| {
+            loop {
+                let (s, status) = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("engine position");
+                if s == slot && status.time == time {
+                    break;
+                }
+            }
+        };
+
+        let rate = FrameRate::FPS_24;
+        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true).unwrap();
+        timeline.load(Program::Timeline(seq));
+        source.load(Program::Source {
+            media: MediaId(3),
+            frame_rate: rate,
+            duration: Time::from_secs_int(4),
+            has_audio: false,
+        });
+        assert!(!hub.active_has_program());
+
+        timeline.activate();
+        timeline.seek(rate.time_of_frame(48));
+        wait_for(Slot::Timeline, rate.time_of_frame(48));
+        assert_eq!(hub.shown(), Some(Shown::Gap));
+        assert_eq!(timeline.status().time, rate.time_of_frame(48));
+
+        // The source keeps its own playhead; switching shows it, switching back restores the
+        // timeline's.
+        source.seek(rate.time_of_frame(30));
+        assert_eq!(
+            source.status(),
+            TransportStatus {
+                time: rate.time_of_frame(30),
+                rate: Rational::ZERO
+            }
+        );
+        source.activate();
+        wait_for(Slot::Source, rate.time_of_frame(30));
+        assert_eq!(source.status().time, rate.time_of_frame(30));
+        timeline.activate();
+        wait_for(Slot::Timeline, rate.time_of_frame(48));
+        assert_eq!(source.status().time, rate.time_of_frame(30));
+        assert!(sink.gaps.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        // Only 1x forward is native.
+        assert!(timeline.supports_rate(Rational::ONE));
+        assert!(!timeline.supports_rate(Rational::from_int(2)));
+        assert!(!timeline.supports_rate(-Rational::ONE));
+    }
+}

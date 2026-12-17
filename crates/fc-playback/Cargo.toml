@@ -1,0 +1,24 @@
+[package]
+name = "fc-playback"
+description = "Playback engine: turns a timeline into decoded frames presented on a clock, within the power profile's budgets, and records traces. Platform-independent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fc-audio.workspace = true
+fc-color.workspace = true
+fc-core.workspace = true
+fc-media.workspace = true
+fc-power.workspace = true
+fc-render.workspace = true
+fc-timeline.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+fc-ffmpeg.workspace = true
+
+[lints]
+workspace = true

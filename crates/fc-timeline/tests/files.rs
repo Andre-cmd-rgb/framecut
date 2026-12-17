@@ -1,0 +1,236 @@
+//! Saving and loading project files.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::{Fx, secs};
+use fc_core::{ClipId, FrameRate, Rational};
+use fc_timeline::{Edit, EditError, FileError, FormatVersion, Operation, Project};
+use serde_json::{Value, json};
+
+/// A fresh directory under the system temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("fc-timeline-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A small edit with linked clips, slow motion, operations and catalog metadata.
+fn sample() -> Fx {
+    let mut fx = Fx::new(FrameRate::new(24000, 1001));
+    {
+        let shot = fx.p.media_mut(fx.shot).unwrap();
+        shot.proxy = Some(PathBuf::from("proxies/A001_proxy.mov"));
+        shot.metadata = json!({ "codec": "hevc", "streams": [{ "time_base": [1, 480] }] });
+    }
+    let (v, _) = fx.append_av(0, 4);
+    let slow = fx.shot(10, 5).with_speed(Rational::new(2, 5));
+    fx.edit(Edit::Append {
+        tracks: vec![fx.v1, fx.a1],
+        clip: slow,
+    });
+    let ops = vec![
+        Operation::new(
+            1,
+            "color.grade",
+            2,
+            json!({ "lut": "cinema-teal", "strength": 0.8 }),
+        ),
+        Operation::new(
+            2,
+            "vendor.future_effect",
+            17,
+            json!({ "anything": [1, { "deep": null }] }),
+        ),
+    ];
+    fx.edit(Edit::SetOperations {
+        clip: v,
+        operations: ops,
+    });
+    fx
+}
+
+#[test]
+fn save_and_load_round_trip() {
+    let dir = TempDir::new("roundtrip");
+    let path = dir.0.join("film.fcproj");
+    let fx = sample();
+    fx.p.save(&path).unwrap();
+    assert_eq!(
+        dir.files(),
+        ["film.fcproj"],
+        "no temporary or backup file after the first save"
+    );
+
+    let loaded = Project::load(&path).unwrap();
+    assert_eq!(loaded.sequences(), fx.p.sequences());
+    assert_eq!(loaded.media(), fx.p.media());
+    assert_eq!(loaded.to_json().unwrap(), fx.p.to_json().unwrap());
+    assert_eq!(loaded.format_version(), FormatVersion::CURRENT);
+    assert_eq!(loaded.undo_label(), None, "history is not saved");
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(json["format_version"], json!({ "major": 1, "minor": 0 }));
+    assert_eq!(json["sequences"][0]["frame_rate"], json!([24000, 1001]));
+}
+
+#[test]
+fn second_save_keeps_a_backup() {
+    let dir = TempDir::new("backup");
+    let path = dir.0.join("film.fcproj");
+    let mut fx = sample();
+    fx.p.save(&path).unwrap();
+    let first = fs::read_to_string(&path).unwrap();
+    fx.edit(Edit::Append {
+        tracks: vec![fx.v2],
+        clip: fx.shot(30, 1),
+    });
+    fx.p.save(&path).unwrap();
+    assert_eq!(dir.files(), ["film.fcproj", "film.fcproj.bak"]);
+    assert_eq!(Project::backup_path(&path), dir.0.join("film.fcproj.bak"));
+    assert_eq!(
+        fs::read_to_string(Project::backup_path(&path)).unwrap(),
+        first
+    );
+    assert_eq!(Project::load(&path).unwrap().sequences(), fx.p.sequences());
+}
+
+#[test]
+fn failed_save_leaves_nothing_behind() {
+    let dir = TempDir::new("failed");
+    let path = dir.0.join("missing-folder").join("film.fcproj");
+    let err = sample().p.save(&path).unwrap_err();
+    assert!(matches!(err, FileError::Io { .. }), "{err}");
+    assert!(dir.files().is_empty());
+    assert!(matches!(Project::load(&path), Err(FileError::Io { .. })));
+}
+
+#[test]
+fn unknown_fields_and_newer_minor_versions_survive() {
+    let mut json: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+    json["format_version"]["minor"] = json!(7);
+    json["future_project_setting"] = json!({ "a": 1 });
+    json["media"][0]["future_media_field"] = json!("x");
+    let seq = &mut json["sequences"][0];
+    seq["future_sequence_field"] = json!([1, 2]);
+    seq["tracks"][0]["future_track_field"] = json!(true);
+    seq["tracks"][0]["clips"][0]["future_clip_field"] = json!({ "gain_db": -3 });
+    seq["tracks"][0]["clips"][0]["operations"][1]["future_op_field"] = json!("kept");
+
+    let loaded = Project::from_json(&json.to_string()).unwrap();
+    assert_eq!(
+        loaded.format_version(),
+        FormatVersion { major: 1, minor: 7 }
+    );
+    let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
+    assert_eq!(saved, json);
+}
+
+#[test]
+fn newer_major_and_missing_versions_are_refused() {
+    let mut json: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+    json["format_version"] = json!({ "major": 2, "minor": 0 });
+    // A future major may change anything; the version check comes first.
+    json["sequences"] = json!("reshaped");
+    let err = Project::from_json(&json.to_string()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::NewerVersion {
+                found: FormatVersion { major: 2, minor: 0 },
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert!(err.to_string().contains("update Framecut"), "{err}");
+
+    json.as_object_mut().unwrap().remove("format_version");
+    assert!(matches!(
+        Project::from_json(&json.to_string()),
+        Err(FileError::MissingVersion)
+    ));
+    json["format_version"] = json!({ "major": 0, "minor": 9 });
+    assert!(matches!(
+        Project::from_json(&json.to_string()),
+        Err(FileError::UnsupportedVersion(_))
+    ));
+    assert!(matches!(
+        Project::from_json("{ not json"),
+        Err(FileError::Json(_))
+    ));
+}
+
+#[test]
+fn loading_observes_saved_ids() {
+    let mut json: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+    // A stale allocator: new IDs must still not collide with saved ones.
+    json["ids"] = json!({ "next": 1 });
+    json["sequences"][0]["tracks"][0]["clips"][0]["id"] = json!(500);
+    let mut loaded = Project::from_json(&json.to_string()).unwrap();
+    let v1 = loaded.sequence(0).unwrap().tracks().next().unwrap().id();
+    let shot = loaded.media()[0].id();
+    let clip = fc_timeline::NewClip::new(shot, secs(0), secs(1));
+    let created = loaded
+        .apply(
+            0,
+            Edit::Append {
+                tracks: vec![v1],
+                clip,
+            },
+        )
+        .unwrap();
+    assert!(created.clips[0] > ClipId(500), "{created:?}");
+}
+
+#[test]
+fn inconsistent_projects_are_refused() {
+    let base: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+
+    let mut overlap = base.clone();
+    overlap["sequences"][0]["tracks"][0]["clips"][1]["timeline_start"] = json!([1, 1]);
+    let err = Project::from_json(&overlap.to_string()).unwrap_err();
+    assert!(
+        matches!(err, FileError::Invalid(EditError::Overlap { .. })),
+        "{err}"
+    );
+
+    let mut duplicate = base.clone();
+    let first_id = duplicate["sequences"][0]["tracks"][0]["clips"][0]["id"].clone();
+    duplicate["sequences"][0]["tracks"][0]["clips"][1]["id"] = first_id;
+    let err = Project::from_json(&duplicate.to_string()).unwrap_err();
+    assert!(
+        matches!(err, FileError::Invalid(EditError::DuplicateId(_))),
+        "{err}"
+    );
+
+    let mut dangling = base;
+    dangling["media"] = json!([]);
+    let err = Project::from_json(&dangling.to_string()).unwrap_err();
+    assert!(
+        matches!(err, FileError::Invalid(EditError::NoSuchMedia(_))),
+        "{err}"
+    );
+}

@@ -1,0 +1,14 @@
+[package]
+name = "fc-render"
+description = "Portable rendering description: the grade shader (WGSL), its parameters, plane layouts, viewer geometry and a CPU mirror for tests. No GPU API calls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fc-color.workspace = true
+fc-media.workspace = true
+
+[lints]
+workspace = true

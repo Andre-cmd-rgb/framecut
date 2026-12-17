@@ -1,0 +1,519 @@
+//! The saved data: project, media references, sequences, tracks, clips and operations.
+//!
+//! Every struct keeps fields it does not know (from a newer minor format version) in an
+//! `extra` map, so they survive a load and save.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::history::History;
+use crate::{EditError, NewClip, math};
+
+/// Version of the saved project format.
+///
+/// A file with a newer major version is refused. A newer minor version loads, and the fields
+/// this build does not know are written back unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FormatVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl FormatVersion {
+    /// The version this build writes.
+    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 0 };
+}
+
+impl fmt::Display for FormatVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// A Framecut project: media references and sequences, plus this session's undo history
+/// (which is not saved).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub(crate) format_version: FormatVersion,
+    #[serde(default)]
+    pub(crate) ids: IdAllocator,
+    #[serde(default)]
+    pub(crate) media: Vec<MediaRef>,
+    #[serde(default)]
+    pub(crate) sequences: Vec<Sequence>,
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
+    #[serde(skip)]
+    pub(crate) history: History,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Project::new()
+    }
+}
+
+impl Project {
+    pub fn new() -> Project {
+        Project {
+            format_version: FormatVersion::CURRENT,
+            ids: IdAllocator::new(),
+            media: Vec::new(),
+            sequences: Vec::new(),
+            extra: Map::new(),
+            history: History::default(),
+        }
+    }
+
+    /// The format version that [`Project::save`] writes: the current one, or the newer minor
+    /// version the project was loaded from.
+    pub fn format_version(&self) -> FormatVersion {
+        self.format_version
+    }
+
+    /// Registers a source file and returns its stable ID. Not an undo step.
+    pub fn add_media(&mut self, path: impl Into<PathBuf>) -> MediaId {
+        let id = self.ids.media();
+        self.media.push(MediaRef {
+            id,
+            path: path.into(),
+            proxy: None,
+            duration: None,
+            metadata: Value::Null,
+            extra: Map::new(),
+        });
+        id
+    }
+
+    pub fn media(&self) -> &[MediaRef] {
+        &self.media
+    }
+
+    pub fn media_ref(&self, id: MediaId) -> Option<&MediaRef> {
+        self.media.iter().find(|m| m.id == id)
+    }
+
+    /// For the catalog to fill in the proxy, duration and metadata. Not an undo step.
+    pub fn media_mut(&mut self, id: MediaId) -> Option<&mut MediaRef> {
+        self.media.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Adds an empty sequence (48 kHz audio) and returns its index. Not an undo step.
+    pub fn add_sequence(&mut self, name: impl Into<String>, frame_rate: FrameRate) -> usize {
+        self.sequences.push(Sequence {
+            name: name.into(),
+            frame_rate,
+            audio_sample_rate: DEFAULT_SAMPLE_RATE,
+            tracks: Vec::new(),
+            extra: Map::new(),
+        });
+        self.sequences.len() - 1
+    }
+
+    pub fn sequences(&self) -> &[Sequence] {
+        &self.sequences
+    }
+
+    pub fn sequence(&self, index: usize) -> Option<&Sequence> {
+        self.sequences.get(index)
+    }
+
+    /// Checks invariants after loading and makes sure new IDs never collide with saved ones.
+    pub(crate) fn validate_loaded(&mut self) -> Result<(), EditError> {
+        let mut max = 0;
+        let mut seen_media = HashSet::new();
+        for m in &self.media {
+            if !seen_media.insert(m.id) {
+                return Err(EditError::DuplicateId(m.id.to_string()));
+            }
+            max = max.max(m.id.0);
+        }
+        let (mut seen_tracks, mut seen_clips) = (HashSet::new(), HashSet::new());
+        for seq in &self.sequences {
+            for track in &seq.tracks {
+                if !seen_tracks.insert(track.id) {
+                    return Err(EditError::DuplicateId(track.id.to_string()));
+                }
+                max = max.max(track.id.0);
+                for clip in &track.clips {
+                    if !seen_clips.insert(clip.id) {
+                        return Err(EditError::DuplicateId(clip.id.to_string()));
+                    }
+                    max = max.max(clip.id.0).max(clip.link.map_or(0, |g| g.0));
+                }
+            }
+            crate::validate::check_sequence(seq, &self.media)?;
+        }
+        self.ids.observe(max);
+        Ok(())
+    }
+}
+
+const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
+fn default_sample_rate() -> u32 {
+    DEFAULT_SAMPLE_RATE
+}
+
+/// A source file known to the project. Originals are never modified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaRef {
+    pub(crate) id: MediaId,
+    /// The original file.
+    pub path: PathBuf,
+    /// A proxy paired with the original by the media catalog.
+    #[serde(default)]
+    pub proxy: Option<PathBuf>,
+    /// Length from the first presentation time, when known. Edits keep the source ranges
+    /// they create or extend inside it.
+    #[serde(default)]
+    pub duration: Option<Time>,
+    /// Catalog-owned description (streams, codecs, color). Opaque to the timeline.
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
+}
+
+impl MediaRef {
+    pub fn id(&self) -> MediaId {
+        self.id
+    }
+}
+
+/// A timeline: a frame rate, an audio rate and ordered tracks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sequence {
+    pub(crate) name: String,
+    pub(crate) frame_rate: FrameRate,
+    #[serde(default = "default_sample_rate")]
+    pub(crate) audio_sample_rate: u32,
+    /// Shared copy-on-write, so undo steps and snapshots only copy the tracks an edit changes.
+    #[serde(default, with = "arc_tracks")]
+    pub(crate) tracks: Vec<Arc<Track>>,
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
+}
+
+impl Sequence {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn frame_rate(&self) -> FrameRate {
+        self.frame_rate
+    }
+
+    pub fn audio_sample_rate(&self) -> u32 {
+        self.audio_sample_rate
+    }
+
+    /// All tracks. Within a kind, earlier tracks come first: V1 is the bottom video layer and
+    /// A1 the first audio track.
+    pub fn tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().map(|t| &**t)
+    }
+
+    /// Tracks of one kind, V1 (or A1) first.
+    pub fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
+        self.tracks().filter(move |t| t.kind == kind)
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&Track> {
+        self.tracks().find(|t| t.id == id)
+    }
+
+    pub fn clip(&self, id: ClipId) -> Option<&Clip> {
+        self.tracks().flat_map(|t| &t.clips).find(|c| c.id == id)
+    }
+
+    /// The track holding clip `id`.
+    pub fn track_of(&self, id: ClipId) -> Option<&Track> {
+        self.tracks().find(|t| t.clips.iter().any(|c| c.id == id))
+    }
+
+    /// Clip `id` and every clip linked to it, in track order. Empty if `id` does not exist.
+    pub fn linked(&self, id: ClipId) -> Vec<ClipId> {
+        match self.clip(id).map(|c| c.link) {
+            None => Vec::new(),
+            Some(None) => vec![id],
+            Some(Some(group)) => self
+                .tracks()
+                .flat_map(|t| &t.clips)
+                .filter(|c| c.link == Some(group))
+                .map(|c| c.id)
+                .collect(),
+        }
+    }
+}
+
+/// Serializes `Vec<Arc<Track>>` as a plain list of tracks.
+mod arc_tracks {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::Track;
+
+    pub(super) fn serialize<S: Serializer>(tracks: &[Arc<Track>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(tracks.iter().map(|t| &**t))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<Arc<Track>>, D::Error> {
+        Ok(Vec::<Track>::deserialize(d)?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
+}
+
+/// Whether a track holds pictures or sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+impl fmt::Display for TrackKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TrackKind::Video => "video",
+            TrackKind::Audio => "audio",
+        })
+    }
+}
+
+/// Track switches.
+///
+/// `muted` silences an audio track and hides a video track. If any track of a kind is soloed,
+/// only soloed tracks of that kind play. A locked track's clips cannot be edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrackFlags {
+    pub muted: bool,
+    pub solo: bool,
+    pub locked: bool,
+}
+
+/// A track: clips of one kind, sorted by start and never overlapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Track {
+    pub(crate) id: TrackId,
+    pub(crate) kind: TrackKind,
+    #[serde(default)]
+    pub(crate) muted: bool,
+    #[serde(default)]
+    pub(crate) solo: bool,
+    #[serde(default)]
+    pub(crate) locked: bool,
+    #[serde(default)]
+    pub(crate) clips: Vec<Clip>,
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
+}
+
+impl Track {
+    pub(crate) fn new(id: TrackId, kind: TrackKind) -> Track {
+        Track {
+            id,
+            kind,
+            muted: false,
+            solo: false,
+            locked: false,
+            clips: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    pub fn id(&self) -> TrackId {
+        self.id
+    }
+
+    pub fn kind(&self) -> TrackKind {
+        self.kind
+    }
+
+    pub fn flags(&self) -> TrackFlags {
+        TrackFlags {
+            muted: self.muted,
+            solo: self.solo,
+            locked: self.locked,
+        }
+    }
+
+    /// Clips sorted by timeline start, never overlapping.
+    pub fn clips(&self) -> &[Clip] {
+        &self.clips
+    }
+
+    /// The clip covering timeline time `t` (start inclusive, end exclusive).
+    pub fn clip_at(&self, t: Time) -> Option<&Clip> {
+        let i = self.clips.partition_point(|c| c.timeline_start <= t);
+        self.clips[..i].last().filter(|c| c.contains(t))
+    }
+
+    /// End of the last clip, or zero for an empty track.
+    pub fn end(&self) -> Time {
+        self.clips.last().map_or(Time::ZERO, Clip::timeline_end)
+    }
+
+    pub(crate) fn insert_sorted(&mut self, clip: Clip) {
+        let i = self
+            .clips
+            .partition_point(|c| c.timeline_start < clip.timeline_start);
+        self.clips.insert(i, clip);
+    }
+}
+
+/// Identifies clips that move and trim together, such as a shot's picture and its sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LinkGroup(pub u64);
+
+/// A source range placed on a track.
+///
+/// The clip shows source times `source_in .. source_in + duration * speed` over timeline times
+/// `timeline_start .. timeline_start + duration`. Fields are read-only in practice: clips are
+/// changed only through edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: ClipId,
+    pub media: MediaId,
+    pub timeline_start: Time,
+    /// Length on the timeline.
+    pub duration: Time,
+    /// Source time shown at `timeline_start`.
+    pub source_in: Time,
+    /// Source seconds per timeline second: 1 is real time, 2/5 is 40% slow motion.
+    #[serde(default = "one")]
+    pub speed: Rational,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkGroup>,
+    /// Effects and grades in order. Unknown kinds are kept unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
+}
+
+fn one() -> Rational {
+    Rational::ONE
+}
+
+impl Clip {
+    pub(crate) fn new(id: ClipId, spec: &NewClip, at: Time, link: Option<LinkGroup>) -> Clip {
+        Clip {
+            id,
+            media: spec.media,
+            timeline_start: at,
+            duration: spec.duration,
+            source_in: spec.source_in,
+            speed: spec.speed,
+            link,
+            operations: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    /// First timeline time after the clip.
+    pub fn timeline_end(&self) -> Time {
+        self.timeline_start + self.duration
+    }
+
+    /// End of the source range: `source_in + duration * speed`.
+    pub fn source_out(&self) -> Time {
+        self.source_in + self.duration.scale(self.speed)
+    }
+
+    pub fn source_range(&self) -> Range<Time> {
+        self.source_in..self.source_out()
+    }
+
+    pub fn contains(&self, t: Time) -> bool {
+        self.timeline_start <= t && t < self.timeline_end()
+    }
+
+    /// The exact source time shown at timeline time `t`, or `None` outside the clip.
+    pub fn source_time_at(&self, t: Time) -> Option<Time> {
+        if self.contains(t) {
+            self.map_to_source(t)
+        } else {
+            None
+        }
+    }
+
+    /// Source time for timeline time `t`, without a range check. `None` only on overflow.
+    pub(crate) fn map_to_source(&self, t: Time) -> Option<Time> {
+        let offset = math::sub(t, self.timeline_start).ok()?;
+        math::add(self.source_in, math::mul(offset, self.speed).ok()?).ok()
+    }
+
+    /// Equal in everything but the link group. Destructures so a new field cannot be missed.
+    pub(crate) fn eq_ignoring_link(&self, other: &Clip) -> bool {
+        let Clip {
+            id,
+            media,
+            timeline_start,
+            duration,
+            source_in,
+            speed,
+            link: _,
+            operations,
+            extra,
+        } = self;
+        *id == other.id
+            && *media == other.media
+            && *timeline_start == other.timeline_start
+            && *duration == other.duration
+            && *source_in == other.source_in
+            && *speed == other.speed
+            && *operations == other.operations
+            && *extra == other.extra
+    }
+
+    pub(crate) fn try_end(&self) -> Result<Time, EditError> {
+        math::add(self.timeline_start, self.duration)
+    }
+
+    pub(crate) fn try_source_out(&self) -> Result<Time, EditError> {
+        math::add(self.source_in, math::mul(self.duration, self.speed)?)
+    }
+}
+
+/// A versioned clip operation (grade, effect, transform), kept opaque by the timeline.
+///
+/// Operations this build does not understand are saved back unchanged, including fields it
+/// does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operation {
+    /// Stable within its clip. A split copies operations, IDs included, to both pieces.
+    pub id: u64,
+    /// For example `"color.grade"`.
+    pub kind: String,
+    pub version: u32,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
+}
+
+impl Operation {
+    pub fn new(id: u64, kind: impl Into<String>, version: u32, params: Value) -> Operation {
+        Operation {
+            id,
+            kind: kind.into(),
+            version,
+            params,
+            extra: Map::new(),
+        }
+    }
+}

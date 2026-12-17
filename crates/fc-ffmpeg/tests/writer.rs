@@ -1,0 +1,275 @@
+//! The FFmpeg writer on synthetic pictures: encoder choice, color conversion, tags, timing
+//! and audio. Needs no footage. Encoders this machine lacks are skipped with a note, except
+//! where the test is about a missing encoder.
+
+use std::path::{Path, PathBuf};
+
+use fc_core::{FrameRate, Time};
+use fc_ffmpeg::FfmpegProvider;
+use fc_media::{
+    AudioCodec, AudioEncoding, AudioFormat, ChromaSubsampling, ColorPrimaries, ColorRange,
+    ColorTags, Container, DecodePreferences, EncodePreferences, FrameData, HardwarePreference,
+    MatrixCoefficients, MediaError, MediaProvider, ProResProfile, ProviderRegistry, RateControl,
+    Rgba16Picture, TransferCharacteristic, VideoCodec, VideoEncoding, WriterSpec,
+};
+
+const REC709: ColorTags = ColorTags {
+    matrix: MatrixCoefficients::Bt709,
+    primaries: ColorPrimaries::Bt709,
+    transfer: TransferCharacteristic::Bt709,
+    range: ColorRange::Limited,
+};
+
+fn out_dir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("framecut-writer-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn registry() -> ProviderRegistry {
+    let mut r = ProviderRegistry::new();
+    r.register(std::sync::Arc::new(FfmpegProvider::new()));
+    r
+}
+
+fn spec(codec: VideoCodec, w: u32, h: u32, depth: u8, chroma: ChromaSubsampling) -> WriterSpec {
+    WriterSpec {
+        container: if matches!(codec, VideoCodec::ProRes(_)) { Container::Mov } else { Container::Mp4 },
+        video: VideoEncoding {
+            codec,
+            width: w,
+            height: h,
+            frame_rate: FrameRate::FPS_24,
+            bit_depth: depth,
+            chroma,
+            color: REC709,
+            rate: if matches!(codec, VideoCodec::ProRes(_)) {
+                RateControl::CodecDefined
+            } else {
+                RateControl::Vbr { average_bps: 8_000_000, peak_bps: 12_000_000 }
+            },
+            keyframe_interval: 24,
+        },
+        audio: Some(AudioEncoding { codec: AudioCodec::Aac, format: AudioFormat::STEREO_48K, bitrate: 192_000 }),
+        fast_start: true,
+    }
+}
+
+/// A flat picture of one display-referred RGB color.
+fn solid(w: u32, h: u32, rgb: [f64; 3]) -> Vec<u16> {
+    let px = rgb.map(|v| (v * 65535.0).round() as u16);
+    (0..w * h).flat_map(|_| [px[0], px[1], px[2], 65535]).collect()
+}
+
+/// BT.709 limited-range code values for an RGB color at `depth` bits.
+fn expected_ycbcr(rgb: [f64; 3], depth: u8) -> [f64; 3] {
+    let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    let cb = (rgb[2] - y) / 1.8556;
+    let cr = (rgb[0] - y) / 1.5748;
+    let s = f64::from(1u32 << (depth - 8));
+    [(16.0 + 219.0 * y) * s, (128.0 + 224.0 * cb) * s, (128.0 + 224.0 * cr) * s]
+}
+
+/// Writes `frames` pictures of `rgb` and 2 s of a 440 Hz tone.
+fn write(path: &Path, spec: &WriterSpec, frames: i64, rgb: [f64; 3]) -> Result<fc_media::WriterInfo, MediaError> {
+    let reg = registry();
+    let mut w = reg.create_writer(path, spec, &EncodePreferences { max_threads: 4, ..Default::default() })?;
+    let info = w.info().clone();
+    let (vw, vh) = (spec.video.width, spec.video.height);
+    let pixels = solid(vw, vh, rgb);
+    let rate = spec.video.frame_rate;
+    let per_frame = 48_000 / 24;
+    for i in 0..frames {
+        w.write_video(rate.time_of_frame(i), Rgba16Picture { width: vw, height: vh, pixels: &pixels })?;
+        let tone: Vec<f32> = (0..per_frame)
+            .flat_map(|n| {
+                let t = (i * per_frame + n) as f32 / 48_000.0;
+                let s = (t * 440.0 * std::f32::consts::TAU).sin() * 0.25;
+                [s, s]
+            })
+            .collect();
+        w.write_audio(&tone)?;
+    }
+    let summary = w.finish()?;
+    assert_eq!(summary.video_frames, frames as u64);
+    assert_eq!(summary.audio_frames, (frames * per_frame) as u64);
+    assert!(summary.bytes > 0);
+    Ok(info)
+}
+
+/// Mean Y, Cb, Cr over the middle of the decoded frame at `t`.
+fn decoded_mean(path: &Path, t: Time) -> ([f64; 3], String) {
+    let prefs = DecodePreferences { hardware: HardwarePreference::Avoid, keep_on_gpu: false, max_threads: 4, ..Default::default() };
+    let mut s = FfmpegProvider::new().open_video(path, 0, &prefs).unwrap();
+    s.seek(t).unwrap();
+    let f = s.next_frame().unwrap().unwrap();
+    let FrameData::Cpu(planes) = &f.data else { panic!("cpu frame") };
+    let wide = f.layout.bit_depth > 8;
+    let read = |plane: usize, x: usize, y: usize| -> f64 {
+        let row = &planes.plane(plane)[y * planes.stride(plane)..];
+        if wide { u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]) as f64 } else { row[x] as f64 }
+    };
+    let (w, h) = (f.width as usize, f.height as usize);
+    let (cw, ch) = match f.layout.chroma {
+        ChromaSubsampling::Cs420 => (w / 2, h / 2),
+        ChromaSubsampling::Cs422 => (w / 2, h),
+        _ => (w, h),
+    };
+    let mean = |plane: usize, pw: usize, ph: usize| {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in (ph / 4..ph * 3 / 4).step_by(7) {
+            for x in (pw / 4..pw * 3 / 4).step_by(7) {
+                sum += read(plane, x, y);
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    ([mean(0, w, h), mean(1, cw, ch), mean(2, cw, ch)], f.layout.format.clone())
+}
+
+fn assert_close(got: [f64; 3], want: [f64; 3], tol: f64, ctx: &str) {
+    for c in 0..3 {
+        assert!((got[c] - want[c]).abs() <= tol, "{ctx}: component {c}: got {:.2}, want {:.2} (all {got:?} vs {want:?})", got[c], want[c]);
+    }
+}
+
+/// Probes the output and checks the parts every preset shares.
+fn check_file(path: &Path, spec: &WriterSpec, frames: u64) -> fc_media::SourceDescription {
+    let desc = FfmpegProvider::new().probe(path).unwrap();
+    let (vs, v) = desc.video().expect("video stream");
+    assert_eq!((v.width, v.height), (spec.video.width, spec.video.height));
+    assert_eq!(vs.frame_count, Some(frames), "frame count");
+    assert_eq!(v.color, REC709, "color tags");
+    let dur = vs.duration.expect("video duration").as_secs_f64();
+    let want = frames as f64 / 24.0;
+    assert!((dur - want).abs() <= 1.0 / 24.0, "video duration {dur} vs {want}");
+    let (as_, a) = desc.audio().expect("audio stream");
+    assert_eq!(as_.codec, "aac");
+    assert_eq!((a.sample_rate, a.channels), (48_000, 2));
+    let adur = as_.duration.expect("audio duration").as_secs_f64();
+    assert!((adur - want).abs() <= 1.0 / 24.0, "audio duration {adur} vs {want}");
+    desc
+}
+
+#[test]
+fn h264_mp4_is_tagged_and_accurate() {
+    let s = spec(VideoCodec::H264, 1280, 720, 8, ChromaSubsampling::Cs420);
+    let probe = registry().probe_encoder(&s.video, &EncodePreferences::default());
+    let Some(chosen) = probe.chosen() else {
+        eprintln!("skipping: no H.264 encoder ({})", probe.unavailable_reason());
+        return;
+    };
+    eprintln!("H.264 encoder: {} (hardware {})", chosen.name, chosen.hardware);
+    let path = out_dir().join("h264.mp4");
+    let rgb = [0.6, 0.3, 0.2];
+    let info = write(&path, &s, 48, rgb).unwrap();
+    assert_eq!(info.video_encoder.name, chosen.name);
+    let desc = check_file(&path, &s, 48);
+    assert_eq!(desc.video().unwrap().0.codec, "h264");
+    let (mean, layout) = decoded_mean(&path, Time::from_secs_int(1));
+    assert_eq!(layout, "yuv420p");
+    assert_close(mean, expected_ycbcr(rgb, 8), 2.0, "H.264");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn hevc_master_is_10_bit() {
+    let s = spec(VideoCodec::Hevc, 1920, 1080, 10, ChromaSubsampling::Cs420);
+    let probe = registry().probe_encoder(&s.video, &EncodePreferences::default());
+    let Some(chosen) = probe.chosen() else {
+        eprintln!("skipping: no 10-bit HEVC encoder ({})", probe.unavailable_reason());
+        return;
+    };
+    eprintln!("HEVC 10-bit encoder: {}", chosen.name);
+    let path = out_dir().join("hevc10.mp4");
+    let rgb = [0.25, 0.5, 0.75];
+    let info = write(&path, &s, 48, rgb).unwrap();
+    eprintln!("input layout: {}", info.pixel_format);
+    let desc = check_file(&path, &s, 48);
+    let (vs, v) = desc.video().unwrap();
+    assert_eq!(vs.codec, "hevc");
+    assert_eq!(vs.profile.as_deref(), Some("Main 10"));
+    assert_eq!(vs.codec_tag.as_deref(), Some("hvc1"));
+    assert_eq!(v.pixel.bit_depth, 10);
+    let (mean, _) = decoded_mean(&path, Time::from_secs_int(1));
+    assert_close(mean, expected_ycbcr(rgb, 10), 6.0, "HEVC");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn prores_hq_mov_is_exact() {
+    let s = spec(VideoCodec::ProRes(ProResProfile::Hq), 1920, 1080, 10, ChromaSubsampling::Cs422);
+    let path = out_dir().join("prores.mov");
+    let rgb = [0.8, 0.7, 0.1];
+    let info = write(&path, &s, 24, rgb).unwrap();
+    assert_eq!(info.video_encoder.name, "prores_ks");
+    assert_eq!(info.pixel_format, "yuv422p10le");
+    let desc = check_file(&path, &s, 24);
+    let (vs, _) = desc.video().unwrap();
+    assert_eq!(vs.codec, "prores");
+    assert_eq!(vs.codec_tag.as_deref(), Some("apch"), "ProRes 422 HQ fourcc");
+    assert!(desc.container.contains("mov"));
+    let (mean, layout) = decoded_mean(&path, Time::from_seconds(fc_core::Rational::new(1, 2)));
+    assert_eq!(layout, "yuv422p10le");
+    // ProRes quantizes each block's DC term, so a flat area can land a couple of codes off;
+    // the conversion itself is checked exactly in the writer's unit tests.
+    assert_close(mean, expected_ycbcr(rgb, 10), 3.0, "ProRes");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn missing_encoders_fail_clearly_without_substitutes() {
+    let s = spec(VideoCodec::H264, 640, 360, 8, ChromaSubsampling::Cs420);
+    let all: Vec<String> = ["h264_amf", "h264_nvenc", "h264_qsv", "h264_mf", "libopenh264"].map(String::from).to_vec();
+    let prefs = EncodePreferences { excluded: all.clone(), ..Default::default() };
+    let reg = registry();
+    let probe = reg.probe_encoder(&s.video, &prefs);
+    assert!(!probe.is_available());
+    let reason = probe.unavailable_reason();
+    for name in &all {
+        assert!(reason.contains(&format!("{name}: excluded")), "{reason}");
+    }
+    let path = out_dir().join("never.mp4");
+    let err = reg.create_writer(&path, &s, &prefs).unwrap_err();
+    assert!(matches!(err, MediaError::PathUnavailable { .. }), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("H.264") && msg.contains("libopenh264: excluded"), "{msg}");
+    assert!(!path.exists(), "no file for a failed open");
+
+    // Excluding only the first choice moves to the next implementation of the same format.
+    let first = reg.probe_encoder(&s.video, &EncodePreferences::default());
+    if let Some(chosen) = first.chosen() {
+        let prefs = EncodePreferences { excluded: vec![chosen.name.clone()], ..Default::default() };
+        let next = reg.probe_encoder(&s.video, &prefs);
+        assert_ne!(next.chosen().map(|c| c.name.clone()), Some(chosen.name.clone()));
+    }
+}
+
+#[test]
+fn video_times_must_advance() {
+    let s = spec(VideoCodec::ProRes(ProResProfile::Proxy), 320, 240, 10, ChromaSubsampling::Cs422);
+    let path = out_dir().join("times.mov");
+    let mut w = registry().create_writer(&path, &s, &EncodePreferences::default()).unwrap();
+    let px = solid(320, 240, [0.5; 3]);
+    let pic = Rgba16Picture { width: 320, height: 240, pixels: &px };
+    w.write_video(Time::ZERO, pic).unwrap();
+    assert!(w.write_video(Time::ZERO, pic).is_err());
+    let small = Rgba16Picture { width: 160, height: 120, pixels: &px };
+    assert!(w.write_video(FrameRate::FPS_24.time_of_frame(1), small).is_err());
+    drop(w);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn hardware_preference_is_honored() {
+    let s = spec(VideoCodec::H264, 640, 360, 8, ChromaSubsampling::Cs420);
+    let sw = registry().probe_encoder(&s.video, &EncodePreferences { hardware: HardwarePreference::Avoid, ..Default::default() });
+    if let Some(c) = sw.chosen() {
+        assert!(!c.hardware, "{c:?}");
+    }
+    let prores = spec(VideoCodec::ProRes(ProResProfile::Hq), 640, 360, 10, ChromaSubsampling::Cs422);
+    let hw_only = registry().probe_encoder(&prores.video, &EncodePreferences { hardware: HardwarePreference::Require, ..Default::default() });
+    assert!(!hw_only.is_available(), "ProRes has no hardware encoder here");
+}

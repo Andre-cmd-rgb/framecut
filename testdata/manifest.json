@@ -1,0 +1,97 @@
+{
+  "format_version": 1,
+  "media_root": "media",
+  "notes": "Footage is not in git. Files are read-only copies of the owner's iPhone 15 Pro Blackmagic Camera clips. Expected values come from FFmpeg 9.1 probes on 2026-12-17. Rotation is the clockwise display rotation.",
+  "luts": [
+    {
+      "id": "cinema-teal",
+      "file": "luts/Cinema Teal.cube",
+      "size": 970343,
+      "sha256": "116745a5750a0bcf894f04b51849af8e54c481a99edc330f0a5148ee8d9e701e"
+    }
+  ],
+  "clips": [
+    {
+      "id": "C075",
+      "purpose": "Baseline: 24 fps landscape, constant rate, short",
+      "original": { "file": "iphone/A001_06150832_C075.mov", "size": 31910686, "sha256": "1d3b70a7cebc6ae7fdd1ae8d8cdb1523d1f92bd25e53309b8750e429c5602afa",
+        "codec": "hevc", "profile": "Rext", "width": 3840, "height": 2160, "pix_fmt": "yuv422p10le", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 166, "rotation": 0 },
+      "proxy": { "file": "iphone/Proxy/A001_06150832_C075.mov", "size": 4141587, "sha256": "4ee622c6721c8c25eb9474f8ee7a197ccb1d979f8954e4f371cf5fbfd96b46a6",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 166 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" },
+      "audio": { "codec": "aac", "sample_rate": 48000, "channels": 2, "start_ticks": 800, "time_base": [1, 48000] }
+    },
+    {
+      "id": "C076",
+      "purpose": "24 fps portrait (rotated), 25 s",
+      "original": { "file": "iphone/A001_06150834_C076.mov", "size": 66517387, "sha256": "629c3fbba6ccb0fad4962193142644f5fa59826da6f65e9af7d0a0b446cd2ddb",
+        "codec": "hevc", "profile": "Rext", "width": 3840, "height": 2160, "pix_fmt": "yuv422p10le", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 612, "rotation": 90 },
+      "proxy": { "file": "iphone/Proxy/A001_06150834_C076.mov", "size": 8289358, "sha256": "bb954983d718ed5f1d1ea22e56ab3025bfe54bf4e09cdeb7439bad45d06c9e78",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 612 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    },
+    {
+      "id": "C057",
+      "purpose": "60 fps landscape; average rate slightly below nominal (246400/4107); 720p proxy",
+      "original": { "file": "iphone/A001_06101859_C057.mov", "size": 108892564, "sha256": "060c0603c1e4ceee5467325722b77cb91a0d99e2147e333fe8f3e493711f2f2a",
+        "codec": "hevc", "profile": "Rext", "width": 3840, "height": 2160, "pix_fmt": "yuv422p10le", "nominal_rate": [60, 1], "average_rate": [246400, 4107], "frames": 616, "rotation": 0 },
+      "proxy": { "file": "iphone/Proxy/A001_06101859_C057.mov", "size": 12990124, "sha256": "aea4b28576f44e383fa313bad92093384c3c2ac181cb88ef6290cb67ac943301",
+        "codec": "hevc", "profile": "Main 10", "width": 1280, "height": 720, "pix_fmt": "yuv420p10le", "frames": 616 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    },
+    {
+      "id": "C053",
+      "purpose": "59.94 fps portrait; 720p proxy",
+      "original": { "file": "iphone/A001_06101310_C053.mov", "size": 26026378, "sha256": "d597bd73edbcf7f3eab7d7627eb94b9467cd2752fe4c8c38d5aa381d200f838e",
+        "codec": "hevc", "profile": "Rext", "width": 3840, "height": 2160, "pix_fmt": "yuv422p10le", "nominal_rate": [60000, 1001], "average_rate": [35800, 597], "frames": 179, "rotation": 90 },
+      "proxy": { "file": "iphone/Proxy/A001_06101310_C053.mov", "size": 4436327, "sha256": "c0f786fe541d765d51d3e7b3cb6c2a07327cb1d2dee800f914ee78bcc012185d",
+        "codec": "hevc", "profile": "Main 10", "width": 1280, "height": 720, "pix_fmt": "yuv420p10le", "frames": 179 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    },
+    {
+      "id": "C705",
+      "purpose": "23.976 fps landscape",
+      "original": { "file": "iphone/A001_08082106_C705.mov", "size": 25194627, "sha256": "c5950c28bfdea790f5b0743dcacc77eb3afd5d40bdd4ab1c7a742aa9213365c4",
+        "codec": "hevc", "profile": "Rext", "width": 3840, "height": 2160, "pix_fmt": "yuv422p10le", "nominal_rate": [24000, 1001], "average_rate": [12160, 507], "frames": 76, "rotation": 0 },
+      "proxy": { "file": "iphone/Proxy/A001_08082106_C705.mov", "size": 3545743, "sha256": "01afe4c0a8f07dc9f8d7cc2668af0728673c209583b368b9f15a820c166ad5b4",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 76 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    },
+    {
+      "id": "C451",
+      "purpose": "120 fps slow-motion source",
+      "original": { "file": "iphone/A001_07292119_C451.mov", "size": 125089470, "sha256": "a3b8b6c7c4dcd32785b4deb9245dbdbf02cb56afa1c7363375b14be4e4c04010",
+        "codec": "hevc", "profile": "Rext", "width": 3840, "height": 2160, "pix_fmt": "yuv422p10le", "nominal_rate": [120, 1], "average_rate": [107520, 4559], "frames": 448, "rotation": 0 },
+      "proxy": { "file": "iphone/Proxy/A001_07292119_C451.mov", "size": 14167129, "sha256": "949bd52992af656453a31aa2a1ef64be4feadaefdb85448c5825c96e3f436789",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 448 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    },
+    {
+      "id": "C119",
+      "purpose": "Second codec: H.264 8-bit 4:2:0, 4:3 frame. Proxy is 16:9 (1920x1080) for a 4:3 original: proxy pairing must catch the aspect mismatch",
+      "original": { "file": "iphone/A001_07201956_C119.mov", "size": 22607973, "sha256": "226f800b28eacda80f4ec45a4c7fa2cb42f7340833308ea121202f86ba8253f8",
+        "codec": "h264", "profile": "Main", "width": 1920, "height": 1440, "pix_fmt": "yuv420p", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 124, "rotation": 0 },
+      "proxy": { "file": "iphone/Proxy/A001_07201956_C119.mov", "size": 2358182, "sha256": "5095890448ee691f6ab3e8f6f21664a55ee60c5d428afbaecacb8f20ebd618a4",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 124 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    },
+    {
+      "id": "C128",
+      "purpose": "H.264 4K portrait tagged Rec.709 (not log)",
+      "original": { "file": "iphone/A001_07230629_C128.mov", "size": 15268982, "sha256": "5d67fd5ff89e2977d201048cbadf6fd787f6da2e9cb4c703710a66f5cc87a72b",
+        "codec": "h264", "profile": "Main", "width": 3840, "height": 2160, "pix_fmt": "yuv420p", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 114, "rotation": 90 },
+      "proxy": { "file": "iphone/Proxy/A001_07230629_C128.mov", "size": 3530297, "sha256": "a7c268493d4c8d3e4bba6b1e3fdb9c1553ce59336ef60e31d0208d976adb1e5b",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 114 },
+      "color": { "matrix": "bt709", "primaries": "bt709", "transfer": "bt709", "expected_profile": "rec709" }
+    },
+    {
+      "id": "C120",
+      "purpose": "ProRes 422 HQ 10-bit, 4:3 frame; 16:9 proxy (aspect mismatch)",
+      "original": { "file": "iphone/A001_07201958_C120.mov", "size": 94434364, "sha256": "56630da913baf327669e17d3db0ddd4d28a252ae3d31c5d9632691cdd098749a",
+        "codec": "prores", "profile": "HQ", "width": 1920, "height": 1440, "pix_fmt": "yuv422p10le", "nominal_rate": [24, 1], "average_rate": [24, 1], "frames": 86, "rotation": 0 },
+      "proxy": { "file": "iphone/Proxy/A001_07201958_C120.mov", "size": 1836616, "sha256": "a7600c96d6cc81515f93596d6be24af80aa7c5145bdaaf5d23fcacae7d5915c1",
+        "codec": "hevc", "profile": "Main 10", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "frames": 86 },
+      "color": { "matrix": "bt2020nc", "primaries": "bt2020", "transfer": "unknown", "expected_profile": "apple-log" }
+    }
+  ]
+}

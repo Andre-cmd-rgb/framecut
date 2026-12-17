@@ -1,0 +1,12 @@
+[package]
+name = "fc-power"
+description = "Framecut's power policy: turns power observations into one efficiency-first profile and notifies subscribers. Platform-independent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

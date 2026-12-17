@@ -1,0 +1,734 @@
+//! Importing: discover, probe (through the cache), pair proxies, date and profile each clip,
+//! and report it at once; verify proxy timestamps afterwards as lower-priority work.
+//!
+//! [`Importer::import_folder`] returns an [`ImportJob`] whose channel delivers
+//! [`ImportEvent`]s as work completes, so a UI can show each clip the moment it is probed.
+//! The job does its work on a few short-lived threads and then stops; nothing polls.
+//!
+//! Power: probing a folder the user dropped runs with the profile's `background_threads`
+//! workers. Decoding timestamps for proxy verification is background decode work: it runs
+//! during import only when the profile allows offscreen work
+//! (`background.thumbnails_offscreen`, true when plugged in); otherwise it is left for
+//! [`Importer::verify_pairing`] when a clip is opened. Results already in the cache are
+//! used in every profile, since they cost nothing.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fc_color::ProfileRegistry;
+use fc_media::{DecodePreferences, MediaError, ProviderRegistry};
+use fc_power::PowerProfile;
+
+use crate::cache::{PROBE_CACHE_FORMAT, ProbeCache, ProbeKey, ProbeRecord, providers_key};
+use crate::day::{RecordingDay, recording_day};
+use crate::discover::{self, DiscoveryHints, Found, WalkItem};
+use crate::error::CatalogError;
+use crate::file::{FileStamp, SourceFile, absolute, file_name_of, head_hash};
+use crate::pairing::{
+    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, decode_frame_span,
+};
+use crate::pool::WorkPool;
+use crate::suggest::{ProfileSuggestion, suggest_profile};
+
+/// Everything the catalog learned about one original, before it has a [`fc_core::MediaId`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedClip {
+    pub original: SourceFile,
+    pub proxy: Option<ProxyPairing>,
+    pub recorded: Option<RecordingDay>,
+    pub profile: ProfileSuggestion,
+}
+
+impl ImportedClip {
+    pub fn path(&self) -> &Path {
+        self.original.path()
+    }
+}
+
+/// When to decode timestamps to verify proxies during an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifyPolicy {
+    /// When the power profile allows offscreen background work.
+    #[default]
+    FollowPower,
+    /// Always, for example when the user asked to check a card.
+    Always,
+    /// Never during import; call [`Importer::verify_pairing`] when a clip is opened.
+    OnDemand,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    /// Descend into subfolders.
+    pub recursive: bool,
+    pub verify: VerifyPolicy,
+    pub discovery: DiscoveryHints,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        ImportOptions {
+            recursive: true,
+            verify: VerifyPolicy::default(),
+            discovery: DiscoveryHints::default(),
+        }
+    }
+}
+
+/// Why a file was not imported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// A proxy whose original is not in the folder.
+    OrphanProxy,
+    /// Probed, but holds neither audio nor video.
+    NotMedia,
+}
+
+/// Progress of an import, in the order work completes.
+#[derive(Debug)]
+pub enum ImportEvent {
+    /// An original was probed. `cached` is true when no file had to be probed.
+    Clip {
+        clip: Box<ImportedClip>,
+        cached: bool,
+    },
+    /// The folder walk finished: `clips` originals were found in total.
+    ScanFinished {
+        clips: usize,
+    },
+    /// A proxy's timestamps were decoded and compared. Replaces the clip's original (now with
+    /// its decoded span) and pairing.
+    Verified {
+        original: Box<SourceFile>,
+        pairing: Box<ProxyPairing>,
+    },
+    Skipped {
+        path: PathBuf,
+        reason: SkipReason,
+    },
+    /// A file or folder could not be read or probed.
+    Failed {
+        path: PathBuf,
+        error: String,
+    },
+    /// Always the last event.
+    Finished(ImportSummary),
+}
+
+/// Totals for a finished import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub clips: usize,
+    /// Clips with a proxy file next to them.
+    pub proxies: usize,
+    /// Proxies whose decoded timestamps matched (usable for preview).
+    pub verified: usize,
+    /// Proxies with a failed check, never used for preview.
+    pub not_usable: usize,
+    /// Proxies whose timestamp check was left for later by the power profile.
+    pub deferred: usize,
+    /// Files a provider probed, including failed probes.
+    pub probed: usize,
+    /// Files whose probe came from the cache.
+    pub cache_hits: usize,
+    /// Timestamp spans decoded (each costs one frame plus one group of pictures).
+    pub decoded_spans: usize,
+    pub skipped: usize,
+    pub ignored: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+    pub elapsed: Duration,
+}
+
+/// Probes, pairs and verifies media through the providers and profiles it is given. Cheap to
+/// clone; clones share nothing mutable.
+#[derive(Clone)]
+pub struct Importer {
+    registry: ProviderRegistry,
+    profiles: Arc<ProfileRegistry>,
+    cache: ProbeCache,
+    providers: String,
+}
+
+impl fmt::Debug for Importer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Importer")
+            .field("providers", &self.providers)
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Decoder settings for timestamp verification: one thread per job (the pool already runs
+/// jobs side by side), hardware when the provider has a verified path for the stream, and
+/// frames left where they were decoded, since only their timestamps are read.
+pub fn verification_preferences(_power: &PowerProfile) -> DecodePreferences {
+    DecodePreferences {
+        max_threads: 1,
+        ..Default::default()
+    }
+}
+
+/// Whether timestamp verification may run during an import under `power`.
+pub fn verify_during_import(policy: VerifyPolicy, power: &PowerProfile) -> bool {
+    match policy {
+        VerifyPolicy::FollowPower => power.background.thumbnails_offscreen,
+        VerifyPolicy::Always => true,
+        VerifyPolicy::OnDemand => false,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ProbeStats {
+    probed: usize,
+    cache_hits: usize,
+}
+
+impl Importer {
+    pub fn new(
+        registry: ProviderRegistry,
+        profiles: Arc<ProfileRegistry>,
+        cache: ProbeCache,
+    ) -> Importer {
+        let providers = providers_key(&registry);
+        Importer {
+            registry,
+            profiles,
+            cache,
+            providers,
+        }
+    }
+
+    pub fn registry(&self) -> &ProviderRegistry {
+        &self.registry
+    }
+
+    pub fn profiles(&self) -> &Arc<ProfileRegistry> {
+        &self.profiles
+    }
+
+    pub fn cache(&self) -> &ProbeCache {
+        &self.cache
+    }
+
+    /// The providers-and-versions string used in cache keys.
+    pub fn providers_key(&self) -> &str {
+        &self.providers
+    }
+
+    fn key(&self, path: PathBuf, stamp: FileStamp) -> ProbeKey {
+        ProbeKey {
+            path,
+            stamp,
+            providers: self.providers.clone(),
+        }
+    }
+
+    /// Probes one file through the cache. With `hash_head`, also records the hash of its
+    /// first mebibyte (originals need it for relinking). Returns whether the cache answered.
+    pub fn probe_file(
+        &self,
+        path: &Path,
+        hash_head: bool,
+    ) -> Result<(SourceFile, bool), CatalogError> {
+        let mut stats = ProbeStats::default();
+        let file = self.probe_file_counted(path, hash_head, &mut stats)?;
+        Ok((file, stats.probed == 0))
+    }
+
+    fn probe_file_counted(
+        &self,
+        path: &Path,
+        hash_head: bool,
+        stats: &mut ProbeStats,
+    ) -> Result<SourceFile, CatalogError> {
+        let path = absolute(path);
+        let stamp = FileStamp::read(&path).map_err(|e| CatalogError::io(&path, e))?;
+        let key = self.key(path, stamp);
+        if let Some(mut record) = self.cache.load(&key) {
+            if hash_head && record.head_hash.is_none() {
+                record.head_hash = head_hash(&key.path).ok();
+                let _ = self.cache.store(&record);
+            }
+            stats.cache_hits += 1;
+            return Ok(record.source_file());
+        }
+        stats.probed += 1;
+        let description = self.registry.probe(&key.path)?;
+        let head = if hash_head {
+            head_hash(&key.path).ok()
+        } else {
+            None
+        };
+        let record = ProbeRecord {
+            format: PROBE_CACHE_FORMAT,
+            key,
+            description,
+            head_hash: head,
+            frame_span: None,
+        };
+        let _ = self.cache.store(&record);
+        Ok(record.source_file())
+    }
+
+    /// Builds the catalog data for one original and its proxy (if any), synchronously. Runs the
+    /// metadata pairing checks; timestamps are checked only if both spans are cached.
+    pub fn import_clip(
+        &self,
+        original: &Path,
+        proxy: Option<&Path>,
+    ) -> Result<ImportedClip, CatalogError> {
+        self.import_clip_counted(original, proxy, &mut ProbeStats::default())
+    }
+
+    fn import_clip_counted(
+        &self,
+        original: &Path,
+        proxy: Option<&Path>,
+        stats: &mut ProbeStats,
+    ) -> Result<ImportedClip, CatalogError> {
+        let file = self.probe_file_counted(original, true, stats)?;
+        let desc = &file.description;
+        if desc.video().is_none() && desc.audio().is_none() {
+            return Err(CatalogError::NotMedia(file.path().to_path_buf()));
+        }
+        let proxy = match proxy {
+            Some(p) if desc.video().is_some() => {
+                Some(match self.probe_file_counted(p, false, stats) {
+                    Ok(pf) => ProxyPairing::new(&file, pf.path().to_path_buf(), pf),
+                    Err(e) => ProxyPairing::unreadable(absolute(p), e.to_string()),
+                })
+            }
+            _ => None,
+        };
+        let mut tags: BTreeMap<String, String> = desc
+            .video()
+            .map(|(s, _)| s.tags.clone())
+            .unwrap_or_default();
+        tags.extend(desc.tags.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let name = file_name_of(file.path());
+        let recorded = recording_day(&tags, Some(&name), file.stamp.modified);
+        let profile = suggest_profile(desc, &self.profiles);
+        Ok(ImportedClip {
+            original: file,
+            proxy,
+            recorded,
+            profile,
+        })
+    }
+
+    /// The decoded first and last frame times of a file, from the cache or by decoding (and
+    /// then caching). Returns whether it had to decode.
+    pub fn frame_span(
+        &self,
+        file: &mut SourceFile,
+        prefs: &DecodePreferences,
+    ) -> Result<(FrameSpan, bool), MediaError> {
+        if let Some(span) = file.frame_span {
+            return Ok((span, false));
+        }
+        let (stream, _) = file.video().ok_or_else(|| {
+            MediaError::Unsupported(format!("{} has no video", file.path().display()))
+        })?;
+        let end = stream.start.unwrap_or_default().max(fc_core::Time::ZERO)
+            + stream
+                .duration
+                .or(file.description.duration)
+                .unwrap_or_default();
+        let span = decode_frame_span(&self.registry, file.path(), stream.index, Some(end), prefs)?;
+        file.frame_span = Some(span);
+        let key = self.key(file.path().to_path_buf(), file.stamp);
+        if let Some(mut record) = self.cache.load(&key) {
+            record.frame_span = Some(span);
+            let _ = self.cache.store(&record);
+        }
+        Ok((span, true))
+    }
+
+    /// Stage 2 of pairing: decodes (or reads from the cache) the first and last timestamps of
+    /// both files and compares them. Returns the original with its span and the updated
+    /// pairing. Does nothing for a pairing that already failed or is verified.
+    pub fn verify_pairing(
+        &self,
+        original: &SourceFile,
+        pairing: &ProxyPairing,
+        prefs: &DecodePreferences,
+    ) -> (SourceFile, ProxyPairing) {
+        self.verify_counted(original, pairing, prefs).0
+    }
+
+    fn verify_counted(
+        &self,
+        original: &SourceFile,
+        pairing: &ProxyPairing,
+        prefs: &DecodePreferences,
+    ) -> ((SourceFile, ProxyPairing), usize) {
+        let mut original = original.clone();
+        let mut pairing = pairing.clone();
+        let mut decoded = 0;
+        if !pairing.needs_verification() {
+            return ((original, pairing), decoded);
+        }
+        let Some(proxy) = pairing.file.as_mut() else {
+            return ((original, pairing), decoded);
+        };
+        let a = self.frame_span(&mut original, prefs);
+        let b = self.frame_span(proxy, prefs);
+        for r in [&a, &b] {
+            if let Ok((_, true)) = r {
+                decoded += 1;
+            }
+        }
+        match (a, b) {
+            (Ok((a, _)), Ok((b, _))) => {
+                pairing.issues = check_timestamps(a, b);
+                pairing.timestamps_verified = pairing.issues.is_empty();
+            }
+            (Err(e), _) => pairing.issues.push(PairingIssue::Unreadable {
+                side: Side::Original,
+                message: e.to_string(),
+            }),
+            (_, Err(e)) => pairing.issues.push(PairingIssue::Unreadable {
+                side: Side::Proxy,
+                message: e.to_string(),
+            }),
+        }
+        ((original, pairing), decoded)
+    }
+
+    /// Imports a folder, and its subfolders when `options.recursive`.
+    pub fn import_folder(
+        &self,
+        folder: &Path,
+        power: &PowerProfile,
+        options: ImportOptions,
+    ) -> ImportJob {
+        let folder = absolute(folder);
+        let recursive = options.recursive;
+        let job = ImportJob::start(self.clone(), power, options);
+        let shared = Arc::clone(&job.shared);
+        let pool = job.pool.clone();
+        shared.outstanding.fetch_add(1, Ordering::AcqRel);
+        let scan = move || {
+            let mut clips = 0;
+            let hints = shared.options.discovery.clone();
+            discover::walk(
+                &folder,
+                &hints,
+                recursive,
+                &shared.cancelled,
+                &mut |item| match item {
+                    WalkItem::Clip(found) => {
+                        clips += 1;
+                        shared.enqueue(&pool, ImportTask::Probe(found));
+                    }
+                    WalkItem::OrphanProxy(path) => {
+                        shared.summary().skipped += 1;
+                        shared.send(ImportEvent::Skipped {
+                            path,
+                            reason: SkipReason::OrphanProxy,
+                        });
+                    }
+                    WalkItem::Ignored(_) => shared.summary().ignored += 1,
+                    WalkItem::Unreadable(path, error) => {
+                        shared.summary().failed += 1;
+                        shared.send(ImportEvent::Failed { path, error });
+                    }
+                },
+            );
+            shared.send(ImportEvent::ScanFinished { clips });
+            shared.task_done();
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("fc-catalog-scan".into())
+            .spawn(scan)
+        {
+            // Without a scan thread nothing will run; finish with the error.
+            job.shared.send(ImportEvent::Failed {
+                path: PathBuf::new(),
+                error: format!("could not start the folder scan: {e}"),
+            });
+            job.shared.task_done();
+        }
+        job
+    }
+
+    /// Imports individual files, each with the proxy next to it if there is one.
+    pub fn import_files(
+        &self,
+        files: Vec<PathBuf>,
+        power: &PowerProfile,
+        options: ImportOptions,
+    ) -> ImportJob {
+        let job = ImportJob::start(self.clone(), power, options);
+        job.shared.outstanding.fetch_add(1, Ordering::AcqRel);
+        let clips = files.len();
+        for file in files {
+            let original = absolute(&file);
+            let proxy = discover::proxy_for(&original, &job.shared.options.discovery);
+            job.shared
+                .enqueue(&job.pool, ImportTask::Probe(Found { original, proxy }));
+        }
+        job.shared.send(ImportEvent::ScanFinished { clips });
+        job.shared.task_done();
+        job
+    }
+}
+
+enum ImportTask {
+    Probe(Found),
+    Verify {
+        original: Box<SourceFile>,
+        pairing: Box<ProxyPairing>,
+    },
+}
+
+const PROBE_LANE: usize = 0;
+const VERIFY_LANE: usize = 1;
+
+struct Shared {
+    importer: Importer,
+    options: ImportOptions,
+    events: Mutex<Option<Sender<ImportEvent>>>,
+    cancelled: AtomicBool,
+    /// Scan plus queued and running tasks. The task that brings it to zero sends `Finished`.
+    outstanding: AtomicUsize,
+    summary: Mutex<ImportSummary>,
+    verify: Mutex<(bool, DecodePreferences)>,
+    started: Instant,
+}
+
+impl Shared {
+    fn summary(&self) -> std::sync::MutexGuard<'_, ImportSummary> {
+        self.summary.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn send(&self, event: ImportEvent) {
+        let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = events.as_ref() {
+            // A dropped receiver means nobody is listening; the work still completes.
+            let _ = tx.send(event);
+        }
+    }
+
+    fn enqueue(&self, pool: &WorkPool<ImportTask>, task: ImportTask) {
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        let lane = match task {
+            ImportTask::Probe(_) => PROBE_LANE,
+            ImportTask::Verify { .. } => VERIFY_LANE,
+        };
+        pool.push(lane, task, false);
+    }
+
+    fn task_done(&self) {
+        if self.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let summary = {
+                let mut s = self.summary();
+                s.cancelled = self.cancelled.load(Ordering::Acquire);
+                s.elapsed = self.started.elapsed();
+                s.clone()
+            };
+            self.send(ImportEvent::Finished(summary));
+            // Close the channel so receivers see the end.
+            self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
+    fn run(&self, pool: &WorkPool<ImportTask>, task: ImportTask) {
+        if !self.cancelled.load(Ordering::Acquire) {
+            match task {
+                ImportTask::Probe(found) => self.probe(pool, found),
+                ImportTask::Verify { original, pairing } => self.verify(&original, &pairing),
+            }
+        }
+        self.task_done();
+    }
+
+    fn probe(&self, pool: &WorkPool<ImportTask>, found: Found) {
+        let mut stats = ProbeStats::default();
+        let result =
+            self.importer
+                .import_clip_counted(&found.original, found.proxy.as_deref(), &mut stats);
+        {
+            let mut s = self.summary();
+            s.probed += stats.probed;
+            s.cache_hits += stats.cache_hits;
+        }
+        match result {
+            Ok(clip) => {
+                let needs_verify = clip
+                    .proxy
+                    .as_ref()
+                    .is_some_and(ProxyPairing::needs_verification);
+                let allowed = self.verify.lock().unwrap_or_else(|e| e.into_inner()).0;
+                {
+                    let mut s = self.summary();
+                    s.clips += 1;
+                    if let Some(p) = &clip.proxy {
+                        s.proxies += 1;
+                        if p.usable_for_preview() {
+                            s.verified += 1;
+                        } else if !p.issues.is_empty() {
+                            s.not_usable += 1;
+                        } else if !allowed {
+                            s.deferred += 1;
+                        }
+                    }
+                }
+                let verify = needs_verify && allowed;
+                let task = verify.then(|| ImportTask::Verify {
+                    original: Box::new(clip.original.clone()),
+                    pairing: Box::new(clip.proxy.clone().expect("checked above")),
+                });
+                self.send(ImportEvent::Clip {
+                    clip: Box::new(clip),
+                    cached: stats.probed == 0,
+                });
+                if let Some(task) = task {
+                    self.enqueue(pool, task);
+                }
+            }
+            Err(CatalogError::NotMedia(path)) => {
+                self.summary().skipped += 1;
+                self.send(ImportEvent::Skipped {
+                    path,
+                    reason: SkipReason::NotMedia,
+                });
+            }
+            Err(e) => {
+                self.summary().failed += 1;
+                self.send(ImportEvent::Failed {
+                    path: found.original,
+                    error: e.to_string(),
+                });
+            }
+        }
+    }
+
+    fn verify(&self, original: &SourceFile, pairing: &ProxyPairing) {
+        let prefs = self
+            .verify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone();
+        let ((original, pairing), decoded) =
+            self.importer.verify_counted(original, pairing, &prefs);
+        {
+            let mut s = self.summary();
+            s.decoded_spans += decoded;
+            if pairing.usable_for_preview() {
+                s.verified += 1;
+            } else {
+                s.not_usable += 1;
+            }
+        }
+        self.send(ImportEvent::Verified {
+            original: Box::new(original),
+            pairing: Box::new(pairing),
+        });
+    }
+}
+
+/// A running import. Dropping it cancels whatever has not started yet.
+pub struct ImportJob {
+    shared: Arc<Shared>,
+    pool: WorkPool<ImportTask>,
+    events: Receiver<ImportEvent>,
+}
+
+impl fmt::Debug for ImportJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportJob")
+            .field(
+                "outstanding",
+                &self.shared.outstanding.load(Ordering::Relaxed),
+            )
+            .field("cancelled", &self.shared.cancelled.load(Ordering::Relaxed))
+            .field("pool", &self.pool)
+            .finish()
+    }
+}
+
+fn pool_limits(power: &PowerProfile, verify: bool) -> (usize, [usize; 2]) {
+    let workers = usize::from(power.background_threads).max(1);
+    (workers, [workers, if verify { workers } else { 0 }])
+}
+
+impl ImportJob {
+    fn start(importer: Importer, power: &PowerProfile, options: ImportOptions) -> ImportJob {
+        let (tx, rx) = channel();
+        let verify = verify_during_import(options.verify, power);
+        let shared = Arc::new(Shared {
+            importer,
+            options,
+            events: Mutex::new(Some(tx)),
+            cancelled: AtomicBool::new(false),
+            outstanding: AtomicUsize::new(0),
+            summary: Mutex::new(ImportSummary::default()),
+            verify: Mutex::new((verify, verification_preferences(power))),
+            started: Instant::now(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let pool = WorkPool::new("import", 2, move |task, pool| worker_shared.run(pool, task));
+        let (threads, lanes) = pool_limits(power, verify);
+        pool.set_limits(threads, &lanes);
+        ImportJob {
+            shared,
+            pool,
+            events: rx,
+        }
+    }
+
+    /// Events in completion order; the last one is [`ImportEvent::Finished`], after which the
+    /// channel closes.
+    pub fn events(&self) -> &Receiver<ImportEvent> {
+        &self.events
+    }
+
+    /// Applies a new power profile at the next job boundary. Switching to a profile without
+    /// offscreen work drops queued timestamp checks; they become on-demand.
+    pub fn set_power_profile(&self, power: &PowerProfile) {
+        let verify = verify_during_import(self.shared.options.verify, power);
+        *self.shared.verify.lock().unwrap_or_else(|e| e.into_inner()) =
+            (verify, verification_preferences(power));
+        let (threads, lanes) = pool_limits(power, verify);
+        self.pool.set_limits(threads, &lanes);
+        if !verify {
+            let dropped = self
+                .pool
+                .take_where(|t| matches!(t, ImportTask::Verify { .. }));
+            self.shared.summary().deferred += dropped.len();
+            for _ in dropped {
+                self.shared.task_done();
+            }
+        }
+    }
+
+    /// Stops starting new work. Jobs already running finish and may still report. A
+    /// `Finished` event with `cancelled: true` follows.
+    pub fn cancel(&self) {
+        if self.shared.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for _ in self.pool.take_where(|_| true) {
+            self.shared.task_done();
+        }
+    }
+
+    /// Blocks until the import finishes and returns every event, `Finished` last.
+    pub fn wait(self) -> Vec<ImportEvent> {
+        self.events.iter().collect()
+    }
+}
+
+impl Drop for ImportJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}

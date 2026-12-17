@@ -1,0 +1,625 @@
+//! The media catalog behind the media browser.
+//!
+//! Folders and files are imported by `fc-catalog`'s [`Importer`]: each clip is reported the
+//! moment it is probed, with its recording day, input profile and proxy pairing. Thumbnails
+//! come from its [`Thumbnailer`]. Both report on their own threads; small forwarding threads
+//! block on those channels and pass events to the UI's channel, so nothing polls.
+//!
+//! Thumbnails are requested at background priority and promoted to visible priority when
+//! their slot is on screen (see [`ThumbnailQueue::on_screen`]). On battery only visible ones
+//! run; plugged in, the rest follow.
+//!
+//! Catalog entries use the project's [`MediaId`]s: a new original is registered with
+//! `Project::add_media` and the catalog entry takes the same id.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+
+use fc_catalog::import::verification_preferences;
+use fc_catalog::{
+    Catalog, CatalogEntry, ImportEvent, ImportJob, ImportOptions, ImportedClip, Importer,
+    PairingStatus, ProbeCache, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket,
+    Thumbnailer, UserOverrides,
+};
+use fc_color::ProfileRegistry;
+use fc_core::MediaId;
+use fc_media::ProviderRegistry;
+use fc_power::PowerProfile;
+use fc_timeline::Project;
+use futures::channel::mpsc::UnboundedSender;
+use serde_json::Value;
+
+use crate::media::{MediaItem, Thumbnail};
+
+/// What the catalog's workers report, forwarded to the UI.
+#[derive(Debug)]
+pub enum LibraryEvent {
+    Import {
+        /// The catalog generation the import started in; events from before the last
+        /// [`Library::clear`] belong to another project and are dropped.
+        generation: u64,
+        /// The folder or files the import started from, for messages.
+        source: String,
+        event: ImportEvent,
+    },
+    Thumbnail(ThumbnailEvent),
+}
+
+/// Pending thumbnails, shared with the media browser's slots so a slot that scrolls into view
+/// can move its request to the front.
+#[derive(Clone, Default)]
+pub struct ThumbnailQueue(Rc<RefCell<HashMap<MediaId, ThumbnailTicket>>>);
+
+impl std::fmt::Debug for ThumbnailQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThumbnailQueue")
+            .field("pending", &self.0.borrow().len())
+            .finish()
+    }
+}
+
+impl ThumbnailQueue {
+    /// The slot for `media` is on screen: render its thumbnail first, in any power profile.
+    pub fn on_screen(&self, media: MediaId) {
+        if let Some(t) = self.0.borrow().get(&media) {
+            t.set_priority(ThumbnailPriority::Visible);
+        }
+    }
+
+    fn is_pending(&self, media: MediaId) -> bool {
+        self.0.borrow().contains_key(&media)
+    }
+
+    fn insert(&self, media: MediaId, ticket: ThumbnailTicket) {
+        if let Some(old) = self.0.borrow_mut().insert(media, ticket) {
+            old.cancel();
+        }
+    }
+
+    fn done(&self, media: MediaId) -> bool {
+        self.0.borrow_mut().remove(&media).is_some()
+    }
+
+    fn cancel_all(&self) {
+        for (_, t) in self.0.borrow_mut().drain() {
+            t.cancel();
+        }
+    }
+}
+
+/// The catalog, its importer and thumbnailer.
+pub struct Library {
+    pub catalog: Catalog,
+    importer: Importer,
+    thumbnailer: Thumbnailer,
+    profiles: Arc<ProfileRegistry>,
+    thumbnails: ThumbnailQueue,
+    events: UnboundedSender<LibraryEvent>,
+    power: PowerProfile,
+    verifying: HashSet<MediaId>,
+    /// Bumped by [`Library::clear`]; running imports of an older generation stop.
+    generation: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for Library {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Library")
+            .field("entries", &self.catalog.len())
+            .field("thumbnails", &self.thumbnails)
+            .finish()
+    }
+}
+
+/// `<cache dir>/Framecut`: probe and thumbnail caches. Safe to delete.
+pub fn cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|d| d.join("Framecut"))
+}
+
+impl Library {
+    /// `cache`: where probe results and thumbnails are kept (`None` keeps nothing).
+    pub fn new(
+        providers: ProviderRegistry,
+        power: &PowerProfile,
+        events: UnboundedSender<LibraryEvent>,
+        cache: Option<&Path>,
+    ) -> Library {
+        let profiles = Arc::new(ProfileRegistry::with_builtins());
+        let probes = cache.map_or_else(ProbeCache::disabled, ProbeCache::new);
+        let importer = Importer::new(providers.clone(), Arc::clone(&profiles), probes);
+        let (thumbnailer, results) = Thumbnailer::new(providers, cache, power);
+        forward("framecut-thumbnail-events", results, events.clone(), |e| {
+            LibraryEvent::Thumbnail(e)
+        });
+        Library {
+            catalog: Catalog::new(),
+            importer,
+            thumbnailer,
+            profiles,
+            thumbnails: ThumbnailQueue::default(),
+            events,
+            power: *power,
+            verifying: HashSet::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn profiles(&self) -> &ProfileRegistry {
+        &self.profiles
+    }
+
+    pub fn thumbnails(&self) -> &ThumbnailQueue {
+        &self.thumbnails
+    }
+
+    /// Imports folders (with subfolders) and files in the background. Each folder is one job;
+    /// loose files share one.
+    pub fn import(&self, paths: &[PathBuf]) {
+        let mut files = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                let job = self
+                    .importer
+                    .import_folder(p, &self.power, ImportOptions::default());
+                self.forward_job(display_name(p), job);
+            } else if p.is_file() {
+                files.push(p.clone());
+            }
+        }
+        if !files.is_empty() {
+            let source = match files.as_slice() {
+                [one] => display_name(one),
+                many => format!("{} files", many.len()),
+            };
+            let job = self
+                .importer
+                .import_files(files, &self.power, ImportOptions::default());
+            self.forward_job(source, job);
+        }
+    }
+
+    fn forward_job(&self, source: String, job: ImportJob) {
+        let tx = self.events.clone();
+        let current = Arc::clone(&self.generation);
+        let generation = current.load(Ordering::Acquire);
+        let spawned = std::thread::Builder::new()
+            .name("framecut-import-events".into())
+            .spawn(move || {
+                // The job lives here until its last event; the channel closes after
+                // `Finished`. If the UI goes away or another project opens first, dropping the
+                // job cancels the rest.
+                for event in job.events().iter() {
+                    if current.load(Ordering::Acquire) != generation {
+                        break;
+                    }
+                    let e = LibraryEvent::Import {
+                        generation,
+                        source: source.clone(),
+                        event,
+                    };
+                    if tx.unbounded_send(e).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("framecut: cannot follow the import: {e}");
+        }
+    }
+
+    /// Adds or refreshes a probed clip under the project's id for its file, registering new
+    /// files with the project. Returns the id and whether the project gained a source.
+    pub fn add_clip(&mut self, project: &mut Project, clip: ImportedClip) -> (MediaId, bool) {
+        let path = clip.path().to_path_buf();
+        if let Some(id) = self.catalog.find_by_path(&path) {
+            let _ = self.catalog.relink(id, clip);
+            return (id, false);
+        }
+        let existing = project
+            .media()
+            .iter()
+            .find(|m| m.path == path && self.catalog.get(m.id()).is_none())
+            .map(|m| (m.id(), saved_overrides(&m.metadata)));
+        let (id, added) = match existing {
+            Some((id, overrides)) => {
+                let _ = self.catalog.insert(id, clip);
+                if let (Some(o), Some(slot)) = (overrides, self.catalog.overrides_mut(id)) {
+                    *slot = o;
+                }
+                (id, false)
+            }
+            None => {
+                let id = project.add_media(&path);
+                let _ = self.catalog.insert(id, clip);
+                (id, true)
+            }
+        };
+        (id, added)
+    }
+
+    /// Asks for `media`'s thumbnail unless one is already on its way.
+    pub fn request_thumbnail(&self, media: MediaId) {
+        if self.thumbnails.is_pending(media) {
+            return;
+        }
+        match self
+            .catalog
+            .thumbnail_spec(media, &self.profiles, None, ThumbnailSize::DEFAULT)
+        {
+            Ok(spec) => {
+                let ticket = self
+                    .thumbnailer
+                    .request(spec, ThumbnailPriority::Background);
+                self.thumbnails.insert(media, ticket);
+            }
+            Err(e) => eprintln!("framecut: no thumbnail for {media}: {e}"),
+        }
+    }
+
+    /// A thumbnail result arrived. Returns whether it was asked for in this project (results of
+    /// requests cancelled by [`Library::clear`] are not).
+    pub fn thumbnail_finished(&self, media: MediaId) -> bool {
+        self.thumbnails.done(media)
+    }
+
+    /// Whether an import event belongs to the current project.
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation
+    }
+
+    /// Checks `media`'s proxy timestamps now, on a thread, when the import left it for later
+    /// (on battery). The result arrives as an import `Verified` event.
+    pub fn verify_on_demand(&mut self, media: MediaId) {
+        let Some(entry) = self.catalog.get(media) else {
+            return;
+        };
+        let Some(pairing) = entry.proxy.clone().filter(|p| p.needs_verification()) else {
+            return;
+        };
+        if !self.verifying.insert(media) {
+            return;
+        }
+        let original = entry.original.clone();
+        let source = entry.file_name();
+        let importer = self.importer.clone();
+        let prefs = verification_preferences(&self.power);
+        let tx = self.events.clone();
+        let generation = self.generation.load(Ordering::Acquire);
+        let spawned = std::thread::Builder::new()
+            .name("framecut-verify".into())
+            .spawn(move || {
+                let (original, pairing) = importer.verify_pairing(&original, &pairing, &prefs);
+                let _ = tx.unbounded_send(LibraryEvent::Import {
+                    generation,
+                    source,
+                    event: ImportEvent::Verified {
+                        original: Box::new(original),
+                        pairing: Box::new(pairing),
+                    },
+                });
+            });
+        if spawned.is_err() {
+            self.verifying.remove(&media);
+        }
+    }
+
+    pub fn verification_done(&mut self, media: MediaId) {
+        self.verifying.remove(&media);
+    }
+
+    pub fn set_power_profile(&mut self, power: &PowerProfile) {
+        self.power = *power;
+        self.thumbnailer.set_power_profile(power);
+    }
+
+    /// Forgets every entry (another project was opened).
+    pub fn clear(&mut self) {
+        self.thumbnails.cancel_all();
+        self.thumbnailer.cancel_background();
+        self.catalog = Catalog::new();
+        self.verifying.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn forward<T: Send + 'static>(
+    name: &str,
+    from: Receiver<T>,
+    to: UnboundedSender<LibraryEvent>,
+    wrap: fn(T) -> LibraryEvent,
+) {
+    let spawned = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while let Ok(e) = from.recv() {
+                if to.unbounded_send(wrap(e)).is_err() {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("framecut: cannot start {name}: {e}");
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// What the media browser says about a clip's proxy.
+pub fn proxy_status(entry: &CatalogEntry) -> String {
+    if entry.video().is_none() {
+        return "Audio".into();
+    }
+    let Some(proxy) = &entry.proxy else {
+        return "No proxy".into();
+    };
+    if entry.overrides.disable_proxy {
+        return "Proxy off".into();
+    }
+    match proxy.status() {
+        PairingStatus::Verified => "Camera proxy",
+        PairingStatus::Unverified => "Proxy unchecked",
+        PairingStatus::NotUsable(_) => "Proxy not usable",
+    }
+    .into()
+}
+
+/// The browser's view of a catalog entry. The thumbnail is filled in when it arrives.
+pub fn media_item(entry: &CatalogEntry) -> MediaItem {
+    let path = entry.path().to_path_buf();
+    MediaItem {
+        id: entry.id,
+        name: path
+            .file_stem()
+            .map_or_else(|| entry.file_name(), |s| s.to_string_lossy().into_owned()),
+        path,
+        duration: entry.duration(),
+        day: entry
+            .recording_date()
+            .map_or_else(|| "Unknown".to_string(), |d| d.to_string()),
+        proxy_status: proxy_status(entry),
+        thumbnail: None,
+    }
+}
+
+/// Recording order within a day: time of day when known, then file name.
+pub fn recording_order(entry: Option<&CatalogEntry>, name: &str) -> (u32, String) {
+    let seconds = entry
+        .and_then(|e| e.recorded.as_ref())
+        .and_then(|r| r.seconds_of_day)
+        .unwrap_or(u32::MAX);
+    (seconds, name.to_string())
+}
+
+pub fn thumbnail(t: &fc_catalog::Thumbnail) -> Thumbnail {
+    Thumbnail {
+        width: t.width,
+        height: t.height,
+        rgba: Arc::from(t.rgba.as_slice()),
+    }
+}
+
+/// Where the catalog keeps its part of a project's media reference.
+const METADATA_KEY: &str = "framecut.catalog";
+
+fn saved_overrides(metadata: &Value) -> Option<UserOverrides> {
+    serde_json::from_value(metadata.get(METADATA_KEY)?.get("overrides")?.clone()).ok()
+}
+
+/// Copies what the project should remember about a source from the catalog into its media
+/// reference: length, the paired proxy and the user's overrides. Returns whether anything
+/// changed (the project then has unsaved changes).
+pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
+    let Some(m) = project.media_mut(entry.id) else {
+        return false;
+    };
+    let before = m.clone();
+    m.duration = entry.duration();
+    m.proxy = entry
+        .proxy
+        .as_ref()
+        .filter(|p| p.issues.is_empty())
+        .map(|p| p.path.clone());
+    let overrides = (entry.overrides != UserOverrides::default())
+        .then(|| serde_json::to_value(&entry.overrides).ok())
+        .flatten();
+    match (&mut m.metadata, overrides) {
+        (Value::Object(map), None) => {
+            map.remove(METADATA_KEY);
+        }
+        (Value::Object(map), Some(o)) => {
+            map.insert(METADATA_KEY.into(), serde_json::json!({ "overrides": o }));
+        }
+        (other, Some(o)) => {
+            *other = serde_json::json!({ METADATA_KEY: { "overrides": o } });
+        }
+        (_, None) => {}
+    }
+    *m != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{footage, importer};
+    use fc_core::{IdAllocator, Time};
+
+    fn entry(name: &str) -> Option<CatalogEntry> {
+        let dir = footage()?;
+        let clip = importer()
+            .import_clip(&dir.join(name), Some(&dir.join("Proxy").join(name)))
+            .unwrap();
+        let mut c = Catalog::new();
+        let id = c.add(clip, &mut IdAllocator::new());
+        c.get(id).cloned()
+    }
+
+    #[test]
+    fn browser_items_from_real_clips() {
+        let Some(e) = entry("A001_06150832_C075.mov") else {
+            return;
+        };
+        let item = media_item(&e);
+        assert_eq!(item.name, "A001_06150832_C075");
+        assert_eq!(item.duration, e.duration());
+        assert!(item.duration.unwrap() > Time::from_secs_int(6));
+        // Dated from the clip (tags or camera clip name), not the copy's file time.
+        assert!(item.day.ends_with("-06-15"), "{}", item.day);
+        // Without decoding, the proxy's timestamps are still to be checked.
+        assert_eq!(item.proxy_status, "Proxy unchecked");
+        let Some(bad) = entry("A001_07201956_C119.mov") else {
+            return;
+        };
+        assert_eq!(proxy_status(&bad), "Proxy not usable");
+    }
+
+    fn on_battery() -> PowerProfile {
+        fc_power::decide(
+            &fc_power::PowerObservation {
+                source: fc_power::PowerSource::Battery,
+                ..fc_power::PowerObservation::DESKTOP
+            },
+            fc_power::UserOverride::Automatic,
+            fc_power::MachineInfo::detect(),
+        )
+    }
+
+    /// A folder import through the forwarding threads, on battery: every clip is reported
+    /// with the current generation, proxies are left for later, and a thumbnail runs once its
+    /// slot is on screen. After `clear`, the old import's events no longer count.
+    #[test]
+    fn folder_import_and_visible_thumbnails_on_battery() {
+        use futures::StreamExt;
+
+        let Some(dir) = footage() else {
+            return;
+        };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut library = Library::new(crate::testing::registry(), &on_battery(), tx, None);
+        library.import(std::slice::from_ref(&dir));
+
+        let mut project = Project::new();
+        let mut clips = Vec::new();
+        let summary = crate::testing::block_on(async {
+            loop {
+                match rx.next().await.expect("import events") {
+                    LibraryEvent::Import {
+                        generation, event, ..
+                    } => {
+                        assert!(library.is_current(generation));
+                        match event {
+                            ImportEvent::Clip { clip, .. } => {
+                                clips.push(library.add_clip(&mut project, *clip).0)
+                            }
+                            ImportEvent::Verified { .. } => {
+                                panic!("on battery, proxies are checked on demand")
+                            }
+                            ImportEvent::Finished(s) => break s,
+                            _ => {}
+                        }
+                    }
+                    LibraryEvent::Thumbnail(_) => panic!("no thumbnail was asked for"),
+                }
+            }
+        });
+        assert!(clips.len() >= 3);
+        assert_eq!(summary.clips, clips.len());
+        assert_eq!(project.media().len(), clips.len());
+        assert!(summary.deferred > 0, "{summary:?}");
+        for id in &clips {
+            let entry = library.catalog.get(*id).unwrap();
+            assert_eq!(project.media_ref(*id).unwrap().path, entry.path());
+            assert!(dir.join(entry.file_name()).exists());
+        }
+
+        // Background thumbnails wait on battery; on screen, one renders.
+        let first = clips[0];
+        library.request_thumbnail(first);
+        library.thumbnails().on_screen(first);
+        let thumb = crate::testing::block_on(async {
+            loop {
+                if let LibraryEvent::Thumbnail(ThumbnailEvent::Ready {
+                    media, thumbnail, ..
+                }) = rx.next().await.expect("thumbnail event")
+                {
+                    assert_eq!(media, first);
+                    assert!(library.thumbnail_finished(media));
+                    break thumbnail;
+                }
+            }
+        });
+        assert!(thumb.width <= 320 && thumb.height <= 180 && thumb.width > 0);
+        assert_eq!(
+            thumbnail(&thumb).rgba.len(),
+            (thumb.width * thumb.height * 4) as usize
+        );
+
+        library.clear();
+        assert!(!library.is_current(0));
+        assert!(library.catalog.is_empty());
+        assert!(
+            !library.thumbnail_finished(first),
+            "nothing pending any more"
+        );
+    }
+
+    #[test]
+    fn project_media_refs_follow_the_catalog_and_keep_overrides() {
+        let Some(mut e) = entry("A001_06150834_C076.mov") else {
+            return;
+        };
+        let mut p = Project::new();
+        let id = p.add_media(e.path());
+        e.id = id;
+        assert!(sync_media_ref(&mut p, &e));
+        assert!(!sync_media_ref(&mut p, &e), "nothing new the second time");
+        let m = p.media_ref(id).unwrap();
+        assert_eq!(m.duration, e.duration());
+        assert_eq!(
+            m.proxy.as_deref(),
+            Some(e.proxy.as_ref().unwrap().path.as_path())
+        );
+
+        e.overrides.input_profile = Some("rec709".into());
+        assert!(sync_media_ref(&mut p, &e));
+        let saved = Project::from_json(&p.to_json().unwrap()).unwrap();
+        let restored = saved_overrides(&saved.media_ref(id).unwrap().metadata).unwrap();
+        assert_eq!(restored, e.overrides);
+
+        // Reopening: the clip lands under the project's id with its overrides.
+        let dir = footage().unwrap();
+        let name = "A001_06150834_C076.mov";
+        let clip = importer()
+            .import_clip(&dir.join(name), Some(&dir.join("Proxy").join(name)))
+            .unwrap();
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let power = fc_power::decide(
+            &fc_power::PowerObservation::DESKTOP,
+            fc_power::UserOverride::Automatic,
+            fc_power::MachineInfo::detect(),
+        );
+        let mut library = Library::new(crate::testing::registry(), &power, tx, None);
+        let mut reopened = saved.clone();
+        let (got, added) = library.add_clip(&mut reopened, clip.clone());
+        assert_eq!((got, added), (id, false));
+        assert_eq!(
+            library.catalog.get(id).unwrap().input_profile(),
+            Some("rec709")
+        );
+        // The same file again refreshes the entry instead of adding one.
+        assert_eq!(library.add_clip(&mut reopened, clip), (id, false));
+        assert_eq!(reopened.media().len(), 1);
+
+        e.overrides = UserOverrides::default();
+        assert!(sync_media_ref(&mut p, &e));
+        assert!(saved_overrides(&p.media_ref(id).unwrap().metadata).is_none());
+    }
+}

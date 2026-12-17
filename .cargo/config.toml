@@ -1,0 +1,18 @@
+# FFmpeg comes from the pinned prebuilt build in third_party/ffmpeg (see third_party/README.md).
+# Fetch it with: powershell -File scripts/fetch-ffmpeg.ps1
+# Porting note: on macOS/Linux, populate third_party/ffmpeg with that platform's build
+# (same include/ + lib/ layout), or override FFMPEG_DIR in your environment.
+[env]
+FFMPEG_DIR = { value = "third_party/ffmpeg", relative = true, force = false }
+
+[alias]
+# Compile the platform-independent crates for macOS and Linux targets without linking.
+# Needs: rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
+# Linux skips crates that link ALSA (fc-audio and its dependents): its build script needs
+# Linux headers, which a Windows host doesn't have. Run both before finishing a change.
+check-portable = "check --target aarch64-apple-darwin -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform -p fc-render -p fc-catalog -p fc-audio -p fc-playback -p fc-gpu-d3d11"
+check-portable-linux = "check --target x86_64-unknown-linux-gnu -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform -p fc-render -p fc-catalog"
+
+# Windows only: run binaries and tests with the FFmpeg DLLs on PATH.
+[target.x86_64-pc-windows-msvc]
+runner = "scripts/with-ffmpeg.cmd"

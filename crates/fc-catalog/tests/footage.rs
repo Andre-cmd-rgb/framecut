@@ -1,0 +1,437 @@
+//! The catalog against the real test set (`testdata/manifest.json`), through the FFmpeg
+//! provider. Every test skips quietly when the footage in `media/` is missing. Run with
+//! `--release` for realistic timings; `--nocapture` prints them.
+
+mod common;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use common::{TempDir, plugged_in};
+use fc_catalog::thumbnail::render_thumbnail;
+use fc_catalog::{
+    CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
+    PairingIssue, PairingStatus, PictureShape, ProbeCache, SourceRole, Thumbnail, ThumbnailEvent,
+    ThumbnailPriority, ThumbnailSize, Thumbnailer,
+};
+use fc_color::ProfileRegistry;
+use fc_core::{IdAllocator, MediaId, Time};
+use fc_ffmpeg::FfmpegProvider;
+use fc_media::{DecodePreferences, HardwarePreference, ProviderRegistry};
+use fc_power::PowerProfile;
+use serde_json::Value;
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn manifest() -> Value {
+    let text = std::fs::read_to_string(repo().join("testdata/manifest.json")).expect("manifest");
+    serde_json::from_str(&text).expect("valid manifest")
+}
+
+fn clips() -> Vec<Value> {
+    manifest()["clips"].as_array().unwrap().clone()
+}
+
+/// `media/iphone`, if every original and proxy in the manifest is there.
+fn test_set() -> Option<PathBuf> {
+    let media = repo().join("media");
+    for c in clips() {
+        for role in ["original", "proxy"] {
+            let p = media.join(c[role]["file"].as_str().unwrap());
+            if !p.exists() {
+                eprintln!("skipping: {} not present", p.display());
+                return None;
+            }
+        }
+    }
+    Some(media.join("iphone"))
+}
+
+fn registry() -> ProviderRegistry {
+    let mut r = ProviderRegistry::new();
+    r.register(Arc::new(FfmpegProvider::new()));
+    r
+}
+
+fn importer(cache: &Path) -> Importer {
+    Importer::new(
+        registry(),
+        Arc::new(ProfileRegistry::with_builtins()),
+        ProbeCache::new(cache),
+    )
+}
+
+struct Imported {
+    catalog: Catalog,
+    summary: ImportSummary,
+    first_clip: Duration,
+    all_clips: Duration,
+}
+
+fn import(importer: &Importer, folder: &Path, power: &PowerProfile) -> Imported {
+    let start = Instant::now();
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let job = importer.import_folder(folder, power, ImportOptions::default());
+    let (mut first_clip, mut all_clips, mut summary) = (None, Duration::ZERO, None);
+    for event in job.events().iter() {
+        if matches!(event, ImportEvent::Clip { .. }) {
+            first_clip.get_or_insert(start.elapsed());
+            all_clips = start.elapsed();
+        }
+        if let ImportEvent::Failed { path, error } = &event {
+            panic!("{}: {error}", path.display());
+        }
+        catalog.apply(&event, &mut ids);
+        if let ImportEvent::Finished(s) = event {
+            summary = Some(s);
+        }
+    }
+    Imported {
+        catalog,
+        summary: summary.expect("Finished event"),
+        first_clip: first_clip.unwrap_or_default(),
+        all_clips,
+    }
+}
+
+fn id_of(catalog: &Catalog, clip: &Value) -> MediaId {
+    let name = Path::new(clip["original"]["file"].as_str().unwrap())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    catalog
+        .entries()
+        .find(|e| e.file_name() == name)
+        .unwrap_or_else(|| panic!("{name} missing from the catalog"))
+        .id
+}
+
+/// Recording days from the clips' local creation dates.
+fn expected_day(id: &str) -> CalendarDate {
+    let (m, d) = match id {
+        "C053" | "C057" => (6, 10),
+        "C075" | "C076" => (6, 15),
+        "C119" | "C120" => (7, 20),
+        "C128" => (7, 23),
+        "C451" => (7, 29),
+        "C705" => (8, 8),
+        other => panic!("no expected day for {other}"),
+    };
+    CalendarDate::new(2026, m, d).unwrap()
+}
+
+#[test]
+fn imports_the_test_set() {
+    let Some(folder) = test_set() else {
+        return;
+    };
+    let cache = TempDir::new("footage-import");
+    let cold = import(&importer(cache.path()), &folder, &plugged_in());
+    let s = &cold.summary;
+    eprintln!(
+        "cold import: first clip after {:?}, all {} clips after {:?}, finished (with {} \
+         timestamp decodes) after {:?}",
+        cold.first_clip, s.clips, cold.all_clips, s.decoded_spans, s.elapsed
+    );
+    assert_eq!(s.clips, 9, "{s:?}");
+    assert_eq!(s.proxies, 9);
+    assert_eq!(s.verified, 7);
+    assert_eq!(s.not_usable, 2);
+    assert_eq!(s.probed, 18);
+    assert_eq!(
+        s.decoded_spans, 14,
+        "7 metadata-matched pairs, two files each"
+    );
+    assert_eq!((s.skipped, s.failed), (0, 0));
+
+    let catalog = &cold.catalog;
+    assert_eq!(catalog.len(), 9);
+    assert!(
+        catalog
+            .entries()
+            .all(|e| e.path().parent().unwrap().file_name().unwrap() == "iphone"),
+        "proxies must not be clips of their own"
+    );
+    for c in clips() {
+        let name = c["id"].as_str().unwrap();
+        let entry = catalog.get(id_of(catalog, &c)).unwrap();
+        let pairing = entry.proxy.as_ref().expect("every clip has a camera proxy");
+        if name == "C119" || name == "C120" {
+            // Stored 16:9 with 3:4 pixels to display 4:3, for a square-pixel 4:3 original.
+            assert_eq!(
+                pairing.issues,
+                [PairingIssue::AspectRatio {
+                    original: PictureShape {
+                        width: 1920,
+                        height: 1440,
+                        pixel_aspect: (1, 1)
+                    },
+                    proxy: PictureShape {
+                        width: 1920,
+                        height: 1080,
+                        pixel_aspect: (3, 4)
+                    },
+                }],
+                "{name}"
+            );
+            assert_eq!(entry.thumbnail_source().0, SourceRole::Original, "{name}");
+            assert_eq!(entry.preview_source().role, SourceRole::Original, "{name}");
+            eprintln!("{name}: {}", pairing.reasons()[0]);
+        } else {
+            assert_eq!(pairing.status(), PairingStatus::Verified, "{name}");
+            let preview = entry.preview_source();
+            assert_eq!(preview.role, SourceRole::Proxy, "{name}");
+            assert!(preview.mapping.is_identity());
+            let t = Time::from_secs_int(1);
+            assert_eq!(preview.mapping.to_proxy(t), t);
+            let (o, p) = (
+                entry.original.frame_span.unwrap(),
+                pairing.file.as_ref().unwrap().frame_span.unwrap(),
+            );
+            assert_eq!(o, p, "{name}");
+            assert_eq!(o.first, Time::ZERO, "{name}");
+        }
+        assert_eq!(
+            entry.input_profile(),
+            c["color"]["expected_profile"].as_str(),
+            "{name}: {}",
+            entry.profile.explanation()
+        );
+        let day = entry.recorded.as_ref().unwrap();
+        assert_eq!(day.date, expected_day(name), "{name}");
+        assert!(matches!(day.source, DaySource::LocalTag { .. }), "{name}");
+        assert!(entry.original.head_hash.is_some());
+    }
+
+    let days = catalog.days();
+    let summary: Vec<(String, usize)> = days
+        .iter()
+        .map(|d| (d.date.unwrap().to_string(), d.entries.len()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("2026-06-10", 2),
+            ("2026-06-15", 2),
+            ("2026-07-20", 2),
+            ("2026-07-23", 1),
+            ("2026-07-29", 1),
+            ("2026-08-08", 1),
+        ]
+        .map(|(d, n)| (d.to_string(), n))
+    );
+    // Recording order within a day: C053 (13:10) before C057 (18:59).
+    let first = catalog.get(days[0].entries[0]).unwrap();
+    assert!(first.file_name().ends_with("C053.mov"));
+
+    // Warm: a new importer on the same cache reads everything back without probing or
+    // decoding, and the pairings come back verified.
+    let warm = import(&importer(cache.path()), &folder, &plugged_in());
+    let w = &warm.summary;
+    eprintln!(
+        "warm import: first clip after {:?}, finished after {:?}",
+        warm.first_clip, w.elapsed
+    );
+    assert_eq!(
+        (w.probed, w.cache_hits, w.decoded_spans),
+        (0, 18, 0),
+        "{w:?}"
+    );
+    assert_eq!((w.verified, w.not_usable), (7, 2));
+    // Ids follow completion order, so compare by path.
+    for a in cold.catalog.entries() {
+        let b = warm
+            .catalog
+            .get(warm.catalog.find_by_path(a.path()).unwrap())
+            .unwrap();
+        assert_eq!(a.original, b.original);
+        assert_eq!(a.proxy, b.proxy);
+        assert_eq!(a.recorded, b.recorded);
+        assert_eq!(a.profile, b.profile);
+    }
+}
+
+/// Mean luma, luma standard deviation and mean saturation (max − min) in 0..1.
+fn picture_stats(t: &Thumbnail) -> (f64, f64, f64) {
+    let px: Vec<[f64; 3]> = t
+        .rgba
+        .chunks(4)
+        .map(|p| [p[0], p[1], p[2]].map(|v| f64::from(v) / 255.0))
+        .collect();
+    let n = px.len() as f64;
+    let luma: Vec<f64> = px
+        .iter()
+        .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2])
+        .collect();
+    let mean = luma.iter().sum::<f64>() / n;
+    let sd = (luma.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / n).sqrt();
+    let sat = px
+        .iter()
+        .map(|p| p.iter().cloned().fold(0.0, f64::max) - p.iter().cloned().fold(1.0, f64::min))
+        .sum::<f64>()
+        / n;
+    (mean, sd, sat)
+}
+
+#[test]
+fn thumbnails_of_the_test_set() {
+    let Some(folder) = test_set() else {
+        return;
+    };
+    let cache = TempDir::new("footage-thumbs");
+    let imported = import(&importer(cache.path()), &folder, &plugged_in());
+    let catalog = &imported.catalog;
+    let profiles = ProfileRegistry::with_builtins();
+    let by_id: HashMap<String, MediaId> = clips()
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), id_of(catalog, c)))
+        .collect();
+
+    let (thumbs, events) = Thumbnailer::new(registry(), Some(cache.path()), &plugged_in());
+    let expected = [
+        ("C075", (320, 180), SourceRole::Proxy),
+        ("C076", (101, 180), SourceRole::Proxy),
+        ("C119", (240, 180), SourceRole::Original),
+        ("C120", (240, 180), SourceRole::Original),
+        ("C128", (101, 180), SourceRole::Proxy),
+    ];
+    let start = Instant::now();
+    let mut tickets = HashMap::new();
+    for (name, _, role) in expected {
+        let spec = catalog
+            .thumbnail_spec(by_id[name], &profiles, None, ThumbnailSize::DEFAULT)
+            .unwrap();
+        assert_eq!(spec.role, role, "{name}");
+        let t = thumbs.request(spec, ThumbnailPriority::Visible);
+        tickets.insert(t.id(), name);
+    }
+    let mut got = HashMap::new();
+    for _ in 0..expected.len() {
+        match events.recv().unwrap() {
+            ThumbnailEvent::Ready {
+                ticket,
+                thumbnail,
+                cached,
+                ..
+            } => {
+                assert!(!cached);
+                let name = tickets[&ticket];
+                eprintln!(
+                    "thumbnail {name}: {}x{} after {:?}",
+                    thumbnail.width,
+                    thumbnail.height,
+                    start.elapsed()
+                );
+                got.insert(name, thumbnail);
+            }
+            ThumbnailEvent::Failed { ticket, error, .. } => {
+                panic!("{}: {error}", tickets[&ticket])
+            }
+        }
+    }
+    for (name, size, _) in expected {
+        let t = &got[name];
+        assert_eq!((t.width, t.height), size, "{name}");
+        assert_eq!(t.rgba.len(), (size.0 * size.1 * 4) as usize);
+    }
+
+    // Apple Log converted through its profile has real contrast and color; the same frame
+    // shown undecoded is the flat grey of a log signal.
+    let managed = &got["C075"];
+    let mut raw_spec = catalog
+        .thumbnail_spec(by_id["C075"], &profiles, None, ThumbnailSize::DEFAULT)
+        .unwrap();
+    raw_spec.profile = None;
+    let raw = render_thumbnail(&raw_spec, &registry(), &AtomicBool::new(false)).unwrap();
+    let (m_mean, m_sd, m_sat) = picture_stats(managed);
+    let (r_mean, r_sd, r_sat) = picture_stats(&raw);
+    eprintln!(
+        "C075 Apple Log: managed mean {m_mean:.3} sd {m_sd:.3} sat {m_sat:.3}; \
+         undecoded mean {r_mean:.3} sd {r_sd:.3} sat {r_sat:.3}"
+    );
+    assert!(m_sd > 1.3 * r_sd, "contrast: {m_sd} vs {r_sd}");
+    assert!(m_sat > 1.5 * r_sat, "saturation: {m_sat} vs {r_sat}");
+    assert!(m_sd > 0.08, "a real picture, not a flat field: {m_sd}");
+    // Rec.709 footage goes through the Rec.709 profile and is not flat either.
+    let (_, sd709, _) = picture_stats(&got["C128"]);
+    assert!(sd709 > 0.08, "{sd709}");
+
+    // The second request for the same picture comes from the disk cache.
+    let spec = catalog
+        .thumbnail_spec(by_id["C075"], &profiles, None, ThumbnailSize::DEFAULT)
+        .unwrap();
+    let again = thumbs.request(spec, ThumbnailPriority::Visible);
+    let t = Instant::now();
+    match events.recv().unwrap() {
+        ThumbnailEvent::Ready {
+            ticket,
+            thumbnail,
+            cached,
+            ..
+        } => {
+            assert_eq!(ticket, again.id());
+            assert!(cached);
+            assert_eq!(*thumbnail, **managed);
+            eprintln!("cached thumbnail after {:?}", t.elapsed());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Measures timestamp verification with different decoder settings. Not a pass/fail test:
+/// `cargo test -p fc-catalog --release --test footage -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn verification_cost() {
+    let Some(_) = test_set() else {
+        return;
+    };
+    let registry = registry();
+    let media = repo().join("media");
+    let configs = [
+        (
+            "hardware preferred, 1 thread",
+            DecodePreferences {
+                max_threads: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "software, 1 thread",
+            DecodePreferences {
+                hardware: HardwarePreference::Avoid,
+                max_threads: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "software, 4 threads",
+            DecodePreferences {
+                hardware: HardwarePreference::Avoid,
+                max_threads: 4,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (label, prefs) in &configs {
+        let mut totals = [Duration::ZERO; 2];
+        for c in clips() {
+            for (i, role) in ["original", "proxy"].into_iter().enumerate() {
+                let path = media.join(c[role]["file"].as_str().unwrap());
+                let t = Instant::now();
+                fc_catalog::pairing::decode_frame_span(&registry, &path, 0, None, prefs).unwrap();
+                totals[i] += t.elapsed();
+            }
+        }
+        eprintln!(
+            "{label}: originals {:?}, proxies {:?} (9 clips)",
+            totals[0], totals[1]
+        );
+    }
+}

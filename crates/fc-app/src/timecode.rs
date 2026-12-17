@@ -1,0 +1,129 @@
+//! Timecode and short duration labels.
+//!
+//! Timecode counts whole frames at the sequence rate. Fractional rates such as 23.976 count at
+//! their nominal integer rate (24) without dropping frame numbers, as editors do for
+//! non-drop-frame timecode, and use `;` before the frame field so they are recognizable.
+
+use fc_core::{FrameRate, Rounding, Time};
+
+/// Frames per timecode second: the rate rounded up to a whole number (24000/1001 -> 24).
+pub fn nominal_fps(rate: FrameRate) -> i64 {
+    rate.as_rational().ceil().max(1)
+}
+
+/// `HH:MM:SS:FF` for the frame that contains `time`.
+pub fn timecode(time: Time, rate: FrameRate) -> String {
+    timecode_of_frame(rate.frame_at(time, Rounding::Down), rate)
+}
+
+/// `HH:MM:SS:FF` for frame `index` of a timeline running at `rate`.
+pub fn timecode_of_frame(index: i64, rate: FrameRate) -> String {
+    let fps = nominal_fps(rate);
+    let sign = if index < 0 { "-" } else { "" };
+    let index = index.unsigned_abs() as i64;
+    let frames = index % fps;
+    let secs = index / fps;
+    let sep = if rate.as_rational().den() == 1 {
+        ':'
+    } else {
+        ';'
+    };
+    format!(
+        "{sign}{:02}:{:02}:{:02}{sep}{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60,
+        frames
+    )
+}
+
+/// Timecode of the last frame before an exclusive end such as an out mark or a clip end:
+/// an out mark set on frame 72 is stored as the start of frame 73 and shown as frame 72.
+pub fn out_timecode(end: Time, rate: FrameRate) -> String {
+    timecode_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0), rate)
+}
+
+/// Compact ruler label: `MM:SS` below an hour, `H:MM:SS` above, plus `:FF` when the label does
+/// not fall on a whole second.
+pub fn ruler_label(index: i64, rate: FrameRate) -> String {
+    let fps = nominal_fps(rate);
+    let index = index.max(0);
+    let frames = index % fps;
+    let secs = index / fps;
+    let mut s = if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    };
+    if frames != 0 {
+        s.push_str(&format!(":{frames:02}"));
+    }
+    s
+}
+
+/// Short duration for media lists: `M:SS`, or `H:MM:SS` from an hour, rounded down to the
+/// second.
+pub fn short_duration(duration: Time) -> String {
+    let secs = duration.seconds().floor().max(0);
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// Frame rate for status text: `24 fps`, `23.976 fps`.
+pub fn rate_label(rate: FrameRate) -> String {
+    let r = rate.as_rational();
+    if r.den() == 1 {
+        format!("{} fps", r.num())
+    } else {
+        let s = format!("{:.3}", r.to_f64());
+        format!("{} fps", s.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fc_core::Rational;
+
+    #[test]
+    fn integer_rate_timecode() {
+        let r = FrameRate::FPS_24;
+        assert_eq!(timecode(Time::ZERO, r), "00:00:00:00");
+        assert_eq!(timecode_of_frame(23, r), "00:00:00:23");
+        assert_eq!(timecode_of_frame(24, r), "00:00:01:00");
+        assert_eq!(timecode_of_frame(24 * 3661 + 5, r), "01:01:01:05");
+        // A time inside a frame shows that frame.
+        let mid = Time::from_seconds(Rational::new(3, 48)); // 1.5 frames
+        assert_eq!(timecode(mid, r), "00:00:00:01");
+        assert_eq!(timecode_of_frame(-1, r), "-00:00:00:01");
+        assert_eq!(out_timecode(r.time_of_frame(73), r), "00:00:03:00");
+        assert_eq!(out_timecode(Time::ZERO, r), "00:00:00:00");
+    }
+
+    #[test]
+    fn fractional_rate_counts_nominal_frames() {
+        let ntsc = FrameRate::new(24000, 1001);
+        assert_eq!(nominal_fps(ntsc), 24);
+        assert_eq!(timecode_of_frame(24, ntsc), "00:00:01;00");
+        // 1001 real seconds hold exactly 24000 frames: 1000 timecode seconds.
+        assert_eq!(timecode(Time::from_secs_int(1001), ntsc), "00:16:40;00");
+        assert_eq!(nominal_fps(FrameRate::new(60000, 1001)), 60);
+    }
+
+    #[test]
+    fn labels() {
+        let r = FrameRate::FPS_24;
+        assert_eq!(ruler_label(0, r), "00:00");
+        assert_eq!(ruler_label(24 * 75, r), "01:15");
+        assert_eq!(ruler_label(24 * 75 + 12, r), "01:15:12");
+        assert_eq!(ruler_label(24 * 3725, r), "1:02:05");
+        assert_eq!(short_duration(Time::from_secs_int(252)), "4:12");
+        assert_eq!(short_duration(Time::from_secs_int(3725)), "1:02:05");
+        assert_eq!(rate_label(r), "24 fps");
+        assert_eq!(rate_label(FrameRate::new(24000, 1001)), "23.976 fps");
+        assert_eq!(rate_label(FrameRate::new(30000, 1001)), "29.97 fps");
+    }
+}

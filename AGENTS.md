@@ -1,0 +1,79 @@
+# Working on Framecut
+
+Notes for anyone changing the code, human or agent. Read [README.md](README.md) for goals, [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and [PLAN.md](PLAN.md) for milestones.
+
+## Rules that matter most
+
+- **Standalone.** Framecut depends on no other app's code, crates or tools. Third-party crates are fine; keep them few.
+- **Efficient in every power state.** Do only needed work, then go idle. No polling, no busy loops, no redraws when nothing changed. Plugged in raises ceilings; it never adds wasted work. Power decisions come from `fc-power`; no other module checks the battery.
+- **Portable core.** Only platform adapter crates (`fc-platform`, `fc-gpu-d3d11`, and the app's startup wiring) call OS APIs or use `cfg(target_os)`. One exception: `fc-ffmpeg` shares the renderer's D3D11 device behind `cfg(windows)`, because FFmpeg's hardware context headers differ per OS. Everything else must compile for Windows, macOS and Linux (`cargo check-portable`, `cargo check-portable-linux`).
+- **No vendor, codec or OS names in the engine.** Providers and adapters register at startup; the engine asks registries.
+- **Shared contracts.** Changing a type in `fc-core` or `fc-media` (or any crate other crates depend on) means updating its tests and every implementation in the same change.
+- **Exact time.** Use `fc_core::Time`, `TimeBase` and `FrameRate`. Never time media with floats or frame counts times nominal rate; use presentation timestamps.
+- **Footage is read-only and out of git.** See [testdata/README.md](testdata/README.md). The owner's originals live outside the repo and must never be touched.
+- **Headless by default.** The owner uses this machine while agents work. Never open windows, launch the app, take screenshots or play sound unless asked. Benches run with `--headless`; tests that would make sound are opt-in (`FRAMECUT_DEVICE_TESTS=1`).
+
+## Setup (Windows)
+
+1. Rust (stable, edition 2024) and the MSVC build tools.
+2. LLVM for bindgen: `winget install LLVM.LLVM`.
+3. FFmpeg: `powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1` (see [third_party/README.md](third_party/README.md)).
+4. Optional, for portability checks: `rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin`.
+
+`cargo run` and `cargo test` find the FFmpeg DLLs through the runner in `.cargo/config.toml`.
+
+## Crates
+
+| Crate | Owns | Depends on |
+|---|---|---|
+| `fc-core` | Exact rational time, time bases, frame rates, stable IDs | — |
+| `fc-timeline` | Project, sequences, tracks, clips, edits, undo, versioned saves | `fc-core` |
+| `fc-media` | Provider contracts: source descriptions, frames, audio blocks, registry | `fc-core` |
+| `fc-color` | CPU reference color math: YUV matrices, primaries, transfer curves, input profiles, `.cube` LUTs | — |
+| `fc-power` | Efficiency-first power policy and profiles | — |
+| `fc-platform` | OS adapters: power monitor and machine info (Windows now) | `fc-power` |
+| `fc-ffmpeg` | FFmpeg provider: probe, software and hardware decode (on the renderer's device), audio | `fc-core`, `fc-media` |
+| `fc-catalog` | Media catalog: folder import, probe cache, proxy pairing and verification, recording days, input profile suggestion, thumbnails, relinking | `fc-media`, `fc-color`, `fc-power` |
+| `fc-audio` | Audio output (cpal), lock-free sample ring, audio and monotonic clocks, mixer | `fc-media` |
+| `fc-render` | Portable rendering description: the grade shader (`shaders/grade.wgsl`), shader parameters, plane layouts, viewer geometry, a CPU mirror of the shader | `fc-color`, `fc-media` |
+| `fc-playback` | Playback engine: decode and present threads, audio feed, clocks, timeline audio mixing, source resolution, traces | `fc-timeline`, `fc-media`, `fc-render`, `fc-audio`, `fc-power` |
+| `fc-gpu-d3d11` | Windows adapter: D3D11 device shared with decoders, zero-copy frame import, grade renderer, viewer child window with its own swap chain, offscreen sink and 16-bit readback | `fc-render`, `fc-playback` |
+| `fc-bench` | `framecut-bench`: scripted playback runs with traces, CPU and battery energy, regression check | most crates |
+| `fc-app` | `framecut`: the GPUI desktop app | most crates |
+
+The shader is written once in WGSL and translated by naga at build time (HLSL today; `build.rs` also checks MSL and SPIR-V so ports stay possible). A port to macOS or Linux adds an adapter like `fc-gpu-d3d11` (Metal or Vulkan import and presentation) and a power reader in `fc-platform`; nothing else changes.
+
+## Checking a change
+
+```
+cargo test -p <crate>               # the crate you changed
+cargo clippy -p <crate> --all-targets
+cargo test                          # everything, before you finish
+cargo check-portable                # crates still build for macOS
+cargo check-portable-linux          # and for Linux (crates without ALSA)
+```
+
+Tests that need footage skip when `media/` is missing. Tests that need a GPU or a battery say so in their name and skip when the hardware is absent.
+
+Playback and power changes must also run the bench and compare against the last saved trace. A regression in dropped frames, underflows, hitches or energy blocks the change:
+
+```
+cargo run --release -p fc-bench -- --headless --script cuts --fps 24 --seconds 90
+cargo run --release -p fc-bench -- --headless --script cuts --fps 60 --seconds 90
+```
+
+It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits with code 2 on a regression. Without `--headless` it opens a window and plays sound; only the owner runs that (presentation timing and battery energy need the real display and a battery).
+
+## Working in parallel
+
+- Stay inside the crate you own for the task. If you need a change in a shared contract, make it in the same change as every implementation, or ask.
+- Run `cargo fmt -p <crate>`, not a workspace-wide format, while others are working.
+- A new crate needs its `Cargo.toml` and `src/lib.rs` written together: the workspace loads every member under `crates/`, so a half-created crate breaks everyone's build.
+
+## Packaging (Windows)
+
+```
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+```
+
+Builds `framecut.exe` with a static C runtime (in `target/package`), copies only the FFmpeg DLLs it imports (found by reading the PE import tables), adds FFmpeg's license, and writes `dist/Framecut/` and `dist/Framecut-windows-x64.zip`. The release checks in [PLAN.md](PLAN.md#release-checks) run against that folder on a clean machine.

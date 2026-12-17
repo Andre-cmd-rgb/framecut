@@ -1,0 +1,14 @@
+/target/
+*.pdb
+/traces/
+/scratch/
+
+# Test footage: local read-only copies, never committed. See testdata/README.md.
+/media/
+
+# Prebuilt FFmpeg: fetched by scripts/fetch-ffmpeg.ps1. See third_party/README.md.
+/third_party/ffmpeg/
+/third_party/*.zip
+
+# Packages built by scripts/package.ps1.
+/dist/

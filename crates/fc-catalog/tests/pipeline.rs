@@ -1,0 +1,561 @@
+//! The catalog pipeline end to end, with fake media files so it runs anywhere.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use common::{Fake, TempDir, fake_registry, on_battery, plugged_in, rec709_tags};
+use fc_catalog::{
+    CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
+    PairingIssue, PairingStatus, PictureShape, ProbeCache, RelinkMatch, SkipReason, SourceRole,
+    ThumbnailColor, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, Thumbnailer, VerifyPolicy,
+};
+use fc_color::ProfileRegistry;
+use fc_core::{IdAllocator, MediaId};
+use fc_power::PowerProfile;
+
+/// A card-like folder: two clips with proxies (one with a 16:9 proxy for a 4:3 original),
+/// an orphan proxy, audio, a subfolder, and files that are not media.
+fn card(root: &TempDir) {
+    Fake::video(384, 216, 48)
+        .iphone("2026-06-10T13:10:20+0200")
+        .write(&root.join("A001_06101310_C053.mov"));
+    Fake::video(192, 108, 48).write(&root.join("Proxy/A001_06101310_C053.mov"));
+    Fake::video(192, 144, 24)
+        .iphone("2026-07-20T19:56:15+0200")
+        .write(&root.join("A001_07201956_C119.mov"));
+    Fake::video(192, 108, 24).write(&root.join("Proxy/A001_07201956_C119.mov"));
+    Fake::video(192, 108, 10).write(&root.join("Proxy/A001_08082106_C705.mov"));
+    Fake::audio_only().write(&root.join("music.wav"));
+    Fake {
+        video: false,
+        audio: false,
+        ..Fake::video(0, 0, 0)
+    }
+    .write(&root.join("empty.mov"));
+    std::fs::write(root.join("broken.mov"), b"not media").unwrap();
+    std::fs::write(root.join("notes.txt"), b"day one").unwrap();
+    std::fs::write(root.join("._A001_06101310_C053.mov"), b"resource fork").unwrap();
+    Fake::video(64, 36, 12)
+        .tag("creation_time", "2026-08-01T23:30:00.000000Z")
+        .write(&root.join("B-roll/street.mp4"));
+}
+
+struct Setup {
+    importer: Importer,
+    counters: Arc<common::Counters>,
+    profiles: Arc<ProfileRegistry>,
+}
+
+fn setup(cache: &TempDir) -> Setup {
+    let (registry, counters) = fake_registry();
+    let profiles = Arc::new(ProfileRegistry::with_builtins());
+    Setup {
+        importer: Importer::new(
+            registry,
+            Arc::clone(&profiles),
+            ProbeCache::new(cache.path()),
+        ),
+        counters,
+        profiles,
+    }
+}
+
+fn import(
+    importer: &Importer,
+    folder: &TempDir,
+    power: &PowerProfile,
+    catalog: &mut Catalog,
+    ids: &mut IdAllocator,
+) -> (Vec<ImportEvent>, ImportSummary) {
+    let events = importer
+        .import_folder(folder.path(), power, ImportOptions::default())
+        .wait();
+    for e in &events {
+        catalog.apply(e, ids);
+    }
+    let Some(ImportEvent::Finished(summary)) = events.last() else {
+        panic!("Finished must be the last event: {events:?}");
+    };
+    let summary = summary.clone();
+    (events, summary)
+}
+
+fn by_name(catalog: &Catalog, name: &str) -> MediaId {
+    catalog
+        .entries()
+        .find(|e| e.file_name() == name)
+        .unwrap_or_else(|| panic!("{name} not imported"))
+        .id
+}
+
+#[test]
+fn imports_a_card_pairs_proxies_and_skips_the_rest() {
+    let (folder, cache) = (TempDir::new("card"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (events, summary) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+
+    assert_eq!(summary.clips, 4, "{summary:?}");
+    assert_eq!(catalog.len(), 4);
+    assert_eq!(summary.proxies, 2);
+    assert_eq!(summary.verified, 1);
+    assert_eq!(summary.not_usable, 1);
+    assert_eq!(summary.deferred, 0);
+    assert_eq!(summary.skipped, 2, "orphan proxy and empty file");
+    assert_eq!(summary.failed, 1, "broken.mov");
+    assert_eq!(summary.ignored, 2, "notes.txt and the resource fork");
+    assert!(!summary.cancelled);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ImportEvent::Skipped { reason: SkipReason::OrphanProxy, path } if path.ends_with("A001_08082106_C705.mov")
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ImportEvent::ScanFinished { clips: 6 }))
+    );
+    // No proxy is a clip of its own.
+    assert!(
+        catalog
+            .entries()
+            .all(|e| !e.path().to_string_lossy().contains("Proxy"))
+    );
+
+    let c053 = catalog
+        .get(by_name(&catalog, "A001_06101310_C053.mov"))
+        .unwrap();
+    let pairing = c053.proxy.as_ref().unwrap();
+    assert_eq!(pairing.status(), PairingStatus::Verified);
+    assert_eq!(c053.preview_source().role, SourceRole::Proxy);
+    assert!(c053.preview_source().mapping.is_identity());
+    assert!(c053.original.frame_span.is_some());
+    assert!(c053.original.head_hash.is_some());
+
+    let c119 = catalog
+        .get(by_name(&catalog, "A001_07201956_C119.mov"))
+        .unwrap();
+    let pairing = c119.proxy.as_ref().unwrap();
+    assert!(matches!(
+        pairing.issues[..],
+        [PairingIssue::AspectRatio {
+            original: PictureShape {
+                width: 192,
+                height: 144,
+                ..
+            },
+            proxy: PictureShape {
+                width: 192,
+                height: 108,
+                ..
+            }
+        }]
+    ));
+    assert_eq!(c119.preview_source().role, SourceRole::Original);
+    assert!(pairing.reasons()[0].contains("16:9"));
+
+    let music = catalog.get(by_name(&catalog, "music.wav")).unwrap();
+    assert!(music.proxy.is_none() && music.video().is_none());
+    assert!(music.warnings().is_empty());
+}
+
+#[test]
+fn days_and_profiles() {
+    let (folder, cache) = (TempDir::new("days"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+
+    let c053 = catalog
+        .get(by_name(&catalog, "A001_06101310_C053.mov"))
+        .unwrap();
+    assert_eq!(c053.recording_date(), CalendarDate::new(2026, 6, 10));
+    assert!(matches!(
+        c053.recorded.as_ref().unwrap().source,
+        DaySource::LocalTag { .. }
+    ));
+    assert_eq!(c053.input_profile(), Some("apple-log"));
+
+    // A UTC tag late in the evening and no clip name: filed under the UTC date.
+    let street = catalog.get(by_name(&catalog, "street.mp4")).unwrap();
+    assert_eq!(street.recording_date(), CalendarDate::new(2026, 8, 1));
+    // BT.2020 with no transfer tag but no Apple tags: the weaker "possibly log" rule.
+    assert_eq!(street.input_profile(), Some("apple-log"));
+
+    let days = catalog.days();
+    let dates: Vec<_> = days.iter().map(|d| d.date.map(|d| d.to_string())).collect();
+    let music_day = catalog
+        .get(by_name(&catalog, "music.wav"))
+        .unwrap()
+        .recording_date()
+        .map(|d| d.to_string());
+    let mut expected = vec![
+        Some("2026-06-10".to_string()),
+        Some("2026-07-20".to_string()),
+        Some("2026-08-01".to_string()),
+    ];
+    // music.wav falls back to its modified time (today).
+    expected.push(music_day);
+    expected.sort_by_key(|d| (d.is_none(), d.clone()));
+    expected.dedup();
+    assert_eq!(dates, expected);
+
+    // Overrides live apart from probed data and win.
+    let id = by_name(&catalog, "street.mp4");
+    let o = catalog.overrides_mut(id).unwrap();
+    o.input_profile = Some("rec709".into());
+    o.recording_day = CalendarDate::new(2026, 6, 10);
+    let street = catalog.get(id).unwrap();
+    assert_eq!(street.input_profile(), Some("rec709"));
+    assert_eq!(street.profile.profile.as_deref(), Some("apple-log"));
+    let first_day = &catalog.days()[0];
+    assert_eq!(first_day.date, CalendarDate::new(2026, 6, 10));
+    assert_eq!(first_day.entries.len(), 2);
+    // Recording order within the day: C053 at 13:10 local, street (23:30 UTC) after it.
+    assert_eq!(
+        first_day.entries[0],
+        by_name(&catalog, "A001_06101310_C053.mov")
+    );
+
+    // Re-importing keeps ids and overrides.
+    let before = catalog.len();
+    import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert_eq!(catalog.len(), before);
+    assert_eq!(catalog.get(id).unwrap().input_profile(), Some("rec709"));
+}
+
+#[test]
+fn second_import_comes_from_the_cache() {
+    let (folder, cache) = (TempDir::new("warm"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (_, cold) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert!(cold.probed > 0);
+    assert_eq!(cold.decoded_spans, 2);
+    let (probes, opens) = (s.counters.probes(), s.counters.opens());
+
+    // A new importer (as after a restart) with the same cache folder.
+    let again = setup(&cache);
+    let (mut catalog2, mut ids2) = (Catalog::new(), IdAllocator::new());
+    let (_, warm) = import(
+        &again.importer,
+        &folder,
+        &on_battery(),
+        &mut catalog2,
+        &mut ids2,
+    );
+    assert_eq!(
+        again.counters.probes(),
+        1,
+        "only broken.mov, which has no cache entry"
+    );
+    assert_eq!(again.counters.opens(), 0, "spans come from the cache");
+    assert_eq!(warm.probed, 1);
+    assert_eq!(warm.cache_hits, cold.probed - 1);
+    assert_eq!(warm.decoded_spans, 0);
+    // Cached spans verify the proxy even on battery.
+    assert_eq!(warm.verified, 1);
+    assert_eq!(warm.deferred, 0);
+    assert_eq!(s.counters.probes(), probes);
+    assert_eq!(s.counters.opens(), opens);
+
+    // Touching a file changes its key: only that file is probed again.
+    let c053 = folder.join("A001_06101310_C053.mov");
+    let mut bytes = std::fs::read(&c053).unwrap();
+    bytes.extend_from_slice(b"\n");
+    std::fs::write(&c053, bytes).unwrap();
+    let third = setup(&cache);
+    let (_, after_edit) = import(
+        &third.importer,
+        &folder,
+        &plugged_in(),
+        &mut Catalog::new(),
+        &mut IdAllocator::new(),
+    );
+    assert_eq!(after_edit.probed, 2, "the edited original and broken.mov");
+    assert_eq!(
+        after_edit.decoded_spans, 1,
+        "only the edited original is decoded again"
+    );
+}
+
+#[test]
+fn battery_defers_verification_until_asked() {
+    let (folder, cache) = (TempDir::new("battery"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (_, summary) = import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    assert_eq!(summary.verified, 0);
+    assert_eq!(summary.deferred, 1);
+    assert_eq!(summary.decoded_spans, 0);
+    assert_eq!(s.counters.opens(), 0, "no decoding on battery");
+
+    let pending = catalog.needs_verification();
+    assert_eq!(pending, vec![by_name(&catalog, "A001_06101310_C053.mov")]);
+    let entry = catalog.get(pending[0]).unwrap();
+    assert_eq!(
+        entry.proxy.as_ref().unwrap().status(),
+        PairingStatus::Unverified
+    );
+    // Not used for preview until verified, but fine for a thumbnail.
+    assert_eq!(entry.preview_source().role, SourceRole::Original);
+    assert_eq!(entry.thumbnail_source().0, SourceRole::Proxy);
+
+    // Opening the clip verifies on demand.
+    let prefs = fc_catalog::import::verification_preferences(&on_battery());
+    let (original, pairing) =
+        s.importer
+            .verify_pairing(&entry.original, entry.proxy.as_ref().unwrap(), &prefs);
+    assert_eq!(catalog.set_verified(original, pairing), Some(pending[0]));
+    assert!(catalog.needs_verification().is_empty());
+    assert_eq!(
+        catalog.get(pending[0]).unwrap().preview_source().role,
+        SourceRole::Proxy
+    );
+}
+
+#[test]
+fn shifted_proxy_timestamps_are_caught() {
+    let (folder, cache) = (TempDir::new("shift"), TempDir::new("cache"));
+    Fake::video(384, 216, 48).write(&folder.join("A001_06101310_C053.mov"));
+    Fake {
+        pts_shift: 20,
+        ..Fake::video(192, 108, 48)
+    }
+    .write(&folder.join("Proxy/A001_06101310_C053.mov"));
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    let (_, summary) = import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    assert_eq!(summary.not_usable, 1);
+    let entry = catalog.entries().next().unwrap();
+    let issues = &entry.proxy.as_ref().unwrap().issues;
+    assert!(matches!(
+        issues[..],
+        [
+            PairingIssue::FirstTimestamp { .. },
+            PairingIssue::LastTimestamp { .. }
+        ]
+    ));
+    assert_eq!(entry.preview_source().role, SourceRole::Original);
+    assert!(!entry.warnings().is_empty());
+}
+
+#[test]
+fn import_files_finds_the_proxy_next_to_each_file() {
+    let (folder, cache) = (TempDir::new("files"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let job = s.importer.import_files(
+        vec![folder.join("A001_06101310_C053.mov")],
+        &plugged_in(),
+        ImportOptions {
+            verify: VerifyPolicy::OnDemand,
+            ..ImportOptions::default()
+        },
+    );
+    let mut catalog = Catalog::new();
+    let mut ids = IdAllocator::new();
+    for e in job.wait() {
+        catalog.apply(&e, &mut ids);
+    }
+    let entry = catalog.entries().next().unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert!(entry.proxy.as_ref().unwrap().needs_verification());
+    assert_eq!(s.counters.opens(), 0);
+}
+
+#[test]
+fn ids_can_come_from_the_project() {
+    let (folder, cache) = (TempDir::new("ids"), TempDir::new("cache"));
+    card(&folder);
+    let s = setup(&cache);
+    let clip = s
+        .importer
+        .import_clip(&folder.join("A001_06101310_C053.mov"), None)
+        .unwrap();
+    let mut catalog = Catalog::new();
+    catalog.insert(MediaId(42), clip.clone()).unwrap();
+    assert!(catalog.insert(MediaId(42), clip.clone()).is_err());
+    assert_eq!(catalog.find_by_path(clip.path()), Some(MediaId(42)));
+    // `add` for a known path returns the existing id.
+    let mut ids = IdAllocator::new();
+    assert_eq!(catalog.add(clip, &mut ids), MediaId(42));
+}
+
+#[test]
+fn relinks_a_moved_original() {
+    let (folder, cache, moved) = (
+        TempDir::new("relink"),
+        TempDir::new("cache"),
+        TempDir::new("moved"),
+    );
+    card(&folder);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+    let id = by_name(&catalog, "A001_06101310_C053.mov");
+    catalog.overrides_mut(id).unwrap().disable_proxy = true;
+    let fingerprint = catalog.get(id).unwrap().fingerprint();
+    assert!(fingerprint.head_hash.is_some());
+
+    // Move the card into a new folder; keep a renamed copy elsewhere too.
+    let new_home = moved.join("Archive/2026/Card 1");
+    std::fs::create_dir_all(new_home.parent().unwrap()).unwrap();
+    std::fs::rename(folder.path(), &new_home).unwrap();
+    std::fs::create_dir_all(moved.join("Copies")).unwrap();
+    std::fs::copy(
+        new_home.join("A001_06101310_C053.mov"),
+        moved.join("Copies/renamed.mov"),
+    )
+    .unwrap();
+    // Same name and size but different content: rejected by the head hash.
+    let decoy = moved.join("Decoy/A001_06101310_C053.mov");
+    std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+    let mut bytes = std::fs::read(new_home.join("A001_06101310_C053.mov")).unwrap();
+    bytes[0] = b' ';
+    std::fs::write(&decoy, bytes).unwrap();
+
+    assert!(catalog.missing().contains(&id));
+    let results = s
+        .importer
+        .find_moved(&[(id, fingerprint)], moved.path(), &AtomicBool::new(false))
+        .unwrap();
+    let found = &results[0];
+    assert_eq!(found.candidates.len(), 2, "{found:?}");
+    assert_eq!(found.candidates[0].matched, RelinkMatch::SameName);
+    assert_eq!(found.candidates[1].matched, RelinkMatch::Renamed);
+    let path = found.unique().unwrap().to_path_buf();
+    assert_eq!(
+        path,
+        fc_catalog::file::SourceFile::path(
+            &s.importer
+                .probe_file(&new_home.join("A001_06101310_C053.mov"), false)
+                .unwrap()
+                .0
+        )
+    );
+
+    let proxy = new_home.join("Proxy/A001_06101310_C053.mov");
+    let clip = s.importer.import_clip(&path, Some(&proxy)).unwrap();
+    catalog.relink(id, clip).unwrap();
+    let entry = catalog.get(id).unwrap();
+    assert_eq!(entry.path(), path);
+    assert!(entry.overrides.disable_proxy, "overrides survive relinking");
+    assert_eq!(catalog.find_by_path(&path), Some(id));
+    assert!(!catalog.missing().contains(&id));
+}
+
+#[test]
+fn thumbnails_follow_priority_power_and_cancellation() {
+    let (folder, cache) = (TempDir::new("thumbs"), TempDir::new("cache"));
+    // Rec.709 white, portrait.
+    Fake {
+        rotation: 90,
+        color: rec709_tags(),
+        yuv: [235, 128, 128],
+        ..Fake::video(64, 36, 4)
+    }
+    .write(&folder.join("white.mov"));
+    Fake {
+        color: rec709_tags(),
+        yuv: [16, 128, 128],
+        ..Fake::video(64, 36, 4)
+    }
+    .write(&folder.join("black.mov"));
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    let white = by_name(&catalog, "white.mov");
+    let black = by_name(&catalog, "black.mov");
+    let spec = |id| {
+        catalog
+            .thumbnail_spec(id, &s.profiles, None, ThumbnailSize::DEFAULT)
+            .unwrap()
+    };
+
+    let (registry, _) = fake_registry();
+    let (thumbs, events) = Thumbnailer::new(registry, Some(cache.path()), &on_battery());
+    // On battery, background requests wait and visible ones run.
+    let background = thumbs.request(spec(black), ThumbnailPriority::Background);
+    let cancelled = thumbs.request(spec(black), ThumbnailPriority::Background);
+    let visible = thumbs.request(spec(white), ThumbnailPriority::Visible);
+    thumbs.wait_idle();
+    let got: Vec<_> = events.try_iter().collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let ThumbnailEvent::Ready {
+        ticket,
+        media,
+        thumbnail,
+        cached,
+    } = &got[0]
+    else {
+        panic!("{got:?}")
+    };
+    assert_eq!((*ticket, *media, *cached), (visible.id(), white, false));
+    // 64x36 turned upright: 36x64, never enlarged.
+    assert_eq!((thumbnail.width, thumbnail.height), (36, 64));
+    assert_eq!(thumbnail.color, ThumbnailColor::Profile("rec709".into()));
+    assert!(thumbnail.rgba.chunks(4).all(|p| p == [255, 255, 255, 255]));
+    assert_eq!(thumbs.queued(), 2);
+
+    // Plugged in, the background request runs; the cancelled one never reports.
+    cancelled.cancel();
+    thumbs.set_power_profile(&plugged_in());
+    thumbs.wait_idle();
+    let got: Vec<_> = events.try_iter().collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let ThumbnailEvent::Ready {
+        ticket, thumbnail, ..
+    } = &got[0]
+    else {
+        panic!("{got:?}")
+    };
+    assert_eq!(*ticket, background.id());
+    assert!(thumbnail.rgba.chunks(4).all(|p| p == [0, 0, 0, 255]));
+
+    // Asking again reads the disk cache.
+    let again = thumbs.request(spec(white), ThumbnailPriority::Visible);
+    thumbs.wait_idle();
+    let got: Vec<_> = events.try_iter().collect();
+    assert!(matches!(
+        &got[..],
+        [ThumbnailEvent::Ready { ticket, cached: true, .. }] if *ticket == again.id()
+    ));
+
+    // A ticket can be promoted while it waits.
+    thumbs.set_power_profile(&on_battery());
+    let waiting = thumbs.request(spec(black), ThumbnailPriority::Background);
+    thumbs.wait_idle();
+    assert_eq!(events.try_iter().count(), 0);
+    waiting.set_priority(ThumbnailPriority::Visible);
+    thumbs.wait_idle();
+    assert_eq!(events.try_iter().count(), 1);
+}
+
+#[test]
+fn cancelling_an_import_finishes_promptly() {
+    let (folder, cache) = (TempDir::new("cancel"), TempDir::new("cache"));
+    for i in 0..40 {
+        Fake::video(64, 36, 4).write(&folder.join(&format!("A001_06101310_C{i:03}.mov")));
+    }
+    let s = setup(&cache);
+    let job = s
+        .importer
+        .import_folder(folder.path(), &on_battery(), ImportOptions::default());
+    job.cancel();
+    let events = job.wait();
+    let Some(ImportEvent::Finished(summary)) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert!(summary.cancelled);
+    let clips = events
+        .iter()
+        .filter(|e| matches!(e, ImportEvent::Clip { .. }))
+        .count();
+    assert_eq!(clips, summary.clips);
+}

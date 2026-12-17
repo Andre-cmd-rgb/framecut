@@ -1,0 +1,476 @@
+//! Video encoder candidates, their settings and verification.
+//!
+//! Each codec has a fixed preference list: hardware encoders first (AMD AMF, NVIDIA NVENC,
+//! Intel Quick Sync, then Media Foundation's hardware encoders), then software encoders that
+//! keep the build LGPL-compatible. A candidate counts as available only after it opened
+//! with the exact settings and encoded a test picture: hardware encoders often open fine
+//! and fail on the first frame (Media Foundation's HEVC encoder does on some drivers).
+//! Results are cached per process, keyed by encoder and settings.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+
+use fc_media::{
+    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, EncodePreferences, EncoderCheck,
+    EncoderInfo, EncoderProbe, HardwarePreference, MatrixCoefficients, ProResProfile,
+    RateControl, TransferCharacteristic, VideoCodec, VideoEncoding,
+};
+use ffmpeg_next::ffi;
+use ffmpeg_next::ffi::AVPixelFormat as Pix;
+
+use crate::PROVIDER;
+use crate::convert::cstr;
+use crate::frames::OwnedFrame;
+
+/// Encoder families that need their own options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    Amf,
+    Nvenc,
+    Qsv,
+    MediaFoundation,
+    OpenH264,
+    Kvazaar,
+    ProResKs,
+    SvtAv1,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Candidate {
+    pub name: &'static str,
+    pub hardware: bool,
+    pub family: Family,
+}
+
+const fn hw(name: &'static str, family: Family) -> Candidate {
+    Candidate { name, hardware: true, family }
+}
+
+const fn sw(name: &'static str, family: Family) -> Candidate {
+    Candidate { name, hardware: false, family }
+}
+
+/// Preference order per codec. Software HEVC and H.264 encoders under the GPL (x265, x264)
+/// are deliberately absent.
+pub(crate) fn candidates(codec: VideoCodec) -> &'static [Candidate] {
+    use Family::*;
+    const H264: &[Candidate] = &[
+        hw("h264_amf", Amf),
+        hw("h264_nvenc", Nvenc),
+        hw("h264_qsv", Qsv),
+        hw("h264_mf", MediaFoundation),
+        sw("libopenh264", OpenH264),
+    ];
+    const HEVC: &[Candidate] = &[
+        hw("hevc_amf", Amf),
+        hw("hevc_nvenc", Nvenc),
+        hw("hevc_qsv", Qsv),
+        hw("hevc_mf", MediaFoundation),
+        sw("libkvazaar", Kvazaar),
+    ];
+    const PRORES: &[Candidate] = &[sw("prores_ks", ProResKs)];
+    const AV1: &[Candidate] = &[
+        hw("av1_amf", Amf),
+        hw("av1_nvenc", Nvenc),
+        hw("av1_qsv", Qsv),
+        hw("av1_mf", MediaFoundation),
+        sw("libsvtav1", SvtAv1),
+    ];
+    match codec {
+        VideoCodec::H264 => H264,
+        VideoCodec::Hevc => HEVC,
+        VideoCodec::ProRes(_) => PRORES,
+        VideoCodec::Av1 => AV1,
+    }
+}
+
+/// Input layouts for a bit depth and chroma format, best first: semi-planar layouts suit
+/// hardware encoders, planar ones software encoders.
+fn wanted_formats(bit_depth: u8, chroma: ChromaSubsampling) -> &'static [Pix] {
+    match (bit_depth, chroma) {
+        (8, ChromaSubsampling::Cs420) => &[Pix::AV_PIX_FMT_NV12, Pix::AV_PIX_FMT_YUV420P],
+        (10, ChromaSubsampling::Cs420) => &[Pix::AV_PIX_FMT_P010LE, Pix::AV_PIX_FMT_YUV420P10LE],
+        (8, ChromaSubsampling::Cs422) => &[Pix::AV_PIX_FMT_YUV422P, Pix::AV_PIX_FMT_NV16],
+        (10, ChromaSubsampling::Cs422) => &[Pix::AV_PIX_FMT_YUV422P10LE, Pix::AV_PIX_FMT_P210LE],
+        (8, ChromaSubsampling::Cs444) => &[Pix::AV_PIX_FMT_YUV444P],
+        (10, ChromaSubsampling::Cs444) => &[Pix::AV_PIX_FMT_YUV444P10LE],
+        _ => &[],
+    }
+}
+
+pub(crate) fn pix_name(p: Pix) -> String {
+    // SAFETY: name lookup accepts any value.
+    cstr(unsafe { ffi::av_get_pix_fmt_name(p) }).unwrap_or_else(|| format!("pixfmt{}", p as i32))
+}
+
+/// Pixel formats the encoder accepts, or `None` when it doesn't say.
+fn supported_formats(codec: *const ffi::AVCodec) -> Option<Vec<Pix>> {
+    let mut out: *const std::ffi::c_void = ptr::null();
+    let mut n = 0;
+    // SAFETY: querying a valid codec without a context; FFmpeg owns the returned array.
+    let r = unsafe {
+        ffi::avcodec_get_supported_config(
+            ptr::null(),
+            codec,
+            ffi::AVCodecConfig::AV_CODEC_CONFIG_PIX_FORMAT,
+            0,
+            &mut out,
+            &mut n,
+        )
+    };
+    if r < 0 || out.is_null() {
+        return None;
+    }
+    // SAFETY: `n` pixel formats.
+    Some(unsafe { std::slice::from_raw_parts(out as *const Pix, n.max(0) as usize) }.to_vec())
+}
+
+/// The input layout to feed `codec` for this bit depth and chroma format.
+pub(crate) fn pick_format(codec: *const ffi::AVCodec, video: &VideoEncoding) -> Result<Pix, String> {
+    let wanted = wanted_formats(video.bit_depth, video.chroma);
+    if wanted.is_empty() {
+        return Err(format!("{}-bit {:?} is not supported", video.bit_depth, video.chroma));
+    }
+    match supported_formats(codec) {
+        None => Ok(wanted[0]),
+        Some(list) => wanted.iter().copied().find(|w| list.contains(w)).ok_or_else(|| {
+            format!(
+                "takes no {}-bit {} input (it offers {})",
+                video.bit_depth,
+                match video.chroma {
+                    ChromaSubsampling::Cs420 => "4:2:0",
+                    ChromaSubsampling::Cs422 => "4:2:2",
+                    ChromaSubsampling::Cs444 => "4:4:4",
+                    ChromaSubsampling::None => "RGB",
+                },
+                list.iter().map(|p| pix_name(*p)).collect::<Vec<_>>().join(", ")
+            )
+        }),
+    }
+}
+
+pub(crate) fn primaries(c: &ColorPrimaries) -> ffi::AVColorPrimaries {
+    use ffi::AVColorPrimaries as P;
+    match c {
+        ColorPrimaries::Bt709 => P::AVCOL_PRI_BT709,
+        ColorPrimaries::Bt601 => P::AVCOL_PRI_SMPTE170M,
+        ColorPrimaries::Bt2020 => P::AVCOL_PRI_BT2020,
+        ColorPrimaries::DciP3 => P::AVCOL_PRI_SMPTE431,
+        ColorPrimaries::DisplayP3 => P::AVCOL_PRI_SMPTE432,
+        ColorPrimaries::Unknown | ColorPrimaries::Other(_) => P::AVCOL_PRI_UNSPECIFIED,
+    }
+}
+
+pub(crate) fn transfer(c: &TransferCharacteristic) -> ffi::AVColorTransferCharacteristic {
+    use ffi::AVColorTransferCharacteristic as T;
+    match c {
+        TransferCharacteristic::Bt709 => T::AVCOL_TRC_BT709,
+        TransferCharacteristic::Srgb => T::AVCOL_TRC_IEC61966_2_1,
+        TransferCharacteristic::Linear => T::AVCOL_TRC_LINEAR,
+        TransferCharacteristic::Pq => T::AVCOL_TRC_SMPTE2084,
+        TransferCharacteristic::Hlg => T::AVCOL_TRC_ARIB_STD_B67,
+        TransferCharacteristic::Unknown | TransferCharacteristic::Other(_) => {
+            T::AVCOL_TRC_UNSPECIFIED
+        }
+    }
+}
+
+pub(crate) fn matrix(c: &MatrixCoefficients) -> ffi::AVColorSpace {
+    use ffi::AVColorSpace as S;
+    match c {
+        MatrixCoefficients::Bt709 => S::AVCOL_SPC_BT709,
+        MatrixCoefficients::Bt601 => S::AVCOL_SPC_SMPTE170M,
+        MatrixCoefficients::Bt2020Ncl => S::AVCOL_SPC_BT2020_NCL,
+        MatrixCoefficients::Bt2020Cl => S::AVCOL_SPC_BT2020_CL,
+        MatrixCoefficients::Rgb => S::AVCOL_SPC_RGB,
+        MatrixCoefficients::Unknown | MatrixCoefficients::Other(_) => S::AVCOL_SPC_UNSPECIFIED,
+    }
+}
+
+pub(crate) fn range(c: ColorRange) -> ffi::AVColorRange {
+    match c {
+        ColorRange::Limited => ffi::AVColorRange::AVCOL_RANGE_MPEG,
+        ColorRange::Full => ffi::AVColorRange::AVCOL_RANGE_JPEG,
+        ColorRange::Unknown => ffi::AVColorRange::AVCOL_RANGE_UNSPECIFIED,
+    }
+}
+
+/// `swscale` coefficient table for the tagged matrix.
+pub(crate) fn sws_matrix(c: &ColorTags) -> i32 {
+    match c.matrix {
+        MatrixCoefficients::Bt601 => ffi::SWS_CS_SMPTE170M,
+        MatrixCoefficients::Bt2020Ncl | MatrixCoefficients::Bt2020Cl => ffi::SWS_CS_BT2020,
+        _ => ffi::SWS_CS_ITU709,
+    }
+}
+
+/// An owned, possibly open, codec context.
+pub(crate) struct CodecCtx(pub *mut ffi::AVCodecContext);
+
+// SAFETY: owned exclusively by one writer.
+unsafe impl Send for CodecCtx {}
+
+impl Drop for CodecCtx {
+    fn drop(&mut self) {
+        // SAFETY: we own the context.
+        unsafe { ffi::avcodec_free_context(&mut self.0) };
+    }
+}
+
+/// An owned options dictionary.
+pub(crate) struct Dict(pub *mut ffi::AVDictionary);
+
+impl Dict {
+    pub fn new() -> Dict {
+        Dict(ptr::null_mut())
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        let (k, v) = (CString::new(key).unwrap(), CString::new(value).unwrap());
+        // SAFETY: valid NUL-terminated strings; FFmpeg copies them.
+        unsafe { ffi::av_dict_set(&mut self.0, k.as_ptr(), v.as_ptr(), 0) };
+    }
+}
+
+impl Drop for Dict {
+    fn drop(&mut self) {
+        // SAFETY: we own the dictionary.
+        unsafe { ffi::av_dict_free(&mut self.0) };
+    }
+}
+
+pub(crate) fn av_err(code: i32) -> String {
+    let mut buf = [0 as std::os::raw::c_char; 128];
+    // SAFETY: buffer and length match.
+    unsafe { ffi::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
+    cstr(buf.as_ptr()).unwrap_or_else(|| format!("error {code}"))
+}
+
+/// Opens `cand` with the settings of `video`. `threads` bounds software encoder threads.
+pub(crate) fn open_encoder(
+    cand: &Candidate,
+    video: &VideoEncoding,
+    threads: u16,
+    global_header: bool,
+) -> Result<(CodecCtx, Pix), String> {
+    let name = CString::new(cand.name).unwrap();
+    // SAFETY: lookup by name.
+    let codec = unsafe { ffi::avcodec_find_encoder_by_name(name.as_ptr()) };
+    if codec.is_null() {
+        return Err("not in this FFmpeg build".into());
+    }
+    if video.width == 0 || video.height == 0 || video.width % 2 != 0 || video.height % 2 != 0 {
+        return Err(format!("size {}x{} must be even and non-zero", video.width, video.height));
+    }
+    let pix = pick_format(codec, video)?;
+    // SAFETY: allocation; null is checked.
+    let ctx = CodecCtx(unsafe { ffi::avcodec_alloc_context3(codec) });
+    if ctx.0.is_null() {
+        return Err("out of memory".into());
+    }
+    let rate = video.frame_rate.as_rational();
+    let mut opts = Dict::new();
+    // SAFETY: configuring a fresh, unopened context.
+    unsafe {
+        let c = &mut *ctx.0;
+        c.width = video.width as i32;
+        c.height = video.height as i32;
+        c.pix_fmt = pix;
+        c.time_base = ffi::AVRational { num: rate.den() as i32, den: rate.num() as i32 };
+        c.framerate = ffi::AVRational { num: rate.num() as i32, den: rate.den() as i32 };
+        c.sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
+        c.color_primaries = primaries(&video.color.primaries);
+        c.color_trc = transfer(&video.color.transfer);
+        c.colorspace = matrix(&video.color.matrix);
+        c.color_range = range(video.color.range);
+        // H.264, HEVC and ProRes site subsampled chroma with the left luma sample.
+        c.chroma_sample_location = ffi::AVChromaLocation::AVCHROMA_LOC_LEFT;
+        if video.keyframe_interval > 0 {
+            c.gop_size = video.keyframe_interval as i32;
+        }
+        if let RateControl::Vbr { average_bps, peak_bps } = video.rate {
+            c.bit_rate = average_bps as i64;
+            c.rc_max_rate = peak_bps as i64;
+            c.rc_buffer_size = peak_bps.min(i32::MAX as u64) as i32;
+        }
+        c.thread_count = if cand.hardware { 1 } else { threads.max(1) as i32 };
+        if global_header {
+            c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+        }
+        match video.codec {
+            VideoCodec::H264 if cand.family != Family::OpenH264 => {
+                c.profile = ffi::AV_PROFILE_H264_HIGH as i32;
+            }
+            VideoCodec::Hevc => {
+                c.profile = if video.bit_depth > 8 {
+                    ffi::AV_PROFILE_HEVC_MAIN_10 as i32
+                } else {
+                    ffi::AV_PROFILE_HEVC_MAIN as i32
+                };
+            }
+            _ => {}
+        }
+    }
+    let vbr = matches!(video.rate, RateControl::Vbr { .. });
+    match cand.family {
+        Family::Amf => {
+            opts.set("usage", "transcoding");
+            opts.set("quality", "quality");
+            if vbr {
+                opts.set("rc", "vbr_peak");
+            }
+        }
+        Family::Nvenc => {
+            opts.set("preset", "p5");
+            opts.set("tune", "hq");
+            if vbr {
+                opts.set("rc", "vbr");
+            }
+        }
+        Family::Qsv => {
+            opts.set("preset", "medium");
+        }
+        Family::MediaFoundation => {
+            // Hardware only: Windows' software MFTs are slower than our software encoders
+            // and would hide that the GPU path failed.
+            opts.set("hw_encoding", "1");
+            if vbr {
+                opts.set("rate_control", "pc_vbr");
+            }
+        }
+        Family::OpenH264 => {
+            opts.set("rc_mode", "bitrate");
+        }
+        Family::Kvazaar => {}
+        Family::ProResKs => {
+            if let VideoCodec::ProRes(p) = video.codec {
+                opts.set(
+                    "profile",
+                    match p {
+                        ProResProfile::Proxy => "proxy",
+                        ProResProfile::Lt => "lt",
+                        ProResProfile::Standard => "standard",
+                        ProResProfile::Hq => "hq",
+                    },
+                );
+            }
+            // Apple's vendor code, which some players check.
+            opts.set("vendor", "apl0");
+        }
+        Family::SvtAv1 => {
+            opts.set("preset", "8");
+        }
+    }
+    // SAFETY: opening a configured context; options left in `opts` were not recognized.
+    let r = unsafe { ffi::avcodec_open2(ctx.0, codec, &mut opts.0) };
+    if r < 0 {
+        return Err(format!("could not open: {}", av_err(r)));
+    }
+    Ok((ctx, pix))
+}
+
+/// Opens the candidate and encodes one black picture.
+fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
+    let (ctx, pix) = open_encoder(cand, video, 1, true)?;
+    let frame = OwnedFrame::alloc();
+    // SAFETY: a fresh frame sized for the encoder; filled black before sending.
+    unsafe {
+        let f = &mut *frame.0;
+        f.width = video.width as i32;
+        f.height = video.height as i32;
+        f.format = pix as i32;
+        f.pts = 0;
+        f.color_range = range(video.color.range);
+        let r = ffi::av_frame_get_buffer(frame.0, 0);
+        if r < 0 {
+            return Err(format!("test picture: {}", av_err(r)));
+        }
+        let lines: [isize; 4] = std::array::from_fn(|i| f.linesize[i] as isize);
+        ffi::av_image_fill_black(
+            f.data.as_ptr() as *const *mut u8,
+            lines.as_ptr(),
+            pix,
+            ffi::AVColorRange::AVCOL_RANGE_MPEG,
+            f.width,
+            f.height,
+        );
+        let r = ffi::avcodec_send_frame(ctx.0, frame.0);
+        if r < 0 {
+            return Err(format!("test encode failed: {}", av_err(r)));
+        }
+        let r = ffi::avcodec_send_frame(ctx.0, ptr::null());
+        if r < 0 {
+            return Err(format!("test encode failed: {}", av_err(r)));
+        }
+        let mut pkt = ffi::av_packet_alloc();
+        let mut packets = 0;
+        let result = loop {
+            let r = ffi::avcodec_receive_packet(ctx.0, pkt);
+            if r == 0 {
+                packets += 1;
+                ffi::av_packet_unref(pkt);
+                continue;
+            }
+            if r == ffi::AVERROR_EOF {
+                break if packets > 0 { Ok(()) } else { Err("test encode produced no data".into()) };
+            }
+            break Err(format!("test encode failed: {}", av_err(r)));
+        };
+        ffi::av_packet_free(&mut pkt);
+        result
+    }
+}
+
+type ProbeKey = (&'static str, VideoEncoding);
+
+fn cache() -> &'static Mutex<HashMap<ProbeKey, Result<(), String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProbeKey, Result<(), String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Verifies a candidate once per process and settings.
+fn verified(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
+    let key = (cand.name, video.clone());
+    if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let result = verify(cand, video);
+    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, result.clone());
+    result
+}
+
+/// Candidates for `video` in preference order, checked against `prefs`, up to and including
+/// the first that works. Candidates after it are not opened.
+pub(crate) fn probe(video: &VideoEncoding, prefs: &EncodePreferences) -> EncoderProbe {
+    let mut probe = EncoderProbe::default();
+    for cand in candidates(video.codec) {
+        if probe.is_available() {
+            break;
+        }
+        let result = if prefs.excluded.iter().any(|e| e == cand.name) {
+            Err("excluded".to_string())
+        } else if cand.hardware && prefs.hardware == HardwarePreference::Avoid {
+            Err("skipped: software encoding requested".to_string())
+        } else if !cand.hardware && prefs.hardware == HardwarePreference::Require {
+            Err("skipped: hardware encoding required".to_string())
+        } else {
+            verified(cand, video)
+        };
+        probe.tried.push(EncoderCheck {
+            encoder: EncoderInfo { provider: PROVIDER, name: cand.name.to_string(), hardware: cand.hardware },
+            result,
+        });
+    }
+    probe
+}
+
+/// The first verified candidate for `video`.
+pub(crate) fn choose(video: &VideoEncoding, prefs: &EncodePreferences) -> Result<&'static Candidate, String> {
+    let probe = probe(video, prefs);
+    match probe.chosen() {
+        Some(info) => Ok(candidates(video.codec).iter().find(|c| c.name == info.name).expect("candidate")),
+        None => Err(probe.unavailable_reason()),
+    }
+}

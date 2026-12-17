@@ -1,0 +1,122 @@
+//! Framecut desktop app: GPUI window, panels, input and startup wiring.
+//!
+//! Startup is the one place that knows every implementation: the platform power monitor, the
+//! media providers, the presentation adapter (`platform.rs`) and through it the playback
+//! engine's sink. Panels only talk to the workspace.
+//!
+//! Usage: `framecut [--demo] [project.framecut]`. The demo project also opens on first launch.
+
+mod commands;
+mod demo;
+mod grade;
+mod grading;
+mod library;
+mod media;
+mod platform;
+mod playback;
+mod power;
+mod project_commands;
+mod project_file;
+mod resolver;
+mod settings;
+#[cfg(test)]
+mod testing;
+mod theme;
+mod timecode;
+mod timescale;
+mod transport;
+mod ui;
+mod viewer;
+mod workspace;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fc_media::ProviderRegistry;
+use fc_power::PowerProfile;
+use futures::channel::mpsc;
+use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use raw_window_handle::HasWindowHandle;
+
+use crate::settings::Settings;
+use crate::theme::Theme;
+use crate::viewer::{StubSurface, VideoSurface};
+use crate::workspace::{Workspace, WorkspaceInit};
+
+/// The media providers Framecut registers. The engine and catalog see only the registry.
+fn media_providers() -> ProviderRegistry {
+    let mut r = ProviderRegistry::new();
+    r.register(Arc::new(fc_ffmpeg::FfmpegProvider::new()));
+    r
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let force_demo = args.iter().any(|a| a == "--demo");
+    let open = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(PathBuf::from);
+    let settings_path = Settings::default_path();
+    let (settings, existed) = settings_path
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
+    if !existed && let Some(path) = &settings_path {
+        // Remember that Framecut has run, so the demo opens only the first time.
+        if let Err(e) = settings.save(path) {
+            eprintln!("framecut: cannot save settings to {}: {e}", path.display());
+        }
+    }
+    let demo = force_demo || (!existed && open.is_none());
+
+    // The power profile decides the GPU before the first window exists.
+    let (power_tx, power_changes) = mpsc::unbounded::<PowerProfile>();
+    let power = power::watch(power_tx);
+    let profile = power.policy.current();
+
+    gpui_platform::application().run(move |cx| {
+        cx.bind_keys(commands::key_bindings(cx));
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Framecut".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(960.), px(600.))),
+            app_id: Some("framecut".into()),
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.set_global(Theme::for_appearance(window.appearance()));
+            let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
+                Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
+                Err(e) => {
+                    eprintln!("framecut: no native window handle ({e}); video surface disabled");
+                    Box::new(StubSurface)
+                }
+            };
+            let init = WorkspaceInit {
+                settings,
+                settings_path,
+                surface,
+                demo,
+                open,
+                power,
+                power_changes,
+                providers: media_providers(),
+            };
+            cx.new(|cx| Workspace::new(window, cx, init))
+        });
+        cx.spawn(async move |_| {
+            if let Err(e) = opening.await {
+                eprintln!("framecut: cannot open the main window: {e:#}");
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}

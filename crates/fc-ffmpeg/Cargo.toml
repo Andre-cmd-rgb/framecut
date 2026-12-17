@@ -1,0 +1,18 @@
+[package]
+name = "fc-ffmpeg"
+description = "FFmpeg media provider: probing, software and hardware decoding through the in-process FFmpeg libraries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fc-core.workspace = true
+fc-media.workspace = true
+ffmpeg-next.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

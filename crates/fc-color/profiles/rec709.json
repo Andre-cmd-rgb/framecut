@@ -1,0 +1,28 @@
+{
+  "format": 1,
+  "id": "rec709",
+  "name": "Rec.709",
+  "description": "Standard dynamic range HD video: BT.709 primaries and OETF.",
+  "transfer": { "family": "rec709" },
+  "primaries": "rec709",
+  "white_point": "d65",
+  "yuv": { "matrix": "bt709", "range": "limited" },
+  "match": [
+    {
+      "description": "Tagged with the BT.709 transfer and no wide-gamut primaries",
+      "score": 50,
+      "all": [
+        { "keys": ["color_transfer"], "equals": ["bt709", "smpte170m", "bt601"] },
+        { "keys": ["color_primaries"], "equals": ["bt709", "unknown", "unspecified"], "or_missing": true }
+      ]
+    },
+    {
+      "description": "Untagged video is usually Rec.709",
+      "score": 10,
+      "all": [
+        { "keys": ["color_transfer"], "equals": ["unknown", "unspecified"], "or_missing": true },
+        { "keys": ["color_primaries"], "equals": ["bt709", "unknown", "unspecified"], "or_missing": true }
+      ]
+    }
+  ]
+}
