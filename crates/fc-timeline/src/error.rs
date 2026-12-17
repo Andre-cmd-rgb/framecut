@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use fc_core::{ClipId, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 
 use crate::{FormatVersion, TrackKind};
 
@@ -54,6 +54,12 @@ pub enum EditError {
     DuplicateId(String),
     #[error("time arithmetic overflowed")]
     Overflow,
+    #[error("{0} is not a supported sequence frame rate")]
+    InvalidFrameRate(FrameRate),
+    #[error("{0} Hz is not a supported audio sample rate")]
+    InvalidSampleRate(u32),
+    #[error("saved IDs reach {0}, beyond the supported range")]
+    IdOutOfRange(u64),
 }
 
 /// Why a project could not be saved or loaded.

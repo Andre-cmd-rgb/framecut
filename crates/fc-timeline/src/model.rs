@@ -39,6 +39,9 @@ impl fmt::Display for FormatVersion {
 
 /// A Framecut project: media references and sequences, plus this session's undo history
 /// (which is not saved).
+///
+/// Read projects with [`Project::load`] or [`Project::from_json`]: they check versions and
+/// invariants, which deserializing a `Project` directly skips.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub(crate) format_version: FormatVersion,
@@ -106,6 +109,9 @@ impl Project {
     }
 
     /// Adds an empty sequence (48 kHz audio) and returns its index. Not an undo step.
+    ///
+    /// Edits are refused on a sequence whose frame rate has a numerator or denominator above
+    /// `i32::MAX`; every rate FFmpeg reports fits.
     pub fn add_sequence(&mut self, name: impl Into<String>, frame_rate: FrameRate) -> usize {
         self.sequences.push(Sequence {
             name: name.into(),
@@ -125,8 +131,12 @@ impl Project {
         self.sequences.get(index)
     }
 
-    /// Checks invariants after loading and makes sure new IDs never collide with saved ones.
+    /// Checks invariants after loading, clears link groups with a single member (as every
+    /// edit does) and makes sure new IDs never collide with saved ones.
     pub(crate) fn validate_loaded(&mut self) -> Result<(), EditError> {
+        for seq in &mut self.sequences {
+            seq.normalize_links();
+        }
         let mut max = 0;
         let mut seen_media = HashSet::new();
         for m in &self.media {
@@ -152,6 +162,11 @@ impl Project {
             crate::validate::check_sequence(seq, &self.media)?;
         }
         self.ids.observe(max);
+        // Leave room for at least 2^52 new IDs, so no edit can exhaust the allocator.
+        let highest = max.max(self.ids.next_id() - 1);
+        if highest > IdAllocator::MAX / 2 {
+            return Err(EditError::IdOutOfRange(highest));
+        }
         Ok(())
     }
 }

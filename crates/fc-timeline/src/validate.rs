@@ -3,16 +3,28 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fc_core::Time;
+use fc_core::{ClipId, Time};
 
 use crate::EditError;
-use crate::model::{Clip, MediaRef, Sequence};
+use crate::model::{Clip, MediaRef, Operation, Sequence};
 
-/// Clips on every track are valid, sorted and non-overlapping, and refer to known media.
+/// Largest numerator and denominator of a sequence frame rate: FFmpeg's rational range, so
+/// every rate a file reports fits, and frame times stay far from overflow.
+const MAX_RATE_PART: i64 = i32::MAX as i64;
+
+/// The sequence has a usable frame rate and audio rate, and the clips on every track are
+/// valid, sorted and non-overlapping, refer to known media and have unique operation IDs.
 ///
 /// Source ranges are checked against media durations only by the edits that create or extend
 /// them, so a project stays loadable when the catalog later reports a shorter file.
 pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), EditError> {
+    let rate = seq.frame_rate.as_rational();
+    if rate.num() > MAX_RATE_PART || rate.den() > MAX_RATE_PART {
+        return Err(EditError::InvalidFrameRate(seq.frame_rate));
+    }
+    if seq.audio_sample_rate == 0 {
+        return Err(EditError::InvalidSampleRate(seq.audio_sample_rate));
+    }
     let known: HashSet<_> = media.iter().map(|m| m.id).collect();
     for track in &seq.tracks {
         let mut previous: Option<(&Clip, Time)> = None;
@@ -21,6 +33,7 @@ pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), E
                 return Err(EditError::NoSuchMedia(clip.media));
             }
             check_clip_shape(clip)?;
+            check_operations(clip.id, &clip.operations)?;
             let end = clip.try_end()?;
             if let Some((prev, prev_end)) = previous
                 && prev_end > clip.timeline_start
@@ -32,6 +45,16 @@ pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), E
                 });
             }
             previous = Some((clip, end));
+        }
+    }
+    Ok(())
+}
+
+/// Operation IDs are unique within a clip.
+pub(crate) fn check_operations(clip: ClipId, operations: &[Operation]) -> Result<(), EditError> {
+    for (i, op) in operations.iter().enumerate() {
+        if operations[..i].iter().any(|o| o.id == op.id) {
+            return Err(EditError::DuplicateOperation { clip, id: op.id });
         }
     }
     Ok(())

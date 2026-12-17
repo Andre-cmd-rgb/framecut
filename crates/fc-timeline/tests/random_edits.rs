@@ -59,7 +59,8 @@ impl Rng {
     }
 }
 
-const EVERY_EDIT: [&str; 15] = [
+const EVERY_EDIT: [&str; 16] = [
+    "Edits",
     "Append",
     "Insert",
     "Overwrite",
@@ -85,7 +86,20 @@ fn tracks(seq: &Sequence) -> Vec<TrackId> {
     seq.tracks().map(|t| t.id()).collect()
 }
 
+/// A single edit, or sometimes a batch of a few (all chosen from the current state, so later
+/// steps may name clips an earlier one removed).
 fn random_edit(rng: &mut Rng, fx: &Fx) -> Edit {
+    if rng.chance(12) {
+        let n = 1 + rng.below(3);
+        Edit::Batch {
+            edits: (0..n).map(|_| random_single_edit(rng, fx)).collect(),
+        }
+    } else {
+        random_single_edit(rng, fx)
+    }
+}
+
+fn random_single_edit(rng: &mut Rng, fx: &Fx) -> Edit {
     let seq = fx.seq();
     let all_clips = clips(seq);
     let all_tracks = tracks(seq);

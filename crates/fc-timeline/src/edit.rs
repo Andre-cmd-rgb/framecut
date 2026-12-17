@@ -5,12 +5,13 @@
 //! clips overlap, the edit is refused.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use fc_core::{ClipId, IdAllocator, MediaId, Rational, Time, TrackId};
 
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
-use crate::validate::check_clip_shape;
+use crate::validate::{check_clip_shape, check_locks, check_operations, check_sequence};
 use crate::{EditError, math};
 
 /// A source range to place on the timeline.
@@ -53,7 +54,10 @@ pub enum Edge {
 /// Edits that place a clip on several tracks create one clip per track, linked together (for
 /// example picture on V1 and sound on A1). `with_linked` applies an edit to the clips linked to
 /// the named one as well; linked clips always move by the same timeline offset.
+///
+/// New kinds of edit may be added, so a `match` outside this crate needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Edit {
     /// Places `clip` after the last clip of all `tracks`.
     Append {
@@ -140,6 +144,17 @@ pub enum Edit {
         clip: ClipId,
         operations: Vec<Operation>,
     },
+    /// Applies `edits` in order as one undo step, for example ripple-deleting every selected
+    /// clip or splitting every track at the playhead. Each edit sees the result of the ones
+    /// before it and is checked as if applied alone. If any edit is refused, the whole batch
+    /// is, with that edit's error, and nothing changes.
+    ///
+    /// Name each clip once: an edit naming a clip that an earlier one removed is refused, and
+    /// so is a split at a point an earlier split already cut (with `with_linked`, name one clip
+    /// per link group).
+    Batch {
+        edits: Vec<Edit>,
+    },
 }
 
 impl Edit {
@@ -161,6 +176,13 @@ impl Edit {
             Edit::Link { .. } => "Link",
             Edit::Unlink { .. } => "Unlink",
             Edit::SetOperations { .. } => "Change effects",
+            // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
+            Edit::Batch { edits } => match edits.split_first() {
+                Some((first, rest)) if rest.iter().all(|e| e.label() == first.label()) => {
+                    first.label()
+                }
+                _ => "Edits",
+            },
         }
     }
 }
@@ -168,8 +190,10 @@ impl Edit {
 /// IDs created by an applied edit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Created {
-    /// New clips: placed clips in track order, or the right-hand pieces of a split.
+    /// New clips: placed clips in the order of the edit's `tracks`, or the right-hand pieces
+    /// of a split (the named clip's first). A batch lists each edit's clips in turn.
     pub clips: Vec<ClipId>,
+    /// The track [`Edit::AddTrack`] added; in a batch, the last one added.
     pub track: Option<TrackId>,
 }
 
@@ -185,8 +209,36 @@ pub(crate) struct Cx<'a> {
     pub media: &'a [MediaRef],
 }
 
+/// Applies `edit` to a copy of `old`, then clears lonely links and checks locks and the
+/// sequence invariants. `old` is untouched; on error the copy is dropped.
+pub(crate) fn apply_checked(
+    old: &Sequence,
+    ids: &mut IdAllocator,
+    media: &[MediaRef],
+    edit: &Edit,
+) -> Result<(Sequence, Created), EditError> {
+    let mut work = old.clone();
+    let created = apply(
+        &mut Cx {
+            seq: &mut work,
+            ids,
+            media,
+        },
+        edit,
+    )?;
+    // A batch checked every step against the state before it. Checking locks across the
+    // whole batch instead would refuse unlocking a track, editing it and locking it again,
+    // which the same edits applied one by one allow.
+    if !matches!(edit, Edit::Batch { .. }) {
+        work.normalize_links();
+        check_locks(old, &work)?;
+        check_sequence(&work, media)?;
+    }
+    Ok((work, created))
+}
+
 /// Applies `edit` to `cx.seq`. The caller validates the result and discards it on error.
-pub(crate) fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
+fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
     match edit {
         Edit::Append { tracks, clip } => {
             let targets = cx.seq.target_tracks(tracks)?;
@@ -267,6 +319,7 @@ pub(crate) fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> 
             for id in cx.seq.with_partners(*clip, *with_linked)? {
                 let (ti, ci) = cx.seq.locate(id)?;
                 let mut c = cx.seq.tracks[ti].clips[ci].clone();
+                let old_source = c.source_in..c.try_source_out()?;
                 match edge {
                     Edge::In => {
                         c.timeline_start = math::add(c.timeline_start, *delta)?;
@@ -276,7 +329,12 @@ pub(crate) fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> 
                     Edge::Out => c.duration = math::add(c.duration, *delta)?,
                 }
                 check_clip_shape(&c)?;
-                check_source(cx.media, c.media, c.source_in, c.try_source_out()?)?;
+                check_extension(
+                    cx.media,
+                    c.media,
+                    old_source,
+                    c.source_in..c.try_source_out()?,
+                )?;
                 cx.seq.track_mut(ti).clips[ci] = c;
             }
             Ok(Created::default())
@@ -456,19 +514,25 @@ pub(crate) fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> 
             Ok(Created::default())
         }
         Edit::SetOperations { clip, operations } => {
-            for (i, op) in operations.iter().enumerate() {
-                if operations[..i].iter().any(|o| o.id == op.id) {
-                    return Err(EditError::DuplicateOperation {
-                        clip: *clip,
-                        id: op.id,
-                    });
-                }
-            }
+            check_operations(*clip, operations)?;
             let (ti, ci) = cx.seq.locate(*clip)?;
             if cx.seq.tracks[ti].clips[ci].operations != *operations {
                 cx.seq.track_mut(ti).clips[ci].operations = operations.clone();
             }
             Ok(Created::default())
+        }
+        Edit::Batch { edits } => {
+            if edits.is_empty() {
+                return Err(EditError::NoTarget);
+            }
+            let mut created = Created::default();
+            for edit in edits {
+                let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
+                *cx.seq = next;
+                created.clips.extend(step.clips);
+                created.track = step.track.or(created.track);
+            }
+            Ok(created)
         }
     }
 }
@@ -501,6 +565,28 @@ fn check_source(media: &[MediaRef], id: MediaId, start: Time, end: Time) -> Resu
             media: id,
             start,
             end,
+        });
+    }
+    Ok(())
+}
+
+/// Refuses a source range that an edit extends before the start or past the known end of its
+/// media. An end the edit does not extend is not checked, so a clip stays editable after the
+/// catalog reports a shorter file.
+fn check_extension(
+    media: &[MediaRef],
+    id: MediaId,
+    old: Range<Time>,
+    new: Range<Time>,
+) -> Result<(), EditError> {
+    let m = find_media(media, id)?;
+    let early = new.start < old.start && new.start.is_negative();
+    let late = new.end > old.end && m.duration.is_some_and(|d| new.end > d);
+    if early || late {
+        return Err(EditError::OutsideMedia {
+            media: id,
+            start: new.start,
+            end: new.end,
         });
     }
     Ok(())

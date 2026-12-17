@@ -390,6 +390,39 @@ fn trim_respects_media_and_neighbours() {
 }
 
 #[test]
+fn trim_checks_only_the_end_it_extends() {
+    // The catalog later reports the shot shorter than the clip already uses (55 s of 60).
+    let mut fx = fx();
+    let a = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.v1],
+            clip: fx.shot(50, 8),
+        })
+        .clips[0];
+    fx.p.media_mut(fx.shot).unwrap().duration = Some(secs(55));
+    let trim = |edge, delta| Edit::Trim {
+        clip: a,
+        edge,
+        delta: secs(delta),
+        with_linked: true,
+    };
+    // Shortening either end, or extending the start, leaves the out point alone.
+    fx.edit(trim(Edge::Out, -1));
+    fx.edit(trim(Edge::In, 1));
+    fx.edit(trim(Edge::In, -1));
+    assert_eq!(fx.clip(a).source_range(), secs(50)..secs(57));
+    // Extending the out point past the known end is still refused.
+    fx.refuse(
+        trim(Edge::Out, 1),
+        EditError::OutsideMedia {
+            media: fx.shot,
+            start: secs(50),
+            end: secs(58),
+        },
+    );
+}
+
+#[test]
 fn trim_at_speed_scales_the_source_change() {
     let mut fx = fx();
     let slow = fx.shot(0, 5).with_speed(Rational::new(2, 5));

@@ -234,3 +234,121 @@ fn inconsistent_projects_are_refused() {
         "{err}"
     );
 }
+
+/// Loads `json` after `change`, expecting an error and no panic.
+fn refused(change: impl FnOnce(&mut Value)) -> FileError {
+    let mut json: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+    change(&mut json);
+    let text = json.to_string();
+    match std::panic::catch_unwind(|| Project::from_json(&text)) {
+        Ok(result) => result.expect_err("loaded"),
+        Err(_) => panic!("loading panicked"),
+    }
+}
+
+fn clip0(json: &mut Value) -> &mut Value {
+    &mut json["sequences"][0]["tracks"][0]["clips"][0]
+}
+
+#[test]
+fn hostile_numbers_are_refused_without_panicking() {
+    // i64::MIN has no positive counterpart, so it is not a valid time.
+    let err = refused(|j| clip0(j)["timeline_start"] = json!([i64::MIN, 1]));
+    assert!(matches!(err, FileError::Json(_)), "{err}");
+    let err = refused(|j| clip0(j)["timeline_start"] = json!([i64::MAX, 1]));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::Overflow)),
+        "{err}"
+    );
+    let err = refused(|j| clip0(j)["speed"] = json!([i64::MAX, 1]));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::Overflow)),
+        "{err}"
+    );
+
+    // Frame times at this rate overflow after a few frames.
+    let err = refused(|j| j["sequences"][0]["frame_rate"] = json!([1, 1_i64 << 40]));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::InvalidFrameRate(_))),
+        "{err}"
+    );
+    let err = refused(|j| j["sequences"][0]["audio_sample_rate"] = json!(0));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::InvalidSampleRate(0))),
+        "{err}"
+    );
+
+    // IDs so large that new ones would run out (or wrap around and collide).
+    let err = refused(|j| clip0(j)["id"] = json!(u64::MAX));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::IdOutOfRange(u64::MAX))),
+        "{err}"
+    );
+    let err = refused(|j| j["ids"] = json!({ "next": u64::MAX }));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::IdOutOfRange(_))),
+        "{err}"
+    );
+    let err = refused(|j| {
+        // Both members, or loading clears the link as having a single member.
+        clip0(j)["link"] = json!(1_u64 << 60);
+        j["sequences"][0]["tracks"][2]["clips"][0]["link"] = json!(1_u64 << 60);
+    });
+    assert!(
+        matches!(err, FileError::Invalid(EditError::IdOutOfRange(_))),
+        "{err}"
+    );
+
+    let err = refused(|j| clip0(j)["operations"][1]["id"] = json!(1));
+    assert!(
+        matches!(
+            err,
+            FileError::Invalid(EditError::DuplicateOperation { id: 1, .. })
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn single_member_links_are_cleared_on_load() {
+    let mut json: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+    // The picture's sound is gone; its link group has one member left.
+    let audio = &mut json["sequences"][0]["tracks"][2]["clips"][0];
+    let picture_link = audio["link"].clone();
+    audio.as_object_mut().unwrap().remove("link");
+    let loaded = Project::from_json(&json.to_string()).unwrap();
+    let picture = &loaded.sequence(0).unwrap().tracks().next().unwrap().clips()[0];
+    assert!(picture_link.is_u64());
+    assert_eq!(picture.link, None);
+}
+
+#[test]
+fn concurrent_saves_never_mix_their_files() {
+    let dir = TempDir::new("concurrent");
+    let path = dir.0.join("film.fcproj");
+    let fx = sample();
+    let project = &fx.p;
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..10 {
+                    // Windows may refuse a rename while another save copies the file to the
+                    // backup; such a save fails cleanly. None may corrupt the file.
+                    match project.save(&path) {
+                        Ok(()) | Err(FileError::Io { .. }) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            });
+        }
+    });
+    let loaded = Project::load(&path).unwrap();
+    assert_eq!(loaded.sequences(), fx.p.sequences());
+    assert_eq!(
+        Project::load(Project::backup_path(&path))
+            .unwrap()
+            .sequences(),
+        fx.p.sequences()
+    );
+    assert_eq!(dir.files(), ["film.fcproj", "film.fcproj.bak"]);
+}

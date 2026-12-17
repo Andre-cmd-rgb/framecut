@@ -6,9 +6,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::edit::{self, Cx};
+use crate::edit;
 use crate::model::{Project, Sequence};
-use crate::{Created, Edit, EditError, validate};
+use crate::{Created, Edit, EditError};
 
 /// Undo steps kept by default.
 pub const DEFAULT_UNDO_LIMIT: usize = 1000;
@@ -58,18 +58,7 @@ impl Project {
             .sequences
             .get(sequence)
             .ok_or(EditError::NoSuchSequence(sequence))?;
-        let mut work = old.clone();
-        let created = edit::apply(
-            &mut Cx {
-                seq: &mut work,
-                ids: &mut self.ids,
-                media: &self.media,
-            },
-            &edit,
-        )?;
-        work.normalize_links();
-        validate::check_locks(old, &work)?;
-        validate::check_sequence(&work, &self.media)?;
+        let (work, created) = edit::apply_checked(old, &mut self.ids, &self.media, &edit)?;
         if work == *old {
             return Ok(created);
         }

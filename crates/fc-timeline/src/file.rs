@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -42,8 +43,9 @@ impl Project {
     }
 
     /// Saves atomically: writes a temporary file in the same directory, flushes it to disk,
-    /// copies the previous file to [`Project::backup_path`], then renames the new file into
-    /// place. If anything fails, the previous file is left as it was.
+    /// copies the previous file to [`Project::backup_path`] (also through a temporary file),
+    /// then renames the new file into place. If anything fails, the previous file is left as
+    /// it was. Saves may run on several threads at once; each writes its own temporary file.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), FileError> {
         let json = self.to_json()?;
         write_atomic(path.as_ref(), json.as_bytes())
@@ -85,15 +87,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
             source,
         });
     }
-    let tmp = with_suffix(path, &format!(".{}.tmp", std::process::id()));
+    let tmp = temp_path(path);
     let result = (|| {
         let mut file = File::create(&tmp).map_err(io("create", &tmp))?;
         file.write_all(bytes).map_err(io("write", &tmp))?;
         file.sync_all().map_err(io("flush", &tmp))?;
         drop(file);
         if path.is_file() {
-            let backup = Project::backup_path(path);
-            fs::copy(path, &backup).map_err(io("back up to", &backup))?;
+            back_up(path)?;
         }
         fs::rename(&tmp, path).map_err(io("replace", path))
     })();
@@ -101,6 +102,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
         let _ = fs::remove_file(&tmp);
     } else {
         sync_parent(path);
+    }
+    result
+}
+
+/// A temporary name next to `path`, unique per call, so saves running at once (an autosave
+/// and a manual save, say) never write into the same file.
+fn temp_path(path: &Path) -> PathBuf {
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    with_suffix(path, &format!(".{}-{n}.tmp", std::process::id()))
+}
+
+/// Copies `path` to its backup through a temporary file, so the backup is always a whole
+/// file even if copying is interrupted.
+fn back_up(path: &Path) -> Result<(), FileError> {
+    let backup = Project::backup_path(path);
+    let tmp = temp_path(&backup);
+    let result = fs::copy(path, &tmp)
+        .map_err(io("back up to", &tmp))
+        .and_then(|_| fs::rename(&tmp, &backup).map_err(io("replace", &backup)));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
     result
 }
