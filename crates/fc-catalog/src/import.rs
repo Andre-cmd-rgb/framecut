@@ -270,12 +270,15 @@ impl Importer {
     /// Probes one file through the cache without flushing a new/updated record to disk yet.
     /// Returns `(file, dirty)` where `dirty` indicates the record should be written to cache.
     /// When `already_absolute` is true, `path` is used as-is without re-running `absolute()`.
+    /// With `bundled`, a record found in a file of its own (an older cache, or a single
+    /// store) is marked dirty so it moves into its folder's bundle.
     fn probe_file_staged(
         &self,
         path: &Path,
         known_stamp: Option<FileStamp>,
         already_absolute: bool,
         hash_head: bool,
+        bundled: bool,
         stats: &mut ProbeStats,
     ) -> Result<(SourceFile, bool), CatalogError> {
         let path = if already_absolute {
@@ -288,8 +291,8 @@ impl Importer {
             None => FileStamp::read(&path).map_err(|e| CatalogError::io(&path, e))?,
         };
         let key = self.key(path, stamp);
-        if let Some(mut record) = self.cache.load(&key) {
-            let mut dirty = false;
+        if let Some((mut record, in_bundle)) = self.cache.load_located(&key) {
+            let mut dirty = bundled && !in_bundle;
             if hash_head && record.head_hash.is_none() {
                 record.head_hash = head_hash(&key.path).ok();
                 dirty = true;
@@ -320,7 +323,7 @@ impl Importer {
         hash_head: bool,
         stats: &mut ProbeStats,
     ) -> Result<SourceFile, CatalogError> {
-        let (file, dirty) = self.probe_file_staged(path, None, false, hash_head, stats)?;
+        let (file, dirty) = self.probe_file_staged(path, None, false, hash_head, false, stats)?;
         if dirty {
             self.store_source_file(&file, false);
         }
@@ -375,8 +378,14 @@ impl Importer {
         stats: &mut ProbeStats,
         spans_measured: &mut usize,
     ) -> Result<ImportedClip, CatalogError> {
-        let (mut file, mut orig_dirty) =
-            self.probe_file_staged(original, original_stamp, already_absolute, true, stats)?;
+        let (mut file, mut orig_dirty) = self.probe_file_staged(
+            original,
+            original_stamp,
+            already_absolute,
+            true,
+            bundled_cache,
+            stats,
+        )?;
         if file.description.video().is_none() && file.description.audio().is_none() {
             if orig_dirty {
                 self.store_source_file(&file, bundled_cache);
@@ -386,7 +395,14 @@ impl Importer {
         let mut proxy_dirty = false;
         let mut proxy = match proxy {
             Some(p) if file.description.video().is_some() => Some(
-                match self.probe_file_staged(p, proxy_stamp, already_absolute, false, stats) {
+                match self.probe_file_staged(
+                    p,
+                    proxy_stamp,
+                    already_absolute,
+                    false,
+                    bundled_cache,
+                    stats,
+                ) {
                     Ok((pf, dirty)) => {
                         proxy_dirty = dirty;
                         ProxyPairing::new(&file, pf.path().to_path_buf(), pf)
@@ -701,7 +717,9 @@ impl Shared {
 
     fn task_done(&self) {
         if self.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.importer.cache().flush_bundles();
+            let cache = self.importer.cache();
+            cache.flush_bundles();
+            cache.release_clean_bundles();
             let summary = {
                 let mut s = self.summary();
                 s.cancelled = self.cancelled.load(Ordering::Acquire);
