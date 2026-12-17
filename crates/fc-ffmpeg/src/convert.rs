@@ -5,8 +5,8 @@ use std::os::raw::c_char;
 
 use fc_core::{FrameRate, Rational, Time, TimeBase};
 use fc_media::{
-    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients, PixelLayout,
-    TransferCharacteristic,
+    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients, MediaError,
+    PixelLayout, TransferCharacteristic,
 };
 use ffmpeg_next::ffi;
 
@@ -34,8 +34,41 @@ pub fn frame_rate(r: ffi::AVRational) -> Option<FrameRate> {
     rational(r).and_then(|r| FrameRate::try_from(r).ok())
 }
 
+/// A timestamp read from a file, or `None` when it is missing or too large to represent
+/// (damaged files can hold any value).
 pub fn ts(value: i64, base: TimeBase) -> Option<Time> {
-    (value != NOPTS).then(|| Time::from_ticks(value, base))
+    (value != NOPTS)
+        .then(|| Time::checked_from_ticks(value, base).ok())
+        .flatten()
+}
+
+/// A frame or sample timestamp, with an error for values too large to represent.
+pub fn time(ticks: i64, base: TimeBase) -> Result<Time, MediaError> {
+    Time::checked_from_ticks(ticks, base).map_err(|e| MediaError::Provider {
+        provider: crate::PROVIDER,
+        message: format!("damaged timestamp {ticks} in a time base of {base:?}: {e}"),
+    })
+}
+
+/// A pixel format number as the enum, without trusting it: values outside the enum (a
+/// damaged parameter, or a format newer than these bindings) become `AV_PIX_FMT_NONE`.
+pub fn pix_fmt(value: i32) -> ffi::AVPixelFormat {
+    if (-1..ffi::AVPixelFormat::AV_PIX_FMT_NB as i32).contains(&value) {
+        // SAFETY: the enum has a variant for every value from -1 (NONE) up to NB.
+        unsafe { std::mem::transmute::<i32, ffi::AVPixelFormat>(value) }
+    } else {
+        ffi::AVPixelFormat::AV_PIX_FMT_NONE
+    }
+}
+
+/// A sample format number as the enum; values outside it become `AV_SAMPLE_FMT_NONE`.
+pub fn sample_fmt(value: i32) -> ffi::AVSampleFormat {
+    if (-1..ffi::AVSampleFormat::AV_SAMPLE_FMT_NB as i32).contains(&value) {
+        // SAFETY: the enum has a variant for every value from -1 (NONE) up to NB.
+        unsafe { std::mem::transmute::<i32, ffi::AVSampleFormat>(value) }
+    } else {
+        ffi::AVSampleFormat::AV_SAMPLE_FMT_NONE
+    }
 }
 
 pub fn pixel_layout(format: ffi::AVPixelFormat) -> PixelLayout {
@@ -136,5 +169,37 @@ pub fn color_tags(
             R::AVCOL_RANGE_JPEG => ColorRange::Full,
             _ => ColorRange::Unknown,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_timestamps_are_refused_not_panics() {
+        // 1001/30000: tick counts near i64::MAX overflow when scaled.
+        let ntsc = TimeBase::new(1001, 30000);
+        assert_eq!(ts(NOPTS, ntsc), None);
+        assert_eq!(ts(i64::MAX - 7, ntsc), None);
+        assert!(time(i64::MAX - 7, ntsc).is_err());
+        assert_eq!(ts(30, ntsc), Some(Time::from_ticks(30, ntsc)));
+        assert_eq!(time(-30, ntsc).unwrap(), Time::from_ticks(-30, ntsc));
+    }
+
+    #[test]
+    fn unknown_format_numbers_become_none() {
+        assert_eq!(pix_fmt(-1), ffi::AVPixelFormat::AV_PIX_FMT_NONE);
+        assert_eq!(pix_fmt(i32::MAX), ffi::AVPixelFormat::AV_PIX_FMT_NONE);
+        assert_eq!(pix_fmt(-5), ffi::AVPixelFormat::AV_PIX_FMT_NONE);
+        assert_eq!(
+            pix_fmt(ffi::AVPixelFormat::AV_PIX_FMT_P010LE as i32),
+            ffi::AVPixelFormat::AV_PIX_FMT_P010LE
+        );
+        assert_eq!(sample_fmt(999), ffi::AVSampleFormat::AV_SAMPLE_FMT_NONE);
+        assert_eq!(
+            sample_fmt(ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32),
+            ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP
+        );
     }
 }

@@ -17,22 +17,33 @@ mod convert;
 mod encode;
 mod frames;
 mod hw;
+mod log;
 mod probe;
+mod times;
 mod video;
 mod writer;
 
+use std::ffi::CString;
 use std::path::Path;
 use std::sync::Once;
 
 use fc_media::{
     AudioFormat, AudioSession, DecodePreferences, MediaError, MediaProvider, SourceDescription,
-    VideoSession,
+    StreamTimes, VideoSession,
 };
+use ffmpeg_next::ffi;
 
 pub use frames::{FfmpegCpuFrame, FfmpegHwFrame};
 pub use hw::{HwDeviceKind, available_device_kinds};
 
 pub(crate) const PROVIDER: &str = "ffmpeg";
+
+/// Bump when probing or stream timing code changes what it reports for the same file, so
+/// probe caches keyed by [`MediaProvider::version`] are rebuilt.
+pub const PROBE_REVISION: u32 = 2;
+
+/// `AVERROR(EAGAIN)` with this platform's `EAGAIN` (11 on Windows and Linux, 35 on macOS).
+pub(crate) const AVERROR_EAGAIN: i32 = ffi::AVERROR(ffmpeg_next::util::error::EAGAIN);
 
 static INIT: Once = Once::new();
 
@@ -47,6 +58,7 @@ pub fn init() {
             ffmpeg_next::util::log::Level::Error
         };
         ffmpeg_next::util::log::set_level(level);
+        log::install();
     });
 }
 
@@ -68,7 +80,6 @@ pub fn library_versions() -> String {
     }
     // SAFETY: version functions have no preconditions.
     unsafe {
-        use ffmpeg_next::ffi;
         format!(
             "avformat {} avcodec {} avutil {}",
             v(ffi::avformat_version()),
@@ -85,7 +96,7 @@ impl MediaProvider for FfmpegProvider {
 
     fn version(&self) -> String {
         format!(
-            "fc-ffmpeg {} ({})",
+            "fc-ffmpeg {} probe {PROBE_REVISION} ({})",
             env!("CARGO_PKG_VERSION"),
             library_versions()
         )
@@ -120,6 +131,11 @@ impl MediaProvider for FfmpegProvider {
         )?))
     }
 
+    fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        init();
+        times::stream_times(path, stream)
+    }
+
     fn probe_encoder(
         &self,
         video: &fc_media::VideoEncoding,
@@ -147,46 +163,123 @@ pub(crate) fn ff_err(context: &str, e: impl std::fmt::Display) -> MediaError {
     }
 }
 
-pub(crate) fn open_input(path: &Path) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+/// `path` as the UTF-8 C string FFmpeg's file functions take (on Windows FFmpeg converts it
+/// to UTF-16). Paths that aren't valid Unicode, or contain NUL, are refused rather than
+/// silently changed into another file name.
+pub(crate) fn c_path(path: &Path) -> Result<CString, MediaError> {
+    path.to_str()
+        .and_then(|s| CString::new(s).ok())
+        .ok_or_else(|| {
+            MediaError::Unsupported(format!(
+                "file name FFmpeg can't open (not valid Unicode): {}",
+                path.display()
+            ))
+        })
+}
+
+/// Opens a container without reading any packets.
+fn open_container(path: &Path) -> Result<ffmpeg_next::format::context::Input, MediaError> {
     if !path.exists() {
         return Err(MediaError::NotFound(path.to_path_buf()));
     }
-    ffmpeg_next::format::input(path).map_err(|e| ff_err(&format!("open {}", path.display()), e))
+    let c_path = c_path(path)?;
+    let mut ctx = std::ptr::null_mut();
+    // SAFETY: out-parameter open; on failure FFmpeg frees the context and leaves it null.
+    let r = unsafe {
+        ffi::avformat_open_input(
+            &mut ctx,
+            c_path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if r < 0 || ctx.is_null() {
+        return Err(ff_err(
+            &format!("open {}", path.display()),
+            ffmpeg_next::Error::from(r),
+        ));
+    }
+    // SAFETY: a successfully opened input context, owned (and closed) by the wrapper.
+    Ok(unsafe { ffmpeg_next::format::context::Input::wrap(ctx) })
+}
+
+/// Opens a container and fills in stream parameters by reading (and if needed decoding) the
+/// first packets: what probing for the catalog needs.
+pub(crate) fn open_input(path: &Path) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+    let mut input = open_container(path)?;
+    // SAFETY: an open input context.
+    let r = unsafe { ffi::avformat_find_stream_info(input.as_mut_ptr(), std::ptr::null_mut()) };
+    if r < 0 {
+        return Err(ff_err(
+            &format!("read stream info of {}", path.display()),
+            ffmpeg_next::Error::from(r),
+        ));
+    }
+    Ok(input)
 }
 
 /// Opens a container for decoding without `avformat_find_stream_info`, which decodes
 /// frames to fill in parameters a session doesn't need (hundreds of milliseconds for 4K
-/// H.264). Containers like MOV and MP4 carry everything decoders need in their headers.
-/// Probing for the catalog still uses [`open_input`].
-pub(crate) fn open_input_for_decoding(path: &Path) -> Result<ffmpeg_next::format::context::Input, MediaError> {
-    use ffmpeg_next::ffi;
-    if !path.exists() {
-        return Err(MediaError::NotFound(path.to_path_buf()));
-    }
-    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
-        .map_err(|_| MediaError::Unsupported(format!("path with NUL: {}", path.display())))?;
-    let mut ctx = std::ptr::null_mut();
-    // SAFETY: out-parameter open; on failure FFmpeg frees the context and leaves it null.
-    let r = unsafe { ffi::avformat_open_input(&mut ctx, c_path.as_ptr(), std::ptr::null(), std::ptr::null_mut()) };
-    if r < 0 || ctx.is_null() {
-        return Err(ff_err(&format!("open {}", path.display()), ffmpeg_next::Error::from(r)));
-    }
-    // SAFETY: a successfully opened input context, owned by the wrapper from here on.
-    let input = unsafe { ffmpeg_next::format::context::Input::wrap(ctx) };
+/// H.264). Containers like MOV and MP4 carry everything decoders need in their headers;
+/// for the others this falls back to [`open_input`].
+pub(crate) fn open_input_for_decoding(
+    path: &Path,
+) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+    let input = open_container(path)?;
     // Containers without codec parameters in their headers (raw streams, some MPEG-TS)
     // still need the probe.
-    let complete = input.streams().all(|s| unsafe {
-        let par = &*s.parameters().as_ptr();
+    let complete = input.streams().all(|s| {
+        // SAFETY: parameters of a stream of an open input.
+        let par = unsafe { &*s.parameters().as_ptr() };
+        let known = par.codec_id != ffi::AVCodecID::AV_CODEC_ID_NONE;
         match par.codec_type {
-            ffi::AVMediaType::AVMEDIA_TYPE_VIDEO => par.codec_id != ffi::AVCodecID::AV_CODEC_ID_NONE && par.width > 0 && par.height > 0,
-            ffi::AVMediaType::AVMEDIA_TYPE_AUDIO => par.codec_id != ffi::AVCodecID::AV_CODEC_ID_NONE && par.sample_rate > 0,
+            ffi::AVMediaType::AVMEDIA_TYPE_VIDEO => known && par.width > 0 && par.height > 0,
+            ffi::AVMediaType::AVMEDIA_TYPE_AUDIO => known && par.sample_rate > 0,
             // Timecode and metadata tracks are never decoded.
             _ => true,
         }
     });
-    if !complete {
-        drop(input);
-        return open_input(path);
+    if complete {
+        Ok(input)
+    } else {
+        open_input(path)
     }
-    Ok(input)
+}
+
+/// Tells the demuxer to skip every stream but `keep`, so it doesn't read their data where the
+/// container allows (MOV and MP4 seek past it). Decoding a stream of a large original then
+/// reads only that stream.
+pub(crate) fn discard_other_streams(input: &mut ffmpeg_next::format::context::Input, keep: usize) {
+    // SAFETY: an open input; `streams` has `nb_streams` valid entries.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        for i in 0..(*ctx).nb_streams as usize {
+            let st = *(*ctx).streams.add(i);
+            (*st).discard = if i == keep {
+                ffi::AVDiscard::AVDISCARD_DEFAULT
+            } else {
+                ffi::AVDiscard::AVDISCARD_ALL
+            };
+        }
+    }
+}
+
+/// Reads the next packet into `packet`, releasing the one it held first (`av_read_frame`
+/// overwrites a packet without freeing it when it comes from the demuxer's queue).
+pub(crate) fn read_packet(
+    packet: &mut ffmpeg_next::Packet,
+    input: &mut ffmpeg_next::format::context::Input,
+) -> Result<(), ffmpeg_next::Error> {
+    use ffmpeg_next::packet::Mut as _;
+    // SAFETY: unref of an owned packet leaves it blank, which is what `av_read_frame` wants.
+    unsafe { ffi::av_packet_unref(packet.as_mut_ptr()) };
+    packet.read(input)
+}
+
+/// FFmpeg's message for an error code.
+pub(crate) fn av_err(code: i32) -> String {
+    let mut buf = [0 as std::os::raw::c_char; 128];
+    // SAFETY: buffer and length match; FFmpeg always NUL-terminates.
+    unsafe { ffi::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
+    convert::cstr(buf.as_ptr()).unwrap_or_else(|| format!("error {code}"))
 }

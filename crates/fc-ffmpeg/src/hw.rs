@@ -2,10 +2,14 @@
 //!
 //! The candidate list is in preference order. Devices that don't exist on this OS or GPU fail
 //! to open and are skipped, so the same list works everywhere. A device opening is not proof
-//! that a stream decodes in hardware: the session checks the first decoded frame.
+//! that a stream decodes in hardware: the session checks the first decoded frame, and
+//! [`remember_rejected`] records formats the GPU turned down, so later sessions on the same
+//! device go straight to software instead of creating a hardware decoder just to fail.
 
+use std::collections::HashSet;
 use std::os::raw::c_void;
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 
 use ffmpeg_next::ffi;
 
@@ -56,16 +60,91 @@ impl HwDeviceKind {
             .into_iter()
             .find(|k| k.pixel_format() as i32 == fmt)
     }
+
+    /// The renderer device API this kind decodes onto, when the renderer's device can be
+    /// shared with the decoder.
+    pub(crate) fn shared_api(self) -> Option<fc_media::GpuApi> {
+        match self {
+            HwDeviceKind::D3D11va => Some(fc_media::GpuApi::D3D11),
+            HwDeviceKind::VideoToolbox | HwDeviceKind::Vaapi => None,
+        }
+    }
+}
+
+/// Which device a decoder runs on, for remembering what it can't decode: the renderer's
+/// device (by its native handle, which stays unique while the device lives), or the default
+/// device FFmpeg opens for `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DeviceKey {
+    pub kind: HwDeviceKind,
+    pub native: usize,
+}
+
+impl DeviceKey {
+    /// The device a session with `prefs` would decode on with `kind`.
+    pub fn for_prefs(kind: HwDeviceKind, prefs: &fc_media::DecodePreferences) -> DeviceKey {
+        let native = prefs
+            .device
+            .as_deref()
+            .filter(|d| Some(d.api()) == kind.shared_api())
+            .map_or(0, |d| d.native_handle() as usize);
+        DeviceKey { kind, native }
+    }
+}
+
+/// A stream format, as far as hardware decoders care: codec, profile, pixel layout and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FormatKey {
+    pub codec: i32,
+    pub profile: i32,
+    pub format: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl FormatKey {
+    pub fn of(par: &ffi::AVCodecParameters) -> FormatKey {
+        FormatKey {
+            codec: par.codec_id as i32,
+            profile: par.profile,
+            format: par.format,
+            width: par.width,
+            height: par.height,
+        }
+    }
+}
+
+fn rejected() -> &'static Mutex<HashSet<(DeviceKey, FormatKey)>> {
+    static REJECTED: OnceLock<Mutex<HashSet<(DeviceKey, FormatKey)>>> = OnceLock::new();
+    REJECTED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Records that `device` turned down `format` (it decoded in software after all), for the
+/// rest of this process.
+pub(crate) fn remember_rejected(device: DeviceKey, format: FormatKey) {
+    rejected()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((device, format));
+}
+
+/// Whether `device` turned down `format` earlier in this process.
+pub(crate) fn was_rejected(device: DeviceKey, format: FormatKey) -> bool {
+    rejected()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(device, format))
 }
 
 /// A reference to an FFmpeg hardware device context.
 pub(crate) struct HwDevice {
     pub kind: HwDeviceKind,
+    pub key: DeviceKey,
     pub buf: *mut ffi::AVBufferRef,
 }
 
 // SAFETY: AVBufferRef is reference counted with atomic counts; the device contexts used here
-// are thread-safe for decoding.
+// are thread-safe for decoding (D3D11VA locks around its context calls).
 unsafe impl Send for HwDevice {}
 
 impl Drop for HwDevice {
@@ -76,10 +155,18 @@ impl Drop for HwDevice {
 }
 
 impl HwDevice {
+    /// Opens FFmpeg's default device of `kind`. A kind that failed to open once in this
+    /// process isn't tried again: some fail slowly (VAAPI on Windows spends hundreds of
+    /// milliseconds) and noisily, and a missing device doesn't appear mid-session.
     pub fn open(kind: HwDeviceKind) -> Option<HwDevice> {
+        static UNAVAILABLE: Mutex<Vec<HwDeviceKind>> = Mutex::new(Vec::new());
+        let unavailable = || UNAVAILABLE.lock().unwrap_or_else(|e| e.into_inner());
+        if unavailable().contains(&kind) {
+            return None;
+        }
         let mut buf = ptr::null_mut();
         // SAFETY: out-parameter call; null device string and options pick the default adapter.
-        let r = unsafe {
+        let (r, _logged) = crate::log::capture(|| unsafe {
             ffi::av_hwdevice_ctx_create(
                 &mut buf,
                 kind.device_type(),
@@ -87,8 +174,16 @@ impl HwDevice {
                 ptr::null_mut(),
                 0,
             )
-        };
-        (r >= 0 && !buf.is_null()).then_some(HwDevice { kind, buf })
+        });
+        if r < 0 || buf.is_null() {
+            unavailable().push(kind);
+            return None;
+        }
+        Some(HwDevice {
+            kind,
+            key: DeviceKey { kind, native: 0 },
+            buf,
+        })
     }
 
     /// Decodes on a device the renderer owns, so frames can be sampled without copies.
@@ -100,7 +195,7 @@ impl HwDevice {
         }
         match device.api() {
             #[cfg(windows)]
-            fc_media::GpuApi::D3D11 => shared_d3d11(native),
+            fc_media::GpuApi::D3D11 => d3d11::shared(native),
             _ => None,
         }
     }
@@ -108,31 +203,172 @@ impl HwDevice {
 
 /// FFmpeg's D3D11VA device context wrapped around the renderer's `ID3D11Device`.
 ///
-/// FFmpeg's hardware context headers differ per platform, so this one function is Windows
-/// only. Equivalents for VideoToolbox and Vulkan go next to it when those ports start.
+/// FFmpeg's hardware context headers differ per platform, so this is Windows only.
+/// Equivalents for VideoToolbox and Vulkan go next to it when those ports start. COM calls go
+/// through the vtables directly, so this crate needs no Windows bindings.
 #[cfg(windows)]
-fn shared_d3d11(native: *mut c_void) -> Option<HwDevice> {
+mod d3d11 {
+    use std::os::raw::c_void;
+    use std::ptr;
+
+    use ffmpeg_next::ffi;
+
+    use super::{DeviceKey, HwDevice, HwDeviceKind};
+
     const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
     const D3D11_BIND_DECODER: u32 = 0x200;
-    // SAFETY: `native` is a live ID3D11Device. FFmpeg releases `device` when the context is
-    // freed, so it gets its own reference (IUnknown::AddRef is vtable slot 1).
-    unsafe {
-        let mut buf = ffi::av_hwdevice_ctx_alloc(HwDeviceKind::D3D11va.device_type());
-        if buf.is_null() {
+
+    /// `IID_ID3D11Multithread`, 9B7E4E00-342C-4106-A19F-4F2704F689F0.
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const IID_ID3D11_MULTITHREAD: Guid = Guid(
+        0x9B7E_4E00,
+        0x342C,
+        0x4106,
+        [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0],
+    );
+
+    // Vtable slots. IUnknown: QueryInterface 0, AddRef 1, Release 2.
+    // ID3D11Device: GetImmediateContext 40. ID3D11Multithread: Enter 3, Leave 4,
+    // GetMultithreadProtected 6.
+    const QUERY_INTERFACE: usize = 0;
+    const ADD_REF: usize = 1;
+    const RELEASE: usize = 2;
+    const GET_IMMEDIATE_CONTEXT: usize = 40;
+    const ENTER: usize = 3;
+    const LEAVE: usize = 4;
+    const GET_MULTITHREAD_PROTECTED: usize = 6;
+
+    /// The function in vtable slot `slot` of COM object `obj`.
+    ///
+    /// SAFETY: `obj` is a live COM object whose vtable has at least `slot + 1` entries.
+    unsafe fn method(obj: *mut c_void, slot: usize) -> *const c_void {
+        // SAFETY: a COM object starts with a pointer to its vtable of function pointers.
+        unsafe { *(*(obj as *const *const *const c_void)).add(slot) }
+    }
+
+    unsafe fn add_ref(obj: *mut c_void) {
+        // SAFETY: IUnknown::AddRef on a live object.
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(method(obj, ADD_REF));
+            f(obj);
+        }
+    }
+
+    unsafe fn release(obj: *mut c_void) {
+        // SAFETY: IUnknown::Release of a reference we own.
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(method(obj, RELEASE));
+            f(obj);
+        }
+    }
+
+    unsafe extern "C" fn enter(multithread: *mut c_void) {
+        // SAFETY: `multithread` is the ID3D11Multithread stored by `shared`, alive until
+        // `release_lock` runs when the device context is freed.
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) =
+                std::mem::transmute(method(multithread, ENTER));
+            f(multithread);
+        }
+    }
+
+    unsafe extern "C" fn leave(multithread: *mut c_void) {
+        // SAFETY: as in `enter`.
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) =
+                std::mem::transmute(method(multithread, LEAVE));
+            f(multithread);
+        }
+    }
+
+    /// `AVHWDeviceContext.free`: drops the lock's reference after FFmpeg released the device.
+    unsafe extern "C" fn release_lock(ctx: *mut ffi::AVHWDeviceContext) {
+        // SAFETY: called once by FFmpeg while freeing the context; `user_opaque` holds our
+        // ID3D11Multithread reference or null.
+        unsafe {
+            let mt = (*ctx).user_opaque;
+            if !mt.is_null() {
+                (*ctx).user_opaque = ptr::null_mut();
+                release(mt);
+            }
+        }
+    }
+
+    /// The immediate context's `ID3D11Multithread`, when multithread protection is on.
+    ///
+    /// SAFETY: `context` is a live ID3D11DeviceContext.
+    unsafe fn multithread_lock(context: *mut c_void) -> Option<*mut c_void> {
+        if std::env::var_os("FRAMECUT_D3D11_PRIVATE_LOCK").is_some() {
             return None;
         }
-        let devctx = (*buf).data as *mut ffi::AVHWDeviceContext;
-        let d3d = (*devctx).hwctx as *mut ffi::AVD3D11VADeviceContext;
-        let vtable = *(native as *const *const unsafe extern "system" fn(*mut c_void) -> u32);
-        (*vtable.add(1))(native);
-        (*d3d).device = native as *mut ffi::ID3D11Device;
-        // Shader-readable decoder textures: the renderer samples them directly.
-        (*d3d).BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
-        if ffi::av_hwdevice_ctx_init(buf) < 0 {
-            ffi::av_buffer_unref(&mut buf);
-            return None;
+        // SAFETY: QueryInterface and GetMultithreadProtected on live COM objects.
+        unsafe {
+            let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(method(context, QUERY_INTERFACE));
+            let mut mt = ptr::null_mut();
+            if qi(context, &IID_ID3D11_MULTITHREAD, &mut mt) < 0 || mt.is_null() {
+                return None;
+            }
+            let protected: unsafe extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(method(mt, GET_MULTITHREAD_PROTECTED));
+            if protected(mt) == 0 {
+                // Without protection the renderer doesn't use this lock either; FFmpeg's own
+                // lock is no worse.
+                release(mt);
+                return None;
+            }
+            Some(mt)
         }
-        Some(HwDevice { kind: HwDeviceKind::D3D11va, buf })
+    }
+
+    pub(super) fn shared(native: *mut c_void) -> Option<HwDevice> {
+        // SAFETY: `native` is a live ID3D11Device. FFmpeg releases `device` and
+        // `device_context` when the context is freed, so each gets its own reference.
+        unsafe {
+            let mut buf = ffi::av_hwdevice_ctx_alloc(HwDeviceKind::D3D11va.device_type());
+            if buf.is_null() {
+                return None;
+            }
+            let devctx = (*buf).data as *mut ffi::AVHWDeviceContext;
+            let d3d = (*devctx).hwctx as *mut ffi::AVD3D11VADeviceContext;
+            add_ref(native);
+            (*d3d).device = native as *mut ffi::ID3D11Device;
+            let get_context: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+                std::mem::transmute(method(native, GET_IMMEDIATE_CONTEXT));
+            let mut context = ptr::null_mut();
+            get_context(native, &mut context);
+            if !context.is_null() {
+                (*d3d).device_context = context as *mut ffi::ID3D11DeviceContext;
+                // Decoders lock around their context calls. With the renderer's own lock
+                // (the context's multithread critical section, which it also holds around
+                // its call sequences) every decoder session and the renderer serialize on
+                // one recursive lock, instead of each session taking a private mutex.
+                if let Some(mt) = multithread_lock(context) {
+                    (*d3d).lock = Some(enter);
+                    (*d3d).unlock = Some(leave);
+                    (*d3d).lock_ctx = mt;
+                    (*devctx).user_opaque = mt;
+                    (*devctx).free = Some(release_lock);
+                }
+            }
+            // Shader-readable decoder textures: the renderer samples them directly.
+            (*d3d).BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+            if ffi::av_hwdevice_ctx_init(buf) < 0 {
+                ffi::av_buffer_unref(&mut buf);
+                return None;
+            }
+            Some(HwDevice {
+                kind: HwDeviceKind::D3D11va,
+                key: DeviceKey {
+                    kind: HwDeviceKind::D3D11va,
+                    native: native as usize,
+                },
+                buf,
+            })
+        }
     }
 }
 
@@ -145,6 +381,7 @@ pub(crate) fn codec_supports(codec: *const ffi::AVCodec, kind: HwDeviceKind) -> 
         if cfg.is_null() {
             return false;
         }
+        // SAFETY: non-null config from FFmpeg's static table.
         let cfg = unsafe { &*cfg };
         if cfg.device_type == kind.device_type()
             && cfg.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
@@ -194,4 +431,38 @@ pub(crate) unsafe extern "C" fn get_format(
 
 pub(crate) fn opaque_for(kind: HwDeviceKind) -> *mut c_void {
     kind.pixel_format() as i32 as isize as *mut c_void
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejections_are_per_device_and_format() {
+        let gpu = DeviceKey {
+            kind: HwDeviceKind::D3D11va,
+            native: 0x1000,
+        };
+        let other_gpu = DeviceKey {
+            native: 0x2000,
+            ..gpu
+        };
+        let hevc422 = FormatKey {
+            codec: ffi::AVCodecID::AV_CODEC_ID_HEVC as i32,
+            profile: 4,
+            format: ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE as i32,
+            width: 3840,
+            height: 2160,
+        };
+        let hevc420 = FormatKey {
+            format: ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE as i32,
+            profile: 2,
+            ..hevc422
+        };
+        assert!(!was_rejected(gpu, hevc422));
+        remember_rejected(gpu, hevc422);
+        assert!(was_rejected(gpu, hevc422));
+        assert!(!was_rejected(gpu, hevc420));
+        assert!(!was_rejected(other_gpu, hevc422));
+    }
 }

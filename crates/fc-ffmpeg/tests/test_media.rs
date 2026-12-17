@@ -341,7 +341,13 @@ fn switching_sources_keeps_the_decoder_and_frames_match() {
         return;
     };
     let provider = FfmpegProvider::new();
-    for prefs in [software(), DecodePreferences { hardware: HardwarePreference::Prefer, ..Default::default() }] {
+    for prefs in [
+        software(),
+        DecodePreferences {
+            hardware: HardwarePreference::Prefer,
+            ..Default::default()
+        },
+    ] {
         let mut fresh = provider.open_video(&b, 0, &prefs).unwrap();
         let expected = all_pts(fresh.as_mut());
 
@@ -353,7 +359,11 @@ fn switching_sources_keeps_the_decoder_and_frames_match() {
         // A 720p clip is a different format: refused, nothing changes.
         assert!(!s.switch_source(&other, 0).unwrap());
         assert!(s.switch_source(&b, 0).unwrap());
-        assert_eq!(s.info().path, path_before, "same decoder path after a switch");
+        assert_eq!(
+            s.info().path,
+            path_before,
+            "same decoder path after a switch"
+        );
         s.seek(Time::ZERO).unwrap();
         let got = all_pts(s.as_mut());
         assert_eq!(got, expected, "{:?}", s.info().path);
@@ -363,5 +373,185 @@ fn switching_sources_keeps_the_decoder_and_frames_match() {
         s.seek(t).unwrap();
         let f = s.next_frame().unwrap().unwrap();
         assert_eq!(f.pts, Time::from_seconds(Rational::new(72, 24)));
+    }
+}
+
+#[test]
+fn stream_times_match_decoded_frames() {
+    let provider = FfmpegProvider::new();
+    let cases = [
+        ("C075", "proxy"),
+        ("C057", "proxy"),
+        ("C705", "proxy"),
+        ("C119", "original"),
+        ("C128", "original"),
+    ];
+    for (id, which) in cases {
+        let c = clip(id);
+        let Some(path) = media(c[which]["file"].as_str().unwrap()) else {
+            continue;
+        };
+        let t = Instant::now();
+        let times = provider.stream_times(&path, 0).unwrap();
+        let took = t.elapsed();
+        let mut s = provider.open_video(&path, 0, &software()).unwrap();
+        let pts = all_pts(s.as_mut());
+        eprintln!("{id} {which}: {times:?} in {took:?}");
+        assert_eq!(times.first, pts[0], "{id} {which}: first");
+        assert_eq!(times.last, *pts.last().unwrap(), "{id} {which}: last");
+        let d = times.last_duration.expect("MOV records sample durations");
+        assert!(d > Time::ZERO, "{id} {which}: {d:?}");
+    }
+}
+
+#[test]
+fn stream_times_refuse_audio_and_missing_files() {
+    let provider = FfmpegProvider::new();
+    let err = provider
+        .stream_times(Path::new("no/such/file.mov"), 0)
+        .unwrap_err();
+    assert!(matches!(err, fc_media::MediaError::NotFound(_)), "{err}");
+    let c = clip("C075");
+    let Some(path) = media(c["proxy"]["file"].as_str().unwrap()) else {
+        return;
+    };
+    let desc = provider.probe(&path).unwrap();
+    let audio = desc.audio().unwrap().0.index;
+    assert!(provider.stream_times(&path, audio).is_err());
+}
+
+#[test]
+fn audio_after_a_seek_matches_continuous_decoding() {
+    let c = clip("C075");
+    let Some(path) = media(c["original"]["file"].as_str().unwrap()) else {
+        return;
+    };
+    let provider = FfmpegProvider::new();
+    let desc = provider.probe(&path).unwrap();
+    let idx = desc.audio().unwrap().0.index;
+    let format = AudioFormat::STEREO_48K;
+    let rate = i64::from(format.sample_rate);
+
+    // Every sample, by its index from time zero.
+    let mut all: Vec<f32> = Vec::new();
+    let mut first_index = None;
+    let mut a = provider.open_audio(&path, idx, format).unwrap();
+    while let Some(b) = a.next_block().unwrap() {
+        let start = (b.start.seconds() * Rational::from_int(rate)).round();
+        let at = *first_index.get_or_insert(start);
+        let offset = ((start - at) * 2) as usize;
+        assert_eq!(offset, all.len(), "blocks are contiguous");
+        all.extend_from_slice(&b.samples);
+    }
+    let at0 = first_index.unwrap();
+
+    // A seek lands mid-frame (AAC frames are 1024 samples); the samples there must be the
+    // ones continuous decoding produced, not a frame decoded without its predecessor.
+    for target in [
+        Time::from_seconds(Rational::new(3 * 48_000 + 517, 48_000)),
+        Time::from_seconds(Rational::new(48_000 + 3, 48_000)),
+    ] {
+        a.seek(target).unwrap();
+        let b = a.next_block().unwrap().unwrap();
+        assert_eq!(b.start, target, "starts exactly at the target");
+        let index = (b.start.seconds() * Rational::from_int(rate)).round() - at0;
+        let want = &all[index as usize * 2..][..b.samples.len()];
+        let worst = b
+            .samples
+            .iter()
+            .zip(want)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-6, "{target:?}: samples differ by up to {worst}");
+    }
+}
+
+#[test]
+fn formats_the_gpu_rejects_are_remembered() {
+    let kinds = fc_ffmpeg::available_device_kinds();
+    let c = clip("C075");
+    let (Some(orig), false) = (
+        media(c["original"]["file"].as_str().unwrap()),
+        kinds.is_empty(),
+    ) else {
+        return;
+    };
+    let provider = FfmpegProvider::new();
+    let prefs = DecodePreferences {
+        hardware: HardwarePreference::Prefer,
+        max_threads: 8,
+        ..Default::default()
+    };
+    let mut first = provider.open_video(&orig, 0, &prefs).unwrap();
+    first.next_frame().unwrap().unwrap();
+    eprintln!("first session: {:?}", first.info());
+    if matches!(first.info().path, DecodePath::Hardware { .. }) {
+        eprintln!("this GPU decodes the original; nothing to remember");
+        return;
+    }
+    // The second session knows before decoding anything.
+    let t = Instant::now();
+    let second = provider.open_video(&orig, 0, &prefs).unwrap();
+    eprintln!(
+        "second session: {:?} opened in {:?}",
+        second.info(),
+        t.elapsed()
+    );
+    assert!(matches!(
+        second.info().path,
+        DecodePath::Software { threads: 8 }
+    ));
+    let reason = second.info().fallback_reason.clone().unwrap_or_default();
+    assert!(reason.contains("earlier"), "{reason}");
+    // And "require" fails at once instead of after a test decode.
+    let err = provider
+        .open_video(
+            &orig,
+            0,
+            &DecodePreferences {
+                hardware: HardwarePreference::Require,
+                ..prefs.clone()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, fc_media::MediaError::PathUnavailable { .. }),
+        "{err}"
+    );
+}
+
+#[test]
+fn exact_seek_across_codecs() {
+    let provider = FfmpegProvider::new();
+    for (id, which) in [
+        ("C119", "original"),
+        ("C705", "proxy"),
+        ("C128", "original"),
+    ] {
+        let c = clip(id);
+        let Some(path) = media(c[which]["file"].as_str().unwrap()) else {
+            continue;
+        };
+        let mut s = provider.open_video(&path, 0, &software()).unwrap();
+        let pts = all_pts(s.as_mut());
+        let n = pts.len();
+        for i in [0, 1, 2, 7, 23, 24, 25, n / 3, n / 2 + 1, n - 2, n - 1] {
+            s.seek(pts[i]).unwrap();
+            assert_eq!(
+                s.next_frame().unwrap().unwrap().pts,
+                pts[i],
+                "{id} {which}: seek to frame {i}"
+            );
+            if i + 1 < n {
+                assert_eq!(
+                    s.next_frame().unwrap().unwrap().pts,
+                    pts[i + 1],
+                    "{id} {which}: frame after {i}"
+                );
+            }
+        }
+        // Before the first frame shows the first frame.
+        s.seek(pts[0] - Time::from_secs_int(1)).unwrap();
+        assert_eq!(s.next_frame().unwrap().unwrap().pts, pts[0], "{id}");
     }
 }

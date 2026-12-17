@@ -18,8 +18,11 @@ unsafe impl Sync for OwnedFrame {}
 
 impl OwnedFrame {
     pub fn alloc() -> OwnedFrame {
-        // SAFETY: plain allocation; null is handled by FFmpeg calls failing.
-        OwnedFrame(unsafe { ffi::av_frame_alloc() })
+        // SAFETY: plain allocation.
+        let frame = unsafe { ffi::av_frame_alloc() };
+        // Every use dereferences the frame, so a failed allocation must stop here.
+        assert!(!frame.is_null(), "out of memory allocating a frame");
+        OwnedFrame(frame)
     }
 
     pub fn get(&self) -> &ffi::AVFrame {
@@ -45,16 +48,14 @@ pub struct FfmpegCpuFrame {
 impl FfmpegCpuFrame {
     pub(crate) fn new(frame: OwnedFrame) -> FfmpegCpuFrame {
         let f = frame.get();
-        // SAFETY: format is a valid pixel format for a decoded video frame.
-        let desc = unsafe {
-            ffi::av_pix_fmt_desc_get(std::mem::transmute::<i32, ffi::AVPixelFormat>(f.format))
-        };
+        // SAFETY: descriptor lookup accepts any format and returns null for unknown ones.
+        let desc = unsafe { ffi::av_pix_fmt_desc_get(crate::convert::pix_fmt(f.format)) };
         let (planes, chroma_h) = if desc.is_null() {
             (1, 0)
         } else {
             // SAFETY: valid descriptor.
             let d = unsafe { &*desc };
-            let planes = d.comp[..d.nb_components as usize]
+            let planes = d.comp[..(d.nb_components as usize).min(4)]
                 .iter()
                 .map(|c| c.plane as usize + 1)
                 .max()
@@ -93,10 +94,10 @@ impl CpuPlanes for FfmpegCpuFrame {
 
     fn plane(&self, index: usize) -> &[u8] {
         let f = self.frame.get();
-        let stride = f.linesize[index].max(0) as usize;
         if index >= self.planes || f.data[index].is_null() {
             return &[];
         }
+        let stride = f.linesize[index].max(0) as usize;
         // SAFETY: FFmpeg allocates at least `linesize * rows` bytes per plane.
         unsafe { std::slice::from_raw_parts(f.data[index], stride * self.rows[index]) }
     }
@@ -170,6 +171,9 @@ impl GpuSurface for FfmpegHwFrame {
 
     fn native(&self) -> fc_media::NativeTexture {
         let (handle, slice) = self.native_handles();
-        fc_media::NativeTexture { handle, slice: slice as u32 }
+        fc_media::NativeTexture {
+            handle,
+            slice: slice as u32,
+        }
     }
 }

@@ -12,19 +12,45 @@ use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
 use crate::frames::OwnedFrame;
-use crate::{ff_err, open_input_for_decoding};
+use crate::{
+    AVERROR_EAGAIN, av_err, discard_other_streams, ff_err, open_input_for_decoding, read_packet,
+};
 
-const EAGAIN: i32 = 11;
+/// Samples decoded before a seek target, at least: transform codecs like AAC rebuild each
+/// frame from its overlap with the one before, so the first frame after a jump is wrong.
+/// Two frames of 1024 samples cover AAC; codecs with a declared pre-roll (Opus) use theirs.
+const MIN_PREROLL_SAMPLES: i64 = 2048;
 
-struct Resampler(*mut ffi::SwrContext);
+/// A resampler for one input layout, format and rate.
+struct Resampler {
+    ctx: *mut ffi::SwrContext,
+    format: i32,
+    rate: i32,
+    layout: ffi::AVChannelLayout,
+}
 
 // SAFETY: owned exclusively by one session.
 unsafe impl Send for Resampler {}
 
 impl Drop for Resampler {
     fn drop(&mut self) {
-        // SAFETY: we own the context.
-        unsafe { ffi::swr_free(&mut self.0) };
+        // SAFETY: we own the context and our copy of the layout.
+        unsafe {
+            ffi::swr_free(&mut self.ctx);
+            ffi::av_channel_layout_uninit(&mut self.layout);
+        }
+    }
+}
+
+impl Resampler {
+    /// Whether frames like `f` can go through this resampler. A stream may change its layout
+    /// mid-way; feeding a resampler set up for more channels than a frame has would read past
+    /// the frame's planes.
+    fn accepts(&self, f: &ffi::AVFrame) -> bool {
+        // SAFETY: both layouts are initialized.
+        f.format == self.format
+            && f.sample_rate == self.rate
+            && unsafe { ffi::av_channel_layout_compare(&self.layout, &f.ch_layout) } == 0
     }
 }
 
@@ -38,6 +64,31 @@ pub struct FfmpegAudioSession {
     packet: ffmpeg_next::Packet,
     draining: bool,
     seek_target: Option<Time>,
+    /// Decoding starts this long before a seek target.
+    preroll: Time,
+    /// Where the next block starts if its frame carries no timestamp: the end of the last
+    /// block (or the stream start, or where a seek went).
+    next_start: Time,
+}
+
+/// Start of a block whose first decoded sample has timestamp `ts` (`NOPTS` when the frame
+/// has none), with `delay` output samples still inside the resampler from before it. Frames
+/// without a timestamp continue where the previous block ended, `next`, so they don't all
+/// pile up at one time.
+fn block_start(
+    ts: i64,
+    tb: TimeBase,
+    delay: i64,
+    rate: u32,
+    next: Time,
+) -> Result<Time, MediaError> {
+    if ts == NOPTS {
+        return Ok(next);
+    }
+    // Samples still inside the resampler came before this frame's first one.
+    convert::time(ts, tb)?
+        .checked_sub(Time::from_seconds(Rational::new(delay, i64::from(rate))))
+        .map_err(|e| ff_err("audio time", e))
 }
 
 impl std::fmt::Debug for FfmpegAudioSession {
@@ -55,7 +106,12 @@ impl FfmpegAudioSession {
         stream: u32,
         format: AudioFormat,
     ) -> Result<FfmpegAudioSession, MediaError> {
-        let input = open_input_for_decoding(path)?;
+        if format.channels == 0 || format.sample_rate == 0 {
+            return Err(MediaError::Unsupported(format!(
+                "audio format {format:?} has no samples"
+            )));
+        }
+        let mut input = open_input_for_decoding(path)?;
         let index = stream as usize;
         let st = input
             .stream(index)
@@ -70,13 +126,23 @@ impl FfmpegAudioSession {
         }
         let tb = convert::time_base(st.time_base().into())
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
-        let ctx = ffmpeg_next::codec::context::Context::from_parameters(st.parameters())
+        let start = convert::ts(st.start_time(), tb).unwrap_or(Time::ZERO);
+        let preroll = {
+            // SAFETY: parameters of a stream of an open input.
+            let par = unsafe { &*st.parameters().as_ptr() };
+            let samples = i64::from(par.seek_preroll)
+                .max(2 * i64::from(par.frame_size))
+                .max(MIN_PREROLL_SAMPLES);
+            let rate = i64::from(par.sample_rate.max(1));
+            Time::from_seconds(Rational::new(samples, rate))
+        };
+        let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(st.parameters())
             .map_err(|e| ff_err("audio decoder context", e))?;
-        let mut ctx = ctx;
         // Without the packet time base, AAC priming samples are skipped but the timestamps
         // are not shifted, so audio would start 160 samples early on the test clips.
         // SAFETY: the context is not open yet.
         unsafe { (*ctx.as_mut_ptr()).pkt_timebase = st.time_base().into() };
+        discard_other_streams(&mut input, index);
         let decoder = ctx
             .decoder()
             .audio()
@@ -91,27 +157,31 @@ impl FfmpegAudioSession {
             packet: ffmpeg_next::Packet::empty(),
             draining: false,
             seek_target: None,
+            preroll,
+            next_start: start,
         })
     }
 
     fn receive(&mut self) -> Result<Option<OwnedFrame>, MediaError> {
+        let frame = OwnedFrame::alloc();
         loop {
-            let frame = OwnedFrame::alloc();
             // SAFETY: valid decoder and frame.
             let r = unsafe { ffi::avcodec_receive_frame(self.decoder.as_mut_ptr(), frame.0) };
             if r == 0 {
                 return Ok(Some(frame));
             }
-            if r == ffi::AVERROR_EOF || (r == -EAGAIN && self.draining) {
+            if r == ffi::AVERROR_EOF || (r == AVERROR_EAGAIN && self.draining) {
                 return Ok(None);
             }
-            if r != -EAGAIN {
-                return Err(ff_err("decode audio", r));
+            if r != AVERROR_EAGAIN {
+                return Err(ff_err("decode audio", av_err(r)));
             }
             loop {
-                match self.packet.read(&mut self.input) {
+                match read_packet(&mut self.packet, &mut self.input) {
                     Ok(()) if self.packet.stream() != self.stream => continue,
                     Ok(()) => {
+                        // A packet the decoder refuses (damaged) is skipped: a moment of
+                        // silence is better than losing the rest of the sound.
                         // SAFETY: valid decoder and packet.
                         unsafe {
                             ffi::avcodec_send_packet(
@@ -133,33 +203,48 @@ impl FfmpegAudioSession {
         }
     }
 
+    /// The resampler for frames like `f`, created (or replaced, when the stream changed its
+    /// layout, format or rate) as needed.
     fn resampler(&mut self, f: &ffi::AVFrame) -> Result<*mut ffi::SwrContext, MediaError> {
-        if let Some(r) = &self.swr {
-            return Ok(r.0);
+        if let Some(r) = self.swr.as_ref().filter(|r| r.accepts(f)) {
+            return Ok(r.ctx);
         }
+        self.swr = None;
+        // SAFETY: zeroed is a valid empty layout; filled by av_channel_layout_default/copy.
         let mut out_layout: ffi::AVChannelLayout = unsafe { std::mem::zeroed() };
+        let mut in_layout: ffi::AVChannelLayout = unsafe { std::mem::zeroed() };
         let mut swr = ptr::null_mut();
         // SAFETY: layouts and formats are valid; swr is an out-parameter.
         let r = unsafe {
-            ffi::av_channel_layout_default(&mut out_layout, self.format.channels as i32);
-            let r = ffi::swr_alloc_set_opts2(
-                &mut swr,
-                &out_layout,
-                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT,
-                self.format.sample_rate as i32,
-                &f.ch_layout,
-                std::mem::transmute::<i32, ffi::AVSampleFormat>(f.format),
-                f.sample_rate,
-                0,
-                ptr::null_mut(),
-            );
+            ffi::av_channel_layout_default(&mut out_layout, i32::from(self.format.channels));
+            let mut r = ffi::av_channel_layout_copy(&mut in_layout, &f.ch_layout);
+            if r >= 0 {
+                r = ffi::swr_alloc_set_opts2(
+                    &mut swr,
+                    &out_layout,
+                    ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT,
+                    self.format.sample_rate as i32,
+                    &f.ch_layout,
+                    convert::sample_fmt(f.format),
+                    f.sample_rate,
+                    0,
+                    ptr::null_mut(),
+                );
+            }
             ffi::av_channel_layout_uninit(&mut out_layout);
             if r < 0 { r } else { ffi::swr_init(swr) }
         };
+        // The resampler (and the layout copy) are freed by Resampler's drop from here on.
+        let resampler = Resampler {
+            ctx: swr,
+            format: f.format,
+            rate: f.sample_rate,
+            layout: in_layout,
+        };
         if r < 0 || swr.is_null() {
-            return Err(ff_err("audio resampler", r));
+            return Err(ff_err("audio resampler", av_err(r)));
         }
-        self.swr = Some(Resampler(swr));
+        self.swr = Some(resampler);
         Ok(swr)
     }
 
@@ -167,11 +252,14 @@ impl FfmpegAudioSession {
         let f = frame.get();
         let swr = self.resampler(f)?;
         let ch = self.format.channels as usize;
-        // SAFETY: valid resampler; the output buffer holds `capacity` frames.
+        // SAFETY: valid resampler.
         let capacity = unsafe { ffi::swr_get_out_samples(swr, f.nb_samples) }.max(0) as usize;
         let mut out = vec![0f32; capacity * ch];
         let out_ptr = out.as_mut_ptr() as *mut u8;
-        let delay = unsafe { ffi::swr_get_delay(swr, self.format.sample_rate as i64) };
+        // SAFETY: valid resampler.
+        let delay = unsafe { ffi::swr_get_delay(swr, i64::from(self.format.sample_rate)) };
+        // SAFETY: the output buffer holds `capacity` frames; the input planes are the frame's,
+        // in the layout the resampler was set up for.
         let n = unsafe {
             ffi::swr_convert(
                 swr,
@@ -182,7 +270,7 @@ impl FfmpegAudioSession {
             )
         };
         if n < 0 {
-            return Err(ff_err("resample", n));
+            return Err(ff_err("resample", av_err(n)));
         }
         out.truncate(n as usize * ch);
         let ts = if f.best_effort_timestamp != NOPTS {
@@ -190,11 +278,12 @@ impl FfmpegAudioSession {
         } else {
             f.pts
         };
-        let start = if ts == NOPTS {
-            Time::ZERO
-        } else {
-            Time::from_ticks(ts, self.tb)
-        } - Time::from_seconds(Rational::new(delay, self.format.sample_rate as i64));
+        let rate = self.format.sample_rate;
+        let start = block_start(ts, self.tb, delay, rate, self.next_start)?;
+        let frames = (out.len() / ch) as i64;
+        self.next_start = start
+            .checked_add(Time::from_seconds(Rational::new(frames, i64::from(rate))))
+            .map_err(|e| ff_err("audio time", e))?;
         Ok(AudioBlock {
             stream: self.stream as u32,
             start,
@@ -210,23 +299,41 @@ impl AudioSession for FfmpegAudioSession {
     }
 
     fn seek(&mut self, time: Time) -> Result<(), MediaError> {
-        let ts = time.to_ticks(self.tb, Rounding::Down);
-        // SAFETY: valid format context and stream index.
-        let r = unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream as i32,
-                ts,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
-        };
-        if r < 0 {
-            return Err(ff_err("audio seek", r));
+        // Start early enough that the frame holding `time` decodes correctly; the samples
+        // before `time` are dropped in `next_block`.
+        let mut from = time.checked_sub(self.preroll).unwrap_or(time);
+        if time >= Time::ZERO {
+            // Some demuxers refuse negative seek targets; the stream starts at or after zero
+            // anyway (priming samples come before zero, and they're dropped).
+            from = from.max(Time::ZERO);
         }
+        let seek = |input: &mut Input, t: Time| {
+            // SAFETY: valid format context and stream index.
+            unsafe {
+                ffi::av_seek_frame(
+                    input.as_mut_ptr(),
+                    self.stream as i32,
+                    t.to_ticks(self.tb, Rounding::Down),
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            }
+        };
+        let mut r = seek(&mut self.input, from);
+        if r < 0 && from != time {
+            r = seek(&mut self.input, time);
+            from = time;
+        }
+        if r < 0 {
+            return Err(ff_err("audio seek", av_err(r)));
+        }
+        // SAFETY: valid decoder.
         unsafe { ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr()) };
         self.swr = None;
         self.draining = false;
         self.seek_target = Some(time);
+        // Every packet of an audio stream is a seek point, so decoding resumes at about
+        // `from`; the best guess for a first frame without a timestamp.
+        self.next_start = from;
         Ok(())
     }
 
@@ -242,7 +349,7 @@ impl AudioSession for FfmpegAudioSession {
             let Some(target) = self.seek_target else {
                 return Ok(Some(block));
             };
-            let rate = Rational::from_int(self.format.sample_rate as i64);
+            let rate = Rational::from_int(i64::from(self.format.sample_rate));
             let end =
                 block.start + Time::from_seconds(Rational::from_int(block.frames() as i64) / rate);
             if end <= target {
@@ -258,5 +365,30 @@ impl AudioSession for FfmpegAudioSession {
             self.seek_target = None;
             return Ok(Some(block));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_without_timestamps_continue_from_the_last_block() {
+        let tb = TimeBase::new(1, 48_000);
+        let at = |s: i64| Time::from_seconds(Rational::new(s, 48_000));
+        // A timestamped frame starts at its timestamp, minus what the resampler still held.
+        assert_eq!(block_start(4800, tb, 0, 48_000, at(0)).unwrap(), at(4800));
+        assert_eq!(block_start(4800, tb, 32, 48_000, at(0)).unwrap(), at(4768));
+        // One without continues where the previous block ended, not at zero.
+        assert_eq!(
+            block_start(NOPTS, tb, 0, 48_000, at(5824)).unwrap(),
+            at(5824)
+        );
+        assert_eq!(
+            block_start(NOPTS, tb, 32, 48_000, at(5824)).unwrap(),
+            at(5824)
+        );
+        // A damaged timestamp is an error, not a panic.
+        assert!(block_start(i64::MAX, TimeBase::new(1001, 48_000), 0, 48_000, at(0)).is_err());
     }
 }

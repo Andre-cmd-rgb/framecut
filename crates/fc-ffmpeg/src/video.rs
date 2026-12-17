@@ -15,27 +15,29 @@ use ffmpeg_next::packet::{Mut as _, Ref as _};
 
 use crate::convert::{self, NOPTS, cstr};
 use crate::frames::{FfmpegCpuFrame, FfmpegHwFrame, OwnedFrame};
-use crate::hw::{self, HwDevice, HwDeviceKind};
-use crate::{PROVIDER, ff_err, open_input_for_decoding};
+use crate::hw::{self, DeviceKey, FormatKey, HwDevice, HwDeviceKind};
+use crate::{
+    AVERROR_EAGAIN, PROVIDER, av_err, discard_other_streams, ff_err, open_input_for_decoding,
+    read_packet,
+};
 
-fn averror(e: i32) -> i32 {
-    -e
-}
+/// Damaged packets or frames skipped in a row before decoding gives up. A truncated file or a
+/// few corrupt frames shouldn't stop playback or an export; a file that is all damage should.
+const MAX_SKIPPED: u32 = 32;
 
-const EAGAIN: i32 = 11;
+/// Extra seeks to an earlier keyframe when a seek lands after its target (see
+/// [`FfmpegVideoSession::next_frame`]).
+const MAX_SEEK_RETRIES: u32 = 3;
 
-fn av_error_string(code: i32) -> String {
-    let mut buf = [0 as std::os::raw::c_char; 128];
-    // SAFETY: buffer and length match.
-    unsafe { ffi::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
-    cstr(buf.as_ptr()).unwrap_or_else(|| format!("error {code}"))
-}
+const REJECTED: &str = "the GPU decoder rejected this stream (profile or chroma format)";
 
 struct Decoder {
     // Owns the AVCodecContext.
     inner: ffmpeg_next::decoder::Video,
     hw: Option<HwDevice>,
     threads: u16,
+    /// The stream format, when known, for remembering hardware rejections.
+    format: Option<FormatKey>,
 }
 
 impl Decoder {
@@ -77,6 +79,43 @@ fn software_threads(prefs: &DecodePreferences) -> u16 {
     prefs.max_threads
 }
 
+/// The stream's format as hardware decoders see it, without decoding a frame. MOV and MP4
+/// headers often leave the pixel layout and profile out (they come from parameter sets), so
+/// a single-threaded software decoder is opened on the parameters and asked: HEVC reads its
+/// parameter sets when it opens. `None` when the layout or profile stays unknown until the
+/// first frame (H.264, for one); such formats are not remembered, so one file's rejection
+/// can't stand for another's.
+fn format_key(
+    params: &ffmpeg_next::codec::Parameters,
+    codec: *const ffi::AVCodec,
+) -> Option<FormatKey> {
+    // SAFETY: parameters of a stream of an open input.
+    let par = unsafe { &*params.as_ptr() };
+    let mut key = FormatKey::of(par);
+    if key.format == ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
+        || key.profile == ffi::AV_PROFILE_UNKNOWN
+    {
+        let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone()).ok()?;
+        // SAFETY: a fresh context opened with one thread, read, then freed by its wrapper.
+        unsafe {
+            let raw = ctx.as_mut_ptr();
+            (*raw).thread_count = 1;
+            if ffi::avcodec_open2(raw, codec, ptr::null_mut()) < 0 {
+                return None;
+            }
+            if (*raw).pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+                key.format = (*raw).pix_fmt as i32;
+            }
+            if (*raw).profile != ffi::AV_PROFILE_UNKNOWN {
+                key.profile = (*raw).profile;
+            }
+        }
+    }
+    (key.format != ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
+        && key.profile != ffi::AV_PROFILE_UNKNOWN)
+        .then_some(key)
+}
+
 fn open_decoder(
     input: &Input,
     stream: usize,
@@ -87,36 +126,59 @@ fn open_decoder(
         .stream(stream)
         .ok_or_else(|| MediaError::Unsupported(format!("stream {stream} missing")))?;
     let params = st.parameters();
-    let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
+    let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone())
         .map_err(|e| ff_err("decoder context", e))?;
-    // SAFETY: valid context.
+    // SAFETY: valid, unopened context.
     let raw = unsafe { ctx.as_mut_ptr() };
-    // Decoders need the stream time base to compute frame durations and to shift timestamps
-    // for skipped samples or frames.
+    // SAFETY: as above. Decoders need the stream time base to compute frame durations and to
+    // shift timestamps for skipped samples or frames.
     unsafe { (*raw).pkt_timebase = st.time_base().into() };
+    // SAFETY: lookup by the context's codec id.
     let codec = unsafe { ffi::avcodec_find_decoder((*raw).codec_id) };
     if codec.is_null() {
+        // SAFETY: name lookup accepts any codec id.
         let name = cstr(unsafe { ffi::avcodec_get_name((*raw).codec_id) }).unwrap_or_default();
         return Err(MediaError::Unsupported(format!("no decoder for {name}")));
     }
 
     let mut hw = None;
     let mut reason = None;
+    let mut format = None;
     if try_hw {
-        let candidates: Vec<HwDeviceKind> = HwDeviceKind::PREFERENCE
+        // With the renderer's device, only that device's kind: frames from another device
+        // type couldn't be drawn.
+        let renderer_api = prefs.device.as_deref().map(|d| d.api());
+        let supported: Vec<HwDeviceKind> = HwDeviceKind::PREFERENCE
             .into_iter()
             .filter(|k| hw::codec_supports(codec, *k))
+            .filter(|k| renderer_api.is_none() || k.shared_api() == renderer_api)
             .collect();
-        if candidates.is_empty() {
+        if supported.is_empty() {
             reason = Some("decoder has no hardware configuration".to_string());
+        } else {
+            format = format_key(&params, codec);
         }
+        // Devices that already turned this format down in this process are not asked again.
+        let candidates: Vec<HwDeviceKind> = supported
+            .into_iter()
+            .filter(|k| {
+                let known_bad =
+                    format.is_some_and(|f| hw::was_rejected(DeviceKey::for_prefs(*k, prefs), f));
+                if known_bad {
+                    reason.get_or_insert_with(|| {
+                        format!("{REJECTED} (known from an earlier session)")
+                    });
+                }
+                !known_bad
+            })
+            .collect();
         // The renderer's own device first, so frames need no copy.
-        let shared = prefs
+        let mut shared = prefs
             .device
             .as_deref()
+            .filter(|_| !candidates.is_empty())
             .and_then(HwDevice::from_shared)
             .filter(|d| candidates.contains(&d.kind));
-        let mut shared = shared;
         for kind in candidates {
             let dev = match shared.take() {
                 Some(d) if d.kind == kind => Some(d),
@@ -137,7 +199,8 @@ fn open_decoder(
                 hw = Some(dev);
                 break;
             }
-            reason = Some(format!("{} device unavailable", kind.name()));
+            // The most preferred device's reason explains the most.
+            reason.get_or_insert_with(|| format!("{} device unavailable", kind.name()));
         }
     }
 
@@ -156,7 +219,15 @@ fn open_decoder(
         .decoder()
         .video()
         .map_err(|e| ff_err("open decoder", e))?;
-    Ok((Decoder { inner, hw, threads }, reason))
+    Ok((
+        Decoder {
+            inner,
+            hw,
+            threads,
+            format,
+        },
+        reason,
+    ))
 }
 
 impl FfmpegVideoSession {
@@ -165,7 +236,7 @@ impl FfmpegVideoSession {
         stream: u32,
         prefs: &DecodePreferences,
     ) -> Result<FfmpegVideoSession, MediaError> {
-        let input = open_input_for_decoding(path)?;
+        let mut input = open_input_for_decoding(path)?;
         let index = stream as usize;
         let st = input
             .stream(index)
@@ -180,6 +251,7 @@ impl FfmpegVideoSession {
         }
         let tb = convert::time_base(st.time_base().into())
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
+        discard_other_streams(&mut input, index);
 
         let try_hw = prefs.hardware != HardwarePreference::Avoid;
         let (decoder, reason) = open_decoder(&input, index, prefs, try_hw)?;
@@ -209,8 +281,9 @@ impl FfmpegVideoSession {
 
     /// Receives one decoded frame, reading packets as needed. `None` at end of stream.
     fn receive(&mut self) -> Result<Option<OwnedFrame>, MediaError> {
+        let frame = OwnedFrame::alloc();
+        let mut skipped = 0;
         loop {
-            let frame = OwnedFrame::alloc();
             // SAFETY: valid open decoder and frame.
             let r = unsafe { ffi::avcodec_receive_frame(self.decoder.ptr(), frame.0) };
             if r == 0 {
@@ -219,15 +292,20 @@ impl FfmpegVideoSession {
             if r == ffi::AVERROR_EOF {
                 return Ok(None);
             }
-            if r != averror(EAGAIN) {
-                return Err(ff_err("decode", av_error_string(r)));
+            if r == ffi::AVERROR_INVALIDDATA && skipped < MAX_SKIPPED {
+                // A damaged frame (frame threads report it here): go on with the next.
+                skipped += 1;
+                continue;
+            }
+            if r != AVERROR_EAGAIN {
+                return Err(ff_err("decode", av_err(r)));
             }
             if self.draining {
                 return Ok(None);
             }
             // Feed the next packet of our stream.
             loop {
-                match self.packet.read(&mut self.input) {
+                match read_packet(&mut self.packet, &mut self.input) {
                     Ok(()) => {
                         if self.packet.stream() != self.stream {
                             continue;
@@ -249,8 +327,13 @@ impl FfmpegVideoSession {
                         let s = unsafe {
                             ffi::avcodec_send_packet(self.decoder.ptr(), self.packet.as_ptr())
                         };
-                        if s < 0 && s != averror(EAGAIN) {
-                            return Err(ff_err("send packet", av_error_string(s)));
+                        if s == ffi::AVERROR_INVALIDDATA && skipped < MAX_SKIPPED {
+                            // A damaged packet: skip it.
+                            skipped += 1;
+                            continue;
+                        }
+                        if s < 0 && s != AVERROR_EAGAIN {
+                            return Err(ff_err("send packet", av_err(s)));
                         }
                         break;
                     }
@@ -275,19 +358,21 @@ impl FfmpegVideoSession {
 
         if !self.verified {
             self.verified = true;
-            if self.decoder.hw.is_some() && hw_kind.is_none() {
+            if let (Some(dev), None) = (&self.decoder.hw, hw_kind) {
                 // The device opened but this stream decoded in software (for example HEVC
-                // 4:2:2 on a GPU without that profile). Reopen with proper software threads.
+                // 4:2:2 on a GPU without that profile). Remember that for this device, then
+                // reopen with proper software threads.
+                if let Some(format) = self.decoder.format {
+                    hw::remember_rejected(dev.key, format);
+                }
                 if self.prefs.hardware == HardwarePreference::Require {
                     return Err(MediaError::PathUnavailable {
                         path: "hardware decode",
-                        reason: "the GPU decoder rejected this stream".into(),
+                        reason: REJECTED.into(),
                     });
                 }
-                let resume = Time::from_ticks(best_ts(frame.get()), self.tb);
-                self.reopen_software(
-                    "the GPU decoder rejected this stream (profile or chroma format)",
-                )?;
+                let resume = convert::time(best_ts(frame.get()), self.tb)?;
+                self.reopen_software(REJECTED)?;
                 self.seek(self.seek_target.unwrap_or(resume))?;
                 return self.decode_one();
             }
@@ -309,14 +394,19 @@ impl FfmpegVideoSession {
         hw_kind: Option<HwDeviceKind>,
     ) -> Result<VideoFrame, MediaError> {
         let f = frame.get();
-        let pts = Time::from_ticks(best_ts(f), self.tb);
-        let duration = (f.duration > 0).then(|| Time::from_ticks(f.duration, self.tb));
+        let pts = convert::time(best_ts(f), self.tb)?;
+        let duration = (f.duration > 0)
+            .then(|| Time::checked_from_ticks(f.duration, self.tb).ok())
+            .flatten();
         let (width, height) = (f.width.max(0) as u32, f.height.max(0) as u32);
         let color =
             convert::color_tags(f.colorspace, f.color_primaries, f.color_trc, f.color_range);
 
         let (layout, data) = match hw_kind {
             Some(kind) if self.prefs.keep_on_gpu => {
+                if f.hw_frames_ctx.is_null() {
+                    return Err(ff_err("hardware frame", "no frames context"));
+                }
                 // SAFETY: hardware frames carry a frames context describing the software layout.
                 let sw = unsafe {
                     (*((*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext)).sw_format
@@ -331,25 +421,22 @@ impl FfmpegVideoSession {
                 // SAFETY: download into a fresh frame, then copy timing and color properties.
                 let r = unsafe { ffi::av_hwframe_transfer_data(cpu.0, frame.0, 0) };
                 if r < 0 {
-                    return Err(ff_err("download hardware frame", av_error_string(r)));
+                    return Err(ff_err("download hardware frame", av_err(r)));
                 }
-                unsafe { ffi::av_frame_copy_props(cpu.0, frame.0) };
-                // SAFETY: transfer set a valid software pixel format.
-                let fmt =
-                    unsafe { std::mem::transmute::<i32, ffi::AVPixelFormat>(cpu.get().format) };
+                // SAFETY: both frames are valid.
+                let r = unsafe { ffi::av_frame_copy_props(cpu.0, frame.0) };
+                if r < 0 {
+                    return Err(ff_err("download hardware frame", av_err(r)));
+                }
                 (
-                    convert::pixel_layout(fmt),
+                    convert::pixel_layout(convert::pix_fmt(cpu.get().format)),
                     FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(cpu))),
                 )
             }
-            None => {
-                // SAFETY: decoded software frames have a valid pixel format.
-                let fmt = unsafe { std::mem::transmute::<i32, ffi::AVPixelFormat>(f.format) };
-                (
-                    convert::pixel_layout(fmt),
-                    FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(frame))),
-                )
-            }
+            None => (
+                convert::pixel_layout(convert::pix_fmt(f.format)),
+                FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(frame))),
+            ),
         };
         Ok(VideoFrame {
             stream: self.stream as u32,
@@ -367,6 +454,27 @@ impl FfmpegVideoSession {
             color,
             data,
         })
+    }
+
+    /// Moves the demuxer to the keyframe at or before `ticks` and empties the decoder.
+    fn seek_ticks(&mut self, ticks: i64) -> Result<(), MediaError> {
+        // SAFETY: valid format context and stream index.
+        let r = unsafe {
+            ffi::av_seek_frame(
+                self.input.as_mut_ptr(),
+                self.stream as i32,
+                ticks,
+                ffi::AVSEEK_FLAG_BACKWARD,
+            )
+        };
+        if r < 0 {
+            return Err(ff_err("seek", av_err(r)));
+        }
+        // SAFETY: valid decoder.
+        unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
+        self.draining = false;
+        self.pending = None;
+        Ok(())
     }
 }
 
@@ -413,36 +521,76 @@ fn session_info(
 
 impl VideoSession for FfmpegVideoSession {
     fn switch_source(&mut self, path: &Path, stream: u32) -> Result<bool, MediaError> {
-        let input = open_input_for_decoding(path)?;
+        let mut input = open_input_for_decoding(path)?;
         let index = stream as usize;
-        let st = input.stream(index).ok_or_else(|| MediaError::NoSuchStream { file: path.into(), index: stream })?;
-        let Some(tb) = convert::time_base(st.time_base().into()) else { return Ok(false) };
+        let st = input
+            .stream(index)
+            .ok_or_else(|| MediaError::NoSuchStream {
+                file: path.into(),
+                index: stream,
+            })?;
+        let Some(tb) = convert::time_base(st.time_base().into()) else {
+            return Ok(false);
+        };
+        let params = st.parameters();
         // SAFETY: parameters of an open input and the decoder's open context.
         let (compatible, extradata) = unsafe {
-            let par = &*st.parameters().as_ptr();
+            let par = &*params.as_ptr();
             let ctx = &*self.decoder.inner.as_ptr();
+            // The new stream's profile and layout, which MOV headers often leave out.
+            let (profile, format) = if par.codec_id == ctx.codec_id {
+                format_key(&params, ctx.codec)
+                    .map_or((par.profile, par.format), |k| (k.profile, k.format))
+            } else {
+                (par.profile, par.format)
+            };
+            // A hardware context reports its surface format; the stream's layout is in
+            // `sw_pix_fmt` then. A different layout would need another surface pool (or
+            // isn't decodable on the GPU at all), so it takes a new decoder.
+            let layout = if ctx.sw_pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+                ctx.sw_pix_fmt
+            } else {
+                ctx.pix_fmt
+            } as i32;
+            let unknown = |v: i32, none: i32| v == none;
+            let none_fmt = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
             let same = par.codec_type == ffi::AVMediaType::AVMEDIA_TYPE_VIDEO
                 && par.codec_id == ctx.codec_id
                 && par.width == ctx.width
                 && par.height == ctx.height
-                && (par.profile == ffi::AV_PROFILE_UNKNOWN || ctx.profile == ffi::AV_PROFILE_UNKNOWN || par.profile == ctx.profile);
-            let new: &[u8] = if par.extradata.is_null() { &[] } else { std::slice::from_raw_parts(par.extradata, par.extradata_size.max(0) as usize) };
-            let old: &[u8] = if ctx.extradata.is_null() { &[] } else { std::slice::from_raw_parts(ctx.extradata, ctx.extradata_size.max(0) as usize) };
+                && (unknown(profile, ffi::AV_PROFILE_UNKNOWN)
+                    || unknown(ctx.profile, ffi::AV_PROFILE_UNKNOWN)
+                    || profile == ctx.profile)
+                && (unknown(format, none_fmt) || unknown(layout, none_fmt) || format == layout);
+            let bytes = |p: *const u8, n: i32| -> &[u8] {
+                if p.is_null() || n <= 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(p, n as usize)
+                }
+            };
+            let new = bytes(par.extradata, par.extradata_size);
+            let old = bytes(ctx.extradata, ctx.extradata_size);
             (same, (new != old && !new.is_empty()).then(|| new.to_vec()))
         };
         if !compatible {
             return Ok(false);
         }
-        drop(st);
+        discard_other_streams(&mut input, index);
         self.input = input;
         self.stream = index;
         self.tb = tb;
         self.path = path.to_path_buf();
         self.new_extradata = extradata;
-        // SAFETY: valid open decoder; drops references to the old stream's frames.
+        let (num, den) = (tb.as_rational().num(), tb.as_rational().den());
+        // SAFETY: valid open decoder; drops references to the old stream's frames. The time
+        // base came from an AVRational, so it fits.
         unsafe {
             ffi::avcodec_flush_buffers(self.decoder.ptr());
-            (*self.decoder.ptr()).pkt_timebase = ffi::AVRational { num: tb.as_rational().num() as i32, den: tb.as_rational().den() as i32 };
+            (*self.decoder.ptr()).pkt_timebase = ffi::AVRational {
+                num: num as i32,
+                den: den as i32,
+            };
         }
         self.draining = false;
         self.pending = None;
@@ -455,23 +603,7 @@ impl VideoSession for FfmpegVideoSession {
     }
 
     fn seek(&mut self, time: Time) -> Result<(), MediaError> {
-        let ts = time.to_ticks(self.tb, Rounding::Down);
-        // SAFETY: valid format context and stream index.
-        let r = unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream as i32,
-                ts,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
-        };
-        if r < 0 {
-            return Err(ff_err("seek", av_error_string(r)));
-        }
-        // SAFETY: valid decoder.
-        unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
-        self.draining = false;
-        self.pending = None;
+        self.seek_ticks(time.to_ticks(self.tb, Rounding::Down))?;
         self.seek_target = Some(time);
         Ok(())
     }
@@ -479,6 +611,9 @@ impl VideoSession for FfmpegVideoSession {
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
         if let Some(target) = self.seek_target {
             let mut last: Option<VideoFrame> = None;
+            // The earliest first frame a seek has landed on, and how often it went back.
+            let mut landed: Option<Time> = None;
+            let mut retries = 0;
             loop {
                 match self.decode_one()? {
                     None => {
@@ -487,6 +622,22 @@ impl VideoSession for FfmpegVideoSession {
                     }
                     Some(frame) if frame.pts <= target => last = Some(frame),
                     Some(frame) => {
+                        // The seek landed on a keyframe shown after the target. Demuxers seek
+                        // by decode time, and with B-frames a keyframe is shown later than it
+                        // is decoded, so the frame on screen at the target is in the group
+                        // before: go back one keyframe and decode forward again. At the start
+                        // of the stream the seek lands on the same frame, which is then the
+                        // right one.
+                        if last.is_none()
+                            && retries < MAX_SEEK_RETRIES
+                            && landed.is_none_or(|l| frame.pts < l)
+                        {
+                            retries += 1;
+                            landed = Some(frame.pts);
+                            let before = frame.pts.to_ticks(self.tb, Rounding::Down) - 1;
+                            self.seek_ticks(before)?;
+                            continue;
+                        }
                         self.seek_target = None;
                         return Ok(match last {
                             Some(l) => {

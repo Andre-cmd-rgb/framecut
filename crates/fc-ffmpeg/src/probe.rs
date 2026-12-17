@@ -74,8 +74,7 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
 
         let kind = match params.medium() {
             Medium::Video => {
-                // SAFETY: for video parameters `format` is an AVPixelFormat value.
-                let pix: ffi::AVPixelFormat = unsafe { std::mem::transmute(par.format) };
+                let pix = convert::pix_fmt(par.format);
                 let sar = convert::rational(par.sample_aspect_ratio)
                     .filter(|r| r.is_positive())
                     .map(|r| (r.num() as u32, r.den() as u32));
@@ -96,8 +95,7 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
                 })
             }
             Medium::Audio => {
-                // SAFETY: for audio parameters `format` is an AVSampleFormat value.
-                let fmt: ffi::AVSampleFormat = unsafe { std::mem::transmute(par.format) };
+                let fmt = convert::sample_fmt(par.format);
                 let mut layout_buf = [0 as std::os::raw::c_char; 64];
                 let n = unsafe {
                     ffi::av_channel_layout_describe(
