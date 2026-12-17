@@ -34,15 +34,15 @@ Notes for anyone changing the code, human or agent. Read [README.md](README.md) 
 | `fc-platform` | OS adapters: power monitor and machine info (Windows now) | `fc-power` |
 | `fc-ffmpeg` | FFmpeg provider: probe, software and hardware decode (on the renderer's device), audio, verified encoders and the MP4/MOV writer | `fc-core`, `fc-media` |
 | `fc-catalog` | Media catalog: folder import, probe cache, proxy pairing and verification, recording days, input profile suggestion, thumbnails, relinking | `fc-media`, `fc-color`, `fc-power` |
-| `fc-audio` | Audio output (cpal), lock-free sample ring, audio and monotonic clocks, mixer | `fc-media` |
+| `fc-audio` | Audio output (cpal), lock-free sample ring (queued audio swapped without stopping the clock), audio and monotonic clocks, mixer | `fc-media` |
 | `fc-waveform` | Audio waveform summaries: multi-level min/max/RMS per channel, disk cache, prioritized background service that obeys the power profile | `fc-media`, `fc-power` |
 | `fc-titles` | Titles and lower thirds: versioned `TitleSpec`, layout in the safe area, shaping and antialiased rasterization with the bundled Inter font (OFL), premultiplied Rec.709 images, cache, fades | `fc-core` |
 | `fc-render` | Portable rendering description: the grade shader (`shaders/grade.wgsl`), shader parameters, plane layouts, viewer geometry, a CPU mirror of the shader | `fc-color`, `fc-media` |
-| `fc-playback` | Playback engine: decode and present threads, audio feed, clocks, timeline audio mixing, source resolution, traces | `fc-timeline`, `fc-media`, `fc-render`, `fc-audio`, `fc-power` |
+| `fc-playback` | Playback engine: decode, present and opener threads, decoder lifetime, at-risk health and preview step-down, audio feed, clocks, timeline audio mixing, source resolution, traces | `fc-timeline`, `fc-media`, `fc-render`, `fc-audio`, `fc-power` |
 | `fc-gpu-d3d11` | Windows adapter: D3D11 device shared with decoders, zero-copy frame import, grade renderer, viewer child window with its own swap chain, offscreen sink and 16-bit readback | `fc-render`, `fc-playback` |
 | `fc-export` | Export: presets, encoder availability, original-quality render jobs through a `FrameRenderer`, timeline audio, validation by probing, publish after validation, progress and cancel (D3D11 glue in `d3d11.rs`) | `fc-timeline`, `fc-media`, `fc-playback`, `fc-render`, `fc-power` |
 | `fc-export-cli` | `framecut-export`: headless export of scripted test timelines with speed, CPU and validation reports | most crates |
-| `fc-bench` | `framecut-bench`: scripted playback runs with traces, CPU and battery energy, regression check | most crates |
+| `fc-bench` | `framecut-bench`: scripted playback runs (optionally editing while playing) with traces, CPU and battery energy, regression check | most crates |
 | `fc-app` | `framecut`: the GPUI desktop app | most crates |
 
 The shader is written once in WGSL and translated by naga at build time (HLSL today; `build.rs` also checks MSL and SPIR-V so ports stay possible). A port to macOS or Linux adds an adapter like `fc-gpu-d3d11` (Metal or Vulkan import and presentation) and a power reader in `fc-platform`; nothing else changes.
@@ -71,7 +71,7 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 ## Working in parallel
 
 - **`TODO.md` is the tracker, kept by the coordinator.** Read it to see what's done, running and next. Don't edit it; put new findings and leftovers in your final report instead.
-- **Heavy commands go through the queue.** Wrap every cargo build, test, clippy, bench or export run in `scripts/heavy.sh` (e.g. `scripts/heavy.sh cargo test -p fc-timeline`). At most two run at once, first come, first served. Start them in the background and keep working while they wait; only block when you have nothing else to do. Timing-sensitive runs (benches) use `scripts/heavy.sh --exclusive` so nothing else runs beside them. `scripts/heavy.sh --status` shows the queue.
+- **Heavy commands go through the queue.** Wrap every cargo build, test, clippy, bench or export run in `scripts/heavy.sh` (e.g. `scripts/heavy.sh cargo test -p fc-timeline`). At most two run at once, first come, first served. After any heavy command finishes, the next one waits out a **3-minute cooldown** so the laptop's chassis cools down (the owner's rule; `FRAMECUT_HEAVY_COOLDOWN` seconds). So batch related steps into one call and pay it once, e.g. `scripts/heavy.sh bash -c 'cargo test -p fc-x && cargo clippy -p fc-x --all-targets -- -D warnings'`, and don't split a check into many small runs. Start them in the background with a long timeout (waits can take a while) and keep working; only block when you have nothing else to do. Timing-sensitive runs (benches) use `scripts/heavy.sh --exclusive` so nothing else runs beside them. `scripts/heavy.sh --status` shows the queue and the cooldown. Never edit `scripts/heavy.sh` in place (running copies read it from disk); write a new file and rename it over.
 - Stay inside the crate you own for the task. If you need a change in a shared contract, make it in the same change as every implementation, or ask.
 - Run `cargo fmt -p <crate>`, not a workspace-wide format, while others are working.
 - **Commit with a private index, never the shared one.** Others' files sit modified in the same checkout, and anything staged in `.git/index` lands in the next plain `git commit`, which can silently undo another agent's commit. Use:

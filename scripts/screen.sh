@@ -8,4 +8,5 @@
 #
 # Hold it for the whole visual check (launch, interact, screenshot, close), not per step:
 # put the steps in one script and run that script through screen.sh.
-FRAMECUT_HEAVY_QUEUE=screen FRAMECUT_HEAVY_SLOTS=1 exec "$(dirname "$0")/heavy.sh" "$@"
+# The screen lock has no cooldown: it guards the display, not the machine's temperature.
+FRAMECUT_HEAVY_QUEUE=screen FRAMECUT_HEAVY_SLOTS=1 FRAMECUT_HEAVY_COOLDOWN=0 exec "$(dirname "$0")/heavy.sh" "$@"
