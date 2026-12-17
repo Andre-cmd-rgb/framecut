@@ -1,0 +1,27 @@
+[package]
+name = "fc-titles"
+description = "Titles and lower thirds: a serializable title description, text layout with a bundled font, and rasterization to premultiplied RGBA for compositing after the grade. No GPU or platform code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# The bundled font (fonts/InterVariable.ttf) is under the SIL Open Font License 1.1; see fonts/README.md.
+
+[dependencies]
+fc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Text shaping (kerning, ligatures, variable-font metrics). MIT. HarfBuzz's own Rust port.
+harfrust = "0.12.0"
+# Glyph outlines with variations applied. MIT OR Apache-2.0. Shares read-fonts with harfrust.
+skrifa = "0.44.0"
+# Exact-area coverage rasterization of outlines into f32 coverage. Apache-2.0.
+ab_glyph_rasterizer = "0.1.10"
+
+[dev-dependencies]
+# Writes sample images in the `samples` example only.
+png = "0.18.1"
+
+[lints]
+workspace = true
