@@ -98,7 +98,9 @@ _Last updated: 2026-12-17._
 - [ ] Odd-length dips starting or ending at the cut never reach pure color (a 3-frame dip still shows a third of the picture)
 - [ ] Locked linked track refuses the whole transition edit with `with_linked`: fine by design, explain it in the UI
 - [x] Title rendering (`fc-titles`): Inter font, lower thirds, place-and-date, safe areas, fades
-- [ ] 🔍 Titles review
+- [x] Titles review: right-to-left and mixed-script lines, Unicode line breaking (CJK, URLs, soft hyphens), hostile specs bounded, per-line buffers (4K lower third ~6 ms)
+- [ ] Fallback fonts for scripts Inter lacks (Arabic, Tifinagh, CJK, emoji show as boxes): bundle OFL Noto fonts and ship their licenses in `package.ps1` (CJK is large: load on demand)
+- [ ] Mirror the template's default alignment for right-to-left text
 - [ ] **Compositing in playback**: dissolves, dips, opacity, titles, solid colors, covered layers skipped, incoming clip prepared before a dissolve
 - [ ] **Compositing in export** (same compositor) and audio crossfades/gain/fades in the mixer
   - One immutable evaluated frame plan shared by playback and export; direct path for one opaque layer; dedicated two-source dissolve
@@ -168,5 +170,4 @@ _Last updated: 2026-12-17._
 ## Reviews done
 
 - [x] fc-core · fc-timeline · fc-color · fc-render · fc-catalog · fc-power · fc-platform · fc-gpu-d3d11 · fc-audio · fc-playback · fc-bench · fc-app · fc-waveform · fc-export · fc-export-cli · fc-ffmpeg · fc-media
-- [x] fc-timeline (transitions)
-- [ ] 🔍 fc-titles — in review
+- [x] fc-timeline (transitions) · fc-titles
