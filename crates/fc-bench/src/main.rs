@@ -3,9 +3,12 @@
 //! ```text
 //! framecut-bench [--script cuts|single:C076] [--fps 24|60|23.976|59.94] [--seconds 90]
 //!                [--label NAME] [--profile auto|battery|plugged] [--size 1280x720] [--silent] [--headless]
+//!                [--edit-every SECONDS]
 //!
 //! `--headless` renders offscreen with no window and no sound (safe while someone uses the
-//! machine); presentation timing then excludes the display.
+//! machine); presentation timing then excludes the display. `--edit-every` edits the timeline
+//! while it plays, alternating a grade change on the clip under the playhead and one on the
+//! last clip, as an editor working during playback would.
 //! ```
 //!
 //! Writes `traces/<label>.jsonl` (one line per presented frame) and compares the run with the
@@ -33,6 +36,8 @@ struct Args {
     size: (u32, u32),
     silent: bool,
     headless: bool,
+    /// Seconds between edits during playback, if any.
+    edit_every: Option<f64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -45,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         size: (1280, 720),
         silent: false,
         headless: false,
+        edit_every: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -73,6 +79,13 @@ fn parse_args() -> Result<Args, String> {
             "--profile" => a.profile = v()?,
             "--silent" => a.silent = true,
             "--headless" => a.headless = true,
+            "--edit-every" => {
+                let s: f64 = v()?.parse().map_err(|e| format!("--edit-every: {e}"))?;
+                if !(s >= 0.5 && s.is_finite()) {
+                    return Err("--edit-every must be at least 0.5 seconds".into());
+                }
+                a.edit_every = Some(s);
+            }
             "--size" => {
                 let s = v()?;
                 let (w, h) = s.split_once('x').ok_or("--size WxH")?;
@@ -132,6 +145,9 @@ pub struct RunReport {
     /// Rendered offscreen without a window or sound.
     #[serde(default)]
     pub headless: bool,
+    /// Edits made while playing.
+    #[serde(default)]
+    pub edits: u32,
 }
 
 fn repo_root() -> PathBuf {
@@ -269,6 +285,7 @@ mod tests {
             audio_clock: false,
             audio: None,
             headless: true,
+            edits: 0,
         }
     }
 
