@@ -92,6 +92,7 @@ if ($copied.Count -eq 0) { throw "Framecut.exe imports no FFmpeg DLLs; check the
 Copy-Item (Join-Path $Root 'third_party\ffmpeg\LICENSE.txt') (Join-Path $Dist 'FFmpeg-LICENSE.txt')
 Copy-Item (Join-Path $Root 'third_party\README.md') (Join-Path $Dist 'THIRD-PARTY.md')
 Copy-Item (Join-Path $Root 'crates\fc-titles\fonts\LICENSE.txt') (Join-Path $Dist 'Inter-LICENSE.txt')
+Copy-Item (Join-Path $Root 'crates\fc-titles\fonts\Noto*-LICENSE.txt') $Dist
 
 $Zip = Join-Path $Root 'dist\Framecut-windows-x64.zip'
 if (Test-Path $Zip) { Remove-Item $Zip }

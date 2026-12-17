@@ -47,7 +47,9 @@ pub struct TitleSpec {
     /// inside a line forces a break; long lines wrap within the safe area. Only the first
     /// [`MAX_TEXT_CHARS`](crate::MAX_TEXT_CHARS) characters are shown.
     pub lines: Vec<TitleLine>,
-    /// Horizontal alignment of the lines and of the block. `None` uses the template's.
+    /// Horizontal alignment of the lines and of the block, as written whatever the text's
+    /// direction. `None` uses the template's, mirrored for right-to-left paragraphs (a lower
+    /// third in Arabic starts on the right).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Align>,
     /// Text color, unless a line sets its own.

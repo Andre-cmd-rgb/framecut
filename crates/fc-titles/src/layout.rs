@@ -5,19 +5,23 @@
 //! corner, y grows downwards, and the frame spans `0..aspect` by `0..1`.
 //!
 //! Each paragraph is split into runs by the Unicode bidirectional algorithm, so right-to-left
-//! words (Arabic, Hebrew) read right to left and mixed lines keep each part in order. Lines
-//! break where Unicode line breaking allows (spaces, after hyphens, between CJK characters,
-//! never at a no-break space). Characters the bundled font lacks (Arabic, Tifinagh, CJK,
-//! emoji) draw as the font's missing-glyph box.
+//! words (Arabic, Hebrew) read right to left and mixed lines keep each part in order. Runs are
+//! split again by font: text is set in Inter, and characters Inter lacks in a bundled fallback
+//! for their script (Arabic, Tifinagh; see [`crate::bundled_fonts`]). Characters no bundled
+//! font has (Hebrew, CJK, emoji) draw as Inter's missing-glyph box. Lines break where Unicode
+//! line breaking allows (spaces, after hyphens, between CJK characters, never at a no-break
+//! space). A template's default alignment is mirrored for right-to-left paragraphs.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use unicode_bidi::BidiInfo;
 use unicode_linebreak::linebreaks;
 
-use crate::font::{BoundsPen, Face, ShapedGlyph, clamp_weight, optical_size_for};
+use crate::font::{
+    BoundsPen, Face, FontId, INTER, ShapedGlyph, clamp_weight, continues, covers, font_for,
+    instance_of, optical_size_for,
+};
 use crate::spec::{Align, Color, Template, TitleLine, TitleSpec};
 
 /// Characters laid out per title, all lines together; any text beyond is not shown. A title
@@ -124,6 +128,8 @@ pub struct LayoutLine {
     /// Index of the [`TitleLine`] this text comes from.
     pub source: usize,
     pub text: String,
+    /// Whether its paragraph reads right to left (it starts with a right-to-left letter).
+    pub right_to_left: bool,
     /// Left edge of the line's advance box.
     pub x: f32,
     pub baseline: f32,
@@ -131,6 +137,8 @@ pub struct LayoutLine {
     pub width: f32,
     /// Font size (em), after any shrinking.
     pub size: f32,
+    /// Inter's weight and optical size for the line. Glyphs from a fallback font use its
+    /// nearest instance (its regular weight, for a font without a weight axis).
     pub weight: f32,
     pub optical_size: f32,
     pub color: Color,
@@ -140,6 +148,8 @@ pub struct LayoutLine {
 /// A glyph's pen position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutGlyph {
+    /// The font that draws it: an index into [`crate::bundled_fonts`] (0 is Inter).
+    pub font: usize,
     pub id: u32,
     /// Horizontal origin, in frame heights from the frame's left edge.
     pub x: f32,
@@ -292,6 +302,10 @@ pub fn safe_rect(spec: &TitleSpec, aspect: f32) -> Rect {
 /// word or the whole block doesn't fit, all text shrinks uniformly until it does; a word
 /// that would need to shrink below 30% of its size breaks between letters
 /// instead. At most [`MAX_TEXT_CHARS`] characters are laid out.
+///
+/// Without an explicit [`TitleSpec::align`], each line takes the template's alignment,
+/// mirrored if its paragraph reads right to left, and the block sits on the side its first
+/// line starts from.
 pub fn layout(spec: &TitleSpec, width: u32, height: u32) -> TitleLayout {
     let aspect = if width > 0 && height > 0 {
         width as f32 / height as f32
@@ -336,13 +350,16 @@ struct Context {
 }
 
 impl Context {
-    fn face(&mut self, weight: f32, optical_size: f32) -> usize {
+    /// Index of the face of font `font` at (or nearest to) `weight` and `optical_size`,
+    /// made on first use, so a fallback font is loaded only for text that needs it.
+    fn face(&mut self, font: FontId, weight: f32, optical_size: f32) -> usize {
+        let (weight, optical_size) = instance_of(font, weight, optical_size);
         let found = self
             .faces
             .iter()
-            .position(|f| f.weight == weight && f.optical_size == optical_size);
+            .position(|f| f.font == font && f.weight == weight && f.optical_size == optical_size);
         found.unwrap_or_else(|| {
-            self.faces.push(Face::new(weight, optical_size));
+            self.faces.push(Face::new(font, weight, optical_size));
             self.faces.len() - 1
         })
     }
@@ -371,12 +388,31 @@ impl Context {
 struct Row {
     source: usize,
     text: String,
+    /// Inter's face for the line, which sets its metrics.
     face: usize,
+    /// Its paragraph reads right to left.
+    rtl: bool,
     style: Resolved,
     size: f32,
-    glyphs: Vec<ShapedGlyph>,
+    glyphs: Vec<FaceGlyph>,
     /// Advance width in em, without trailing tracking.
     width_em: f32,
+}
+
+/// A shaped glyph and the face (an index into [`Context::faces`]) it comes from.
+#[derive(Debug, Clone, Copy)]
+struct FaceGlyph {
+    face: usize,
+    glyph: ShapedGlyph,
+}
+
+/// The same alignment for the other reading direction: start and end swap.
+fn mirrored(align: Align) -> Align {
+    match align {
+        Align::Left => Align::Right,
+        Align::Right => Align::Left,
+        Align::Center => Align::Center,
+    }
 }
 
 struct Attempt {
@@ -389,7 +425,13 @@ struct Attempt {
 fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attempt {
     let style = template_style(&spec.template);
     let safe = safe_rect(spec, aspect);
-    let align = spec.align.unwrap_or(style.align);
+    // An explicit alignment holds for every line; the template's default is mirrored for
+    // right-to-left paragraphs (a lower third starts on the right for Arabic).
+    let align_for = |rtl: bool| match spec.align {
+        Some(align) => align,
+        None if rtl => mirrored(style.align),
+        None => style.align,
+    };
     let backing = spec.backing.as_ref();
     let length = |v: f32| {
         if v.is_finite() {
@@ -416,15 +458,16 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
         }
         let r = resolve(spec, &style, index, line);
         let size = r.size * scale;
-        let face = ctx.face(r.weight, optical_size_for(size));
+        let instance = (r.weight, optical_size_for(size));
+        let face = ctx.face(INTER, instance.0, instance.1);
         let text = prepare_text(&line.text, r.uppercase, &mut budget);
         for paragraph in text.split('\n') {
-            let face_ref = &ctx.faces[face];
-            for wrapped in wrap(face_ref, paragraph, &r, avail_w / size, split_words) {
+            for wrapped in wrap(ctx, instance, paragraph, &r, avail_w / size, split_words) {
                 rows.push(Row {
                     source: index,
                     text: wrapped.text,
                     face,
+                    rtl: wrapped.rtl,
                     style: r,
                     size,
                     glyphs: wrapped.glyphs,
@@ -476,7 +519,7 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
 
     let row_x = |row: &Row| {
         let w = row.width_em * row.size;
-        match align {
+        match align_for(row.rtl) {
             Align::Left => 0.0,
             Align::Center => (block_w - w) * 0.5,
             Align::Right => block_w - w,
@@ -487,8 +530,8 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
     let mut ink = Rect::EMPTY;
     for (row, &baseline) in rows.iter().zip(&baselines) {
         let x0 = row_x(row);
-        for g in &row.glyphs {
-            if let Some([bx0, by0, bx1, by1]) = ctx.glyph_bounds(row.face, g.id) {
+        for &FaceGlyph { face, glyph: g } in &row.glyphs {
+            if let Some([bx0, by0, bx1, by1]) = ctx.glyph_bounds(face, g.id) {
                 let ox = x0 + (g.x + g.x_offset) * row.size;
                 let oy = baseline - g.y_offset * row.size;
                 ink = ink.union(&Rect::new(
@@ -509,9 +552,9 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
     let outer = box_rect.unwrap_or(text);
     let extent = outer.union(&ink);
 
-    // Place the block in the safe area.
+    // Place the block in the safe area, on the side its first line starts from.
     let cx = |r: &Rect| 0.5 * (r.x0 + r.x1);
-    let mut dx = match align {
+    let mut dx = match align_for(rows[0].rtl) {
         Align::Left => safe.x0 - outer.x0,
         Align::Center => cx(&safe) - cx(&outer),
         Align::Right => safe.x1 - outer.x1,
@@ -559,6 +602,7 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
             let face = &ctx.faces[row.face];
             LayoutLine {
                 source: row.source,
+                right_to_left: row.rtl,
                 x,
                 baseline: baseline + dy,
                 width: row.width_em * row.size,
@@ -571,10 +615,11 @@ fn build(spec: &TitleSpec, aspect: f32, scale: f32, ctx: &mut Context) -> Attemp
                     .iter()
                     .filter(|g| {
                         ctx.bounds
-                            .get(&(row.face, g.id))
+                            .get(&(g.face, g.glyph.id))
                             .is_some_and(Option::is_some)
                     })
-                    .map(|g| LayoutGlyph {
+                    .map(|&FaceGlyph { face, glyph: g }| LayoutGlyph {
+                        font: ctx.faces[face].font,
                         id: g.id,
                         x: x + (g.x + g.x_offset) * row.size,
                         dy: -g.y_offset * row.size,
@@ -641,7 +686,9 @@ fn prepare_text(text: &str, uppercase: bool, budget: &mut usize) -> String {
 /// One line of a paragraph after wrapping, shaped in visual order.
 struct Wrapped {
     text: String,
-    glyphs: Vec<ShapedGlyph>,
+    /// The paragraph reads right to left.
+    rtl: bool,
+    glyphs: Vec<FaceGlyph>,
     /// Advance width in em, without trailing tracking.
     width_em: f32,
 }
@@ -662,17 +709,36 @@ struct Piece {
 /// the last line isn't a lone word, and shapes each line. Lines break only where Unicode
 /// line breaking allows; with `split_words`, a word wider than `max_w` also breaks between
 /// letters. A paragraph without text is one empty line.
-fn wrap(face: &Face, text: &str, style: &Resolved, max_w: f32, split_words: bool) -> Vec<Wrapped> {
+///
+/// Text is set in Inter at `instance` (weight and optical size), and runs of characters
+/// Inter lacks in a fallback font ([`font_runs`]).
+fn wrap(
+    ctx: &mut Context,
+    instance: (f32, f32),
+    text: &str,
+    style: &Resolved,
+    max_w: f32,
+    split_words: bool,
+) -> Vec<Wrapped> {
     let text = text.trim_matches(char::is_whitespace);
     if text.is_empty() {
         return vec![Wrapped {
             text: String::new(),
+            rtl: false,
             glyphs: Vec::new(),
             width_em: 0.0,
         }];
     }
     let bidi = BidiInfo::new(text, None);
-    let clusters = measure_clusters(face, text, &bidi, style);
+    let fonts = font_runs(text, &bidi);
+    let shaping = Shaping {
+        text,
+        bidi: &bidi,
+        fonts: &fonts,
+        instance,
+        style,
+    };
+    let clusters = shaping.measure_clusters(ctx);
 
     // Words between break opportunities, measured from the clusters they contain.
     let mut pieces = Vec::new();
@@ -743,47 +809,173 @@ fn wrap(face: &Face, text: &str, style: &Resolved, max_w: f32, split_words: bool
         .into_iter()
         .map(|(first, last)| {
             let range = pieces[first].start..pieces[last - 1].end;
-            shape_line(face, text, &bidi, range, style)
+            shaping.shape_line(ctx, range)
         })
         .collect()
 }
 
-/// The advance of every cluster of `text` in em, by the byte offset where the cluster
-/// starts, in text order. Each bidi run is shaped in its own direction.
-fn measure_clusters(
-    face: &Face,
-    text: &str,
-    bidi: &BidiInfo,
-    style: &Resolved,
-) -> Vec<(usize, f32)> {
-    let mut clusters: Vec<(usize, f32)> = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let level = bidi.levels[start];
-        let end = (start..text.len())
-            .find(|&i| bidi.levels[i] != level)
-            .unwrap_or(text.len());
-        let mut run: Vec<(usize, f32)> = face
-            .shape(
-                &text[start..end],
-                level.is_rtl(),
-                style.tracking,
-                style.uppercase,
-            )
-            .iter()
-            .map(|g| (start + g.cluster as usize, g.advance))
-            .collect();
-        run.sort_by_key(|&(byte, _)| byte);
-        for (byte, advance) in run {
-            match clusters.last_mut() {
-                Some(last) if last.0 == byte => last.1 += advance,
-                _ => clusters.push((byte, advance)),
+/// The font of each part of a paragraph, as (byte range, font) runs in text order. A
+/// character keeps the font of the one before it at the same bidi level where it can (a
+/// mark on its letter, a space inside an Arabic phrase; see [`continues`]), and otherwise
+/// takes its own ([`font_for`]): Inter, or the fallback for its script when Inter lacks it.
+/// Computed once per paragraph, so measuring and shaping agree.
+fn font_runs(text: &str, bidi: &BidiInfo) -> Vec<(Range<usize>, FontId)> {
+    let mut runs: Vec<(Range<usize>, FontId)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let same_level = i > 0 && bidi.levels[i - 1] == bidi.levels[i];
+        let font = match runs.last() {
+            Some(&(_, previous)) if same_level && continues(c, previous) => previous,
+            _ => font_for(c),
+        };
+        let end = i + c.len_utf8();
+        match runs.last_mut() {
+            Some((range, f)) if *f == font => range.end = end,
+            _ => runs.push((i..end, font)),
+        }
+    }
+    runs
+}
+
+/// The parts of `range` in one font each, in text order.
+fn font_pieces(
+    fonts: &[(Range<usize>, FontId)],
+    range: Range<usize>,
+) -> impl Iterator<Item = (Range<usize>, FontId)> + '_ {
+    let first = fonts.partition_point(|(r, _)| r.end <= range.start);
+    fonts[first..]
+        .iter()
+        .take_while(move |(r, _)| r.start < range.end)
+        .map(move |(r, font)| (r.start.max(range.start)..r.end.min(range.end), *font))
+}
+
+/// A paragraph ready to shape: its text, bidi levels and font runs, in one style.
+struct Shaping<'a> {
+    text: &'a str,
+    bidi: &'a BidiInfo<'a>,
+    fonts: &'a [(Range<usize>, FontId)],
+    /// Inter's weight and optical size for the paragraph.
+    instance: (f32, f32),
+    style: &'a Resolved,
+}
+
+impl Shaping<'_> {
+    /// Shapes `text` (a part of the paragraph or a hyphen) in `font`, in one direction.
+    fn shape(
+        &self,
+        ctx: &mut Context,
+        font: FontId,
+        text: &str,
+        rtl: bool,
+    ) -> (usize, Vec<ShapedGlyph>) {
+        let face = ctx.face(font, self.instance.0, self.instance.1);
+        let style = self.style;
+        let glyphs = ctx.faces[face].shape(text, rtl, style.tracking, style.uppercase);
+        (face, glyphs)
+    }
+
+    /// The advance of every cluster in em, by the byte offset where the cluster starts, in
+    /// text order. Each bidi run is shaped in its own direction, each part of it in its font.
+    fn measure_clusters(&self, ctx: &mut Context) -> Vec<(usize, f32)> {
+        let (text, levels) = (self.text, &self.bidi.levels);
+        let mut clusters: Vec<(usize, f32)> = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let level = levels[start];
+            let end = (start..text.len())
+                .find(|&i| levels[i] != level)
+                .unwrap_or(text.len());
+            for (piece, font) in font_pieces(self.fonts, start..end) {
+                let (_, shaped) = self.shape(ctx, font, &text[piece.clone()], level.is_rtl());
+                let mut run: Vec<(usize, f32)> = shaped
+                    .iter()
+                    .map(|g| (piece.start + g.cluster as usize, g.advance))
+                    .collect();
+                run.sort_by_key(|&(byte, _)| byte);
+                for (byte, advance) in run {
+                    match clusters.last_mut() {
+                        Some(last) if last.0 == byte => last.1 += advance,
+                        _ => clusters.push((byte, advance)),
+                    }
+                }
+            }
+            start = end;
+        }
+        clusters
+    }
+
+    /// Shapes the line `range` of the paragraph: its bidi runs in visual order, each in its
+    /// own direction and each part of a run in its font. A line broken at a soft hyphen
+    /// shows a hyphen, from Inter if the part's font has none.
+    fn shape_line(&self, ctx: &mut Context, range: Range<usize>) -> Wrapped {
+        let (text, bidi) = (self.text, self.bidi);
+        let rtl = bidi.paragraphs[0].level.is_rtl();
+        let line = &text[range.clone()];
+        if line.is_empty() {
+            return Wrapped {
+                text: String::new(),
+                rtl,
+                glyphs: Vec::new(),
+                width_em: 0.0,
+            };
+        }
+        let hyphenate = range.end < text.len() && line.ends_with(SOFT_HYPHEN);
+        let (levels, runs) = bidi.visual_runs(&bidi.paragraphs[0], range.clone());
+        let mut glyphs: Vec<FaceGlyph> = Vec::new();
+        let mut x = 0.0f32;
+        // Tracking after the rightmost glyph, which the line's width leaves out.
+        let mut trailing = 0.0f32;
+        let mut place = |ctx: &mut Context, font: FontId, part: &str, rtl: bool| {
+            let (face, shaped) = self.shape(ctx, font, part, rtl);
+            if shaped.is_empty() {
+                return;
+            }
+            let advance: f32 = shaped.iter().map(|g| g.advance).sum();
+            glyphs.extend(shaped.into_iter().map(|g| FaceGlyph {
+                face,
+                glyph: ShapedGlyph { x: g.x + x, ..g },
+            }));
+            x += advance;
+            trailing = ctx.faces[face].tracking(self.style.tracking);
+        };
+        for run in runs {
+            let run_rtl = levels[run.start].is_rtl();
+            let mut pieces: Vec<(Range<usize>, FontId)> =
+                font_pieces(self.fonts, run.clone()).collect();
+            if run_rtl {
+                // Logical order reversed: the first part of a right-to-left run is drawn
+                // rightmost.
+                pieces.reverse();
+            }
+            for (piece, font) in pieces {
+                let part = &text[piece.clone()];
+                if !(hyphenate && piece.end == range.end) {
+                    place(ctx, font, part, run_rtl);
+                    continue;
+                }
+                let stem = &part[..part.len() - SOFT_HYPHEN.len_utf8()];
+                if covers(font, '-') {
+                    place(ctx, font, &format!("{stem}-"), run_rtl);
+                } else if run_rtl {
+                    // The hyphen ends the part, which is on its left.
+                    place(ctx, INTER, "-", false);
+                    place(ctx, font, stem, run_rtl);
+                } else {
+                    place(ctx, font, stem, run_rtl);
+                    place(ctx, INTER, "-", false);
+                }
             }
         }
-        start = end;
+        let width_em = if glyphs.is_empty() { 0.0 } else { x - trailing };
+        Wrapped {
+            text: line.to_owned(),
+            rtl,
+            glyphs,
+            width_em,
+        }
     }
-    clusters
 }
+
+const SOFT_HYPHEN: char = '\u{ad}';
 
 /// Splits words wider than `limit` em between clusters (letters with their marks).
 fn split_wide_words(pieces: &[Piece], clusters: &[(usize, f32)], limit: f32) -> Vec<Piece> {
@@ -817,54 +1009,6 @@ fn split_wide_words(pieces: &[Piece], clusters: &[(usize, f32)], limit: f32) -> 
         });
     }
     out
-}
-
-/// Shapes the line `range` of a paragraph: its bidi runs in visual order, each in its own
-/// direction. A line broken at a soft hyphen shows a hyphen.
-fn shape_line(
-    face: &Face,
-    text: &str,
-    bidi: &BidiInfo,
-    range: Range<usize>,
-    style: &Resolved,
-) -> Wrapped {
-    let line = &text[range.clone()];
-    if line.is_empty() {
-        return Wrapped {
-            text: String::new(),
-            glyphs: Vec::new(),
-            width_em: 0.0,
-        };
-    }
-    let hyphenate = range.end < text.len() && line.ends_with('\u{ad}');
-    let (levels, runs) = bidi.visual_runs(&bidi.paragraphs[0], range.clone());
-    let mut glyphs: Vec<ShapedGlyph> = Vec::new();
-    let mut x = 0.0f32;
-    for run in runs {
-        let mut part = Cow::Borrowed(&text[run.clone()]);
-        if hyphenate && run.end == range.end {
-            part = Cow::Owned(format!("{}-", &part[..part.len() - '\u{ad}'.len_utf8()]));
-        }
-        let shaped = face.shape(
-            &part,
-            levels[run.start].is_rtl(),
-            style.tracking,
-            style.uppercase,
-        );
-        let advance: f32 = shaped.iter().map(|g| g.advance).sum();
-        glyphs.extend(shaped.into_iter().map(|g| ShapedGlyph { x: g.x + x, ..g }));
-        x += advance;
-    }
-    let width_em = if glyphs.is_empty() {
-        0.0
-    } else {
-        x - style.tracking
-    };
-    Wrapped {
-        text: line.to_owned(),
-        glyphs,
-        width_em,
-    }
 }
 
 #[cfg(test)]
@@ -1027,13 +1171,21 @@ mod tests {
         assert!(l.safe.contains(&l.backing.unwrap(), 1e-5));
     }
 
-    /// Glyph ids of `text` shaped alone, left to right, without spaces.
-    fn ids(line: &LayoutLine, text: &str) -> Vec<u32> {
-        let face = Face::new(line.weight, line.optical_size);
-        face.shape(text, false, 0.0, false)
+    fn font_id(family: &str) -> FontId {
+        crate::bundled_fonts()
             .iter()
-            .map(|g| g.id)
-            .filter(|&id| {
+            .position(|f| f.family == family)
+            .unwrap()
+    }
+
+    /// Glyph ids of `text` shaped alone in `font` and one direction, in visual order,
+    /// without spaces.
+    fn ids_in(line: &LayoutLine, font: FontId, text: &str, rtl: bool) -> Vec<(FontId, u32)> {
+        let face = Face::new(font, line.weight, line.optical_size);
+        face.shape(text, rtl, 0.0, false)
+            .iter()
+            .map(|g| (font, g.id))
+            .filter(|&(_, id)| {
                 let mut pen = BoundsPen::new();
                 face.draw(id, &mut pen);
                 !pen.is_empty()
@@ -1041,24 +1193,45 @@ mod tests {
             .collect()
     }
 
+    /// Inter's glyph ids of `text` shaped alone, left to right, without spaces.
+    fn ids(line: &LayoutLine, text: &str) -> Vec<u32> {
+        ids_in(line, INTER, text, false)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect()
+    }
+
     fn line_ids(line: &LayoutLine) -> Vec<u32> {
         line.glyphs.iter().map(|g| g.id).collect()
+    }
+
+    fn line_glyphs(line: &LayoutLine) -> Vec<(FontId, u32)> {
+        line.glyphs.iter().map(|g| (g.font, g.id)).collect()
     }
 
     #[test]
     fn right_to_left_lines_keep_latin_words_in_reading_order() {
         // An Arabic place name first makes the paragraph right to left: the Latin word sits
-        // on the left, spelled left to right, and the Arabic (missing-glyph boxes) on the
-        // right. Shaping the whole line right to left would spell "ariuoassE".
+        // on the left, spelled left to right, and the Arabic, shaped right to left in its
+        // fallback font with its letters joined, on the right. Shaping the whole line right
+        // to left would spell "ariuoassE".
         let title = spec(Template::CenteredTitle, &["الصويرة Essaouira"]);
         let l = layout(&title, 1920, 1080);
         assert_eq!(l.lines.len(), 1);
         let line = &l.lines[0];
-        let latin = ids(line, "Essaouira");
-        let got = line_ids(line);
-        assert_eq!(got[..latin.len()], latin[..], "{got:?}");
-        assert_eq!(got[latin.len()..], [0; 7]);
-        assert!(line.glyphs.windows(2).all(|g| g[0].x < g[1].x));
+        assert!(line.right_to_left);
+        let mut want = ids_in(line, INTER, "Essaouira", false);
+        want.extend(ids_in(line, font_id("Noto Sans Arabic"), "الصويرة", true));
+        assert_eq!(line_glyphs(line), want);
+        // The Latin word runs left to right, and the whole Arabic word (its dots are marks,
+        // offset onto their letters) sits to its right.
+        let latin = ids(line, "Essaouira").len();
+        assert!(line.glyphs[..latin].windows(2).all(|g| g[0].x < g[1].x));
+        assert!(
+            line.glyphs[latin..]
+                .iter()
+                .all(|g| g.x > line.glyphs[latin - 1].x)
+        );
     }
 
     #[test]
@@ -1068,15 +1241,98 @@ mod tests {
         let title = spec(Template::CenteredTitle, &["Essaouira الصويرة 2026"]);
         let l = layout(&title, 1920, 1080);
         let line = &l.lines[0];
-        let mut want = ids(line, "Essaouira");
-        want.extend(ids(line, "2026"));
-        want.extend([0; 7]);
-        assert_eq!(line_ids(line), want);
-        // Hebrew takes the same path.
+        assert!(!line.right_to_left);
+        let mut want = ids_in(line, INTER, "Essaouira", false);
+        want.extend(ids_in(line, INTER, "2026", false));
+        want.extend(ids_in(line, font_id("Noto Sans Arabic"), "الصويرة", true));
+        assert_eq!(line_glyphs(line), want);
+        // Hebrew takes the same path, as missing-glyph boxes: no bundled font has it.
         let title = spec(Template::LowerThird, &["ירושלים 3", "Old City"]);
         let l = layout(&title, 1920, 1080);
         assert_eq!(l.lines.len(), 2);
         assert_eq!(l.lines[0].glyphs.len(), 8);
+        assert_eq!(line_ids(&l.lines[0])[1..], [0; 7]);
+    }
+
+    #[test]
+    fn fallback_fonts_set_the_scripts_inter_lacks() {
+        let (arabic, tifinagh) = (font_id("Noto Sans Arabic"), font_id("Noto Sans Tifinagh"));
+        // Place and date: tracked capitals in Latin and Tifinagh, the Arabic untracked so its
+        // letters stay joined.
+        let title = spec(
+            Template::PlaceAndDate,
+            &["Essaouira · الصويرة · ⵙⵡⵉⵔⴰ", "12 June 2026"],
+        );
+        let l = layout(&title, 1920, 1080);
+        let line = &l.lines[0];
+        assert!(line.glyphs.iter().all(|g| g.id != 0), "no boxes");
+        let fonts = |font| line.glyphs.iter().filter(move |g| g.font == font);
+        assert_eq!(fonts(tifinagh).count(), 5);
+        let joined: Vec<(FontId, u32)> = fonts(arabic).map(|g| (g.font, g.id)).collect();
+        assert_eq!(joined, ids_in(line, arabic, "الصويرة", true));
+        let advance = |glyphs: Vec<&LayoutGlyph>| glyphs[glyphs.len() - 1].x - glyphs[0].x;
+        let face = Face::new(arabic, line.weight, line.optical_size);
+        let untracked: Vec<ShapedGlyph> = face.shape("الصويرة", true, 0.0, false);
+        let span = untracked[untracked.len() - 1].x + untracked[untracked.len() - 1].x_offset
+            - untracked[0].x
+            - untracked[0].x_offset;
+        assert!((advance(fonts(arabic).collect()) - span * line.size).abs() < 1e-5);
+        assert!(l.safe.contains(&l.ink, 1e-5));
+
+        // A long Arabic sentence wraps like any other and stays in the safe area.
+        let sentence =
+            "مشينا طويلا على أسوار الصويرة في نهاية يوم عاصف ثم جلسنا قرب الميناء حتى غروب الشمس";
+        let l = layout(&spec(Template::CenteredTitle, &[sentence]), 1920, 1080);
+        assert!(l.lines.len() >= 2);
+        assert_eq!(l.scale, 1.0);
+        assert!(l.lines.iter().all(|line| line.right_to_left));
+        assert!(
+            l.lines
+                .iter()
+                .flat_map(|line| &line.glyphs)
+                .all(|g| g.font == arabic && g.id != 0)
+        );
+        assert!(l.safe.contains(&l.ink, 1e-5));
+    }
+
+    #[test]
+    fn default_alignment_is_mirrored_for_right_to_left_text() {
+        let right_edge = |l: &TitleLayout, line: &LayoutLine| line.x + line.width - l.safe.x1;
+        // A lower third in Arabic starts on the right.
+        let arabic = ["أمينة حداد", "مرشدة، الصويرة"];
+        let mut title = spec(Template::LowerThird, &arabic);
+        title.backing = None;
+        let l = layout(&title, 1920, 1080);
+        for line in &l.lines {
+            assert!(line.right_to_left);
+            assert!(right_edge(&l, line).abs() < 1e-5, "{line:?}");
+        }
+        // With its box, the box moves to the right too.
+        title.backing = Some(Backing::default());
+        let l = layout(&title, 1920, 1080);
+        assert!((l.backing.unwrap().x1 - l.safe.x1).abs() < 1e-6);
+        assert!(l.backing.unwrap().contains(&l.ink, 1e-6));
+        // An explicit alignment stays as written.
+        title.backing = None;
+        title.align = Some(Align::Left);
+        let l = layout(&title, 1920, 1080);
+        for line in &l.lines {
+            assert!((line.x - l.safe.x0).abs() < 1e-5, "{line:?}");
+        }
+        // Centered stays centered.
+        let l = layout(&spec(Template::CenteredTitle, &arabic), 1920, 1080);
+        for line in &l.lines {
+            assert!((line.x + 0.5 * line.width - 16.0 / 9.0 * 0.5).abs() < 1e-5);
+        }
+        // Mixed lines: the block sits where its first line starts (left, for a Latin name)
+        // and each line starts on its own side of the block.
+        let mut title = spec(Template::LowerThird, &["Amina Haddad", arabic[1]]);
+        title.backing = None;
+        let l = layout(&title, 1920, 1080);
+        let [name, role] = [&l.lines[0], &l.lines[1]];
+        assert!(!name.right_to_left && role.right_to_left);
+        assert!((name.x - l.safe.x0).abs() < 1e-5);
+        assert!((role.x + role.width - l.text.x1).abs() < 1e-5);
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Renders sample titles to PNG files in the system temp directory and times a 4K lower
-//! third. Headless: writes files, opens nothing.
+//! Renders sample titles to PNG files and times a 4K lower third. Headless: writes files,
+//! opens nothing. The files go to the folder given as the first argument, or to
+//! `framecut-titles` in the system temp directory.
 //!
 //! ```text
-//! cargo run --release -p fc-titles --example samples
+//! cargo run --release -p fc-titles --example samples [output folder]
 //! ```
 
 use std::fs::File;
@@ -16,7 +17,10 @@ use fc_titles::{
 };
 
 fn main() {
-    let dir = std::env::temp_dir().join("framecut-titles");
+    let dir = std::env::args_os().nth(1).map_or_else(
+        || std::env::temp_dir().join("framecut-titles"),
+        PathBuf::from,
+    );
     std::fs::create_dir_all(&dir).expect("create the output directory");
 
     let centered = TitleSpec::new(Template::CenteredTitle, ["Morocco", "Summer 2026"]);
@@ -38,14 +42,27 @@ fn main() {
     right
         .lines
         .push(TitleLine::new("Interviewed 14 June").size(0.024));
-    // Arabic and Tifinagh aren't in the bundled font: they show as missing-glyph boxes, in
-    // right-to-left order, next to correctly ordered Latin text.
+    // Arabic and Tifinagh come from the bundled Noto Sans fallbacks: the Arabic reads right
+    // to left with its letters joined (and untracked), next to tracked Latin and Tifinagh.
     let mixed = TitleSpec::new(
         Template::PlaceAndDate,
-        ["Essaouira · الصويرة · ⵙⵡⵉⵔⴰ", "12 June 2026"],
+        [
+            "Essaouira · الصويرة · ⵙⵡⵉⵔⴰ",
+            "12 June 2026 · ١٢ يونيو ٢٠٢٦",
+        ],
     );
+    // An Arabic lower third: the template's default alignment is mirrored, so it starts on
+    // the right, box and all.
+    let arabic = TitleSpec::new(Template::LowerThird, ["أمينة حداد", "صيادة، ميناء الصويرة"]);
+    // Mixed lines in one block: a Latin name (the block starts on the left), an Arabic line
+    // starting on the right of the block, and an Amazigh line in Tifinagh.
+    let mut mixed_lines = TitleSpec::new(
+        Template::LowerThird,
+        ["Amina Haddad", "أمينة حداد", "ⴰⵎⵉⵏⴰ ⵃⴰⴷⴷⴰⴷ"],
+    );
+    mixed_lines.lines[2].size = Some(0.03);
 
-    let samples: [(&str, &TitleSpec, u32, u32); 7] = [
+    let samples: [(&str, &TitleSpec, u32, u32); 9] = [
         ("centered_1920x1080", &centered, 1920, 1080),
         ("lower_third_1920x1080", &lower_third, 1920, 1080),
         ("place_and_date_1920x1080", &place, 1920, 1080),
@@ -53,6 +70,13 @@ fn main() {
         ("centered_wrapped_4x3_1440x1080", &wrapped, 1440, 1080),
         ("lower_third_right_portrait_1080x1920", &right, 1080, 1920),
         ("place_and_date_mixed_scripts_1920x1080", &mixed, 1920, 1080),
+        ("lower_third_arabic_1920x1080", &arabic, 1920, 1080),
+        (
+            "lower_third_mixed_lines_1920x1080",
+            &mixed_lines,
+            1920,
+            1080,
+        ),
     ];
     for (name, spec, w, h) in samples {
         let image = render(spec, w, h, PixelFormat::Rgba16);

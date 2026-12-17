@@ -10,12 +10,14 @@
 //! opacity the compositor applies per frame.
 //!
 //! Text is set in the bundled Inter variable font ([`FONT_FAMILY`], SIL Open Font License),
-//! shaped with kerning and contextual forms, never with system fonts. Lines follow the
-//! Unicode bidirectional and line-breaking algorithms; Inter covers Latin, Greek and
-//! Cyrillic, and other scripts (Arabic, Tifinagh, CJK, emoji) show as missing-glyph boxes
-//! until a fallback font is bundled. Rasterization uses
-//! exact-area coverage and basic IEEE arithmetic only (no platform math library, which rounds
-//! differently per OS), so a title is meant to render to the same pixels on every platform.
+//! shaped with kerning and contextual forms, never with system fonts. Inter covers Latin,
+//! Greek and Cyrillic; runs of Arabic and Tifinagh fall back to bundled Noto Sans fonts (see
+//! [`bundled_fonts`] for every font, its license and its size). Scripts no bundled font has
+//! (Hebrew, CJK, emoji) show as missing-glyph boxes. Lines follow the Unicode bidirectional
+//! and line-breaking algorithms, and a template's default alignment is mirrored for
+//! right-to-left text. Rasterization uses exact-area coverage and basic IEEE arithmetic only
+//! (no platform math library, which rounds differently per OS), so a title is meant to render
+//! to the same pixels on every platform.
 //!
 //! ```
 //! use fc_titles::{PixelFormat, Template, TitleCache, TitleSpec};
@@ -37,7 +39,7 @@ mod spec;
 mod transfer;
 
 pub use cache::TitleCache;
-pub use font::{FONT_FAMILY, FONT_LICENSE, FONT_VERSION};
+pub use font::{BundledFont, FONT_FAMILY, FONT_LICENSE, FONT_VERSION, bundled_fonts};
 pub use layout::{LayoutGlyph, LayoutLine, MAX_TEXT_CHARS, Rect, TitleLayout, layout, safe_rect};
 pub use raster::{MAX_FRAME_SIDE, PixelFormat, Pixels, TitleImage, render, render_layout};
 pub use spec::{

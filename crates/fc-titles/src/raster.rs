@@ -17,7 +17,7 @@
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use skrifa::outline::OutlinePen;
 
-use crate::font::Face;
+use crate::font::{Face, bundled_fonts, instance_of};
 use crate::layout::{Rect, TitleLayout, layout};
 use crate::spec::{Color, TitleSpec};
 use crate::transfer::{decode, encode};
@@ -175,23 +175,27 @@ pub fn render_layout(
     let mut faces: Vec<Face> = Vec::new();
     let mut text_bounds = IRect::EMPTY;
     for line in &layout.lines {
-        let face = match faces
-            .iter()
-            .position(|f| f.weight == line.weight && f.optical_size == line.optical_size)
-        {
-            Some(i) => i,
-            None => {
-                faces.push(Face::new(line.weight, line.optical_size));
-                faces.len() - 1
-            }
-        };
-        let face = &faces[face];
         let mut layer = LineLayer::new(line.color);
         // Snap baselines to the pixel grid so horizontal strokes stay crisp; the shift is
         // at most half a pixel.
         let baseline = (line.baseline * px).round();
-        let scale = line.size * px / face.units_per_em;
         for g in &line.glyphs {
+            // A damaged layout may name a font that isn't bundled: skip the glyph.
+            if g.font >= bundled_fonts().len() {
+                continue;
+            }
+            let (weight, optical_size) = instance_of(g.font, line.weight, line.optical_size);
+            let found = faces.iter().position(|f| {
+                f.font == g.font && f.weight == weight && f.optical_size == optical_size
+            });
+            let face = match found {
+                Some(i) => &faces[i],
+                None => {
+                    faces.push(Face::new(g.font, weight, optical_size));
+                    &faces[faces.len() - 1]
+                }
+            };
+            let scale = line.size * px / face.units_per_em;
             let mut pen = PathPen::new(scale, g.x * px, baseline + g.dy * px);
             if !face.draw(g.id, &mut pen) || pen.segments.is_empty() {
                 continue;
@@ -932,6 +936,7 @@ fn box_blur_columns(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::INTER;
     use crate::spec::{Backing, SafeArea, Shadow, Template};
 
     fn white_on_nothing(text: &str, size: f32) -> TitleSpec {
@@ -994,7 +999,7 @@ mod tests {
     fn coverage_matches_the_outline_area() {
         // Glyphs without overlapping contours: coverage sums to the exact outline area.
         for (text, weight) in [("I", 400.0), ("O", 700.0), ("o", 300.0)] {
-            let face = Face::new(weight, 20.0);
+            let face = Face::new(INTER, weight, 20.0);
             let id = face.shape(text, false, 0.0, false)[0].id;
             for size_px in [12.0f32, 37.5, 300.0] {
                 let mut pen = PathPen::new(size_px / face.units_per_em, 10.3, size_px + 5.6);
@@ -1130,10 +1135,28 @@ mod tests {
     }
 
     #[test]
+    fn arabic_and_tifinagh_draw_from_their_fallback_fonts() {
+        for (text, family) in [
+            ("الصويرة", "Noto Sans Arabic"),
+            ("ⵜⴰⵎⴰⵣⵉⵖⵜ", "Noto Sans Tifinagh"),
+        ] {
+            let spec = white_on_nothing(text, 0.1);
+            let font = bundled_fonts().iter().position(|f| f.family == family);
+            let l = layout(&spec, 1920, 1080);
+            assert!(!l.lines[0].glyphs.is_empty());
+            for g in &l.lines[0].glyphs {
+                assert_eq!((Some(g.font), g.id == 0), (font, false), "{text}");
+            }
+            let image = render(&spec, 1920, 1080, PixelFormat::Rgba8);
+            assert!(image.visible_bounds().is_some());
+        }
+    }
+
+    #[test]
     fn missing_glyphs_draw_boxes() {
-        // Arabic, Tifinagh and emoji aren't in the bundled font: they show as boxes rather
-        // than vanish, so the editor can see something is there.
-        for text in ["الصويرة", "ⵜⴰⵎⴰⵣⵉⵖⵜ", "👍🏽"] {
+        // No bundled font has CJK or emoji: they show as boxes rather than vanish, so the
+        // editor can see something is there.
+        for text in ["東京", "👍🏽"] {
             let spec = white_on_nothing(text, 0.1);
             assert!(
                 render(&spec, 1920, 1080, PixelFormat::Rgba8)
