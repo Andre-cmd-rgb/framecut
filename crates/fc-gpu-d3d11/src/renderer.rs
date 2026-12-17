@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fc_color::Lut3d;
 use fc_media::{FrameData, GpuApi, VideoFrame};
 use fc_render::{
     GradeSettings, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams, UvTransform,
@@ -88,6 +89,9 @@ struct UploadPlane {
 }
 
 const SRV_CACHE: usize = 48;
+/// Draws after which an unused decoder view is dropped: longer than any decoder's pool takes
+/// to come round, short enough (1.6 s at 60 fps, 4 s at 24) to free old pools after a cut.
+const SRV_STALE_DRAWS: u64 = 2 * SRV_CACHE as u64;
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,7 +99,8 @@ impl std::fmt::Debug for Renderer {
     }
 }
 
-/// Draws frames with the grade shader. One per device; not shared between threads.
+/// Draws frames with the grade shader. Used from one thread at a time; renderers on other
+/// threads may share the device (each draw holds the context lock).
 pub struct Renderer {
     dev: Arc<D3d11Device>,
     vs: ID3D11VertexShader,
@@ -103,7 +108,7 @@ pub struct Renderer {
     cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     dummy_lut: ID3D11ShaderResourceView,
-    lut: Option<(usize, ID3D11ShaderResourceView)>,
+    lut: Option<(Arc<Lut3d>, ID3D11ShaderResourceView)>,
     srvs: Vec<SrvEntry>,
     uploads: Vec<UploadPlane>,
     tick: u64,
@@ -227,8 +232,15 @@ impl Renderer {
     }
 
     /// Views of a decoder texture slice, cached by texture and slice.
+    ///
+    /// An entry keeps its texture alive (so the key can't be reused by another texture), and
+    /// with it the decoder's whole surface pool. Entries not drawn for [`SRV_STALE_DRAWS`]
+    /// draws are dropped, so a closed decoder's pool is freed shortly after a cut instead of
+    /// staying pinned while newer pools fill the cache.
     fn gpu_views(&mut self, handle: *mut c_void, slice: u32, setup: &PlaneSetup) -> Result<usize, RenderError> {
         self.tick += 1;
+        let tick = self.tick;
+        self.srvs.retain(|e| tick - e.last_use <= SRV_STALE_DRAWS);
         let key = (handle as usize, slice);
         if let Some(i) = self.srvs.iter().position(|e| e.key == key) {
             self.srvs[i].last_use = self.tick;
@@ -315,9 +327,9 @@ impl Renderer {
         let Some(setup) = grade.lut.as_ref().filter(|l| l.strength > 0.0) else {
             return Ok(self.dummy_lut.clone());
         };
-        let key = Arc::as_ptr(&setup.lut) as usize;
-        if let Some((k, v)) = &self.lut
-            && *k == key
+        // Holding the `Arc` keeps its address from being reused by a different LUT.
+        if let Some((cached, v)) = &self.lut
+            && Arc::ptr_eq(cached, &setup.lut)
         {
             return Ok(v.clone());
         }
@@ -333,7 +345,7 @@ impl Renderer {
             }
         }
         let view = create_lut_texture(&self.dev.device, n as u32, &data)?;
-        self.lut = Some((key, view.clone()));
+        self.lut = Some((Arc::clone(&setup.lut), view.clone()));
         Ok(view)
     }
 
@@ -351,6 +363,10 @@ impl Renderer {
         let start = Instant::now();
         let setup = PlaneSetup::for_layout(&frame.layout)
             .ok_or_else(|| RenderError::Unsupported(format!("pixel format {}", frame.layout.format)))?;
+        // The whole sequence (upload, state, draw, unbind) runs without another thread's
+        // context calls in between, so renderers on other threads can share the device.
+        let dev = Arc::clone(&self.dev);
+        let _context = dev.lock_context();
 
         let (views, tex_size, zero_copy, upload_bytes) = match &frame.data {
             FrameData::Gpu(surface) => {
@@ -404,6 +420,11 @@ impl Renderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
+            // Default rasterizer, blend and depth state: nothing else on this device may
+            // leave its own behind.
+            ctx.RSSetState(None);
+            ctx.OMSetBlendState(None, None, u32::MAX);
+            ctx.OMSetDepthStencilState(None, 0);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
             ctx.VSSetShader(&self.vs, None);

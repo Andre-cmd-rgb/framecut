@@ -71,8 +71,8 @@ fn compare(gpu: &fc_gpu_d3d11::RgbaImage, cpu_frame: &VideoFrame, look: &RenderL
     let mut errors = Vec::new();
     for gy in 0..32 {
         for gx in 0..32 {
-            let x = (gx * 2 + 1) * gpu.width as usize / 64 & !1;
-            let y = (gy * 2 + 1) * gpu.height as usize / 64 & !1;
+            let x = ((gx * 2 + 1) * gpu.width as usize / 64) & !1;
+            let y = ((gy * 2 + 1) * gpu.height as usize / 64) & !1;
             let luma = read_u16(planes.plane(0), planes.stride(0), x, y);
             let cy = y / setup.chroma_div.1 as usize;
             let cb = read_u16(planes.plane(1), planes.stride(1), x / 2, cy);
