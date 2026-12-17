@@ -60,6 +60,9 @@ pub struct Underruns {
     pub frames: u64,
     /// Underruns the device itself reported, below this crate's ring.
     pub device: u64,
+    /// Periods played silent because a control call (flush, play, pause) held the ring's lock
+    /// just then. Not underruns: nothing ran dry.
+    pub contended: u64,
 }
 
 /// One open device stream.
@@ -199,6 +202,21 @@ impl AudioOutput {
         self.device.feeder.push(start, samples)
     }
 
+    /// Replaces the audio queued ahead of the device with `samples` (interleaved, in
+    /// [`AudioOutput::format`], first frame at timeline time `start`), for an edit during
+    /// playback. Unlike [`AudioOutput::flush_to`] the clock keeps running: what the device
+    /// already has plays out, and the next period continues with the new audio at the same
+    /// timeline time, so video never waits.
+    ///
+    /// No lock is taken: the new audio goes into the queue behind the old, and the device
+    /// callback drops the old when it next runs. `start` should be at or before the clock's
+    /// time (the device reads ahead of what is heard); new frames for times the device has
+    /// already played are dropped too. Returns how many frames were taken; when the queue is
+    /// full that is fewer, and the rest is pushed later from `start + taken`.
+    pub fn replace_queued(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError> {
+        self.device.feeder.replace_queued(start, samples)
+    }
+
     /// Queues a decoded block. Its format must match [`AudioOutput::format`].
     pub fn push_block(&mut self, block: &AudioBlock) -> Result<usize, AudioError> {
         if block.format != self.format() {
@@ -249,6 +267,7 @@ impl AudioOutput {
             events,
             frames,
             device: self.shared().device_xruns(),
+            contended: self.shared().contended(),
         }
     }
 

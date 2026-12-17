@@ -111,9 +111,48 @@ struct Feed {
     settle_periods: u32,
     /// When the first frame since `play` is heard, by the previous period's report.
     last_origin_ns: i128,
+    /// Frames taken from the ring since it was created, played or dropped.
+    read_total: u64,
+    /// The last replacement of queued audio applied (see [`Shared::swap`]).
+    swap_seen: u64,
 }
 
+/// No replacement published yet.
+const NO_SWAP: u64 = u64::MAX;
+
 impl Feed {
+    /// Drops up to `frames` frames from the ring without playing them. Never blocks or
+    /// allocates.
+    fn skip(&mut self, frames: usize) {
+        let n = frames.min(self.consumer.slots() / self.channels);
+        if n > 0
+            && let Ok(chunk) = self.consumer.read_chunk(n * self.channels)
+        {
+            chunk.commit_all();
+            self.read_total += n as u64;
+        }
+    }
+
+    /// Applies a replacement the feeder published: new audio starting at ring position
+    /// `ring`, whose first frame is frame `frame` after the clock base. Drops the old audio
+    /// queued before it, then the new audio for frames the device has already played, so the
+    /// next frame out is the one after the device's last. Positions are compared modulo 2^32,
+    /// which holds as long as they are less than a day of audio apart.
+    fn apply_swap(&mut self, swap: u64) {
+        let (ring, frame) = ((swap >> 32) as u32, swap as u32);
+        let stale = ring.wrapping_sub(self.read_total as u32) as i32;
+        if stale > 0 {
+            self.skip(stale as usize);
+        }
+        // The frame the ring holds next: `frame`, or later if the old audio ran out and the
+        // callback already played into the new.
+        let next = frame.wrapping_add((self.read_total as u32).wrapping_sub(ring));
+        let behind = (self.frames_out as u32).wrapping_sub(next) as i32;
+        if behind > 0 {
+            self.skip(behind as usize);
+        }
+    }
+
     /// Whether this period's timing agrees with the previous one, so the device is running
     /// and its reports can drive the clock.
     fn settled(&mut self, audible_ns: u64, device_before: i64, frames: usize) -> bool {
@@ -146,6 +185,12 @@ pub(crate) struct Shared {
     callbacks: AtomicU64,
     latency_ns: AtomicU64,
     device_xruns: AtomicU64,
+    /// Periods played silent because a control call (flush, play, pause) held the lock.
+    contended: AtomicU64,
+    /// The latest replacement of queued audio: the ring position where the new audio starts
+    /// (high 32 bits) and its first frame after the clock base (low 32 bits), or [`NO_SWAP`].
+    /// Published after the new audio is in the ring; the callback applies it without a lock.
+    swap: AtomicU64,
     status: AtomicU8,
 }
 
@@ -174,6 +219,7 @@ impl Shared {
 
         // The feeder holds the lock only to flush, pause or play; this period is silent.
         let Some(mut feed) = self.feed.try_lock() else {
+            self.contended.fetch_add(1, Ordering::Relaxed);
             out.fill(T::EQUILIBRIUM);
             return;
         };
@@ -181,6 +227,11 @@ impl Shared {
         if !feed.playing {
             out.fill(T::EQUILIBRIUM);
             return;
+        }
+        let swap = self.swap.load(Ordering::Acquire);
+        if swap != feed.swap_seen {
+            feed.swap_seen = swap;
+            feed.apply_swap(swap);
         }
 
         let channels = feed.channels;
@@ -194,6 +245,7 @@ impl Shared {
                 *o = T::from_sample(*s);
             }
             chunk.commit_all();
+            feed.read_total += real as u64;
         }
         out[real * channels..].fill(T::EQUILIBRIUM);
 
@@ -273,6 +325,10 @@ impl Shared {
         self.device_xruns.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn contended(&self) -> u64 {
+        self.contended.load(Ordering::Relaxed)
+    }
+
     /// The latency the device reported in its last period, if it has run.
     pub(crate) fn latency_ns(&self) -> Option<u64> {
         (self.callbacks() > 0).then(|| self.latency_ns.load(Ordering::Relaxed))
@@ -289,6 +345,8 @@ pub(crate) struct Feeder {
     base: Time,
     /// Frame index of the next sample to write.
     next_frame: i64,
+    /// Frames written to the ring since it was created, silence included.
+    written_total: u64,
     playing: bool,
 }
 
@@ -329,6 +387,8 @@ impl Feeder {
                 settling: true,
                 settle_periods: 0,
                 last_origin_ns: 0,
+                read_total: 0,
+                swap_seen: NO_SWAP,
             }),
             ending: AtomicBool::new(false),
             underrun_events: AtomicU64::new(0),
@@ -336,6 +396,8 @@ impl Feeder {
             callbacks: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_xruns: AtomicU64::new(0),
+            contended: AtomicU64::new(0),
+            swap: AtomicU64::new(NO_SWAP),
             status: AtomicU8::new(OutputStatus::Ok.to_u8()),
         });
         Feeder {
@@ -345,6 +407,7 @@ impl Feeder {
             frame: TimeBase::new(1, i64::from(format.sample_rate)),
             base,
             next_frame: 0,
+            written_total: 0,
             playing: false,
         }
     }
@@ -425,6 +488,7 @@ impl Feeder {
                 .push_partial_slice(&samples[skip * channels..(skip + n) * channels]);
             debug_assert_eq!(written.len(), n * channels);
             self.next_frame += n as i64;
+            self.written_total += n as u64;
             self.shared.ending.store(false, Ordering::Relaxed);
         }
         Ok(skip + n)
@@ -437,6 +501,7 @@ impl Feeder {
         if let Ok(chunk) = self.producer.write_chunk(frames * self.channels()) {
             chunk.commit_all();
             self.next_frame += frames as i64;
+            self.written_total += frames as u64;
             self.shared.ending.store(false, Ordering::Relaxed);
         }
     }
@@ -449,7 +514,10 @@ impl Feeder {
         let stale = feed.consumer.slots();
         if let Ok(chunk) = feed.consumer.read_chunk(stale) {
             chunk.commit_all();
+            feed.read_total += (stale / usize::from(self.format.channels)) as u64;
         }
+        // A replacement not applied yet referred to the old base; it is gone with it.
+        feed.swap_seen = shared.swap.load(Ordering::Acquire);
         feed.frames_out = 0;
         feed.pad_run = 0;
         shared.ending.store(false, Ordering::Relaxed);
@@ -461,6 +529,45 @@ impl Feeder {
         drop(feed);
         self.base = time;
         self.next_frame = 0;
+    }
+
+    /// Replaces the audio queued ahead of the device with `samples` (interleaved, first frame
+    /// at timeline time `start`), without touching the clock or taking the callback's lock:
+    /// frames the device already has play out, and its next period continues with the new
+    /// audio at the same timeline time.
+    ///
+    /// The new audio goes into the ring after the old, then one atomic marker says where it
+    /// starts; the callback drops the old audio, and the new audio for frames it has already
+    /// played, when it next runs. `start` must be at or before the device's read position (the
+    /// clock's time is). Returns how many frames of `samples` were taken: fewer when the ring
+    /// is full, in which case push the rest later from `start + taken`.
+    pub(crate) fn replace_queued(
+        &mut self,
+        start: Time,
+        samples: &[f32],
+    ) -> Result<usize, AudioError> {
+        let channels = self.channels();
+        if !samples.len().is_multiple_of(channels) {
+            return Err(AudioError::PartialFrame {
+                len: samples.len(),
+                channels: self.format.channels,
+            });
+        }
+        let n = (samples.len() / channels).min(self.space_frames());
+        if n == 0 {
+            return Ok(0);
+        }
+        let at = self.frame_index(start);
+        let ring = self.written_total;
+        let (written, _) = self.producer.push_partial_slice(&samples[..n * channels]);
+        debug_assert_eq!(written.len(), n * channels);
+        self.written_total += n as u64;
+        self.next_frame = at + n as i64;
+        self.shared.ending.store(false, Ordering::Relaxed);
+        // Only now: the callback must never drop the old audio before the new is there.
+        let swap = ((ring as u32 as u64) << 32) | (at as u32 as u64);
+        self.shared.swap.store(swap, Ordering::Release);
+        Ok(n)
     }
 
     /// Lets the callback consume audio (or not) and starts or freezes the clock. The device
@@ -724,6 +831,77 @@ mod tests {
         assert_eq!(rig.now(70 * MS), target);
         assert_eq!(rig.now(80 * MS), target);
         assert_eq!(rig.now(85 * MS), target + ms(5));
+    }
+
+    #[test]
+    fn replacing_queued_audio_keeps_the_clock_running() {
+        let mut rig = Rig::new(RATE as usize);
+        rig.push(Time::ZERO, 24_000, 0.1);
+        rig.feeder.set_playing(true);
+        // Six 10 ms periods heard 20 ms later: the device has read up to 60 ms.
+        for p in 0..6u64 {
+            rig.period(p * 10 * MS, PERIOD, 20 * MS);
+        }
+        assert_eq!(rig.now(55 * MS), ms(35));
+        // New audio from 30 ms (where the speaker was a moment ago), each sample holding its
+        // timeline frame number, so the test can see exactly where playback continues.
+        let first = 30 * RATE as usize / 1000;
+        let samples: Vec<f32> = (first..first + 9600)
+            .flat_map(|f| [f as f32, f as f32])
+            .collect();
+        assert_eq!(rig.feeder.replace_queued(ms(30), &samples).unwrap(), 9600);
+        assert_eq!(rig.feeder.next_time(), ms(230));
+        // Until the callback runs, the new audio waits behind the old (500 - 60 ms of it).
+        assert_eq!(rig.feeder.buffered_frames(), 24_000 - 2880 + 9600);
+        // The clock never held: it runs straight on through the swap.
+        assert_eq!(rig.now(56 * MS), ms(36));
+        let out = rig.period(60 * MS, PERIOD, 20 * MS);
+        assert_eq!(
+            out[0], 2880.0,
+            "continues at the frame after the device's last"
+        );
+        assert!(
+            out.chunks(2)
+                .enumerate()
+                .all(|(i, s)| s[0] == (2880 + i) as f32)
+        );
+        // The old audio and the new audio's first 30 ms (already played) are gone.
+        assert_eq!(rig.feeder.buffered_frames(), 9600 - 1440 - PERIOD);
+        assert_eq!(rig.now(65 * MS), ms(45));
+        assert_eq!(rig.now(75 * MS), ms(55));
+        rig.period(70 * MS, PERIOD, 20 * MS);
+        assert_eq!(rig.now(85 * MS), ms(65));
+        assert_eq!(rig.feeder.shared.underruns(), (0, 0));
+        assert_eq!(rig.feeder.shared.contended(), 0);
+        assert!(rig.feeder.replace_queued(ms(0), &[0.0; 3]).is_err());
+    }
+
+    #[test]
+    fn a_replacement_that_does_not_fit_continues_with_push() {
+        // A 300 ms ring, nearly full of old audio when the new arrives.
+        let mut rig = Rig::new(14_400);
+        rig.push(Time::ZERO, 14_400, 0.1);
+        rig.feeder.set_playing(true);
+        rig.period(0, PERIOD, 20 * MS);
+        rig.period(10 * MS, PERIOD, 20 * MS);
+        // 960 frames free: the first 960 of 4800 new frames go in.
+        let new: Vec<f32> = (0..4800).flat_map(|f| [f as f32, f as f32]).collect();
+        assert_eq!(rig.feeder.replace_queued(Time::ZERO, &new).unwrap(), 960);
+        assert_eq!(rig.feeder.next_time(), frames(960));
+        // The callback drops the old audio and the 960 new frames it had already played: none
+        // left, so the period pads, and the rest follows with an ordinary push.
+        let out = rig.period(20 * MS, PERIOD, 20 * MS);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(rig.feeder.push(frames(960), &new[960 * 2..]).unwrap(), 3840);
+        let out = rig.period(30 * MS, PERIOD, 20 * MS);
+        assert_eq!(out[0], 960.0, "no frame repeated or lost");
+        // A flush forgets a replacement the callback hasn't applied.
+        rig.feeder.replace_queued(frames(1000), &new[..20]).unwrap();
+        rig.feeder.flush_to(Time::from_secs_int(5));
+        rig.last = Time::ZERO;
+        assert_eq!(rig.push(Time::from_secs_int(5), 480, 0.5), 480);
+        let out = rig.period(40 * MS, PERIOD, 20 * MS);
+        assert!(out.iter().all(|&s| s == 0.5));
     }
 
     #[test]
