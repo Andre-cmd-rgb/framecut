@@ -5,12 +5,17 @@
 //! framecut-export [--script single:C075|cuts] [--seconds 10] [--fps 24|25|30|60|23.976|29.97|59.94]
 //!                 [--preset all|master-4k-hevc10|share-1080p-h264|master-4k-prores-hq]
 //!                 [--profile auto|battery|plugged] [--exclude ENCODER,...] [--lut FILE.cube]
+//!                 [--encoder-options KEY=VALUE,...]
 //!                 [--out DIR] [--keep] [--list]
 //! ```
 //!
 //! `--list` only prints which presets this machine can export and with which encoder.
 //! Files go to `--out` (default: `framecut-export` in the system temp folder) and are deleted
 //! after the report unless `--keep` is given.
+//!
+//! For measurements, `--encoder-options` passes extra options to the video encoder by
+//! FFmpeg's names (for example `quality=balanced,preanalysis=0,async_depth=8` for AMD's
+//! encoders); options the encoder ignores are reported as warnings.
 //!
 //! Every export writes a summary to `traces/export/<run id>-<preset>-<script>.summary.json`
 //! (the run id is the UTC start time and the process id, so runs never overwrite each other)
@@ -47,6 +52,7 @@ struct Args {
     profile: String,
     exclude: Vec<String>,
     lut: Option<PathBuf>,
+    encoder_options: Vec<(String, String)>,
     out: PathBuf,
     keep: bool,
     list: bool,
@@ -61,6 +67,7 @@ fn parse_args() -> Result<Args, String> {
         profile: "auto".into(),
         exclude: Vec::new(),
         lut: None,
+        encoder_options: Vec::new(),
         out: std::env::temp_dir().join("framecut-export"),
         keep: false,
         list: false,
@@ -96,6 +103,17 @@ fn parse_args() -> Result<Args, String> {
             "--profile" => a.profile = v()?,
             "--exclude" => a.exclude = v()?.split(',').map(str::to_string).collect(),
             "--lut" => a.lut = Some(PathBuf::from(v()?)),
+            "--encoder-options" => {
+                a.encoder_options = v()?
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|kv| {
+                        kv.split_once('=')
+                            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                            .ok_or_else(|| format!("--encoder-options: {kv} is not KEY=VALUE"))
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
             "--out" => a.out = PathBuf::from(v()?),
             "--keep" => a.keep = true,
             "--list" => a.list = true,
@@ -211,7 +229,9 @@ fn run() -> Result<(), String> {
     let mut providers = ProviderRegistry::new();
     // An export must not skip sound it can't decode: it fails instead.
     providers.register(Arc::new(
-        FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
+        FfmpegProvider::new()
+            .with_damaged_audio(DamagedAudio::Fail)
+            .with_encoder_options(args.encoder_options.clone()),
     ));
 
     let observation = fc_platform::power_monitor().observe();
@@ -236,6 +256,9 @@ fn run() -> Result<(), String> {
             ""
         }
     );
+    if !args.encoder_options.is_empty() {
+        println!("extra encoder options: {:?}", args.encoder_options);
+    }
 
     let ctx_prefs = fc_media::EncodePreferences {
         excluded: args.exclude.clone(),
@@ -346,6 +369,17 @@ fn run() -> Result<(), String> {
                 );
                 for d in &r.decode {
                     println!("  decode: {d}");
+                }
+                if !r.encoder_options.is_empty() {
+                    let o: Vec<String> = r
+                        .encoder_options
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    println!("  encoder options: {}", o.join(" "));
+                }
+                for w in &r.warnings {
+                    println!("  WARNING: {w}");
                 }
                 println!(
                     "  {} frames ({:.3} s) in {:.2} s: {:.2}x real time; CPU {:.1} s = {:.1} cores average; {:.1} MB",
@@ -465,10 +499,13 @@ fn run() -> Result<(), String> {
                         "color": format!("{:?}", spec.video.color),
                         "audio": format!("{:?}", spec.audio),
                         "excluded": args.exclude,
+                        "options": r.encoder_options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+                        "extra_options": args.encoder_options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
                     },
                     "renderer": r.renderer,
                     "decode": r.decode,
                     "threads": r.threads,
+                    "warnings": r.warnings,
                     "wall_seconds": secs(wall),
                     "speed": r.speed,
                     "steady_speed": r.steady_speed,
