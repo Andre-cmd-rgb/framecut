@@ -16,6 +16,7 @@
 //! - `moves`, `seeks`: pointer moves handled and seeks sent since the last frame.
 
 use std::cell::{Cell, RefCell};
+use std::io::Write as _;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -144,7 +145,9 @@ pub fn end_frame() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        eprintln!(
+        // Not eprintln!, which panics when stderr is a pipe nobody reads any more.
+        let _ = writeln!(
+            std::io::stderr(),
             "framecut-stats: t={t} frame_ms={:.2} input_ms={:.2} timeline_ms={:.2} \
              lanes_built={} elements={} moves={} seeks={}",
             record.frame_ms,

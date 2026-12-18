@@ -980,7 +980,10 @@ fn trace_render() {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        eprintln!(
+        // Not eprintln!, which panics when stderr is a pipe nobody reads any more.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "framecut: render {n} at {}.{:03}",
             t.as_secs(),
             t.subsec_millis()

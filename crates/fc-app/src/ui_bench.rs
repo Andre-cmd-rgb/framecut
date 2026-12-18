@@ -160,7 +160,10 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
         }
         let records = stats::take_records();
         stats::collect(false);
-        println!("{}", summary(scenario, &records, b.started.elapsed()));
+        // Not println!, which panics when stdout is a pipe nobody reads any more.
+        use std::io::Write as _;
+        let line = summary(scenario, &records, b.started.elapsed());
+        let _ = writeln!(std::io::stdout(), "{line}");
         b.index += 1;
         b.frame = 0;
     }
