@@ -1,196 +1,156 @@
-//! The sample ring between the feeding thread and the device callback, and the callback
-//! itself as a plain function ([`Shared::render`]) that tests drive with a fake device.
+//! The sample ring between the feeding thread and the device callback, the commands between
+//! them, and the callback itself as a plain struct ([`Callback`]) that tests drive with a
+//! fake device.
 //!
 //! Positions are counted in device sample frames after the clock base (the time given to the
 //! last flush). The feeder writes frames in timeline order; the callback counts the real
 //! frames it hands to the device and publishes, once per period, where those frames will be
 //! heard.
+//!
+//! # No lock
+//!
+//! The callback owns its state, and neither side ever waits for the other:
+//!
+//! - Play, pause and flush publish a held clock at once, in a new clock generation, then a
+//!   [`Command`] that the callback reads at the start of its next period. The callback tags
+//!   its clock writes with the generation it read, so a period that raced a control call
+//!   can never publish a stale position, and a paused device that never calls back is never
+//!   waited for.
+//! - A flush takes back the queued audio the callback hasn't claimed
+//!   ([`RingWriter::retract`]), so a seek frees the whole ring for the new audio even while
+//!   the device is paused.
+//! - A replacement of queued audio (an edit while playing) goes into the ring behind the old,
+//!   then a marker says where it starts, and the callback drops the old audio when it sees
+//!   the marker. A fence, published before the new samples, keeps the callback out of them
+//!   until then, so nothing plays twice.
+//!
+//! Each period the callback reads the ring, then the commands, works out what to drop and
+//! what to play, and claims exactly that with one compare-and-swap that fails if the feeder
+//! touched the ring meanwhile; then it simply reads again. The feeder publishes commands
+//! before the samples they describe, so samples are never seen without their command.
 
-use std::cell::UnsafeCell;
 use std::fmt;
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 
 use cpal::{FromSample, Sample};
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::AudioFormat;
-use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::clock::{ClockCore, Line, SUBFRAMES};
+use crate::ring::{RingReader, RingWriter, ring};
 use crate::{AudioError, OutputStatus};
-
-/// A lock the audio callback only ever tries. Control threads wait for it, but the callback
-/// holds it just while it copies one period, so they wait microseconds at most.
-pub(crate) struct TryLock<T> {
-    locked: AtomicBool,
-    value: UnsafeCell<T>,
-}
-
-// SAFETY: `locked` gives one thread at a time access to `value`, and the Acquire/Release
-// pair on it orders that access. `T` itself moves between threads, so it must be `Send`.
-unsafe impl<T: Send> Sync for TryLock<T> {}
-
-impl<T> TryLock<T> {
-    pub(crate) fn new(value: T) -> TryLock<T> {
-        TryLock {
-            locked: AtomicBool::new(false),
-            value: UnsafeCell::new(value),
-        }
-    }
-
-    pub(crate) fn try_lock(&self) -> Option<TryLockGuard<'_, T>> {
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| TryLockGuard { lock: self })
-    }
-
-    /// Waits for the lock. Never call this from the audio callback.
-    pub(crate) fn lock(&self) -> TryLockGuard<'_, T> {
-        let mut spins = 0u32;
-        loop {
-            if let Some(guard) = self.try_lock() {
-                return guard;
-            }
-            if spins < 64 {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-}
-
-pub(crate) struct TryLockGuard<'a, T> {
-    lock: &'a TryLock<T>,
-}
-
-impl<T> Deref for TryLockGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: the guard exists only while this thread holds the lock.
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> DerefMut for TryLockGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: the guard exists only while this thread holds the lock, and `&mut self`
-        // makes this the only reference through it.
-        unsafe { &mut *self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for TryLockGuard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
-    }
-}
 
 /// Periods to wait for consistent device timestamps after `play` before trusting them anyway.
 const MAX_SETTLE_PERIODS: u32 = 8;
 
-/// The callback's side of the ring.
-struct Feed {
-    consumer: Consumer<f32>,
-    channels: usize,
-    sample_rate: u32,
-    /// Real frames handed to the device since the clock base.
-    frames_out: i64,
-    /// Silent frames padded since the last real frame (an underrun in progress).
-    pad_run: i64,
-    playing: bool,
-    /// All frames (real and padding) handed to the device since `play`.
-    device_frames: i64,
-    /// After `play`, some devices report positions before they have really started (WASAPI
-    /// reports zero latency first). Until two periods agree on when the first frame is heard,
-    /// the clock keeps holding instead of starting early and then stalling.
-    settling: bool,
-    settle_periods: u32,
-    /// When the first frame since `play` is heard, by the previous period's report.
-    last_origin_ns: i128,
-    /// Frames taken from the ring since it was created, played or dropped.
-    read_total: u64,
-    /// The last replacement of queued audio applied (see [`Shared::swap`]).
-    swap_seen: u64,
-    /// Frames still to drop as they arrive: the device had already played further than an
-    /// applied replacement reached (it didn't fit in the ring), and the frames after it come
-    /// later through `push`. Dropping them keeps the ring in step with `frames_out`.
-    owed: u64,
-}
-
-/// No replacement published yet.
-const NO_SWAP: u64 = u64::MAX;
-/// No replacement being written.
-const NO_FENCE: u64 = u64::MAX;
-
-impl Feed {
-    /// Drops up to `frames` frames from the ring without playing them, never past ring
-    /// position `end`. Returns how many it dropped. Never blocks or allocates.
-    fn skip(&mut self, frames: u64, end: u64) -> u64 {
-        let n = frames.min(end.saturating_sub(self.read_total));
-        if n == 0 {
-            return 0;
-        }
-        match self.consumer.read_chunk(n as usize * self.channels) {
-            Ok(chunk) => {
-                chunk.commit_all();
-                self.read_total += n;
-                n
-            }
-            Err(_) => 0,
-        }
-    }
-
-    /// Applies a replacement the feeder published: new audio starting at ring position
-    /// `ring`, whose first frame is frame `frame` after the clock base. Drops the old audio
-    /// queued before it, then the new audio for frames the device has already played, so the
-    /// next frame out is the one after the device's last; what of that hasn't arrived yet is
-    /// owed. Reads nothing at or past ring position `end`. Positions are compared modulo
-    /// 2^32, which holds as long as they are less than a day of audio apart.
-    fn apply_swap(&mut self, swap: u64, end: u64) {
-        let (ring, frame) = ((swap >> 32) as u32, swap as u32);
-        let stale = ring.wrapping_sub(self.read_total as u32) as i32;
-        if stale > 0 {
-            self.skip(stale as u64, end);
-        }
-        // The frame the ring holds next: `frame`, unless the old audio wasn't all there yet.
-        let next = frame.wrapping_add((self.read_total as u32).wrapping_sub(ring));
-        let behind = (self.frames_out as u32).wrapping_sub(next) as i32;
-        self.owed = if behind > 0 {
-            behind as u64 - self.skip(behind as u64, end)
-        } else {
-            0
-        };
-    }
-
-    /// Whether this period's timing agrees with the previous one, so the device is running
-    /// and its reports can drive the clock.
-    fn settled(&mut self, audible_ns: u64, device_before: i64, frames: usize) -> bool {
-        if !self.settling {
-            return true;
-        }
-        let rate = i128::from(self.sample_rate);
-        let origin = i128::from(audible_ns) - i128::from(device_before) * NANOS / rate;
-        let tolerance = (frames as i128 * NANOS / rate / 4).max(50_000);
-        let agrees = self.settle_periods > 0 && (origin - self.last_origin_ns).abs() <= tolerance;
-        self.last_origin_ns = origin;
-        self.settle_periods += 1;
-        if agrees || self.settle_periods >= MAX_SETTLE_PERIODS {
-            self.settling = false;
-        }
-        !self.settling
-    }
-}
+/// Reads of the ring and commands a period may take. Each retry means the feeder changed
+/// them in that very instant, so a period runs out of tries practically never; it is then
+/// silent and counted as contended.
+const MAX_TRIES: u32 = 8;
 
 const NANOS: i128 = 1_000_000_000;
+
+/// What the feeder asks of the callback. The counters only grow, so the callback notices
+/// every change even when several land between two of its periods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Command {
+    /// The clock generation of the latest control call; the callback's clock writes carry it.
+    generation: u64,
+    playing: bool,
+    /// Calls to play. Each restarts the device, whose timing then settles again.
+    plays: u64,
+    /// Flushes. Each restarts the count of frames after the clock base.
+    flushes: u64,
+    /// Replacements published before the latest flush: their audio went with it.
+    flush_swaps: u64,
+    /// Replacements published.
+    swaps: u64,
+    /// Where the latest replacement starts in the ring, and its first frame after the base.
+    swap_pos: u64,
+    swap_frame: i64,
+    /// Replacements staged: one more than `swaps` while a replacement's samples go in.
+    staged: u64,
+    /// Where the staged replacement starts in the ring.
+    fence: u64,
+}
+
+const COMMAND_WORDS: usize = 10;
+
+impl Command {
+    fn to_words(self) -> [u64; COMMAND_WORDS] {
+        [
+            self.generation,
+            u64::from(self.playing),
+            self.plays,
+            self.flushes,
+            self.flush_swaps,
+            self.swaps,
+            self.swap_pos,
+            self.swap_frame as u64,
+            self.staged,
+            self.fence,
+        ]
+    }
+
+    fn from_words(w: [u64; COMMAND_WORDS]) -> Command {
+        Command {
+            generation: w[0],
+            playing: w[1] != 0,
+            plays: w[2],
+            flushes: w[3],
+            flush_swaps: w[4],
+            swaps: w[5],
+            swap_pos: w[6],
+            swap_frame: w[7] as i64,
+            staged: w[8],
+            fence: w[9],
+        }
+    }
+}
+
+/// The latest [`Command`]: written only by the feeder, read by the callback without
+/// waiting (a seqlock with a single writer).
+struct Commands {
+    seq: AtomicU64,
+    words: [AtomicU64; COMMAND_WORDS],
+}
+
+impl Commands {
+    fn new(command: Command) -> Commands {
+        Commands {
+            seq: AtomicU64::new(0),
+            words: command.to_words().map(AtomicU64::new),
+        }
+    }
+
+    /// Publishes `command`. Only the feeder calls this.
+    fn publish(&self, command: Command) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        for (word, value) in self.words.iter().zip(command.to_words()) {
+            word.store(value, Ordering::Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The latest command, or `None` if the feeder was publishing one just then.
+    fn read(&self) -> Option<Command> {
+        let s = self.seq.load(Ordering::Acquire);
+        if s & 1 == 1 {
+            return None;
+        }
+        let words = std::array::from_fn(|i| self.words[i].load(Ordering::Relaxed));
+        fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == s).then(|| Command::from_words(words))
+    }
+}
 
 /// State shared by the feeder, the device callback and the error callback.
 pub(crate) struct Shared {
     clock: Arc<ClockCore>,
-    feed: TryLock<Feed>,
+    commands: Commands,
     /// Set by `finish`: running dry is expected, not an underrun.
     ending: AtomicBool,
     underrun_events: AtomicU64,
@@ -198,16 +158,9 @@ pub(crate) struct Shared {
     callbacks: AtomicU64,
     latency_ns: AtomicU64,
     device_xruns: AtomicU64,
-    /// Periods played silent because a control call (flush, play, pause) held the lock.
+    /// Periods played silent because the feeder changed the ring in that very instant, on
+    /// every try.
     contended: AtomicU64,
-    /// The latest replacement of queued audio: the ring position where the new audio starts
-    /// (high 32 bits) and its first frame after the clock base (low 32 bits), or [`NO_SWAP`].
-    /// Published after the new audio is in the ring; the callback applies it without a lock.
-    swap: AtomicU64,
-    /// The ring position where the latest replacement starts, or [`NO_FENCE`]. Set before its
-    /// samples go in: until the callback sees the replacement's marker in `swap`, it never
-    /// reads at or past this position, so it can't play new audio as if it were old.
-    fence: AtomicU64,
     status: AtomicU8,
 }
 
@@ -221,124 +174,6 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
-    /// The whole device callback: fills `out` (interleaved, any sample type) from the ring
-    /// and publishes where its first frame will be heard. `latency_ns` is how long from now
-    /// until the first frame of `out` reaches the speaker.
-    ///
-    /// Never allocates, blocks, decodes or logs.
-    pub(crate) fn render<T>(&self, out: &mut [T], latency_ns: u64)
-    where
-        T: Sample + FromSample<f32>,
-    {
-        let callback_ns = self.clock.now_ns();
-        self.callbacks.fetch_add(1, Ordering::Relaxed);
-        self.latency_ns.store(latency_ns, Ordering::Relaxed);
-
-        // The feeder holds the lock only to flush, pause or play; this period is silent.
-        let Some(mut feed) = self.feed.try_lock() else {
-            self.contended.fetch_add(1, Ordering::Relaxed);
-            out.fill(T::EQUILIBRIUM);
-            return;
-        };
-        // Device streams pause asynchronously, so a period can arrive after `pause`.
-        if !feed.playing {
-            out.fill(T::EQUILIBRIUM);
-            return;
-        }
-        // A consistent view: the latest replacement marker, what the ring holds, and the fence
-        // of a replacement still being written. Read in this order with no new marker in
-        // between, samples of a replacement are only ever seen together with its fence, and
-        // the fence with every marker published before it.
-        let mut view = None;
-        for _ in 0..4 {
-            let swap = self.swap.load(Ordering::Acquire);
-            let held = (feed.consumer.slots() / feed.channels) as u64;
-            let fence = self.fence.load(Ordering::Acquire);
-            if self.swap.load(Ordering::Acquire) == swap {
-                view = Some((swap, held, fence));
-                break;
-            }
-        }
-        // Replacements published faster than this period could look (never in practice):
-        // silent rather than a guess.
-        let Some((swap, held, fence)) = view else {
-            self.contended.fetch_add(1, Ordering::Relaxed);
-            out.fill(T::EQUILIBRIUM);
-            return;
-        };
-        // The audio this period may use ends where the ring's does, or where a replacement
-        // whose marker isn't out yet starts.
-        let mut end = feed.read_total + held;
-        if fence != NO_FENCE && (swap == NO_SWAP || (swap >> 32) as u32 != fence as u32) {
-            end = end.min(fence);
-        }
-        if swap != feed.swap_seen {
-            feed.swap_seen = swap;
-            feed.apply_swap(swap, end);
-        }
-        if feed.owed > 0 {
-            let owed = feed.owed;
-            feed.owed -= feed.skip(owed, end);
-        }
-
-        let channels = feed.channels;
-        let frames = out.len() / channels;
-        let real = frames.min(end.saturating_sub(feed.read_total) as usize);
-        if real > 0
-            && let Ok(chunk) = feed.consumer.read_chunk(real * channels)
-        {
-            let (a, b) = chunk.as_slices();
-            for (o, s) in out.iter_mut().zip(a.iter().chain(b)) {
-                *o = T::from_sample(*s);
-            }
-            chunk.commit_all();
-            feed.read_total += real as u64;
-        }
-        out[real * channels..].fill(T::EQUILIBRIUM);
-
-        let start = feed.frames_out;
-        let pad_before = feed.pad_run;
-        let pad = (frames - real) as i64;
-        let device_before = feed.device_frames;
-        feed.frames_out += real as i64;
-        feed.device_frames += frames as i64;
-        feed.pad_run = if real > 0 { pad } else { pad_before + pad };
-        if pad > 0 && !self.ending.load(Ordering::Relaxed) {
-            self.underrun_events.fetch_add(1, Ordering::Relaxed);
-            self.underrun_frames
-                .fetch_add(pad as u64, Ordering::Relaxed);
-        }
-
-        // Frame `start` is heard at `audible_ns`, and the speaker holds at `start + real`
-        // once these frames have played. If silence was padded before this period, the
-        // speaker held at `start` through it (see the clock module docs). Every clock writer
-        // takes the feed lock first, so with it held here `try_update` does not miss.
-        let audible_ns = callback_ns.saturating_add(latency_ns);
-        if !feed.settled(audible_ns, device_before, frames) {
-            return;
-        }
-        let end = (start + real as i64) * SUBFRAMES;
-        self.clock.try_update(|cur, now| {
-            let floor = cur.position_at(now).min(end);
-            let (hold_pos, hold_pad) = if pad_before > 0 {
-                (start * SUBFRAMES, pad_before * SUBFRAMES)
-            } else {
-                (cur.hold_pos, cur.hold_pad)
-            };
-            Line {
-                anchor_ns: audible_ns,
-                anchor_pos: start * SUBFRAMES,
-                hold_pos,
-                hold_pad,
-                lo: floor,
-                hi: end,
-                running: true,
-                ..*cur
-            }
-        });
-        drop(feed);
-    }
-
     /// Records a status reported by the audio system, keeping the most severe one. Returns
     /// the status before and after. Called from the audio system's error callback.
     pub(crate) fn report(&self, status: OutputStatus) -> (OutputStatus, OutputStatus) {
@@ -382,19 +217,259 @@ impl Shared {
     }
 }
 
+/// The callback's own state, changed only when a period commits.
+#[derive(Debug, Clone, Copy)]
+struct State {
+    /// The last command applied, field by field.
+    generation: u64,
+    plays: u64,
+    flushes: u64,
+    swaps: u64,
+    /// Real frames handed to the device since the clock base.
+    frames_out: i64,
+    /// Silent frames padded since the last real frame (an underrun in progress).
+    pad_run: i64,
+    /// Frames still to drop as they arrive: the device had already played further than an
+    /// applied replacement reached (it didn't fit in the ring), and the frames after it come
+    /// later through `push`. Dropping them keeps the ring in step with `frames_out`.
+    owed: u64,
+    /// All frames (real and padding) handed to the device since `play`.
+    device_frames: i64,
+    /// After `play`, some devices report positions before they have really started (WASAPI
+    /// reports zero latency first). Until two periods agree on when the first frame is heard,
+    /// the clock keeps holding instead of starting early and then stalling.
+    settling: bool,
+    settle_periods: u32,
+    /// When the first frame since `play` is heard, by the previous period's report.
+    last_origin_ns: i128,
+}
+
+impl State {
+    fn new(command: &Command) -> State {
+        State {
+            generation: command.generation,
+            plays: command.plays,
+            flushes: command.flushes,
+            swaps: command.swaps,
+            frames_out: 0,
+            pad_run: 0,
+            owed: 0,
+            device_frames: 0,
+            settling: true,
+            settle_periods: 0,
+            last_origin_ns: 0,
+        }
+    }
+
+    /// Applies the control calls in `command` that this state hasn't seen yet.
+    fn follow(&mut self, command: &Command) {
+        if command.generation != self.generation {
+            self.generation = command.generation;
+            self.pad_run = 0;
+        }
+        if command.plays != self.plays {
+            self.plays = command.plays;
+            self.device_frames = 0;
+            self.settling = true;
+            self.settle_periods = 0;
+        }
+        if command.flushes != self.flushes {
+            self.flushes = command.flushes;
+            self.frames_out = 0;
+            self.owed = 0;
+            // A replacement not applied yet referred to the old base; it went with it.
+            self.swaps = command.flush_swaps;
+        }
+    }
+
+    /// Whether this period's timing agrees with the previous one, so the device is running
+    /// and its reports can drive the clock.
+    fn settled(&mut self, audible_ns: u64, device_before: i64, frames: usize, rate: u32) -> bool {
+        if !self.settling {
+            return true;
+        }
+        let rate = i128::from(rate);
+        let origin = i128::from(audible_ns) - i128::from(device_before) * NANOS / rate;
+        let tolerance = (frames as i128 * NANOS / rate / 4).max(50_000);
+        let agrees = self.settle_periods > 0 && (origin - self.last_origin_ns).abs() <= tolerance;
+        self.last_origin_ns = origin;
+        self.settle_periods += 1;
+        if agrees || self.settle_periods >= MAX_SETTLE_PERIODS {
+            self.settling = false;
+        }
+        !self.settling
+    }
+}
+
+/// The device callback: the sole owner of the ring's reading side and of its own state.
+pub(crate) struct Callback {
+    shared: Arc<Shared>,
+    reader: RingReader,
+    channels: usize,
+    sample_rate: u32,
+    state: State,
+}
+
+impl fmt::Debug for Callback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Callback")
+            .field("reader", &self.reader)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Callback {
+    /// One device period: fills `out` (interleaved, any sample type) from the ring and
+    /// publishes where its first frame will be heard. `latency_ns` is how long from now
+    /// until the first frame of `out` reaches the speaker.
+    ///
+    /// Never allocates, blocks, decodes or logs.
+    pub(crate) fn render<T>(&mut self, out: &mut [T], latency_ns: u64)
+    where
+        T: Sample + FromSample<f32>,
+    {
+        let shared = &*self.shared;
+        let callback_ns = shared.clock.now_ns();
+        shared.callbacks.fetch_add(1, Ordering::Relaxed);
+        shared.latency_ns.store(latency_ns, Ordering::Relaxed);
+        let channels = self.channels;
+        let frames = out.len() / channels;
+
+        for _ in 0..MAX_TRIES {
+            // The ring first, then the commands: samples are published after the commands
+            // that describe them, so whatever this sees of the ring, the commands cover.
+            let snap = self.reader.snapshot();
+            let Some(command) = shared.commands.read() else {
+                continue;
+            };
+            let mut s = self.state;
+            s.follow(&command);
+            // Device streams pause asynchronously, so a period can arrive after `pause`.
+            if !command.playing {
+                self.state = s;
+                out.fill(T::EQUILIBRIUM);
+                return;
+            }
+
+            // The audio this period may use ends where the ring's does, or where a
+            // replacement whose marker isn't out yet starts.
+            let mut end = snap.tail;
+            if command.staged != command.swaps {
+                end = end.min(command.fence).max(snap.claim);
+            }
+            let mut pos = snap.claim;
+            if command.swaps != s.swaps {
+                // Drop the old audio queued before the replacement, then the replacement's
+                // frames the device has already played; what of those hasn't arrived yet
+                // is owed.
+                s.swaps = command.swaps;
+                pos = pos.max(command.swap_pos.min(end));
+                let next = command
+                    .swap_frame
+                    .wrapping_add(pos.wrapping_sub(command.swap_pos) as i64);
+                s.owed = s.frames_out.saturating_sub(next).max(0) as u64;
+            }
+            if s.owed > 0 {
+                let dropped = s.owed.min(end - pos);
+                pos += dropped;
+                s.owed -= dropped;
+            }
+            let real = (frames as u64).min(end - pos) as usize;
+            if !self.reader.claim(snap, pos + real as u64 - snap.claim) {
+                // The feeder wrote, flushed or replaced in between: look again.
+                continue;
+            }
+            let (a, b) = self.reader.claimed(pos, real);
+            for (o, x) in out.iter_mut().zip(a.iter().chain(b)) {
+                *o = T::from_sample(*x);
+            }
+            self.reader.release();
+            out[real * channels..].fill(T::EQUILIBRIUM);
+            self.commit(s, real, frames, callback_ns, latency_ns);
+            return;
+        }
+        shared.contended.fetch_add(1, Ordering::Relaxed);
+        out.fill(T::EQUILIBRIUM);
+    }
+
+    /// Counts a period that played `real` of `frames` frames and publishes the clock.
+    fn commit(
+        &mut self,
+        mut s: State,
+        real: usize,
+        frames: usize,
+        callback_ns: u64,
+        latency_ns: u64,
+    ) {
+        let shared = &*self.shared;
+        let start = s.frames_out;
+        let pad_before = s.pad_run;
+        let pad = (frames - real) as i64;
+        let device_before = s.device_frames;
+        s.frames_out += real as i64;
+        s.device_frames += frames as i64;
+        s.pad_run = if real > 0 { pad } else { pad_before + pad };
+        if pad > 0 && !shared.ending.load(Ordering::Relaxed) {
+            shared.underrun_events.fetch_add(1, Ordering::Relaxed);
+            shared
+                .underrun_frames
+                .fetch_add(pad as u64, Ordering::Relaxed);
+        }
+
+        // Frame `start` is heard at `audible_ns`, and the speaker holds at `start + real`
+        // once these frames have played. If silence was padded before this period, the
+        // speaker held at `start` through it (see the clock module docs). The write carries
+        // this period's generation: if a control call came in between, it is dropped and the
+        // next period publishes again.
+        let audible_ns = callback_ns.saturating_add(latency_ns);
+        let settled = s.settled(audible_ns, device_before, frames, self.sample_rate);
+        self.state = s;
+        if !settled {
+            return;
+        }
+        let end = (start + real as i64) * SUBFRAMES;
+        shared.clock.try_update(s.generation, |cur, now| {
+            let floor = cur.position_at(now).min(end);
+            let (hold_pos, hold_pad) = if pad_before > 0 {
+                (start * SUBFRAMES, pad_before * SUBFRAMES)
+            } else {
+                (cur.hold_pos, cur.hold_pad)
+            };
+            Line {
+                anchor_ns: audible_ns,
+                anchor_pos: start * SUBFRAMES,
+                hold_pos,
+                hold_pad,
+                lo: floor,
+                hi: end,
+                running: true,
+                ..*cur
+            }
+        });
+    }
+}
+
+/// Where a staged replacement starts: its ring position and its first frame after the base.
+#[derive(Debug, Clone, Copy)]
+struct Marker {
+    pos: u64,
+    frame: i64,
+}
+
 /// The feeding thread's side: pushes samples, and flushes, plays and pauses the callback.
 pub(crate) struct Feeder {
     shared: Arc<Shared>,
-    producer: Producer<f32>,
+    writer: RingWriter,
     format: AudioFormat,
     frame: TimeBase,
     /// The time of frame 0.
     base: Time,
     /// Frame index of the next sample to write.
     next_frame: i64,
-    /// Frames written to the ring since it was created, silence included.
-    written_total: u64,
     playing: bool,
+    /// The command last published.
+    command: Command,
 }
 
 impl fmt::Debug for Feeder {
@@ -409,35 +484,27 @@ impl fmt::Debug for Feeder {
 }
 
 impl Feeder {
-    /// A paused feeder whose clock holds at `base`. Resets `clock` to this stream's rate.
+    /// A paused feeder whose clock holds at `base`, and the callback it feeds. Resets `clock`
+    /// to this stream's rate, in a new generation: a callback of an earlier stream on the
+    /// same clock can no longer move it.
     pub(crate) fn new(
         format: AudioFormat,
         capacity_frames: usize,
         clock: Arc<ClockCore>,
         base: Time,
-    ) -> Feeder {
+    ) -> (Feeder, Callback) {
         assert!(format.channels > 0 && format.sample_rate > 0, "{format:?}");
         let channels = usize::from(format.channels);
-        let (producer, consumer) = RingBuffer::new(capacity_frames.max(1) * channels);
+        let (writer, reader) = ring(capacity_frames.max(1), channels);
         let ticks_per_sec = i64::from(format.sample_rate) * SUBFRAMES;
-        clock.update(|_, now| Line::held(base, ticks_per_sec, 0, now, false));
+        let generation = clock.control(|_, now| Line::held(base, ticks_per_sec, 0, now, false));
+        let command = Command {
+            generation,
+            ..Command::default()
+        };
         let shared = Arc::new(Shared {
             clock,
-            feed: TryLock::new(Feed {
-                consumer,
-                channels,
-                sample_rate: format.sample_rate,
-                frames_out: 0,
-                pad_run: 0,
-                playing: false,
-                device_frames: 0,
-                settling: true,
-                settle_periods: 0,
-                last_origin_ns: 0,
-                read_total: 0,
-                swap_seen: NO_SWAP,
-                owed: 0,
-            }),
+            commands: Commands::new(command),
             ending: AtomicBool::new(false),
             underrun_events: AtomicU64::new(0),
             underrun_frames: AtomicU64::new(0),
@@ -445,20 +512,26 @@ impl Feeder {
             latency_ns: AtomicU64::new(0),
             device_xruns: AtomicU64::new(0),
             contended: AtomicU64::new(0),
-            swap: AtomicU64::new(NO_SWAP),
-            fence: AtomicU64::new(NO_FENCE),
             status: AtomicU8::new(OutputStatus::Ok.to_u8()),
         });
-        Feeder {
+        let callback = Callback {
+            shared: Arc::clone(&shared),
+            reader,
+            channels,
+            sample_rate: format.sample_rate,
+            state: State::new(&command),
+        };
+        let feeder = Feeder {
             shared,
-            producer,
+            writer,
             format,
             frame: TimeBase::new(1, i64::from(format.sample_rate)),
             base,
             next_frame: 0,
-            written_total: 0,
             playing: false,
-        }
+            command,
+        };
+        (feeder, callback)
     }
 
     pub(crate) fn shared(&self) -> &Arc<Shared> {
@@ -483,16 +556,16 @@ impl Feeder {
 
     /// Frames buffered ahead of the device.
     pub(crate) fn buffered_frames(&self) -> usize {
-        (self.producer.buffer().capacity() - self.producer.slots()) / self.channels()
+        self.writer.queued()
     }
 
     /// Frames that fit in the ring right now.
     pub(crate) fn space_frames(&self) -> usize {
-        self.producer.slots() / self.channels()
+        self.writer.space()
     }
 
     pub(crate) fn capacity_frames(&self) -> usize {
-        self.producer.buffer().capacity() / self.channels()
+        self.writer.capacity()
     }
 
     /// The timeline time of the next frame the output expects.
@@ -500,27 +573,34 @@ impl Feeder {
         self.base + Time::from_ticks(self.next_frame, self.frame)
     }
 
+    fn check_frames(&self, samples: &[f32]) -> Result<usize, AudioError> {
+        let channels = self.channels();
+        if samples.len().is_multiple_of(channels) {
+            Ok(samples.len() / channels)
+        } else {
+            Err(AudioError::PartialFrame {
+                len: samples.len(),
+                channels: self.format.channels,
+            })
+        }
+    }
+
     /// Writes `samples` (interleaved, starting at timeline time `start`) and returns how many
     /// of its frames were consumed: written, or skipped because they overlap audio already
     /// buffered. A gap before `start` is filled with silence first. Stops early when the ring
     /// is full; push the rest later from `start + consumed`.
     pub(crate) fn push(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError> {
-        let channels = self.channels();
-        if !samples.len().is_multiple_of(channels) {
-            return Err(AudioError::PartialFrame {
-                len: samples.len(),
-                channels: self.format.channels,
-            });
-        }
-        let frames = samples.len() / channels;
+        let frames = self.check_frames(samples)?;
         if frames == 0 {
             return Ok(0);
         }
         let at = self.frame_index(start);
         if at > self.next_frame {
             let gap = (at - self.next_frame) as u64;
-            let fill = gap.min(self.space_frames() as u64) as usize;
-            self.write_silence(fill);
+            let fill = self
+                .writer
+                .write_silence(gap.min(usize::MAX as u64) as usize);
+            self.wrote(fill);
             if (fill as u64) < gap {
                 return Ok(0);
             }
@@ -530,67 +610,51 @@ impl Feeder {
         } else {
             0
         };
-        let n = (frames - skip).min(self.space_frames());
-        if n > 0 {
-            let (written, _) = self
-                .producer
-                .push_partial_slice(&samples[skip * channels..(skip + n) * channels]);
-            debug_assert_eq!(written.len(), n * channels);
-            self.next_frame += n as i64;
-            self.written_total += n as u64;
-            self.shared.ending.store(false, Ordering::Relaxed);
-        }
+        let channels = self.channels();
+        let n = self.writer.write(&samples[skip * channels..]);
+        self.wrote(n);
         Ok(skip + n)
     }
 
-    fn write_silence(&mut self, frames: usize) {
-        if frames == 0 {
-            return;
-        }
-        if let Ok(chunk) = self.producer.write_chunk(frames * self.channels()) {
-            chunk.commit_all();
+    fn wrote(&mut self, frames: usize) {
+        if frames > 0 {
             self.next_frame += frames as i64;
-            self.written_total += frames as u64;
             self.shared.ending.store(false, Ordering::Relaxed);
         }
     }
 
+    fn publish(&self) {
+        self.shared.commands.publish(self.command);
+    }
+
     /// Drops all buffered audio and restarts the clock at `time`. While playing, the clock
-    /// holds at `time` until the first new frame is heard.
+    /// holds at `time` until the first new frame is heard. Never waits for the callback: the
+    /// frames it hasn't claimed are taken back at once, and the clock is held in a new
+    /// generation, so a period that raced this can't move it.
     pub(crate) fn flush_to(&mut self, time: Time) {
-        let shared = Arc::clone(&self.shared);
-        let mut feed = shared.feed.lock();
-        let stale = feed.consumer.slots();
-        if let Ok(chunk) = feed.consumer.read_chunk(stale) {
-            chunk.commit_all();
-            feed.read_total += (stale / usize::from(self.format.channels)) as u64;
-        }
-        // A replacement not applied yet referred to the old base; it is gone with it. This
-        // thread wrote every replacement, so the marker read here is the latest, and its
-        // fence no longer holds the callback back.
-        feed.swap_seen = shared.swap.load(Ordering::Acquire);
-        feed.owed = 0;
-        feed.frames_out = 0;
-        feed.pad_run = 0;
-        shared.ending.store(false, Ordering::Relaxed);
-        let ticks_per_sec = i64::from(self.format.sample_rate) * SUBFRAMES;
-        let playing = feed.playing;
-        shared
-            .clock
-            .update(|_, now| Line::held(time, ticks_per_sec, 0, now, playing));
-        drop(feed);
+        self.writer.retract();
         self.base = time;
         self.next_frame = 0;
+        self.shared.ending.store(false, Ordering::Relaxed);
+        let ticks_per_sec = i64::from(self.format.sample_rate) * SUBFRAMES;
+        let playing = self.playing;
+        self.command.generation = self
+            .shared
+            .clock
+            .control(|_, now| Line::held(time, ticks_per_sec, 0, now, playing));
+        self.command.flushes += 1;
+        self.command.flush_swaps = self.command.swaps;
+        self.publish();
     }
 
     /// Replaces the audio queued ahead of the device with `samples` (interleaved, first frame
-    /// at timeline time `start`), without touching the clock or taking the callback's lock:
+    /// at timeline time `start`), without touching the clock or waiting for the callback:
     /// frames the device already has play out, and its next period continues with the new
     /// audio at the same timeline time.
     ///
-    /// The new audio goes into the ring after the old, then one atomic marker says where it
-    /// starts; the callback drops the old audio, and the new audio for frames it has already
-    /// played, when it next runs. Until then it plays only old audio (a fence set before the
+    /// The new audio goes into the ring after the old, then a marker says where it starts;
+    /// the callback drops the old audio, and the new audio for frames it has already played,
+    /// when it next runs. Until then it plays only old audio (a fence published before the
     /// new samples keeps it out of them), so nothing plays twice even if the old audio runs
     /// out meanwhile. `start` must be at or before the device's read position (the clock's
     /// time is). Returns how many frames of `samples` were taken: fewer when the ring is full,
@@ -609,60 +673,55 @@ impl Feeder {
     }
 
     /// The first half of [`Feeder::replace_queued`]: the fence, then the new samples. Returns
-    /// the marker to publish and the frames taken, or `None` if nothing fit.
+    /// the marker to publish (ring position and first frame) and the frames taken, or `None`
+    /// if nothing fit.
     fn stage_replacement(
         &mut self,
         start: Time,
         samples: &[f32],
-    ) -> Result<Option<(u64, usize)>, AudioError> {
-        let channels = self.channels();
-        if !samples.len().is_multiple_of(channels) {
-            return Err(AudioError::PartialFrame {
-                len: samples.len(),
-                channels: self.format.channels,
-            });
-        }
-        let n = (samples.len() / channels).min(self.space_frames());
+    ) -> Result<Option<(Marker, usize)>, AudioError> {
+        let frames = self.check_frames(samples)?;
+        let n = frames.min(self.writer.space());
         if n == 0 {
             return Ok(None);
         }
         let at = self.frame_index(start);
-        let ring = self.written_total;
+        let pos = self.writer.tail();
         // Before the samples: a callback that can see them can see this too.
-        self.shared.fence.store(ring, Ordering::Release);
-        let (written, _) = self.producer.push_partial_slice(&samples[..n * channels]);
-        debug_assert_eq!(written.len(), n * channels);
-        self.written_total += n as u64;
+        self.command.staged = self.command.swaps + 1;
+        self.command.fence = pos;
+        self.publish();
+        let written = self.writer.write(&samples[..n * self.channels()]);
+        debug_assert_eq!(written, n);
         self.next_frame = at + n as i64;
         self.shared.ending.store(false, Ordering::Relaxed);
-        Ok(Some((((ring as u32 as u64) << 32) | (at as u32 as u64), n)))
+        Ok(Some((Marker { pos, frame: at }, n)))
     }
 
     /// The second half: only now may the callback drop the old audio, the new being there.
-    fn publish_replacement(&self, marker: u64) {
-        self.shared.swap.store(marker, Ordering::Release);
+    fn publish_replacement(&mut self, marker: Marker) {
+        self.command.swaps = self.command.staged;
+        self.command.swap_pos = marker.pos;
+        self.command.swap_frame = marker.frame;
+        self.publish();
     }
 
     /// Lets the callback consume audio (or not) and starts or freezes the clock. The device
-    /// stream itself is started and paused by the caller.
+    /// stream itself is started and paused by the caller. Never waits for the callback.
     pub(crate) fn set_playing(&mut self, playing: bool) {
         if playing == self.playing {
             return;
         }
-        let shared = Arc::clone(&self.shared);
-        let mut feed = shared.feed.lock();
-        feed.playing = playing;
-        feed.pad_run = 0;
-        if playing {
-            feed.device_frames = 0;
-            feed.settling = true;
-            feed.settle_periods = 0;
-        }
         // Hold where we are. When playing, the next period moves the clock on from here.
-        shared
+        self.command.generation = self
+            .shared
             .clock
-            .update(|cur, now| cur.hold(cur.position_at(now), now, playing));
-        drop(feed);
+            .control(|cur, now| cur.hold(cur.position_at(now), now, playing));
+        self.command.playing = playing;
+        if playing {
+            self.command.plays += 1;
+        }
+        self.publish();
         self.playing = playing;
     }
 
@@ -673,646 +732,4 @@ impl Feeder {
 }
 
 #[cfg(test)]
-mod tests {
-    use fc_core::Rational;
-
-    use super::*;
-    use crate::clock::Line;
-
-    const MS: u64 = 1_000_000;
-    const RATE: u32 = 48_000;
-    const FORMAT: AudioFormat = AudioFormat {
-        sample_rate: RATE,
-        channels: 2,
-    };
-    /// 10 ms periods.
-    const PERIOD: usize = 480;
-
-    fn ms(n: i64) -> Time {
-        Time::from_seconds(Rational::new(n, 1000))
-    }
-
-    fn us(n: i64) -> Time {
-        Time::from_seconds(Rational::new(n, 1_000_000))
-    }
-
-    fn frames(n: i64) -> Time {
-        Time::from_ticks(n, TimeBase::new(1, i64::from(RATE)))
-    }
-
-    /// A feeder plus a fake device driven on a manual clock.
-    struct Rig {
-        clock: Arc<ClockCore>,
-        feeder: Feeder,
-        last: Time,
-    }
-
-    impl Rig {
-        fn new(capacity_frames: usize) -> Rig {
-            let clock = Arc::new(ClockCore::manual(Time::ZERO, 1));
-            let feeder = Feeder::new(FORMAT, capacity_frames, clock.clone(), Time::ZERO);
-            Rig {
-                clock,
-                feeder,
-                last: Time::ZERO,
-            }
-        }
-
-        fn at(&self, ns: u64) {
-            self.clock.set_manual_ns(ns);
-        }
-
-        /// One device period of `n` frames at `ns`, heard `latency_ns` later.
-        fn period(&self, ns: u64, n: usize, latency_ns: u64) -> Vec<f32> {
-            self.at(ns);
-            let mut out = vec![f32::NAN; n * 2];
-            self.feeder.shared.render(&mut out, latency_ns);
-            out
-        }
-
-        /// The clock at `ns`, checked never to step back from the previous reading.
-        fn now(&mut self, ns: u64) -> Time {
-            self.at(ns);
-            let t = self.clock.now();
-            assert!(
-                t >= self.last,
-                "clock stepped back: {:?} -> {t:?}",
-                self.last
-            );
-            self.last = t;
-            t
-        }
-
-        /// Pushes `n` frames of `value` at `start`.
-        fn push(&mut self, start: Time, n: usize, value: f32) -> usize {
-            self.feeder.push(start, &vec![value; n * 2]).unwrap()
-        }
-    }
-
-    #[test]
-    fn clock_follows_heard_samples() {
-        let mut rig = Rig::new(RATE as usize);
-        assert_eq!(rig.push(Time::ZERO, 24_000, 0.25), 24_000);
-        assert_eq!(rig.feeder.next_time(), ms(500));
-        rig.feeder.set_playing(true);
-        let latency = 25 * MS;
-        for p in 0..40u64 {
-            let t = p * 10 * MS;
-            let out = rig.period(t, PERIOD, latency);
-            assert!(out.iter().all(|&s| s == 0.25));
-            for offset in [0, 3 * MS, 7 * MS, 9_999_999] {
-                let now = t + offset;
-                let expected = ms(now as i64 / MS as i64 - 25).max(Time::ZERO);
-                let got = rig.now(now);
-                // Exact to the tick at whole milliseconds; within a tick otherwise.
-                assert!(
-                    (got - expected).abs_le(us(1)) || !now.is_multiple_of(MS),
-                    "at {now} ns: {got:?}, expected {expected:?}"
-                );
-            }
-        }
-        assert_eq!(rig.feeder.shared.underruns(), (0, 0));
-        assert_eq!(rig.feeder.buffered_frames(), 24_000 - 40 * PERIOD);
-    }
-
-    #[test]
-    fn underrun_holds_the_clock_until_audio_returns() {
-        let mut rig = Rig::new(RATE as usize);
-        rig.push(Time::ZERO, 1200, 0.5); // 25 ms
-        rig.feeder.set_playing(true);
-        let latency = 20 * MS;
-        rig.period(0, PERIOD, latency);
-        rig.period(10 * MS, PERIOD, latency);
-        let out = rig.period(20 * MS, PERIOD, latency);
-        assert!(out[..480].iter().all(|&s| s == 0.5));
-        assert!(out[480..].iter().all(|&s| s == 0.0));
-        assert_eq!(rig.feeder.shared.underruns(), (1, 240));
-        rig.period(30 * MS, PERIOD, latency);
-        assert_eq!(rig.feeder.shared.underruns(), (2, 720));
-        // The last real frame is heard at 20 + 20 + 5 ms; the clock holds there.
-        assert_eq!(rig.now(44 * MS), ms(24));
-        assert_eq!(rig.now(45 * MS), ms(25));
-        assert_eq!(rig.now(200 * MS), ms(25));
-        assert!(rig.feeder.shared.clock.is_running());
-
-        // Audio returns at 50 ms and is heard 20 ms later; the clock moves on from 25 ms.
-        assert_eq!(rig.push(ms(25), PERIOD, 0.5), PERIOD);
-        rig.period(50 * MS, PERIOD, latency);
-        assert_eq!(rig.now(60 * MS), ms(25));
-        assert_eq!(rig.now(70 * MS), ms(25));
-        assert_eq!(rig.now(75 * MS), ms(30));
-    }
-
-    #[test]
-    fn pause_freezes_and_play_resumes_without_a_jump() {
-        let mut rig = Rig::new(RATE as usize);
-        rig.push(Time::ZERO, 24_000, 0.1);
-        rig.feeder.set_playing(true);
-        for p in 0..=10u64 {
-            rig.period(p * 10 * MS, PERIOD, 30 * MS);
-        }
-        rig.at(105 * MS);
-        rig.feeder.set_playing(false);
-        let held = rig.now(105 * MS);
-        assert_eq!(held, ms(75));
-        assert!(!rig.feeder.shared.clock.is_running());
-        // A late period after pause outputs silence and consumes nothing.
-        let buffered = rig.feeder.buffered_frames();
-        let out = rig.period(110 * MS, PERIOD, 30 * MS);
-        assert!(out.iter().all(|&s| s == 0.0));
-        assert_eq!(rig.feeder.buffered_frames(), buffered);
-        assert_eq!(rig.now(500 * MS), held);
-        assert_eq!(rig.feeder.shared.underruns(), (0, 0));
-
-        // The device kept the 35 ms it had queued (75..110 ms) across the pause, so the first
-        // period after play is heard 35 ms later, in line with the held position.
-        rig.at(600 * MS);
-        rig.feeder.set_playing(true);
-        assert_eq!(rig.now(600 * MS), held);
-        rig.period(600 * MS, PERIOD, 35 * MS);
-        // One period to confirm the device's timing; the clock keeps holding meanwhile.
-        assert_eq!(rig.now(605 * MS), held);
-        rig.period(610 * MS, PERIOD, 35 * MS);
-        assert_eq!(rig.now(611 * MS), ms(86));
-        assert_eq!(rig.now(620 * MS), ms(95));
-    }
-
-    #[test]
-    fn waits_for_the_device_to_really_start() {
-        // Timestamps recorded from WASAPI on the development laptop: the device position
-        // stays at zero for two periods, so the first reports claim the first frame is heard
-        // immediately, then 10 ms in; from the third period on, 20.09 ms in.
-        let mut rig = Rig::new(RATE as usize);
-        rig.push(Time::ZERO, 24_000, 0.1);
-        rig.at(0);
-        rig.feeder.set_playing(true);
-        let truth = |ns: u64| {
-            Time::from_seconds(Rational::new(
-                (ns as i64 - 20_090_000).max(0),
-                1_000_000_000,
-            ))
-        };
-        let periods = [
-            (1_009_000, 1056, 0),
-            (10_258_000, 480, 22_000_000),
-            (19_972_000, 480, 32_000_000),
-            (29_902_000, 480, 32_188_000),
-            (40_113_000, 480, 31_979_000),
-            (50_007_000, 480, 32_083_000),
-        ];
-        let mut first_move = None;
-        for (callback_ns, frames, latency_ns) in periods {
-            rig.period(callback_ns, frames, latency_ns);
-            for now in (callback_ns..callback_ns + 9 * MS).step_by(500_000) {
-                let got = rig.now(now);
-                // Never ahead of what is really heard (beyond the reports' own jitter).
-                assert!(
-                    got <= truth(now) + us(150),
-                    "at {now}: {got:?} > {:?}",
-                    truth(now)
-                );
-                if got > Time::ZERO && first_move.is_none() {
-                    first_move = Some(now);
-                }
-            }
-        }
-        // It starts at the fourth period, about one period after the audio did.
-        assert_eq!(first_move, Some(29_902_000));
-        assert!((rig.now(60 * MS) - truth(60 * MS)).abs_le(us(150)));
-    }
-
-    #[test]
-    fn flush_while_playing_restarts_at_the_new_time() {
-        let mut rig = Rig::new(RATE as usize);
-        rig.push(Time::ZERO, 24_000, 0.1);
-        rig.feeder.set_playing(true);
-        for p in 0..5u64 {
-            rig.period(p * 10 * MS, PERIOD, 20 * MS);
-        }
-        rig.at(55 * MS);
-        let target = Time::from_secs_int(10);
-        rig.feeder.flush_to(target);
-        rig.last = Time::ZERO; // a seek may go anywhere
-        assert_eq!(rig.feeder.buffered_frames(), 0);
-        assert_eq!(rig.now(55 * MS), target);
-        assert_eq!(rig.feeder.next_time(), target);
-
-        assert_eq!(rig.push(target, 4800, 0.5), 4800);
-        let out = rig.period(60 * MS, PERIOD, 20 * MS);
-        assert!(out.iter().all(|&s| s == 0.5));
-        // Old audio still in the device plays until 80 ms; the clock holds at the target.
-        assert_eq!(rig.now(70 * MS), target);
-        assert_eq!(rig.now(80 * MS), target);
-        assert_eq!(rig.now(85 * MS), target + ms(5));
-    }
-
-    #[test]
-    fn replacing_queued_audio_keeps_the_clock_running() {
-        let mut rig = Rig::new(RATE as usize);
-        rig.push(Time::ZERO, 24_000, 0.1);
-        rig.feeder.set_playing(true);
-        // Six 10 ms periods heard 20 ms later: the device has read up to 60 ms.
-        for p in 0..6u64 {
-            rig.period(p * 10 * MS, PERIOD, 20 * MS);
-        }
-        assert_eq!(rig.now(55 * MS), ms(35));
-        // New audio from 30 ms (where the speaker was a moment ago), each sample holding its
-        // timeline frame number, so the test can see exactly where playback continues.
-        let first = 30 * RATE as usize / 1000;
-        let samples: Vec<f32> = (first..first + 9600)
-            .flat_map(|f| [f as f32, f as f32])
-            .collect();
-        assert_eq!(rig.feeder.replace_queued(ms(30), &samples).unwrap(), 9600);
-        assert_eq!(rig.feeder.next_time(), ms(230));
-        // Until the callback runs, the new audio waits behind the old (500 - 60 ms of it).
-        assert_eq!(rig.feeder.buffered_frames(), 24_000 - 2880 + 9600);
-        // The clock never held: it runs straight on through the swap.
-        assert_eq!(rig.now(56 * MS), ms(36));
-        let out = rig.period(60 * MS, PERIOD, 20 * MS);
-        assert_eq!(
-            out[0], 2880.0,
-            "continues at the frame after the device's last"
-        );
-        assert!(
-            out.chunks(2)
-                .enumerate()
-                .all(|(i, s)| s[0] == (2880 + i) as f32)
-        );
-        // The old audio and the new audio's first 30 ms (already played) are gone.
-        assert_eq!(rig.feeder.buffered_frames(), 9600 - 1440 - PERIOD);
-        assert_eq!(rig.now(65 * MS), ms(45));
-        assert_eq!(rig.now(75 * MS), ms(55));
-        rig.period(70 * MS, PERIOD, 20 * MS);
-        assert_eq!(rig.now(85 * MS), ms(65));
-        assert_eq!(rig.feeder.shared.underruns(), (0, 0));
-        assert_eq!(rig.feeder.shared.contended(), 0);
-        assert!(rig.feeder.replace_queued(ms(0), &[0.0; 3]).is_err());
-    }
-
-    #[test]
-    fn a_replacement_that_does_not_fit_continues_with_push() {
-        // A 300 ms ring, nearly full of old audio when the new arrives.
-        let mut rig = Rig::new(14_400);
-        rig.push(Time::ZERO, 14_400, 0.1);
-        rig.feeder.set_playing(true);
-        rig.period(0, PERIOD, 20 * MS);
-        rig.period(10 * MS, PERIOD, 20 * MS);
-        // 960 frames free: the first 960 of 4800 new frames go in.
-        let new: Vec<f32> = (0..4800).flat_map(|f| [f as f32, f as f32]).collect();
-        assert_eq!(rig.feeder.replace_queued(Time::ZERO, &new).unwrap(), 960);
-        assert_eq!(rig.feeder.next_time(), frames(960));
-        // The callback drops the old audio and the 960 new frames it had already played: none
-        // left, so the period pads, and the rest follows with an ordinary push.
-        let out = rig.period(20 * MS, PERIOD, 20 * MS);
-        assert!(out.iter().all(|&s| s == 0.0));
-        assert_eq!(rig.feeder.push(frames(960), &new[960 * 2..]).unwrap(), 3840);
-        let out = rig.period(30 * MS, PERIOD, 20 * MS);
-        assert_eq!(out[0], 960.0, "no frame repeated or lost");
-        // A flush forgets a replacement the callback hasn't applied.
-        rig.feeder.replace_queued(frames(1000), &new[..20]).unwrap();
-        rig.feeder.flush_to(Time::from_secs_int(5));
-        rig.last = Time::ZERO;
-        assert_eq!(rig.push(Time::from_secs_int(5), 480, 0.5), 480);
-        let out = rig.period(40 * MS, PERIOD, 20 * MS);
-        assert!(out.iter().all(|&s| s == 0.5));
-    }
-
-    /// Interleaved stereo samples for frames `first..first + n`, each holding its frame number.
-    fn numbered(first: usize, n: usize) -> Vec<f32> {
-        (first..first + n)
-            .flat_map(|f| [f as f32, f as f32])
-            .collect()
-    }
-
-    #[test]
-    fn a_replacement_shorter_than_what_the_device_played_stays_in_step() {
-        // A 100 ms ring. The device has read 1440 frames; the ring is topped up again, so only
-        // 440 frames of the new audio fit, fewer than the 1440 the device already played.
-        let mut rig = Rig::new(4800);
-        rig.push(Time::ZERO, 4800, 0.1);
-        rig.feeder.set_playing(true);
-        for p in 0..3u64 {
-            rig.period(p * 10 * MS, PERIOD, 20 * MS);
-        }
-        rig.push(frames(4800), 1000, 0.1);
-        let new = numbered(0, 4800);
-        assert_eq!(rig.feeder.replace_queued(Time::ZERO, &new).unwrap(), 440);
-        // Old audio and all 440 new frames dropped; 1000 more are owed, so the period pads.
-        let out = rig.period(30 * MS, PERIOD, 20 * MS);
-        assert!(out.iter().all(|&s| s == 0.0));
-        assert_eq!(rig.feeder.push(frames(440), &new[440 * 2..]).unwrap(), 4360);
-        // The owed frames go as they arrive: playback continues right after the device's last.
-        let out = rig.period(40 * MS, PERIOD, 20 * MS);
-        assert_eq!(out[0], 1440.0, "in step with the frames played");
-        assert!(
-            out.chunks(2)
-                .enumerate()
-                .all(|(i, s)| s == [(1440 + i) as f32; 2])
-        );
-        assert_eq!(rig.feeder.buffered_frames(), 4360 - 1000 - PERIOD);
-        assert_eq!(rig.feeder.shared.underruns(), (1, PERIOD as u64));
-        rig.now(45 * MS);
-        rig.now(75 * MS);
-    }
-
-    #[test]
-    fn the_callback_never_plays_a_replacement_before_its_marker() {
-        let mut rig = Rig::new(RATE as usize);
-        rig.push(Time::ZERO, 960, 0.25);
-        rig.feeder.set_playing(true);
-        rig.period(0, PERIOD, 20 * MS);
-        // The new audio is in the ring, its marker not published yet.
-        let (marker, taken) = rig
-            .feeder
-            .stage_replacement(frames(240), &numbered(240, 2000))
-            .unwrap()
-            .unwrap();
-        assert_eq!(taken, 2000);
-        let out = rig.period(10 * MS, PERIOD, 20 * MS);
-        assert!(out.iter().all(|&s| s == 0.25), "the old audio plays out");
-        // Out of old audio: silence, not the new audio from frame 240 (a repeat).
-        let out = rig.period(20 * MS, PERIOD, 20 * MS);
-        assert!(out.iter().all(|&s| s == 0.0), "{:?}", &out[..4]);
-        rig.feeder.publish_replacement(marker);
-        let out = rig.period(30 * MS, PERIOD, 20 * MS);
-        assert_eq!(out[0], 960.0, "the frame after the device's last");
-    }
-
-    #[test]
-    fn replacements_racing_the_callback_keep_every_frame_in_order() {
-        // Real threads: a fake device renders periods of random length as fast as it can
-        // while this thread replaces the queued audio again and again from just behind the
-        // device's position and tops the ring up. Every sample holds its frame number (plus
-        // one; zero is padding), so the device checks that each frame it plays is exactly the
-        // one after the last, across every seam, whatever the interleaving.
-        const RING: usize = 4096;
-        const WRAP: u64 = 1 << 22; // frame numbers stay exact in f32
-        let value = |f: u64| ((f % WRAP) + 1) as f32;
-        let clock = Arc::new(ClockCore::new(Time::ZERO, 1));
-        let mut feeder = Feeder::new(FORMAT, RING, clock, Time::ZERO);
-        feeder.set_playing(true);
-        let shared = feeder.shared().clone();
-        let played = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let device = {
-            let (played, stop) = (played.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-                let mut out = vec![0.0f32; 2 * 512];
-                let (mut next, mut padded) = (0u64, 0u64);
-                while !stop.load(Ordering::Acquire) {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    let out = &mut out[..2 * (32 + (seed % 480) as usize)];
-                    shared.render(out, MS);
-                    for f in out.as_chunks::<2>().0 {
-                        if f[0] == 0.0 {
-                            padded += 1;
-                            continue;
-                        }
-                        assert_eq!(*f, [value(next); 2], "after frame {next}");
-                        next += 1;
-                    }
-                    played.store(next, Ordering::Release);
-                }
-                (next, padded)
-            })
-        };
-        let fill = |buf: &mut Vec<f32>, first: u64, n: u64| {
-            buf.clear();
-            buf.extend((first..first + n).flat_map(|f| [value(f); 2]));
-        };
-        let (mut next, mut replaced, mut seed) = (0u64, 0u32, 0x2545_f491_4f6c_dd1du64);
-        let mut buf = Vec::new();
-        let started = std::time::Instant::now();
-        while replaced < 3000 && started.elapsed() < std::time::Duration::from_secs(10) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            if seed % 3 != 0 {
-                fill(&mut buf, next, feeder.space_frames() as u64);
-                next += feeder.push(frames(next as i64), &buf).unwrap() as u64;
-            }
-            // From up to 30 ms behind what the device has played (the clock lags the device),
-            // a replacement of up to two rings: often more than fits.
-            let at = played.load(Ordering::Acquire).saturating_sub(seed % 1440);
-            fill(&mut buf, at, 1 + (seed >> 16) % (2 * RING as u64));
-            let taken = feeder.replace_queued(frames(at as i64), &buf).unwrap() as u64;
-            if taken > 0 {
-                next = at + taken;
-                replaced += 1;
-            }
-            std::thread::yield_now();
-        }
-        stop.store(true, Ordering::Release);
-        let (played, padded) = device.join().unwrap();
-        assert!(replaced >= 100, "only {replaced} replacements");
-        assert!(
-            played > 20 * RING as u64,
-            "played {played} frames, {padded} padded"
-        );
-    }
-
-    #[test]
-    fn flush_while_paused_moves_the_held_clock() {
-        let mut rig = Rig::new(RATE as usize);
-        rig.at(5 * MS);
-        rig.feeder.flush_to(Time::from_secs_int(3));
-        assert_eq!(rig.now(5 * MS), Time::from_secs_int(3));
-        assert_eq!(rig.now(500 * MS), Time::from_secs_int(3));
-        assert!(!rig.feeder.shared.clock.is_running());
-    }
-
-    #[test]
-    fn gaps_are_silent_and_overlaps_are_skipped() {
-        let mut rig = Rig::new(RATE as usize);
-        assert_eq!(rig.push(Time::ZERO, 100, 0.1), 100);
-        assert_eq!(rig.push(frames(150), 100, 0.2), 100);
-        // Starts 10 frames before the buffered end: those 10 are skipped.
-        assert_eq!(rig.push(frames(240), 20, 0.3), 20);
-        // Entirely before the buffered end: all consumed, nothing written.
-        assert_eq!(rig.push(frames(0), 50, 0.9), 50);
-        assert_eq!(rig.feeder.buffered_frames(), 260);
-
-        rig.feeder.set_playing(true);
-        let out = rig.period(0, 260, MS);
-        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
-        assert!(left[..100].iter().all(|&s| s == 0.1));
-        assert!(left[100..150].iter().all(|&s| s == 0.0));
-        assert!(left[150..250].iter().all(|&s| s == 0.2));
-        assert!(left[250..].iter().all(|&s| s == 0.3));
-    }
-
-    #[test]
-    fn push_stops_when_full_and_resumes_after_a_gap_fill() {
-        let mut rig = Rig::new(1000);
-        assert_eq!(rig.push(Time::ZERO, 1500, 0.1), 1000);
-        assert_eq!(rig.feeder.space_frames(), 0);
-        assert_eq!(rig.push(frames(1000), 10, 0.1), 0);
-        rig.feeder.set_playing(true);
-        rig.period(0, 400, MS);
-        assert_eq!(rig.push(frames(1000), 500, 0.1), 400);
-        // A gap bigger than the free space fills what it can and consumes nothing yet.
-        rig.period(10 * MS, 300, MS);
-        assert_eq!(rig.push(frames(2000), 10, 0.1), 0);
-        assert_eq!(rig.feeder.next_time(), frames(1700));
-        assert_eq!(
-            rig.feeder
-                .push(Time::ZERO, &[0.0; 3])
-                .unwrap_err()
-                .to_string(),
-            "3 samples is not a whole number of 2-channel frames"
-        );
-    }
-
-    #[test]
-    fn converts_to_integer_device_formats() {
-        let rig = Rig::new(1000);
-        let mut feeder = rig.feeder;
-        feeder.push(Time::ZERO, &[0.5, -0.5, 1.0, -1.0]).unwrap();
-        feeder.set_playing(true);
-        let mut out = [7i16; 6];
-        feeder.shared.render(&mut out, MS);
-        assert_eq!(out, [16384, -16384, i16::MAX, i16::MIN, 0, 0]);
-        let mut out = [7u16; 2];
-        feeder.shared.render(&mut out, MS);
-        assert_eq!(out, [32768, 32768]);
-    }
-
-    #[test]
-    fn finish_runs_dry_without_underruns() {
-        let mut rig = Rig::new(1000);
-        rig.push(Time::ZERO, 100, 0.1);
-        rig.feeder.finish();
-        rig.feeder.set_playing(true);
-        rig.period(0, PERIOD, MS);
-        rig.period(10 * MS, PERIOD, MS);
-        assert_eq!(rig.feeder.shared.underruns(), (0, 0));
-        // Pushing again re-arms underrun counting.
-        rig.push(frames(100), 100, 0.1);
-        rig.period(20 * MS, PERIOD, MS);
-        assert_eq!(rig.feeder.shared.underruns(), (1, 380));
-    }
-
-    #[test]
-    fn jittery_callbacks_keep_the_clock_close_and_monotonic() {
-        let mut rig = Rig::new(RATE as usize * 2);
-        rig.push(Time::ZERO, 90_000, 0.0);
-        rig.feeder.set_playing(true);
-        // A cheap deterministic generator: no extra test dependencies.
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut rand = move |range: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % range
-        };
-        let device_latency = 30 * MS;
-        let mut worst = Time::ZERO;
-        for p in 0..180u64 {
-            // The device asks for frame p * 480, heard at exactly 10p ms + latency. The
-            // callback runs up to 3 ms late, and its latency report is off by up to ±20 µs.
-            let heard_ns = p * 10 * MS + device_latency;
-            let callback_ns = p * 10 * MS + rand(3 * MS);
-            let noise = rand(40_000) as i64 - 20_000;
-            let latency = (heard_ns as i64 - callback_ns as i64 + noise) as u64;
-            rig.period(callback_ns, PERIOD, latency);
-            // Readings before the next period, in time order.
-            let mut offsets = [0; 4].map(|_: u64| rand(10 * MS - 3 * MS));
-            offsets.sort_unstable();
-            for offset in offsets {
-                let now = callback_ns + offset;
-                let got = rig.now(now);
-                let truth = Time::from_seconds(Rational::new(
-                    (now as i64 - device_latency as i64).max(0),
-                    1_000_000_000,
-                ));
-                worst = worst.max((got - truth).abs());
-            }
-        }
-        assert!(worst <= us(45), "worst error {worst:?}");
-    }
-
-    #[test]
-    fn concurrent_reader_never_sees_the_clock_step_back() {
-        // Real time, real threads: a fake device thread renders 1 ms periods while a reader
-        // hammers the clock. The device plays at the sample rate whatever the thread's timer
-        // resolution (sleeps can last 15.6 ms on Windows): each wakeup renders every period
-        // due in the next 30 ms, with the latency until it is heard, like a real device queue.
-        let clock = Arc::new(ClockCore::new(Time::ZERO, 1));
-        let mut feeder = Feeder::new(FORMAT, RATE as usize, clock.clone(), Time::ZERO);
-        feeder.push(Time::ZERO, &vec![0.0; 48_000 * 2]).unwrap();
-        feeder.set_playing(true);
-        let shared = feeder.shared().clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let device = {
-            let stop = stop.clone();
-            let clock = clock.clone();
-            std::thread::spawn(move || {
-                const QUEUE_NS: u64 = 30 * MS;
-                let mut out = vec![0.0f32; 96];
-                let start = clock.now_ns();
-                let mut rendered = 0u64;
-                while !stop.load(Ordering::Relaxed) {
-                    let now = clock.now_ns();
-                    loop {
-                        let heard = start + QUEUE_NS + rendered * 1_000_000_000 / u64::from(RATE);
-                        if heard > now + QUEUE_NS {
-                            break;
-                        }
-                        shared.render(&mut out, heard.saturating_sub(now));
-                        rendered += (out.len() / 2) as u64;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            })
-        };
-        let mut last = Time::ZERO;
-        let start = std::time::Instant::now();
-        let mut reads = 0u64;
-        // At least 150 ms, and on a loaded machine until the clock has clearly moved.
-        while start.elapsed() < std::time::Duration::from_millis(150)
-            || (last <= ms(50) && start.elapsed() < std::time::Duration::from_secs(3))
-        {
-            let t = clock.now();
-            assert!(t >= last, "{last:?} -> {t:?}");
-            last = t;
-            reads += 1;
-        }
-        stop.store(true, Ordering::Relaxed);
-        device.join().unwrap();
-        assert!(
-            last > ms(50),
-            "clock barely moved: {last:?} after {reads} reads"
-        );
-    }
-
-    #[test]
-    fn line_lo_is_the_previous_position() {
-        // After an underrun the new anchor lies in the future; readers hold at the last
-        // real frame instead of extrapolating back.
-        let line = Line {
-            anchor_ns: 100 * MS,
-            anchor_pos: 4800 * SUBFRAMES,
-            lo: 4800 * SUBFRAMES,
-            hi: 5280 * SUBFRAMES,
-            ..Line::held(Time::ZERO, i64::from(RATE) * SUBFRAMES, 0, 0, true)
-        };
-        assert_eq!(line.position_at(90 * MS), 4800 * SUBFRAMES);
-    }
-
-    trait AbsLe {
-        fn abs(self) -> Time;
-        fn abs_le(self, bound: Time) -> bool;
-    }
-
-    impl AbsLe for Time {
-        fn abs(self) -> Time {
-            if self.is_negative() { -self } else { self }
-        }
-        fn abs_le(self, bound: Time) -> bool {
-            AbsLe::abs(self) <= bound
-        }
-    }
-}
+mod tests;

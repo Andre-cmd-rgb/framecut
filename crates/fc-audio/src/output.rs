@@ -10,7 +10,7 @@ use fc_core::{Rational, Time};
 use fc_media::{AudioBlock, AudioFormat};
 
 use crate::clock::{AudioClock, ClockCore, SUBFRAMES};
-use crate::feed::{Feeder, Shared};
+use crate::feed::{Callback, Feeder, Shared};
 use crate::{AudioError, OutputStatus};
 
 /// Called from the audio system's own thread when the stream's status changes. Keep it short
@@ -60,8 +60,9 @@ pub struct Underruns {
     pub frames: u64,
     /// Underruns the device itself reported, below this crate's ring.
     pub device: u64,
-    /// Periods played silent because a control call (flush, play, pause) held the ring's lock
-    /// just then. Not underruns: nothing ran dry.
+    /// Periods played silent because the feeder changed the queue at the very instant the
+    /// callback read it, again on every retry. Nothing is locked, so this stays at zero in
+    /// practice. Not underruns: nothing ran dry.
     pub contended: u64,
 }
 
@@ -188,6 +189,10 @@ impl AudioOutput {
 
     /// Drops all buffered audio and restarts the clock at `time`, for seeks. Push audio from
     /// `time` next. While playing, the clock holds at `time` until that audio is heard.
+    ///
+    /// Never waits for the device: the clock holds at `time` at once, and the queued audio
+    /// the device hasn't taken yet is dropped at once, so after a seek while paused the
+    /// whole queue is free for the new audio.
     pub fn flush_to(&mut self, time: Time) {
         self.device.feeder.flush_to(time);
     }
@@ -309,21 +314,21 @@ impl Device {
         let capacity_frames = (options.max_buffered.as_nanos() * u128::from(format.sample_rate)
             / 1_000_000_000)
             .max(1) as usize;
-        let feeder = Feeder::new(format, capacity_frames, Arc::clone(clock), at);
+        let (feeder, callback) = Feeder::new(format, capacity_frames, Arc::clone(clock), at);
         let shared = Arc::clone(feeder.shared());
         let stream = match sample_format {
-            SampleFormat::F32 => build::<f32>(&device, config, shared, options),
-            SampleFormat::F64 => build::<f64>(&device, config, shared, options),
-            SampleFormat::I8 => build::<i8>(&device, config, shared, options),
-            SampleFormat::I16 => build::<i16>(&device, config, shared, options),
-            SampleFormat::I24 => build::<cpal::I24>(&device, config, shared, options),
-            SampleFormat::I32 => build::<i32>(&device, config, shared, options),
-            SampleFormat::I64 => build::<i64>(&device, config, shared, options),
-            SampleFormat::U8 => build::<u8>(&device, config, shared, options),
-            SampleFormat::U16 => build::<u16>(&device, config, shared, options),
-            SampleFormat::U24 => build::<cpal::U24>(&device, config, shared, options),
-            SampleFormat::U32 => build::<u32>(&device, config, shared, options),
-            SampleFormat::U64 => build::<u64>(&device, config, shared, options),
+            SampleFormat::F32 => build::<f32>(&device, config, callback, shared, options),
+            SampleFormat::F64 => build::<f64>(&device, config, callback, shared, options),
+            SampleFormat::I8 => build::<i8>(&device, config, callback, shared, options),
+            SampleFormat::I16 => build::<i16>(&device, config, callback, shared, options),
+            SampleFormat::I24 => build::<cpal::I24>(&device, config, callback, shared, options),
+            SampleFormat::I32 => build::<i32>(&device, config, callback, shared, options),
+            SampleFormat::I64 => build::<i64>(&device, config, callback, shared, options),
+            SampleFormat::U8 => build::<u8>(&device, config, callback, shared, options),
+            SampleFormat::U16 => build::<u16>(&device, config, callback, shared, options),
+            SampleFormat::U24 => build::<cpal::U24>(&device, config, callback, shared, options),
+            SampleFormat::U32 => build::<u32>(&device, config, callback, shared, options),
+            SampleFormat::U64 => build::<u64>(&device, config, callback, shared, options),
             other => Err(AudioError::UnsupportedSampleFormat(other.to_string())),
         }?;
         Ok(Device {
@@ -360,13 +365,13 @@ fn choose_config(device: &cpal::Device) -> Result<(cpal::StreamConfig, SampleFor
 fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
+    mut callback: Callback,
     shared: Arc<Shared>,
     options: &OutputOptions,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let data_shared = Arc::clone(&shared);
     let on_status = options.on_status.clone();
     let stream = device
         .build_output_stream::<T, _, _>(
@@ -375,7 +380,7 @@ where
                 let ts = info.timestamp();
                 let latency = ts.playback.duration_since(ts.callback);
                 let latency_ns = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
-                data_shared.render(data, latency_ns);
+                callback.render(data, latency_ns);
             },
             move |err: cpal::Error| {
                 let status = match err.kind() {

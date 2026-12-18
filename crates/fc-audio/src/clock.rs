@@ -15,6 +15,11 @@
 //! `hold_pad`, so the position is `max(line, min(line + hold_pad, hold_pos))`: the old line
 //! up to the hold, the hold, then the new line. Once the new line passes `hold_pos` this is
 //! just the line, so the pair can stay published until the next underrun replaces it.
+//!
+//! Every control write (play, pause, seek, a new stream) starts a new *generation*. The audio
+//! callback tags its writes with the generation it last saw and the core drops them when
+//! that is no longer current, so a period that raced a seek or a pause can never move the
+//! clock back to old audio. Control writes never wait for the callback.
 
 use std::fmt;
 use std::sync::Arc;
@@ -146,6 +151,8 @@ pub(crate) struct ClockCore {
     source: TimeSource,
     /// Writer lock. Control threads wait for it; the audio callback only tries it.
     writer: AtomicBool,
+    /// The current generation: incremented by every control write, under the writer lock.
+    generation: AtomicU64,
     /// Seqlock sequence: odd while a writer is storing a new line.
     seq: AtomicU64,
     base_num: AtomicI64,
@@ -185,6 +192,7 @@ impl ClockCore {
         ClockCore {
             source,
             writer: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             base_num: AtomicI64::new(line.base_num),
             base_den: AtomicI64::new(line.base_den),
@@ -270,19 +278,30 @@ impl ClockCore {
         self.read().0.running
     }
 
-    /// Replaces the line with `f(current, now_ns)`, waiting for the writer lock if the audio
-    /// callback holds it (a few stores at most). For control threads only.
-    pub(crate) fn update(&self, f: impl FnOnce(&Line, u64) -> Line) {
+    /// Replaces the line with `f(current, now_ns)` in a new generation, which it returns.
+    /// Waits for the writer lock if the audio callback holds it (a few stores at most). For
+    /// control threads only.
+    pub(crate) fn control(&self, f: impl FnOnce(&Line, u64) -> Line) -> u64 {
         let mut spins = 0;
         while !self.try_lock_writer() {
             backoff(&mut spins);
         }
+        // Under the writer lock, so no tagged write of the old generation can follow.
+        let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(generation, Ordering::Relaxed);
         self.publish_locked(f);
+        generation
     }
 
-    /// Like [`ClockCore::update`] but gives up instead of waiting. For the audio callback.
-    pub(crate) fn try_update(&self, f: impl FnOnce(&Line, u64) -> Line) -> bool {
+    /// Replaces the line with `f(current, now_ns)` if `generation` is still current. Gives
+    /// up instead of waiting for the writer lock. For the audio callback: a write that
+    /// raced a control write is stale, and the next period publishes again.
+    pub(crate) fn try_update(&self, generation: u64, f: impl FnOnce(&Line, u64) -> Line) -> bool {
         if !self.try_lock_writer() {
+            return false;
+        }
+        if self.generation.load(Ordering::Relaxed) != generation {
+            self.writer.store(false, Ordering::Release);
             return false;
         }
         self.publish_locked(f);
@@ -380,7 +399,7 @@ impl MonotonicClock {
 
     /// Starts advancing from the current position. Does nothing if already running.
     pub fn play(&self) {
-        self.core.update(|cur, now| {
+        self.core.control(|cur, now| {
             if cur.running {
                 return *cur;
             }
@@ -395,12 +414,12 @@ impl MonotonicClock {
     /// Freezes at the current position.
     pub fn pause(&self) {
         self.core
-            .update(|cur, now| cur.hold(cur.position_at(now), now, false));
+            .control(|cur, now| cur.hold(cur.position_at(now), now, false));
     }
 
     /// Jumps to `time`, keeping the running state.
     pub fn seek(&self, time: Time) {
-        self.core.update(|cur, now| {
+        self.core.control(|cur, now| {
             let mut line = Line::held(time, cur.ticks_per_sec, 0, now, cur.running);
             if cur.running {
                 line.hi = i64::MAX;
@@ -476,6 +495,28 @@ mod tests {
         clock.seek(Time::from_secs_int(10));
         core.set_manual_ns(4500 * MS);
         assert_eq!(clock.now(), ms(10_250));
+    }
+
+    #[test]
+    fn writes_tagged_with_an_old_generation_are_dropped() {
+        let tps = 48_000 * SUBFRAMES;
+        let core = ClockCore::manual(Time::ZERO, tps);
+        let first = core.control(|_, now| Line::held(Time::from_secs_int(1), tps, 0, now, true));
+        // The callback of this generation moves the clock on.
+        let moved = |cur: &Line, _: u64| Line {
+            lo: 480 * SUBFRAMES,
+            hi: 480 * SUBFRAMES,
+            ..*cur
+        };
+        assert!(core.try_update(first, moved));
+        assert_eq!(core.now(), ms(1010));
+        // A seek starts a new generation; a period that raced it can no longer write.
+        let second = core.control(|_, now| Line::held(Time::from_secs_int(5), tps, 0, now, true));
+        assert_ne!(first, second);
+        assert!(!core.try_update(first, moved));
+        assert_eq!(core.now(), Time::from_secs_int(5));
+        assert!(core.try_update(second, moved));
+        assert_eq!(core.now(), ms(5010));
     }
 
     #[test]

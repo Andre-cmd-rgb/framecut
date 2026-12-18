@@ -14,16 +14,21 @@
 //!   samples tagged with the timeline time of their first sample, and calls `play`, `pause`
 //!   and `flush_to` (for seeks).
 //! - [`AudioClock`] and [`MonotonicClock`] implement [`PlaybackClock`].
-//! - [`mix`] sums [`AudioBlock`](fc_media::AudioBlock)s with per-source gain into one
-//!   buffer, sample-accurately and with a soft limiter.
+//! - [`Mix`] is the mix kernel: it adds slices of samples into one block, each placed
+//!   sample-accurately on the timeline with its own gain envelope (clip gain, quarter-sine
+//!   fades, equal-power crossfades), and [`Mix::finish`] limits the sum once ([`limit`]).
+//!   [`mix`] does the same for whole [`AudioBlock`](fc_media::AudioBlock)s at a constant
+//!   gain.
+//! - [`SlotRing`] passes reusable buffers between a producer and a consumer thread without
+//!   locks, allocations or polling.
 //!
 //! # Rules this crate keeps
 //!
-//! - The device callback never allocates, blocks, decodes or logs. It copies from a
-//!   wait-free ring, converts the sample type if the device needs it, and publishes one clock
-//!   anchor. Control calls that must touch the callback's state (flush, pause, play) take a
-//!   try-lock the callback never waits on: if the callback finds it held, it outputs silence
-//!   for that one period.
+//! - The device callback never allocates, locks, blocks, decodes or logs. It owns its state,
+//!   copies from a lock-free ring, converts the sample type if the device needs it, and
+//!   publishes one clock anchor. Control calls (flush, pause, play) never wait for it either:
+//!   they hold the clock at once, in a new generation that makes any racing callback write
+//!   stale, and leave a command the callback applies at its next period.
 //! - Paused means the device stream is paused, so no callbacks run. There are no threads of
 //!   our own and no polling.
 //! - Positions are exact: the clock reports `base + n / (rate * 256)` for an integer `n`,
@@ -37,16 +42,23 @@
 //! silence explicitly for silent timeline ranges, and call [`AudioOutput::finish`] at the end
 //! so running dry is not counted.
 
+#[cfg(test)]
+mod alloc_count;
 mod clock;
 mod error;
 mod feed;
+mod kernel;
 mod mix;
 mod output;
+mod ring;
+mod slots;
 
 pub use clock::{AudioClock, MonotonicClock, PlaybackClock};
 pub use error::{AudioError, OutputStatus};
-pub use mix::{LIMITER_THRESHOLD, MixError, MixInput, MixReport, mix};
+pub use kernel::{Envelope, Mix, MixPart, Ramp, quarter_sine};
+pub use mix::{LIMITER_THRESHOLD, LimitReport, MixError, MixInput, MixReport, limit, mix};
 pub use output::{AudioOutput, OutputOptions, StatusCallback, Underruns};
+pub use slots::{Notify, SlotConsumer, SlotProducer, SlotRing};
 
 #[cfg(test)]
 mod tests {
@@ -63,5 +75,8 @@ mod tests {
         send_sync::<AudioClock>();
         send_sync::<MonotonicClock>();
         send_sync::<Arc<dyn PlaybackClock>>();
+        // Slot rings: each end moves to its own thread.
+        send::<SlotProducer<Vec<f32>>>();
+        send::<SlotConsumer<Vec<f32>>>();
     }
 }

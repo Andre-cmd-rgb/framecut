@@ -1,7 +1,10 @@
-//! Summing decoded audio blocks into one output buffer.
+//! Summing decoded audio blocks into one output buffer, and the final stage every mix ends
+//! with.
 
-use fc_core::{Rounding, Time, TimeBase};
+use fc_core::Time;
 use fc_media::{AudioBlock, AudioFormat};
+
+use crate::kernel::{Envelope, Mix, MixPart, check_output};
 
 /// Mixed samples above this magnitude are compressed smoothly towards full scale instead of
 /// clipping. About -0.9 dBFS; everything quieter passes through unchanged.
@@ -15,10 +18,10 @@ pub struct MixInput<'a> {
     pub gain: f32,
 }
 
-/// What [`mix`] did.
+/// What [`mix`] or [`Mix::finish`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MixReport {
-    /// Blocks that overlapped the output range.
+    /// Blocks (or parts) that reached the output range.
     pub blocks_used: usize,
     /// Output samples the limiter changed. Non-zero means the mix ran hot.
     pub limited_samples: usize,
@@ -26,9 +29,18 @@ pub struct MixReport {
     pub non_finite_samples: usize,
 }
 
+/// What [`limit`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LimitReport {
+    /// Samples the limiter compressed.
+    pub limited_samples: usize,
+    /// Non-finite samples replaced with silence.
+    pub non_finite_samples: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MixError {
-    #[error("output of {len} samples is not a whole number of {channels}-channel frames")]
+    #[error("{len} samples is not a whole number of {channels}-channel frames")]
     PartialFrame { len: usize, channels: u16 },
     #[error("block from stream {stream} is {got:?} but the mix is {expected:?}")]
     FormatMismatch {
@@ -43,21 +55,16 @@ pub enum MixError {
 ///
 /// Each block lands at its own start time, rounded to the nearest output sample, so blocks
 /// on the sample grid (such as audio at 800/48000 s) are placed exactly. Parts of a block
-/// outside the range are ignored. The sum goes through a soft limiter (see
-/// [`LIMITER_THRESHOLD`]), so the result always stays within -1.0..=1.0. Allocates nothing.
+/// outside the range are ignored. The sum goes through [`limit`] once, so the result always
+/// stays within -1.0..=1.0. Allocates nothing. [`Mix`] does the same for slices of samples
+/// with gain envelopes.
 pub fn mix(
     out: &mut [f32],
     format: AudioFormat,
     start: Time,
     inputs: &[MixInput<'_>],
 ) -> Result<MixReport, MixError> {
-    let channels = usize::from(format.channels);
-    if channels == 0 || !out.len().is_multiple_of(channels) {
-        return Err(MixError::PartialFrame {
-            len: out.len(),
-            channels: format.channels,
-        });
-    }
+    check_output(out, format)?;
     if let Some(bad) = inputs.iter().find(|i| i.block.format != format) {
         return Err(MixError::FormatMismatch {
             stream: bad.block.stream,
@@ -65,30 +72,32 @@ pub fn mix(
             got: bad.block.format,
         });
     }
-
-    out.fill(0.0);
-    let mut report = MixReport::default();
-    let out_frames = (out.len() / channels) as i64;
-    let sample = TimeBase::new(1, i64::from(format.sample_rate.max(1)));
+    let mut mix = Mix::new(out, format, start)?;
     for input in inputs {
-        let block = input.block;
-        // Output frame of the block's first frame.
-        let offset = (block.start - start).to_ticks(sample, Rounding::Nearest);
-        let first = offset.max(0);
-        let last = (offset + block.frames() as i64).min(out_frames);
-        if first >= last {
-            continue;
-        }
-        report.blocks_used += 1;
-        let src = &block.samples[(first - offset) as usize * channels..]
-            [..(last - first) as usize * channels];
-        let dst = &mut out[first as usize * channels..last as usize * channels];
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d += s * input.gain;
-        }
+        mix.add(
+            &MixPart::new(&input.block.samples, input.block.start)
+                .envelope(Envelope::constant(input.gain)),
+        )?;
     }
+    Ok(mix.finish())
+}
 
-    for s in out.iter_mut() {
+/// The final stage of every mix, for the finished sum: non-finite samples become silence,
+/// and samples above [`LIMITER_THRESHOLD`] are compressed smoothly towards full scale, so
+/// the result always stays within -1.0..=1.0. Quieter samples pass through unchanged.
+///
+/// Run it once per block, after the last part is in: a second pass would compress loud
+/// samples again. [`Mix::finish`] and [`mix`] run it for you. Allocates nothing.
+pub fn limit(samples: &mut [f32]) -> LimitReport {
+    // Most blocks are quiet: one pass that vectorizes (NaN fails the comparison too).
+    if samples
+        .iter()
+        .fold(true, |quiet, s| quiet & (s.abs() <= LIMITER_THRESHOLD))
+    {
+        return LimitReport::default();
+    }
+    let mut report = LimitReport::default();
+    for s in samples.iter_mut() {
         if !s.is_finite() {
             *s = 0.0;
             report.non_finite_samples += 1;
@@ -97,7 +106,7 @@ pub fn mix(
             report.limited_samples += 1;
         }
     }
-    Ok(report)
+    report
 }
 
 /// Identity up to the threshold, then a tanh knee that approaches full scale without
@@ -112,7 +121,7 @@ fn soft_limit(x: f32) -> f32 {
 mod tests {
     use std::sync::Arc;
 
-    use fc_core::Rational;
+    use fc_core::{Rational, TimeBase};
 
     use super::*;
 
@@ -314,5 +323,67 @@ mod tests {
         .unwrap();
         assert_eq!(out, [0.0; 4]);
         assert_eq!(report.non_finite_samples, 4);
+    }
+    #[test]
+    fn the_limiter_runs_once_on_the_sum() {
+        // Two blocks quiet on their own, loud together: the sum is limited once, as a whole.
+        // Running the limiter per block would leave it unlimited; running it twice would
+        // compress it again.
+        let a = block(0, 0, 4, 0.7);
+        let b = block(1, 0, 4, 0.6);
+        let once = soft_limit(0.7 + 0.6);
+        assert_ne!(
+            soft_limit(once),
+            once,
+            "a second pass would change the result"
+        );
+        let inputs = [
+            MixInput {
+                block: &a,
+                gain: 1.0,
+            },
+            MixInput {
+                block: &b,
+                gain: 1.0,
+            },
+        ];
+        let mut out = vec![0.0; 8];
+        let report = mix(&mut out, STEREO, Time::ZERO, &inputs).unwrap();
+        assert_eq!(report.limited_samples, 8);
+        assert!(out.iter().all(|&s| s == once), "{out:?}");
+
+        // The kernel, part by part: the same, and `finish` is the only place it limits.
+        let mut parts = vec![0.0; 8];
+        let mut m = Mix::new(&mut parts, STEREO, Time::ZERO).unwrap();
+        m.add(&MixPart::new(&a.samples, a.start)).unwrap();
+        m.add(&MixPart::new(&b.samples, b.start)).unwrap();
+        assert_eq!(m.finish().limited_samples, 8);
+        assert_eq!(parts, out);
+
+        // Summed by hand, then limited: the same again.
+        let mut sum = vec![0.7f32 + 0.6; 8];
+        assert_eq!(
+            limit(&mut sum),
+            LimitReport {
+                limited_samples: 8,
+                non_finite_samples: 0
+            }
+        );
+        assert_eq!(sum, out);
+    }
+
+    #[test]
+    fn limit_passes_quiet_audio_and_silences_non_finite_samples() {
+        let mut quiet = [0.0, 0.5, -0.9, LIMITER_THRESHOLD, -LIMITER_THRESHOLD];
+        let before = quiet;
+        assert_eq!(limit(&mut quiet), LimitReport::default());
+        assert_eq!(quiet, before);
+        let mut bad = [f32::NAN, f32::INFINITY, -0.95, 0.25];
+        let report = limit(&mut bad);
+        assert_eq!(report.non_finite_samples, 2);
+        assert_eq!(report.limited_samples, 1);
+        assert_eq!(bad[..2], [0.0, 0.0]);
+        assert!(bad[2] < -LIMITER_THRESHOLD && bad[2] > -1.0);
+        assert_eq!(bad[3], 0.25);
     }
 }
