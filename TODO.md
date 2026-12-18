@@ -9,7 +9,7 @@ _Last updated: 2026-12-18._
 **Where we are:** milestones 0–2 essentially done, milestone 3 about half. Missing for a real film: dissolves, titles and layers on screen and in exports, and their UI. The GPT-6.3 Astra performance review (2026-12-17) is folded in below. Its order: protect export files and find the cut stalls, then GPU P010 export and live grading, then AMF texture input and present pacing.
 
 **Running now (resumed 2026-12-18):**
-- ⏳ App UI wave 1 (Claude Opus): compile and finish the uncommitted timeline smoothness rewrite, recovery and transport (backup `refs/wip/claude-ui-wave1`), source viewer seek, measure on the stress project, switch drag previews to `Project::preview`
+- 🔍 App UI wave 1 (Claude Fable 5.2 reviewing): `dfafd75` timeline smoothness (1000-clip scrub 30 → 100 fps, timeline share of a scrub frame 10–27× smaller), `b1cece2` drag previews via `Project::preview`, `43166cf` recovery bar (+ autosave no longer overwrites an offered crash copy), `2db1d5f` engine wiring (health, clear, hidden window), `4359a3a` transport. Left: pause background work while at risk (thumbnail/waveform services need a pause hook), ruler timecode entry, window chrome caching
 - 🔍 Fast probe (`152136f`, Claude Fable 5.2 reviewing; Gemini's draft mostly replaced by Claude Opus after Gemini hit its quota): MOV/MP4 probed by replaying what find_stream_info would read (5 MB limit, same decoder options, FFmpeg 9.1 rules), else falls back; identical on all 34 files; 600-clip cold import 14.7–20.2 s → 3.7 s plugged in, 26–37 s → 6–9 s on battery; checked metadata strings. Gemini's lib.rs change (decode-session fallbacks) dropped as untested. Follow-up: fc-catalog tests/footage.rs and common/mod.rs still use build-time paths
 - [x] GPT-6.3 Astra (Gemini out): engine plan for scrubbing, cancellation, frame history, keyframe previews and live grades → [docs/design/scrubbing.md](docs/design/scrubbing.md). Landing: stages 1–3 (scrub bench and tracing, scrub intent + cancellation in the engine, FFmpeg cancellation) after the engine fixes, the crash fix (video.rs), app UI wave 1 and bench 1d land; then compositing wave 2; then stages 4–6 (history, present-time grades, keyframe previews)
 - [x] Gemini 4 Neon: ranked plan to make GitHub Actions much faster (advice only), implemented by the remote-checks agent
@@ -174,7 +174,7 @@ Should-fix: thumbnail memory and atlas leak · stale-seek cancel and frame histo
 - [ ] J/L faster than 1×, reverse playback
 
 **Playback while editing**
-- [ ] ⏳ **Owner priority: much smoother, snappier timeline scrubbing and scrolling.** UI half (app UI agent): measure first (stress project 200 clips × 6 tracks), lanes and playhead as separate GPUI views so position updates don't rebuild clips, viewport culling with cached clip layout, optimistic playhead + at most one seek per frame (same-frame moves skipped), smooth trackpad scroll, zoom anchored at the pointer, vertical scroll
+- [x] **Owner priority: much smoother, snappier timeline scrubbing and scrolling.** UI half done (`dfafd75`, 1000 clips 30 → 100 fps) (app UI agent): measure first (stress project 200 clips × 6 tracks), lanes and playhead as separate GPUI views so position updates don't rebuild clips, viewport culling with cached clip layout, optimistic playhead + at most one seek per frame (same-frame moves skipped), smooth trackpad scroll, zoom anchored at the pointer, vertical scroll
 - [ ] **Owner priority, engine half** (after the engine review): scrub mode decodes only the target frame (no lookahead fill while paused), stale seeks cancelled inside decode loops, PTS-indexed decoded-frame history, nearest keyframe shown at once while dragging fast then refined to the exact frame
 - [ ] Smooth playback during trims, moves, grade drags and J/K/L, with an editing scenario in the bench
   - Live grade while playing: keep decoded pictures, apply the newest grade at present (grade edits invalidate up to 18 queued frames today)
@@ -193,12 +193,12 @@ Should-fix: thumbnail memory and atlas leak · stale-seek cancel and frame histo
 - [ ] **Rare startup crash: heap corruption (0xc0000374) ~1 s after launch, 2 in ~45 launches.** Not reproduced in 81 more launches (30 under full page heap). Best lead, a confirmed bug: `D3d11Device::new` silently falls back to a device without video support; `open_decoder` then decodes on FFmpeg's own device but still hands GPU textures to the renderer, and `gpu_views` makes views of another device's texture (undefined in the driver, would hit at the first frame ~1 s in). Fix: never mix devices (software or CPU-copy fallback when the renderer's device lacks video), check the texture's device in `gpu_views`, log the fallback, add a test. Tools in `target/tools/crash-hunt/`
 - [ ] Thumbnails replaced without GPUI `drop_image` (atlas leak); `convert.rs` transmutes raw ints into FFmpeg enums (UB for unknown values); startup sometimes 5–16 s in the AMD driver while the GPU is busy
 - [ ] `hardware_decode_or_clean_fallback` counts 167 frames for C075 vs 166 in the manifest (fails on HEAD too)
-- [ ] Timeline can't scroll vertically when tracks overflow
+- [x] Timeline scrolls vertically when tracks overflow (`dfafd75`)
 - [ ] On battery, proxies whose check was postponed aren't checked after plugging in
 - [ ] Scopes on Color (luma waveform, RGB parade): needs a reduced readback or GPU histogram from the engine
 - [x] Clip head thumbnails at each clip's in-point (UI review)
-- [ ] Track names ("B-roll", "Music"): needs a name field and edit in fc-timeline
-- [ ] ⏳ Recovery bar for autosaved copies at startup (app UI wave 1)
+- [x] Track names in headers (`19a14da`, `dfafd75`)
+- [x] Recovery bar for autosaved copies at startup (`43166cf`)
 - [ ] Tooltips over the video are hidden by the native viewer window
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
 - [ ] Verify DPI changes and moving between monitors
