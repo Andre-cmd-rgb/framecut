@@ -5,12 +5,16 @@
 //! keep the build LGPL-compatible. A candidate counts as available only after it opened
 //! with the exact settings and encoded a test picture: hardware encoders often open fine
 //! and fail on the first frame (Media Foundation's HEVC encoder does on some drivers).
-//! Results are cached per process, keyed by encoder and settings.
+//! Results are cached per process, keyed by encoder and settings. Checks run one at a time
+//! (drivers can deadlock when two encoders initialize together) on a worker thread with a
+//! time limit, so a stuck driver costs its encoder, not the caller.
 
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::ptr;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use fc_media::{
     ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, EncodePreferences, EncoderCheck,
@@ -567,28 +571,75 @@ fn probe_key(video: &VideoEncoding) -> VideoEncoding {
     }
 }
 
+/// The longest one candidate may take to open and encode its test picture. A driver call that
+/// never returns (two hardware encoders initializing at once hung a machine without a GPU
+/// for over an hour) then makes that encoder unavailable instead of freezing whoever asked.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
 type ProbeKey = (&'static str, VideoEncoding);
 
-fn cache() -> &'static Mutex<HashMap<ProbeKey, Result<(), String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<ProbeKey, Result<(), String>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Verdicts so far. The lock is held while a candidate is checked, so this process never
+/// checks two at once (some drivers deadlock when two encoders initialize together), and a
+/// caller that waited finds the verdict instead of checking again.
+fn verdicts() -> &'static Mutex<HashMap<ProbeKey, Result<(), String>>> {
+    static VERDICTS: OnceLock<Mutex<HashMap<ProbeKey, Result<(), String>>>> = OnceLock::new();
+    VERDICTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Verifies a candidate once per process and settings (see [`probe_key`]). Hardware
-/// encoders that aren't present log their failures; those messages end up in the result
-/// instead of on stderr.
-fn verified(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
-    let key = (cand.name, probe_key(video));
-    if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return hit.clone();
+/// Verifies a candidate once per process and settings (see [`probe_key`]), one at a time, on
+/// a worker thread, giving up after [`VERIFY_TIMEOUT`]. Hardware encoders that aren't present
+/// log their failures; those messages end up in the result instead of on stderr.
+fn verified(cand: &'static Candidate, video: &VideoEncoding) -> Result<(), String> {
+    let settings = video.clone();
+    verified_with((cand.name, probe_key(video)), VERIFY_TIMEOUT, move || {
+        let (result, logged) = log::capture(|| verify(cand, &settings));
+        result.map_err(|e| with_reason(e, &logged))
+    })
+}
+
+/// The verdict for `key`: remembered, or from `check` run under the verdicts' lock within
+/// `timeout`.
+fn verified_with(
+    key: ProbeKey,
+    timeout: Duration,
+    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let mut verdicts = verdicts().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = verdicts.get(&key) {
+        return known.clone();
     }
-    let (result, logged) = log::capture(|| verify(cand, video));
-    let result = result.map_err(|e| with_reason(e, &logged));
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, result.clone());
+    let result = within(timeout, check);
+    verdicts.insert(key, result.clone());
     result
+}
+
+/// Runs `check` on its own thread and waits at most `timeout` for it. A check still running
+/// then keeps its thread (nothing can stop a call stuck in a driver) and counts as failed.
+fn within(
+    timeout: Duration,
+    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("framecut-encoder-check".into())
+        .spawn(move || {
+            let _ = tx.send(check());
+        })
+        .map_err(|e| format!("could not start the test encode: {e}"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => {
+            let _ = worker.join();
+            result
+        }
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "the test encode did not finish within {} s",
+            timeout.as_secs_f64()
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            let _ = worker.join();
+            Err("the test encode crashed".into())
+        }
+    }
 }
 
 /// Candidates for `video` in preference order, checked against `prefs`, up to and including
@@ -632,5 +683,86 @@ pub(crate) fn choose(
             .find(|c| c.name == info.name)
             .expect("candidate")),
         None => Err(probe.unavailable_reason()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use fc_core::FrameRate;
+
+    /// A key no real candidate uses.
+    fn key(name: &'static str) -> ProbeKey {
+        let video = VideoEncoding {
+            codec: VideoCodec::H264,
+            width: 64,
+            height: 64,
+            frame_rate: FrameRate::FPS_24,
+            bit_depth: 8,
+            chroma: ChromaSubsampling::Cs420,
+            color: ColorTags::UNKNOWN,
+            rate: RateControl::CodecDefined,
+            keyframe_interval: 0,
+        };
+        (name, video)
+    }
+
+    #[test]
+    fn checks_run_one_at_a_time_and_once() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let check = || {
+            let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+            MOST.fetch_max(now, Ordering::SeqCst);
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        };
+        // Four callers at once, two of them asking about the same encoder.
+        let names = [
+            "test-serial-a",
+            "test-serial-b",
+            "test-serial-c",
+            "test-serial-a",
+        ];
+        std::thread::scope(|s| {
+            for name in names {
+                s.spawn(move || verified_with(key(name), Duration::from_secs(10), check));
+            }
+        });
+        assert_eq!(MOST.load(Ordering::SeqCst), 1, "two checks ran at once");
+        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "each encoder checked once");
+        // Remembered: a later caller doesn't run its check.
+        let again = verified_with(key("test-serial-b"), Duration::from_secs(10), || {
+            panic!("checked again")
+        });
+        assert_eq!(again, Ok(()));
+    }
+
+    #[test]
+    fn a_check_that_hangs_fails_after_the_timeout() {
+        let started = Instant::now();
+        let r = verified_with(key("test-hang"), Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        });
+        let err = r.unwrap_err();
+        assert!(err.contains("did not finish within 0.1 s"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The verdict stands; the next caller doesn't wait again.
+        let started = Instant::now();
+        let again = verified_with(key("test-hang"), Duration::from_secs(10), || Ok(()));
+        assert_eq!(again, Err(err));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // A check that panics fails instead of taking the caller down.
+        let crashed = verified_with(key("test-crash"), Duration::from_secs(10), || {
+            panic!("driver bug")
+        });
+        assert!(crashed.unwrap_err().contains("crashed"));
     }
 }
