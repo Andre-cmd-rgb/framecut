@@ -172,8 +172,15 @@ fn dxgi_format(f: PlaneFormat) -> DXGI_FORMAT {
 
 /// Whether a decoder texture can hold the planes `setup` reads, at array slice `slice`: a
 /// two-plane 4:2:0 texture (NV12 for 8-bit planes, P010 or P016 for 16-bit ones, the formats
-/// D3D11 decoders write) with that slice.
+/// D3D11 decoders write) with that slice, single-sampled and made shader-readable (FFmpeg's
+/// decoders on the renderer's device ask for that; on their own devices they don't).
 fn check_decoder_texture(desc: &D3D11_TEXTURE2D_DESC, slice: u32, setup: &PlaneSetup) -> Result<(), RenderError> {
+    if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 || desc.SampleDesc.Count != 1 {
+        return Err(RenderError::Unsupported(format!(
+            "decoder texture is not shader-readable (bind flags {:#x}, {} samples)",
+            desc.BindFlags, desc.SampleDesc.Count
+        )));
+    }
     let formats_fit = match (setup.formats[0], setup.formats[1]) {
         (PlaneFormat::R8, PlaneFormat::Rg8) => desc.Format == DXGI_FORMAT_NV12,
         (PlaneFormat::R16, PlaneFormat::Rg16) => desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_P016,
@@ -831,6 +838,11 @@ mod tests {
 
     /// A two-slice texture array like a decoder's pool, when the device has `format`.
     fn texture(dev: &D3d11Device, format: DXGI_FORMAT) -> Option<ID3D11Texture2D> {
+        texture_bound(dev, format, D3D11_BIND_SHADER_RESOURCE.0 as u32)
+    }
+
+    /// [`texture`] with other bind flags.
+    fn texture_bound(dev: &D3d11Device, format: DXGI_FORMAT, bind: u32) -> Option<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: SIZE,
             Height: SIZE,
@@ -839,7 +851,7 @@ mod tests {
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: bind,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -927,6 +939,12 @@ mod tests {
             return eprintln!("skipping the NV12 cases: WARP can't sample NV12 here");
         };
         refused(&mut renderer, &frame_on(&nv12, 2, SIZE), "slice 2");
+        // A decoder pool made without shader access (as FFmpeg makes them on its own
+        // devices): refused by the check, not left to view creation.
+        match texture_bound(&dev, DXGI_FORMAT_NV12, 0) {
+            Some(unbound) => refused(&mut renderer, &frame(&unbound), "not shader-readable"),
+            None => eprintln!("skipping the unbound case: WARP can't make that NV12 texture"),
+        }
         refused(&mut renderer, &frame_on(&nv12, 1, SIZE * 2), "128x128 frame on a 64x64");
         let mut outside = frame(&nv12);
         outside.visible.x = 8;
