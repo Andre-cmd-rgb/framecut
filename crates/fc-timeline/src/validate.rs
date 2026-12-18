@@ -1,24 +1,39 @@
 //! Invariants checked after every edit and on load.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use fc_core::{ClipId, Time};
+use fc_core::{ClipId, Rational, Time};
 
 use crate::generator::NO_MEDIA;
 use crate::levels::check_levels;
-use crate::model::{Clip, MediaRef, Operation, Sequence, Track, TrackKind};
+use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackKind};
 use crate::transition::{Transition, TransitionId};
 use crate::{Edge, EditError, math};
 
-/// Largest numerator and denominator of a sequence frame rate: FFmpeg's rational range, so
-/// every rate a file reports fits, and frame times stay far from overflow.
+/// Largest numerator and denominator of a sequence frame rate or a clip speed: FFmpeg's
+/// rational range, so every rate a file reports fits, and frame times stay far from overflow.
 const MAX_RATE_PART: i64 = i32::MAX as i64;
+
+/// The longest time, either way, a project holds: 2^26 seconds, about 776 days. Every clip
+/// start, end, length, source in and source out in a sequence that loads or that an edit
+/// leaves lies within `-MAX_TIME..=MAX_TIME` (edits that would go beyond are refused with
+/// [`EditError::TimeOutOfRange`]), and so does every known media duration.
+///
+/// That leaves room to convert without overflow: a frame index at any sequence rate (whose
+/// parts are at most 2^31) is at most 2^57, a sample index at [`MAX_SAMPLE_RATE`] below
+/// 2^46, a tick count in any FFmpeg time base at most 2^57 and nanoseconds below 2^56, so
+/// `i64` sums of a few of them fit too.
+pub const MAX_TIME: Time = Time::from_seconds(Rational::from_int(1 << 26));
+
+/// The highest sequence audio rate: 768 kHz, the highest rate audio hardware records.
+pub const MAX_SAMPLE_RATE: u32 = 768_000;
 
 /// The sequence has a usable frame rate and audio rate, and the clips on every track are
 /// valid, sorted and non-overlapping, refer to known media (or are generators on video
 /// tracks) and have unique, valid operations. Transitions join clips that meet, fit in them
-/// and have the handles before each incoming clip's in point.
+/// and have the handles before each incoming clip's in point. Every time is within
+/// [`MAX_TIME`].
 ///
 /// Source ranges are checked against media durations only by the edits that create or extend
 /// them (see [`check_handles`] for transitions), so a project stays loadable when the catalog
@@ -28,7 +43,7 @@ pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), E
     if rate.num() > MAX_RATE_PART || rate.den() > MAX_RATE_PART {
         return Err(EditError::InvalidFrameRate(seq.frame_rate));
     }
-    if seq.audio_sample_rate == 0 {
+    if seq.audio_sample_rate == 0 || seq.audio_sample_rate > MAX_SAMPLE_RATE {
         return Err(EditError::InvalidSampleRate(seq.audio_sample_rate));
     }
     let known: HashSet<_> = media.iter().map(|m| m.id).collect();
@@ -76,28 +91,51 @@ fn check_source(
 /// Operation IDs are unique within a clip, and the opacity and gain this build reads are
 /// valid.
 pub(crate) fn check_operations(clip: ClipId, operations: &[Operation]) -> Result<(), EditError> {
-    for (i, op) in operations.iter().enumerate() {
-        if operations[..i].iter().any(|o| o.id == op.id) {
+    // Pairwise for the few a clip usually has; a set for long lists from a file.
+    if operations.len() <= 32 {
+        for (i, op) in operations.iter().enumerate() {
+            if operations[..i].iter().any(|o| o.id == op.id) {
+                return Err(EditError::DuplicateOperation { clip, id: op.id });
+            }
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(operations.len());
+        if let Some(op) = operations.iter().find(|op| !seen.insert(op.id)) {
             return Err(EditError::DuplicateOperation { clip, id: op.id });
         }
     }
     check_levels(clip, operations)
 }
 
-/// Positive duration and speed, non-negative start and (except for generators) source in,
-/// representable ends.
+/// `t` is within [`MAX_TIME`] either way.
+pub(crate) fn check_range(t: Time) -> Result<(), EditError> {
+    if t > MAX_TIME || t < -MAX_TIME {
+        Err(EditError::TimeOutOfRange(t))
+    } else {
+        Ok(())
+    }
+}
+
+/// Positive duration and speed (with parts no larger than a frame rate's), non-negative start
+/// and (except for generators) source in, representable ends, and every time within
+/// [`MAX_TIME`].
 pub(crate) fn check_clip_shape(clip: &Clip) -> Result<(), EditError> {
     if !clip.duration.seconds().is_positive() {
         return Err(EditError::EmptyClip);
     }
-    if !clip.speed.is_positive() {
-        return Err(EditError::InvalidSpeed(clip.speed));
+    let speed = clip.speed;
+    if !speed.is_positive() || speed.num() > MAX_RATE_PART || speed.den() > MAX_RATE_PART {
+        return Err(EditError::InvalidSpeed(speed));
     }
     if clip.timeline_start.is_negative() {
         return Err(EditError::NegativeTime(clip.timeline_start));
     }
-    clip.try_end()?;
+    check_range(clip.timeline_start)?;
+    check_range(clip.duration)?;
+    check_range(clip.source_in)?;
+    check_range(clip.try_end()?)?;
     let source_out = clip.try_source_out()?;
+    check_range(source_out)?;
     if clip.source_in.is_negative() && !clip.is_generator() {
         return Err(EditError::OutsideMedia {
             media: clip.media,
@@ -124,6 +162,7 @@ fn check_transitions(track: &Track) -> Result<(), EditError> {
         if !tr.duration.seconds().is_positive() {
             return Err(EditError::EmptyTransition);
         }
+        check_range(tr.duration)?;
         let fi = *positions
             .get(&tr.from)
             .ok_or(EditError::TransitionNotAdjacent(tr.id))?;
@@ -353,4 +392,82 @@ pub(crate) fn check_locks(old: &Sequence, new: &Sequence) -> Result<(), EditErro
 
 fn same_ignoring_links(a: &[Clip], b: &[Clip]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignoring_link(y))
+}
+
+/// Refuses a ripple that moves the clips of one link group by different amounts, which would
+/// change how a picture and its sound line up: a J-cut's sound left behind while its picture
+/// moves, say. `named` are the clips the edit changes on purpose (the trimmed or retimed clip,
+/// and its partners when the edit includes them), which may change on their own.
+///
+/// Ripples move later clips without changing them otherwise, so comparing starts is enough.
+/// Clips on tracks the edit left untouched stay where they were.
+pub(crate) fn check_sync(
+    old: &Sequence,
+    new: &Sequence,
+    named: &[ClipId],
+) -> Result<(), EditError> {
+    // How far the first linked clip seen of each group moved.
+    let mut moved: HashMap<LinkGroup, (ClipId, Time)> = HashMap::new();
+    let mut untouched = Vec::new();
+    for track in &new.tracks {
+        let Some(before) = old.tracks.iter().find(|t| t.id == track.id) else {
+            continue;
+        };
+        if Arc::ptr_eq(before, track) {
+            untouched.push(track);
+            continue;
+        }
+        let starts: HashMap<ClipId, Time> = before
+            .clips
+            .iter()
+            .filter(|c| c.link.is_some())
+            .map(|c| (c.id, c.timeline_start))
+            .collect();
+        for clip in &track.clips {
+            let (Some(group), Some(&start)) = (clip.link, starts.get(&clip.id)) else {
+                continue;
+            };
+            if named.contains(&clip.id) {
+                continue;
+            }
+            let shift = math::sub(clip.timeline_start, start)?;
+            let &mut (first, first_shift) = moved.entry(group).or_insert((clip.id, shift));
+            if first_shift != shift {
+                return Err(out_of_sync((clip.id, shift), first));
+            }
+        }
+    }
+    if moved.values().all(|&(_, shift)| shift == Time::ZERO) {
+        return Ok(());
+    }
+    for track in untouched {
+        for clip in &track.clips {
+            if let Some(group) = clip.link
+                && !named.contains(&clip.id)
+                && let Some(&(first, shift)) = moved.get(&group)
+                && shift != Time::ZERO
+            {
+                return Err(EditError::BreaksSync {
+                    moved: first,
+                    partner: clip.id,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `clip` moved by `shift`, unlike `other`: names the one that moved as `moved`.
+fn out_of_sync((clip, shift): (ClipId, Time), other: ClipId) -> EditError {
+    if shift == Time::ZERO {
+        EditError::BreaksSync {
+            moved: other,
+            partner: clip,
+        }
+    } else {
+        EditError::BreaksSync {
+            moved: clip,
+            partner: other,
+        }
+    }
 }

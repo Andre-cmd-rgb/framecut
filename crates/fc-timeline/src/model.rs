@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use crate::file::DroppedTransition;
 use crate::generator::{ClipSource, Generator, is_no_media, no_media};
 use crate::history::History;
+use crate::identity::ProjectId;
 use crate::levels::{Gain, Opacity};
 use crate::transition::{Transition, TransitionId};
 use crate::{EditError, NewClip, math};
@@ -30,6 +31,8 @@ use crate::{EditError, NewClip, math};
 ///   `video.opacity` and `audio.gain` clip operations. 1.0 files load unchanged.
 /// - 1.2: track names (an optional `name` on tracks, left out when the track has none). 1.0
 ///   and 1.1 files load unchanged; a 1.1 build keeps a name as an unknown field.
+/// - 1.3: the project's identity (`project_id`, a UUID; see [`ProjectId`]). Older files load
+///   with an identity derived from their contents; a 1.2 build keeps it as an unknown field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FormatVersion {
     pub major: u32,
@@ -38,7 +41,7 @@ pub struct FormatVersion {
 
 impl FormatVersion {
     /// The version this build writes.
-    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 2 };
+    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 3 };
 }
 
 impl fmt::Display for FormatVersion {
@@ -55,6 +58,12 @@ impl fmt::Display for FormatVersion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub(crate) format_version: FormatVersion,
+    #[serde(
+        rename = "project_id",
+        default = "no_id",
+        deserialize_with = "crate::identity::lenient"
+    )]
+    pub(crate) id: ProjectId,
     #[serde(default)]
     pub(crate) ids: IdAllocator,
     #[serde(default)]
@@ -68,6 +77,13 @@ pub struct Project {
     /// What loading removed; not saved.
     #[serde(skip)]
     pub(crate) dropped: Vec<DroppedTransition>,
+    /// Counts changes in this session; not saved.
+    #[serde(skip)]
+    pub(crate) revision: u64,
+}
+
+fn no_id() -> ProjectId {
+    ProjectId::NIL
 }
 
 impl Default for Project {
@@ -80,12 +96,14 @@ impl Project {
     pub fn new() -> Project {
         Project {
             format_version: FormatVersion::CURRENT,
+            id: ProjectId::new(),
             ids: IdAllocator::new(),
             media: Vec::new(),
             sequences: Vec::new(),
             extra: Map::new(),
             history: History::default(),
             dropped: Vec::new(),
+            revision: 0,
         }
     }
 
@@ -95,8 +113,33 @@ impl Project {
         self.format_version
     }
 
+    /// Which project this is ([`ProjectId`]): saved in the file, the same across saves, new
+    /// for a project made with [`Project::new`].
+    pub fn id(&self) -> ProjectId {
+        self.id
+    }
+
+    /// Gives the project another identity, as Save As does: saving a copy under a new name
+    /// with a new identity makes it a project of its own. Not a change to the project:
+    /// [`Project::revision`] stays.
+    pub fn set_id(&mut self, id: ProjectId) {
+        self.id = id;
+    }
+
+    /// Counts changes to what the project saves, in this session: every applied edit that
+    /// changed something, undo, redo, [`Project::add_media`], [`Project::add_sequence`] and
+    /// [`Project::media_mut`] (which counts even if the caller then changes nothing). Cheap to
+    /// read. A project read from a file starts at 0; clones keep the count.
+    ///
+    /// Note it when a save copies the project; if it still matches when the save finishes,
+    /// the file holds what the user sees, and edits made while it was written otherwise.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Registers a source file and returns its stable ID. Not an undo step.
     pub fn add_media(&mut self, path: impl Into<PathBuf>) -> MediaId {
+        self.revision += 1;
         let id = self.ids.media();
         self.media.push(MediaRef {
             id,
@@ -117,9 +160,12 @@ impl Project {
         self.media.iter().find(|m| m.id == id)
     }
 
-    /// For the catalog to fill in the proxy, duration and metadata. Not an undo step.
+    /// For the catalog to fill in the proxy, duration and metadata. Not an undo step; counts
+    /// as a change ([`Project::revision`]).
     pub fn media_mut(&mut self, id: MediaId) -> Option<&mut MediaRef> {
-        self.media.iter_mut().find(|m| m.id == id)
+        let media = self.media.iter_mut().find(|m| m.id == id)?;
+        self.revision += 1;
+        Some(media)
     }
 
     /// Adds an empty sequence (48 kHz audio) and returns its index. Not an undo step.
@@ -127,6 +173,7 @@ impl Project {
     /// Edits are refused on a sequence whose frame rate has a numerator or denominator above
     /// `i32::MAX`; every rate FFmpeg reports fits.
     pub fn add_sequence(&mut self, name: impl Into<String>, frame_rate: FrameRate) -> usize {
+        self.revision += 1;
         self.sequences.push(Sequence {
             name: name.into(),
             frame_rate,
@@ -158,6 +205,9 @@ impl Project {
         for m in &self.media {
             if !seen_media.insert(m.id) {
                 return Err(EditError::DuplicateId(m.id.to_string()));
+            }
+            if let Some(duration) = m.duration {
+                crate::validate::check_range(duration)?;
             }
             max = max.max(m.id.0);
         }

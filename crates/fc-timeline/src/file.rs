@@ -1,16 +1,22 @@
-//! Project files: versioned JSON, saved atomically with a backup of the previous file.
+//! Reading project files: versioned JSON, read within limits so a damaged, hostile or wrong
+//! file fails quickly with a clear error instead of exhausting memory or panicking later.
+//! Saving is in `save.rs`.
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 use fc_core::TrackId;
 use serde_json::Value;
 
+use crate::identity::ProjectId;
 use crate::model::{FormatVersion, Project};
+use crate::save::DiskVersion;
 use crate::transition::Transition;
-use crate::{EditError, FileError};
+use crate::{EditError, FileError, NotProject};
+
+/// Project files end in `.framecut`; [`Project::save`] writes no other name.
+pub const PROJECT_EXTENSION: &str = "framecut";
 
 /// A transition that loading removed because it no longer fit its clips.
 ///
@@ -31,52 +37,110 @@ pub struct DroppedTransition {
     pub reason: EditError,
 }
 
+/// What loading accepts. The defaults are far beyond any real project and bound the memory
+/// and time loading can take; tests and tools may lower them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadLimits {
+    /// Largest file read: 64 MiB by default. A feature film's edit (20,000 clips with grades
+    /// and catalog metadata for 2,000 files) is about 20 MB of the pretty-printed JSON
+    /// Framecut writes, so this leaves three times that, while parsing the largest file
+    /// allowed costs at most a few hundred megabytes.
+    pub max_bytes: u64,
+    /// Most JSON values (objects, arrays, strings, numbers, ...): 4 million by default, about
+    /// twice the feature film above. Counted before parsing, so a file of millions of tiny
+    /// values can't make a parse tree many times its size.
+    pub max_values: u64,
+    /// Deepest nesting of objects and arrays: 64 by default. Framecut's own structure is about
+    /// ten deep; the rest is for operation parameters and catalog metadata.
+    pub max_depth: u32,
+    /// Most media files: 100,000.
+    pub max_media: u64,
+    /// Most sequences: 1,000.
+    pub max_sequences: u64,
+    /// Most tracks in one sequence: 1,000.
+    pub max_tracks: u64,
+    /// Most clips and transitions in the whole project: 1,000,000.
+    pub max_clips: u64,
+    /// Most operations (grades, effects, levels) on one clip: 1,000.
+    pub max_operations: u64,
+}
+
+impl LoadLimits {
+    pub const DEFAULT: LoadLimits = LoadLimits {
+        max_bytes: 64 << 20,
+        max_values: 4_000_000,
+        max_depth: 64,
+        max_media: 100_000,
+        max_sequences: 1_000,
+        max_tracks: 1_000,
+        max_clips: 1_000_000,
+        max_operations: 1_000,
+    };
+}
+
+impl Default for LoadLimits {
+    fn default() -> Self {
+        LoadLimits::DEFAULT
+    }
+}
+
+/// A project read from a file, with what the file held ([`DiskVersion`]): pass it to the
+/// next save of that file as [`crate::Expect::Unchanged`] to learn whether someone else
+/// changed the file meanwhile.
+#[derive(Debug)]
+pub struct Loaded {
+    pub project: Project,
+    pub on_disk: DiskVersion,
+}
+
 impl Project {
     /// The project as pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, FileError> {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Reads a project from JSON.
+    /// Reads a project from JSON, within [`LoadLimits::DEFAULT`].
     ///
-    /// Refuses newer major versions, keeps unknown operations and fields, checks the timeline
-    /// invariants and makes sure new IDs never collide with saved ones. Transitions that no
-    /// longer fit their clips are dropped and listed in [`Project::dropped_transitions`].
+    /// Refuses text that is not a project, files beyond the limits, newer major versions and
+    /// inconsistent timelines; keeps unknown operations and fields; makes sure new IDs never
+    /// collide with saved ones. Transitions that no longer fit their clips are dropped and
+    /// listed in [`Project::dropped_transitions`]. A file without an identity gets one derived
+    /// from its contents ([`crate::ProjectId`]).
     pub fn from_json(json: &str) -> Result<Project, FileError> {
-        let value: Value = serde_json::from_str(json)?;
-        let version: FormatVersion = value
-            .get("format_version")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .ok_or(FileError::MissingVersion)?;
-        if version.major > FormatVersion::CURRENT.major {
-            return Err(FileError::NewerVersion {
-                found: version,
-                supported: FormatVersion::CURRENT,
+        Project::from_json_with(json, &LoadLimits::DEFAULT)
+    }
+
+    /// [`Project::from_json`] within `limits`.
+    pub fn from_json_with(json: &str, limits: &LoadLimits) -> Result<Project, FileError> {
+        let size = u64::try_from(json.len()).unwrap_or(u64::MAX);
+        if size > limits.max_bytes {
+            return Err(FileError::TooLarge {
+                size,
+                limit: limits.max_bytes,
             });
         }
-        if version.major < FormatVersion::CURRENT.major {
-            // Version 1 is the first format. Migrations from older majors would go here.
-            return Err(FileError::UnsupportedVersion(version));
-        }
-        let mut project: Project = serde_json::from_value(value)?;
-        project.format_version = version.max(FormatVersion::CURRENT);
-        project.validate_loaded().map_err(FileError::Invalid)?;
-        Ok(project)
+        let text = scan(json.as_bytes(), limits)?;
+        parse(text, limits)
     }
 
-    /// Saves atomically: writes a temporary file in the same directory, flushes it to disk,
-    /// copies the previous file to [`Project::backup_path`] (also through a temporary file),
-    /// then renames the new file into place. If anything fails, the previous file is left as
-    /// it was. Saves may run on several threads at once; each writes its own temporary file.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), FileError> {
-        let json = self.to_json()?;
-        write_atomic(path.as_ref(), json.as_bytes())
-    }
-
+    /// Reads the project file at `path` within [`LoadLimits::DEFAULT`].
     pub fn load(path: impl AsRef<Path>) -> Result<Project, FileError> {
+        Project::load_file(path, &LoadLimits::DEFAULT).map(|loaded| loaded.project)
+    }
+
+    /// Reads the project file at `path` within `limits`, and what the file held. A file that
+    /// is not a project (a movie, a picture) fails after its first bytes, and one larger than
+    /// [`LoadLimits::max_bytes`] before anything is read. Call it off the UI thread: a large
+    /// project takes a moment to check.
+    pub fn load_file(path: impl AsRef<Path>, limits: &LoadLimits) -> Result<Loaded, FileError> {
         let path = path.as_ref();
-        let json = fs::read_to_string(path).map_err(io("read", path))?;
-        Project::from_json(&json)
+        let bytes = read_project_bytes(path, limits.max_bytes)?;
+        let text = scan(&bytes, limits)?;
+        let project = parse(text, limits)?;
+        Ok(Loaded {
+            project,
+            on_disk: DiskVersion::of(&bytes),
+        })
     }
 
     /// Transitions loading removed because they no longer fit their clips (see
@@ -85,84 +149,255 @@ impl Project {
     pub fn dropped_transitions(&self) -> &[DroppedTransition] {
         &self.dropped
     }
+}
 
-    /// Where [`Project::save`] keeps the previous version: `<file name>.bak` next to it.
-    pub fn backup_path(path: impl AsRef<Path>) -> PathBuf {
-        with_suffix(path.as_ref(), ".bak")
+/// How much of a file is read first to tell a project from something else.
+const HEAD: u64 = 4096;
+
+/// Reads `path` whole, if it starts like a project and is at most `limit` bytes.
+fn read_project_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
+    let io = crate::save::io;
+    let meta = std::fs::metadata(path).map_err(io("read", path))?;
+    if meta.is_dir() {
+        return Err(FileError::NotAProject(NotProject::Folder));
     }
-}
-
-fn io(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> FileError {
-    let path = path.to_path_buf();
-    move |source| FileError::Io {
-        action,
-        path,
-        source,
-    }
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(suffix);
-    path.with_file_name(name)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-    if path.file_name().is_none() {
-        let source = std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name");
-        return Err(FileError::Io {
-            action: "save to",
-            path: path.to_path_buf(),
-            source,
+    if meta.len() > limit {
+        return Err(FileError::TooLarge {
+            size: meta.len(),
+            limit,
         });
     }
-    let tmp = temp_path(path);
-    let result = (|| {
-        let mut file = File::create(&tmp).map_err(io("create", &tmp))?;
-        file.write_all(bytes).map_err(io("write", &tmp))?;
-        file.sync_all().map_err(io("flush", &tmp))?;
-        drop(file);
-        if path.is_file() {
-            back_up(path)?;
+    let mut file = File::open(path).map_err(io("read", path))?;
+    let capacity = usize::try_from(meta.len().min(limit).saturating_add(1)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    (&mut file)
+        .take(HEAD)
+        .read_to_end(&mut bytes)
+        .map_err(io("read", path))?;
+    let complete = u64::try_from(bytes.len()).unwrap_or(u64::MAX) < HEAD;
+    if let Err(reason) = starts_like_project(&bytes, complete) {
+        return Err(FileError::NotAProject(reason));
+    }
+    // One byte past the limit tells a file that grew meanwhile from one that fits.
+    let rest = limit.saturating_add(1).saturating_sub(HEAD);
+    file.take(rest)
+        .read_to_end(&mut bytes)
+        .map_err(io("read", path))?;
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size > limit {
+        return Err(FileError::TooLarge { size, limit });
+    }
+    Ok(bytes)
+}
+
+/// The text after a UTF-8 byte order mark, if there is one. Framecut writes none, but an
+/// editor may add one.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
+/// Whether `head`, the start of a file (all of it if `complete`), can start a project: JSON
+/// text whose first value is an object. Otherwise says what the file seems to hold.
+pub(crate) fn starts_like_project(head: &[u8], complete: bool) -> Result<(), NotProject> {
+    let head = without_bom(head);
+    match head.iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'{') => Ok(()),
+        None if complete => Err(NotProject::Empty),
+        // Only spaces so far: the rest decides.
+        None => Ok(()),
+        Some(_) if looks_binary(head) => Err(NotProject::Binary),
+        Some(_) => Err(NotProject::Text),
+    }
+}
+
+/// Control characters other than line breaks and tabs, or bytes that are not UTF-8 (allowing
+/// a character cut off at the end).
+fn looks_binary(bytes: &[u8]) -> bool {
+    let control = |b: &u8| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C);
+    if bytes.iter().any(control) {
+        return true;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => false,
+        Err(e) => e.error_len().is_some(),
+    }
+}
+
+/// Checks a whole file before parsing it: UTF-8 text starting with an object, no deeper than
+/// `limits.max_depth` and with at most `limits.max_values` values. Returns the text without
+/// a byte order mark.
+pub(crate) fn scan<'a>(bytes: &'a [u8], limits: &LoadLimits) -> Result<&'a str, FileError> {
+    starts_like_project(bytes, true).map_err(FileError::NotAProject)?;
+    let bytes = without_bom(bytes);
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| FileError::NotAProject(NotProject::Binary))?;
+    // Each value adds at most one opening bracket, comma or colon, plus the first.
+    let (mut values, mut depth) = (1_u64, 0_u32);
+    let (mut in_string, mut escaped) = (false, false);
+    for &b in bytes {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
         }
-        fs::rename(&tmp, path).map_err(io("replace", path))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    } else {
-        sync_parent(path);
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > limits.max_depth {
+                    return Err(FileError::TooComplex {
+                        what: "levels of nesting",
+                        limit: limits.max_depth.into(),
+                    });
+                }
+                values += 1;
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' | b':' => values += 1,
+            _ => continue,
+        }
+        if values > limits.max_values {
+            return Err(FileError::TooComplex {
+                what: "JSON values",
+                limit: limits.max_values,
+            });
+        }
     }
-    result
+    Ok(text)
 }
 
-/// A temporary name next to `path`, unique per call, so saves running at once (an autosave
-/// and a manual save, say) never write into the same file.
-fn temp_path(path: &Path) -> PathBuf {
-    static SAVES: AtomicU64 = AtomicU64::new(0);
-    let n = SAVES.fetch_add(1, Ordering::Relaxed);
-    with_suffix(path, &format!(".{}-{n}.tmp", std::process::id()))
-}
-
-/// Copies `path` to its backup through a temporary file, so the backup is always a whole
-/// file even if copying is interrupted.
-fn back_up(path: &Path) -> Result<(), FileError> {
-    let backup = Project::backup_path(path);
-    let tmp = temp_path(&backup);
-    let result = fs::copy(path, &tmp)
-        .map_err(io("back up to", &tmp))
-        .and_then(|_| fs::rename(&tmp, &backup).map_err(io("replace", &backup)));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+/// Parses checked text: version first (a newer major version may change anything), then the
+/// counts in [`LoadLimits`], then the typed project and its invariants.
+fn parse(text: &str, limits: &LoadLimits) -> Result<Project, FileError> {
+    let value: Value = serde_json::from_str(text)?;
+    let version: FormatVersion = value
+        .get("format_version")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or(FileError::MissingVersion)?;
+    if version.major > FormatVersion::CURRENT.major {
+        return Err(FileError::NewerVersion {
+            found: version,
+            supported: FormatVersion::CURRENT,
+        });
     }
-    result
+    if version.major < FormatVersion::CURRENT.major {
+        // Version 1 is the first format. Migrations from older majors would go here.
+        return Err(FileError::UnsupportedVersion(version));
+    }
+    check_counts(&value, limits)?;
+    let mut project: Project = serde_json::from_value(value)?;
+    project.format_version = version.max(FormatVersion::CURRENT);
+    if project.id.is_nil() {
+        project.id = ProjectId::derived(text.as_bytes());
+    }
+    project.validate_loaded().map_err(FileError::Invalid)?;
+    Ok(project)
 }
 
-/// Flushes the directory entry where the platform allows opening a directory as a file.
-/// Elsewhere (Windows) this does nothing; the rename is still atomic.
-fn sync_parent(path: &Path) {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
-        && let Ok(dir) = File::open(dir)
-    {
-        let _ = dir.sync_all();
+/// Media, sequences, tracks, clips and operations within `limits`. Wrong shapes are left for
+/// typed parsing to report.
+fn check_counts(project: &Value, limits: &LoadLimits) -> Result<(), FileError> {
+    fn items<'v>(value: &'v Value, key: &str) -> &'v [Value] {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    }
+    fn at_most(what: &'static str, count: usize, limit: u64) -> Result<(), FileError> {
+        if u64::try_from(count).unwrap_or(u64::MAX) > limit {
+            return Err(FileError::TooComplex { what, limit });
+        }
+        Ok(())
+    }
+    at_most(
+        "media files",
+        items(project, "media").len(),
+        limits.max_media,
+    )?;
+    let sequences = items(project, "sequences");
+    at_most("sequences", sequences.len(), limits.max_sequences)?;
+    let mut clips = 0_usize;
+    for seq in sequences {
+        let tracks = items(seq, "tracks");
+        at_most("tracks in a sequence", tracks.len(), limits.max_tracks)?;
+        for track in tracks {
+            let on_track = items(track, "clips");
+            clips = clips
+                .saturating_add(on_track.len())
+                .saturating_add(items(track, "transitions").len());
+            at_most("clips and transitions", clips, limits.max_clips)?;
+            for clip in on_track {
+                let operations = items(clip, "operations").len();
+                at_most("operations on a clip", operations, limits.max_operations)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heads_tell_projects_from_other_files() {
+        assert_eq!(starts_like_project(b"{\"format_version\"", false), Ok(()));
+        assert_eq!(starts_like_project(b"\xEF\xBB\xBF \r\n\t{", true), Ok(()));
+        assert_eq!(starts_like_project(b"   ", false), Ok(()));
+        assert_eq!(starts_like_project(b"  \n", true), Err(NotProject::Empty));
+        assert_eq!(starts_like_project(b"", true), Err(NotProject::Empty));
+        // An MP4 or MOV starts with a box size and `ftyp`.
+        let movie = b"\0\0\0\x20ftypqt  \0\0\x02\0qt  \0\0\0\0\0\0\0\x08wide";
+        assert_eq!(starts_like_project(movie, false), Err(NotProject::Binary));
+        assert_eq!(
+            starts_like_project(b"\x89PNG\r\n\x1a\n", false),
+            Err(NotProject::Binary)
+        );
+        assert_eq!(
+            starts_like_project(b"\xFF\xD8\xFF\xE0", false),
+            Err(NotProject::Binary)
+        );
+        let lut = b"TITLE \"Film\"\nLUT_3D_SIZE 33\n0.0 0.0 0.0\n";
+        assert_eq!(starts_like_project(lut, true), Err(NotProject::Text));
+        assert_eq!(starts_like_project(b"[1, 2]", true), Err(NotProject::Text));
+        // A multi-byte character cut off at the end of the head is still text.
+        assert_eq!(
+            starts_like_project(&"caf\u{e9}".as_bytes()[..4], false),
+            Err(NotProject::Text)
+        );
+    }
+
+    #[test]
+    fn scanning_counts_values_and_depth_outside_strings() {
+        let limits = LoadLimits {
+            max_values: 7,
+            max_depth: 2,
+            ..LoadLimits::DEFAULT
+        };
+        assert!(scan(br#"{"a": [1, 2], "b": "x,y:[{"}"#, &limits).is_ok());
+        assert!(matches!(
+            scan(br#"{"a": [1, 2, 3, 4, 5]}"#, &limits),
+            Err(FileError::TooComplex {
+                what: "JSON values",
+                ..
+            })
+        ));
+        assert!(matches!(
+            scan(br#"{"a": [[1]]}"#, &limits),
+            Err(FileError::TooComplex {
+                what: "levels of nesting",
+                ..
+            })
+        ));
+        // Escaped quotes don't end a string.
+        assert!(scan(br#"{"a": "\"[[[[,,,,"}"#, &limits).is_ok());
+        assert!(matches!(
+            scan(b"{\"a\": \"\xFF\"}", &limits),
+            Err(FileError::NotAProject(NotProject::Binary))
+        ));
     }
 }

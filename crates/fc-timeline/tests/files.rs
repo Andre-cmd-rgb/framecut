@@ -75,12 +75,12 @@ fn sample() -> Fx {
 #[test]
 fn save_and_load_round_trip() {
     let dir = TempDir::new("roundtrip");
-    let path = dir.0.join("film.fcproj");
+    let path = dir.0.join("film.framecut");
     let fx = sample();
     fx.p.save(&path).unwrap();
     assert_eq!(
         dir.files(),
-        ["film.fcproj"],
+        ["film.framecut"],
         "no temporary or backup file after the first save"
     );
 
@@ -92,14 +92,16 @@ fn save_and_load_round_trip() {
     assert_eq!(loaded.undo_label(), None, "history is not saved");
 
     let json: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(json["format_version"], json!({ "major": 1, "minor": 2 }));
+    assert_eq!(json["format_version"], json!({ "major": 1, "minor": 3 }));
+    assert_eq!(json["project_id"], json!(fx.p.id().to_string()));
+    assert_eq!(loaded.id(), fx.p.id());
     assert_eq!(json["sequences"][0]["frame_rate"], json!([24000, 1001]));
 }
 
 #[test]
 fn second_save_keeps_a_backup() {
     let dir = TempDir::new("backup");
-    let path = dir.0.join("film.fcproj");
+    let path = dir.0.join("film.framecut");
     let mut fx = sample();
     fx.p.save(&path).unwrap();
     let first = fs::read_to_string(&path).unwrap();
@@ -108,8 +110,8 @@ fn second_save_keeps_a_backup() {
         clip: fx.shot(30, 1),
     });
     fx.p.save(&path).unwrap();
-    assert_eq!(dir.files(), ["film.fcproj", "film.fcproj.bak"]);
-    assert_eq!(Project::backup_path(&path), dir.0.join("film.fcproj.bak"));
+    assert_eq!(dir.files(), ["film.framecut", "film.framecut.bak"]);
+    assert_eq!(Project::backup_path(&path), dir.0.join("film.framecut.bak"));
     assert_eq!(
         fs::read_to_string(Project::backup_path(&path)).unwrap(),
         first
@@ -120,7 +122,7 @@ fn second_save_keeps_a_backup() {
 #[test]
 fn failed_save_leaves_nothing_behind() {
     let dir = TempDir::new("failed");
-    let path = dir.0.join("missing-folder").join("film.fcproj");
+    let path = dir.0.join("missing-folder").join("film.framecut");
     let err = sample().p.save(&path).unwrap_err();
     assert!(matches!(err, FileError::Io { .. }), "{err}");
     assert!(dir.files().is_empty());
@@ -257,12 +259,28 @@ fn hostile_numbers_are_refused_without_panicking() {
     assert!(matches!(err, FileError::Json(_)), "{err}");
     let err = refused(|j| clip0(j)["timeline_start"] = json!([i64::MAX, 1]));
     assert!(
+        matches!(err, FileError::Invalid(EditError::TimeOutOfRange(_))),
+        "{err}"
+    );
+    // About a second, but with a denominator so large that its end is not representable.
+    let err = refused(|j| clip0(j)["timeline_start"] = json!([i64::MAX - 10, i64::MAX]));
+    assert!(
         matches!(err, FileError::Invalid(EditError::Overflow)),
         "{err}"
     );
     let err = refused(|j| clip0(j)["speed"] = json!([i64::MAX, 1]));
     assert!(
-        matches!(err, FileError::Invalid(EditError::Overflow)),
+        matches!(err, FileError::Invalid(EditError::InvalidSpeed(_))),
+        "{err}"
+    );
+    let err = refused(|j| clip0(j)["source_in"] = json!([1_i64 << 40, 1]));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::TimeOutOfRange(_))),
+        "{err}"
+    );
+    let err = refused(|j| j["media"][0]["duration"] = json!([-(1_i64 << 40), 1]));
+    assert!(
+        matches!(err, FileError::Invalid(EditError::TimeOutOfRange(_))),
         "{err}"
     );
 
@@ -325,17 +343,17 @@ fn single_member_links_are_cleared_on_load() {
 #[test]
 fn concurrent_saves_never_mix_their_files() {
     let dir = TempDir::new("concurrent");
-    let path = dir.0.join("film.fcproj");
+    let path = dir.0.join("film.framecut");
     let fx = sample();
     let project = &fx.p;
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
                 for _ in 0..10 {
-                    // Windows may refuse a rename while another save copies the file to the
-                    // backup; such a save fails cleanly. None may corrupt the file.
+                    // A save that finds the file replaced by another while it writes, or that
+                    // Windows refuses a rename, fails cleanly. None may corrupt the file.
                     match project.save(&path) {
-                        Ok(()) | Err(FileError::Io { .. }) => {}
+                        Ok(()) | Err(FileError::Io { .. } | FileError::ChangedOnDisk { .. }) => {}
                         Err(e) => panic!("{e}"),
                     }
                 }
@@ -350,5 +368,5 @@ fn concurrent_saves_never_mix_their_files() {
             .sequences(),
         fx.p.sequences()
     );
-    assert_eq!(dir.files(), ["film.fcproj", "film.fcproj.bak"]);
+    assert_eq!(dir.files(), ["film.framecut", "film.framecut.bak"]);
 }

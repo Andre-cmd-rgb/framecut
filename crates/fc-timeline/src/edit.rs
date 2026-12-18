@@ -2,7 +2,8 @@
 //!
 //! Ripple edits shift the edited tracks and, transitively, the tracks of clips linked to
 //! anything that moves. Unlinked tracks (music, ambience) stay anchored. If a ripple would make
-//! clips overlap, the edit is refused.
+//! clips overlap, or move a clip without its linked partner and so change how a picture and its
+//! sound line up, the edit is refused.
 //!
 //! Transitions follow the clips they join. An edit that leaves a transition's two clips no
 //! longer meeting (one was deleted, moved, trimmed away from the cut, or an insert came between
@@ -29,7 +30,7 @@ use crate::levels::{
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionSpec};
 use crate::validate::{
-    check_clip_shape, check_handles, check_locks, check_operations, check_sequence,
+    check_clip_shape, check_handles, check_locks, check_operations, check_sequence, check_sync,
 };
 use crate::{EditError, math};
 
@@ -153,8 +154,10 @@ pub enum Edit {
     /// With `with_linked`, the clips linked to `clip` are trimmed too, and an earlier-starting
     /// partner on a following track moves with its picture. A track cannot ripple from two
     /// linked trims or move a partner that must stay before its trimmed clip
-    /// ([`EditError::RippleConflict`]). With linked selection off, an earlier-starting partner
-    /// can stay behind and lose sync.
+    /// ([`EditError::RippleConflict`]). With linked selection off, the clip is trimmed on its
+    /// own, but a ripple that would leave a later clip's partner behind (a J-cut's sound that
+    /// starts before the trimmed cut, say) and change how they line up is refused
+    /// ([`EditError::BreaksSync`]).
     ///
     /// The clips on each trimmed cut still meet, so a transition there stays and is
     /// checked as after a roll. The edit is refused if a clip would need source material that is
@@ -202,7 +205,8 @@ pub enum Edit {
         clips: Vec<ClipId>,
         with_linked: bool,
     },
-    /// Removes `clip` and closes the gap.
+    /// Removes `clip` and closes the gap. Refused if closing it would move a clip without its
+    /// linked partner ([`EditError::BreaksSync`]); include linked clips to move them together.
     RippleDelete {
         clip: ClipId,
         with_linked: bool,
@@ -216,7 +220,8 @@ pub enum Edit {
         with_linked: bool,
     },
     /// Plays the same source range at `speed`. The new duration is rounded down to whole
-    /// sequence frames. With `ripple`, later material moves by the change in length.
+    /// sequence frames. With `ripple`, later material moves by the change in length, which is
+    /// refused if it would move a clip without its linked partner ([`EditError::BreaksSync`]).
     SetSpeed {
         clip: ClipId,
         speed: Rational,
@@ -443,8 +448,31 @@ pub(crate) fn apply_checked(
         check_locks(old, &work)?;
         check_sequence(&work, media)?;
         check_handles(old, &work, media)?;
+        if let Some(named) = rippled(old, edit)? {
+            check_sync(old, &work, &named)?;
+        }
     }
     Ok((work, created))
+}
+
+/// For an edit that ripples later material, the clips it changes on purpose (which may move
+/// or retime on their own); `None` for other edits. A ripple must move every other link group
+/// as one ([`check_sync`]).
+fn rippled(old: &Sequence, edit: &Edit) -> Result<Option<Vec<ClipId>>, EditError> {
+    Ok(match edit {
+        Edit::RippleTrim {
+            clip, with_linked, ..
+        }
+        | Edit::SetSpeed {
+            clip,
+            ripple: true,
+            with_linked,
+            ..
+        } => Some(old.with_partners(*clip, *with_linked)?),
+        // The deleted clips are gone; every clip left must keep its partners.
+        Edit::RippleDelete { .. } => Some(Vec::new()),
+        _ => None,
+    })
 }
 
 /// Applies `edit` to `cx.seq`. The caller validates the result and discards it on error.

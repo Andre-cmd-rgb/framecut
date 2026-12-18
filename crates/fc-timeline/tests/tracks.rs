@@ -96,9 +96,9 @@ fn names_are_saved_and_read_back() {
     assert_eq!(loaded.to_json().unwrap(), json);
     assert_eq!(
         loaded.format_version(),
-        FormatVersion { major: 1, minor: 2 }
+        FormatVersion { major: 1, minor: 3 }
     );
-    assert_eq!(FormatVersion::CURRENT, FormatVersion { major: 1, minor: 2 });
+    assert_eq!(FormatVersion::CURRENT, FormatVersion { major: 1, minor: 3 });
 
     let mut value: Value = serde_json::from_str(&json).unwrap();
     let tracks = &value["sequences"][0]["tracks"];
@@ -120,8 +120,8 @@ fn names_are_saved_and_read_back() {
     assert!(Project::from_json(&value.to_string()).is_err());
 }
 
-/// A 1.1 file (transitions, a title, levels; no names) loads unchanged and saves as 1.2 with
-/// nothing else different.
+/// A 1.1 file (transitions, a title, levels; no names) loads unchanged and saves as 1.3 with
+/// nothing else different but the identity loading derived.
 #[test]
 fn version_1_1_files_load_unchanged() {
     let old = json!({
@@ -161,7 +161,8 @@ fn version_1_1_files_load_unchanged() {
     let seq = loaded.sequence(0).unwrap();
     assert!(seq.tracks().all(|t| t.name().is_none()));
     let mut expected = old;
-    expected["format_version"]["minor"] = json!(2);
+    expected["format_version"]["minor"] = json!(3);
+    expected["project_id"] = json!(loaded.id().to_string());
     let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
     assert_eq!(saved, expected);
 }

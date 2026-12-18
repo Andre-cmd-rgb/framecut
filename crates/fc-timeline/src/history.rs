@@ -67,6 +67,7 @@ impl Project {
             return Ok(created);
         }
         let before = std::mem::replace(&mut self.sequences[sequence], work);
+        self.revision += 1;
         let history = &mut self.history;
         history.redo.clear();
         history.undo.push_back(Step {
@@ -103,6 +104,7 @@ impl Project {
             return false;
         };
         std::mem::swap(&mut self.sequences[step.sequence], &mut step.state);
+        self.revision += 1;
         self.history.redo.push(step);
         true
     }
@@ -113,6 +115,7 @@ impl Project {
             return false;
         };
         std::mem::swap(&mut self.sequences[step.sequence], &mut step.state);
+        self.revision += 1;
         self.history.undo.push_back(step);
         true
     }

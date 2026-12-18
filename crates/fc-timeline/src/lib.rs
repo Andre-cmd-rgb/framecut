@@ -17,6 +17,12 @@
 //!   ([`Generator`]) draw titles and colors, and clips carry an [`Opacity`] or a [`Gain`] with
 //!   fades. [`Sequence::composite_at`] and [`Sequence::audio_parts`] report what to blend and
 //!   mix; [`Sequence::at`] and [`Sequence::audible`] remain for single-layer playback.
+//! - Files: [`Project::load_file`] reads within [`LoadLimits`] and refuses what is not a
+//!   project; [`Project::save_with`] never replaces anything but a version of a project, and
+//!   never a version someone else wrote since ([`Expect`]). Every time in a loaded or edited
+//!   sequence is within [`MAX_TIME`], so frame, sample and tick numbers computed from it fit.
+//!   [`Project::id`] and [`Project::revision`] tell the app which project a file or recovery
+//!   copy holds and whether edits arrived while it was written.
 
 mod composite;
 mod edit;
@@ -24,10 +30,12 @@ mod error;
 mod file;
 mod generator;
 mod history;
+mod identity;
 mod levels;
 mod math;
 mod model;
 mod query;
+mod save;
 mod transition;
 mod validate;
 
@@ -35,14 +43,17 @@ pub use composite::{
     AudioPart, ClipLayer, Composite, Envelope, LayerContent, Ramp, TransitionLayer, VideoLayer,
 };
 pub use edit::{Created, Edge, Edit, NewClip, Placement};
-pub use error::{EditError, FileError};
-pub use file::DroppedTransition;
+pub use error::{EditError, FileError, NotProject};
+pub use file::{DroppedTransition, LoadLimits, Loaded, PROJECT_EXTENSION};
 pub use generator::{ClipSource, Generator, NO_MEDIA};
 pub use history::DEFAULT_UNDO_LIMIT;
+pub use identity::{InvalidProjectId, ProjectId};
 pub use levels::{Gain, Opacity};
 pub use model::{
     Clip, FormatVersion, LinkGroup, MediaRef, Operation, Project, Sequence, Track, TrackFlags,
     TrackKind,
 };
 pub use query::{AudibleRange, Layer, Moment};
+pub use save::{DiskVersion, Expect, PortableFs, SaveFs, SaveOptions, Saved};
 pub use transition::{Alignment, Transition, TransitionId, TransitionKind, TransitionSpec};
+pub use validate::{MAX_SAMPLE_RATE, MAX_TIME};

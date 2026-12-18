@@ -528,3 +528,65 @@ fn ripple_trims_name_an_existing_clip() {
         EditError::NoSuchClip(ghost),
     );
 }
+
+/// With linked selection off, a ripple that would leave a split edit's sound behind its
+/// picture is refused, whichever edit ripples; trimming the named clip on its own stays
+/// allowed, and so does every ripple that moves each linked pair as one.
+#[test]
+fn unlinked_ripples_never_leave_a_split_edit_behind() {
+    let mut fx = fx();
+    let (va, _) = fx.append_av(10, 4);
+    let (vb, ab) = fx.append_av(30, 4);
+    let (vc, ac) = fx.append_av(50, 4);
+    // A J-cut into C: its sound starts a second before its picture.
+    fx.edit(trim(ab, Edge::Out, secs(-1)));
+    fx.edit(trim(ac, Edge::In, secs(-1)));
+    assert_eq!(fx.spans(fx.a1), spans(&[(0, 4), (4, 7), (7, 12)]));
+    let breaks = EditError::BreaksSync {
+        moved: vc,
+        partner: ac,
+    };
+    // Trimming B's picture alone would move C's picture but not its sound, which starts
+    // before B's cut.
+    for edit in [
+        ripple(vb, Edge::Out, secs(1), false),
+        ripple(vb, Edge::Out, secs(-1), false),
+        ripple(vb, Edge::In, secs(-1), false),
+        // So would closing B's gap, or slowing B down, without its sound.
+        Edit::RippleDelete {
+            clip: vb,
+            with_linked: false,
+        },
+        Edit::SetSpeed {
+            clip: vb,
+            speed: Rational::from_int(2),
+            ripple: true,
+            with_linked: false,
+        },
+    ] {
+        assert_eq!(fx.p.preview(0, &edit), Err(breaks.clone()), "{edit:?}");
+        fx.refuse(edit, breaks.clone());
+    }
+    assert!(breaks.to_string().contains("out of sync"), "{breaks}");
+    // With its sound, the J-cut moves as one.
+    fx.edit(ripple(vb, Edge::Out, secs(1), true));
+    assert_eq!(fx.spans(fx.v1), spans(&[(0, 4), (4, 9), (9, 13)]));
+    assert_eq!(fx.spans(fx.a1), spans(&[(0, 4), (4, 8), (8, 13)]));
+    // A's picture alone may get longer than its sound: everything after it moves as one.
+    fx.edit(ripple(va, Edge::Out, secs(1), false));
+    assert_eq!(fx.spans(fx.v1), spans(&[(0, 5), (5, 10), (10, 14)]));
+    assert_eq!(fx.spans(fx.a1), spans(&[(0, 4), (5, 9), (9, 14)]));
+    assert_eq!(
+        fx.clip(vc).timeline_start - fx.clip(ac).timeline_start,
+        secs(1),
+        "the J-cut keeps its lead"
+    );
+    // And B's picture alone may show other first frames when C's split edit moves as one.
+    fx.edit(ripple(vb, Edge::In, secs(-1), true));
+    fx.edit(ripple(va, Edge::In, secs(1), false));
+    assert_eq!(fx.clip(va).source_in, secs(11));
+    assert_eq!(
+        fx.clip(vc).timeline_start - fx.clip(ac).timeline_start,
+        secs(1)
+    );
+}

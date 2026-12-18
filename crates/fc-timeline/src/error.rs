@@ -104,6 +104,15 @@ pub enum EditError {
     InvalidGain { clip: ClipId },
     #[error("fades of {clip} must not be negative or together longer than the clip")]
     InvalidFade { clip: ClipId },
+    /// A time beyond [`crate::MAX_TIME`] either way, so far from any real footage that frame,
+    /// sample and tick numbers computed from it could overflow.
+    #[error("{0} is beyond the longest time Framecut supports")]
+    TimeOutOfRange(Time),
+    /// A ripple would move `moved` by a different amount than `partner`, a clip linked to it,
+    /// and change how their picture and sound line up (a J- or L-cut's sound left behind by
+    /// its picture, say). Include the linked clips in the edit, or unlink them first.
+    #[error("the ripple would move {moved} out of sync with its linked {partner}")]
+    BreaksSync { moved: ClipId, partner: ClipId },
 }
 
 /// Why a project could not be saved or loaded.
@@ -131,4 +140,66 @@ pub enum FileError {
     UnsupportedVersion(FormatVersion),
     #[error("project is inconsistent: {0}")]
     Invalid(#[source] EditError),
+    /// The file is not a Framecut project at all: a movie, a picture, a LUT, another
+    /// program's file. Loading stops after reading its first bytes.
+    #[error("not a Framecut project: {0}")]
+    NotAProject(NotProject),
+    /// Larger than any project Framecut writes ([`crate::LoadLimits::max_bytes`]).
+    #[error("the file is {size} bytes, more than the {limit} bytes Framecut reads as a project")]
+    TooLarge { size: u64, limit: u64 },
+    /// More of something than [`crate::LoadLimits`] allows.
+    #[error("the project has more {what} than the {limit} Framecut reads")]
+    TooComplex { what: &'static str, limit: u64 },
+    /// Projects are saved only to names ending in `.framecut` ([`crate::PROJECT_EXTENSION`]).
+    #[error("{} is not a project file name; project files end in .framecut", .path.display())]
+    NotProjectPath { path: PathBuf },
+    /// A save would have replaced `path`, which is not a Framecut project. Nothing was
+    /// written.
+    #[error("{} is not a Framecut project ({reason}); it was left as it is", .path.display())]
+    WouldReplace { path: PathBuf, reason: NotProject },
+    /// The app's [`crate::SaveFs::is_protected`] says `path` is one of the project's source
+    /// files (an original, a proxy, a LUT), whatever name it goes by. Nothing was written.
+    #[error("{} is a source file of the project; it was left as it is", .path.display())]
+    Protected { path: PathBuf },
+    /// Saving to a new name ([`crate::Expect::New`]) found a Framecut project there. Nothing
+    /// was written; ask before replacing it ([`crate::Expect::AnyProject`]).
+    #[error("{} already exists", .path.display())]
+    Exists { path: PathBuf },
+    /// The file is not what Framecut last read or wrote ([`crate::Expect::Unchanged`]):
+    /// another program or another Framecut changed it (`gone`: moved or deleted it), or it
+    /// changed while this save was being written. Nothing was replaced; ask before saving
+    /// over it ([`crate::Expect::AnyProject`]).
+    #[error("{} changed on disk since Framecut last read or saved it", .path.display())]
+    ChangedOnDisk { path: PathBuf, gone: bool },
+}
+
+/// Why a file is not a Framecut project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotProject {
+    /// Nothing in it, or only spaces.
+    Empty,
+    /// Binary data: a movie, a picture, a sound.
+    Binary,
+    /// Text that is not a project, such as a LUT or another program's settings.
+    Text,
+    /// JSON without the `format_version` every project starts with.
+    NoVersion,
+    /// Larger than any project ([`crate::LoadLimits::max_bytes`]).
+    TooLarge,
+    /// A folder.
+    Folder,
+}
+
+impl std::fmt::Display for NotProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NotProject::Empty => "the file is empty",
+            NotProject::Binary => "it holds binary data, such as a movie or a picture",
+            NotProject::Text => "it holds other text, such as a LUT",
+            NotProject::NoVersion => "it is JSON without a project format version",
+            NotProject::TooLarge => "it is larger than any project",
+            NotProject::Folder => "it is a folder",
+        })
+    }
 }
