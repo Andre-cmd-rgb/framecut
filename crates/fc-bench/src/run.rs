@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 
 use fc_color::ProfileRegistry;
 use fc_ffmpeg::FfmpegProvider;
-use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, Viewer};
-use fc_media::ProviderRegistry;
-use fc_playback::{Engine, EngineConfig, PlaybackState, ProbeResolver, SourceResolver, VideoSink};
+use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, RenderLook, Viewer};
+use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
+use fc_playback::{
+    Engine, EngineConfig, PlaybackState, PreviewQuality, ProbeResolver, SinkPresent,
+    SourceResolver, VideoSink,
+};
 use fc_power::{GpuPreference, PowerMonitor, ProfileKind, UserOverride};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,6 +24,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
+use crate::check::{self, Picture, Resolved};
+use crate::energy::{EnergyReport, RailMeter};
 use crate::{Args, RunReport, repo_root, script};
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -131,12 +136,67 @@ fn cpu_seconds() -> f64 {
     (ticks(kernel) + ticks(user)) as f64 * 1e-7
 }
 
-/// Battery samples taken while the run is measured.
+/// Battery samples taken while the run is measured, and the energy rail.
 #[derive(Default)]
 struct EnergyLog {
     start_mwh: Option<u32>,
     end_mwh: Option<u32>,
     rates: Vec<i32>,
+    /// Joules and seconds on the rail while idle, then while playing.
+    idle: Option<(f64, f64)>,
+    playing: Option<(f64, f64)>,
+}
+
+/// Passes every call to the real sink and, while armed, notes which source frame each
+/// present showed, for the frame checks. One push into preallocated room per present.
+struct RecordingSink {
+    inner: Arc<dyn VideoSink>,
+    armed: AtomicBool,
+    shown: Mutex<Vec<Option<Picture>>>,
+}
+
+impl RecordingSink {
+    fn note(&self, picture: Option<Picture>) {
+        if self.armed.load(Ordering::Relaxed) {
+            self.shown.lock().unwrap().push(picture);
+        }
+    }
+}
+
+impl VideoSink for RecordingSink {
+    fn device(&self) -> Option<Arc<dyn GpuDevice>> {
+        self.inner.device()
+    }
+    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+        self.note(Some(Picture {
+            pts: frame.pts,
+            duration: frame.duration,
+        }));
+        self.inner.show(frame, look)
+    }
+    fn show_gap(&self) -> Result<SinkPresent, String> {
+        self.note(None);
+        self.inner.show_gap()
+    }
+    fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
+        self.inner.set_preview_quality(quality, redraw)
+    }
+    fn prepare(&self, frame: &VideoFrame) {
+        self.inner.prepare(frame)
+    }
+}
+
+/// Samples `rail` every 2 s for `seconds`, from a restart. Joules and seconds, `None` if a
+/// reading failed.
+fn measure_idle(rail: &mut RailMeter, seconds: f64) -> Option<(f64, f64)> {
+    rail.restart();
+    let t0 = Instant::now();
+    let end = Duration::from_secs_f64(seconds);
+    while t0.elapsed() < end {
+        std::thread::sleep(end.saturating_sub(t0.elapsed()).min(Duration::from_secs(2)));
+        rail.sample();
+    }
+    rail.total()
 }
 
 pub fn run(args: &Args) -> Result<RunReport, String> {
@@ -216,12 +276,28 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         audio: !args.headless && !args.silent,
         ..EngineConfig::default()
     };
-    let engine = Arc::new(Engine::new(sink, providers, profile, config));
+    // Room for every present of the run, so recording allocates nothing while playing.
+    let room = (args.seconds * args.fps.as_f64() * 1.1) as usize + 64;
+    let recorder = Arc::new(RecordingSink {
+        inner: sink,
+        armed: AtomicBool::new(false),
+        shown: Mutex::new(Vec::with_capacity(room)),
+    });
+    let engine = Arc::new(Engine::new(recorder.clone(), providers, profile, config));
     let seq = Arc::new(script.project.sequence(script.sequence).unwrap().clone());
     let duration = seq.duration().as_secs_f64();
 
+    // The energy rail, if the machine has one (the battery only on battery power).
+    let on_battery = observation.source == fc_power::PowerSource::Battery;
+    let rail = RailMeter::open(fc_platform::energy_meter(), on_battery);
+    let rail_name = rail.as_ref().map(|r| (r.name().to_string(), r.kind()));
+    match &rail_name {
+        Some((name, kind)) => eprintln!("energy: rail {name} ({kind})"),
+        None => eprintln!("energy: no usable counter; energy unverified"),
+    }
+
     // Show the first frame, let decoders warm up, then measure from a clean trace.
-    engine.set_timeline(seq, resolver);
+    engine.set_timeline(seq.clone(), resolver.clone());
     let finished = Arc::new(AtomicBool::new(false));
     let audio_driven = Arc::new(AtomicBool::new(false));
     let energy = Arc::new(Mutex::new(EnergyLog::default()));
@@ -237,11 +313,25 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         let seconds = args.seconds.min(duration);
         let mut editor = editor;
         let edits = edits.clone();
+        let recorder = recorder.clone();
+        let mut rail = rail;
+        let idle_seconds = args.idle_seconds;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(800));
+            // Idle with the first frame shown: what net energy subtracts.
+            if let Some(r) = rail.as_mut()
+                && idle_seconds > 0.0
+            {
+                energy.lock().unwrap().idle = measure_idle(r, idle_seconds);
+            }
             engine.play();
             std::thread::sleep(Duration::from_millis(500));
+            recorder.shown.lock().unwrap().clear();
+            recorder.armed.store(true, Ordering::SeqCst);
             engine.reset_trace();
+            if let Some(r) = rail.as_mut() {
+                r.restart();
+            }
             audio_driven.store(engine.audio_driven(), Ordering::SeqCst);
             let cpu0 = cpu_seconds();
             let t0 = Instant::now();
@@ -266,6 +356,9 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
                 }
                 if t0.elapsed() >= next_sample {
                     next_sample += Duration::from_secs(2);
+                    if let Some(r) = rail.as_mut() {
+                        r.sample();
+                    }
                     if let Some(b) = monitor.battery()
                         && let Some(r) = b.rate_mw
                     {
@@ -276,8 +369,14 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
             *edits.lock().unwrap() = editor.as_ref().map_or(0, |e| e.edits);
             let wall = t0.elapsed().as_secs_f64();
             *measured.lock().unwrap() = (cpu_seconds() - cpu0, wall);
-            energy.lock().unwrap().end_mwh = monitor.battery().map(|b| b.capacity_mwh);
+            {
+                let mut e = energy.lock().unwrap();
+                e.end_mwh = monitor.battery().map(|b| b.capacity_mwh);
+                e.playing = rail.as_mut().and_then(RailMeter::total);
+            }
             engine.pause();
+            // After the pause, so every traced present is in the log; the checks pair them.
+            recorder.armed.store(false, Ordering::SeqCst);
             finished.store(true, Ordering::SeqCst);
             if let Some(h) = hwnd_raw {
                 // SAFETY: posting to a window owned by the main thread is allowed from any thread.
@@ -310,9 +409,63 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
     fc_playback::trace::write_jsonl(&events, &path).map_err(|e| e.to_string())?;
     eprintln!("trace: {}", path.display());
 
+    // What the frames need from compositing, and whether each showed what the timeline
+    // asks for.
+    let coverage = check::coverage(&seq, events.iter().map(|e| e.index));
+    let shown = std::mem::take(&mut *recorder.shown.lock().unwrap());
+    let resolve = |media: fc_core::MediaId| {
+        let r = resolver.preview(media, profile.preview)?;
+        Some(Resolved {
+            name: r.path.file_name()?.to_string_lossy().into_owned(),
+            start: r.start,
+        })
+    };
+    let audio_clock = audio_driven.load(Ordering::SeqCst);
+    let checks = check::check_frames(&seq, &events, &shown, &resolve, audio_clock);
+    if coverage.needs_compositing > 0 {
+        eprintln!(
+            "compositing: {} of {} frames need it (the engine shows the top file layer there)",
+            coverage.needs_compositing, coverage.frames
+        );
+    }
+    let problems = checks.problems(trace.frame_interval_ms);
+    if problems.is_empty() {
+        eprintln!(
+            "frame checks: {} presents match the timeline ({} unchecked, {} repeats)",
+            checks.checked, checks.unchecked, checks.repeated
+        );
+    } else {
+        eprintln!("frame checks failed:\n  {}", problems.join("\n  "));
+    }
+
     let (cpu, wall) = *measured.lock().unwrap();
     let e = energy.lock().unwrap();
-    let on_battery = observation.source == fc_power::PowerSource::Battery;
+    let energy_report = match (&rail_name, e.playing) {
+        (Some((rail, kind)), Some((joules, seconds))) => Some(EnergyReport {
+            rail: rail.clone(),
+            kind: kind.clone(),
+            joules,
+            seconds,
+            idle_watts: e.idle.filter(|(_, s)| *s > 0.0).map(|(j, s)| j / s),
+            idle_seconds: e.idle.map_or(0.0, |(_, s)| s),
+        }),
+        _ => None,
+    };
+    if let Some(r) = &energy_report {
+        match r.net_per_minute() {
+            Some(net) => eprintln!(
+                "energy: {:.1} J over {:.1} s on {}, idle {:.2} W, net {net:.1} J per playback minute",
+                r.joules,
+                r.seconds,
+                r.rail,
+                r.idle_watts.unwrap_or_default()
+            ),
+            None => eprintln!(
+                "energy: {:.1} J over {:.1} s on {}; idle unknown, net unverified",
+                r.joules, r.seconds, r.rail
+            ),
+        }
+    }
     let battery_energy_mwh = match (e.start_mwh, e.end_mwh) {
         (Some(a), Some(b)) if on_battery => Some(a as f64 - b as f64),
         _ => None,
@@ -334,10 +487,16 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         battery_energy_mwh,
         battery_power_mw,
         wall_seconds: wall,
-        audio_clock: audio_driven.load(Ordering::SeqCst),
+        audio_clock,
         audio: engine.audio_stats(),
         headless: args.headless,
         edits: *edits.lock().unwrap(),
+        script_name: Some(args.script.clone()),
+        seconds: Some(args.seconds),
+        size: Some(args.size),
+        energy: energy_report,
+        coverage: Some(coverage),
+        checks: Some(checks),
     })
 }
 

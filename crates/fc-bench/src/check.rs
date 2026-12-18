@@ -1,0 +1,623 @@
+//! What a run showed, checked against the timeline.
+//!
+//! [`coverage`] counts the frames that need compositing (transitions, titles, translucent or
+//! stacked layers). Until compositing lands, the engine shows only the top file layer there;
+//! the counts say how much of a run each wave changes.
+//!
+//! [`check_frames`] pairs each traced present with the source timestamp the sink received and
+//! compares it with what the timeline asks for at that frame: the right file, and the last
+//! source frame at or before the wanted time. Where the next source frame starts comes from
+//! the run itself (the same file's frames it showed) or, when the run never showed it, from
+//! the frame's duration. A present is stale when that next frame was already due, frozen
+//! when two were. Nothing is decoded again.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use fc_core::{MediaId, Time};
+use fc_playback::TraceEvent;
+use fc_timeline::{ClipSource, LayerContent, Sequence, TrackKind, TransitionKind};
+use serde::{Deserialize, Serialize};
+
+/// Frames of a run by what compositing needs to draw them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// Presented frames counted.
+    pub frames: u32,
+    /// Frames that are more than one full-opacity file (or a gap): the current engine shows
+    /// only the top file there.
+    pub needs_compositing: u32,
+    /// Frames with more than one layer (titles or files over files).
+    pub layered: u32,
+    pub max_layers: u32,
+    /// Frames inside a transition, and of those dissolves, dips and joins of two parts of
+    /// one file.
+    pub transitions: u32,
+    pub dissolves: u32,
+    pub dips: u32,
+    pub same_file_joins: u32,
+    /// Frames with a title.
+    pub titles: u32,
+    /// Frames with a layer below full opacity (fades included).
+    pub partial_opacity: u32,
+}
+
+/// Counts `indices` (timeline frames that were presented) of `seq` by what they need.
+pub fn coverage(seq: &Sequence, indices: impl IntoIterator<Item = i64>) -> Coverage {
+    let mut c = Coverage::default();
+    for index in indices {
+        let comp = seq.composite_at_frame(index);
+        c.frames += 1;
+        let layers = comp.layers.len() as u32;
+        c.max_layers = c.max_layers.max(layers);
+        if layers > 1 {
+            c.layered += 1;
+        }
+        let direct = match comp.layers.as_slice() {
+            [] => true,
+            [l] => match &l.content {
+                LayerContent::Clip(cl) => {
+                    matches!(cl.source, ClipSource::Media(_)) && cl.opacity >= 1.0
+                }
+                LayerContent::Transition(_) => false,
+            },
+            _ => false,
+        };
+        if !direct {
+            c.needs_compositing += 1;
+        }
+        let mut title = false;
+        let mut partial = false;
+        let mut transition = None;
+        for l in &comp.layers {
+            if let LayerContent::Transition(t) = &l.content {
+                transition = Some(t);
+            }
+            for cl in l.clips() {
+                title |= matches!(cl.source, ClipSource::Generator(g) if g.is_title());
+                partial |= cl.opacity < 1.0;
+            }
+        }
+        if let Some(t) = transition {
+            c.transitions += 1;
+            match t.kind {
+                TransitionKind::DipToBlack | TransitionKind::DipToWhite => c.dips += 1,
+                _ => c.dissolves += 1,
+            }
+            if let (ClipSource::Media(a), ClipSource::Media(b)) =
+                (t.outgoing.source, t.incoming.source)
+                && a == b
+            {
+                c.same_file_joins += 1;
+            }
+        }
+        c.titles += u32::from(title);
+        c.partial_opacity += u32::from(partial);
+    }
+    c
+}
+
+/// How a run's presents compare with the timeline.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameChecks {
+    /// Presents compared with the timeline.
+    pub checked: u32,
+    /// Presents that could not be paired with what the sink received, or whose media did
+    /// not resolve.
+    pub unchecked: u32,
+    /// Showed another file than the timeline's top file layer, or a picture in a gap, or a
+    /// gap over a clip.
+    pub wrong_source: u32,
+    /// Showed a source frame when the next one (shown elsewhere in the run) was already due.
+    pub stale: u32,
+    /// Showed a source frame when two or more newer ones were due: the picture froze.
+    pub frozen: u32,
+    /// Showed a source frame later than the wanted time while an earlier one existed.
+    pub ahead: u32,
+    /// Presents repeating the picture before them (a 24 fps source on a 60 fps timeline
+    /// repeats every source frame two or three times). Not a failure: what compositing can
+    /// skip redrawing.
+    pub repeated: u32,
+    /// The largest |video - audio clock| offset at hand-off, when the audio device timed the
+    /// run. `None` when headless or silent: no audio clock to compare with.
+    pub max_av_offset_ms: Option<f64>,
+    /// Segments (V1 clips) with a failing present, first ones first (at most 20).
+    pub failing_segments: Vec<SegmentCheck>,
+    /// How many segments failed in all.
+    pub failing_segment_count: u32,
+    pub segments: u32,
+}
+
+impl FrameChecks {
+    /// Presents that failed a check.
+    pub fn failures(&self) -> u32 {
+        self.wrong_source + self.stale + self.frozen + self.ahead
+    }
+
+    /// A/V offset over one frame interval, where measured.
+    pub fn av_out_of_sync(&self, interval_ms: f64) -> bool {
+        self.max_av_offset_ms.is_some_and(|ms| ms > interval_ms)
+    }
+
+    /// The failures as readable lines, empty when every check passed.
+    pub fn problems(&self, interval_ms: f64) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, n) in [
+            ("wrong source", self.wrong_source),
+            ("stale frames", self.stale),
+            ("frozen frames", self.frozen),
+            ("frames ahead of time", self.ahead),
+        ] {
+            if n > 0 {
+                out.push(format!("{name}: {n}"));
+            }
+        }
+        if self.av_out_of_sync(interval_ms) {
+            out.push(format!(
+                "A/V offset {:.1} ms is over one frame ({interval_ms:.1} ms)",
+                self.max_av_offset_ms.unwrap_or_default()
+            ));
+        }
+        for s in &self.failing_segments {
+            out.push(format!(
+                "  segment {} at {:.2} s ({}): {} presents, {} wrong source, {} stale, {} frozen, {} ahead",
+                s.segment, s.start_s, s.source, s.presents, s.wrong_source, s.stale, s.frozen, s.ahead
+            ));
+        }
+        out
+    }
+}
+
+/// One V1 clip's presents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegmentCheck {
+    pub segment: u32,
+    pub start_s: f64,
+    pub source: String,
+    pub presents: u32,
+    pub wrong_source: u32,
+    pub stale: u32,
+    pub frozen: u32,
+    pub ahead: u32,
+}
+
+/// The source frame a sink call showed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picture {
+    /// Presentation timestamp, including the stream's start.
+    pub pts: Time,
+    /// How long the frame lasts, when the decoder knows.
+    pub duration: Option<Time>,
+}
+
+/// How many source frames newer than `p` were due at `wanted` (`p.pts <= wanted`). The run's
+/// own frames of that file (`frames`, sorted) say where the next frame starts when it was
+/// shown and follows within a frame and a half. Otherwise (a repeat replaced it) the frame's
+/// own duration does, but only for files the run showed densely (`gap`, the median spacing
+/// of their shown frames, within a frame and a half): a 60 fps file on a 24 fps timeline
+/// skips frames by design, and a variable-rate file may report nominal durations.
+fn newer_due(frames: &[Time], p: Picture, wanted: Time, gap: Option<Time>) -> usize {
+    let after = frames.partition_point(|f| *f <= p.pts);
+    let by_seen = frames.partition_point(|f| *f <= wanted) - after;
+    let Some(d) = p.duration.filter(|d| d.seconds().is_positive()) else {
+        return by_seen;
+    };
+    let near = d + d.scale(fc_core::Rational::new(1, 2));
+    let follows = frames.get(after).is_some_and(|next| *next - p.pts < near);
+    if follows || !gap.is_some_and(|g| g < near) {
+        return by_seen;
+    }
+    // The next frame starts one duration later; count whole durations up to `wanted`.
+    let mut n = 0;
+    let mut next = p.pts + d;
+    while next <= wanted && n < 3 {
+        n += 1;
+        next += d;
+    }
+    by_seen.max(n)
+}
+
+/// The median spacing of sorted frame times, `None` for fewer than two.
+fn median_gap(frames: &[Time]) -> Option<Time> {
+    let mut gaps: Vec<Time> = frames.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort();
+    gaps.get(gaps.len() / 2).copied()
+}
+
+/// What a present should show: `None` when its media did not resolve; inside, `None` for a
+/// gap, else the file name and the wanted media time.
+type Wanted = Option<Option<(Arc<str>, Time)>>;
+
+/// What a source resolves to for preview: the file name traces show, and the media time of
+/// source time zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    pub name: String,
+    pub start: Time,
+}
+
+/// Checks `events` (one per present, from the trace) against `seq`. `shown` holds, per sink
+/// call while the run was measured, the timestamp of the frame it got (`None` for a gap);
+/// the two are paired by order, allowing a few calls at either end that only one side saw.
+/// `resolve` gives each media's preview source.
+pub fn check_frames(
+    seq: &Sequence,
+    events: &[TraceEvent],
+    shown: &[Option<Picture>],
+    resolve: &dyn Fn(MediaId) -> Option<Resolved>,
+    audio_clock: bool,
+) -> FrameChecks {
+    let mut resolved: HashMap<MediaId, Option<Resolved>> = HashMap::new();
+    // Expected file and wanted media time per event; `None` inside for a gap, outer `None`
+    // when the media didn't resolve.
+    let expected: Vec<Wanted> = events
+        .iter()
+        .map(|e| {
+            let Some(layer) = seq.at_frame(e.index).video.first().copied() else {
+                return Some(None);
+            };
+            let r = resolved
+                .entry(layer.media)
+                .or_insert_with(|| resolve(layer.media))
+                .clone()?;
+            Some(Some((Arc::from(r.name), r.start + layer.source_time)))
+        })
+        .collect();
+
+    let offset = align(events, shown, &expected);
+    let pair = |i: usize| -> Option<Option<Picture>> {
+        let j = i as isize + offset;
+        (j >= 0).then(|| shown.get(j as usize).copied()).flatten()
+    };
+
+    // Source frames each file showed in the run.
+    let mut seen: HashMap<Arc<str>, Vec<Time>> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Some(Some(p)) = pair(i)
+            && !e.source.is_empty()
+        {
+            seen.entry(e.source.clone()).or_default().push(p.pts);
+        }
+    }
+    for v in seen.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+    let gaps: HashMap<Arc<str>, Option<Time>> = seen
+        .iter()
+        .map(|(k, v)| (k.clone(), median_gap(v)))
+        .collect();
+
+    // Segments: the clips of V1, by start.
+    let starts: Vec<Time> = seq
+        .tracks_of(TrackKind::Video)
+        .next()
+        .map(|t| t.clips().iter().map(|c| c.timeline_start).collect())
+        .unwrap_or_default();
+    let rate = seq.frame_rate();
+    let mut segments: Vec<SegmentCheck> = starts
+        .iter()
+        .enumerate()
+        .map(|(n, start)| SegmentCheck {
+            segment: n as u32,
+            start_s: start.as_secs_f64(),
+            ..Default::default()
+        })
+        .collect();
+
+    let mut out = FrameChecks {
+        segments: segments.len() as u32,
+        ..Default::default()
+    };
+    let mut previous: Option<(Arc<str>, Time)> = None;
+    for (i, e) in events.iter().enumerate() {
+        let (Some(want), Some(got)) = (&expected[i], pair(i)) else {
+            out.unchecked += 1;
+            previous = None;
+            continue;
+        };
+        out.checked += 1;
+        let t = rate.time_of_frame(e.index);
+        let seg = starts
+            .partition_point(|s| *s <= t)
+            .checked_sub(1)
+            .and_then(|k| segments.get_mut(k));
+        let mut verdict = Verdict::default();
+        match (want, got) {
+            (None, None) => {}
+            (Some((name, wanted)), Some(p)) if *name == e.source => {
+                let frames = seen.get(&e.source).map_or(&[][..], Vec::as_slice);
+                if p.pts > *wanted {
+                    // Fine only when nothing earlier exists (before a file's first frame).
+                    verdict.ahead = frames.first().is_some_and(|f| f <= wanted);
+                } else {
+                    let newer =
+                        newer_due(frames, p, *wanted, gaps.get(&e.source).copied().flatten());
+                    verdict.stale = newer == 1;
+                    verdict.frozen = newer >= 2;
+                }
+                if !e.starts_run && previous.as_ref() == Some(&(e.source.clone(), p.pts)) {
+                    out.repeated += 1;
+                }
+                previous = Some((e.source.clone(), p.pts));
+            }
+            _ => verdict.wrong_source = true,
+        }
+        if got.is_none() {
+            previous = None;
+        }
+        out.wrong_source += u32::from(verdict.wrong_source);
+        out.stale += u32::from(verdict.stale);
+        out.frozen += u32::from(verdict.frozen);
+        out.ahead += u32::from(verdict.ahead);
+        if let Some(s) = seg {
+            s.presents += 1;
+            if s.source.is_empty() {
+                s.source = e.source.to_string();
+            }
+            s.wrong_source += u32::from(verdict.wrong_source);
+            s.stale += u32::from(verdict.stale);
+            s.frozen += u32::from(verdict.frozen);
+            s.ahead += u32::from(verdict.ahead);
+        }
+    }
+    let failing: Vec<SegmentCheck> = segments
+        .into_iter()
+        .filter(|s| s.wrong_source + s.stale + s.frozen + s.ahead > 0)
+        .collect();
+    out.failing_segment_count = failing.len() as u32;
+    out.failing_segments = failing.into_iter().take(20).collect();
+    if audio_clock {
+        out.max_av_offset_ms = events
+            .iter()
+            .filter(|e| !e.starts_run)
+            .map(|e| e.late_ms.abs())
+            .max_by(f64::total_cmp);
+    }
+    out
+}
+
+#[derive(Default)]
+struct Verdict {
+    wrong_source: bool,
+    stale: bool,
+    frozen: bool,
+    ahead: bool,
+}
+
+/// The offset `k` pairing `events[i]` with `shown[i + k]` that fits best: the smallest total
+/// of how far each shown frame lies before its wanted time (a gap paired with a gap costs
+/// nothing; anything else, a frame after its wanted time or more than a quarter second
+/// before, costs a quarter second). Calls only one side saw sit at either end, so offsets
+/// around the length difference are tried; ties go to the smallest.
+fn align(events: &[TraceEvent], shown: &[Option<Picture>], expected: &[Wanted]) -> isize {
+    let diff = shown.len() as isize - events.len() as isize;
+    const MISS: f64 = 0.25;
+    let cost = |k: isize| -> f64 {
+        (0..events.len())
+            .map(|i| {
+                let j = i as isize + k;
+                let Some(got) = (j >= 0).then(|| shown.get(j as usize)).flatten() else {
+                    return MISS;
+                };
+                match (&expected[i], got) {
+                    (Some(None), None) => 0.0,
+                    (Some(Some((_, w))), Some(p)) if p.pts <= *w => {
+                        (*w - p.pts).as_secs_f64().min(MISS)
+                    }
+                    _ => MISS,
+                }
+            })
+            .sum()
+    };
+    let mut ks: Vec<isize> = (diff.min(0) - 3..=diff.max(0) + 3).collect();
+    ks.sort_by_key(|k| k.abs());
+    let mut best = (f64::INFINITY, 0isize);
+    for k in ks {
+        let c = cost(k);
+        if c < best.0 {
+            best = (c, k);
+        }
+    }
+    best.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script;
+    use fc_core::{FrameRate, Rational};
+    use std::path::Path;
+
+    fn event(index: i64, source: &str) -> TraceEvent {
+        TraceEvent {
+            index,
+            due_ms: 0.0,
+            clock_ms: 0.0,
+            late_ms: 0.0,
+            wall_ms: 0.0,
+            dropped_before: 0,
+            queue_depth: 0,
+            decode_ms: 0.0,
+            present_ms: 0.0,
+            zero_copy: false,
+            proxy: false,
+            source: Arc::from(source),
+            decode_path: Arc::from(""),
+            profile: Arc::from(""),
+            error: None,
+            starts_run: index == 0,
+            skipped_before: 0,
+            at_risk: false,
+            reduced: false,
+            resolve_ms: 0.0,
+            lock_wait_ms: 0.0,
+            submit_ms: 0.0,
+        }
+    }
+
+    /// A run of `script` played perfectly: each present shows the last source frame (on the
+    /// source's own grid, from a nonzero stream start) at or before the wanted time.
+    fn perfect(
+        name: &str,
+        rate: FrameRate,
+        seconds: f64,
+    ) -> (Sequence, Vec<TraceEvent>, Vec<Option<Picture>>) {
+        let s = script::build_unchecked(name, rate, seconds, Path::new("media"), false).unwrap();
+        let seq = s.project.sequence(s.sequence).unwrap().clone();
+        let n = rate.frame_at(seq.duration(), fc_core::Rounding::Down);
+        let mut events = Vec::new();
+        let mut shown = Vec::new();
+        for i in 0..n {
+            let Some(l) = seq.at_frame(i).video.first().copied() else {
+                events.push(event(i, ""));
+                shown.push(None);
+                continue;
+            };
+            let (name, src_rate) = source(&s, l.media);
+            // Last source frame at or before the wanted time, on the source's own grid.
+            let k = src_rate.frame_at(l.source_time, fc_core::Rounding::Down);
+            events.push(event(i, &name));
+            shown.push(Some(Picture {
+                pts: START + src_rate.time_of_frame(k),
+                duration: Some(src_rate.frame_duration()),
+            }));
+        }
+        (seq, events, shown)
+    }
+
+    const START: Time = Time::from_seconds(Rational::from_int(10));
+
+    fn source(s: &script::Script, media: MediaId) -> (String, FrameRate) {
+        let i = s.media.iter().position(|(m, _)| *m == media).unwrap();
+        let c = &script::CLIPS[i];
+        (
+            c.file.rsplit('/').next().unwrap().to_string(),
+            FrameRate::new(c.average_rate.0, c.average_rate.1),
+        )
+    }
+
+    fn resolver(name: &str, rate: FrameRate) -> impl Fn(MediaId) -> Option<Resolved> {
+        let s = script::build_unchecked(name, rate, 30.0, Path::new("media"), false).unwrap();
+        move |m| {
+            Some(Resolved {
+                name: source(&s, m).0,
+                start: START,
+            })
+        }
+    }
+
+    #[test]
+    fn a_perfect_run_passes_and_counts_held_frames() {
+        for (name, rate) in [
+            ("cuts", FrameRate::FPS_24),
+            ("mixed-rate", FrameRate::FPS_60),
+        ] {
+            let (seq, events, shown) = perfect(name, rate, 30.0);
+            let c = check_frames(&seq, &events, &shown, &resolver(name, rate), false);
+            assert_eq!(c.failures(), 0, "{name}: {c:?}");
+            assert_eq!(c.checked as usize, events.len());
+            assert_eq!(c.unchecked, 0);
+            assert!(c.problems(1000.0 / 24.0).is_empty());
+            if name == "mixed-rate" {
+                // 24 fps on 60: three of every five presents repeat.
+                assert!(c.repeated as usize > events.len() / 2, "{}", c.repeated);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_frozen_and_wrong_pictures_fail_in_their_segment() {
+        let rate = FrameRate::FPS_24;
+        let (seq, events, mut shown) = perfect("cuts", rate, 30.0);
+        // Frame 80 repeats frame 79 (one newer frame due): stale.
+        shown[80] = shown[79];
+        // Frames 100..=103 hold frame 99: 100 is one behind (stale), 101..=103 two or more
+        // (frozen). Frame 80 and 100..=103 were never shown, so frame durations tell.
+        for i in 100..=103 {
+            shown[i] = shown[99];
+        }
+        // Frame 200 shows frame 201's picture: ahead.
+        shown[200] = shown[201];
+        let mut events = events;
+        // Frame 300 claims another file.
+        events[300].source = Arc::from("other.mov");
+        let c = check_frames(&seq, &events, &shown, &resolver("cuts", rate), false);
+        assert_eq!(
+            (c.stale, c.frozen, c.ahead, c.wrong_source),
+            (2, 3, 1, 1),
+            "{c:?}"
+        );
+        // Frames 80 and 100..103 are in segment 1 (3 s shots), 200 in 2, 300 in 4.
+        let segs: Vec<u32> = c.failing_segments.iter().map(|s| s.segment).collect();
+        assert_eq!(segs, vec![1, 2, 4]);
+        assert_eq!(c.failing_segment_count, 3);
+        assert!(!c.problems(41.7).is_empty());
+    }
+
+    #[test]
+    fn pairs_presents_the_trace_missed_at_either_end() {
+        // A single shot is the hard case: pairing off by one is also within a frame.
+        for (name, rate) in [
+            ("cuts", FrameRate::FPS_24),
+            ("single:C076", FrameRate::FPS_24),
+            ("mixed-rate", FrameRate::FPS_60),
+        ] {
+            let (seq, events, shown) = perfect(name, rate, 20.0);
+            let r = resolver(name, rate);
+            // The sink saw two calls before the trace was reset and one after it was read.
+            let mut more = vec![shown[0], shown[0]];
+            more.extend(shown.iter().copied());
+            more.push(*shown.last().unwrap());
+            let c = check_frames(&seq, &events, &more, &r, false);
+            assert_eq!(c.failures(), 0, "{name}: {c:?}");
+            assert_eq!(c.unchecked, 0, "{name}");
+            // And the trace saw a present the sink log missed at the start.
+            let c = check_frames(&seq, &events, &shown[1..], &r, false);
+            assert_eq!(c.failures(), 0, "{name}: {c:?}");
+            assert_eq!(c.unchecked, 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn av_offset_is_measured_only_with_an_audio_clock() {
+        let rate = FrameRate::FPS_24;
+        let (seq, mut events, shown) = perfect("cuts", rate, 10.0);
+        events[50].late_ms = -50.0;
+        let r = resolver("cuts", rate);
+        let quiet = check_frames(&seq, &events, &shown, &r, false);
+        assert_eq!(quiet.max_av_offset_ms, None);
+        assert!(!quiet.av_out_of_sync(41.7));
+        let timed = check_frames(&seq, &events, &shown, &r, true);
+        assert_eq!(timed.max_av_offset_ms, Some(50.0));
+        assert!(timed.av_out_of_sync(41.7));
+    }
+
+    #[test]
+    fn coverage_counts_what_compositing_draws() {
+        let s =
+            script::build_unchecked("dissolves", FrameRate::FPS_24, 24.0, Path::new("m"), false)
+                .unwrap();
+        let seq = s.project.sequence(s.sequence).unwrap();
+        let c = coverage(seq, 0..24 * 24);
+        assert_eq!(c.frames, 576);
+        // Two cycles: per cycle two 12-frame dissolves and a 12-frame dip, the first dissolve
+        // a same-file join; the last cycle's dip is the sequence's last join, which exists.
+        assert_eq!(c.transitions, 2 * 36);
+        assert_eq!(c.dissolves, 48);
+        assert_eq!(c.dips, 24);
+        assert_eq!(c.same_file_joins, 24);
+        // Two 2 s lower thirds across the dips.
+        assert_eq!(c.titles, 2 * 48);
+        assert_eq!(c.max_layers, 2);
+        assert!(c.needs_compositing >= c.transitions);
+        let plain = script::build_unchecked("cuts", FrameRate::FPS_24, 24.0, Path::new("m"), false)
+            .unwrap();
+        let c = coverage(plain.project.sequence(plain.sequence).unwrap(), 0..24 * 24);
+        assert_eq!(c.needs_compositing, 0);
+        let o = script::build_unchecked("opacity", FrameRate::FPS_24, 24.0, Path::new("m"), false)
+            .unwrap();
+        let c = coverage(o.project.sequence(o.sequence).unwrap(), 0..24 * 24);
+        assert!(c.partial_opacity > 0 && c.layered == c.partial_opacity);
+    }
+}
