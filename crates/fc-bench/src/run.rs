@@ -24,7 +24,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use crate::check::{self, Picture, Resolved};
+use fc_core::{FrameRate, Rounding, Time};
+
+use crate::check::{self, Picture, Resolved, Shown};
 use crate::energy::{EnergyReport, RailMeter};
 use crate::{Args, RunReport, repo_root, script};
 
@@ -148,17 +150,41 @@ struct EnergyLog {
 }
 
 /// Passes every call to the real sink and, while armed, notes which source frame each
-/// present showed, for the frame checks. One push into preallocated room per present.
+/// present showed and for which timeline frame, for the frame checks. One push into
+/// preallocated room per present.
+///
+/// The sink call doesn't say which timeline frame it is for; the engine's position report
+/// right after it (on the same present thread, after the trace event) does. So each call
+/// leaves its picture pending and the next report while playing files it under that frame:
+/// the checks then pair trace events and pictures by index, exactly.
 struct RecordingSink {
     inner: Arc<dyn VideoSink>,
+    rate: FrameRate,
     armed: AtomicBool,
-    shown: Mutex<Vec<Option<Picture>>>,
+    log: Mutex<ShownLog>,
+}
+
+#[derive(Default)]
+struct ShownLog {
+    /// The picture of the last sink call, until a position report files it.
+    pending: Option<Option<Picture>>,
+    shown: Vec<Shown>,
 }
 
 impl RecordingSink {
     fn note(&self, picture: Option<Picture>) {
-        if self.armed.load(Ordering::Relaxed) {
-            self.shown.lock().unwrap().push(picture);
+        self.log.lock().unwrap().pending = Some(picture);
+    }
+
+    /// The engine reported `due` after a present (or a pause or stop, which drew nothing).
+    fn presented(&self, due: Time, state: PlaybackState) {
+        let mut log = self.log.lock().unwrap();
+        let Some(picture) = log.pending.take() else {
+            return;
+        };
+        if state == PlaybackState::Playing && self.armed.load(Ordering::SeqCst) {
+            let index = self.rate.frame_at(due, Rounding::Down);
+            log.shown.push((index, picture));
         }
     }
 }
@@ -199,7 +225,8 @@ fn measure_idle(rail: &mut RailMeter, seconds: f64) -> Option<(f64, f64)> {
     rail.total()
 }
 
-pub fn run(args: &Args) -> Result<RunReport, String> {
+/// Plays the script and measures it: the report and the traced presents.
+pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), String> {
     // Calibrate before measuring.
     #[cfg(target_arch = "x86_64")]
     tsc_hz();
@@ -278,13 +305,21 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
     };
     // Room for every present of the run, so recording allocates nothing while playing.
     let room = (args.seconds * args.fps.as_f64() * 1.1) as usize + 64;
+    let seq = Arc::new(script.project.sequence(script.sequence).unwrap().clone());
     let recorder = Arc::new(RecordingSink {
         inner: sink,
+        rate: seq.frame_rate(),
         armed: AtomicBool::new(false),
-        shown: Mutex::new(Vec::with_capacity(room)),
+        log: Mutex::new(ShownLog {
+            pending: None,
+            shown: Vec::with_capacity(room),
+        }),
     });
     let engine = Arc::new(Engine::new(recorder.clone(), providers, profile, config));
-    let seq = Arc::new(script.project.sequence(script.sequence).unwrap().clone());
+    {
+        let recorder = recorder.clone();
+        engine.on_position(move |due, state| recorder.presented(due, state));
+    }
     let duration = seq.duration().as_secs_f64();
 
     // The energy rail, if the machine has one (the battery only on battery power).
@@ -326,7 +361,7 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
             }
             engine.play();
             std::thread::sleep(Duration::from_millis(500));
-            recorder.shown.lock().unwrap().clear();
+            recorder.log.lock().unwrap().shown.clear();
             recorder.armed.store(true, Ordering::SeqCst);
             engine.reset_trace();
             if let Some(r) = rail.as_mut() {
@@ -403,16 +438,15 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         return Err("window closed before the run finished".into());
     }
 
+    // Saved with the summary once the run is judged (a failed run must not replace the
+    // baseline's trace).
     let events = engine.trace_events();
     let trace = engine.trace_summary();
-    let path = root.join("traces").join(format!("{}.jsonl", args.label));
-    fc_playback::trace::write_jsonl(&events, &path).map_err(|e| e.to_string())?;
-    eprintln!("trace: {}", path.display());
 
     // What the frames need from compositing, and whether each showed what the timeline
     // asks for.
     let coverage = check::coverage(&seq, events.iter().map(|e| e.index));
-    let shown = std::mem::take(&mut *recorder.shown.lock().unwrap());
+    let shown = std::mem::take(&mut recorder.log.lock().unwrap().shown);
     let resolve = |media: fc_core::MediaId| {
         let r = resolver.preview(media, profile.preview)?;
         Some(Resolved {
@@ -461,8 +495,11 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
                 r.idle_watts.unwrap_or_default()
             ),
             None => eprintln!(
-                "energy: {:.1} J over {:.1} s on {}; idle unknown, net unverified",
-                r.joules, r.seconds, r.rail
+                "energy: {:.1} J over {:.1} s on {}; net unverified: {}",
+                r.joules,
+                r.seconds,
+                r.rail,
+                r.unmeasured().unwrap_or_default()
             ),
         }
     }
@@ -472,7 +509,7 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
     };
     let battery_power_mw = (on_battery && !e.rates.is_empty())
         .then(|| -(e.rates.iter().map(|&r| r as f64).sum::<f64>() / e.rates.len() as f64));
-    Ok(RunReport {
+    let report = RunReport {
         label: args.label.clone(),
         script: script.description,
         fps: args.fps.as_f64(),
@@ -497,7 +534,8 @@ pub fn run(args: &Args) -> Result<RunReport, String> {
         energy: energy_report,
         coverage: Some(coverage),
         checks: Some(checks),
-    })
+    };
+    Ok((report, events))
 }
 
 /// Edits the timeline during playback: a grade change on the clip under the playhead (the

@@ -4,8 +4,10 @@
 //! stacked layers). Until compositing lands, the engine shows only the top file layer there;
 //! the counts say how much of a run each wave changes.
 //!
-//! [`check_frames`] pairs each traced present with the source timestamp the sink received and
-//! compares it with what the timeline asks for at that frame: the right file, and the last
+//! [`check_frames`] pairs each traced present with the source timestamp the sink received for
+//! that timeline frame (the engine reports each present's frame right after the sink call, so
+//! pairing is exact, never a best fit that could absorb a lag) and compares it with what the
+//! timeline asks for at that frame: the right file, and the last
 //! source frame at or before the wanted time. Where the next source frame starts comes from
 //! the run itself (the same file's frames it showed) or, when the run never showed it, from
 //! the frame's duration. A present is stale when that next frame was already due, frozen
@@ -103,7 +105,8 @@ pub struct FrameChecks {
     /// Presents compared with the timeline.
     pub checked: u32,
     /// Presents that could not be paired with what the sink received, or whose media did
-    /// not resolve.
+    /// not resolve. At most [`MAX_UNCHECKED`] is expected: a present at either end of the
+    /// measured stretch that only one side saw.
     pub unchecked: u32,
     /// Showed another file than the timeline's top file layer, or a picture in a gap, or a
     /// gap over a clip.
@@ -151,6 +154,12 @@ impl FrameChecks {
             if n > 0 {
                 out.push(format!("{name}: {n}"));
             }
+        }
+        if self.unchecked > MAX_UNCHECKED {
+            out.push(format!(
+                "presents not checked: {} (more than the {MAX_UNCHECKED} a run's ends explain)",
+                self.unchecked
+            ));
         }
         if self.av_out_of_sync(interval_ms) {
             out.push(format!(
@@ -236,14 +245,46 @@ pub struct Resolved {
     pub start: Time,
 }
 
+/// What the sink got for one present while the run was measured: the present's timeline
+/// frame index and the picture (`None` for a gap).
+pub type Shown = (i64, Option<Picture>);
+
+/// Presents at the ends of a run that only one side may have seen: one shown before the
+/// trace was reset, one traced after the sink stopped recording.
+pub const MAX_UNCHECKED: u32 = 2;
+
+/// How far ahead in `shown` a present's own entry may lie: entries only the sink saw (before
+/// the trace was reset) are skipped.
+const PAIR_WINDOW: usize = 8;
+
+/// Pairs each event with the next entry of `shown` for the same timeline index, in order,
+/// so an index presented twice (after a restart) pairs in turn. `None` where the sink saw no
+/// such present.
+fn pair(events: &[TraceEvent], shown: &[Shown]) -> Vec<Option<Option<Picture>>> {
+    let mut next = 0;
+    events
+        .iter()
+        .map(|e| {
+            let end = shown.len().min(next + PAIR_WINDOW);
+            let k = shown[next..end]
+                .iter()
+                .position(|(index, _)| *index == e.index)?;
+            let picture = shown[next + k].1;
+            next += k + 1;
+            Some(picture)
+        })
+        .collect()
+}
+
 /// Checks `events` (one per present, from the trace) against `seq`. `shown` holds, per sink
-/// call while the run was measured, the timestamp of the frame it got (`None` for a gap);
-/// the two are paired by order, allowing a few calls at either end that only one side saw.
-/// `resolve` gives each media's preview source.
+/// call while the run was measured, the present's timeline index and the timestamp of the
+/// frame it got (`None` for a gap); each event pairs with the entry for its own index, never
+/// with a neighbour's, so a picture shown for the wrong frame fails. `resolve` gives each
+/// media's preview source.
 pub fn check_frames(
     seq: &Sequence,
     events: &[TraceEvent],
-    shown: &[Option<Picture>],
+    shown: &[Shown],
     resolve: &dyn Fn(MediaId) -> Option<Resolved>,
     audio_clock: bool,
 ) -> FrameChecks {
@@ -264,16 +305,12 @@ pub fn check_frames(
         })
         .collect();
 
-    let offset = align(events, shown, &expected);
-    let pair = |i: usize| -> Option<Option<Picture>> {
-        let j = i as isize + offset;
-        (j >= 0).then(|| shown.get(j as usize).copied()).flatten()
-    };
+    let paired = pair(events, shown);
 
     // Source frames each file showed in the run.
     let mut seen: HashMap<Arc<str>, Vec<Time>> = HashMap::new();
     for (i, e) in events.iter().enumerate() {
-        if let Some(Some(p)) = pair(i)
+        if let Some(Some(p)) = paired[i]
             && !e.source.is_empty()
         {
             seen.entry(e.source.clone()).or_default().push(p.pts);
@@ -311,7 +348,7 @@ pub fn check_frames(
     };
     let mut previous: Option<(Arc<str>, Time)> = None;
     for (i, e) in events.iter().enumerate() {
-        let (Some(want), Some(got)) = (&expected[i], pair(i)) else {
+        let (Some(want), Some(got)) = (&expected[i], paired[i]) else {
             out.unchecked += 1;
             previous = None;
             continue;
@@ -385,41 +422,33 @@ struct Verdict {
     ahead: bool,
 }
 
-/// The offset `k` pairing `events[i]` with `shown[i + k]` that fits best: the smallest total
-/// of how far each shown frame lies before its wanted time (a gap paired with a gap costs
-/// nothing; anything else, a frame after its wanted time or more than a quarter second
-/// before, costs a quarter second). Calls only one side saw sit at either end, so offsets
-/// around the length difference are tried; ties go to the smallest.
-fn align(events: &[TraceEvent], shown: &[Option<Picture>], expected: &[Wanted]) -> isize {
-    let diff = shown.len() as isize - events.len() as isize;
-    const MISS: f64 = 0.25;
-    let cost = |k: isize| -> f64 {
-        (0..events.len())
-            .map(|i| {
-                let j = i as isize + k;
-                let Some(got) = (j >= 0).then(|| shown.get(j as usize)).flatten() else {
-                    return MISS;
-                };
-                match (&expected[i], got) {
-                    (Some(None), None) => 0.0,
-                    (Some(Some((_, w))), Some(p)) if p.pts <= *w => {
-                        (*w - p.pts).as_secs_f64().min(MISS)
-                    }
-                    _ => MISS,
-                }
-            })
-            .sum()
-    };
-    let mut ks: Vec<isize> = (diff.min(0) - 3..=diff.max(0) + 3).collect();
-    ks.sort_by_key(|k| k.abs());
-    let mut best = (f64::INFINITY, 0isize);
-    for k in ks {
-        let c = cost(k);
-        if c < best.0 {
-            best = (c, k);
-        }
+/// A present of timeline frame `index` from `source` (`""` for a gap), for tests.
+#[cfg(test)]
+pub(crate) fn test_event(index: i64, source: &str) -> TraceEvent {
+    TraceEvent {
+        index,
+        due_ms: 0.0,
+        clock_ms: 0.0,
+        late_ms: 0.0,
+        wall_ms: 0.0,
+        dropped_before: 0,
+        queue_depth: 0,
+        decode_ms: 0.0,
+        present_ms: 0.0,
+        zero_copy: false,
+        proxy: false,
+        source: Arc::from(source),
+        decode_path: Arc::from(""),
+        profile: Arc::from(""),
+        error: None,
+        starts_run: index == 0,
+        skipped_before: 0,
+        at_risk: false,
+        reduced: false,
+        resolve_ms: 0.0,
+        lock_wait_ms: 0.0,
+        submit_ms: 0.0,
     }
-    best.1
 }
 
 #[cfg(test)]
@@ -430,30 +459,7 @@ mod tests {
     use std::path::Path;
 
     fn event(index: i64, source: &str) -> TraceEvent {
-        TraceEvent {
-            index,
-            due_ms: 0.0,
-            clock_ms: 0.0,
-            late_ms: 0.0,
-            wall_ms: 0.0,
-            dropped_before: 0,
-            queue_depth: 0,
-            decode_ms: 0.0,
-            present_ms: 0.0,
-            zero_copy: false,
-            proxy: false,
-            source: Arc::from(source),
-            decode_path: Arc::from(""),
-            profile: Arc::from(""),
-            error: None,
-            starts_run: index == 0,
-            skipped_before: 0,
-            at_risk: false,
-            reduced: false,
-            resolve_ms: 0.0,
-            lock_wait_ms: 0.0,
-            submit_ms: 0.0,
-        }
+        test_event(index, source)
     }
 
     /// A run of `script` played perfectly: each present shows the last source frame (on the
@@ -462,7 +468,7 @@ mod tests {
         name: &str,
         rate: FrameRate,
         seconds: f64,
-    ) -> (Sequence, Vec<TraceEvent>, Vec<Option<Picture>>) {
+    ) -> (Sequence, Vec<TraceEvent>, Vec<Shown>) {
         let s = script::build_unchecked(name, rate, seconds, Path::new("media"), false).unwrap();
         let seq = s.project.sequence(s.sequence).unwrap().clone();
         let n = rate.frame_at(seq.duration(), fc_core::Rounding::Down);
@@ -471,17 +477,20 @@ mod tests {
         for i in 0..n {
             let Some(l) = seq.at_frame(i).video.first().copied() else {
                 events.push(event(i, ""));
-                shown.push(None);
+                shown.push((i, None));
                 continue;
             };
             let (name, src_rate) = source(&s, l.media);
             // Last source frame at or before the wanted time, on the source's own grid.
             let k = src_rate.frame_at(l.source_time, fc_core::Rounding::Down);
             events.push(event(i, &name));
-            shown.push(Some(Picture {
-                pts: START + src_rate.time_of_frame(k),
-                duration: Some(src_rate.frame_duration()),
-            }));
+            shown.push((
+                i,
+                Some(Picture {
+                    pts: START + src_rate.time_of_frame(k),
+                    duration: Some(src_rate.frame_duration()),
+                }),
+            ));
         }
         (seq, events, shown)
     }
@@ -531,14 +540,14 @@ mod tests {
         let rate = FrameRate::FPS_24;
         let (seq, events, mut shown) = perfect("cuts", rate, 30.0);
         // Frame 80 repeats frame 79 (one newer frame due): stale.
-        shown[80] = shown[79];
+        shown[80].1 = shown[79].1;
         // Frames 100..=103 hold frame 99: 100 is one behind (stale), 101..=103 two or more
         // (frozen). Frame 80 and 100..=103 were never shown, so frame durations tell.
         for i in 100..=103 {
-            shown[i] = shown[99];
+            shown[i].1 = shown[99].1;
         }
         // Frame 200 shows frame 201's picture: ahead.
-        shown[200] = shown[201];
+        shown[200].1 = shown[201].1;
         let mut events = events;
         // Frame 300 claims another file.
         events[300].source = Arc::from("other.mov");
@@ -557,7 +566,6 @@ mod tests {
 
     #[test]
     fn pairs_presents_the_trace_missed_at_either_end() {
-        // A single shot is the hard case: pairing off by one is also within a frame.
         for (name, rate) in [
             ("cuts", FrameRate::FPS_24),
             ("single:C076", FrameRate::FPS_24),
@@ -565,18 +573,72 @@ mod tests {
         ] {
             let (seq, events, shown) = perfect(name, rate, 20.0);
             let r = resolver(name, rate);
-            // The sink saw two calls before the trace was reset and one after it was read.
-            let mut more = vec![shown[0], shown[0]];
-            more.extend(shown.iter().copied());
-            more.push(*shown.last().unwrap());
-            let c = check_frames(&seq, &events, &more, &r, false);
+            // The sink saw two presents before the trace was reset and one after the run.
+            let mut more = shown.clone();
+            let last = shown.last().unwrap();
+            more.push((last.0 + 1, last.1));
+            let c = check_frames(&seq, &events[2..], &more, &r, false);
             assert_eq!(c.failures(), 0, "{name}: {c:?}");
             assert_eq!(c.unchecked, 0, "{name}");
+            assert_eq!(c.checked as usize, events.len() - 2);
             // And the trace saw a present the sink log missed at the start.
             let c = check_frames(&seq, &events, &shown[1..], &r, false);
             assert_eq!(c.failures(), 0, "{name}: {c:?}");
             assert_eq!(c.unchecked, 1, "{name}");
+            assert!(c.problems(1000.0 / 24.0).is_empty());
+            // Many presents the sink never saw are a failed check, not a pass.
+            let c = check_frames(&seq, &events, &shown[10..], &r, false);
+            assert_eq!(c.unchecked, 10, "{name}");
+            assert!(
+                c.problems(1000.0 / 24.0)
+                    .iter()
+                    .any(|p| p.contains("not checked"))
+            );
         }
+    }
+
+    /// Pairing is by timeline index, so a picture one frame late on every present fails
+    /// instead of being paired with the next present, where it would look right.
+    #[test]
+    fn a_constant_lag_fails_every_present_it_delays() {
+        for (name, rate) in [
+            ("cuts", FrameRate::FPS_24),
+            ("single:C076", FrameRate::FPS_24),
+            ("mixed-rate", FrameRate::FPS_60),
+        ] {
+            let (seq, events, shown) = perfect(name, rate, 10.0);
+            // Each present shows the picture meant for the one before it.
+            let lagged: Vec<Shown> = (0..shown.len())
+                .map(|i| (shown[i].0, shown[i.saturating_sub(1)].1))
+                .collect();
+            let c = check_frames(&seq, &events, &lagged, &resolver(name, rate), false);
+            assert_eq!(c.unchecked, 0, "{name}");
+            // Every present whose picture changed is a frame behind. At 60 fps a 24 fps
+            // source's held frames repeat, so only the presents after a change are late.
+            let changed = (1..shown.len())
+                .filter(|&i| shown[i].1 != shown[i - 1].1)
+                .count();
+            assert!(
+                c.failures() as usize >= changed * 9 / 10,
+                "{name}: {} failures of {changed} delayed presents: {c:?}",
+                c.failures()
+            );
+        }
+    }
+
+    /// A restart presents some frames again; they pair in order.
+    #[test]
+    fn frames_presented_again_after_a_restart_pair_in_order() {
+        let rate = FrameRate::FPS_24;
+        let (seq, events, shown) = perfect("cuts", rate, 10.0);
+        let mut again: Vec<TraceEvent> = events[..50].to_vec();
+        again.extend(events[40..].iter().cloned());
+        again[50].starts_run = true;
+        let mut shown_again = shown[..50].to_vec();
+        shown_again.extend_from_slice(&shown[40..]);
+        let c = check_frames(&seq, &again, &shown_again, &resolver("cuts", rate), false);
+        assert_eq!(c.failures(), 0, "{c:?}");
+        assert_eq!((c.checked as usize, c.unchecked), (again.len(), 0));
     }
 
     #[test]

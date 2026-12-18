@@ -32,12 +32,14 @@
 //! (`traces/<control label>.summary.json`, e.g. `dissolve-cuts-24fps-auto`): it may not drop,
 //! underflow, hitch or reduce quality more, nor use more than 10% more net energy.
 //!
-//! On a regression it exits with code 2 and keeps the baseline, saving the run as
-//! `traces/<label>.regressed.summary.json`; otherwise the run becomes the new baseline. Runs
-//! of a different script, length, rate, profile, size, adapter or mode (headless or not) are
-//! not compared: the new run replaces the baseline. Energy measured on another rail or power
-//! source is not compared (said so, never a regression). Delete the baseline to accept a
-//! regression on purpose.
+//! On a regression it exits with code 2 and keeps the baseline and its trace, saving the run
+//! as `traces/<label>.regressed.summary.json` and `.regressed.jsonl`; otherwise the run and
+//! its trace become the new baseline. A baseline or control that exists but can't be read
+//! fails the run and is kept. Runs of a different script, length, rate, profile, size,
+//! adapter, power source or mode (headless or not, editing or not) are not compared: the new
+//! run replaces the baseline. Energy measured on another rail is not compared (said so, never
+//! a regression), nor battery-gauge energy over less than a minute. Delete the baseline to
+//! accept a regression on purpose.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -153,14 +155,7 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    let default_label = |script: &str| {
-        format!(
-            "{}-{:.0}fps-{}",
-            script.replace(':', "-"),
-            a.fps.as_f64(),
-            a.profile
-        )
-    };
+    let default_label = |script: &str| default_label(script, a.fps, &a.profile);
     let custom_label = !a.label.is_empty();
     if !custom_label {
         a.label = default_label(&a.script);
@@ -173,6 +168,19 @@ fn parse_args() -> Result<Args, String> {
         None => script::control_of(&a.script).map(|c| default_label(&c)),
     };
     Ok(a)
+}
+
+/// The label a run gets unless one is given, such as `cuts-24fps-auto`. Fractional rates
+/// keep their digits (`23.976fps`), so they don't share 24 fps's baseline and replace it on
+/// every alternate run.
+fn default_label(script: &str, fps: FrameRate, profile: &str) -> String {
+    let f = fps.as_f64();
+    let rate = if f.fract() == 0.0 {
+        format!("{f:.0}")
+    } else {
+        format!("{f:.3}").trim_end_matches('0').to_string()
+    };
+    format!("{}-{rate}fps-{profile}", script.replace(':', "-"))
 }
 
 /// What one run measured. Saved next to the trace.
@@ -253,6 +261,15 @@ fn other_setup(prev: &RunReport, now: &RunReport) -> Option<String> {
     }
     if prev.adapter != now.adapter {
         return differs("adapter", &prev.adapter, &now.adapter);
+    }
+    // A forced profile on the other power source still runs differently (clocks, battery
+    // saver), and only a run on battery measures battery drain.
+    if prev.power_source != now.power_source {
+        return differs("power source", &prev.power_source, &now.power_source);
+    }
+    // Edits while playing restart decoding; a control without them is no control.
+    if (prev.edits > 0) != (now.edits > 0) {
+        return differs("edits while playing", &prev.edits, &now.edits);
     }
     // Older summaries have no size or length; they compare as before.
     if let (Some(a), Some(b)) = (prev.size, now.size)
@@ -349,14 +366,52 @@ struct Outcome {
     lines: Vec<String>,
 }
 
-fn read_report(path: &Path) -> Option<RunReport> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+/// A saved summary: missing (a first run), unreadable (damaged, or from a build whose format
+/// this one can't read) or found.
+enum Saved {
+    Missing,
+    Unreadable(String),
+    Found(Box<RunReport>),
+}
+
+fn read_saved(path: &Path) -> Saved {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::Missing,
+        Err(e) => Saved::Unreadable(e.to_string()),
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(r) => Saved::Found(Box::new(r)),
+            Err(e) => Saved::Unreadable(e.to_string()),
+        },
+    }
+}
+
+/// Writes through a temporary file renamed over `path`, so another run reading it (the same
+/// label, or this label as its control) never sees half a file and takes it for none.
+fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let done = write(&tmp).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// Judges `report` against the baseline in `dir` and, with `control`, against that label's
-/// last run, then saves it: as the new baseline when it passed, beside the baseline (which
-/// stays untouched) as `<label>.regressed.summary.json` when it failed (exit code 2).
-fn conclude(dir: &Path, report: &RunReport, control: Option<&str>, strict: bool) -> Outcome {
+/// last run, then saves it with its trace `events`: as the new baseline
+/// (`<label>.summary.json` and `<label>.jsonl`) when it passed, beside the baseline (which
+/// stays untouched, trace included) as `<label>.regressed.summary.json` and
+/// `<label>.regressed.jsonl` when it failed (exit code 2). A baseline or control that exists
+/// but can't be read fails the run too and is kept: replacing it would hide a regression.
+fn conclude(
+    dir: &Path,
+    report: &RunReport,
+    events: &[fc_playback::TraceEvent],
+    control: Option<&str>,
+    strict: bool,
+) -> Outcome {
     let summary = dir.join(format!("{}.summary.json", report.label));
     let mut out = Outcome::default();
     let mut failed = Vec::new();
@@ -370,12 +425,16 @@ fn conclude(dir: &Path, report: &RunReport, control: Option<&str>, strict: bool)
             failed.push("frame check: no present could be checked".into());
         }
     }
-    match read_report(&summary) {
-        None => out.lines.push(format!(
+    match read_saved(&summary) {
+        Saved::Missing => out.lines.push(format!(
             "no earlier {} run; this run is the baseline",
             report.label
         )),
-        Some(prev) => match incomparable(&prev, report) {
+        Saved::Unreadable(e) => failed.push(format!(
+            "baseline {} is unreadable ({e}); kept it, delete it to start a new one",
+            summary.display()
+        )),
+        Saved::Found(prev) => match incomparable(&prev, report) {
             Some(why) => out.lines.push(format!(
                 "not compared with the last {} run ({why}); this run is the new baseline",
                 report.label
@@ -396,11 +455,15 @@ fn conclude(dir: &Path, report: &RunReport, control: Option<&str>, strict: bool)
     }
     if let Some(label) = control {
         let path = dir.join(format!("{label}.summary.json"));
-        match read_report(&path) {
-            None => out.lines.push(format!(
+        match read_saved(&path) {
+            Saved::Missing => out.lines.push(format!(
                 "no control run {label} yet; run its script with the same options to pair them"
             )),
-            Some(c) => match other_setup(&c, report) {
+            Saved::Unreadable(e) => failed.push(format!(
+                "control {} is unreadable ({e}); run the control again",
+                path.display()
+            )),
+            Saved::Found(c) => match other_setup(&c, report) {
                 Some(why) => out
                     .lines
                     .push(format!("not compared with control {label} ({why})")),
@@ -418,20 +481,37 @@ fn conclude(dir: &Path, report: &RunReport, control: Option<&str>, strict: bool)
     }
     let json = serde_json::to_string_pretty(report).unwrap_or_default();
     let _ = std::fs::create_dir_all(dir);
-    if failed.is_empty() {
-        if let Err(e) = std::fs::write(&summary, json) {
-            out.lines
-                .push(format!("could not save {}: {e}", summary.display()));
-        }
+    // Keep the baseline and its trace on a failure, so running again can't hide it.
+    let stem = if failed.is_empty() {
+        report.label.clone()
     } else {
-        // Keep the baseline, so running again can't hide the regression.
-        let rejected = dir.join(format!("{}.regressed.summary.json", report.label));
-        let _ = std::fs::write(&rejected, json);
+        format!("{}.regressed", report.label)
+    };
+    let saved = dir.join(format!("{stem}.summary.json"));
+    let trace = dir.join(format!("{stem}.jsonl"));
+    for (path, written) in [
+        (
+            &saved,
+            write_atomic(&saved, |p| std::fs::write(p, json.as_bytes())),
+        ),
+        (
+            &trace,
+            write_atomic(&trace, |p| fc_playback::trace::write_jsonl(events, p)),
+        ),
+    ] {
+        match written {
+            Ok(()) => out.lines.push(format!("saved {}", path.display())),
+            Err(e) => out
+                .lines
+                .push(format!("could not save {}: {e}", path.display())),
+        }
+    }
+    if !failed.is_empty() {
         out.lines.push(format!(
             "REGRESSION in {}:\n  {}\nkept the baseline; this run is in {}",
             report.label,
             failed.join("\n  "),
-            rejected.display()
+            saved.display()
         ));
         out.code = 2;
     }
@@ -451,7 +531,7 @@ fn main() {
     };
     #[cfg(windows)]
     {
-        let report = match run::run(&args) {
+        let (report, events) = match run::run(&args) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("framecut-bench: {e}");
@@ -465,6 +545,7 @@ fn main() {
         let outcome = conclude(
             &repo_root().join("traces"),
             &report,
+            &events,
             args.control.as_deref(),
             args.strict,
         );
@@ -584,7 +665,7 @@ mod tests {
         assert!(versus_control(&base, &other).is_empty());
         let dir = temp_dir("rails");
         write(&dir, &base);
-        let out = conclude(&dir, &other, None, false);
+        let out = conclude(&dir, &other, &[], None, false);
         assert_eq!(out.code, 0);
         assert!(
             out.lines.iter().any(|l| l.contains("mismatched rails")),
@@ -653,27 +734,127 @@ mod tests {
         std::fs::write(path, serde_json::to_string_pretty(r).unwrap()).unwrap();
     }
 
-    /// A deliberately failed run exits with code 2, keeps the baseline byte for byte and
-    /// saves itself beside it; running it again still fails.
+    fn read_report(path: &Path) -> Option<RunReport> {
+        match read_saved(path) {
+            Saved::Found(r) => Some(*r),
+            _ => None,
+        }
+    }
+
+    fn events(n: i64) -> Vec<fc_playback::TraceEvent> {
+        (0..n).map(|i| check::test_event(i, "a.mov")).collect()
+    }
+
+    fn lines(path: &Path) -> usize {
+        std::fs::read_to_string(path).unwrap().lines().count()
+    }
+
+    /// A deliberately failed run exits with code 2, keeps the baseline and its trace byte for
+    /// byte and saves itself beside them; running it again still fails.
     #[test]
     fn a_regressed_run_exits_2_and_keeps_its_baseline() {
         let dir = temp_dir("regressed");
-        let base = report(0, 0);
-        write(&dir, &base);
+        assert_eq!(
+            conclude(&dir, &report(0, 0), &events(3), None, false).code,
+            0
+        );
         let summary = dir.join("cuts-24fps-auto.summary.json");
-        let before = std::fs::read(&summary).unwrap();
+        let trace = dir.join("cuts-24fps-auto.jsonl");
+        let before = (
+            std::fs::read(&summary).unwrap(),
+            std::fs::read(&trace).unwrap(),
+        );
+        assert_eq!(lines(&trace), 3);
         let bad = report(7, 3);
         for _ in 0..2 {
-            let out = conclude(&dir, &bad, None, false);
+            let out = conclude(&dir, &bad, &events(5), None, false);
             assert_eq!(out.code, 2, "{:?}", out.lines);
-            assert_eq!(std::fs::read(&summary).unwrap(), before, "baseline kept");
+            assert_eq!(std::fs::read(&summary).unwrap(), before.0, "baseline kept");
+            assert_eq!(std::fs::read(&trace).unwrap(), before.1, "its trace kept");
             let kept = read_report(&dir.join("cuts-24fps-auto.regressed.summary.json")).unwrap();
             assert_eq!(kept.trace.dropped, 7);
+            assert_eq!(lines(&dir.join("cuts-24fps-auto.regressed.jsonl")), 5);
         }
-        // A good run then replaces the baseline.
-        let out = conclude(&dir, &report(0, 0), None, false);
+        // A good run then replaces the baseline and its trace.
+        let out = conclude(&dir, &report(0, 0), &events(4), None, false);
         assert_eq!(out.code, 0);
+        assert_eq!(lines(&trace), 4);
+        // Nothing half-written is left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A baseline that exists but can't be read (cut short, or another build's format) is
+    /// kept and fails the run, instead of being taken for a first run and replaced.
+    #[test]
+    fn an_unreadable_baseline_or_control_is_kept_and_fails_the_run() {
+        let dir = temp_dir("unreadable");
+        let summary = dir.join("cuts-24fps-auto.summary.json");
+        std::fs::write(&summary, "{\"label\": \"cuts-24fps-auto\", \"scr").unwrap();
+        let out = conclude(&dir, &report(0, 0), &[], None, false);
+        assert_eq!(out.code, 2, "{:?}", out.lines);
+        assert!(out.lines.iter().any(|l| l.contains("unreadable")));
+        assert_eq!(
+            std::fs::read_to_string(&summary).unwrap(),
+            "{\"label\": \"cuts-24fps-auto\", \"scr"
+        );
+        std::fs::remove_file(&summary).unwrap();
+        // The same for a control.
+        std::fs::write(dir.join("control.summary.json"), "not json").unwrap();
+        let out = conclude(&dir, &report(0, 0), &[], Some("control"), false);
+        assert_eq!(out.code, 2, "{:?}", out.lines);
+        assert!(!summary.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fractional_rates_get_their_own_labels() {
+        let label = |fps| default_label("single:C076", fps, "auto");
+        assert_eq!(label(FrameRate::FPS_24), "single-C076-24fps-auto");
+        assert_eq!(
+            label(FrameRate::new(24000, 1001)),
+            "single-C076-23.976fps-auto"
+        );
+        assert_eq!(
+            label(FrameRate::new(30000, 1001)),
+            "single-C076-29.97fps-auto"
+        );
+        assert_eq!(
+            label(FrameRate::new(60000, 1001)),
+            "single-C076-59.94fps-auto"
+        );
+        assert_eq!(label(FrameRate::FPS_60), "single-C076-60fps-auto");
+    }
+
+    /// The design matches the actual power source; and a run that edits while playing is not
+    /// held to a control that didn't.
+    #[test]
+    fn power_source_and_edits_must_match() {
+        let base = report(0, 0);
+        let on_battery = RunReport {
+            power_source: "Battery".into(),
+            ..report(0, 0)
+        };
+        assert!(
+            other_setup(&base, &on_battery)
+                .unwrap()
+                .contains("power source")
+        );
+        let editing = RunReport {
+            edits: 12,
+            ..report(0, 0)
+        };
+        assert!(other_setup(&base, &editing).unwrap().contains("edits"));
+        let editing_too = RunReport {
+            edits: 11,
+            ..report(0, 0)
+        };
+        assert_eq!(other_setup(&editing, &editing_too), None);
     }
 
     fn checks(stale: u32) -> Option<check::FrameChecks> {
@@ -691,10 +872,10 @@ mod tests {
             checks: checks(1),
             ..report(0, 0)
         };
-        let lenient = conclude(&dir, &bad, None, false);
+        let lenient = conclude(&dir, &bad, &[], None, false);
         assert_eq!(lenient.code, 0, "first run: nothing to compare with");
         std::fs::remove_file(dir.join("cuts-24fps-auto.summary.json")).unwrap();
-        let strict = conclude(&dir, &bad, None, true);
+        let strict = conclude(&dir, &bad, &[], None, true);
         assert_eq!(strict.code, 2);
         assert!(!dir.join("cuts-24fps-auto.summary.json").exists());
         // More failed checks than the baseline regress even when not strict.
@@ -702,8 +883,8 @@ mod tests {
             checks: checks(0),
             ..report(0, 0)
         };
-        assert_eq!(conclude(&dir, &good, None, true).code, 0);
-        assert_eq!(conclude(&dir, &bad, None, false).code, 2);
+        assert_eq!(conclude(&dir, &good, &[], None, true).code, 0);
+        assert_eq!(conclude(&dir, &bad, &[], None, false).code, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -726,6 +907,7 @@ mod tests {
         let ok = conclude(
             &dir,
             &run(0, 165.0),
+            &[],
             Some("dissolve-cuts-24fps-auto"),
             false,
         );
@@ -734,6 +916,7 @@ mod tests {
         let worse = conclude(
             &dir,
             &run(0, 180.0),
+            &[],
             Some("dissolve-cuts-24fps-auto"),
             false,
         );
@@ -743,6 +926,7 @@ mod tests {
         let drops = conclude(
             &dir,
             &run(3, 160.0),
+            &[],
             Some("dissolve-cuts-24fps-auto"),
             false,
         );
@@ -752,14 +936,14 @@ mod tests {
             fps: 60.0,
             ..run(0, 400.0)
         };
-        let out = conclude(&dir, &other, Some("dissolve-cuts-24fps-auto"), false);
+        let out = conclude(&dir, &other, &[], Some("dissolve-cuts-24fps-auto"), false);
         assert!(
             out.lines
                 .iter()
                 .any(|l| l.contains("not compared with control"))
         );
         // No control yet: said so, not a failure.
-        let out = conclude(&dir, &run(0, 160.0), Some("missing"), false);
+        let out = conclude(&dir, &run(0, 160.0), &[], Some("missing"), false);
         assert_eq!(out.code, 0);
         assert!(out.lines.iter().any(|l| l.contains("no control run")));
         let _ = std::fs::remove_dir_all(&dir);

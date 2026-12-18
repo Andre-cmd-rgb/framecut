@@ -28,18 +28,41 @@ pub struct EnergyReport {
     pub idle_seconds: f64,
 }
 
+/// The shortest idle or playing measurement on the battery rail that says anything: its
+/// gauge updates in steps of tens of seconds and tens of mWh, so a few seconds of idle read
+/// zero or a whole step, and idle watts from them are noise.
+pub const MIN_BATTERY_SECONDS: f64 = 60.0;
+
 impl EnergyReport {
-    /// Joules above idle while playing.
+    /// Joules above idle while playing. `None` when [`EnergyReport::unmeasured`] says why.
     pub fn net_joules(&self) -> Option<f64> {
+        if self.unmeasured().is_some() {
+            return None;
+        }
         Some(self.joules - self.idle_watts? * self.seconds)
     }
 
     /// Net joules per minute of playback.
     pub fn net_per_minute(&self) -> Option<f64> {
-        if self.seconds <= 0.0 {
-            return None;
-        }
         Some(self.net_joules()? * 60.0 / self.seconds)
+    }
+
+    /// Why net energy is unknown, if it is.
+    pub fn unmeasured(&self) -> Option<String> {
+        if self.idle_watts.is_none() {
+            return Some("idle power unknown".into());
+        }
+        if self.seconds.is_nan() || self.seconds <= 0.0 {
+            return Some("no playing time measured".into());
+        }
+        if self.kind == "Battery" && self.idle_seconds.min(self.seconds) < MIN_BATTERY_SECONDS {
+            return Some(format!(
+                "the battery gauge needs at least {MIN_BATTERY_SECONDS:.0} s idle and playing \
+                 (measured {:.0} s idle, {:.0} s playing; see --idle-seconds)",
+                self.idle_seconds, self.seconds
+            ));
+        }
+        None
     }
 }
 
@@ -116,7 +139,13 @@ pub fn compare(
         (Some(_), Some(_)) => {
             EnergyVerdict::Unverified("nonpositive net energy in the earlier run".into())
         }
-        _ => EnergyVerdict::Unverified("idle power unknown".into()),
+        (None, _) => EnergyVerdict::Unverified(format!(
+            "the earlier run: {}",
+            b.unmeasured().unwrap_or_default()
+        )),
+        (_, None) => {
+            EnergyVerdict::Unverified(format!("this run: {}", n.unmeasured().unwrap_or_default()))
+        }
     }
 }
 
@@ -264,5 +293,35 @@ mod tests {
             assert!(matches!(v, EnergyVerdict::Unverified(_)), "{v:?}");
             assert_eq!(v.over(1.10, "x"), None);
         }
+    }
+
+    /// The battery gauge steps every tens of seconds: five idle seconds on it give idle watts
+    /// of zero or of a whole step, so the net is left unverified, never compared.
+    #[test]
+    fn short_battery_measurements_are_unverified() {
+        let battery = |idle_seconds: f64, joules: f64| EnergyReport {
+            kind: "Battery".into(),
+            idle_seconds,
+            seconds: 90.0,
+            ..report("battery", joules, Some(36.0))
+        };
+        // A 180 J gauge step landed in 5 s of idle: 36 W, more than playing.
+        let short = battery(5.0, 900.0);
+        assert_eq!(short.net_per_minute(), None);
+        assert!(short.unmeasured().unwrap().contains("battery gauge"));
+        let v = compare(Some(&short), "Battery", Some(&short), "Battery");
+        let EnergyVerdict::Unverified(why) = &v else {
+            panic!("{v:?}");
+        };
+        assert!(why.contains("battery gauge"), "{why}");
+        // Long enough on both sides, it counts.
+        let long = EnergyReport {
+            idle_watts: Some(5.0),
+            ..battery(60.0, 900.0)
+        };
+        assert_eq!(long.unmeasured(), None);
+        assert_eq!(long.net_per_minute(), Some((900.0 - 450.0) * 60.0 / 90.0));
+        // Package counters are exact: a short idle is fine there.
+        assert_eq!(report("PKG", 300.0, Some(2.0)).unmeasured(), None);
     }
 }
