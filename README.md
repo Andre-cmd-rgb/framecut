@@ -12,6 +12,7 @@ The core idea is extensibility. Each new camera, format, color profile, hardware
 
 **Current status** — Milestone 1: zero-copy hardware playback with sound, a live grade and traces runs on the reference laptop; the app, export and media catalog are being connected. See the [implementation plan](PLAN.md) for milestones and performance tests, the [architecture](ARCHITECTURE.md) for module boundaries and extension points, and [AGENTS.md](AGENTS.md) for how to build and test.
 
+![Framecut's Edit page, with synthetic test footage](previews/edit.png)
 
 ## What matters most
 
@@ -83,4 +84,4 @@ Framecut is for personal use and friends first, with a possible public release o
 
 Framecut is a standalone project. It does not depend on code, crates or tools from any other app.
 
-[Windows icon](assets/framecut.ico) · [PNG artwork](assets/framecut.png) · [Editable vector](assets/framecut.svg)
+[Windows icon](assets/framecut.ico) · [PNG artwork](assets/framecut.png) · [Editable vector](assets/framecut.svg) · Screenshots with synthetic test footage: [Media](previews/media.png), [Edit](previews/edit.png), [Color](previews/color.png), [Export](previews/export.png)
