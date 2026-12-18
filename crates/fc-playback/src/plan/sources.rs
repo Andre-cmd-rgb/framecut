@@ -1,11 +1,12 @@
 //! Media resolved once per mode and interned as sources.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use fc_core::MediaId;
 use fc_power::PreviewCeiling;
 
-use super::{Input, PictureState, Slot, SourceId};
+use super::{Input, PicIx, PictureState, Request, Slot, SourceId};
 use crate::resolve::{ResolvedSource, SourceResolver};
 
 /// Which file a media plays from.
@@ -33,9 +34,6 @@ pub struct Sources {
     mode: Resolve,
     media: HashMap<MediaId, Option<usize>>,
     entries: Vec<SourceEntry>,
-    /// The ID of `entries[0]`.
-    base: u32,
-    next: u32,
 }
 
 impl Sources {
@@ -44,8 +42,6 @@ impl Sources {
             mode,
             media: HashMap::new(),
             entries: Vec::new(),
-            base: 0,
-            next: 0,
         }
     }
 
@@ -67,12 +63,15 @@ impl Sources {
     pub fn invalidate(&mut self) {
         self.media.clear();
         self.entries.clear();
-        self.base = self.next;
     }
 
     /// The source `media` plays from, resolving it the first time it is asked for (which may
     /// probe files). `None` when it is offline.
-    pub fn resolve(&mut self, media: MediaId, resolver: &dyn SourceResolver) -> Option<&SourceEntry> {
+    pub fn resolve(
+        &mut self,
+        media: MediaId,
+        resolver: &dyn SourceResolver,
+    ) -> Option<&SourceEntry> {
         let ix = self.index_of(media, resolver)?;
         self.entries.get(ix)
     }
@@ -92,8 +91,9 @@ impl Sources {
     }
 
     pub fn get(&self, id: SourceId) -> Option<&SourceEntry> {
-        let ix = id.0.checked_sub(self.base)?;
-        self.entries.get(ix as usize)
+        // IDs are process-wide. Other workers can intern sources between two of ours.
+        let ix = self.entries.binary_search_by_key(&id, |e| e.id).ok()?;
+        Some(&self.entries[ix])
     }
 
     /// Resolves the slot's requests: sets each one's source and wanted presentation time
@@ -107,34 +107,73 @@ impl Sources {
             error,
             ..
         } = slot;
-        for (request, picture) in requests.iter_mut().zip(pictures.iter_mut()) {
-            match self.index_of(request.media, resolver) {
-                Some(ix) => {
-                    let entry = &self.entries[ix];
-                    request.source = Some(entry.id);
-                    request.wanted_pts = entry.resolved.start + request.source_time;
-                }
-                None => {
-                    request.source = None;
-                    *picture = PictureState::Offline;
-                    if error.is_none() {
-                        *error = Some(format!("{} is offline", request.media));
-                    }
-                }
-            }
-        }
+        // Different media can resolve to the same file. Rebuild the distinct requests in
+        // place from the sides so a relink can also separate a previously shared picture.
+        let mut count = 0;
+        let mut changed = false;
         for layer in layers.iter_mut() {
-            for side in layer.sides_mut() {
-                if let Input::File {
+            for (i, side) in layer.sides_mut().enumerate() {
+                let Input::File {
+                    media,
+                    run,
                     wanted_pts,
                     picture,
                     ..
                 } = &mut side.input
-                    && let Some(r) = requests.get(usize::from(picture.0))
-                {
-                    *wanted_pts = r.wanted_pts;
+                else {
+                    continue;
+                };
+                let entry = self.resolve(*media, resolver);
+                let source = entry.map(|e| e.id);
+                *wanted_pts =
+                    entry.map_or(side.source_time, |e| e.resolved.start + side.source_time);
+                let request = Request {
+                    run: *run,
+                    clip: side.clip,
+                    media: *media,
+                    source_time: side.source_time,
+                    source,
+                    wanted_pts: *wanted_pts,
+                };
+                if let Some(ix) = requests[..count].iter().position(|r| {
+                    r.source == source
+                        && r.wanted_pts == *wanted_pts
+                        && (source.is_some() || r.media == *media)
+                }) {
+                    *picture = PicIx(ix as u16);
+                    if i == 1 {
+                        requests[ix] = request; // the incoming cursor continues
+                    }
+                    continue;
                 }
+                *picture = PicIx(count as u16);
+                if count == requests.len() {
+                    requests.push(request);
+                    pictures.push(PictureState::Pending);
+                    changed = true;
+                } else {
+                    let old = &mut requests[count];
+                    if old.source != source || old.wanted_pts != *wanted_pts {
+                        pictures[count] = PictureState::Pending;
+                        changed = true;
+                    }
+                    *old = request;
+                }
+                if source.is_none() {
+                    pictures[count] = PictureState::Offline;
+                }
+                count += 1;
             }
+        }
+        if changed || count != requests.len() {
+            *error = None;
+        }
+        requests.truncate(count);
+        pictures.truncate(count);
+        if error.is_none()
+            && let Some(r) = requests.iter().find(|r| r.source.is_none())
+        {
+            *error = Some(format!("{} is offline", r.media));
         }
     }
 
@@ -159,8 +198,12 @@ impl Sources {
         {
             return ix;
         }
-        let id = SourceId(self.next);
-        self.next += 1;
+        // A pool, held slot or still can outlive the Sources that produced its keys.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = SourceId(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .expect("source IDs exhausted"),
+        );
         self.entries.push(SourceEntry { id, resolved });
         self.entries.len() - 1
     }

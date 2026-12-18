@@ -24,7 +24,7 @@ use fc_playback::plan::{
     decode_slot, open_run, wanted_frames,
 };
 use fc_playback::plan::Resolve;
-use fc_playback::grade::LutCache;
+use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::{ResolvedSource, SourceResolver};
 use fc_power::{CompositionLimits, PreviewCeiling};
 use fc_render::{ColorSetup, Finish};
@@ -854,6 +854,246 @@ fn covered_layers_are_skipped() {
 // ----------------------------------------------------------------------------------------
 // Cursors
 // ----------------------------------------------------------------------------------------
+
+#[test]
+fn splits_and_grades_rebind_only_the_active_look() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let media = tl.file("a.mov", Time::ZERO);
+    let left = tl.append(0, media, 100, 48);
+    let first = tl.program();
+    let run = RunId(left.0);
+    assert_eq!(first.run_of(left), Some(run));
+    let (providers, _) = tl.providers();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    let mut sources = Sources::new(Resolve::Original);
+    let cache = LutCache::default();
+    let names = Names(tl.names.0.clone());
+    let mut snapshot = |program: &Program, epoch, previous| {
+        let mut slot = program.slot();
+        pool.begin(program.id(), epoch);
+        produce(
+            &mut Evaluator::new(program),
+            &mut sources,
+            &mut pool,
+            &names,
+            &providers,
+            &mut slot,
+            30,
+            epoch,
+        );
+        assert_eq!(shown(&slot, &slot.layers[0].a), Some((1, 130)));
+        let mut looks = LookTable::new(program, previous);
+        assert!(looks.prepare(&slot, program, &sources, &cache));
+        (slot, looks)
+    };
+    let (original, looks) = snapshot(&first, 1, None);
+    let titles = TitleBindings::empty();
+    let tgt = target(160, 90);
+    let before = bind(&original, &looks, &titles, tgt);
+    let right = tl
+        .edit(Edit::Split {
+            clip: left,
+            at: tl.f(24),
+            with_linked: false,
+        })
+        .clips[0];
+    let split = Program::compile(tl.seq(), Some(&first));
+    assert_eq!(split.run_of(right), Some(run));
+    assert_eq!(split.run(run).unwrap().clips, [left, right]);
+    let (after, rebound) = snapshot(&split, 2, Some(&looks));
+    let Input::File { look, .. } = after.layers[0].a.input else {
+        panic!()
+    };
+    assert_eq!(after.layers[0].a.clip, right);
+    assert!(before.same_composition(&bind(&after, &rebound, &titles, tgt)));
+    assert!(!before.same_composition(&bind(
+        &after,
+        &rebound,
+        &titles,
+        Target { surface: 2, ..tgt }
+    )));
+    let grade = |clip| Edit::SetOperations {
+        clip,
+        operations: vec![
+            GradeParams {
+                exposure: 1.0,
+                ..Default::default()
+            }
+            .to_operation(1),
+        ],
+    };
+    tl.edit(grade(left));
+    let away = Program::compile(tl.seq(), Some(&split));
+    let (still, offscreen) = snapshot(&away, 3, Some(&rebound));
+    assert!(before.same_composition(&bind(&still, &offscreen, &titles, tgt)));
+    tl.edit(grade(right));
+    let graded = Program::compile(tl.seq(), Some(&away));
+    let (changed, active) = snapshot(&graded, 4, Some(&offscreen));
+    assert!(!before.same_composition(&bind(&changed, &active, &titles, tgt)));
+    assert!(
+        bind(&after, &active, &titles, tgt)
+            .appearance(look)
+            .is_none()
+    );
+    assert_eq!(tl.fake("a.mov").seeks(), 1);
+    assert_eq!(tl.fake("a.mov").opens(), 1);
+
+    for speed in [Rational::from_int(2), Rational::ONE] {
+        tl.edit(Edit::SetSpeed {
+            clip: right,
+            speed,
+            ripple: true,
+            with_linked: false,
+        });
+        let edited = tl.program();
+        assert_eq!(edited.run_of(left), Some(run));
+        assert_eq!(
+            edited.run_of(right),
+            Some(if speed == Rational::ONE {
+                run
+            } else {
+                RunId(right.0)
+            })
+        );
+    }
+}
+
+#[test]
+fn resolving_again_shares_aliases_and_discards_relinked_pictures() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 2);
+    let origin = tl.f(10);
+    let a = tl.file("a.mov", origin);
+    let b = tl.file("b.mov", origin);
+    tl.append(0, a, 16, 24);
+    let top = tl.append(1, b, 16, 24);
+    tl.opacity(top, Opacity::new(0.5));
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    sources.insert(b, tl.names.original(a).unwrap());
+    let mut slot = program.slot();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.begin(program.id(), 1);
+    produce(
+        &mut Evaluator::new(&program),
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        2,
+        1,
+    );
+    assert_eq!(slot.requests.len(), 1);
+    assert_eq!(slot.requests[0].wanted_pts, tl.f(28));
+    assert_eq!(shown(&slot, &slot.layers[0].a), Some((1, 18)));
+    assert_eq!(shown(&slot, &slot.layers[1].a), Some((1, 18)));
+    let old = slot.requests[0].source.unwrap();
+    sources = Sources::new(Resolve::Original);
+    sources.resolve_slot(&mut slot, &tl.names);
+    assert!(sources.get(old).is_none());
+    assert!(!slot.is_sealed());
+    assert_eq!(slot.requests.len(), 2);
+    assert!(slot.requests.iter().all(|r| r.wanted_pts == tl.f(28)));
+    decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+    assert_eq!(shown(&slot, &slot.layers[0].a), Some((2, 18)));
+    assert_eq!(shown(&slot, &slot.layers[1].a), Some((1, 18)));
+    sources.invalidate();
+    sources.resolve_slot(&mut slot, &Names::default());
+    assert!(slot.error.is_some() && slot.is_sealed());
+    sources.invalidate();
+    sources.resolve_slot(&mut slot, &tl.names);
+    assert!(slot.error.is_none() && !slot.is_sealed());
+}
+
+#[test]
+fn fractional_speed_handles_use_the_first_contributing_pts() {
+    let mut tl = Tl::new(FrameRate::new(24000, 1001), 1);
+    let origin = Time::from_seconds(Rational::new(7, 10));
+    let m = tl.file("a.mov", origin);
+    let x = tl.append(0, m, 10, 24);
+    let speed = Rational::new(2, 5);
+    let y = tl
+        .edit(Edit::Append {
+            tracks: vec![tl.v[0]],
+            clip: NewClip::new(m, tl.f(100), tl.f(30)).with_speed(speed),
+        })
+        .clips[0];
+    tl.transition(x, TransitionKind::CrossDissolve, 5, Alignment::Center);
+    let program = tl.program();
+    let mut horizon = Horizon::new(&program, Duration::from_secs(2));
+    let mut eval = Evaluator::new(&program);
+    let mut runs = Vec::new();
+    horizon.seed(1, 0);
+    horizon.advance(&mut eval, 0, &mut runs, &mut Vec::new());
+    // The join starts at 21.5, so the first sample is two timeline frames before the cut.
+    let incoming = runs.iter().find(|r| r.clip == y).unwrap();
+    assert_eq!(incoming.frame, 22);
+    assert_eq!(incoming.source_time, tl.f(100) - tl.f(2).scale(speed));
+    let mut sources = Sources::new(Resolve::Original);
+    let (providers, _) = tl.providers();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.begin(program.id(), 1);
+    let job = pool
+        .prepare(
+            incoming.run,
+            sources.resolve(m, &tl.names).unwrap(),
+            incoming.source_time,
+            incoming.frame,
+        )
+        .unwrap();
+    assert_eq!(job.at, origin + incoming.source_time);
+    assert_eq!(
+        pool.accept(open_run(job, &providers, &|_| false)),
+        Accepted::Ready
+    );
+    let mut slot = program.slot();
+    for (n, frame) in (22..28).zip([99, 99, 100, 100, 100, 101]) {
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
+        let l = slot.layers[0];
+        let side = l.b.unwrap_or(l.a);
+        assert_eq!(side.speed, speed);
+        assert_eq!(side.source_time, tl.f(100) + tl.f(n - 24).scale(speed));
+        assert_eq!(shown(&slot, &side), Some((1, frame)), "timeline frame {n}");
+    }
+    assert_eq!(tl.fake("a.mov").seeks(), 2);
+}
+
+#[test]
+fn render_groups_keep_bottom_first_order_and_outgoing_incoming_factors() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 2);
+    tl.generator(0, Generator::solid_color([0.0, 0.0, 1.0]), 0, 48);
+    let a = tl.generator(1, Generator::solid_color([1.0, 0.0, 0.0]), 0, 24);
+    let b = tl.generator(1, Generator::solid_color([0.0, 1.0, 0.0]), 24, 24);
+    tl.opacity(a, Opacity::new(0.5));
+    tl.opacity(b, Opacity::new(0.25));
+    tl.transition(a, TransitionKind::CrossDissolve, 4, Alignment::StartAtCut);
+    let program = tl.program();
+    let mut slot = program.slot();
+    Evaluator::new(&program).evaluate_into(27, 1, &mut slot);
+    let mut groups = Vec::new();
+    bind(
+        &slot,
+        &LookTable::new(&program, None),
+        &TitleBindings::empty(),
+        target(80, 60),
+    )
+    .groups_into(&mut groups);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].a.input, fc_render::Input::Solid([0.0, 0.0, 1.0]));
+    assert_eq!(groups[1].a.input, fc_render::Input::Solid([1.0, 0.0, 0.0]));
+    assert_eq!(groups[1].b.input, fc_render::Input::Solid([0.0, 1.0, 0.0]));
+    assert_eq!(groups[1].factors(), [0.125, 0.1875, 0.0]);
+}
 
 #[test]
 fn a_same_file_dissolve_decodes_with_two_cursors_without_seeking_again() {

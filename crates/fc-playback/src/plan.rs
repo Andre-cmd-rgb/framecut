@@ -396,7 +396,19 @@ pub fn bind<'a>(
 impl FramePlan<'_> {
     /// The look of a file side.
     pub fn appearance(&self, look: LookIx) -> Option<&Appearance> {
+        if self.looks.program() != self.slot.program {
+            return None;
+        }
         self.looks.get(look)
+    }
+
+    fn title(&self, id: TitleId) -> Option<TitleView<'_>> {
+        if self.titles.program() != self.slot.program
+            || self.titles.size() != (self.target.width, self.target.height)
+        {
+            return None;
+        }
+        self.titles.get(id)
     }
 
     /// The decoded picture of a file side.
@@ -451,7 +463,7 @@ impl FramePlan<'_> {
                 }
                 None => fc_render::Input::Nothing,
             },
-            Input::Title(id) => match self.titles.get(id) {
+            Input::Title(id) => match self.title(id) {
                 Some(view) => fc_render::Input::Title { crop: view.crop },
                 None => fc_render::Input::Nothing,
             },
@@ -527,20 +539,24 @@ impl FramePlan<'_> {
             (Input::File { look: lx, .. }, Input::File { look: ly, .. }) => {
                 let pictures = match (self.picture(x), other.picture(y)) {
                     (Some(a), Some(b)) => {
-                        a.key == b.key && a.rotation == b.rotation && a.pixel_aspect == b.pixel_aspect
+                        let (fa, fb) = (a.frame.frame(), b.frame.frame());
+                        a.key == b.key
+                            && a.rotation == b.rotation
+                            && a.pixel_aspect == b.pixel_aspect
+                            && (fa.width, fa.height, fa.visible) == (fb.width, fb.height, fb.visible)
                     }
                     (None, None) => true,
                     _ => false,
                 };
                 let looks = match (self.appearance(lx), other.appearance(ly)) {
-                    (Some(a), Some(b)) => a.rev == b.rev && a.source == b.source,
+                    (Some(a), Some(b)) => a.same_look(b),
                     (None, None) => true,
                     _ => false,
                 };
                 pictures && looks && canon(x.opacity) == canon(y.opacity)
             }
             (Input::Title(tx), Input::Title(ty)) => {
-                let images = match (self.titles.get(tx), other.titles.get(ty)) {
+                let images = match (self.title(tx), other.title(ty)) {
                     (Some(a), Some(b)) => a.crop == b.crop && Arc::ptr_eq(a.image, b.image),
                     (None, None) => true,
                     _ => false,

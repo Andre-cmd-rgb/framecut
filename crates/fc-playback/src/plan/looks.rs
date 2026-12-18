@@ -1,6 +1,7 @@
 //! Look slots: each file clip's grade applied to the source it plays from.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use fc_color::Lut3d;
 use fc_render::{ColorSetup, GradeSettings};
@@ -25,15 +26,30 @@ pub struct Appearance {
     pub lut_id: Option<LutId>,
 }
 
+impl Appearance {
+    /// A split can give unchanged settings a new clip and revision. Conversely, reloading
+    /// the LUT at the same path can change pixels without changing the saved grade.
+    pub(super) fn same_look(&self, other: &Self) -> bool {
+        let (a, b) = (&self.grade, &other.grade);
+        self.source == other.source
+            && self.lut_id == other.lut_id
+            && (self.rev == other.rev
+                || (a.exposure_stops == b.exposure_stops
+                    && a.temperature == b.temperature
+                    && a.tint == b.tint
+                    && a.look == b.look
+                    && a.lut.as_ref().map(|l| (l.input, l.strength))
+                        == b.lut.as_ref().map(|l| (l.input, l.strength))))
+    }
+}
+
 /// The appearances of a program's look slots, built as slots first need them (loading LUTs
-/// through the [`LutCache`]), on the decode or render worker. Two appearances with equal
-/// [`Appearance::rev`] and [`Appearance::source`] grade identically.
+/// through the [`LutCache`]), on the decode or render worker.
 #[derive(Debug, Clone, Default)]
 pub struct LookTable {
     program: ProgramId,
     entries: Vec<Option<Appearance>>,
-    luts: Vec<(Arc<Lut3d>, LutId)>,
-    next_lut: u64,
+    luts: Vec<(Weak<Lut3d>, LutId)>,
 }
 
 impl LookTable {
@@ -43,8 +59,12 @@ impl LookTable {
         LookTable {
             program: program.id(),
             entries: vec![None; program.looks()],
-            luts: previous.map(|p| p.luts.clone()).unwrap_or_default(),
-            next_lut: previous.map_or(1, |p| p.next_lut),
+            luts: previous
+                .into_iter()
+                .flat_map(|p| &p.luts)
+                .filter(|(lut, _)| lut.strong_count() > 0)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -106,12 +126,33 @@ impl LookTable {
     }
 
     fn lut_id(&mut self, lut: &Arc<Lut3d>) -> LutId {
-        if let Some((_, id)) = self.luts.iter().find(|(l, _)| Arc::ptr_eq(l, lut)) {
+        let weak = Arc::downgrade(lut);
+        if let Some((_, id)) = self.luts.iter().find(|(l, _)| l.ptr_eq(&weak)) {
             return *id;
         }
-        let id = LutId(self.next_lut);
-        self.next_lut += 1;
-        self.luts.push((Arc::clone(lut), id));
+        // Independent tables and forks of the same snapshot can feed one backend cache.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = LutId(NEXT.fetch_add(1, Ordering::Relaxed));
+        self.luts.push((weak, id));
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forked_tables_share_known_luts_but_cannot_alias_new_ones() {
+        let lut = Arc::new(Lut3d::identity(2).unwrap());
+        let mut a = LookTable::default();
+        let id = a.lut_id(&lut);
+        let mut b = a.clone();
+        assert_eq!(b.lut_id(&lut), id);
+        assert_ne!(
+            a.lut_id(&Arc::new(Lut3d::identity(3).unwrap())),
+            b.lut_id(&Arc::new(Lut3d::identity(4).unwrap()))
+        );
+        assert_eq!(Arc::strong_count(&lut), 1, "old IDs don't pin LUT data");
     }
 }
