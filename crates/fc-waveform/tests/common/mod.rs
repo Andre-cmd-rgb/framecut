@@ -26,7 +26,14 @@ pub struct TempDir(PathBuf);
 impl TempDir {
     pub fn new(name: &str) -> TempDir {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        // A test archive built elsewhere runs where the build's target folder doesn't exist.
+        let built = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let base = if built.is_dir() {
+            built.to_path_buf()
+        } else {
+            std::env::temp_dir().join("fc-waveform-tests")
+        };
+        let path = base.join(format!(
             "{name}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
