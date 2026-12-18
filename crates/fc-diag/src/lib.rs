@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 pub use bundle::{Bundle, BundleFile, BundleOptions, BundleReport};
-pub use crash::{CrashKind, PreviousCrash};
+pub use crash::{CrashKind, DumpFilter, PreviousCrash};
 pub use log::LevelFilter;
 pub use redact::Redactor;
 pub use writer::Logger;
@@ -143,7 +143,7 @@ struct Inner {
     marker: Mutex<SessionMarker>,
     panic_path: PathBuf,
     crashes: Mutex<Vec<PreviousCrash>>,
-    dump_dirs: Mutex<Vec<PathBuf>>,
+    dump_dirs: Mutex<Vec<(PathBuf, DumpFilter)>>,
     ended: AtomicBool,
     /// Held for the session by the instance that owns `framecut.log`.
     _instance_lock: Option<File>,
@@ -393,18 +393,18 @@ impl Diagnostics {
         Ok(())
     }
 
-    /// Registers a folder native crash dumps are written to. Bundles include its newest
-    /// dumps when asked to ([`BundleOptions::include_crash_dumps`]).
-    pub fn add_crash_dump_dir(&self, dir: impl Into<PathBuf>) {
-        let dir = dir.into();
-        let mut dirs = lock(&self.inner.dump_dirs);
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
+    /// Registers a folder native crash dumps are written to, and the test that picks this
+    /// program's dumps out of it ([`DumpFilter`]; other programs may write to the same
+    /// folder). Bundles include its newest dumps the filter accepts when asked to
+    /// ([`BundleOptions::include_crash_dumps`]). Registering a folder again replaces its
+    /// filter.
+    pub fn add_crash_dump_dir(&self, dir: impl Into<PathBuf>, is_ours: DumpFilter) {
+        bundle::add_dump_dir(&mut lock(&self.inner.dump_dirs), dir.into(), is_ours);
     }
 
-    /// Dumps in the registered folders written at or after `unix_ms` (a crashed session's
-    /// [`PreviousCrash::started_unix_ms`]), newest first.
+    /// This program's dumps (by each folder's filter) in the registered folders, written at
+    /// or after `unix_ms` (a crashed session's [`PreviousCrash::started_unix_ms`]), newest
+    /// first.
     pub fn crash_dumps_since(&self, unix_ms: u64) -> Vec<PathBuf> {
         let since = SystemTime::UNIX_EPOCH + Duration::from_millis(unix_ms);
         crash::newest_files(&lock(&self.inner.dump_dirs), Some(since), 16)
@@ -505,8 +505,8 @@ impl Diagnostics {
             &format!("crashes/{}.panic.txt", i.session_id),
             sessions.join(format!("{}.panic", i.session_id)),
         );
-        for d in lock(&i.dump_dirs).iter() {
-            b.add_crash_dump_dir(d);
+        for (d, is_ours) in lock(&i.dump_dirs).iter() {
+            b.add_crash_dump_dir(d, *is_ours);
         }
         b
     }
@@ -589,8 +589,18 @@ mod tests {
         let dumps = dir.path().join("dumps");
         fs::create_dir_all(&dumps).unwrap();
         fs::write(dumps.join("framecut.dmp"), b"MDMP").unwrap();
-        next.add_crash_dump_dir(dumps.as_path());
-        assert_eq!(next.crash_dumps_since(crashes[0].started_unix_ms).len(), 1);
+        // Another program's dump in the same folder is never ours.
+        fs::write(dumps.join("other.exe.7.dmp"), b"MDMP").unwrap();
+        fn ours(path: &Path) -> bool {
+            path.file_name().is_some_and(|n| n == "framecut.dmp")
+        }
+        next.add_crash_dump_dir(dumps.as_path(), |_| false);
+        assert!(next.crash_dumps_since(0).is_empty(), "the filter knows none");
+        next.add_crash_dump_dir(dumps.as_path(), ours);
+        assert_eq!(
+            next.crash_dumps_since(crashes[0].started_unix_ms),
+            [dumps.join("framecut.dmp")]
+        );
 
         let dest = dir.path().join("report.zip");
         let options = BundleOptions {
@@ -606,6 +616,7 @@ mod tests {
                 .files
                 .contains(&"crash-dumps/framecut.dmp".to_owned())
         );
+        assert!(!report.files.iter().any(|f| f.contains("other")));
 
         next.dismiss_previous_crashes().unwrap();
         assert!(next.previous_crashes().is_empty());

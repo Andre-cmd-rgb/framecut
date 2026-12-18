@@ -11,7 +11,7 @@ use std::io::{self, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::crash::newest_files;
+use crate::crash::{DumpFilter, newest_files};
 use crate::redact::Redactor;
 use crate::time::{Utc, unix_millis};
 use crate::zip::ZipWriter;
@@ -74,7 +74,7 @@ enum Item {
 #[derive(Debug, Clone, Default)]
 pub struct Bundle {
     items: Vec<Item>,
-    dump_dirs: Vec<PathBuf>,
+    dump_dirs: Vec<(PathBuf, DumpFilter)>,
     title: String,
 }
 
@@ -115,7 +115,8 @@ impl Bundle {
         suffix: &str,
         n: usize,
     ) -> &mut Bundle {
-        let matching: Vec<PathBuf> = newest_files(&[dir.to_owned()], None, usize::MAX)
+        let every: DumpFilter = |_| true;
+        let matching: Vec<PathBuf> = newest_files(&[(dir.to_owned(), every)], None, usize::MAX)
             .into_iter()
             .filter(|p| {
                 p.file_name()
@@ -131,12 +132,15 @@ impl Bundle {
         self
     }
 
-    /// A folder native crash dumps are written to (see [`BundleOptions::include_crash_dumps`]).
-    pub fn add_crash_dump_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Bundle {
-        let dir = dir.into();
-        if !self.dump_dirs.contains(&dir) {
-            self.dump_dirs.push(dir);
-        }
+    /// A folder native crash dumps are written to (see [`BundleOptions::include_crash_dumps`]),
+    /// and the test that picks this program's dumps out of it ([`DumpFilter`]): only files it
+    /// accepts are counted or included. Registering a folder again replaces its filter.
+    pub fn add_crash_dump_dir(
+        &mut self,
+        dir: impl Into<PathBuf>,
+        is_ours: DumpFilter,
+    ) -> &mut Bundle {
+        add_dump_dir(&mut self.dump_dirs, dir.into(), is_ours);
         self
     }
 
@@ -278,6 +282,18 @@ impl Bundle {
     }
 }
 
+/// Adds `dir` with its filter, or replaces the filter of a folder already there.
+pub(crate) fn add_dump_dir(
+    dirs: &mut Vec<(PathBuf, DumpFilter)>,
+    dir: PathBuf,
+    is_ours: DumpFilter,
+) {
+    match dirs.iter_mut().find(|(d, _)| *d == dir) {
+        Some((_, keep)) => *keep = is_ours,
+        None => dirs.push((dir, is_ours)),
+    }
+}
+
 /// A safe name inside the zip: `/` separators, no absolute or parent parts.
 fn entry_name(name: &str) -> String {
     let parts: Vec<&str> = name
@@ -325,6 +341,12 @@ mod tests {
     use super::*;
     use crate::testdir::TestDir;
 
+    /// Dumps named like this program's, as WER names them (`<exe>.<pid>.dmp`).
+    fn framecut_dump(path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("framecut"))
+    }
+
     #[test]
     fn writes_a_redacted_zip() {
         let dir = TestDir::new("bundle");
@@ -341,13 +363,15 @@ mod tests {
         let dumps = dir.path().join("dumps");
         fs::create_dir_all(&dumps).unwrap();
         fs::write(dumps.join("framecut-1.dmp"), [0u8, 1, 2, 3]).unwrap();
+        // Another program's dump in the same (shared) folder.
+        fs::write(dumps.join("Mail.exe.4242.dmp"), [9u8; 4]).unwrap();
 
         let mut b = Bundle::new("Framecut diagnostic report");
         b.add_text("machine.txt", "host ANDRE-PC\nGPU: Example GPU")
             .add_text_file("settings/settings.json", settings.as_path())
             .add_text_file("missing.txt", dir.path().join("nope.txt"))
             .add_newest_text_files("traces", &traces, ".summary.json", 3)
-            .add_crash_dump_dir(dumps.as_path());
+            .add_crash_dump_dir(dumps.as_path(), framecut_dump);
         let options = BundleOptions {
             redactor: Some(Redactor::new().secret("ANDRE-PC", "<host>")),
             ..BundleOptions::default()
@@ -374,7 +398,14 @@ mod tests {
             .collect();
         assert!(!all.contains("andre") && !all.contains("ANDRE") && !all.contains("Beach"));
         assert!(all.contains("<host>") && all.contains("<user>"));
-        assert!(report.skipped.iter().any(|s| s.contains("crash dump")));
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.starts_with("1 crash dump(s)")),
+            "only ours are counted: {:?}",
+            report.skipped
+        );
 
         // Opting in to dumps and personal details.
         let options = BundleOptions {
@@ -389,6 +420,10 @@ mod tests {
             .iter()
             .find(|(n, _)| n == "crash-dumps/framecut-1.dmp");
         assert_eq!(dump.unwrap().1, [0, 1, 2, 3]);
+        assert!(
+            !files.iter().any(|(n, _)| n.contains("Mail")),
+            "another program's dump"
+        );
         let settings = files.iter().find(|(n, _)| n == "settings/settings.json");
         assert!(String::from_utf8_lossy(&settings.unwrap().1).contains("Beach"));
     }
@@ -420,8 +455,8 @@ mod tests {
         bundle
             .add_text("notes.txt", "1")
             .add_text("notes.txt", "2")
-            .add_crash_dump_dir(a.as_path())
-            .add_crash_dump_dir(b.as_path());
+            .add_crash_dump_dir(a.as_path(), |_| true)
+            .add_crash_dump_dir(b.as_path(), |_| true);
         let options = BundleOptions {
             redactor: None,
             include_crash_dumps: true,
@@ -448,6 +483,50 @@ mod tests {
         assert_eq!(crate::zip::read(&fs::read(&dest).unwrap()).len(), 5);
         assert_eq!(unique_name("x".into(), |n| n == "x"), "x-2");
         assert_eq!(unique_name("d.v/x".into(), |n| n == "d.v/x"), "d.v/x-2");
+    }
+
+    /// A shared folder: other programs' dumps are never taken, even when they are newer, and
+    /// a folder registered with a filter that knows nothing gives nothing.
+    #[test]
+    fn only_this_programs_dumps_leave_a_shared_folder() {
+        let dir = TestDir::new("shared-dumps");
+        let shared = dir.path().join("CrashDumps");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("framecut.exe.100.dmp"), b"ours").unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(shared.join("framecut.exe.100.dmp"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::write(shared.join("Browser.exe.200.dmp"), b"theirs").unwrap();
+        fs::write(shared.join("Game.exe.300.dmp"), b"theirs").unwrap();
+        let options = BundleOptions {
+            redactor: None,
+            include_crash_dumps: true,
+            max_dumps: 1,
+            ..BundleOptions::default()
+        };
+        let dumps = |b: &Bundle| -> Vec<String> {
+            let (files, _) = b.render(&options);
+            files
+                .into_iter()
+                .filter(|f| f.name.starts_with("crash-dumps/"))
+                .map(|f| f.name)
+                .collect()
+        };
+        let mut b = Bundle::new("t");
+        b.add_crash_dump_dir(shared.as_path(), framecut_dump);
+        assert_eq!(dumps(&b), ["crash-dumps/framecut.exe.100.dmp"]);
+        // Registering the folder again replaces its filter.
+        b.add_crash_dump_dir(shared.as_path(), |_| false);
+        assert!(dumps(&b).is_empty());
+        let (_, skipped) = b.render(&BundleOptions {
+            include_crash_dumps: false,
+            ..options.clone()
+        });
+        assert!(skipped.is_empty(), "nothing of ours to mention: {skipped:?}");
     }
 
     #[test]

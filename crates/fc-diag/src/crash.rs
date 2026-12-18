@@ -13,6 +13,13 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Picks a program's own crash dumps out of a dump folder by their path. Folders like
+/// Windows Error Reporting's per-user `CrashDumps` are shared with other programs, whose
+/// dumps must never go into this program's reports: the app supplies the test (on Windows
+/// `fc_platform::crash_dumps::is_own_dump`). For a folder only this program writes to, pass
+/// `|_| true`.
+pub type DumpFilter = fn(&Path) -> bool;
+
 /// How a previous session ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrashKind {
@@ -218,20 +225,23 @@ fn stem_with_ext(path: &Path, ext: &str) -> Option<String> {
     (path.extension()? == ext).then(|| path.file_stem()?.to_str().map(str::to_owned))?
 }
 
-/// Files in `dirs`, newest first, modified at or after `since` (when given).
+/// Files in `dirs` that their folder's filter accepts, newest first, modified at or after
+/// `since` (when given). Others' files are left out before the newest are chosen.
 pub(crate) fn newest_files(
-    dirs: &[PathBuf],
+    dirs: &[(PathBuf, DumpFilter)],
     since: Option<SystemTime>,
     limit: usize,
 ) -> Vec<PathBuf> {
     let mut found: Vec<(SystemTime, PathBuf)> = dirs
         .iter()
-        .filter_map(|d| fs::read_dir(d).ok())
-        .flat_map(|e| e.flatten())
-        .filter_map(|e| {
+        .filter_map(|(d, keep)| Some((fs::read_dir(d).ok()?, *keep)))
+        .flat_map(|(entries, keep)| entries.flatten().map(move |e| (e, keep)))
+        .filter_map(|(e, keep)| {
+            let path = e.path();
+            keep(&path).then_some(())?;
             let m = e.metadata().ok()?;
             m.is_file().then_some(())?;
-            Some((m.modified().ok()?, e.path()))
+            Some((m.modified().ok()?, path))
         })
         .filter(|(t, _)| since.is_none_or(|s| *t >= s))
         .collect();
