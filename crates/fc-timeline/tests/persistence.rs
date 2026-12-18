@@ -1013,3 +1013,47 @@ fn edits_made_during_a_save_are_told_apart() {
     assert_eq!(fx.p.id(), id);
     assert_ne!(fx.p.revision(), revision);
 }
+
+/// A sequence whose frame rate a saved project couldn't hold is refused when it is made, so a
+/// project never becomes impossible to open again.
+#[test]
+fn sequences_take_only_frame_rates_a_project_can_hold() {
+    let max = i64::from(i32::MAX);
+    let mut p = Project::new();
+    for (num, den) in [(max + 1, 1), (1, max + 1), ((1 << 40) + 1, 3), (max * 4, 2)] {
+        let rate = FrameRate::new(num, den);
+        assert_eq!(
+            p.try_add_sequence("Too fine", rate),
+            Err(EditError::InvalidFrameRate(rate)),
+            "{num}/{den}"
+        );
+        assert!(p.sequences().is_empty());
+        assert_eq!(p.revision(), 0, "a refused sequence changes nothing");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Project::new().add_sequence("Too fine", rate)
+        }));
+        assert!(panic.is_err(), "{num}/{den}");
+    }
+    // The limits themselves, and a rate that reduces into them, are fine and load again.
+    let rates = [
+        (max, 1),
+        (1, max),
+        (max, max - 1),
+        (max * 2, 2),
+        (30000, 1001),
+    ];
+    for (i, (num, den)) in rates.into_iter().enumerate() {
+        let rate = FrameRate::new(num, den);
+        assert_eq!(p.try_add_sequence(format!("S{i}"), rate), Ok(i));
+        p.apply(
+            i,
+            Edit::AddTrack {
+                kind: fc_timeline::TrackKind::Video,
+                index: None,
+            },
+        )
+        .unwrap();
+    }
+    let loaded = Project::from_json(&p.to_json().unwrap()).unwrap();
+    assert_eq!(loaded.sequences(), p.sequences());
+}

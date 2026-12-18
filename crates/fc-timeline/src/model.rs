@@ -170,9 +170,29 @@ impl Project {
 
     /// Adds an empty sequence (48 kHz audio) and returns its index. Not an undo step.
     ///
-    /// Edits are refused on a sequence whose frame rate has a numerator or denominator above
-    /// `i32::MAX`; every rate FFmpeg reports fits.
+    /// # Panics
+    ///
+    /// If [`Project::try_add_sequence`] refuses `frame_rate`. Every rate FFmpeg reports is
+    /// accepted; use `try_add_sequence` for a rate a person typed or a script gave.
+    #[track_caller]
     pub fn add_sequence(&mut self, name: impl Into<String>, frame_rate: FrameRate) -> usize {
+        match self.try_add_sequence(name, frame_rate) {
+            Ok(index) => index,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Adds an empty sequence (48 kHz audio) and returns its index. Not an undo step.
+    ///
+    /// A frame rate whose numerator or denominator (in lowest terms) is above `i32::MAX` is
+    /// refused with [`EditError::InvalidFrameRate`]: a project holding it could not be opened
+    /// again. Every rate FFmpeg reports fits.
+    pub fn try_add_sequence(
+        &mut self,
+        name: impl Into<String>,
+        frame_rate: FrameRate,
+    ) -> Result<usize, EditError> {
+        crate::validate::check_frame_rate(frame_rate)?;
         self.revision += 1;
         self.sequences.push(Sequence {
             name: name.into(),
@@ -181,7 +201,7 @@ impl Project {
             tracks: Vec::new(),
             extra: Map::new(),
         });
-        self.sequences.len() - 1
+        Ok(self.sequences.len() - 1)
     }
 
     pub fn sequences(&self) -> &[Sequence] {

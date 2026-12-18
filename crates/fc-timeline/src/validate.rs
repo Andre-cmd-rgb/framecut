@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use fc_core::{ClipId, Rational, Time};
+use fc_core::{ClipId, FrameRate, Rational, Time};
 
 use crate::generator::NO_MEDIA;
 use crate::levels::check_levels;
@@ -29,6 +29,16 @@ pub const MAX_TIME: Time = Time::from_seconds(Rational::from_int(1 << 26));
 /// The highest sequence audio rate: 768 kHz, the highest rate audio hardware records.
 pub const MAX_SAMPLE_RATE: u32 = 768_000;
 
+/// A sequence frame rate a project can hold: numerator and denominator at most
+/// `MAX_RATE_PART`.
+pub(crate) fn check_frame_rate(rate: FrameRate) -> Result<(), EditError> {
+    let r = rate.as_rational();
+    if r.num() > MAX_RATE_PART || r.den() > MAX_RATE_PART {
+        return Err(EditError::InvalidFrameRate(rate));
+    }
+    Ok(())
+}
+
 /// The sequence has a usable frame rate and audio rate, and the clips on every track are
 /// valid, sorted and non-overlapping, refer to known media (or are generators on video
 /// tracks) and have unique, valid operations. Transitions join clips that meet, fit in them
@@ -39,10 +49,7 @@ pub const MAX_SAMPLE_RATE: u32 = 768_000;
 /// them (see [`check_handles`] for transitions), so a project stays loadable when the catalog
 /// later reports a shorter file.
 pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), EditError> {
-    let rate = seq.frame_rate.as_rational();
-    if rate.num() > MAX_RATE_PART || rate.den() > MAX_RATE_PART {
-        return Err(EditError::InvalidFrameRate(seq.frame_rate));
-    }
+    check_frame_rate(seq.frame_rate)?;
     if seq.audio_sample_rate == 0 || seq.audio_sample_rate > MAX_SAMPLE_RATE {
         return Err(EditError::InvalidSampleRate(seq.audio_sample_rate));
     }

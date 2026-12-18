@@ -89,7 +89,9 @@ pub fn build(
     grade: Option<&GradeParams>,
 ) -> Result<Script, String> {
     let mut project = Project::new();
-    let seq = project.add_sequence(name, rate);
+    let seq = project
+        .try_add_sequence(name, rate)
+        .map_err(|e| e.to_string())?;
     let v1 = project
         .apply(
             seq,

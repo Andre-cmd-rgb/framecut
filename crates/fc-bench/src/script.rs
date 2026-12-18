@@ -258,7 +258,9 @@ struct Builder {
 impl Builder {
     fn new(name: &str, rate: FrameRate, root: &Path, with_audio: bool) -> Result<Builder, String> {
         let mut project = Project::new();
-        let seq = project.add_sequence(name, rate);
+        let seq = project
+            .try_add_sequence(name, rate)
+            .map_err(|e| e.to_string())?;
         let mut track = |kind| -> Result<TrackId, String> {
             project
                 .apply(seq, Edit::AddTrack { kind, index: None })
