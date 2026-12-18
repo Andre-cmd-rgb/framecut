@@ -175,8 +175,9 @@ pub trait VideoSession: Send + Debug {
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError>;
     /// [`VideoSession::seek`] that gives up with [`MediaError::Cancelled`] once `control` is
     /// cancelled. A cancelled seek may not have moved: seek again before reading. Seeking
-    /// again to the time of a seek whose frame wasn't returned yet may go on with its
-    /// preroll instead of starting over.
+    /// again while a seek's frame wasn't returned yet (one cut short) may go on with its
+    /// preroll toward the new time instead of starting over, when it can still land there
+    /// exactly.
     fn seek_with(&mut self, time: Time, control: &DecodeControl) -> Result<(), MediaError> {
         control.check()?;
         self.seek(time)

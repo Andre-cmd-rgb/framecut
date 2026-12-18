@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
-use fc_core::{Rounding, Time, TimeBase};
+use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{
     DecodeControl, DecodeCounters, DecodePath, DecodePreferences, FrameData, HardwarePreference,
     MediaError, Rect, VideoFrame, VideoSession, VideoSessionInfo,
@@ -107,6 +107,10 @@ const MAX_SKIPPED: u32 = 32;
 /// Extra seeks to an earlier keyframe when a seek lands after its target (see
 /// [`FfmpegVideoSession::next_frame`]).
 const MAX_SEEK_RETRIES: u32 = 3;
+
+/// How far ahead of a seek cut short a new target may be for the seek to go on toward it
+/// rather than start over: as far as the engine's cursor decodes through rather than seek.
+const GO_ON_AHEAD: Rational = Rational::from_int(2);
 
 const REJECTED: &str = "the GPU decoder rejected this stream (profile or chroma format)";
 
@@ -742,6 +746,36 @@ impl FfmpegVideoSession {
         Ok(())
     }
 
+    /// Turns a seek cut short toward `time` instead of starting over, and says whether it did:
+    /// the same target; or, once the demuxer is placed and decoding forward, a target ahead
+    /// of the old one by at most [`GO_ON_AHEAD`] (frames up to it are still to come), or
+    /// behind it but not passed yet (no frame after it decoded). A keyframe that turns out
+    /// to be shown after the new target is handled as for any seek.
+    fn go_on_toward(&mut self, time: Time) -> bool {
+        let Some(old) = self.seek_target else {
+            return false;
+        };
+        if self.skip_through.is_some() {
+            return false;
+        }
+        if time == old {
+            return true;
+        }
+        if self.broken || self.reposition.is_some() {
+            // Nothing decoded yet that a new seek wouldn't decode too.
+            return false;
+        }
+        let reachable = if time > old {
+            (time - old).seconds() <= GO_ON_AHEAD
+        } else {
+            self.preroll.last.as_ref().is_none_or(|l| l.pts <= time)
+        };
+        if reachable {
+            self.seek_target = Some(time);
+        }
+        reachable
+    }
+
     /// Starts a seek to `time`: the frame displayed then comes next. The demuxer moves at the
     /// next [`FfmpegVideoSession::restore`].
     fn start_seek(&mut self, time: Time) {
@@ -955,11 +989,12 @@ impl VideoSession for FfmpegVideoSession {
         self.next_frame_with(&DecodeControl::none())
     }
 
-    /// Seeking again to the target of a seek whose frame hasn't been returned yet (one a
-    /// cancellation cut short) goes on with its preroll.
+    /// A seek whose frame hasn't been returned yet (one a cancellation cut short) goes on
+    /// with its preroll toward the new time when that can still find it exactly (see
+    /// [`FfmpegVideoSession::go_on_toward`]): dragging keeps the decoding it already did.
     fn seek_with(&mut self, time: Time, control: &DecodeControl) -> Result<(), MediaError> {
         control.check()?;
-        if self.seek_target != Some(time) || self.skip_through.is_some() {
+        if !self.go_on_toward(time) {
             self.start_seek(time);
         }
         self.restore(control)
@@ -1149,6 +1184,49 @@ mod tests {
                     .collect();
                 let end = (k + 4).min(reference.len());
                 assert_eq!(rest, reference[k + 1..end], "{name} after frame {k}");
+            }
+        }
+    }
+
+    /// A seek cut short goes on toward a nearby new target (ahead, or behind but not passed)
+    /// instead of starting over, and still lands exactly.
+    #[test]
+    fn a_seek_cut_short_goes_on_toward_a_nearby_target() {
+        for (name, hardware, many) in [
+            (PROXY, HardwarePreference::Avoid, true),
+            (PROXY, HardwarePreference::Prefer, true),
+            ("A001_06150832_C075.mov", HardwarePreference::Prefer, false),
+        ] {
+            let Some(path) = media(name) else { continue };
+            let reference = all_pts(&mut open_as(&path, HardwarePreference::Avoid));
+            let n = reference.len();
+            let pairs: &[(usize, usize)] = if many {
+                &[
+                    (100, 103),
+                    (100, 130),
+                    (100, 98),
+                    (60, 59),
+                    (5, 80),
+                    (n - 10, n - 2),
+                ]
+            } else {
+                &[(100, 104), (100, 97)]
+            };
+            for &(a, b) in pairs {
+                for cut in [1, 3, 6] {
+                    hw::forget_own_device_rejections();
+                    let mut s = open_as(&path, hardware);
+                    s.seek(reference[a]).unwrap();
+                    let control = cancelled_after(&mut s, cut);
+                    if let Err(e) = s.next_frame_with(&control) {
+                        assert!(e.is_cancelled(), "{e}");
+                    }
+                    s.seek(reference[b]).unwrap();
+                    let what = format!("{name} {a} -> {b}, cut after {cut}");
+                    assert_eq!(s.next_frame().unwrap().unwrap().pts, reference[b], "{what}");
+                    let after = s.next_frame().unwrap().unwrap().pts;
+                    assert_eq!(after, reference[b + 1], "{what}");
+                }
             }
         }
     }
