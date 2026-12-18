@@ -1274,8 +1274,8 @@ fn stale_opener_replies_are_rejected() {
     // A seek arrives while the run opens: the reply is stale and doesn't count as prepared.
     pool.begin(program.id(), 1);
     let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
-    pool.begin(program.id(), 2);
     let reply = open_run(job, &providers, &|_| false);
+    pool.begin(program.id(), 2);
     assert_eq!(reply.ticket.epoch, 1);
     assert_eq!(pool.accept(reply), Accepted::Stale);
     assert!(!pool.is_ready(run_b) && !pool.is_opening(run_b));
@@ -1312,6 +1312,374 @@ fn stale_opener_replies_are_rejected() {
     let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
     assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Ready);
     assert!(pool.is_ready(run_b));
+}
+
+#[test]
+fn opener_cancellation_is_stale_even_without_an_epoch_change() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let m = tl.file("a.mov", Time::ZERO);
+    let run = RunId(tl.append(0, m, 0, 48).0);
+    let program = tl.program();
+    let (providers, lib) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let src = sources.resolve(m, &tl.names).unwrap();
+    let make_pool = || {
+        let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+        pool.begin(program.id(), 1);
+        pool
+    };
+    let mut pool = make_pool();
+    let job = |p: &mut CursorPool| p.prepare(run, src, Time::ZERO, 0).unwrap();
+    // Same program, epoch, run, source and first job, but a different pool.
+    let mut old = make_pool();
+    let foreign = open_run(job(&mut old), &providers, &|_| false);
+    let current = job(&mut pool);
+    assert_eq!(pool.accept(foreign), Accepted::Stale);
+    assert!(pool.is_opening(run));
+    assert_eq!(
+        pool.accept(open_run(current, &providers, &|_| true)),
+        Accepted::Stale
+    );
+    assert_eq!(pool.sessions(), 0);
+    let reply = open_run(job(&mut pool), &providers, &|_| false);
+    assert_eq!(pool.accept(reply), Accepted::Ready);
+    pool.release(run);
+    let reused = job(&mut pool);
+    assert_eq!(
+        pool.accept(open_run(reused, &providers, &|_| true)),
+        Accepted::Stale
+    );
+    let file = tl.fake("a.mov");
+    let before = file.seeks();
+    let primed = open_run(job(&mut pool), &providers, &|_| file.seeks() > before);
+    assert_eq!(pool.accept(primed), Accepted::Stale);
+    assert_eq!(pool.stats().failures, 0);
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0);
+    // Even if transport revisits an earlier epoch number, its old reply stays stale.
+    let stale = open_run(job(&mut pool), &providers, &|_| false);
+    pool.begin(program.id(), 2);
+    pool.begin(program.id(), 1);
+    assert_eq!(pool.accept(stale), Accepted::Stale);
+    let late = open_run(job(&mut pool), &providers, &|_| false);
+    pool.set_prefs(DecodePreferences {
+        keep_on_gpu: false,
+        ..prefs()
+    });
+    assert_eq!(pool.accept(late), Accepted::Stale);
+    assert_eq!(pool.sessions(), 0);
+}
+
+#[test]
+fn a_failed_prime_consumes_only_the_first_attempt() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let mut bad = FakeFile::regular(1, tl.rate, 10, Time::ZERO);
+    bad.fail_at = Some(1);
+    let m = tl.add_file("bad.mov", Time::ZERO, bad);
+    let run = RunId(tl.append(0, m, 0, 8).0);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.begin(program.id(), 1);
+    let job = pool
+        .prepare(run, sources.resolve(m, &tl.names).unwrap(), Time::ZERO, 0)
+        .unwrap();
+    assert!(
+        matches!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Failed(e) if e.contains("corrupt"))
+    );
+    assert!(!pool.is_ready(run));
+    let mut slot = program.slot();
+    produce(
+        &mut Evaluator::new(&program),
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        0,
+        1,
+    );
+    assert!(slot.error.as_ref().unwrap().contains("corrupt"));
+    assert_eq!(tl.fake("bad.mov").opens(), 2);
+    assert_eq!(pool.stats().failures, 2);
+    // A structural edit can reuse the epoch number and the first clip's run.
+    let edited = Program::compile(tl.seq(), Some(&program));
+    pool.begin(edited.id(), 1);
+    produce(
+        &mut Evaluator::new(&edited),
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        3,
+        1,
+    );
+    assert!(slot.error.is_none());
+}
+
+#[test]
+fn prewarm_skips_expired_deadlines_and_rounds_up_submicrosecond_remainders() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 1);
+    assert_eq!(
+        wanted_frames(Duration::from_nanos(300_000_001), tl.rate),
+        19
+    );
+    assert_eq!(wanted_frames(Duration::from_millis(300), tl.rate), 18);
+    let a = tl.file("a.mov", Time::ZERO);
+    tl.append(0, a, 0, 24);
+    tl.append(0, a, 300, 24);
+    let last = tl.append(0, a, 600, 24);
+    let program = tl.program();
+    let mut horizon = Horizon::new(&program, Duration::from_millis(100));
+    horizon.seed(1, 0);
+    let mut eval = Evaluator::new(&program);
+    let mut runs = Vec::new();
+    horizon.advance(&mut eval, 0, &mut runs, &mut Vec::new());
+    runs.clear();
+    horizon.advance(&mut eval, 55, &mut runs, &mut Vec::new());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        (runs[0].clip, runs[0].frame, runs[0].source_time),
+        (last, 55, tl.f(607))
+    );
+}
+
+#[test]
+fn fixed_decoder_pools_bound_the_queue_across_pressure_changes() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 2);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    let bottom = tl.append(0, a, 20, 96);
+    let top = tl.place(1, b, 60, 24, 48);
+    tl.opacity(top, Opacity::new(0.5));
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 18, prefs());
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        23,
+        1,
+    );
+    assert_eq!(pool.held_surfaces(), 23);
+    pool.set_limits(CompositionLimits::UNDER_PRESSURE);
+    assert_eq!(
+        pool.expect(2),
+        Ok(4),
+        "32 minus the fixed 23 and 5 overhead"
+    );
+    let job = pool
+        .prepare(
+            RunId(top.0),
+            sources.resolve(b, &tl.names).unwrap(),
+            tl.f(60),
+            24,
+        )
+        .unwrap();
+    assert_eq!(job.prefs.frames_held, 9);
+    assert_eq!(
+        pool.accept(open_run(job, &providers, &|_| false)),
+        Accepted::Ready
+    );
+    for n in 24..27 {
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
+        assert!(slot.error.is_none());
+        assert_eq!(pool.held_surfaces(), 32);
+        assert_eq!(pool.queue_depth(), 4);
+        pool.set_limits(CompositionLimits::STARTING);
+    }
+    assert_eq!(pool.cursor(RunId(bottom.0)).unwrap().seeks(), 1);
+    assert_eq!(tl.fake("b.mov").seeks(), 1);
+    pool.set_prefs(DecodePreferences {
+        keep_on_gpu: false,
+        ..prefs()
+    });
+    assert_eq!(pool.sessions(), 0);
+    assert_eq!(
+        pool.held_surfaces(),
+        2,
+        "both visible pictures are still leased"
+    );
+    drop(slot);
+    pool.sweep();
+    assert_eq!(pool.held_surfaces(), 0);
+}
+
+#[test]
+fn one_held_surface_per_distinct_picture_even_after_close() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 1);
+    let file = FakeFile::regular(1, FrameRate::FPS_24, 24, Time::ZERO);
+    let a = tl.add_file("a.mov", Time::ZERO, file);
+    tl.append(0, a, 0, 60);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let limits = CompositionLimits {
+        max_extra_surfaces: 8,
+        ..CompositionLimits::STARTING
+    };
+    let mut pool = CursorPool::new(limits, 3, prefs());
+    let mut eval = Evaluator::new(&program);
+    pool.begin(program.id(), 1);
+    let mut queued = Vec::new();
+    let mut looks = LookTable::new(&program, None);
+    let titles = TitleBindings::empty();
+    let cache = LutCache::default();
+    for n in 0..18 {
+        let mut slot = program.slot();
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
+        assert!(slot.error.is_none());
+        looks.prepare(&slot, &program, &sources, &cache);
+        if let Some(prev) = queued.last() {
+            let tgt = target(160, 90);
+            assert_eq!(
+                bind(prev, &looks, &titles, tgt)
+                    .same_composition(&bind(&slot, &looks, &titles, tgt)),
+                n * 2 / 5 == (n - 1) * 2 / 5,
+                "frame {n}"
+            );
+        }
+        queued.push(slot);
+    }
+    assert_eq!(pool.frames().leased(), 7);
+    let mut next = program.slot();
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut next,
+        18,
+        1,
+    );
+    assert!(
+        matches!(next.pictures[0], PictureState::Failed(_)),
+        "no room for the next pair"
+    );
+    assert_eq!(pool.stats().failures, 0);
+    assert_eq!(pool.frames().overflow(), 0);
+    pool.clear();
+    assert_eq!(pool.held_surfaces(), 7);
+    queued.drain(..3);
+    assert_eq!(pool.held_surfaces(), 6);
+    drop(queued);
+    pool.sweep();
+    assert_eq!(pool.held_surfaces(), 0);
+}
+
+#[test]
+fn a_pending_speculation_delays_a_live_slot_without_failing_it() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    tl.append(0, a, 10, 48);
+    let future = RunId(tl.append(0, b, 40, 24).0);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let limits = CompositionLimits {
+        max_sessions: 1,
+        ..CompositionLimits::STARTING
+    };
+    let mut pool = CursorPool::new(limits, 8, prefs());
+    pool.begin(program.id(), 1);
+    let job = pool
+        .prepare(future, sources.resolve(b, &tl.names).unwrap(), tl.f(40), 48)
+        .unwrap();
+    let mut slot = program.slot();
+    Evaluator::new(&program).evaluate_into(4, 1, &mut slot);
+    sources.resolve_slot(&mut slot, &tl.names);
+    assert_eq!(
+        decode_slot(&mut slot, &sources, &mut pool, &providers),
+        Err(RunError::Opening(future))
+    );
+    assert!(!slot.is_sealed() && slot.error.is_none());
+    assert_eq!(
+        pool.accept(open_run(job, &providers, &|_| false)),
+        Accepted::Ready
+    );
+    decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+    assert!(slot.is_sealed() && slot.error.is_none());
+    assert_eq!(shown(&slot, &slot.layers[0].a), Some((1, 14)));
+    assert_eq!(pool.stats().evictions, 1);
+}
+
+#[test]
+fn live_reservations_protect_later_requests_and_drop_the_farthest_preparation() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 2);
+    let m = tl.file("a.mov", Time::ZERO);
+    let bottom = RunId(tl.append(0, m, 30, 48).0);
+    let top = tl.place(1, m, 240, 24, 24);
+    tl.opacity(top, Opacity::new(0.5));
+    let near = RunId(tl.append(0, m, 300, 24).0);
+    let far = RunId(tl.append(0, m, 480, 24).0);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut pool = CursorPool::new(
+        CompositionLimits {
+            max_sessions: 3,
+            ..CompositionLimits::STARTING
+        },
+        8,
+        prefs(),
+    );
+    let mut sources = Sources::new(Resolve::Original);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    let src = sources.resolve(m, &tl.names).unwrap();
+    // The bottom run will be requested second. Neither its ready decoder nor the nearer
+    // future cut should be sacrificed for the first request.
+    for (run, at, deadline) in [(bottom, 54, 24), (far, 480, 72), (near, 300, 48)] {
+        let job = pool.prepare(run, src, tl.f(at), deadline).unwrap();
+        assert_eq!(
+            pool.accept(open_run(job, &providers, &|_| false)),
+            Accepted::Ready
+        );
+    }
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        24,
+        1,
+    );
+    assert!(slot.error.is_none());
+    assert!(pool.is_ready(near) && !pool.is_ready(far));
+    assert_eq!(pool.cursor(bottom).unwrap().seeks(), 1);
+    assert_eq!(shown(&slot, &slot.layers[1].a), Some((1, 54)));
+    assert_eq!(shown(&slot, &slot.layers[0].a), Some((1, 240)));
 }
 
 #[test]
@@ -1368,6 +1736,8 @@ fn the_ledger_stays_within_its_ceilings() {
     assert!(pool.sessions() <= usize::from(limits.max_sessions));
     let run_x = program.run_of(x).unwrap();
     assert!(pool.prepare(RunId(run_x.0 + 1000), &source, Time::ZERO, 200).is_none());
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 95, 1);
+    assert!(slot.error.is_none(), "one overload must not poison later frames");
     // Starting ceilings fit all three.
     pool.set_limits(CompositionLimits::STARTING);
     pool.begin(program.id(), 2);

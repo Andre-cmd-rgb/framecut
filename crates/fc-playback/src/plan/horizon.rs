@@ -101,6 +101,9 @@ impl Horizon {
     ) {
         debug_assert_eq!(eval.program().id(), self.program);
         let last = playhead.saturating_add(self.window).min(self.end - 1);
+        // A late producer can resume at the clock, beyond the previous window. Don't
+        // schedule expired cuts or prime a continuing run from a frame already skipped.
+        self.next = self.next.max(playhead);
         // Runs and titles that stopped before the playhead are done with.
         self.runs.retain(|&(_, f)| f + 1 >= playhead);
         self.titles.retain(|&(_, f)| f + 1 >= playhead);

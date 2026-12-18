@@ -10,10 +10,13 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use fc_core::{ClipId, FrameRate, Rational, Time};
-use fc_media::{DecodePreferences, FrameData, MediaError, ProviderRegistry, VideoFrame};
+use fc_core::{ClipId, FrameRate, Time};
+use fc_media::{
+    DecodeControl, DecodePreferences, FrameData, MediaError, ProviderRegistry, VideoFrame,
+};
 use fc_power::CompositionLimits;
 
 use super::{
@@ -27,7 +30,12 @@ use crate::cursor::Cursor;
 // ----------------------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Cell(Option<VideoFrame>);
+struct Cell {
+    frame: Option<VideoFrame>,
+    /// Ledger reservation that paid for this surface, even after its session closes.
+    owner: u64,
+    key: Option<PictureKey>,
+}
 
 /// A decoded frame shared by the slots that show it, the cursor that decoded it and the GPU
 /// submissions drawing it. Cloning shares it. Its cell goes back to the [`FramePool`] when the
@@ -39,7 +47,7 @@ pub struct FrameLease(Arc<Cell>);
 impl FrameLease {
     pub fn frame(&self) -> &VideoFrame {
         self.0
-            .0
+            .frame
             .as_ref()
             .expect("a lease holds its frame until the pool takes the cell back")
     }
@@ -72,20 +80,62 @@ impl FramePool {
     /// Moves `frame` into a free cell. Frames left in cells no lease holds anymore are
     /// released first.
     pub fn lease(&mut self, frame: VideoFrame) -> FrameLease {
+        self.lease_for(frame, 0, None)
+    }
+
+    /// Two different buffers at the same PTS can be visible together after a seek or
+    /// through independent cursors. Give them distinct keys until the old leases expire.
+    fn picture(
+        &mut self,
+        frame: VideoFrame,
+        source: SourceId,
+        owner: u64,
+    ) -> (FrameLease, PictureKey) {
+        let mut key = PictureKey {
+            source,
+            pts: frame.pts,
+            serial: 0,
+        };
+        for cell in &self.cells {
+            if let (Some(k), Some(f)) = (cell.key, &cell.frame)
+                && k.source == source
+                && k.pts == frame.pts
+            {
+                let same = match (&f.data, &frame.data) {
+                    (FrameData::Cpu(x), FrameData::Cpu(y)) => Arc::ptr_eq(x, y),
+                    (FrameData::Gpu(x), FrameData::Gpu(y)) => Arc::ptr_eq(x, y),
+                    _ => false,
+                };
+                if same {
+                    return (FrameLease(Arc::clone(cell)), k);
+                }
+                key.serial = key.serial.max(k.serial.saturating_add(1));
+            }
+        }
+        (self.lease_for(frame, owner, Some(key)), key)
+    }
+
+    fn lease_for(&mut self, frame: VideoFrame, owner: u64, key: Option<PictureKey>) -> FrameLease {
         let mut free = None;
         for (i, cell) in self.cells.iter_mut().enumerate() {
             if let Some(c) = Arc::get_mut(cell) {
-                c.0 = None;
+                c.frame = None;
                 free.get_or_insert(i);
             }
         }
         if let Some(i) = free {
             if let Some(c) = Arc::get_mut(&mut self.cells[i]) {
-                c.0 = Some(frame);
+                c.frame = Some(frame);
+                c.owner = owner;
+                c.key = key;
             }
             return FrameLease(Arc::clone(&self.cells[i]));
         }
-        let cell = Arc::new(Cell(Some(frame)));
+        let cell = Arc::new(Cell {
+            frame: Some(frame),
+            owner,
+            key,
+        });
         if self.cells.len() < self.capacity {
             self.cells.push(Arc::clone(&cell));
         } else {
@@ -98,7 +148,7 @@ impl FramePool {
     pub fn sweep(&mut self) {
         for cell in &mut self.cells {
             if let Some(c) = Arc::get_mut(cell) {
-                c.0 = None;
+                c.frame = None;
             }
         }
     }
@@ -111,11 +161,18 @@ impl FramePool {
             .count()
     }
 
+    fn leased_by(&self, owner: u64) -> usize {
+        self.cells
+            .iter()
+            .filter(|c| c.owner == owner && Arc::strong_count(c) > 1)
+            .count()
+    }
+
     /// Frames that held a decoded frame without a lease (not yet swept).
     pub fn retained(&self) -> usize {
         self.cells
             .iter()
-            .filter(|c| Arc::strong_count(c) == 1 && c.0.is_some())
+            .filter(|c| Arc::strong_count(c) == 1 && c.frame.is_some())
             .count()
     }
 
@@ -123,20 +180,6 @@ impl FramePool {
     pub fn overflow(&self) -> u64 {
         self.overflow
     }
-}
-
-/// Whether two frames are the same decoded picture: the same buffer, not just the same time.
-fn same_frame(a: &VideoFrame, b: &VideoFrame) -> bool {
-    a.pts == b.pts
-        && match (&a.data, &b.data) {
-            (FrameData::Cpu(x), FrameData::Cpu(y)) => {
-                std::ptr::addr_eq(Arc::as_ptr(x), Arc::as_ptr(y))
-            }
-            (FrameData::Gpu(x), FrameData::Gpu(y)) => {
-                std::ptr::addr_eq(Arc::as_ptr(x), Arc::as_ptr(y))
-            }
-            _ => false,
-        }
 }
 
 // ----------------------------------------------------------------------------------------
@@ -176,8 +219,15 @@ impl RunCursor {
     }
 
     /// The cursor's answer at `t`, its work added to this run's totals.
-    fn frame_at(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
-        let result = self.cursor.frame_at(t);
+    fn frame_at(
+        &mut self,
+        t: Time,
+        control: Option<&DecodeControl>,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        let result = match control {
+            Some(control) => self.cursor.frame_at_with(t, control),
+            None => self.cursor.frame_at(t),
+        };
         let stats = self.cursor.take_stats();
         self.seeks = self.seeks.saturating_add(stats.seeks);
         self.decoded = self.decoded.saturating_add(stats.returned);
@@ -213,41 +263,30 @@ impl RunCursor {
         &mut self,
         wanted: Time,
         frames: &mut FramePool,
-    ) -> Result<Option<(FrameLease, PictureKey)>, MediaError> {
-        let frame = match self.frame_at(wanted) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                self.held = None;
-                return Ok(None);
-            }
-            Err(e) => {
-                self.held = None;
-                return Err(e);
-            }
-        };
+        owner: u64,
+        held: u16,
+    ) -> Result<Option<(FrameLease, PictureKey)>, PictureError> {
+        // A held bracket needs neither a pull nor a VideoFrame clone. Drop the cursor's
+        // reference before counting the surfaces that would survive advancing it.
         if let Some((lease, key)) = &self.held
-            && same_frame(lease.frame(), &frame)
+            && key.pts <= wanted
+            && self.cursor.next_pts().is_none_or(|next| wanted < next)
         {
             return Ok(Some((lease.clone(), *key)));
         }
-        let serial = match &self.held {
-            Some((_, key)) if key.pts == frame.pts => key.serial.wrapping_add(1),
-            _ => 0,
+        self.forget();
+        frames.sweep();
+        if frames.leased_by(owner) + 2 > usize::from(held) {
+            return Err(PictureError::Full);
+        }
+        let frame = match self.frame_at(wanted, None) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(PictureError::Decode(e)),
         };
-        let key = PictureKey {
-            source: self.source,
-            pts: frame.pts,
-            serial,
-        };
-        let lease = frames.lease(frame);
+        let (lease, key) = frames.picture(frame, self.source, owner);
         self.held = Some((lease.clone(), key));
         Ok(Some((lease, key)))
-    }
-
-    /// Positions the session at `wanted` and decodes the frame there and the next one, as the
-    /// opener does before a run first shows.
-    fn prime(&mut self, wanted: Time) {
-        let _ = self.frame_at(wanted);
     }
 
     fn switch(&mut self, path: &Path, stream: u32, source: SourceId) -> Result<bool, MediaError> {
@@ -263,6 +302,11 @@ impl RunCursor {
     fn forget(&mut self) {
         self.held = None;
     }
+}
+
+enum PictureError {
+    Full,
+    Decode(MediaError),
 }
 
 // ----------------------------------------------------------------------------------------
@@ -297,8 +341,10 @@ struct Session {
     /// Surfaces charged until the session closes.
     held: u16,
     last_use: u64,
-    /// The ticket's serial while opening.
-    serial: u64,
+    /// The full ticket while opening. Its serial is unique even across replacement pools.
+    ticket: Option<OpenTicket>,
+    /// Fixed surface reservation, preserved when a decoder switches files.
+    owner: u64,
     /// Frame index the run first shows at, for prepared sessions.
     deadline: i64,
     /// Opening for a timeline that no longer wants it: closed when the reply comes.
@@ -313,6 +359,7 @@ pub struct OpenTicket {
     pub run: RunId,
     pub source: SourceId,
     serial: u64,
+    generation: u64,
 }
 
 /// Work for the opener thread: switch the idle session handed over (when it can take the
@@ -327,13 +374,14 @@ pub struct OpenJob {
     pub at: Time,
     pub prefs: DecodePreferences,
     reuse: Option<RunCursor>,
+    control: DecodeControl,
 }
 
 /// The opener's answer, for [`CursorPool::accept`].
 #[derive(Debug)]
 pub struct OpenReply {
     pub ticket: OpenTicket,
-    result: Result<RunCursor, String>,
+    result: Result<RunCursor, MediaError>,
 }
 
 /// What [`CursorPool::accept`] made of a reply.
@@ -373,7 +421,10 @@ impl fmt::Display for RunError {
         match self {
             RunError::Opening(run) => write!(f, "{run} is still opening"),
             RunError::Overload { live } => {
-                write!(f, "{live} layers need more decoders than this machine allows now")
+                write!(
+                    f,
+                    "{live} layers need more decoders than this machine allows now"
+                )
             }
             RunError::Failed { clip, time, error } => {
                 write!(f, "{clip} at {time}: {error}")
@@ -397,10 +448,10 @@ pub struct PoolStats {
 
 /// Queue length in frames for `ahead` at `rate`: `ceil(ahead × rate)`, in exact time.
 pub fn wanted_frames(ahead: Duration, rate: FrameRate) -> u16 {
-    let micros = i64::try_from(ahead.as_micros()).unwrap_or(i64::MAX);
-    Rational::new(micros, 1_000_000)
-        .checked_mul(rate.as_rational())
-        .map_or(u16::MAX, |f| u16::try_from(f.ceil().max(0)).unwrap_or(u16::MAX))
+    let rate = rate.as_rational();
+    let numerator = ahead.as_nanos().saturating_mul(rate.num() as u128);
+    let denominator = 1_000_000_000 * rate.den() as u128;
+    u16::try_from(numerator.div_ceil(denominator)).unwrap_or(u16::MAX)
 }
 
 /// Decoder sessions for runs, in one ledger. Owned by the decode thread (or export's render
@@ -423,11 +474,12 @@ pub struct CursorPool {
     sessions: Vec<Session>,
     /// Failures this epoch, by run: (key, epoch, count, last error).
     strikes: Vec<(RunKey, u64, u8, Arc<str>)>,
-    live: Vec<RunId>,
+    live: Vec<RunKey>,
     program: ProgramId,
     epoch: u64,
     tick: u64,
-    serial: u64,
+    generation: Arc<AtomicU64>,
+    next_owner: u64,
     frames: FramePool,
     stats: PoolStats,
 }
@@ -440,7 +492,9 @@ impl CursorPool {
         CursorPool {
             limits,
             wanted,
-            queue: limits.queue_depth(1, wanted).unwrap_or(limits.min_queue_frames),
+            queue: limits
+                .queue_depth(1, wanted)
+                .unwrap_or(limits.min_queue_frames),
             peak: 0,
             prefs,
             sessions: Vec::with_capacity(usize::from(limits.max_sessions) + 1),
@@ -449,7 +503,8 @@ impl CursorPool {
             program: ProgramId::default(),
             epoch: 0,
             tick: 0,
-            serial: 0,
+            generation: Arc::new(AtomicU64::new(0)),
+            next_owner: 1,
             frames: FramePool::new(cells),
             stats: PoolStats::default(),
         }
@@ -459,43 +514,54 @@ impl CursorPool {
     /// and at the next open to the rest.
     pub fn set_limits(&mut self, limits: CompositionLimits) {
         self.limits = limits;
-        self.resize_queue();
-        while self.over_limits(0)
-            && let Some(i) = self.evictable(true)
-        {
-            self.evict(i);
+        let capacity =
+            usize::from(limits.max_extra_surfaces) + 2 * usize::from(limits.max_sessions);
+        if self.frames.capacity < capacity {
+            self.frames
+                .cells
+                .reserve(capacity - self.frames.cells.len());
+            self.frames.capacity = capacity;
         }
+        self.trim();
+        self.resize_queue();
     }
 
-    /// New preferences for sessions opened from now on. With another device, idle and
-    /// prepared sessions are closed: their surfaces belong to the old one.
+    /// With another device or decode path no session may return old surfaces, including
+    /// an active cursor and a job still on the opener. Invalidate Sources at the same time.
     pub fn set_prefs(&mut self, prefs: DecodePreferences) {
         let same_device = match (&self.prefs.device, &prefs.device) {
             (None, None) => true,
             (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
             _ => false,
         };
-        self.prefs = prefs;
-        if !same_device {
-            self.sessions
-                .retain(|s| matches!(s.state, State::Active | State::Opening));
+        if !same_device
+            || self.prefs.hardware != prefs.hardware
+            || self.prefs.keep_on_gpu != prefs.keep_on_gpu
+        {
+            self.clear();
+            self.strikes.clear();
         }
+        self.prefs = prefs;
     }
 
     /// Starts a new epoch (play, seek, rate change) or program. Pending opens become stale,
     /// prepared sessions idle (they were prepared for the old position), every session idle
     /// until a slot reserves it again, and failures are forgotten.
     pub fn begin(&mut self, program: ProgramId, epoch: u64) {
+        if self.program != program || self.epoch != epoch {
+            self.generation.fetch_add(1, Ordering::Release);
+            self.strikes.clear();
+        }
         self.program = program;
         self.epoch = epoch;
         self.peak = 0;
         self.live.clear();
-        self.strikes.retain(|(_, e, _, _)| *e == epoch);
         for s in &mut self.sessions {
             if matches!(s.state, State::Active | State::Ready) {
                 s.state = State::Idle;
             }
         }
+        self.trim();
         self.resize_queue();
     }
 
@@ -503,9 +569,14 @@ impl CursorPool {
     /// is sized for the overlap before sessions open. Returns the queue depth, or
     /// [`RunError::Overload`].
     pub fn expect(&mut self, runs: u16) -> Result<u16, RunError> {
+        // An impossible frame must not poison the rest of the epoch.
+        if self.limits.queue_depth(runs, self.wanted).is_none() {
+            return Err(RunError::Overload { live: runs });
+        }
         self.peak = self.peak.max(runs);
         self.resize_queue();
-        self.fits_peak()
+        self.queue_for(self.peak)
+            .ok_or(RunError::Overload { live: self.peak })
     }
 
     /// Reserves the runs `slot` needs before any session is chosen for them: they are live,
@@ -515,27 +586,48 @@ impl CursorPool {
     pub fn reserve(&mut self, slot: &Slot) -> Result<u16, RunError> {
         self.live.clear();
         for r in &slot.requests {
-            if r.source.is_some() && !self.live.contains(&r.run) {
-                self.live.push(r.run);
+            if let Some(source) = r.source {
+                let key = RunKey { run: r.run, source };
+                if !self.live.contains(&key) {
+                    self.live.push(key);
+                }
             }
         }
         for s in &mut self.sessions {
-            if s.state == State::Active && !self.live.contains(&s.key.run) {
+            let replaced = self
+                .live
+                .iter()
+                .any(|key| key.run == s.key.run && *key != s.key);
+            if replaced && s.state == State::Opening {
+                s.retired = true;
+            }
+            if (s.state == State::Active && !self.live.contains(&s.key))
+                || (replaced && s.state == State::Ready)
+            {
                 s.state = State::Idle;
                 if let Some(c) = &mut s.cursor {
                     c.forget();
                 }
             }
         }
-        self.peak = self.peak.max(self.live.len() as u16);
+        self.trim();
+        let live = self.live.len() as u16;
+        if self.limits.queue_depth(live, self.wanted).is_some() {
+            self.peak = self.peak.max(live);
+        }
         self.resize_queue();
-        self.fits_peak()
+        self.queue_for(live)
+            .map(|_| self.queue)
+            .ok_or(RunError::Overload { live })
     }
 
     /// Gives the session of `run` back as idle (its last use), letting go of its picture.
     pub fn release(&mut self, run: RunId) {
-        self.live.retain(|r| *r != run);
+        self.live.retain(|r| r.run != run);
         for s in &mut self.sessions {
+            if s.key.run == run && s.state == State::Opening {
+                s.retired = true;
+            }
             if s.key.run == run && matches!(s.state, State::Active | State::Ready) {
                 s.state = State::Idle;
                 if let Some(c) = &mut s.cursor {
@@ -543,6 +635,7 @@ impl CursorPool {
                 }
             }
         }
+        self.trim();
     }
 
     /// The picture for `request` from its run's session, opening or switching one if needed.
@@ -585,7 +678,7 @@ impl CursorPool {
             let Some(cursor) = s.cursor.as_mut() else {
                 return Err(RunError::Opening(key.run));
             };
-            match cursor.picture(request.wanted_pts, frames) {
+            match cursor.picture(request.wanted_pts, frames, s.owner, s.held) {
                 Ok(Some((frame, key))) => {
                     return Ok(Picture {
                         key,
@@ -596,7 +689,12 @@ impl CursorPool {
                     });
                 }
                 Ok(None) => return Err(RunError::NoFrame),
-                Err(e) => {
+                Err(PictureError::Full) => {
+                    return Err(RunError::Overload {
+                        live: self.live.len() as u16,
+                    });
+                }
+                Err(PictureError::Decode(e)) => {
                     self.sessions.swap_remove(i);
                     self.strike(key, &e.to_string(), 1);
                 }
@@ -619,47 +717,67 @@ impl CursorPool {
             run,
             source: source.id,
         };
-        if self.failed(key).is_some() || self.live.contains(&run) {
+        if self.failed(key).is_some()
+            || self.live.contains(&key)
+            || self.over_limits(0)
+            || self
+                .live
+                .iter()
+                .any(|k| !self.sessions.iter().any(|s| s.key == *k))
+        {
             return None;
         }
-        let own = self.sessions.iter().position(|s| s.key.run == run);
+        let own = self.sessions.iter().position(|s| s.key == key);
         if let Some(i) = own
             && self.sessions[i].state != State::Idle
         {
             return None;
         }
-        self.serial += 1;
-        let serial = self.serial;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let ticket = OpenTicket {
+            program: self.program,
+            epoch: self.epoch,
+            run,
+            source: source.id,
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+            generation: self.generation.load(Ordering::Relaxed),
+        };
         // Cheapest first: the run's own idle session (positioned again), an idle session
         // already on the file, then any idle one to switch (no new decoder or surfaces), then
         // a new session if the ledger has room.
-        let needed = self.limits.held_per_run(self.queue);
-        let reuse = own
-            .filter(|&i| self.sessions[i].cursor.is_some())
+        if let Some(i) = own
+            && !self.usable_idle(&self.sessions[i])
+        {
+            self.evict(i);
+        }
+        let reuse = self
+            .sessions
+            .iter()
+            .position(|s| s.key == key)
             .or_else(|| self.idle_on(key.source))
-            .or_else(|| {
-                self.idle_by_age()
-                    .find(|&i| self.sessions[i].held >= needed)
-            });
+            .or_else(|| self.oldest_idle(|s| self.usable_idle(s)));
         let held = match reuse {
             Some(i) => {
                 let s = &mut self.sessions[i];
                 s.state = State::Opening;
                 s.key = key;
-                s.serial = serial;
+                s.ticket = Some(ticket);
                 s.deadline = deadline;
                 s.retired = false;
                 s.held
             }
             None => {
                 let held = self.room(false).ok()?;
+                let owner = self.next_owner;
+                self.next_owner += 1;
                 self.sessions.push(Session {
                     state: State::Opening,
                     key,
                     cursor: None,
                     held,
                     last_use: self.tick,
-                    serial,
+                    ticket: Some(ticket),
+                    owner,
                     deadline,
                     retired: false,
                 });
@@ -668,13 +786,8 @@ impl CursorPool {
         };
         let reuse = reuse.and_then(|i| self.sessions[i].cursor.take());
         Some(OpenJob {
-            ticket: OpenTicket {
-                program: self.program,
-                epoch: self.epoch,
-                run,
-                source: source.id,
-                serial,
-            },
+            ticket,
+            control: DecodeControl::current(&self.generation),
             path: source.resolved.path.clone(),
             stream: source.resolved.stream,
             at: source.resolved.start + source_time,
@@ -694,21 +807,26 @@ impl CursorPool {
         let Some(i) = self
             .sessions
             .iter()
-            .position(|s| s.state == State::Opening && s.serial == ticket.serial)
+            .position(|s| s.state == State::Opening && s.ticket == Some(ticket))
         else {
             self.stats.stale_replies += 1;
             return Accepted::Stale;
         };
-        if self.sessions[i].retired {
+        if self.sessions[i].retired
+            || result.as_ref().is_err_and(|e| e.is_cancelled())
+            || (self.over_limits(0) && !self.live.contains(&self.sessions[i].key))
+        {
             self.sessions.swap_remove(i);
             self.stats.stale_replies += 1;
             return Accepted::Stale;
         }
-        let current = ticket.program == self.program && ticket.epoch == self.epoch;
+        let current = ticket.program == self.program
+            && ticket.epoch == self.epoch
+            && ticket.generation == self.generation.load(Ordering::Relaxed);
         match result {
             Ok(cursor) => {
                 let s = &mut self.sessions[i];
-                s.key.source = cursor.source();
+                s.ticket = None;
                 s.cursor = Some(cursor);
                 if current {
                     s.state = State::Ready;
@@ -724,6 +842,7 @@ impl CursorPool {
                 let key = self.sessions[i].key;
                 self.sessions.swap_remove(i);
                 if current {
+                    let e = e.to_string();
                     self.strike(key, &e, 1);
                     Accepted::Failed(e)
                 } else {
@@ -750,6 +869,7 @@ impl CursorPool {
     /// Closes every session (no timeline, or shutdown). Pending opens are closed when their
     /// replies come.
     pub fn clear(&mut self) {
+        self.generation.fetch_add(1, Ordering::Release);
         self.live.clear();
         self.retain(|_| false);
     }
@@ -767,9 +887,7 @@ impl CursorPool {
                 }
                 true
             }
-            State::Active | State::Ready | State::Idle => {
-                live.contains(&s.key.run) || keep(s.key)
-            }
+            State::Active | State::Ready | State::Idle => live.contains(&s.key) || keep(s.key),
         });
         self.stats.evictions += (before - self.sessions.len()) as u32;
         self.frames.sweep();
@@ -785,9 +903,20 @@ impl CursorPool {
         self.sessions.len()
     }
 
-    /// Surfaces charged to open sessions.
+    /// Fixed pools plus distinct surfaces still leased after their session closed.
     pub fn held_surfaces(&self) -> u32 {
-        self.sessions.iter().map(|s| u32::from(s.held)).sum()
+        let reserved: u32 = self.sessions.iter().map(|s| u32::from(s.held)).sum();
+        reserved + self.orphans()
+    }
+
+    fn orphans(&self) -> u32 {
+        self.frames
+            .cells
+            .iter()
+            .filter(|c| {
+                Arc::strong_count(c) > 1 && !self.sessions.iter().any(|s| s.owner == c.owner)
+            })
+            .count() as u32
     }
 
     pub fn limits(&self) -> CompositionLimits {
@@ -820,7 +949,14 @@ impl CursorPool {
     pub fn cursor(&self, run: RunId) -> Option<&RunCursor> {
         self.sessions
             .iter()
-            .find(|s| s.key.run == run)
+            .filter(|s| s.key.run == run && s.cursor.is_some())
+            .max_by_key(|s| {
+                (
+                    s.state == State::Active,
+                    s.state == State::Ready,
+                    s.last_use,
+                )
+            })
             .and_then(|s| s.cursor.as_ref())
     }
 
@@ -847,13 +983,11 @@ impl CursorPool {
         let path = &source.resolved.path;
         let stream = source.resolved.stream;
         // A switched session keeps its decoder's fixed pool: only one sized for the queue.
-        let needed = self.limits.held_per_run(self.queue);
-        let mut i = 0;
-        while let Some(j) = self.idle_by_age().nth(i) {
-            if self.sessions[j].held < needed {
-                i += 1;
-                continue;
-            }
+        let mut after = None;
+        while let Some(j) =
+            self.oldest_idle(|s| Some((s.last_use, s.owner)) > after && self.usable_idle(s))
+        {
+            after = Some((self.sessions[j].last_use, self.sessions[j].owner));
             let switched = match self.sessions[j].cursor.as_mut() {
                 Some(c) => c.switch(path, stream, key.source),
                 None => Ok(false),
@@ -864,12 +998,8 @@ impl CursorPool {
                     self.stats.switches += 1;
                     return Ok(j);
                 }
-                Ok(false) => i += 1,
-                Err(_) => {
-                    // A decoder that fails to switch is closed.
-                    self.sessions.swap_remove(j);
-                    self.stats.evictions += 1;
-                }
+                Ok(false) => {}
+                Err(_) => self.evict(j),
             }
         }
         let held = self.room(true).map_err(Opened::Busy)?;
@@ -881,6 +1011,8 @@ impl CursorPool {
             .open_video(path, stream, &prefs)
             .map_err(|e| Opened::Error(e.to_string()))?;
         self.stats.opens += 1;
+        let owner = self.next_owner;
+        self.next_owner += 1;
         self.sessions.push(Session {
             state: State::Active,
             key,
@@ -890,7 +1022,8 @@ impl CursorPool {
             )),
             held,
             last_use: self.tick,
-            serial: 0,
+            ticket: None,
+            owner,
             deadline: 0,
             retired: false,
         });
@@ -899,37 +1032,42 @@ impl CursorPool {
 
     /// An idle session on `source` whose run isn't live.
     fn idle_on(&self, source: SourceId) -> Option<usize> {
-        self.sessions.iter().position(|s| {
-            s.state == State::Idle
-                && s.key.source == source
-                && s.cursor.is_some()
-                && !self.live.contains(&s.key.run)
-        })
+        self.oldest_idle(|s| s.key.source == source && self.usable_idle(s))
     }
 
-    /// Idle sessions whose run isn't live, least recently used first (at most eight: the
-    /// ledger holds a handful). Borrows nothing, so callers may change sessions meanwhile.
-    fn idle_by_age(&self) -> impl Iterator<Item = usize> + use<> {
-        let mut order = [usize::MAX; 8];
-        let mut n = 0;
-        for (i, s) in self.sessions.iter().enumerate() {
-            if n < order.len()
-                && s.state == State::Idle
-                && s.cursor.is_some()
-                && !self.live.contains(&s.key.run)
-            {
-                order[n] = i;
-                n += 1;
-            }
+    /// A fixed pool must cover the queue without taking the space reserved for other runs.
+    fn usable_idle(&self, s: &Session) -> bool {
+        let needed = self.limits.held_per_run(self.queue);
+        if s.held < needed
+            || self.over_limits(0)
+            || self.frames.leased_by(s.owner) + 2 > usize::from(s.held)
+        {
+            return false;
         }
-        order[..n].sort_unstable_by_key(|&i| self.sessions[i].last_use);
-        order.into_iter().take(n)
+        let mut available = u32::from(self.limits.max_extra_surfaces)
+            .saturating_sub(self.orphans() + u32::from(s.held));
+        let mut remaining = self.peak.saturating_sub(1);
+        for fixed in self.sessions.iter().filter(|s| self.live.contains(&s.key)) {
+            available = available.saturating_sub(u32::from(fixed.held));
+            remaining = remaining.saturating_sub(1);
+        }
+        available >= u32::from(remaining) * u32::from(needed)
+    }
+
+    /// Oldest eligible session across the entire ledger, including custom limits.
+    fn oldest_idle(&self, eligible: impl Fn(&Session) -> bool) -> Option<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == State::Idle && !self.live.contains(&s.key) && eligible(s))
+            .min_by_key(|(_, s)| (s.last_use, s.owner))
+            .map(|(i, _)| i)
     }
 
     /// A session that may go to make room: the least recently used idle one, then (for a
     /// live need) the prepared one needed last.
     fn evictable(&self, include_ready: bool) -> Option<usize> {
-        if let Some(i) = self.idle_by_age().next() {
+        if let Some(i) = self.oldest_idle(|_| true) {
             return Some(i);
         }
         if !include_ready {
@@ -938,14 +1076,23 @@ impl CursorPool {
         self.sessions
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.state == State::Ready && !self.live.contains(&s.key.run))
+            .filter(|(_, s)| s.state == State::Ready && !self.live.contains(&s.key))
             .max_by_key(|(_, s)| s.deadline)
             .map(|(i, _)| i)
     }
 
     fn evict(&mut self, i: usize) {
         self.sessions.swap_remove(i);
+        self.frames.sweep();
         self.stats.evictions += 1;
+    }
+
+    fn trim(&mut self) {
+        while self.over_limits(0)
+            && let Some(i) = self.evictable(true)
+        {
+            self.evict(i);
+        }
     }
 
     /// Whether `extra` more surfaces (and a session, when nonzero) would exceed the ceilings.
@@ -958,6 +1105,7 @@ impl CursorPool {
     /// Room for one more session: the surfaces it is charged. Evicts idle sessions first; a
     /// `live` need may also evict prepared ones and then shortens the queue to its minimum.
     fn room(&mut self, live: bool) -> Result<u16, RunError> {
+        self.frames.sweep();
         loop {
             let held = self.limits.held_per_run(self.queue);
             if !self.over_limits(held) {
@@ -969,6 +1117,15 @@ impl CursorPool {
             }
         }
         if live {
+            // A speculative job still owns its reservation. Let it return, then the
+            // session can be switched or evicted. This isn't a permanent frame failure.
+            if let Some(s) = self
+                .sessions
+                .iter()
+                .find(|s| s.state == State::Opening && !self.live.contains(&s.key))
+            {
+                return Err(RunError::Opening(s.key.run));
+            }
             let floor = self.limits.min_queue_frames;
             let held = self.limits.held_per_run(floor);
             if !self.over_limits(held) {
@@ -982,16 +1139,32 @@ impl CursorPool {
     }
 
     fn resize_queue(&mut self) {
-        if let Some(q) = self.limits.queue_depth(self.peak.max(1), self.wanted) {
-            self.queue = q;
+        let live = self.live.len() as u16;
+        if self.limits.queue_depth(self.peak, self.wanted).is_none() {
+            self.peak = 0;
         }
+        self.queue = self
+            .queue_for(self.peak.max(live))
+            .or_else(|| self.queue_for(live))
+            .unwrap_or(self.limits.min_queue_frames);
     }
 
-    fn fits_peak(&self) -> Result<u16, RunError> {
-        match self.limits.queue_depth(self.peak.max(1), self.wanted) {
-            Some(_) => Ok(self.queue),
-            None => Err(RunError::Overload { live: self.peak }),
+    /// Existing live pools cannot shrink to make room, or grow when pressure clears.
+    /// Divide only the uncommitted surfaces among the runs still to open.
+    fn queue_for(&self, runs: u16) -> Option<u16> {
+        let mut q = self.limits.queue_depth(runs, self.wanted)?;
+        let mut remaining = runs.max(1);
+        let mut free = u32::from(self.limits.max_extra_surfaces).checked_sub(self.orphans())?;
+        let overhead = self.limits.held_per_run(0);
+        for s in self.sessions.iter().filter(|s| self.live.contains(&s.key)) {
+            free = free.checked_sub(u32::from(s.held))?;
+            remaining = remaining.saturating_sub(1);
+            q = q.min(s.held.checked_sub(overhead)?);
         }
+        if let Some(per_run) = (free as u16).checked_div(remaining) {
+            q = q.min(per_run.checked_sub(overhead)?);
+        }
+        (q >= self.limits.min_queue_frames).then_some(q)
     }
 
     /// The error a run failed with twice this epoch.
@@ -1044,39 +1217,43 @@ pub fn open_run(
         at,
         prefs,
         reuse,
+        control,
     } = job;
-    let mut cursor = reuse.and_then(|mut c| {
-        if c.source() == ticket.source {
-            return Some(c);
+    let check = || {
+        if cancelled(&ticket) {
+            Err(MediaError::Cancelled)
+        } else {
+            control.check()
         }
-        match c.switch(&path, stream, ticket.source) {
-            Ok(true) => Some(c),
-            _ => None,
+    };
+    let result = (|| {
+        check()?;
+        let mut switched = reuse;
+        if let Some(c) = &mut switched
+            && c.source() != ticket.source
+            && !matches!(c.switch(&path, stream, ticket.source), Ok(true))
+        {
+            switched = None;
         }
-    });
-    if cursor.is_none() && !cancelled(&ticket) {
-        cursor = match providers.open_video(&path, stream, &prefs) {
-            Ok(session) => Some(RunCursor::new(Cursor::new(path, session), ticket.source)),
-            Err(e) => {
-                return OpenReply {
-                    ticket,
-                    result: Err(e.to_string()),
-                };
+        check()?;
+        let mut cursor = match switched {
+            Some(c) => c,
+            None => {
+                let session = providers.open_video(&path, stream, &prefs)?;
+                RunCursor::new(Cursor::new(path, session), ticket.source)
             }
         };
-    }
-    let Some(mut cursor) = cursor else {
-        return OpenReply {
-            ticket,
-            result: Err("cancelled".into()),
-        };
-    };
-    if !cancelled(&ticket) {
-        cursor.prime(at);
-    }
+        check()?;
+        cursor.forget();
+        if cursor.frame_at(at, Some(&control))?.is_none() {
+            return Err(MediaError::Unsupported("no frame to prepare".into()));
+        }
+        Ok(cursor)
+    })();
+    // Cancellation during a provider call supersedes even an error from that call.
     OpenReply {
         ticket,
-        result: Ok(cursor),
+        result: check().and(result),
     }
 }
 
