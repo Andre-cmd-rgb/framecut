@@ -233,15 +233,26 @@ impl SavedSource {
     }
 
     /// Writes the catalog's part into a media reference's metadata, leaving other keys
-    /// alone, and removes it when there is nothing to keep. Returns whether `metadata`
-    /// changed.
+    /// (and fields of the catalog's object this version does not know) alone, and removes
+    /// it when there is nothing to keep. Returns whether `metadata` changed.
+    ///
+    /// An identity already saved is kept when this one has none: the source's content could
+    /// not be read this time (a locked or offline file), and dropping the saved identity
+    /// would let a different file at the path pass unnoticed later. A saved identity is
+    /// replaced only by another identity.
     pub fn write_metadata(&self, metadata: &mut serde_json::Value) -> bool {
         let before = metadata.clone();
-        let mut saved = serde_json::Map::new();
-        if self.overrides != UserOverrides::default()
-            && let Ok(v) = serde_json::to_value(&self.overrides)
-        {
-            saved.insert("overrides".into(), v);
+        let mut saved = match metadata.get(Self::METADATA_KEY) {
+            Some(serde_json::Value::Object(map)) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        match serde_json::to_value(&self.overrides) {
+            Ok(v) if self.overrides != UserOverrides::default() => {
+                saved.insert("overrides".into(), v);
+            }
+            _ => {
+                saved.remove("overrides");
+            }
         }
         if let Some(id) = &self.identity
             && let Ok(v) = serde_json::to_value(id)

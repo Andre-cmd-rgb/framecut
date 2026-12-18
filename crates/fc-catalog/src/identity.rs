@@ -256,10 +256,22 @@ impl SourceIdentity {
         self.format == IDENTITY_FORMAT && self.size == slices.size && self.slices == slices.hash
     }
 
-    /// Everything that differs between this (saved) identity and `found`. Duration, streams
-    /// and creation time are compared only when both sides know them, so a provider that
-    /// learns more about a file does not turn it into another file; size and content always.
+    /// Whether both identities were taken with the same recipe from the same size and end
+    /// slices: the same bytes as far as an identity can tell.
+    pub fn same_bytes(&self, found: &SourceIdentity) -> bool {
+        self.format == found.format && self.size == found.size && self.slices == found.slices
+    }
+
+    /// Everything that differs between this (saved) identity and `found`. Size and content
+    /// always. Duration, streams and creation time come from a probe, not from the bytes:
+    /// they are compared only when the bytes differ or cannot be compared (another recipe),
+    /// and only when both sides know them. Identical bytes with other probed fields mean a
+    /// provider reads the same file differently (another FFmpeg version, a fast and a full
+    /// probe path, a fixed tag reader), which must not turn a source into another file.
     pub fn differences(&self, found: &SourceIdentity) -> Vec<IdentityDifference> {
+        if self.same_bytes(found) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if self.size != found.size {
             out.push(IdentityDifference::Size {
@@ -516,6 +528,20 @@ mod tests {
         assert!(matches!(d[0], IdentityDifference::Size { .. }));
         assert_eq!(d[1], IdentityDifference::Content);
         assert!(d.iter().all(|x| !x.to_string().is_empty()));
+
+        // The same bytes read differently by another provider (or version) are the same
+        // file: probed fields only explain differences in the bytes.
+        let mut reread = saved.clone();
+        reread.duration = Some(Time::from_secs_int(7));
+        reread.created = Some("2026-06-15T06:32:00.000000Z".into());
+        reread.streams = vec![StreamSignature::Video {
+            codec: "h265".into(),
+            width: 3840,
+            height: 2176,
+        }];
+        assert_eq!(saved.check(Some(&reread)), IdentityCheck::Same);
+        assert_eq!(reread.check(Some(&saved)), IdentityCheck::Same);
+        assert!(saved.differences(&reread).is_empty());
 
         // Unknown on either side is not a difference.
         let mut vague = saved.clone();

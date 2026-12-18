@@ -200,7 +200,8 @@ pub fn shared_folders(old: &Path, new: &Path) -> usize {
 impl Importer {
     /// Searches `roots` and their subfolders for `lost` sources. Returns one proposal per
     /// lost source, in order. A root that does not exist is an error; folders that cannot be
-    /// read are skipped. `cancelled` is checked between folders.
+    /// read are skipped; links to folders are not followed. `cancelled` is checked between
+    /// files.
     pub fn find_relink_candidates(
         &self,
         lost: &[LostSource],
@@ -230,7 +231,10 @@ impl Importer {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(CatalogError::Cancelled);
             }
-            if !seen_dirs.insert(dir.clone()) {
+            // Keyed by the resolved path, so a folder reached twice (overlapping roots spelled
+            // differently, a root that is a link into another root) is read once and its
+            // files are not offered as two copies.
+            if !seen_dirs.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
                 continue;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -238,6 +242,11 @@ impl Importer {
             };
             let mut subdirs = Vec::new();
             for entry in entries.flatten() {
+                // Also between files: one folder can hold thousands, and a size match costs
+                // two reads and maybe a probe.
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(CatalogError::Cancelled);
+                }
                 let Ok(kind) = entry.file_type() else {
                     continue;
                 };

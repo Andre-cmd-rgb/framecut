@@ -341,10 +341,14 @@ impl Importer {
         if let Some((mut record, in_bundle)) = self.cache.load_located(&key) {
             // A record is keyed by path, size and modified time. Bytes that no longer match
             // its identity belong to another file with the same size and time: probe again.
-            let stale = matches!(
-                (&slices, &record.identity),
-                (Some(Ok(now)), Some(id)) if !id.same_slices(now)
-            );
+            // So does a record without an identity (written before identities) when the
+            // bytes must be described as they are now: nothing proves its probe is of these
+            // bytes, and an identity built from it would pair new slices with an old probe.
+            let stale = match (&slices, &record.identity) {
+                (Some(Ok(now)), Some(id)) => !id.same_slices(now),
+                (Some(Ok(_)), None) => identify == Identify::Fresh,
+                _ => false,
+            };
             if !stale {
                 stats.cache_hits += 1;
                 if matches!(slices, Some(Err(_))) {

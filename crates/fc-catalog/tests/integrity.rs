@@ -641,6 +641,165 @@ fn cached_probes_without_identities_gain_them_without_probing() {
     }
 }
 
+/// A cached record without an identity cannot prove its probe describes the bytes there now.
+/// When the bytes must be described as they are (reopening a project), it is probed again
+/// rather than upgraded, so an identity never pairs new slices with an old probe.
+#[test]
+fn rechecking_content_probes_old_records_instead_of_upgrading_them() {
+    let (folder, cache) = (TempDir::new("old-record-recheck"), TempDir::new("cache"));
+    card(folder.path());
+    let (registry, counters) = fake_registry();
+    let imp = Importer::new(
+        registry,
+        Arc::new(ProfileRegistry::with_builtins()),
+        ProbeCache::new(cache.path()),
+    );
+    let first = import_folder(&imp, folder.path(), ImportOptions::default());
+    let originals = first.len();
+    for clip in &first {
+        let key = fc_catalog::ProbeKey {
+            path: clip.path().to_path_buf(),
+            stamp: clip.original.stamp,
+            providers: imp.providers_key().to_string(),
+        };
+        let mut record = imp.cache().load(&key).unwrap();
+        // An old record whose probe is not of the bytes there now (another file with the
+        // same size and modified time replaced it): its creation tag is another one.
+        record.identity = None;
+        record.description.tags.insert(
+            "com.apple.quicktime.creationdate".into(),
+            "2020-01-01T00:00:00+0000".into(),
+        );
+        imp.cache().store(&record).unwrap();
+    }
+    let probes = counters.probes();
+    let again = import_folder(
+        &imp,
+        folder.path(),
+        ImportOptions {
+            recheck_content: true,
+            ..ImportOptions::default()
+        },
+    );
+    assert_eq!(
+        counters.probes(),
+        probes + originals,
+        "old records probed again"
+    );
+    for clip in &again {
+        let before = first.iter().find(|c| c.path() == clip.path()).unwrap();
+        assert_eq!(clip.original.identity, before.original.identity);
+        assert_ne!(
+            clip.original.identity().unwrap().created.as_deref(),
+            Some("2020-01-01T00:00:00+0000")
+        );
+    }
+    // The records now carry identities: the next recheck answers from the cache.
+    let probes = counters.probes();
+    import_folder(
+        &imp,
+        folder.path(),
+        ImportOptions {
+            recheck_content: true,
+            ..ImportOptions::default()
+        },
+    );
+    assert_eq!(counters.probes(), probes);
+}
+
+/// The same bytes read differently by another provider or version (FFmpeg updated, a fast
+/// and a full probe path, a fixed tag reader) are the same source: probed fields never
+/// override identical bytes, in checks or in relinking.
+#[test]
+fn identical_bytes_stay_the_source_when_a_provider_reads_them_differently() {
+    let (folder, cache) = (TempDir::new("reread"), TempDir::new("cache"));
+    card(folder.path());
+    let imp = importer(&cache);
+    let (catalog, _) = catalog_of(&imp, folder.path());
+    let id = id_of(&catalog, C053);
+    let mut s = saved(&catalog, id);
+    // As an older provider described it.
+    let saved_id = s.identity.as_mut().unwrap();
+    saved_id.duration = Some(fc_core::Time::from_secs_int(1000));
+    saved_id.created = Some("2026-06-10T11:10:20.000000Z".into());
+    saved_id.streams.clear();
+    saved_id.streams.push(fc_catalog::StreamSignature::Video {
+        codec: "other".into(),
+        width: 1,
+        height: 1,
+    });
+    let path = folder.join(C053);
+    assert!(imp.check_source(&path, identity(&s)).is_same());
+
+    let lost = s.lost(id, &folder.join("Old card").join(C053));
+    let p = &imp
+        .find_relink_candidates(
+            &[lost],
+            &[folder.path().to_path_buf()],
+            &AtomicBool::new(false),
+        )
+        .unwrap()[0];
+    assert_eq!(p.safe_choice().unwrap().path, path, "{p:?}");
+}
+
+/// A folder reached twice, through overlapping roots spelled differently, is read once: its
+/// file is one candidate, not two "copies" that make the choice ambiguous.
+#[test]
+fn overlapping_roots_do_not_duplicate_candidates() {
+    let (folder, cache) = (TempDir::new("overlap"), TempDir::new("cache"));
+    card(&folder.join("Card 1"));
+    let imp = importer(&cache);
+    let (catalog, _) = catalog_of(&imp, folder.path());
+    let id = id_of(&catalog, C053);
+    let lost = saved(&catalog, id).lost(id, &folder.join("Old/Card 1").join(C053));
+    let roots = [
+        folder.path().to_path_buf(),
+        folder.join("Card 1").join("..").join("Card 1"),
+    ];
+    let p = &imp
+        .find_relink_candidates(&[lost], &roots, &AtomicBool::new(false))
+        .unwrap()[0];
+    assert_eq!(p.candidates.len(), 1, "{p:?}");
+    assert!(!p.is_ambiguous());
+    assert_eq!(
+        p.safe_choice().unwrap().path,
+        folder.join("Card 1").join(C053)
+    );
+}
+
+/// Saving never drops a saved identity because the source could not be read this time, nor
+/// fields of the catalog's object written by a newer version.
+#[test]
+fn saving_keeps_a_saved_identity_and_unknown_fields() {
+    let (folder, cache) = (TempDir::new("keep-identity"), TempDir::new("cache"));
+    card(folder.path());
+    let imp = importer(&cache);
+    let (catalog, _) = catalog_of(&imp, folder.path());
+    let s = saved(&catalog, id_of(&catalog, C053));
+    let mut metadata = serde_json::Value::Null;
+    s.write_metadata(&mut metadata);
+    metadata[SavedSource::METADATA_KEY]["future"] = serde_json::json!(1);
+
+    // Reopened while the file was locked: the entry has no identity.
+    let mut unread = s.clone();
+    unread.identity = None;
+    unread.overrides.disable_proxy = true;
+    assert!(unread.write_metadata(&mut metadata));
+    let back = SavedSource::from_metadata(&metadata);
+    assert_eq!(back.identity, s.identity);
+    assert!(back.overrides.disable_proxy);
+    assert_eq!(metadata[SavedSource::METADATA_KEY]["future"], 1);
+
+    // Overrides back to defaults are removed; the identity and unknown fields stay.
+    assert!(s.write_metadata(&mut metadata));
+    assert!(
+        metadata[SavedSource::METADATA_KEY]
+            .get("overrides")
+            .is_none()
+    );
+    assert!(!s.write_metadata(&mut metadata), "unchanged");
+}
+
 fn untagged() -> ColorTags {
     ColorTags {
         matrix: MatrixCoefficients::Unknown,
