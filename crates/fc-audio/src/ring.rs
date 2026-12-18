@@ -7,28 +7,37 @@
 //! whole ring.
 //!
 //! Positions count frames since the ring was made. The consumer's claim and the producer's
-//! tail live together in one atomic word (32 bits each, modulo 2^32), so a claim and a
-//! retraction can't interleave: whichever compare-and-swap lands first wins and the other
-//! sees it. The consumer reads only frames it has claimed and not yet released; the producer
-//! writes only frames past its tail and before the released position plus the capacity. The
-//! two regions never overlap, so the samples themselves need no atomics.
+//! tail live together in one atomic word (modulo 2^24 each), with a count of retractions, so
+//! a claim and a retraction can't interleave: whichever compare-and-swap lands first wins and
+//! the other sees it. The count makes every retraction change the word for good: after
+//! taking frames back and writing as many new ones, claim and tail are where they were, and
+//! a consumer that looked before must not claim the new frames as if they were the ones it
+//! saw (the commands it read with them describe the old audio). The consumer reads only
+//! frames it has claimed and not yet released; the producer writes only frames past its tail
+//! and before the released position plus the capacity. The two regions never overlap, so the
+//! samples themselves need no atomics.
 
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The largest ring: positions are compared modulo 2^32.
-const MAX_FRAMES: usize = 1 << 30;
+/// Bits of each position in the shared word; the retraction count takes the rest (16).
+const POS_BITS: u32 = 24;
+const POS_MASK: u64 = (1 << POS_BITS) - 1;
+
+/// The largest ring, well below 2^24 frames: 87 s at 48 kHz.
+const MAX_FRAMES: usize = 1 << 22;
 
 struct Ring {
     samples: Box<[UnsafeCell<f32>]>,
     channels: usize,
     /// Frames.
     capacity: u64,
-    /// The consumer's claim (high half) and the producer's tail (low half).
+    /// The retraction count (top 16 bits), the consumer's claim and the producer's tail
+    /// (24 bits each).
     word: AtomicU64,
-    /// The position up to which the consumer has finished reading.
+    /// The position (modulo 2^32) up to which the consumer has finished reading.
     released: AtomicU32,
 }
 
@@ -38,12 +47,33 @@ struct Ring {
 // (writes before publish, reads after claim), and `released` orders reads before reuse.
 unsafe impl Sync for Ring {}
 
-fn pack(claim: u32, tail: u32) -> u64 {
-    (u64::from(claim) << 32) | u64::from(tail)
+/// The shared word's fields: retractions so far, claim and tail, each modulo its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Word {
+    retractions: u64,
+    claim: u64,
+    tail: u64,
 }
 
-fn unpack(word: u64) -> (u32, u32) {
-    ((word >> 32) as u32, word as u32)
+impl Word {
+    fn pack(self) -> u64 {
+        (self.retractions << (2 * POS_BITS))
+            | ((self.claim & POS_MASK) << POS_BITS)
+            | (self.tail & POS_MASK)
+    }
+
+    fn unpack(word: u64) -> Word {
+        Word {
+            retractions: word >> (2 * POS_BITS),
+            claim: (word >> POS_BITS) & POS_MASK,
+            tail: word & POS_MASK,
+        }
+    }
+
+    /// Frames claimable: from the claim to the tail.
+    fn queued(self) -> u64 {
+        self.tail.wrapping_sub(self.claim) & POS_MASK
+    }
 }
 
 impl Ring {
@@ -109,8 +139,7 @@ impl RingWriter {
 
     /// Frames written and not yet claimed by the consumer.
     pub(crate) fn queued(&self) -> usize {
-        let (claim, tail) = unpack(self.ring.word.load(Ordering::Acquire));
-        tail.wrapping_sub(claim) as usize
+        Word::unpack(self.ring.word.load(Ordering::Acquire)).queued() as usize
     }
 
     /// Frames that can be written now.
@@ -175,9 +204,13 @@ impl RingWriter {
         let word = &self.ring.word;
         let mut current = word.load(Ordering::Relaxed);
         loop {
-            let (claim, tail) = unpack(current);
-            debug_assert_eq!(tail, self.tail as u32);
-            let next = pack(claim, tail.wrapping_add(frames as u32));
+            let w = Word::unpack(current);
+            debug_assert_eq!(w.tail, self.tail & POS_MASK);
+            let next = Word {
+                tail: w.tail + frames,
+                ..w
+            }
+            .pack();
             match word.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
                 Ok(_) => break,
                 Err(actual) => current = actual,
@@ -187,21 +220,23 @@ impl RingWriter {
     }
 
     /// Takes back every frame the consumer hasn't claimed. Returns the new tail: the
-    /// position of the next frame the consumer will claim.
+    /// position of the next frame the consumer will claim. Counted in the shared word even
+    /// when nothing was queued, so a consumer's [`Snapshot`] from before can't be claimed.
     pub(crate) fn retract(&mut self) -> u64 {
         let word = &self.ring.word;
         let mut current = word.load(Ordering::Acquire);
         loop {
-            let (claim, tail) = unpack(current);
-            debug_assert_eq!(tail, self.tail as u32);
-            match word.compare_exchange_weak(
-                current,
-                pack(claim, claim),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            let w = Word::unpack(current);
+            debug_assert_eq!(w.tail, self.tail & POS_MASK);
+            let next = Word {
+                retractions: w.retractions + 1,
+                claim: w.claim,
+                tail: w.claim,
+            }
+            .pack();
+            match word.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    self.tail -= u64::from(tail.wrapping_sub(claim));
+                    self.tail -= w.queued();
                     return self.tail;
                 }
                 Err(actual) => current = actual,
@@ -239,24 +274,29 @@ impl RingReader {
     /// What the ring holds now. Frames up to its tail are readable once claimed.
     pub(crate) fn snapshot(&self) -> Snapshot {
         let word = self.ring.word.load(Ordering::Acquire);
-        let (claim, tail) = unpack(word);
-        debug_assert_eq!(claim, self.claim as u32);
+        let w = Word::unpack(word);
+        debug_assert_eq!(w.claim, self.claim & POS_MASK);
         Snapshot {
             word,
             claim: self.claim,
-            tail: self.claim + u64::from(tail.wrapping_sub(claim)),
+            tail: self.claim + w.queued(),
         }
     }
 
     /// Claims the next `frames` frames if the ring is still exactly as in `snap` (the
-    /// producer neither wrote nor took anything back since). Returns whether it did.
+    /// producer neither wrote nor took anything back since, not even to write the same
+    /// number of frames again). Returns whether it did.
     pub(crate) fn claim(&mut self, snap: Snapshot, frames: u64) -> bool {
         debug_assert!(snap.claim == self.claim && frames <= snap.tail - snap.claim);
         if frames == 0 {
             return true;
         }
-        let (claim, tail) = unpack(snap.word);
-        let next = pack(claim.wrapping_add(frames as u32), tail);
+        let w = Word::unpack(snap.word);
+        let next = Word {
+            claim: w.claim + frames,
+            ..w
+        }
+        .pack();
         let claimed = self
             .ring
             .word
@@ -368,21 +408,96 @@ mod tests {
     }
 
     #[test]
-    fn positions_survive_32_bit_wraparound() {
+    fn a_claim_fails_after_a_retraction_and_a_refill_to_the_same_tail() {
+        // A flush takes the queued frames back and the feeder writes as many new ones before
+        // the device's period claims: the claim and the tail are back where the period saw
+        // them, but the frames are other audio, which the commands it read don't describe.
+        let (mut w, mut r) = ring(8, 1);
+        w.write(&[1.0, 2.0, 3.0]);
+        let snap = r.snapshot();
+        assert_eq!(w.retract(), 0);
+        assert_eq!(w.write(&[7.0, 8.0, 9.0]), 3);
+        let now = r.snapshot();
+        assert_eq!((now.claim, now.tail), (snap.claim, snap.tail));
+        assert!(!r.claim(snap, 2), "the frames were taken back in between");
+        // A fresh look claims the new frames.
+        assert!(r.claim(now, 2));
+        let (a, b) = r.claimed(0, 2);
+        assert_eq!(a, &[7.0f32, 8.0][..]);
+        assert!(b.is_empty());
+        // Even a retraction of nothing voids an earlier look.
+        let (mut w, r) = ring(8, 1);
+        let snap = r.snapshot();
+        w.retract();
+        assert_ne!(r.snapshot(), snap);
+    }
+
+    #[test]
+    fn the_retraction_count_wraps_without_disturbing_positions() {
         let (mut w, mut r) = ring(4, 1);
-        // Start both sides just below 2^32.
+        // More retractions than the count holds, each between two frames written.
+        for k in 0..(1u32 << 16) + 3 {
+            assert_eq!(w.write(&[k as f32]), 1);
+            assert_eq!(w.retract(), u64::from(k));
+            assert_eq!(w.write(&[k as f32 + 0.5]), 1);
+            assert_eq!(read(&mut r, 4), vec![k as f32 + 0.5]);
+        }
+        assert_eq!(w.space(), 4);
+        assert_eq!(w.queued(), 0);
+    }
+
+    #[test]
+    fn positions_survive_wraparound() {
+        let (mut w, mut r) = ring(4, 1);
+        // Start both sides just below 2^32: the word's positions wrap at 2^24 and the
+        // released position at 2^32, both within these twenty frames.
         let start = u64::from(u32::MAX) - 2;
         w.tail = start;
         r.claim = start;
-        w.ring
-            .word
-            .store(pack(start as u32, start as u32), Ordering::Relaxed);
+        let word = Word {
+            retractions: 0,
+            claim: start,
+            tail: start,
+        };
+        w.ring.word.store(word.pack(), Ordering::Relaxed);
         w.ring.released.store(start as u32, Ordering::Relaxed);
         for k in 0..10u32 {
+            if k == 1 {
+                // Two frames on both sides of the wrap, taken back.
+                assert_eq!(w.write(&[-1.0, -2.0]), 2);
+                assert_eq!(w.queued(), 2);
+                assert_eq!(w.retract(), start + 2);
+                assert_eq!(w.space(), 4);
+            }
             assert_eq!(w.write(&[k as f32, k as f32 + 0.5]), 2);
             assert_eq!(read(&mut r, 2), vec![k as f32, k as f32 + 0.5]);
         }
         assert_eq!(w.tail(), start + 20);
         assert_eq!(w.space(), 4);
+    }
+
+    #[test]
+    fn the_word_packs_its_fields_apart() {
+        let w = Word {
+            retractions: 0xbeef,
+            claim: POS_MASK,
+            tail: 5,
+        };
+        assert_eq!(Word::unpack(w.pack()), w);
+        assert_eq!(w.queued(), 6, "the tail wrapped past the claim");
+        // Positions and the count wrap within their own bits.
+        let over = Word {
+            retractions: 1 << 16,
+            claim: POS_MASK + 3,
+            tail: 1 << 40,
+        };
+        assert_eq!(
+            Word::unpack(over.pack()),
+            Word {
+                retractions: 0,
+                claim: 2,
+                tail: 0
+            }
+        );
     }
 }

@@ -21,7 +21,7 @@ pub type StatusCallback = Arc<dyn Fn(OutputStatus) + Send + Sync>;
 #[derive(Clone)]
 pub struct OutputOptions {
     /// The most audio the ring holds ahead of the device. The feeder keeps it topped up;
-    /// [`AudioOutput::push`] accepts no more than this.
+    /// [`AudioOutput::push`] accepts no more than this. At most 2^22 frames (87 s at 48 kHz).
     pub max_buffered: Duration,
     /// Frames per device period, or `None` for the device's default. Smaller periods lower
     /// latency and cost more wakeups.
