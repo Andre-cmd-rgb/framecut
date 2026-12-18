@@ -24,6 +24,27 @@ pub fn os_description() -> String {
     }
 }
 
+/// Windows: DLLs loaded at run time (`LoadLibrary` by Framecut, FFmpeg's hardware paths,
+/// drivers) come only from Framecut's own folder and System32, never from the current
+/// folder or `PATH`, where a planted or mismatched DLL could wait. The FFmpeg DLLs Framecut
+/// imports are resolved before `main`; packaged builds restrict those too (`build.rs`).
+/// Elsewhere nothing to do.
+pub fn harden_dll_search() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            SetDefaultDllDirectories,
+        };
+        let flags = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        // SAFETY: takes flags only.
+        if unsafe { SetDefaultDllDirectories(flags) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Calls `ended` when the user's session ends (sign-out, shutdown, restart) and the system is
 /// about to end Framecut, on a thread of its own: Windows sends `WM_ENDSESSION` to a hidden
 /// window that thread owns, which sleeps in the message loop until then. Elsewhere the app's
@@ -307,5 +328,19 @@ mod tests {
                 AdapterPreference::MinimumPower
             );
         }
+    }
+
+    /// Run-time DLL loads are restricted to the app's folder and System32, and a system DLL
+    /// still loads by name afterwards.
+    #[test]
+    fn dll_search_is_restricted() {
+        super::harden_dll_search().unwrap();
+        let name: Vec<u16> = "version.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name; the module is freed below.
+        let module =
+            unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
+        assert!(!module.is_null(), "System32 is still searched");
+        // SAFETY: loaded above.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(module) };
     }
 }

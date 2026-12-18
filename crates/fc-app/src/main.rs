@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Framecut desktop app: GPUI window, panels, input and startup wiring.
 //!
 //! Startup is the one place that knows every implementation: the platform power monitor, the
@@ -10,6 +12,9 @@
 //! start.
 //!
 //! Usage: `framecut [--demo] [project.framecut]`. The demo project also opens on first launch.
+//!
+//! Release builds are Windows GUI programs: no console window opens, and the log replaces
+//! stderr. Debug builds keep the console.
 
 mod alerts;
 mod commands;
@@ -49,6 +54,7 @@ mod ui_bench;
 mod viewer;
 mod workspace;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,7 +77,12 @@ fn media_providers() -> ProviderRegistry {
 }
 
 fn main() {
+    // Before anything can load a DLL at run time.
+    let dll_search = platform::harden_dll_search();
     let diag = diagnostics::start(platform::os_description());
+    if let Err(e) = dll_search {
+        log::warn!("DLL search not restricted: {e}");
+    }
     if let Some(d) = &diag {
         d.set_detail(
             "decoders",
@@ -84,11 +95,13 @@ fn main() {
         }
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Not args(): a project path that isn't valid Unicode (Windows allows lone surrogates)
+    // would make it panic.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let force_demo = args.iter().any(|a| a == "--demo");
     let open = args
         .iter()
-        .find(|a| !a.starts_with("--"))
+        .find(|a| !a.as_encoded_bytes().starts_with(b"--"))
         .map(PathBuf::from);
     let settings_path = Settings::default_path();
     let (settings, existed) = settings_path
@@ -115,6 +128,9 @@ fn main() {
     gpui_platform::application()
         .with_assets(icons::Assets)
         .run(move |cx| {
+            // The identity the installer's shortcuts carry (Windows AppUserModelID): the taskbar
+            // groups the window with them and pins the app, not the launcher.
+            cx.set_app_identity("Framecut.Framecut", "Framecut");
             // Quitting (the window closed, Quit, or Windows ending the session through GPUI)
             // ends the session cleanly.
             if let Some(d) = app_diag.clone() {
