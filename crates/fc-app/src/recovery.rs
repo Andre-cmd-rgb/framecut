@@ -9,10 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use fc_timeline::Project;
+use fc_timeline::{LoadLimits, Project};
 use gpui::{Context, Task, Window};
 
-use crate::project_file::{self, ProjectFile, Recovery};
+use crate::project_file::{self, ProjectFile, Recovery, Sidecar, Snapshot};
 use crate::workspace::Workspace;
 
 /// One copy in the bar.
@@ -140,18 +140,20 @@ impl Workspace {
         let Some(dir) = project_file::autosave_dir() else {
             return;
         };
+        // Copies this session wrote are not ones Framecut closed on.
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
-            async move { rows_for(project_file::list_recoveries(&dir)) }
+            async move { rows_for(project_file::list_recoveries(&dir, project_file::session())) }
         });
         self.recovery.listing = Some(cx.spawn(async move |this, cx| {
             let mut rows = listing.await;
             let _ = this.update(cx, |this, cx| {
                 this.recovery.listing = None;
-                // The open project's own copy is not one Framecut closed on: it is deleted
-                // when the project is saved, and must not be offered or discarded meanwhile.
+                // The open project's own copy (a restored one, adopted) is not one Framecut
+                // closed on: it is deleted when the project is saved, and must not be offered
+                // or discarded meanwhile.
                 if this.file.has_copy() {
-                    let own = this.file.autosave_path(&dir);
+                    let own = this.file.autosave_path(&dir, this.project.id());
                     rows.retain(|r| r.recovery.copy != own);
                 }
                 let empty = rows.is_empty();
@@ -198,14 +200,16 @@ impl Workspace {
         }
     }
 
-    /// After opening `path`: a recovery copy of it (an earlier session ended without the user
-    /// deciding about its changes) is offered in the bar.
-    pub(crate) fn offer_copy_of(&mut self, path: &Path, cx: &mut Context<Self>) {
+    /// After opening a project: a recovery copy of it (an earlier session ended without the
+    /// user deciding about its changes) is offered in the bar.
+    pub(crate) fn offer_copy_of_open_project(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = project_file::autosave_dir() else {
             return;
         };
-        let copy = ProjectFile::opened(path.to_path_buf()).autosave_path(&dir);
-        let Some(recovery) = project_file::recovery_for(&copy, false) else {
+        let copy = self.file.autosave_path(&dir, self.project.id());
+        let Some(recovery) = project_file::recovery_for(&copy, false)
+            .filter(|r| r.session != project_file::session())
+        else {
             return;
         };
         // Copies of other projects already in the bar stay listed.
@@ -217,7 +221,12 @@ impl Workspace {
 
     /// Restore: after the unsaved-changes question, opens the copy as its original file with
     /// unsaved changes. The user's file is untouched until they save.
-    pub fn restore_recovery_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn restore_recovery_at(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.recovery.rows.get(index) else {
             return;
         };
@@ -232,6 +241,8 @@ impl Workspace {
         );
     }
 
+    /// Reads the copy on a background thread, then makes it the open project. If the open
+    /// project changed while the copy was read, the unsaved-changes question is asked again.
     fn restore_now(&mut self, recovery: Recovery, window: &mut Window, cx: &mut Context<Self>) {
         // Autosave may have moved the copy aside while the unsaved-changes question was open.
         let mut recovery = recovery;
@@ -242,32 +253,69 @@ impl Workspace {
         }) {
             recovery.copy = row.recovery.copy.clone();
         }
-        let project = match Project::load(&recovery.copy) {
-            Ok(p) => p,
-            Err(e) => {
-                let problem = e.to_string();
-                if let Some(row) = self
-                    .recovery
-                    .rows
-                    .iter_mut()
-                    .find(|r| r.recovery.copy == recovery.copy)
-                {
-                    row.recovery.problem = Some(problem.clone());
+        let before = (self.file.id(), self.file.generation());
+        let copy = recovery.copy.clone();
+        let reading = cx
+            .background_executor()
+            .spawn(async move { Project::load_file(&copy, &LoadLimits::DEFAULT) });
+        self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = reading.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.open_task = None;
+                match result {
+                    Ok(loaded) if (this.file.id(), this.file.generation()) == before => {
+                        this.finish_restore(recovery, loaded.project, window, cx)
+                    }
+                    Ok(loaded) => this.confirm_discard(
+                        window,
+                        cx,
+                        Box::new(move |this, window, cx| {
+                            this.finish_restore(recovery, loaded.project, window, cx)
+                        }),
+                    ),
+                    Err(e) => this.restore_failed(&recovery, &e.to_string(), cx),
                 }
-                self.show_message(
-                    format!("Can't restore {}: {problem}", recovery.name),
-                    true,
-                    cx,
-                );
-                return;
-            }
-        };
+            });
+        }));
+    }
+
+    /// The copy can't be read: its row says why, and so does the status bar.
+    fn restore_failed(&mut self, recovery: &Recovery, problem: &str, cx: &mut Context<Self>) {
+        if let Some(row) = self
+            .recovery
+            .rows
+            .iter_mut()
+            .find(|r| r.recovery.copy == recovery.copy)
+        {
+            row.recovery.problem = Some(problem.to_string());
+        }
+        self.show_message(
+            format!("Can't restore {}: {problem}", recovery.name),
+            true,
+            cx,
+        );
+    }
+
+    fn finish_restore(
+        &mut self,
+        recovery: Recovery,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The copy now belongs to the open project: under its autosave name, saving or "Don't
         // Save" deletes it as it would the project's own. If it can't be put there, it stays
-        // in the bar as it is, and the project autosaves a copy of its own.
-        let mut file = ProjectFile::restored(recovery.original.clone(), &recovery.name);
-        let owned = project_file::autosave_dir()
-            .is_some_and(|dir| self.adopt_copy(&recovery.copy, &file.autosave_path(&dir)));
+        // in the bar as it is, and the project autosaves a copy of its own. A save still
+        // expects the original as the copy's session last saw it.
+        let mut file = ProjectFile::restored(
+            recovery.original.clone(),
+            &recovery.name,
+            recovery.original_version,
+        );
+        let owned = project_file::autosave_dir().is_some_and(|dir| {
+            let own = file.autosave_path(&dir, project.id());
+            self.adopt_copy(&recovery.copy, &own, &project, &recovery)
+        });
         if owned {
             self.recovery
                 .rows
@@ -294,19 +342,39 @@ impl Workspace {
         );
     }
 
-    /// Puts the restored `copy` under `own`, the autosave name of the project it becomes.
+    /// Puts the restored `copy` (of `recovery`, read as `project`) under `own`, the autosave
+    /// name of the project it becomes, and makes it this session's: its sidecar names this
+    /// session and the restored project's revision, so a save that holds it deletes it.
     /// Another copy already there moves aside first (see [`Workspace::keep_offered_copy`]).
     /// Returns whether the copy is at `own` now.
-    fn adopt_copy(&mut self, copy: &Path, own: &Path) -> bool {
-        if copy == own {
-            return true;
+    fn adopt_copy(
+        &mut self,
+        copy: &Path,
+        own: &Path,
+        project: &Project,
+        recovery: &Recovery,
+    ) -> bool {
+        if copy != own {
+            if !self.keep_offered_copy(own) {
+                return false;
+            }
+            // Its sidecar may fail to follow; what counts is where the copy is.
+            let _ = project_file::move_recovery(copy, own);
+            if !(own.exists() && !copy.exists()) {
+                return false;
+            }
         }
-        if !self.keep_offered_copy(own) {
-            return false;
-        }
-        // Its sidecar may fail to follow; what counts is where the copy is.
-        let _ = project_file::move_recovery(copy, own);
-        own.exists() && !copy.exists()
+        // If this fails the copy keeps the earlier session's sidecar: autosave then moves it
+        // aside rather than replace it, and no save deletes it. Lossless either way.
+        let sidecar = Sidecar::new(
+            Snapshot::of(project),
+            recovery.original.as_deref(),
+            &recovery.name,
+            recovery.original_version,
+            project_file::session(),
+        );
+        let _ = project_file::write_sidecar(own, &sidecar);
+        true
     }
 
     /// Discard: renames the copy aside; the row offers Undo until the bar closes.
@@ -372,7 +440,9 @@ impl Workspace {
             Some(i) => {
                 let name = self.recovery.rows[i].recovery.name.clone();
                 self.show_message(
-                    format!("The autosaved copy of {name} can't be read; it can only be discarded."),
+                    format!(
+                        "The autosaved copy of {name} can't be read; it can only be discarded."
+                    ),
                     true,
                     cx,
                 );
@@ -420,6 +490,8 @@ mod tests {
                 autosaved: UNIX_EPOCH,
                 saved: None,
                 problem: None,
+                original_version: None,
+                session: String::new(),
             },
             time: "today 14:32".into(),
             discarded,
@@ -464,7 +536,10 @@ mod tests {
         // Saved before the copy was written: still unsaved changes.
         trip.recovery.autosaved = UNIX_EPOCH + 2 * hour;
         trip.recovery.saved = Some(UNIX_EPOCH + hour);
-        assert!(trip.sentence(false).starts_with("Framecut closed with unsaved changes"));
+        assert!(
+            trip.sentence(false)
+                .starts_with("Framecut closed with unsaved changes")
+        );
         // The file was written after the copy.
         trip.recovery.saved = Some(UNIX_EPOCH + 3 * hour);
         for opened in [false, true] {

@@ -1,0 +1,111 @@
+//! The alert bar: one 32 px line per persistent problem (`alerts.rs`), under the top bar and
+//! above the recovery bar. Not a dialog, it takes no focus; the page moves down while it shows.
+//!
+//! ```text
+//! ⚠ Autosave failed, so your latest changes are only in memory. Save the project …   [Save] ✕
+//! ```
+
+use gpui::{AnyElement, Context, Div, Role, Stateful, div, prelude::*, px};
+
+use crate::alerts::{Alert, AlertKind};
+use crate::commands;
+use crate::icons::Icon;
+use crate::theme::Theme;
+use crate::ui::{TEXT_SMALL, accent_button, icon, icon_button, tooltip};
+use crate::workspace::Workspace;
+
+/// One alert's line.
+pub const ALERT_H: f32 = 32.0;
+
+impl Workspace {
+    /// How much room the alerts take now (zero without any).
+    pub fn alert_bar_height(&self) -> f32 {
+        self.alerts.items().len() as f32 * (ALERT_H + 1.0)
+    }
+
+    /// The bars between the top bar and the page: alerts and the recovery bar.
+    pub fn bars_height(&self) -> f32 {
+        self.alert_bar_height() + self.recovery_bar_height()
+    }
+
+    /// The buttons that end an alert's line.
+    fn alert_actions(&self, alert: &Alert, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let actions = div().flex().flex_none().items_center().gap_1();
+        let mac = self.is_mac(cx);
+        match alert.kind {
+            AlertKind::AutosaveFailed => actions.child(
+                accent_button("alert-save", Icon::Check, "Save", false, theme)
+                    .role(Role::Button)
+                    .aria_label("Save the project")
+                    .tooltip(crate::ui::action_tooltip::<commands::SaveProject>(mac))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_project(window, cx))),
+            ),
+        }
+    }
+
+    fn alert_close(&self, kind: AlertKind, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (label, tip) = match kind {
+            AlertKind::AutosaveFailed => (
+                "Hide the autosave warning",
+                "Hide until autosave works again",
+            ),
+        };
+        icon_button(("alert-close", kind as usize), Icon::Close, theme)
+            .role(Role::Button)
+            .aria_label(label)
+            .tooltip(tooltip(tip, None))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.alerts.hide(kind) {
+                    cx.notify();
+                }
+            }))
+    }
+
+    pub fn render_alert_bar(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.alerts.items().is_empty() {
+            return None;
+        }
+        let alerts = self.alerts.items().to_vec();
+        let lines = alerts.iter().map(|alert| {
+            div()
+                .id(("alert", alert.kind as usize))
+                .h(px(ALERT_H))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(px(TEXT_SMALL))
+                .role(Role::Alert)
+                .child(icon(Icon::Warning, 14., theme.error))
+                .child(
+                    div()
+                        .id(("alert-text", alert.kind as usize))
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(alert.text.clone())
+                        .tooltip(tooltip(alert.text.clone(), None)),
+                )
+                .child(self.alert_actions(alert, theme, cx))
+                .child(self.alert_close(alert.kind, theme, cx))
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(theme.bar)
+                .children(lines.collect::<Vec<_>>())
+                .into_any_element(),
+        )
+    }
+}

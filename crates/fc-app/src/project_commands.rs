@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use fc_timeline::{Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions, Saved};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
+use crate::alerts::{self, AlertKind};
 use crate::media::MediaItem;
-use crate::project_file::{self, AUTOSAVE_DELAY, ProjectFile};
-use crate::project_save::{self, PlatformFs, Problem, SaveTo};
+use crate::project_file::{self, AUTOSAVE_DELAY, ProjectFile, Sidecar, Snapshot};
+use crate::project_save::{self, AfterSave, PlatformFs, Problem, SaveTo};
 use crate::workspace::Workspace;
 
 /// What to do after the user agreed to leave the current project.
@@ -58,52 +59,94 @@ impl Workspace {
             cx.background_executor().timer(AUTOSAVE_DELAY).await;
             let job = this
                 .update(cx, |this, _| {
-                    let dir = project_file::autosave_dir()?;
-                    let path = this.file.autosave_path(&dir);
+                    let Some(dir) = project_file::autosave_dir() else {
+                        return Err("no folder for autosaved copies".to_string());
+                    };
+                    let path = this.file.autosave_path(&dir, this.project.id());
                     if !this.file.needs_autosave() {
-                        return None;
+                        return Ok(None);
                     }
-                    // Only over the project's own copy. A file an earlier session left under
-                    // this name (the recovery bar offers it) moves aside first.
-                    let free = this.file.has_copy() || this.keep_offered_copy(&path);
-                    free.then(|| {
-                        (
-                            this.project.clone(),
-                            path,
-                            this.file.path().map(Path::to_path_buf),
-                            this.file.name().to_string(),
-                            this.file.generation(),
-                        )
-                    })
+                    // Only over the project's own copy, written by this session. A file an
+                    // earlier session or another running Framecut left under this name (the
+                    // recovery bar may offer it) moves aside first.
+                    let own = this.file.has_copy()
+                        && project_file::written_by(&path, project_file::session());
+                    if !own && !this.keep_offered_copy(&path) {
+                        return Err(format!(
+                            "an earlier copy at {} can't be moved aside",
+                            path.display()
+                        ));
+                    }
+                    let sidecar = Sidecar::new(
+                        Snapshot::of(&this.project),
+                        this.file.path(),
+                        this.file.name(),
+                        this.file.on_disk(),
+                        project_file::session(),
+                    );
+                    Ok(Some((
+                        this.project.clone(),
+                        path,
+                        sidecar,
+                        this.file.generation(),
+                    )))
                 })
-                .ok()
-                .flatten();
-            let Some((project, path, original, name, generation)) = job else {
-                let _ = this.update(cx, |this, _| this.autosave_task = None);
-                return;
+                .unwrap_or(Ok(None));
+            let (project, path, sidecar, generation) = match job {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    let _ = this.update(cx, |this, _| this.autosave_task = None);
+                    return;
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.autosave_task = None;
+                        this.autosave_failed(&e, cx);
+                        // The same timer tries again.
+                        this.schedule_autosave(cx);
+                    });
+                    return;
+                }
             };
             let target = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    project_file::write_recovery(&project, &target, original.as_deref(), &name)
-                })
+                .spawn(async move { project_file::write_recovery(&project, &target, &sidecar) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.autosave_task = None;
                 match result {
-                    Ok(()) => this.autosave_written(&path, generation),
-                    Err(e) => eprintln!("framecut: autosave to {} failed: {e}", path.display()),
+                    Ok(()) => {
+                        this.autosave_written(&path, generation);
+                        if this.alerts.clear(AlertKind::AutosaveFailed) {
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => this.autosave_failed(&e, cx),
                 }
-                // Changes made while writing get their own autosave.
+                // Changes made while writing get their own autosave; after a failure the
+                // same timer tries again.
                 this.schedule_autosave(cx);
             });
         }));
     }
 
+    /// Autosave couldn't write a recovery copy: the changes are only in memory, which the
+    /// alert bar says until an autosave or a save works (it tries again after the same
+    /// delay).
+    fn autosave_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if self.alerts.set(
+            AlertKind::AutosaveFailed,
+            alerts::autosave_failed_text(reason),
+        ) {
+            cx.notify();
+        }
+    }
+
     /// Autosave wrote the project as it was at `generation` to `copy`.
     fn autosave_written(&mut self, copy: &Path, generation: u64) {
-        let own = project_file::autosave_dir().map(|d| self.file.autosave_path(&d));
+        let own =
+            project_file::autosave_dir().map(|d| self.file.autosave_path(&d, self.project.id()));
         if own.as_deref() != Some(copy) {
             // Saved under another name while the copy was written: the copy stays under the
             // old name for the next launch to offer, and this project gets one of its own.
@@ -111,7 +154,12 @@ impl Workspace {
         }
         self.file.autosaved(generation);
         // A save that finished meanwhile already holds all of it.
-        if self.file.take_saved_copy() {
+        if self.file.take_saved_copy()
+            && let Some(saved) = self.file.last_save()
+            && project_file::read_sidecar(copy).is_some_and(|s| {
+                project_file::save_holds(&s, saved, saved.id, project_file::session())
+            })
+        {
             project_file::remove_recovery(copy);
         }
     }
@@ -240,7 +288,7 @@ impl Workspace {
         } else {
             self.show_message(format!("Opened {name}"), false, cx);
         }
-        self.offer_copy_of(&path, cx);
+        self.offer_copy_of_open_project(cx);
     }
 
     /// Makes `project`, loaded from disk, the open project with `file` as its file state, and
@@ -340,7 +388,7 @@ impl Workspace {
             protected,
             then,
         } = job;
-        let id = project.id();
+        let snapshot = Snapshot::of(&project);
         self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
             let target = path.clone();
             let result = cx
@@ -355,7 +403,7 @@ impl Workspace {
                     file,
                     generation,
                     was,
-                    id,
+                    snapshot,
                 };
                 this.saved(done, result, then, window, cx);
                 if let Some(next) = this.save_queue.pop_front() {
@@ -383,8 +431,9 @@ impl Workspace {
             file,
             generation,
             was,
-            id,
+            snapshot,
         } = done;
+        let id = snapshot.id;
         let current =
             self.file.id() == file && (self.project.id() == was || self.project.id() == id);
         match result {
@@ -400,10 +449,16 @@ impl Workspace {
                         generation,
                         path.clone(),
                         saved.on_disk,
+                        (snapshot, was),
                         dir.as_deref(),
+                        project_file::session(),
                     );
                     if !self.file.is_dirty() {
                         self.autosave_task = None;
+                        // The changes are in the file: nothing is only in memory any more.
+                        if self.alerts.clear(AlertKind::AutosaveFailed) {
+                            cx.notify();
+                        }
                     }
                     // Changes no copy holds any more get their own.
                     self.schedule_autosave(cx);
@@ -412,9 +467,17 @@ impl Workspace {
                 self.show_message(format!("Saved {name}"), false, cx);
                 // What the user asked to do next (quit, open or restore another project)
                 // leaves this one behind, and the file holds it only as it was when the save
-                // began. A change made while it was written is asked about again, not lost.
+                // began: it goes ahead only if the open project is still the one saved and
+                // nothing changed since. A change made while it was written is asked about
+                // again, not lost.
                 if let Some(then) = then {
-                    self.confirm_discard(window, cx, then);
+                    let now = Snapshot::of(&self.project);
+                    let dirty = self.file.is_dirty();
+                    match project_save::after_save((file, snapshot), (self.file.id(), now), dirty) {
+                        AfterSave::Continue => then(self, window, cx),
+                        AfterSave::AskAgain => self.confirm_discard(window, cx, then),
+                        AfterSave::Drop => {}
+                    }
                 }
             }
             Err(e) => {
@@ -509,14 +572,17 @@ impl Workspace {
 
     /// "Don't Save": the project's own recovery copy goes too, so a copy found at the next
     /// launch always means Framecut ended without the user deciding. A copy an earlier
-    /// session left under the same name (the recovery bar offers it) is not this project's
-    /// and stays until the user decides about it there.
+    /// session or another running Framecut left under the same name (the recovery bar may
+    /// offer it) is not this project's and stays until the user decides about it there.
     fn forget_recovery_copy(&mut self) {
         self.autosave_task = None;
         if self.file.take_copy()
             && let Some(dir) = project_file::autosave_dir()
         {
-            project_file::remove_recovery(&self.file.autosave_path(&dir));
+            let copy = self.file.autosave_path(&dir, self.project.id());
+            if project_file::written_by(&copy, project_file::session()) {
+                project_file::remove_recovery(&copy);
+            }
         }
     }
 
@@ -557,8 +623,8 @@ struct SaveDone {
     file: u64,
     generation: u64,
     was: ProjectId,
-    /// The identity the file has now.
-    id: ProjectId,
+    /// The identity the file has now, and the revision it holds.
+    snapshot: Snapshot,
 }
 
 /// Saves `project` to `path` if `expect` allows what is there, never over one of the

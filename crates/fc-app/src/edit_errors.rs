@@ -180,8 +180,34 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             clip_or(*clip, "the clip")
         ),
         EditError::EmptyClip => "A clip must keep at least one frame.".to_string(),
+        EditError::BreaksSync { moved, partner } => format!(
+            "This ripple would move {} out of sync with its linked {}. Trim without ripple, or \
+             unlink them first.",
+            clip_or(*moved, "the clip"),
+            clip_or(*partner, "clip")
+        ),
+        EditError::TimeOutOfRange(_) => format!(
+            "That would reach more than {} hours into the timeline or its media, beyond what \
+             Framecut supports.",
+            longest_hours()
+        ),
         other => format!("{}: {other}", edit.label()),
     }
+}
+
+/// [`fc_timeline::MAX_TIME`] in whole hours, as copy says it: `18,641`.
+fn longest_hours() -> String {
+    // Display only: no media is timed with it.
+    let hours = (fc_timeline::MAX_TIME.as_secs_f64() / 3600.0).floor() as u64;
+    let digits = hours.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -446,5 +472,41 @@ mod tests {
             edit_error_text(&edit, &e, &f.names()),
             "No room: Arrival and the new clip would overlap on V1."
         );
+    }
+
+    /// A ripple that would leave a J-cut's sound behind, and times beyond what Framecut
+    /// supports, say what happened and what to do.
+    #[test]
+    fn sync_and_range_refusals() {
+        let f = Fixture::new();
+        let v1 = f.clips(TrackKind::Video, 0);
+        let a1 = f.clips(TrackKind::Audio, 0);
+        let edit = Edit::RippleDelete {
+            clip: v1[0],
+            with_linked: false,
+        };
+        let e = EditError::BreaksSync {
+            moved: v1[1],
+            partner: a1[1],
+        };
+        let text = edit_error_text(&edit, &e, &f.names());
+        assert!(
+            text.starts_with("This ripple would move Market out of sync with its linked "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Trim without ripple, or unlink them first."),
+            "{text}"
+        );
+        assert!(!text.contains("clip#"), "{text}");
+
+        let e = EditError::TimeOutOfRange(fc_timeline::MAX_TIME);
+        let text = edit_error_text(&edit, &e, &f.names());
+        assert_eq!(
+            text,
+            "That would reach more than 18,641 hours into the timeline or its media, beyond \
+             what Framecut supports."
+        );
+        assert_eq!(longest_hours(), "18,641");
     }
 }

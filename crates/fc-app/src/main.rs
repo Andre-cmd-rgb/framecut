@@ -6,6 +6,7 @@
 //!
 //! Usage: `framecut [--demo] [project.framecut]`. The demo project also opens on first launch.
 
+mod alerts;
 mod commands;
 mod delivery;
 mod demo;

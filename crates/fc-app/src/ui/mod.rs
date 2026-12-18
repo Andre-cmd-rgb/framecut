@@ -1,5 +1,6 @@
 //! Drawing the workspace: top bar, pages, dividers and status bar. Panels live in submodules.
 
+pub mod alert_bar;
 pub mod deliver;
 pub mod inspector;
 pub mod media_browser;
@@ -484,7 +485,7 @@ impl Workspace {
             let size = window.viewport_size();
             self.layout = self.layout.clamped(
                 f32::from(size.width),
-                f32::from(size.height) - TOP_BAR - STATUS_BAR - self.recovery_bar_height(),
+                f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
             );
             cx.notify();
         } else if self.tl.drag.is_some() {
@@ -995,10 +996,10 @@ impl Render for Workspace {
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
         self.scale_factor = window.scale_factor();
-        // The recovery bar, when it shows, pushes the page down.
+        // The alert and recovery bars, when they show, push the page down.
         let layout = self.layout.clamped(
             f32::from(size.width),
-            f32::from(size.height) - TOP_BAR - STATUS_BAR - self.recovery_bar_height(),
+            f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
         );
         self.frame_layout = layout;
         // A native video surface would cover the palette and a menu over the viewer; hide it
@@ -1017,6 +1018,7 @@ impl Render for Workspace {
         }
 
         let top_bar = self.render_top_bar(&theme, cx);
+        let alert_bar = self.render_alert_bar(&theme, cx);
         let recovery_bar = self.render_recovery_bar(&theme, cx);
         let body = self.render_body(layout, &theme, window, cx);
         let status = self.render_status_bar(&theme, cx);
@@ -1054,6 +1056,7 @@ impl Render for Workspace {
                 this.import_paths(paths.paths(), cx)
             }))
             .child(top_bar)
+            .children(alert_bar)
             .children(recovery_bar)
             .child(editor)
             .child(status)

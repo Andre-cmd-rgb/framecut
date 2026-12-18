@@ -261,6 +261,8 @@ pub struct Workspace {
     pub(crate) hub: Option<Rc<PlaybackHub>>,
     /// The engine's latest word on playback health (at risk, preview stepped down).
     pub health: PlaybackHealth,
+    /// Problems that stay on screen until solved (autosave failing).
+    pub alerts: crate::alerts::Alerts,
     /// Autosaved copies offered back at startup or when a project opens.
     pub recovery: RecoveryBar,
     pub(crate) autosave_task: Option<Task<()>>,
@@ -519,6 +521,7 @@ impl Workspace {
             luts: LutCache::default(),
             hub,
             health: PlaybackHealth::default(),
+            alerts: Default::default(),
             recovery: RecoveryBar::default(),
             autosave_task: None,
             save_task: None,
@@ -1861,6 +1864,8 @@ impl Workspace {
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
         self.autosave_task = None;
+        // The old project's autosave trouble is not this one's (yet).
+        self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);
         // A project still being read to open would replace this one later.
         self.open_task = None;
         self.timeline_marks = Marks::default();

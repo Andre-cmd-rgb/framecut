@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use fc_platform::FileId;
 use fc_timeline::{DiskVersion, Expect, FileError, NotProject, PROJECT_EXTENSION, Project, SaveFs};
 
+use crate::project_file::Snapshot;
+
 /// How a save chose the file it writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveTo {
@@ -118,6 +120,31 @@ impl SaveFs for PlatformFs {
     fn is_protected(&self, path: &Path) -> bool {
         !self.protected.is_empty()
             && FileId::of_path(path).is_ok_and(|id| self.protected.contains(&id))
+    }
+}
+
+/// What happens to the step the unsaved-changes question asked for (quit, open or restore
+/// another project) once its save is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSave {
+    /// The file holds the project as it is: go ahead.
+    Continue,
+    /// The project changed while the file was written: ask again, so the change is not lost.
+    AskAgain,
+    /// Another project is open by now: the step was about one that is gone.
+    Drop,
+}
+
+/// Whether the step after a save goes ahead: only if the open project is still the one saved
+/// (`asked`: its [`ProjectFile`](crate::project_file::ProjectFile) id and what the save
+/// wrote), at the same revision, and clean. `now` is the open project's file id and snapshot.
+pub fn after_save(asked: (u64, Snapshot), now: (u64, Snapshot), dirty: bool) -> AfterSave {
+    if asked.0 != now.0 || asked.1.id != now.1.id {
+        AfterSave::Drop
+    } else if asked.1.revision == now.1.revision && !dirty {
+        AfterSave::Continue
+    } else {
+        AfterSave::AskAgain
     }
 }
 
@@ -539,6 +566,40 @@ mod tests {
                 .detail
                 .contains("disk is full")
         );
+    }
+
+    /// The unsaved-changes question's next step (quit, open, restore) runs only if the file
+    /// holds the open project as it is: an edit made while the save was written is asked
+    /// about again, and a step about a project closed meanwhile is dropped.
+    #[test]
+    fn the_step_after_a_save_needs_the_project_as_saved() {
+        let id = fc_timeline::ProjectId::new();
+        let at = |revision| Snapshot { id, revision };
+        assert_eq!(
+            after_save((1, at(7)), (1, at(7)), false),
+            AfterSave::Continue
+        );
+        assert_eq!(
+            after_save((1, at(7)), (1, at(8)), true),
+            AfterSave::AskAgain
+        );
+        // Dirty without a new revision (a restored project, say): still asked.
+        assert_eq!(
+            after_save((1, at(7)), (1, at(7)), true),
+            AfterSave::AskAgain
+        );
+        // A change the file state doesn't count (a catalog update) still differs.
+        assert_eq!(
+            after_save((1, at(7)), (1, at(8)), false),
+            AfterSave::AskAgain
+        );
+        // Another project, or another identity, is open now.
+        assert_eq!(after_save((1, at(7)), (2, at(7)), false), AfterSave::Drop);
+        let other = Snapshot {
+            id: fc_timeline::ProjectId::new(),
+            revision: 7,
+        };
+        assert_eq!(after_save((1, at(7)), (1, other), false), AfterSave::Drop);
     }
 
     #[test]
