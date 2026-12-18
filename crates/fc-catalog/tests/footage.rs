@@ -27,8 +27,14 @@ use fc_media::{DecodePreferences, HardwarePreference, ProviderRegistry};
 use fc_power::PowerProfile;
 use serde_json::Value;
 
+/// The repository root. Read at run time: a test archive built elsewhere runs here with
+/// `CARGO_MANIFEST_DIR` remapped by nextest.
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("../..")
 }
 
 fn manifest() -> Value {
