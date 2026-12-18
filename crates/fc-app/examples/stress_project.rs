@@ -6,6 +6,10 @@
 //! cargo run -p fc-app --release --example stress_project -- <out.framecut> [clips]
 //! ```
 //!
+//! Built elsewhere (scripts/remote.sh --artifact release), it finds the footage through
+//! `FRAMECUT_REPO`, else the run-time `CARGO_MANIFEST_DIR`, else the source tree it was
+//! built from.
+//!
 //! With `clips` at 5 it writes the small project: five shots on V1, their sound on A1.
 
 use std::path::{Path, PathBuf};
@@ -22,7 +26,14 @@ fn main() {
         std::process::exit(2);
     };
     let clips: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(200);
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../media/iphone");
+    let dir = match std::env::var_os("FRAMECUT_REPO") {
+        Some(repo) => PathBuf::from(repo).join("media/iphone"),
+        None => {
+            let krate = std::env::var_os("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+            Path::new(&krate).join("../../media/iphone")
+        }
+    };
     let dir = match dir.canonicalize() {
         // Keep the path as people write it, without the verbatim prefix.
         Ok(p) => PathBuf::from(p.display().to_string().trim_start_matches(r"\\?\")),

@@ -110,7 +110,11 @@ pub fn start(window: WindowHandle<Workspace>, cx: &mut App) {
     };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SETTLE).await;
-        let _ = window.update(cx, |_, window, cx| step(bench, window, cx));
+        // Steps run on frames, where nothing is being updated: inside this update the
+        // workspace is, and a step reads it.
+        let _ = window.update(cx, |_, window, _| {
+            window.on_next_frame(move |window, cx| step(bench, window, cx));
+        });
     })
     .detach();
 }
