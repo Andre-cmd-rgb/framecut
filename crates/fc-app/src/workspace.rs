@@ -47,8 +47,8 @@ use crate::settings::{Layout, Settings};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
 use crate::transport::{
-    Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, pump_updates,
-    shuttle,
+    Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, judge,
+    pump_updates, shuttle,
 };
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
@@ -806,12 +806,14 @@ impl Workspace {
             // goes; positions of frames asked for before it are stale.
             let scrubbing = matches!(self.tl.drag, Some(TimelineDrag::Playhead))
                 || self.tl.pending_seek.is_some();
-            let stale = s.rate.is_zero()
-                && (scrubbing || self.tl.seek_target.is_some_and(|want| want != s.time));
-            if !s.rate.is_zero() || self.tl.seek_target == Some(s.time) {
+            // The frame the last seek shows: the transport clamps a seek to its program
+            // (after an append the playhead asks for the end, and gets the last frame).
+            let awaited = self.tl.seek_target.map(|t| self.timeline_transport.frame_at(t));
+            let reported = judge(s, scrubbing, awaited);
+            if reported.settled {
                 self.tl.seek_target = None;
             }
-            if !stale {
+            if reported.current {
                 changed |= self.playhead != s.time;
                 self.playhead = s.time;
             }
@@ -825,15 +827,15 @@ impl Workspace {
             }
         }
         if let Some(s) = latest[Slot::Source as usize] {
-            // The same for the source viewer's scrub.
-            let stale = s.rate.is_zero()
-                && (self.scrubbing_source
-                    || self.source_seek.is_some()
-                    || self.source_seek_target.is_some_and(|want| want != s.time));
-            if !s.rate.is_zero() || self.source_seek_target == Some(s.time) {
+            // The same for the source viewer's scrub, whose bar reaches a last part of a frame
+            // that the program does not play.
+            let scrubbing = self.scrubbing_source || self.source_seek.is_some();
+            let awaited = self.source_seek_target.map(|t| self.source_transport.frame_at(t));
+            let reported = judge(s, scrubbing, awaited);
+            if reported.settled {
                 self.source_seek_target = None;
             }
-            if !stale {
+            if reported.current {
                 changed |= self.source_time != s.time;
                 self.source_time = s.time;
             }
@@ -983,9 +985,6 @@ impl Workspace {
         }
     }
 
-    /// Takes a new power profile: the engine, thumbnails and imports follow it at their next
-    /// safe point. While paused, the frame on screen is resolved again if the preview quality
-    /// changed; playback is never interrupted to switch.
     /// The engine's playback health changed. Redraws only when it did.
     fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
         if self.health != health {
@@ -994,6 +993,9 @@ impl Workspace {
         }
     }
 
+    /// Takes a new power profile: the engine, thumbnails and imports follow it at their next
+    /// safe point. While paused, the frame on screen is resolved again if the preview quality
+    /// changed; playback is never interrupted to switch.
     fn set_power_profile(&mut self, profile: PowerProfile, cx: &mut Context<Self>) {
         if profile == self.power {
             return;

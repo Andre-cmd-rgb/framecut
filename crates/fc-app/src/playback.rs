@@ -538,6 +538,13 @@ impl Transport for EngineTransport {
         }
     }
 
+    fn frame_at(&self, time: Time) -> Time {
+        let st = self.hub.state.borrow();
+        st.programs[self.slot as usize]
+            .as_ref()
+            .map_or(time, |l| still_time(&l.seq, time))
+    }
+
     fn status(&self) -> TransportStatus {
         if self.hub.is_active(self.slot) && self.hub.active_has_program() {
             let rate = if self.hub.engine.state() == PlaybackState::Playing {
@@ -670,6 +677,14 @@ mod tests {
         assert_eq!(
             still_time(&seq, Time::from_secs_int(100)),
             rate.time_of_frame(9)
+        );
+        // A source two and a half frames long plays two: its last picture is frame 1, also
+        // for a seek to the half frame the UI's scrub bar still reaches.
+        let half = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
+        let (short, _) = source_sequence(rate, half, false).unwrap();
+        assert_eq!(
+            still_time(&short, rate.time_of_frame(2)),
+            rate.time_of_frame(1)
         );
     }
 
@@ -861,6 +876,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(drawn() > before, "the held frame is drawn once seen");
+        timeline.seek(rate.time_of_frame(48));
+        wait_for(Slot::Timeline, rate.time_of_frame(48));
+
+        // A seek past the end shows the last frame, and the transport says so before the
+        // engine reports it: the UI waits for that frame, not for the time it asked for.
+        let past = Time::from_secs_int(100);
+        let last = rate.time_of_frame(239);
+        assert_eq!(timeline.frame_at(past), last);
+        assert_eq!(
+            timeline.frame_at(rate.time_of_frame(48)),
+            rate.time_of_frame(48)
+        );
+        timeline.seek(past);
+        wait_for(Slot::Timeline, last);
         timeline.seek(rate.time_of_frame(48));
         wait_for(Slot::Timeline, rate.time_of_frame(48));
 

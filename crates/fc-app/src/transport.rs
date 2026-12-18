@@ -78,6 +78,10 @@ pub trait Transport {
     fn pause(&self);
     /// Shows the frame at `time` (clamped to the program).
     fn seek(&self, time: Time);
+    /// The time of the frame a seek to `time` shows: on the program's frame grid and inside
+    /// the program. The position reported once that frame is on screen carries this time, so
+    /// a caller that waits for its seek waits for this, not for `time`.
+    fn frame_at(&self, time: Time) -> Time;
     fn status(&self) -> TransportStatus;
     /// Calls `listener` on every change of time or rate, from any thread, until the returned
     /// guard is dropped.
@@ -90,6 +94,29 @@ pub trait Transport {
     /// The viewer now shows this program. Transports that share one output (the engine)
     /// switch to it; others need nothing.
     fn activate(&self) {}
+}
+
+/// What a position the transport reports means for the playhead the UI shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reported {
+    /// The position is where the program is now: the playhead follows it.
+    pub current: bool,
+    /// The frame of the last seek sent is on screen, or the program plays: nothing is awaited
+    /// any more.
+    pub settled: bool,
+}
+
+/// Judges a reported position. While paused, the UI's playhead is ahead of the transport: it
+/// already shows where a scrub or a seek goes, so positions of frames asked for before it are
+/// stale. `scrubbing`: a scrub is held or a seek waits to be sent. `awaited`: the frame the
+/// last seek sent will show ([`Transport::frame_at`], not the time asked for: a seek past the
+/// end shows the last frame), until it arrives.
+pub fn judge(status: TransportStatus, scrubbing: bool, awaited: Option<Time>) -> Reported {
+    let playing = !status.rate.is_zero();
+    Reported {
+        current: playing || !(scrubbing || awaited.is_some_and(|t| t != status.time)),
+        settled: playing || awaited == Some(status.time),
+    }
 }
 
 /// Playhead redraws while playing are at most 30 per second.
@@ -271,6 +298,13 @@ impl StubState {
         let frames = self.rate_grid.frame_at(self.duration, Rounding::Up);
         self.rate_grid.time_of_frame((frames - 1).max(0))
     }
+
+    /// The frame a seek to `time` shows: snapped down to the grid, inside the program.
+    fn frame_at(&self, time: Time) -> Time {
+        self.rate_grid
+            .time_of_frame(self.rate_grid.frame_at(time.max(Time::ZERO), Rounding::Down))
+            .min(self.last_frame_start())
+    }
 }
 
 impl Transport for StubTransport {
@@ -339,16 +373,16 @@ impl Transport for StubTransport {
     fn seek(&self, time: Time) {
         {
             let mut s = self.state.borrow_mut();
-            let last = s.last_frame_start();
-            s.time = s
-                .rate_grid
-                .time_of_frame(s.rate_grid.frame_at(time.max(Time::ZERO), Rounding::Down))
-                .min(last);
+            s.time = s.frame_at(time);
             if s.anchor.is_some() {
                 s.anchor = Some((Instant::now(), s.time));
             }
         }
         StubTransport::emit(&self.state);
+    }
+
+    fn frame_at(&self, time: Time) -> Time {
+        self.state.borrow().frame_at(time)
     }
 
     fn status(&self) -> TransportStatus {
@@ -454,6 +488,59 @@ mod tests {
         assert!(sound_off(r(4)));
         assert!(sound_off(-Rational::ONE));
         assert!(!sound_off(Rational::new(1, 2)));
+    }
+
+    /// A seek's frame arrives under the time the transport shows it at, which is not the time
+    /// asked for when the seek was past the end: waiting for the asked time would never end,
+    /// and every later paused position would be thrown away as stale.
+    #[test]
+    fn a_seek_past_the_end_settles_on_the_last_frame() {
+        let rate = FrameRate::FPS_24;
+        let paused = |frame: i64| TransportStatus {
+            time: rate.time_of_frame(frame),
+            rate: Rational::ZERO,
+        };
+        let stub = StubState {
+            rate_grid: rate,
+            // Two and a half frames: the last frame starts at frame 2.
+            duration: rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2)),
+            time: Time::ZERO,
+            rate: Rational::ZERO,
+            anchor: None,
+            ticker: None,
+            listeners: Vec::new(),
+            next_listener: 1,
+        };
+        let asked = Time::from_secs_int(10);
+        let awaited = Some(stub.frame_at(asked));
+        assert_eq!(awaited, Some(rate.time_of_frame(2)));
+        assert_eq!(stub.frame_at(rate.time_of_frame(1)), rate.time_of_frame(1));
+        // Inside a frame: its start.
+        let inside = rate.time_of_frame(1) + rate.frame_duration().scale(Rational::new(1, 3));
+        assert_eq!(stub.frame_at(inside), rate.time_of_frame(1));
+
+        // An older seek's frame is stale; the awaited one moves the playhead and settles.
+        let old = judge(paused(1), false, awaited);
+        assert_eq!((old.current, old.settled), (false, false));
+        let arrived = judge(paused(2), false, awaited);
+        assert_eq!((arrived.current, arrived.settled), (true, true));
+        // Waiting for the time asked for instead would leave every position stale for good.
+        let never = judge(paused(2), false, Some(asked));
+        assert_eq!((never.current, never.settled), (false, false));
+
+        // While a scrub is held nothing moves the playhead, but its frame still settles.
+        let held = judge(paused(2), true, awaited);
+        assert_eq!((held.current, held.settled), (false, true));
+        // Nothing awaited: paused positions (a pause, the end of playback) are followed.
+        let idle = judge(paused(1), false, None);
+        assert_eq!((idle.current, idle.settled), (true, false));
+        // Playing always counts and ends the wait.
+        let playing = TransportStatus {
+            time: rate.time_of_frame(1),
+            rate: Rational::ONE,
+        };
+        let running = judge(playing, true, awaited);
+        assert_eq!((running.current, running.settled), (true, true));
     }
 
     #[test]
