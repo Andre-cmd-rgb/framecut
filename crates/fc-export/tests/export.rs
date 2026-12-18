@@ -27,8 +27,12 @@ static GPU: Mutex<()> = Mutex::new(());
 const C075: &str = "iphone/A001_06150832_C075.mov";
 
 fn c075() -> Option<PathBuf> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../media")
+    // Read at run time: a test archive built elsewhere runs here with the variable remapped.
+    let p = Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("../../media")
         .join(C075);
     if p.exists() {
         Some(p)
