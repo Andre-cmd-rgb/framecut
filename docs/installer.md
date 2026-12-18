@@ -1,0 +1,157 @@
+# Windows installation
+
+How Framecut gets onto a Windows machine, and how to build, sign and test that. The code is
+`crates/fc-installer`; packaging is `scripts/package.ps1`.
+
+## What users get
+
+`dist/Framecut-Setup-windows-x64.exe`: one file. Running it installs Framecut for the current
+user, without administrator rights, into `%LOCALAPPDATA%\Programs\Framecut`:
+
+```text
+Framecut.exe          launcher: checks app\ against manifest.txt, then starts the app
+app\framecut.exe      the app (static C runtime) and the FFmpeg DLLs it imports
+licenses\             our notice, FFmpeg's LGPL and build notes, font licenses, Rust crate notices
+uninstall.exe         the setup without program files
+setup\                a copy of the full setup, so Repair works offline
+build.txt             version, commit, toolchain, system DLLs each module imports
+manifest.txt          every file's size and SHA-256
+```
+
+Setup also registers, all under `HKEY_CURRENT_USER` and the user's Start menu:
+
+- a Start menu shortcut to `Framecut.exe` (application user model ID `Framecut.Framecut`),
+- the `.framecut` file type (ProgID `Framecut.Project`, opens with `Framecut.exe "%1"`),
+- an Add/Remove Programs entry: Uninstall, and Modify (Repair or Uninstall).
+
+Projects, settings, autosaves and caches live in `%APPDATA%\Framecut` and
+`%LOCALAPPDATA%\Framecut`, never in the program folder, so neither updating nor uninstalling
+touches them. Setup refuses to install inside those folders, on a network path, in the Windows
+folder, or where any installed file's path would exceed 259 characters (Windows can't start
+programs from longer paths, whatever the long-path setting).
+
+`dist/Framecut-windows-x64.zip` holds the same folder for people who prefer no installer; the
+launcher works the same there (without Repair).
+
+## How it behaves
+
+**Install, update, repair, downgrade.** Running a setup compares its version with the
+installed one: install, update (`Update Framecut 0.1.0 to 0.2.0`), repair (same version, or
+Uninstall), or a warned downgrade. Files are unpacked into `.setup-new`, checked against their
+SHA-256, then swapped in file by file, each replaced file moving to `.setup-old`; if any step
+fails, every move is undone, so the folder holds the old version or the new one, never a mix.
+Files that already match are left alone (a repair of an intact installation writes nothing;
+an update rewrites only what changed). Files of the old version the new one lacks are removed;
+files setup didn't install (a user's own) are never touched. Setup asks to close Framecut first
+and retries.
+
+**Uninstall** removes exactly the files `manifest.txt` names, the cached setup, the
+registrations that still point at this installation, and folders that became empty. The
+running `uninstall.exe` renames itself into `%TEMP%` (a running program can be renamed but not
+deleted) and the next setup run deletes it.
+
+**Launcher.** `Framecut.exe` checks that every file in `app\` exists with the size the
+manifest records (a few metadata reads, no hashing), starts `app\framecut.exe` with the same
+arguments and without a console window, and exits. Problems get a dialog instead of Windows'
+loader error:
+
+- *missing files* (say, quarantined by antivirus): names them, offers Repair;
+- *changed files* (a different FFmpeg build): names them, offers Repair or Start anyway (the
+  LGPL lets users run their own build of the libraries);
+- *Windows refused to load the app* within ten seconds (a DLL or entry point missing, a damaged
+  image): walks the import tables to name the missing DLL and what needs it, offers Repair.
+  The launcher sets `SEM_FAILCRITICALERRORS`, which the app inherits, so Windows' own message
+  box doesn't come first.
+- *the app stopped right after starting* (an error exit within those ten seconds, say a
+  panic): says so, with the exit code, instead of nothing happening.
+
+Repair runs `uninstall.exe --repair`, which restores files from `setup\Framecut-Setup.exe`.
+
+## Command line
+
+```text
+Framecut-Setup-windows-x64.exe [--quiet] [--dir <folder>] [--log <file>] [--allow-downgrade]
+uninstall.exe --uninstall | --repair | --maintain | --verify [--quiet] [--log <file>]
+```
+
+`--quiet` (or `/S`) shows no dialogs; the exit code tells the result (`fc_installer::exit`:
+0 done, 3 cancelled, 4 Framecut is running, 5 a newer version is installed, 6 damaged files
+found by `--verify`, 7 incomplete, 8 unusable folder). `--dir` applies to new installations.
+For support: `uninstall.exe --verify` checks every file's SHA-256.
+
+The launcher reads two variables for tests: `FRAMECUT_LAUNCHER_REPORT=<file>` writes the
+outcome there instead of showing dialogs (exit codes in `fc_installer::launcher_exit`),
+`FRAMECUT_LAUNCHER_CHECK_ONLY=1` checks without starting the app.
+
+## Building
+
+```text
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+```
+
+It builds `fc-app` and `fc-installer` with the static C runtime (`target/package`), lays out
+`dist/Framecut/`, copies only the FFmpeg DLLs the app imports (and fails if any module imports
+a DLL that is neither packaged nor part of Windows, or a Visual C++ runtime), writes the
+notices (`framecut-pack notices` reads `cargo metadata`) and `build.txt`, writes the manifest,
+zips the folder, appends the folder to `framecut-setup.exe` (`framecut-pack setup`), checks
+the result (`framecut-pack verify`), and copies `framecut-pack.exe` and the bare setup to
+`dist/test-tools` and `dist/test-tools.zip` for the installer test (not for users). It runs
+unattended, so it runs on a GitHub Windows runner (`scripts/remote.sh --artifact package`) and
+the tests use the downloaded package. The setup's program files are zlib streams appended
+after the executable's image (`payload.rs`); Authenticode signing covers them.
+
+No outside tools: no MSI, WiX or NSIS. The installer is three small Rust programs using
+crates already in the tree (`windows-sys`, `flate2`, `sha2`, `serde_json`, `embed-resource`).
+An MSI would add a toolchain for features Framecut doesn't need (per-machine installs,
+patches, group-policy deployment) while still needing custom code for the launcher's checks.
+
+## Signing (owner)
+
+Unsigned setups work, but SmartScreen warns about them ("Windows protected your PC", More info,
+Run anyway) until the file has a reputation. To sign, get a code-signing certificate
+(an OV or EV certificate from a certificate authority, or Azure Trusted Signing), install the
+Windows SDK's signing tools, and set before packaging:
+
+```text
+FRAMECUT_SIGN_PFX=C:\path\to\certificate.pfx    and FRAMECUT_SIGN_PASSWORD=...
+or FRAMECUT_SIGN_THUMBPRINT=<SHA-1 of a certificate in the user's store>
+FRAMECUT_SIGN_TIMESTAMP=<RFC 3161 server>          (optional; default DigiCert's)
+```
+
+`package.ps1` then signs `Framecut.exe`, `uninstall.exe` and `app\framecut.exe` before writing
+the manifest, and the setup after appending its program files, and verifies each signature.
+Never sign the setup before `framecut-pack setup`: the packer strips any signature from the
+stub and the result needs a fresh one.
+
+## Testing
+
+`scripts/installer-test.ps1` runs the whole cycle against `dist/` and writes PASS/FAIL lines:
+install to a Unicode folder, the registrations, the launcher's check, a missing DLL, a wrong
+DLL, an unloadable app (the loader's error, explained), repair from `uninstall.exe` and from
+the setup, a running Framecut blocking setup, an update that changes, removes and adds files
+while keeping a user's file, downgrade refusal and `--allow-downgrade`, uninstall (user data
+folders unchanged), and the 259/260-character path limit. It removes everything it registered,
+also on failure, and refuses to run if Framecut is installed for the user.
+
+```text
+scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/installer-test.ps1 -Work <scratch> [-Dist <dist>] [-LaunchApp]
+```
+
+`-Dist` defaults to the repository's `dist`; point it at a downloaded package instead
+(`scripts/remote.sh --artifact package`, which holds the setup and the zips: the test unpacks
+them). Nothing is compiled.
+
+`-LaunchApp` also starts the app through the launcher, checks its FFmpeg DLLs load from the
+installation and that no `ffmpeg.exe`/`ffprobe.exe` starts, and closes it.
+
+**Clean machine.** `scripts/sandbox-test.ps1` runs the same test in Windows Sandbox (a clean,
+offline Windows; default install folder; the app launched) and copies the log to
+`target\sandbox\out`. Windows Sandbox must be enabled once by an administrator, then reboot:
+
+```text
+Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
+scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/sandbox-test.ps1
+```
+
+Still manual: the dialogs themselves (install, update, repair, the launcher's messages), an
+unsupported GPU, no audio device, mixed DPI, and a second physical machine.

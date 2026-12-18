@@ -1,0 +1,449 @@
+# End-to-end test of the Windows installer (scripts/package.ps1 output): install to a Unicode
+# folder, launcher checks, the DLL diagnosis (missing, wrong and unloadable DLLs), repair, a
+# running app blocking setup, update, downgrade, uninstall, and the long-path limits. Writes
+# PASS/FAIL lines to -Log and exits 0 when every check passed.
+#
+# Headless on this machine (no window opens; the app is started only where Windows refuses to
+# load it):
+#   powershell -ExecutionPolicy Bypass -File scripts/installer-test.ps1 -Work <scratch folder> -Log <file>
+# -LaunchApp also starts the app through the launcher, checks that its FFmpeg DLLs load from the
+# installation and that no ffmpeg.exe/ffprobe.exe starts, and closes it. That opens a window:
+# run it through scripts/screen.sh. scripts/sandbox-test.ps1 runs it in Windows Sandbox with
+# -LaunchApp -DefaultDir.
+#
+# Like a real installation it writes to HKCU (Add/Remove Programs entry, .framecut file type)
+# and the user's Start menu, and removes all of it again, also when a check fails. It refuses
+# to run when Framecut is already installed for this user.
+param(
+    [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
+    # framecut-pack.exe and the bare framecut-setup.exe, to build a newer setup for the update
+    # (package.ps1 copies them to dist\test-tools; that is the default).
+    [string]$Tools,
+    [Parameter(Mandatory = $true)] [string]$Work,
+    [string]$Log,
+    [switch]$LaunchApp,
+    [switch]$DefaultDir
+)
+$ErrorActionPreference = 'Stop'
+# Setup stores full Windows paths (backslashes); compare like with like.
+$Work = [System.IO.Path]::GetFullPath($Work)
+$Dist = [System.IO.Path]::GetFullPath($Dist)
+
+New-Item -ItemType Directory -Force $Work | Out-Null
+# `-Dist` is package.ps1's dist folder or a downloaded package (scripts/remote.sh --artifact
+# package), which has only the zips and the setup: unpack those.
+$Setup = Join-Path $Dist 'Framecut-Setup-windows-x64.exe'
+$Folder = Join-Path $Dist 'Framecut'
+if (-not (Test-Path $Folder) -and (Test-Path (Join-Path $Dist 'Framecut-windows-x64.zip'))) {
+    $unpacked = Join-Path $Work 'package'
+    if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
+    Expand-Archive (Join-Path $Dist 'Framecut-windows-x64.zip') $unpacked
+    $Folder = Join-Path $unpacked 'Framecut'
+}
+if (-not $Tools) { $Tools = Join-Path $Dist 'test-tools' }
+if (-not (Test-Path $Tools) -and (Test-Path (Join-Path $Dist 'test-tools.zip'))) {
+    $Tools = Join-Path $Work 'test-tools'
+    if (Test-Path $Tools) { Remove-Item -Recurse -Force $Tools }
+    Expand-Archive (Join-Path $Dist 'test-tools.zip') $Tools
+}
+$Pack = Join-Path $Tools 'framecut-pack.exe'
+# The bare setup; the installed layout's uninstall.exe is the same program.
+$Stub = Join-Path $Tools 'framecut-setup.exe'
+if (-not (Test-Path $Stub)) { $Stub = Join-Path $Folder 'uninstall.exe' }
+$ArpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Framecut'
+$ExtKey = 'HKCU:\Software\Classes\.framecut'
+$ProgKey = 'HKCU:\Software\Classes\Framecut.Project'
+$Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Framecut.lnk'
+if (-not $Log) { $Log = Join-Path $Work 'installer-test.log' }
+
+$script:results = New-Object System.Collections.ArrayList
+function Write-Line([string]$text) {
+    Write-Host $text
+    Add-Content -Path $Log -Value $text -Encoding UTF8
+}
+function Test-Step([string]$name, [scriptblock]$body) {
+    try {
+        & $body
+        [void]$script:results.Add($true)
+        Write-Line "PASS  $name"
+    } catch {
+        [void]$script:results.Add($false)
+        Write-Line "FAIL  $name -- $($_.Exception.Message)"
+    }
+}
+function Assert([bool]$condition, [string]$message) { if (-not $condition) { throw $message } }
+
+# Runs a program and returns its exit code. Arguments are quoted here: Start-Process joins them
+# unquoted in Windows PowerShell 5.1.
+function Invoke-Exe([string]$exe, [string[]]$arguments = @(), [int]$timeoutSec = 300) {
+    $quoted = ($arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    $p = if ($quoted) {
+        Start-Process -FilePath $exe -ArgumentList $quoted -PassThru -WorkingDirectory $Work
+    } else {
+        Start-Process -FilePath $exe -PassThru -WorkingDirectory $Work
+    }
+    $null = $p.Handle  # keeps the exit code readable after exit
+    if (-not $p.WaitForExit($timeoutSec * 1000)) { $p.Kill(); throw "$exe didn't finish in ${timeoutSec}s" }
+    return $p.ExitCode
+}
+function Invoke-Setup([string]$exe, [string[]]$more) {
+    return Invoke-Exe $exe (@('--quiet', '--log', (Join-Path $Work 'setup.log')) + $more)
+}
+# The launcher with a report file instead of dialogs. Returns @(exit code, report text).
+function Invoke-Launcher([string]$dir, [switch]$CheckOnly, [string[]]$appArgs = @(), [switch]$CleanPath) {
+    $report = Join-Path $Work 'launcher-report.txt'
+    Remove-Item $report -ErrorAction SilentlyContinue
+    $env:FRAMECUT_LAUNCHER_REPORT = $report
+    if ($CheckOnly) { $env:FRAMECUT_LAUNCHER_CHECK_ONLY = '1' }
+    $savedPath = $env:PATH
+    # Only Windows' folders: a DLL missing from the installation must not be found elsewhere.
+    if ($CleanPath) { $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot" }
+    try {
+        $code = Invoke-Exe (Join-Path $dir 'Framecut.exe') $appArgs 60
+    } finally {
+        $env:PATH = $savedPath
+        Remove-Item Env:FRAMECUT_LAUNCHER_REPORT, Env:FRAMECUT_LAUNCHER_CHECK_ONLY -ErrorAction SilentlyContinue
+    }
+    $text = if (Test-Path $report) { Get-Content $report -Raw -Encoding UTF8 } else { '' }
+    return @($code, $text)
+}
+function Get-Manifest([string]$dir) {
+    $lines = Get-Content (Join-Path $dir 'manifest.txt') -Encoding UTF8
+    $version = ($lines | Where-Object { $_ -like 'version *' } | Select-Object -First 1).Substring(8).Trim()
+    $files = $lines | Where-Object { $_ -match '^[0-9a-f]{64} ' } | ForEach-Object { ($_ -split '\s+', 3)[2] }
+    return @{ Version = $version; Files = @($files) }
+}
+function Get-AppProcesses([string]$dir) {
+    $exe = (Join-Path $dir 'app\framecut.exe')
+    return @(Get-Process -Name framecut -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+}
+function Stop-App([string]$dir) {
+    foreach ($p in Get-AppProcesses $dir) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+}
+# Names, sizes and times of the files under a folder: proves a step left it alone.
+function Get-Snapshot([string]$dir) {
+    if (-not (Test-Path $dir)) { return '' }
+    return (Get-ChildItem $dir -Recurse -File -Force | Sort-Object FullName |
+        ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
+}
+# Shell.Application reads links through IShellLinkW; WScript.Shell turns CJK names into "??".
+function Get-ShortcutTarget([string]$lnk) {
+    $shell = New-Object -ComObject Shell.Application
+    $item = $shell.Namespace((Split-Path -Parent $lnk)).ParseName((Split-Path -Leaf $lnk))
+    return $item.GetLink.Path
+}
+# Removes whatever an installation under $Work (or the default folder) left registered.
+function Clear-Registration([string[]]$dirs) {
+    $mine = { param($text) $text -and ($dirs | Where-Object { $text -like "*$_*" }) }
+    if (Test-Path $ArpKey) {
+        $loc = (Get-ItemProperty $ArpKey).InstallLocation
+        if (& $mine $loc) {
+            $u = Join-Path $loc 'uninstall.exe'
+            if (Test-Path $u) { $null = Invoke-Exe $u @('--uninstall', '--quiet') }
+            if (Test-Path $ArpKey) { Remove-Item $ArpKey -Recurse -Force }
+        }
+    }
+    $cmdKey = "$ProgKey\shell\open\command"
+    if ((Test-Path $cmdKey) -and (& $mine (Get-ItemProperty $cmdKey).'(default)')) {
+        Remove-Item $ProgKey -Recurse -Force
+        if ((Test-Path $ExtKey) -and (Get-ItemProperty $ExtKey).'(default)' -eq 'Framecut.Project') {
+            Remove-Item $ExtKey -Recurse -Force
+        }
+    }
+    if ((Test-Path $Shortcut) -and (& $mine (Get-ShortcutTarget $Shortcut))) { Remove-Item $Shortcut -Force }
+}
+
+New-Item -ItemType Directory -Force $Work | Out-Null
+Set-Content -Path $Log -Value "Framecut installer test $(Get-Date -Format s) on $([Environment]::OSVersion.VersionString), user $env:USERNAME" -Encoding UTF8
+foreach ($f in $Setup, $Folder, $Pack, $Stub) { if (-not (Test-Path $f)) { Write-Line "FAIL  missing $f (run scripts/package.ps1)"; exit 1 } }
+if (Test-Path $ArpKey) {
+    Write-Line "FAIL  Framecut is already installed for this user ($((Get-ItemProperty $ArpKey).InstallLocation)); not touching it"
+    exit 1
+}
+if ((Test-Path $ExtKey) -or (Test-Path $ProgKey)) {
+    Write-Line "FAIL  a .framecut file type is already registered for this user; not touching it"
+    exit 1
+}
+
+$Base = Get-Manifest $Folder
+$Version = $Base.Version
+$Dir = if ($DefaultDir) {
+    Join-Path $env:LOCALAPPDATA 'Programs\Framecut'
+} else {
+    # A name with accented Latin and two CJK characters, spelled with character codes: Windows
+    # PowerShell 5.1 reads this file as ANSI.
+    $unicode = "Pr$([char]0xF8)grams $([char]0xFC)n$([char]0xEF)c$([char]0xF8)d$([char]0xE9) $([char]0x6D4B)$([char]0x8BD5)"
+    Join-Path (Join-Path $Work $unicode) 'Framecut'
+}
+$DataDirs = @((Join-Path $env:APPDATA 'Framecut'), (Join-Path $env:LOCALAPPDATA 'Framecut'))
+Write-Line "Version $Version, installing to $Dir"
+$Aside = Join-Path $Work 'aside'
+New-Item -ItemType Directory -Force $Aside | Out-Null
+
+try {
+    $dataBefore = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
+
+    Test-Step 'install to a Unicode folder' {
+        $more = if ($DefaultDir) { @() } else { @('--dir', $Dir) }
+        $code = Invoke-Setup $Setup $more
+        Assert ($code -eq 0) "setup exit code $code"
+        Assert (Test-Path (Join-Path $Dir 'Framecut.exe')) 'Framecut.exe missing'
+        Assert (Test-Path (Join-Path $Dir 'setup\Framecut-Setup.exe')) 'cached setup missing'
+        Assert (-not (Get-ChildItem $Dir -Force -Filter '.setup-*')) 'work folders left behind'
+        $code = Invoke-Exe (Join-Path $Dir 'uninstall.exe') @('--verify', '--quiet')
+        Assert ($code -eq 0) "verify exit code $code"
+    }
+
+    Test-Step 'Add/Remove Programs entry, file type and Start menu shortcut' {
+        $arp = Get-ItemProperty $ArpKey
+        Assert ($arp.DisplayVersion -eq $Version) "DisplayVersion $($arp.DisplayVersion)"
+        Assert ($arp.InstallLocation -eq $Dir) "InstallLocation $($arp.InstallLocation)"
+        Assert ($arp.UninstallString -eq "`"$Dir\uninstall.exe`" --uninstall") "UninstallString $($arp.UninstallString)"
+        Assert ($arp.EstimatedSize -gt 0) 'EstimatedSize'
+        Assert ((Get-ItemProperty $ExtKey).'(default)' -eq 'Framecut.Project') '.framecut default'
+        $open = (Get-ItemProperty "$ProgKey\shell\open\command").'(default)'
+        Assert ($open -eq "`"$Dir\Framecut.exe`" `"%1`"") "open command $open"
+        Assert (Test-Path $Shortcut) 'no Start menu shortcut'
+        $target = Get-ShortcutTarget $Shortcut
+        Assert ($target -eq "$Dir\Framecut.exe") "shortcut target $target"
+    }
+
+    Test-Step 'launcher finds every file' {
+        $r = Invoke-Launcher $Dir -CheckOnly
+        Assert ($r[0] -eq 0 -and $r[1] -match '^ok') "exit $($r[0]): $($r[1])"
+    }
+
+    if ($LaunchApp) {
+        # Start the launcher without waiting, and catch the app as soon as it exists: Windows
+        # loads its DLLs before any of its code runs, so their paths are known even if it stops.
+        $report = Join-Path $Work 'launcher-report.txt'
+        Remove-Item $report -ErrorAction SilentlyContinue
+        $env:FRAMECUT_LAUNCHER_REPORT = $report
+        $launcher = Start-Process -FilePath (Join-Path $Dir 'Framecut.exe') -ArgumentList '--demo' -PassThru -WorkingDirectory $Work
+        Remove-Item Env:FRAMECUT_LAUNCHER_REPORT
+        $null = $launcher.Handle
+        $app = $null
+        $modules = @()
+        $deadline = (Get-Date).AddSeconds(15)
+        while (-not $app -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+            $app = Get-AppProcesses $Dir | Select-Object -First 1
+        }
+        if ($app) {
+            # The FFmpeg DLLs are mapped once the loader has resolved the imports.
+            $until = (Get-Date).AddSeconds(5)
+            while ($modules.Count -lt 4 -and -not $app.HasExited -and (Get-Date) -lt $until) {
+                try { $modules = @($app.Modules | Where-Object { $_.ModuleName -match '^(av|sw)[a-z]+-\d+\.dll$' }) } catch { }
+                if ($modules.Count -lt 4) { Start-Sleep -Milliseconds 50; $app.Refresh() }
+            }
+        }
+        Test-Step "the app's FFmpeg DLLs load from the installation" {
+            Assert ($null -ne $app) 'no app process'
+            Assert ($modules.Count -ge 4) "saw $($modules.Count) FFmpeg DLLs before the app ended"
+            $outside = @($modules | Where-Object { -not $_.FileName.StartsWith("$Dir\app\", [StringComparison]::OrdinalIgnoreCase) })
+            Assert ($outside.Count -eq 0) "loaded from elsewhere: $($outside.FileName -join ', ')"
+            Write-Line "      FFmpeg: $(($modules | ForEach-Object { $_.ModuleName }) -join ', ')"
+        }
+        Test-Step 'the app runs and opens a window; no ffmpeg.exe or ffprobe.exe' {
+            Assert ($null -ne $app) 'no app process'
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not $app.HasExited -and $app.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+                $app.Refresh()
+            }
+            if (-not $launcher.WaitForExit(15000)) { throw 'the launcher kept running' }
+            $said = if (Test-Path $report) { (Get-Content $report -Raw).Trim() } else { '' }
+            Assert (-not $app.HasExited) "the app ended; the launcher reported: $said"
+            Assert ($app.MainWindowHandle -ne 0) 'the app opened no window'
+            Assert ($said -match '^started') "launcher reported: $said"
+            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object { $_.Name -match '^ff(mpeg|probe)\.exe$' })
+            Assert ($children.Count -eq 0) 'ffmpeg.exe or ffprobe.exe started'
+        }
+        if ($app -and -not $app.HasExited) {
+            $null = $app.CloseMainWindow()
+            if (-not $app.WaitForExit(10000)) { Stop-App $Dir }
+        }
+        $null = $launcher.WaitForExit(15000)
+    }
+
+    $avutil = Join-Path $Dir 'app\avutil-61.dll'
+    Test-Step 'missing DLL: launcher names it and starts nothing' {
+        Move-Item $avutil $Aside
+        try {
+            $r = Invoke-Launcher $Dir
+            Assert ($r[0] -eq 10) "exit $($r[0])"
+            Assert ($r[1] -match '^damaged' -and $r[1] -match 'avutil-61\.dll is missing') $r[1]
+            Assert ((Get-AppProcesses $Dir).Count -eq 0) 'the app started'
+        } finally {
+            Move-Item (Join-Path $Aside 'avutil-61.dll') $avutil -Force
+        }
+    }
+
+    Test-Step 'wrong DLL: launcher reports it differs' {
+        Copy-Item $avutil $Aside -Force
+        Copy-Item (Join-Path $Dir 'app\swscale-10.dll') $avutil -Force
+        try {
+            $r = Invoke-Launcher $Dir
+            Assert ($r[0] -eq 10) "exit $($r[0])"
+            Assert ($r[1] -match 'avutil-61\.dll differs') $r[1]
+        } finally {
+            Copy-Item (Join-Path $Aside 'avutil-61.dll') $avutil -Force
+        }
+    }
+
+    Test-Step 'unloadable app: launcher explains the loader failure' {
+        # The manifest no longer lists the DLL, so the launcher's check passes and Windows'
+        # loader is what fails.
+        $manifest = Join-Path $Dir 'manifest.txt'
+        Copy-Item $manifest $Aside -Force
+        Move-Item $avutil $Aside -Force
+        try {
+            $text = Get-Content $manifest -Encoding UTF8 | Where-Object { $_ -notmatch 'avutil-61\.dll' }
+            [System.IO.File]::WriteAllLines($manifest, [string[]]$text)
+            $r = Invoke-Launcher $Dir -CleanPath
+            Stop-App $Dir
+            Assert ($r[0] -eq 11) "exit $($r[0]): $($r[1])"
+            Assert ($r[1] -match 'loader-failed 0xC0000135') $r[1]
+            Assert ($r[1] -match 'missing avutil-61\.dll \(needed by') $r[1]
+        } finally {
+            Stop-App $Dir
+            Move-Item (Join-Path $Aside 'avutil-61.dll') $avutil -Force
+            Copy-Item (Join-Path $Aside 'manifest.txt') $manifest -Force
+        }
+    }
+
+    Test-Step 'repair restores deleted and damaged files' {
+        Remove-Item (Join-Path $Dir 'app\swscale-10.dll')
+        Add-Content (Join-Path $Dir 'licenses\NOTICE.txt') 'damage'
+        $code = Invoke-Setup (Join-Path $Dir 'uninstall.exe') @('--repair')
+        Assert ($code -eq 0) "repair exit code $code"
+        $code = Invoke-Exe (Join-Path $Dir 'uninstall.exe') @('--verify', '--quiet')
+        Assert ($code -eq 0) "verify after repair: $code"
+        # The downloaded setup repairs too (same version).
+        Remove-Item $avutil
+        $code = Invoke-Setup $Setup @()
+        Assert ($code -eq 0) "setup repair exit code $code"
+        Assert (Test-Path $avutil) 'avutil not restored'
+    }
+
+    Test-Step 'a running Framecut blocks setup until closed' {
+        $lock = [System.IO.File]::Open((Join-Path $Dir 'app\framecut.exe'), 'Open', 'Read', 'None')
+        try {
+            $code = Invoke-Setup $Setup @()
+            Assert ($code -eq 4) "exit code $code"
+        } finally {
+            $lock.Close()
+        }
+    }
+
+    # A newer version: one file changed, one removed, one added.
+    $nextVersion = ($Version -replace '-.*$', '') -split '\.'
+    $nextVersion[-1] = [string]([int]$nextVersion[-1] + 1)
+    $nextVersion = ($nextVersion -join '.') + '-test'
+    $NextFolder = Join-Path $Work 'next\Framecut'
+    $NextSetup = Join-Path $Work 'next\Framecut-Setup-next.exe'
+    $sentinel = Join-Path $Dir 'my notes.txt'
+    Test-Step "update to $nextVersion keeps the user's files" {
+        if (Test-Path $NextFolder) { Remove-Item -Recurse -Force $NextFolder }
+        New-Item -ItemType Directory -Force (Split-Path $NextFolder) | Out-Null
+        Copy-Item -Recurse $Folder $NextFolder
+        Add-Content (Join-Path $NextFolder 'licenses\NOTICE.txt') 'next version'
+        Remove-Item (Join-Path $NextFolder 'licenses\Inter-LICENSE.txt')
+        Set-Content (Join-Path $NextFolder 'licenses\NEW.txt') 'new file' -Encoding UTF8
+        & $Pack manifest $NextFolder --version $nextVersion | Out-Null
+        Assert ($LASTEXITCODE -eq 0) 'pack manifest failed'
+        & $Pack setup --stub $Stub --dir $NextFolder --out $NextSetup --level 1 | Out-Null
+        Assert ($LASTEXITCODE -eq 0) 'pack setup failed'
+        Set-Content $sentinel 'mine' -Encoding UTF8
+        $code = Invoke-Setup $NextSetup @()
+        Assert ($code -eq 0) "update exit code $code"
+        Assert ((Get-ItemProperty $ArpKey).DisplayVersion -eq $nextVersion) 'DisplayVersion not updated'
+        Assert ((Get-Manifest $Dir).Version -eq $nextVersion) 'manifest not updated'
+        Assert ((Get-Content (Join-Path $Dir 'licenses\NOTICE.txt') -Raw) -match 'next version') 'changed file not replaced'
+        Assert (-not (Test-Path (Join-Path $Dir 'licenses\Inter-LICENSE.txt'))) 'removed file still there'
+        Assert (Test-Path (Join-Path $Dir 'licenses\NEW.txt')) 'new file missing'
+        Assert ((Get-Content $sentinel -Raw) -match 'mine') "the user's file changed"
+        Assert ((Get-Item (Join-Path $Dir 'setup\Framecut-Setup.exe')).Length -eq (Get-Item $NextSetup).Length) 'cached setup not updated'
+        Assert (-not (Get-ChildItem $Dir -Force -Filter '.setup-*')) 'work folders left behind'
+        $r = Invoke-Launcher $Dir -CheckOnly
+        Assert ($r[0] -eq 0) "launcher after update: $($r[1])"
+    }
+
+    Test-Step 'an older setup refuses to downgrade quietly, then does when allowed' {
+        $code = Invoke-Setup $Setup @()
+        Assert ($code -eq 5) "exit code $code"
+        Assert ((Get-ItemProperty $ArpKey).DisplayVersion -eq $nextVersion) 'version changed'
+        $code = Invoke-Setup $Setup @('--allow-downgrade')
+        Assert ($code -eq 0) "downgrade exit code $code"
+        Assert ((Get-Manifest $Dir).Version -eq $Version) 'not downgraded'
+        Assert (Test-Path (Join-Path $Dir 'licenses\Inter-LICENSE.txt')) 'file not restored'
+        Assert (-not (Test-Path (Join-Path $Dir 'licenses\NEW.txt'))) 'newer file left'
+    }
+
+    Test-Step 'uninstall removes only what setup installed' {
+        $dataBeforeUninstall = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
+        $code = Invoke-Setup (Join-Path $Dir 'uninstall.exe') @('--uninstall')
+        Assert ($code -eq 0) "uninstall exit code $code"
+        Assert (-not (Test-Path $ArpKey)) 'Add/Remove Programs entry left'
+        Assert (-not (Test-Path $ProgKey)) 'Framecut.Project left'
+        Assert (-not (Test-Path $ExtKey)) '.framecut left'
+        Assert (-not (Test-Path $Shortcut)) 'shortcut left'
+        $left = @(Get-ChildItem $Dir -Recurse -Force | ForEach-Object { $_.Name })
+        Assert ($left.Count -eq 1 -and $left[0] -eq 'my notes.txt') "left: $($left -join ', ')"
+        $dataAfter = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
+        Assert ($dataAfter -eq $dataBeforeUninstall) 'projects, settings or caches changed'
+        Remove-Item $sentinel
+        $moved = @(Get-ChildItem $env:TEMP -Filter 'Framecut-uninstall-*.tmp' -ErrorAction SilentlyContinue)
+        Write-Line "      uninstaller moved to the temporary folder: $($moved.Count) file(s)"
+    }
+
+    if (-not $LaunchApp) {
+        Test-Step 'setup never touched projects, settings or caches' {
+            $dataAfter = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
+            Assert ($dataAfter -eq $dataBefore) 'the data folders changed'
+        }
+    }
+
+    # Long paths: the longest installed path may have 259 characters (Windows can't start
+    # programs from longer ones); one more and setup refuses before writing anything.
+    $longest = (@($Base.Files) + @('setup\Framecut-Setup.exe') | Measure-Object -Property Length -Maximum).Maximum
+    $longBase = Join-Path $Work 'long'
+    $fill = 259 - $longest - 1 - $longBase.Length - 1
+    if ($fill -lt 1) {
+        Write-Line "SKIP  long paths: the work folder's path is already too long"
+    } else {
+        $okDir = Join-Path $longBase ('L' * $fill)
+        $badDir = Join-Path $longBase ('L' * ($fill + 1))
+        Test-Step "a folder whose longest file path is 260 characters is refused" {
+            $code = Invoke-Setup $Setup @('--dir', $badDir)
+            Assert ($code -eq 8) "exit code $code"
+            Assert (-not (Test-Path $badDir)) 'the folder was created'
+            Assert (-not (Test-Path $ArpKey)) 'registered anyway'
+        }
+        Test-Step "a folder whose longest file path is 259 characters works" {
+            $code = Invoke-Setup $Setup @('--dir', $okDir)
+            Assert ($code -eq 0) "exit code $code"
+            $r = Invoke-Launcher $okDir -CheckOnly
+            Assert ($r[0] -eq 0) "launcher: $($r[1])"
+            $code = Invoke-Exe (Join-Path $okDir 'uninstall.exe') @('--verify', '--quiet')
+            Assert ($code -eq 0) "verify exit code $code"
+            $code = Invoke-Setup (Join-Path $okDir 'uninstall.exe') @('--uninstall')
+            Assert ($code -eq 0) "uninstall exit code $code"
+            Assert (-not (Test-Path $okDir)) 'folder left'
+        }
+    }
+} finally {
+    Stop-App $Dir
+    Clear-Registration @($Work, $Dir)
+    $leftovers = @($Dir, $Aside) + @('long', 'next', 'package', 'test-tools' | ForEach-Object { Join-Path $Work $_ })
+    if (-not $DefaultDir) { $leftovers += Split-Path -Parent $Dir }
+    foreach ($d in $leftovers) {
+        if (Test-Path $d) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
+    }
+}
+
+$failed = @($script:results | Where-Object { -not $_ }).Count
+$total = $script:results.Count
+if ($failed -eq 0) { Write-Line "RESULT: PASS ($total checks)"; exit 0 }
+Write-Line "RESULT: FAIL ($failed of $total checks failed)"
+exit 1

@@ -47,6 +47,7 @@ This PC builds nothing (see [Checking a change](#checking-a-change)): it needs G
 | `fc-export-cli` | `framecut-export`: headless export of scripted test timelines with speed, CPU and validation reports | most crates |
 | `fc-bench` | `framecut-bench`: scripted playback runs (optionally editing while playing) with traces, CPU and battery energy, regression check | most crates |
 | `fc-app` | `framecut`: the GPUI desktop app | most crates |
+| `fc-installer` | Windows distribution: the per-user setup and `uninstall.exe` (install, update, repair, uninstall; HKCU registration, Start menu, `.framecut`), the launcher `Framecut.exe` that checks `app\` against `manifest.txt` and explains loader failures, and `framecut-pack` (manifest, single-file setup, Rust crate notices). See [docs/installer.md](docs/installer.md) | — (Windows only) |
 
 The shader is written once in WGSL and translated by naga at build time (HLSL today; `build.rs` also checks MSL and SPIR-V so ports stay possible). A port to macOS or Linux adds an adapter like `fc-gpu-d3d11` (Metal or Vulkan import and presentation) and a power reader in `fc-platform`; nothing else changes.
 
@@ -91,4 +92,4 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
-On GitHub, not here: `scripts/remote.sh --artifact package -- <your paths>` runs it and downloads the result. Builds `framecut.exe` with a static C runtime (in `target/package`), copies only the FFmpeg DLLs it imports (found by reading the PE import tables), adds FFmpeg's license, and writes `dist/Framecut/` and `dist/Framecut-windows-x64.zip`. The release checks in [PLAN.md](PLAN.md#release-checks) run against that folder on a clean machine.
+On GitHub, not here: `scripts/remote.sh --artifact package -- <your paths>` runs it and downloads the result. Builds `framecut.exe` and `fc-installer` with a static C runtime (in `target/package`), lays out the installation in `dist/Framecut/` (launcher, `app\` with only the FFmpeg DLLs the app imports, licenses and notices, `manifest.txt`), and writes `dist/Framecut-windows-x64.zip` and the per-user installer `dist/Framecut-Setup-windows-x64.exe`; signing is optional ([docs/installer.md](docs/installer.md#signing-owner)). `scripts/installer-test.ps1` tests install, the launcher's DLL diagnosis, repair, update and uninstall from the downloaded package (through `scripts/screen.sh`), `scripts/sandbox-test.ps1` does it in Windows Sandbox. The release checks in [PLAN.md](PLAN.md#release-checks) run against that folder on a clean machine.

@@ -78,7 +78,7 @@ Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to pla
 
 ## Installation and distribution
 
-The Windows package will include `Framecut.exe` and a small set of FFmpeg DLLs. Other platforms ship the same libraries in their native form. Framecut calls the libraries directly inside its own process. Editing and export work offline without a separate FFmpeg installation or launching `ffmpeg.exe` or `ffprobe.exe`.
+On Windows, `Framecut-Setup-windows-x64.exe` installs Framecut for the current user without administrator rights: Start menu, `.framecut` files, and Add/Remove Programs with repair and uninstall. Updates replace only the program; projects, settings and caches stay. A launcher checks Framecut's files before starting it and explains a missing or wrong DLL instead of Windows' loader error. The same folder also ships as a zip. See [docs/installer.md](docs/installer.md). The package holds `framecut.exe` and the few FFmpeg DLLs it imports; other platforms will ship the same libraries in their native form. Framecut calls the libraries directly inside its own process. Editing and export work offline without a separate FFmpeg installation or launching `ffmpeg.exe` or `ffprobe.exe`.
 
 Framecut is for personal use and friends first, with a possible public release on GitHub. Keep that option open: use an LGPL build of FFmpeg and choose an open-source license before the first public release.
 
