@@ -2,10 +2,10 @@
 //! viewer), the transitions it would remove (to dim them) and the exact refusal (to stop at a
 //! limit), without recording anything.
 //!
-//! Until fc-timeline has `Project::preview`, this applies the edit to a clone of the project.
-//! Tracks are shared copy-on-write, so the clone copies only what the edit changes. Drags ask
-//! through [`PreviewCache`], so the edit runs only when the frame-snapped edit changes, never
-//! on every mouse move.
+//! The model works it out ([`Project::preview`]): it applies the edit to a copy of the one
+//! sequence, with the same checks as a real edit, and records nothing. Drags ask through
+//! [`PreviewCache`], so the edit runs only when the frame-snapped edit changes, never on every
+//! mouse move.
 #![allow(
     dead_code,
     reason = "the trim, roll and transition drags (spec chunks 4, 5, 9) use it; tests do meanwhile"
@@ -19,13 +19,7 @@ pub fn preview(
     seq: usize,
     edit: &Edit,
 ) -> Result<(Sequence, Created), EditError> {
-    let mut copy = project.clone();
-    let created = copy.apply(seq, edit.clone())?;
-    let sequence = copy
-        .sequence(seq)
-        .cloned()
-        .ok_or(EditError::NoSuchSequence(seq))?;
-    Ok((sequence, created))
+    project.preview(seq, edit)
 }
 
 pub type PreviewResult = Result<(Sequence, Created), EditError>;
