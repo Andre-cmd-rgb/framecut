@@ -1368,6 +1368,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fc-installer"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "flate2",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "fc-media"
 version = "0.1.0"
 dependencies = [

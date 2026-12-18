@@ -1,0 +1,48 @@
+Framecut
+========
+
+This folder holds the Framecut program and the third-party components it ships with. Your
+projects, settings, autosaves and caches are not stored here: updating or uninstalling
+Framecut never touches them.
+
+  Framecut.exe     starts Framecut after checking its files
+  app\             the program and the FFmpeg libraries it uses
+  uninstall.exe    removes or repairs Framecut (also in Settings > Apps)
+  setup\           a copy of the setup, so Repair works without a download
+  manifest.txt     every file with its size and SHA-256 checksum
+  licenses\        the licenses below
+
+
+Framecut
+--------
+
+Copyright the Framecut authors. Framecut's own license has not been chosen yet; until then
+this build is for personal use by the people it was shared with.
+
+
+FFmpeg (app\av*.dll, app\sw*.dll)
+---------------------------------
+
+Framecut uses the FFmpeg libraries (https://ffmpeg.org), which are licensed under the GNU
+Lesser General Public License, version 3 (licenses\FFmpeg-LICENSE.txt). The DLLs are an
+unmodified LGPL build without GPL components; licenses\THIRD-PARTY.md names the exact FFmpeg
+version, where its source code and build scripts are, and the checksum of the download.
+
+Framecut links these libraries dynamically and uses them only through their public
+interface. You may replace them with your own build of the same FFmpeg version: the launcher
+then reports that the files differ from the installed ones and offers "Start anyway", and
+app\framecut.exe can also be started directly.
+
+
+Fonts (built into the program)
+------------------------------
+
+Inter, Noto Sans Arabic and Noto Sans Tifinagh, under the SIL Open Font License 1.1:
+licenses\Inter-LICENSE.txt and licenses\Noto*-LICENSE.txt.
+
+
+Rust crates (built into the program)
+------------------------------------
+
+licenses\RUST-CRATES.txt lists every open-source Rust crate compiled into Framecut's
+executables, with its license and the license and notice files it ships.

@@ -1,0 +1,57 @@
+[package]
+name = "fc-installer"
+description = "Windows distribution: the per-user setup (install, update, repair, uninstall), the launcher that checks Framecut's files before starting it, and the packer that builds both."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# Shipped as `Framecut-Setup-windows-x64.exe` (with the program files appended) and as
+# `uninstall.exe` in the installation (without them).
+[[bin]]
+name = "framecut-setup"
+path = "src/bin/setup.rs"
+
+# Shipped as `Framecut.exe`: the Start menu shortcut and `.framecut` files start it.
+[[bin]]
+name = "framecut-launcher"
+path = "src/bin/launcher.rs"
+
+# Packaging tool, run by scripts/package.ps1. Not shipped.
+[[bin]]
+name = "framecut-pack"
+path = "src/bin/pack.rs"
+
+[dependencies]
+thiserror.workspace = true
+# Already in the tree (png, gpui). The setup's program files are zlib streams; SHA-256
+# identifies every installed file in manifest.txt.
+flate2 = "=1.1.11"
+sha2 = "=0.11.3"
+# framecut-pack reads `cargo metadata` to write the Rust crate license notices.
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# Icon, version information and the application manifest (no elevation, common controls 6,
+# long paths). Same version fc-app uses.
+embed-resource = "=3.0.12"
+
+[lints]
+workspace = true
