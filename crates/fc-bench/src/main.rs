@@ -229,8 +229,18 @@ pub struct RunReport {
     pub checks: Option<check::FrameChecks>,
 }
 
+/// The repository: `FRAMECUT_REPO` if set; else the source tree this was built from, when it
+/// exists here; else the current directory. Benches built on GitHub
+/// (`scripts/remote.sh --artifact release`) run from this checkout's root.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    if let Some(dir) = std::env::var_os("FRAMECUT_REPO") {
+        return PathBuf::from(dir);
+    }
+    let built = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if built.join("Cargo.toml").is_file() {
+        return built;
+    }
+    std::env::current_dir().unwrap_or(built)
 }
 
 /// Why `now` measures different work from `prev`, if it does.

@@ -18,7 +18,11 @@ const CLIPS: &[&str] = &[
 
 /// `media/iphone`, if the clips the tests use are there.
 pub fn footage() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../media/iphone");
+    // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
+    // get this checkout, while env! holds the build machine's path.
+    let crate_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let dir = Path::new(&crate_dir).join("../../media/iphone");
     for name in CLIPS {
         for p in [dir.join(name), dir.join("Proxy").join(name)] {
             if !p.exists() {
