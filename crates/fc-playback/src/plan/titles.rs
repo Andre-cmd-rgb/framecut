@@ -1,0 +1,340 @@
+//! Title preparation: rasterized at the target size on a worker, bound by immutable snapshot.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+use fc_render::PixelRect;
+use fc_titles::{PixelFormat, Pixels, TitleCache, TitleImage, TitleSpec};
+
+use super::{Program, ProgramId, TitleId, crop_of};
+
+/// Identity of a rasterized title: how it looks, at which size, with which fonts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TitleKey {
+    pub appearance: Arc<str>,
+    pub width: u32,
+    pub height: u32,
+    /// Bumped if the fonts could change while running (they are bundled today).
+    pub font: u32,
+}
+
+/// A rasterized title as a plan reads it: its crop on the canvas and its premultiplied
+/// Rec.709 RGBA16 pixels, row by row over the crop. Transparent outside the crop.
+#[derive(Debug, Clone, Copy)]
+pub struct TitleView<'a> {
+    pub crop: PixelRect,
+    pub pixels: &'a [u16],
+    /// The image itself: the same `Arc` while the title and size stay the same, so a backend
+    /// uploads it once.
+    pub image: &'a Arc<TitleImage>,
+}
+
+/// The titles of one program at one size, as far as they are rasterized: an immutable
+/// snapshot a frame plan reads without locks. Titles not ready yet, and titles that draw
+/// nothing, have no view.
+#[derive(Debug, Clone, Default)]
+pub struct TitleBindings {
+    program: ProgramId,
+    width: u32,
+    height: u32,
+    /// [`TitlePrep::generation`] when made.
+    generation: u64,
+    images: Vec<Option<Arc<TitleImage>>>,
+}
+
+impl TitleBindings {
+    /// No titles (a program without any, or before any is ready).
+    pub fn empty() -> TitleBindings {
+        TitleBindings::default()
+    }
+
+    pub fn program(&self) -> ProgramId {
+        self.program
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn get(&self, id: TitleId) -> Option<TitleView<'_>> {
+        let image = self.images.get(id.0 as usize)?.as_ref()?;
+        if image.is_empty() {
+            return None;
+        }
+        let Pixels::Rgba16(pixels) = &image.pixels else {
+            return None;
+        };
+        Some(TitleView {
+            crop: crop_of(image),
+            pixels,
+            image,
+        })
+    }
+
+    /// Whether every title of the program has its image (empty ones count).
+    pub fn is_complete(&self) -> bool {
+        self.images.iter().all(Option::is_some)
+    }
+}
+
+#[derive(Debug)]
+struct Job {
+    key: TitleKey,
+    spec: Arc<TitleSpec>,
+}
+
+#[derive(Debug)]
+struct Resident {
+    image: Arc<TitleImage>,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    queue: VecDeque<Job>,
+    queued: HashSet<TitleKey>,
+    resident: HashMap<TitleKey, Resident>,
+    /// Keys the newest bindings use: never evicted.
+    pinned: HashSet<TitleKey>,
+    bytes: usize,
+    clock: u64,
+    generation: u64,
+    shutdown: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    work: Condvar,
+    ready: Condvar,
+    cache: Arc<TitleCache>,
+    budget: usize,
+    on_ready: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Rasterizes titles at the target size on its own thread (`framecut-titles`), so title
+/// layout, shaping, key serialization and cache locks stay off the decode and present
+/// threads. Requests are deduplicated and bounded; finished images stay resident, the ones
+/// the newest bindings use pinned, the rest evicted least recently used beyond the byte
+/// budget. Dropping it stops and joins the worker.
+pub struct TitlePrep {
+    shared: Arc<Shared>,
+    font: u32,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for TitlePrep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.shared.lock();
+        f.debug_struct("TitlePrep")
+            .field("resident", &st.resident.len())
+            .field("queued", &st.queue.len())
+            .field("bytes", &st.bytes)
+            .finish()
+    }
+}
+
+/// Requests waiting at most; more are dropped and asked for again as they come closer.
+const MAX_QUEUED: usize = 32;
+
+impl TitlePrep {
+    /// A worker rasterizing through `cache` (shared with the app), keeping up to
+    /// `budget_bytes` of unpinned images resident. `on_ready` is called on the worker after
+    /// each image is ready, without locks held: wake whoever binds.
+    pub fn new(
+        cache: Arc<TitleCache>,
+        budget_bytes: usize,
+        on_ready: impl Fn() + Send + Sync + 'static,
+    ) -> TitlePrep {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            work: Condvar::new(),
+            ready: Condvar::new(),
+            cache,
+            budget: budget_bytes,
+            on_ready: Box::new(on_ready),
+        });
+        let worker = {
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("framecut-titles".into())
+                .spawn(move || work(&shared))
+                .expect("spawn the title worker")
+        };
+        TitlePrep {
+            shared,
+            font: 0,
+            worker: Some(worker),
+        }
+    }
+
+    fn key(&self, program: &Program, title: TitleId, width: u32, height: u32) -> Option<TitleKey> {
+        let asset = program.title(title)?;
+        Some(TitleKey {
+            appearance: Arc::clone(&asset.appearance),
+            width,
+            height,
+            font: self.font,
+        })
+    }
+
+    /// Asks for `title` of `program` at `width` × `height`. Returns whether it is ready
+    /// already. Requests for a title queued or ready are ignored.
+    pub fn request(&self, program: &Program, title: TitleId, width: u32, height: u32) -> bool {
+        let (Some(key), Some(asset)) = (self.key(program, title, width, height), program.title(title))
+        else {
+            return false;
+        };
+        let mut st = self.shared.lock();
+        if st.resident.contains_key(&key) {
+            return true;
+        }
+        if st.queued.contains(&key) || st.queue.len() >= MAX_QUEUED {
+            return false;
+        }
+        st.queued.insert(key.clone());
+        st.queue.push_back(Job {
+            key,
+            spec: Arc::clone(&asset.spec),
+        });
+        drop(st);
+        self.shared.work.notify_one();
+        false
+    }
+
+    /// Asks for every title of `program` at the size: for a paused frame or a new target.
+    pub fn request_all(&self, program: &Program, width: u32, height: u32) {
+        for i in 0..program.titles().len() {
+            self.request(program, TitleId(i as u32), width, height);
+        }
+    }
+
+    /// The program's titles at the size, as far as they are ready, and pins them. Make new
+    /// bindings when the program, the size or [`TitlePrep::generation`] changes.
+    pub fn bindings(&self, program: &Program, width: u32, height: u32) -> TitleBindings {
+        let keys: Vec<Option<TitleKey>> = (0..program.titles().len())
+            .map(|i| self.key(program, TitleId(i as u32), width, height))
+            .collect();
+        let mut st = self.shared.lock();
+        st.clock += 1;
+        let now = st.clock;
+        st.pinned = keys.iter().flatten().cloned().collect();
+        let images = keys
+            .iter()
+            .map(|k| {
+                let r = st.resident.get_mut(k.as_ref()?)?;
+                r.last_used = now;
+                Some(Arc::clone(&r.image))
+            })
+            .collect();
+        TitleBindings {
+            program: program.id(),
+            width,
+            height,
+            generation: st.generation,
+            images,
+        }
+    }
+
+    /// Counts images made ready: bindings older than this may lack some.
+    pub fn generation(&self) -> u64 {
+        self.shared.lock().generation
+    }
+
+    /// Bytes of resident images.
+    pub fn resident_bytes(&self) -> usize {
+        self.shared.lock().bytes
+    }
+
+    /// Waits until nothing is queued or being rasterized, for tests and export preflight.
+    pub fn wait_idle(&self) {
+        let mut st = self.shared.lock();
+        while !st.queued.is_empty() && !st.shutdown {
+            st = self
+                .shared
+                .ready
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for TitlePrep {
+    fn drop(&mut self) {
+        self.shared.lock().shutdown = true;
+        self.shared.work.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn work(shared: &Shared) {
+    loop {
+        let job = {
+            let mut st = shared.lock();
+            loop {
+                if st.shutdown {
+                    st.queued.clear();
+                    shared.ready.notify_all();
+                    return;
+                }
+                if let Some(job) = st.queue.pop_front() {
+                    break job;
+                }
+                st = shared.work.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // Layout, shaping and rasterization, outside the lock.
+        let image = shared
+            .cache
+            .get(&job.spec, job.key.width, job.key.height, PixelFormat::Rgba16);
+        {
+            let mut st = shared.lock();
+            st.queued.remove(&job.key);
+            st.clock += 1;
+            let now = st.clock;
+            st.bytes += image.byte_len();
+            if let Some(old) = st.resident.insert(
+                job.key,
+                Resident {
+                    image,
+                    last_used: now,
+                },
+            ) {
+                st.bytes -= old.image.byte_len();
+            }
+            evict(&mut st, shared.budget);
+            st.generation += 1;
+        }
+        shared.ready.notify_all();
+        (shared.on_ready)();
+    }
+}
+
+/// Drops unpinned images, least recently used first, until within `budget`. Bindings that
+/// still hold one keep its pixels alive.
+fn evict(st: &mut State, budget: usize) {
+    while st.bytes > budget {
+        let oldest = st
+            .resident
+            .iter()
+            .filter(|(k, _)| !st.pinned.contains(*k))
+            .min_by_key(|(_, r)| r.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else { break };
+        if let Some(r) = st.resident.remove(&key) {
+            st.bytes -= r.image.byte_len();
+        }
+    }
+}

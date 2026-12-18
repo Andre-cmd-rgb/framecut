@@ -1409,6 +1409,7 @@ dependencies = [
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
  "serde",
  "serde_json",
 ]

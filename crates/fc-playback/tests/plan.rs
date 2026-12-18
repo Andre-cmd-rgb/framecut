@@ -1,0 +1,1348 @@
+//! Frame plans (`fc_playback::plan`): the plan equals the timeline at every frame, covered
+//! layers are skipped, runs decode with their own cursors, handles are prepared ahead, stale
+//! opener replies are rejected, the ledger stays within its ceilings, and warm planning,
+//! scheduling, binding and decoding allocate nothing (counted by a global allocator).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use fc_color::{BitDepth, ProfileRegistry};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
+use fc_media::{
+    AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
+    DecodePreferences, FrameData, MediaError, MediaProvider, PixelLayout, ProviderRegistry, Rect,
+    SourceDescription, VideoFrame, VideoSession, VideoSessionInfo,
+};
+use fc_playback::plan::{
+    Accepted, CursorPool, Evaluator, Horizon, Input, LookTable, Mix, PictureState, Prewarm,
+    Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleNeed, TitlePrep, bind,
+    decode_slot, open_run, wanted_frames,
+};
+use fc_playback::plan::Resolve;
+use fc_playback::grade::LutCache;
+use fc_playback::{ResolvedSource, SourceResolver};
+use fc_power::{CompositionLimits, PreviewCeiling};
+use fc_render::{ColorSetup, Finish};
+use fc_timeline::{
+    Alignment, ClipLayer, ClipSource, Edit, Generator, LayerContent, NewClip, Opacity, Placement,
+    Project, Sequence, TrackFlags, TrackKind, TransitionKind, TransitionSpec,
+};
+use fc_titles::{Template, TitleCache, TitleSpec};
+
+// ----------------------------------------------------------------------------------------
+// Allocation counting
+// ----------------------------------------------------------------------------------------
+
+/// Counts allocations per thread, so tests running side by side don't see each other's.
+struct Counting;
+
+thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn bump() {
+    let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+}
+
+// SAFETY: forwards every call to the system allocator unchanged; counting touches only a
+// const-initialized thread local without a destructor, which never allocates.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        bump();
+        // SAFETY: the caller's contract is passed on.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        bump();
+        // SAFETY: the caller's contract is passed on.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        bump();
+        // SAFETY: the caller's contract is passed on.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract is passed on.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// Allocations `f` made on this thread, and its result.
+fn counted<T>(f: impl FnOnce() -> T) -> (u64, T) {
+    let before = ALLOCS.with(Cell::get);
+    let out = f();
+    (ALLOCS.with(Cell::get) - before, out)
+}
+
+// ----------------------------------------------------------------------------------------
+// Fake files
+// ----------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Planes;
+
+impl CpuPlanes for Planes {
+    fn plane_count(&self) -> usize {
+        0
+    }
+    fn plane(&self, _: usize) -> &[u8] {
+        &[]
+    }
+    fn stride(&self, _: usize) -> usize {
+        0
+    }
+}
+
+/// A fake file: prebuilt frames, each with its own buffer, so decoding one allocates nothing.
+/// A frame's width is the file's number and `visible.x` its frame number.
+#[derive(Debug)]
+struct FakeFile {
+    frames: Vec<VideoFrame>,
+    /// Frame that fails to decode.
+    fail_at: Option<usize>,
+    opens: AtomicUsize,
+    seeks: AtomicUsize,
+}
+
+fn frame(file: u32, n: usize, pts: Time, duration: Option<Time>) -> VideoFrame {
+    VideoFrame {
+        stream: 0,
+        pts,
+        duration,
+        width: file,
+        height: 1,
+        visible: Rect {
+            x: n as u32,
+            y: 0,
+            width: file,
+            height: 1,
+        },
+        layout: PixelLayout {
+            // Empty: cloning a frame then allocates nothing, like a provider that interns it.
+            format: String::new(),
+            bit_depth: 8,
+            chroma: ChromaSubsampling::Cs420,
+            planar: true,
+            alpha: false,
+        },
+        color: ColorTags::UNKNOWN,
+        data: FrameData::Cpu(Arc::new(Planes)),
+    }
+}
+
+impl FakeFile {
+    /// `count` frames at `rate` from media time `origin`.
+    fn regular(file: u32, rate: FrameRate, count: usize, origin: Time) -> FakeFile {
+        let frames = (0..count)
+            .map(|n| {
+                frame(
+                    file,
+                    n,
+                    origin + rate.time_of_frame(n as i64),
+                    Some(rate.frame_duration()),
+                )
+            })
+            .collect();
+        FakeFile::with_frames(frames)
+    }
+
+    /// Frames at the given presentation times.
+    fn variable(file: u32, pts: &[Time]) -> FakeFile {
+        let frames = pts
+            .iter()
+            .enumerate()
+            .map(|(n, &t)| frame(file, n, t, None))
+            .collect();
+        FakeFile::with_frames(frames)
+    }
+
+    fn with_frames(frames: Vec<VideoFrame>) -> FakeFile {
+        FakeFile {
+            frames,
+            fail_at: None,
+            opens: AtomicUsize::new(0),
+            seeks: AtomicUsize::new(0),
+        }
+    }
+
+    fn seeks(&self) -> usize {
+        self.seeks.load(Ordering::SeqCst)
+    }
+
+    fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Library {
+    files: HashMap<PathBuf, Arc<FakeFile>>,
+    /// Decoder sessions open now.
+    sessions: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct Session {
+    info: VideoSessionInfo,
+    file: Arc<FakeFile>,
+    lib: Arc<Library>,
+    next: usize,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.lib.sessions.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl VideoSession for Session {
+    fn info(&self) -> &VideoSessionInfo {
+        &self.info
+    }
+    fn seek(&mut self, time: Time) -> Result<(), MediaError> {
+        self.file.seeks.fetch_add(1, Ordering::SeqCst);
+        self.next = self
+            .file
+            .frames
+            .partition_point(|f| f.pts <= time)
+            .saturating_sub(1);
+        Ok(())
+    }
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+        let Some(f) = self.file.frames.get(self.next) else {
+            return Ok(None);
+        };
+        if self.file.fail_at == Some(self.next) {
+            return Err(MediaError::Unsupported("corrupt frame".into()));
+        }
+        self.next += 1;
+        Ok(Some(f.clone()))
+    }
+    fn switch_source(&mut self, path: &Path, _: u32) -> Result<bool, MediaError> {
+        match self.lib.files.get(path) {
+            Some(file) => {
+                self.file = Arc::clone(file);
+                self.next = 0;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Files(Arc<Library>);
+
+impl MediaProvider for Files {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn version(&self) -> String {
+        "1".into()
+    }
+    fn probe(&self, _: &Path) -> Result<SourceDescription, MediaError> {
+        Err(MediaError::Unsupported("no probing".into()))
+    }
+    fn open_video(
+        &self,
+        path: &Path,
+        _: u32,
+        _: &DecodePreferences,
+    ) -> Result<Box<dyn VideoSession>, MediaError> {
+        let file = self
+            .0
+            .files
+            .get(path)
+            .ok_or_else(|| MediaError::Unsupported(format!("{} is missing", path.display())))?;
+        file.opens.fetch_add(1, Ordering::SeqCst);
+        self.0.sessions.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Session {
+            info: VideoSessionInfo {
+                provider: "fake",
+                decoder: "fake".into(),
+                path: DecodePath::Software { threads: 1 },
+                fallback_reason: None,
+            },
+            file: Arc::clone(file),
+            lib: Arc::clone(&self.0),
+            next: 0,
+        }))
+    }
+    fn open_audio(
+        &self,
+        _: &Path,
+        _: u32,
+        _: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        Err(MediaError::Unsupported("no audio".into()))
+    }
+}
+
+fn color() -> ColorSetup {
+    let profiles = ProfileRegistry::with_builtins();
+    let profile = &profiles.profiles().next().expect("a built-in profile").profile;
+    ColorSetup::from_profile(profile, None, None, BitDepth::EIGHT)
+}
+
+/// Resolves media to fake files by name, with each file's time origin.
+#[derive(Debug, Default)]
+struct Names(Vec<(MediaId, PathBuf, Time)>);
+
+impl SourceResolver for Names {
+    fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+        let (_, path, start) = self.0.iter().find(|(m, _, _)| *m == media)?;
+        Some(ResolvedSource {
+            path: path.clone(),
+            stream: 0,
+            rotation: 0,
+            color: color(),
+            start: *start,
+            audio_stream: None,
+            pixel_aspect: (1, 1),
+            is_proxy: false,
+        })
+    }
+    fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+        self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// Timelines
+// ----------------------------------------------------------------------------------------
+
+/// A project with one sequence at `rate` and `tracks` video tracks (V1 first).
+struct Tl {
+    p: Project,
+    rate: FrameRate,
+    v: Vec<TrackId>,
+    names: Names,
+    lib: Library,
+}
+
+impl Tl {
+    fn new(rate: FrameRate, tracks: usize) -> Tl {
+        let mut p = Project::new();
+        assert_eq!(p.add_sequence("t", rate), 0);
+        let v = (0..tracks)
+            .map(|_| {
+                p.apply(
+                    0,
+                    Edit::AddTrack {
+                        kind: TrackKind::Video,
+                        index: None,
+                    },
+                )
+                .unwrap()
+                .track
+                .unwrap()
+            })
+            .collect();
+        Tl {
+            p,
+            rate,
+            v,
+            names: Names::default(),
+            lib: Library::default(),
+        }
+    }
+
+    fn f(&self, n: i64) -> Time {
+        self.rate.time_of_frame(n)
+    }
+
+    /// A 60 s file at the sequence's rate, starting at media time `origin`.
+    fn file(&mut self, name: &str, origin: Time) -> MediaId {
+        let file = FakeFile::regular(
+            self.names.0.len() as u32 + 1,
+            self.rate,
+            (60 * self.rate.as_f64().ceil() as usize) + 1,
+            origin,
+        );
+        self.add_file(name, origin, file)
+    }
+
+    fn add_file(&mut self, name: &str, origin: Time, file: FakeFile) -> MediaId {
+        let media = self.p.add_media(name);
+        self.p.media_mut(media).unwrap().duration = Some(Time::from_secs_int(60));
+        self.names.0.push((media, PathBuf::from(name), origin));
+        self.lib.files.insert(PathBuf::from(name), Arc::new(file));
+        media
+    }
+
+    fn edit(&mut self, edit: Edit) -> fc_timeline::Created {
+        self.p
+            .apply(0, edit.clone())
+            .unwrap_or_else(|e| panic!("{edit:?}: {e}"))
+    }
+
+    /// Appends `frames` frames of `media` from source frame `from` on track `t`.
+    fn append(&mut self, t: usize, media: MediaId, from: i64, frames: i64) -> ClipId {
+        let clip = NewClip::new(media, self.f(from), self.f(frames));
+        self.edit(Edit::Append {
+            tracks: vec![self.v[t]],
+            clip,
+        })
+        .clips[0]
+    }
+
+    /// Places `frames` frames of `media` from source frame `from` at frame `at` on track `t`.
+    fn place(&mut self, t: usize, media: MediaId, from: i64, at: i64, frames: i64) -> ClipId {
+        let clip = NewClip::new(media, self.f(from), self.f(frames));
+        self.edit(Edit::Overwrite {
+            tracks: vec![self.v[t]],
+            at: self.f(at),
+            clip,
+        })
+        .clips[0]
+    }
+
+    fn generator(&mut self, t: usize, generator: Generator, at: i64, frames: i64) -> ClipId {
+        let (at, duration) = (self.f(at), self.f(frames));
+        self.edit(Edit::PlaceGenerator {
+            tracks: vec![self.v[t]],
+            placement: Placement::Overwrite(at),
+            generator,
+            duration,
+        })
+        .clips[0]
+    }
+
+    fn transition(&mut self, clip: ClipId, kind: TransitionKind, frames: i64, al: Alignment) {
+        let spec = TransitionSpec::new(kind, self.f(frames)).with_alignment(al);
+        self.edit(Edit::AddTransition {
+            clip,
+            transition: spec,
+            with_linked: false,
+        });
+    }
+
+    fn opacity(&mut self, clip: ClipId, opacity: Opacity) {
+        self.edit(Edit::SetOpacity { clip, opacity });
+    }
+
+    fn seq(&self) -> Arc<Sequence> {
+        Arc::new(self.p.sequence(0).unwrap().clone())
+    }
+
+    fn program(&self) -> Program {
+        Program::compile(self.seq(), None)
+    }
+
+    fn providers(&self) -> (ProviderRegistry, Arc<Library>) {
+        let lib = Arc::new(Library {
+            files: self.lib.files.clone(),
+            sessions: AtomicUsize::new(0),
+        });
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(Files(Arc::clone(&lib))));
+        (providers, lib)
+    }
+
+    fn fake(&self, name: &str) -> Arc<FakeFile> {
+        Arc::clone(&self.lib.files[Path::new(name)])
+    }
+}
+
+fn title(text: &str, fade_in: Time, fade_out: Time) -> Generator {
+    let mut spec = TitleSpec::new(Template::LowerThird, [text, "Guide"]);
+    spec.fade_in = fade_in;
+    spec.fade_out = fade_out;
+    Generator::title(fc_titles::FORMAT_VERSION, spec.to_value())
+}
+
+fn prefs() -> DecodePreferences {
+    DecodePreferences::default()
+}
+
+/// The source frame a picture shows: its frame number in its file.
+fn shown(slot: &Slot, side: &fc_playback::plan::Side) -> Option<(u32, i64)> {
+    let Input::File { picture, .. } = side.input else {
+        return None;
+    };
+    let p = slot.picture(picture)?;
+    let f = p.frame.frame();
+    Some((f.width, i64::from(f.visible.x)))
+}
+
+/// Evaluates, resolves and decodes frame `n`.
+#[allow(clippy::too_many_arguments)]
+fn produce(
+    eval: &mut Evaluator<'_>,
+    sources: &mut Sources,
+    pool: &mut CursorPool,
+    names: &Names,
+    providers: &ProviderRegistry,
+    slot: &mut Slot,
+    n: i64,
+    epoch: u64,
+) {
+    eval.evaluate_into(n, epoch, slot);
+    sources.resolve_slot(slot, names);
+    decode_slot(slot, sources, pool, providers).expect("nothing is opening");
+}
+
+// ----------------------------------------------------------------------------------------
+// Timeline parity
+// ----------------------------------------------------------------------------------------
+
+/// What the timeline says a side is, computed here independently of the evaluator.
+struct RefSide {
+    clip: ClipId,
+    source_time: Time,
+    opacity: f32,
+    weight: f32,
+    drawable: bool,
+    file_or_solid: bool,
+}
+
+fn ref_side(seq: &Sequence, c: &ClipLayer<'_>, weight: f32, time: Time) -> RefSide {
+    let (opacity, drawable, file_or_solid) = match c.source {
+        ClipSource::Media(_) => (c.opacity, true, true),
+        ClipSource::Generator(g) if g.solid_rgb().is_some() => (c.opacity, true, true),
+        ClipSource::Generator(g) if g.is_title() => {
+            let track = seq.track_of(c.clip).unwrap();
+            let clip = seq.clip(c.clip).unwrap();
+            let mut spec = TitleSpec::from_value(g.params.clone()).unwrap();
+            let lead = track.transition_to(c.clip).map(|tr| tr.around_cut().0);
+            let tail = track.transition_from(c.clip).map(|tr| tr.around_cut().1);
+            if lead.is_some() {
+                spec.fade_in = Time::ZERO;
+            }
+            if tail.is_some() {
+                spec.fade_out = Time::ZERO;
+            }
+            let (lead, tail) = (lead.unwrap_or(Time::ZERO), tail.unwrap_or(Time::ZERO));
+            let start = clip.timeline_start - lead;
+            let fade = spec.opacity_at(time - start, clip.duration + lead + tail);
+            (c.opacity * fade, true, false)
+        }
+        ClipSource::Generator(_) => (c.opacity, false, false),
+    };
+    RefSide {
+        clip: c.clip,
+        source_time: c.source_time,
+        opacity,
+        weight,
+        drawable,
+        file_or_solid,
+    }
+}
+
+impl RefSide {
+    fn active(&self) -> bool {
+        self.weight > 0.0 && self.opacity > 0.0 && self.drawable
+    }
+
+    fn covering(&self) -> bool {
+        self.weight <= 0.0 || (self.opacity >= 1.0 && self.file_or_solid)
+    }
+}
+
+fn check_side(n: i64, got: &fc_playback::plan::Side, want: &RefSide) {
+    assert_eq!(got.clip, want.clip, "frame {n}");
+    assert_eq!(got.source_time, want.source_time, "frame {n}");
+    assert_eq!(
+        got.opacity.to_bits(),
+        want.opacity.to_bits(),
+        "frame {n}: opacity {} vs {}",
+        got.opacity,
+        want.opacity
+    );
+    assert_eq!(got.input.is_active(), want.active(), "frame {n} {:?}", got);
+}
+
+/// Checks every frame of `program` against the timeline's own composite query.
+fn check_parity(program: &Program) {
+    let seq = program.sequence();
+    let mut eval = Evaluator::new(program);
+    let mut slot = program.slot();
+    let mut layers_seen = 0;
+    for n in 0..program.frames() {
+        eval.evaluate_into(n, 1, &mut slot);
+        assert_eq!(slot.index, n);
+        assert_eq!(slot.time, program.frame_rate().time_of_frame(n));
+        let comp = seq.composite_at_frame(n);
+        let mut want = Vec::new();
+        for vl in &comp.layers {
+            let (sides, join) = match &vl.content {
+                LayerContent::Clip(c) => (vec![ref_side(seq, c, 1.0, comp.time)], None),
+                LayerContent::Transition(t) => {
+                    let (wa, wb) = t.weights();
+                    (
+                        vec![
+                            ref_side(seq, &t.outgoing, wa, comp.time),
+                            ref_side(seq, &t.incoming, wb, comp.time),
+                        ],
+                        Some(t),
+                    )
+                }
+            };
+            let dip = join.map_or(0.0, |t| match t.kind.dip_color() {
+                Some(_) => {
+                    let (wa, wb) = t.weights();
+                    (1.0 - wa - wb).clamp(0.0, 1.0)
+                }
+                None => 0.0,
+            });
+            if !sides.iter().any(RefSide::active) && dip <= 0.0 {
+                continue;
+            }
+            let covers = vl.opaque || sides.iter().all(RefSide::covering);
+            want.push((vl.track, sides, join.cloned(), covers));
+            if covers {
+                break;
+            }
+        }
+        assert_eq!(slot.layers.len(), want.len(), "frame {n}: {:?}", slot.layers);
+        layers_seen += want.len();
+        for (got, (track, sides, join, covers)) in slot.layers.iter().zip(&want) {
+            assert_eq!(got.track, *track, "frame {n}");
+            assert_eq!(got.opaque, *covers, "frame {n}");
+            check_side(n, &got.a, &sides[0]);
+            match (join, got.mix, &got.b) {
+                (None, Mix::Single, None) => {}
+                (
+                    Some(t),
+                    Mix::Join {
+                        id,
+                        progress,
+                        turn,
+                        weights,
+                        dip_rgb,
+                    },
+                    Some(b),
+                ) => {
+                    check_side(n, b, &sides[1]);
+                    let (wa, wb) = t.weights();
+                    assert_eq!(id, t.transition, "frame {n}");
+                    assert_eq!(progress, t.progress, "frame {n}");
+                    assert_eq!(turn, t.turn, "frame {n}");
+                    assert_eq!(weights[0].to_bits(), wa.to_bits(), "frame {n}");
+                    assert_eq!(weights[1].to_bits(), wb.to_bits(), "frame {n}");
+                    assert_eq!(dip_rgb, t.kind.dip_color(), "frame {n}");
+                }
+                other => panic!("frame {n}: mixes differ: {other:?}"),
+            }
+            // Every active file side points at a request for its media and source time.
+            for side in got.sides() {
+                if let Input::File { media, picture, .. } = side.input {
+                    let r = &slot.requests[usize::from(picture.0)];
+                    assert_eq!((r.media, r.source_time), (media, side.source_time));
+                }
+            }
+        }
+    }
+    assert!(layers_seen > 0);
+}
+
+/// Two tracks of cuts, dissolves and dips at every alignment, titles with fades over a cut
+/// and into a transition, translucent files and solids with fades, a hidden track.
+fn busy(rate: FrameRate) -> Tl {
+    let mut tl = Tl::new(rate, 3);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::from_seconds(Rational::new(1, 2)));
+    let x = tl.append(0, a, 24, 48);
+    let y = tl.append(0, b, 240, 48);
+    tl.transition(x, TransitionKind::CrossDissolve, 12, Alignment::Center);
+    let z = tl.append(0, a, 600, 30);
+    tl.transition(y, TransitionKind::DipToBlack, 7, Alignment::StartAtCut);
+    let w = tl.append(0, b, 48, 40);
+    // Odd and centered: starts half a frame off the grid.
+    tl.transition(z, TransitionKind::CrossDissolve, 5, Alignment::Center);
+    tl.append(0, a, 30, 20);
+    tl.transition(w, TransitionKind::DipToWhite, 3, Alignment::EndAtCut);
+
+    let fade = tl.f(6);
+    let t1 = tl.generator(1, title("Amina", fade, fade), 30, 40);
+    tl.generator(1, title("Haddad", fade, fade), 70, 20);
+    tl.transition(t1, TransitionKind::CrossDissolve, 6, Alignment::Center);
+    let solid = tl.generator(1, Generator::solid_color([0.2, 0.4, 0.6]), 100, 20);
+    let (f4, f8) = (tl.f(4), tl.f(8));
+    tl.opacity(solid, Opacity::new(0.5).with_fades(f4, f4));
+    let m = tl.place(1, b, 1000, 130, 30);
+    tl.opacity(m, Opacity::new(0.75).with_fades(f8, Time::ZERO));
+    tl.generator(1, Generator::new("particles", 1, serde_json::json!({})), 160, 10);
+
+    // A hidden track over everything changes nothing.
+    tl.place(2, a, 0, 0, 200);
+    let v3 = tl.v[2];
+    tl.edit(Edit::SetTrackFlags {
+        track: v3,
+        flags: TrackFlags {
+            muted: true,
+            ..TrackFlags::default()
+        },
+    });
+    tl
+}
+
+#[test]
+fn plans_match_the_timeline_at_every_frame() {
+    for rate in [
+        FrameRate::FPS_24,
+        FrameRate::FPS_60,
+        FrameRate::new(24000, 1001),
+    ] {
+        let program = busy(rate).program();
+        assert!(program.problems().is_empty(), "{:?}", program.problems());
+        check_parity(&program);
+    }
+}
+
+#[test]
+fn titles_keep_showing_in_their_handles() {
+    let tl = busy(FrameRate::FPS_24);
+    let program = tl.program();
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    // T1 ends at 70 with a six-frame dissolve into T2: frames 67..73. In its handle (70..73)
+    // the outgoing title still shows at the strength it had before the dissolve.
+    for n in 67..73 {
+        eval.evaluate_into(n, 1, &mut slot);
+        let titles = &slot.layers[0];
+        let Mix::Join { weights, .. } = titles.mix else {
+            panic!("frame {n}: {:?}", titles.mix)
+        };
+        assert!(weights[0] > 0.0);
+        assert!(
+            (titles.a.opacity - 1.0).abs() < 1e-6,
+            "frame {n}: the out-edge fade gives way to the dissolve, {}",
+            titles.a.opacity
+        );
+        let Some(b) = titles.b else { panic!() };
+        if n > 67 {
+            assert!(b.input.is_active() && b.opacity > 0.99, "frame {n}: {b:?}");
+        }
+    }
+    // Two titles that look the same would share an image; these two don't.
+    assert_eq!(program.titles().len(), 2);
+}
+
+#[test]
+fn joins_weigh_as_the_design_says() {
+    for kind in [TransitionKind::CrossDissolve, TransitionKind::DipToBlack] {
+        let mut tl = Tl::new(FrameRate::FPS_24, 1);
+        let a = tl.file("a.mov", Time::ZERO);
+        let b = tl.file("b.mov", Time::ZERO);
+        let x = tl.append(0, a, 0, 24);
+        tl.append(0, b, 100, 24);
+        tl.transition(x, kind.clone(), 4, Alignment::StartAtCut);
+        let program = tl.program();
+        let mut eval = Evaluator::new(&program);
+        let mut slot = program.slot();
+        let dip = kind.is_dip();
+        let expected: [(i64, [f32; 2]); 3] = if dip {
+            [(0, [1.0, 0.0]), (2, [0.0, 0.0]), (3, [0.0, 0.5])]
+        } else {
+            [(0, [1.0, 0.0]), (2, [0.5, 0.5]), (3, [0.25, 0.75])]
+        };
+        for (offset, weights) in expected {
+            eval.evaluate_into(24 + offset, 1, &mut slot);
+            assert_eq!(slot.layers.len(), 1);
+            let layer = slot.layers[0];
+            let Mix::Join { weights: got, .. } = layer.mix else {
+                panic!("{kind:?} offset {offset}: {:?}", layer.mix)
+            };
+            assert_eq!(got, weights, "{kind:?} offset {offset}");
+            assert!(layer.opaque, "{kind:?} offset {offset}");
+            let b = layer.b.unwrap();
+            assert_eq!(layer.a.input.is_active(), weights[0] > 0.0);
+            assert_eq!(b.input.is_active(), weights[1] > 0.0);
+            // Only the sides with weight are decoded.
+            let active = usize::from(weights[0] > 0.0) + usize::from(weights[1] > 0.0);
+            assert_eq!(slot.requests.len(), active, "{kind:?} offset {offset}");
+        }
+        // Offset 4: the incoming clip alone.
+        eval.evaluate_into(28, 1, &mut slot);
+        assert_eq!(slot.layers[0].mix, Mix::Single);
+        assert_eq!(slot.requests.len(), 1);
+    }
+
+    // A three-frame dip from the cut turns on its second frame, a third of the way.
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let a = tl.file("a.mov", Time::ZERO);
+    let x = tl.append(0, a, 0, 24);
+    let y = tl.append(0, a, 100, 24);
+    tl.transition(x, TransitionKind::DipToBlack, 3, Alignment::StartAtCut);
+    tl.append(0, a, 300, 24);
+    tl.transition(y, TransitionKind::DipToWhite, 1, Alignment::StartAtCut);
+    let program = tl.program();
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    eval.evaluate_into(25, 1, &mut slot);
+    let Mix::Join { turn, weights, .. } = slot.layers[0].mix else {
+        panic!()
+    };
+    assert_eq!(turn, Rational::new(1, 3));
+    assert_eq!(weights, [0.0, 0.0]);
+    // A one-frame dip is its color alone: nothing decoded, nothing below shows.
+    eval.evaluate_into(48, 1, &mut slot);
+    let layer = slot.layers[0];
+    let Mix::Join {
+        weights, dip_rgb, ..
+    } = layer.mix
+    else {
+        panic!("{:?}", layer.mix)
+    };
+    assert_eq!((weights, dip_rgb), ([0.0, 0.0], Some([1.0, 1.0, 1.0])));
+    assert_eq!(layer.mix.dip_weight(), 1.0);
+    assert!(layer.opaque && slot.requests.is_empty());
+}
+
+#[test]
+fn covered_layers_are_skipped() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 3);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    let c = tl.file("c.mov", Time::ZERO);
+    tl.place(0, a, 0, 0, 96);
+    // V2: an opaque clip, then a dissolve into a translucent one, then a fade from nothing.
+    let x = tl.place(1, b, 0, 0, 24);
+    let y = tl.place(1, c, 100, 24, 24);
+    tl.transition(x, TransitionKind::CrossDissolve, 4, Alignment::StartAtCut);
+    tl.opacity(y, Opacity::new(0.5));
+    let z = tl.place(1, b, 500, 60, 24);
+    let f4 = tl.f(4);
+    tl.opacity(z, Opacity::default().with_fades(f4, Time::ZERO));
+    let program = tl.program();
+    let (runs_a, runs_b) = (
+        program.run_of(program.sequence().track(tl.v[0]).unwrap().clips()[0].id),
+        program.run_of(x),
+    );
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    let tracks = |slot: &Slot| slot.layers.iter().map(|l| l.track).collect::<Vec<_>>();
+
+    // An opaque V2 hides V1: V1 is never requested.
+    eval.evaluate_into(10, 1, &mut slot);
+    assert_eq!(tracks(&slot), [tl.v[1]]);
+    assert!(slot.requests.iter().all(|r| Some(r.run) == runs_b));
+
+    // The dissolve's first frame: the translucent incoming clip has no weight yet, so the
+    // layer still covers although the timeline doesn't call it opaque.
+    assert!(!program.sequence().composite_at_frame(24).layers[0].opaque);
+    eval.evaluate_into(24, 1, &mut slot);
+    assert_eq!(tracks(&slot), [tl.v[1]]);
+    assert!(slot.layers[0].opaque);
+    // Once it has weight, V1 shows through.
+    eval.evaluate_into(26, 1, &mut slot);
+    assert_eq!(tracks(&slot), [tl.v[1], tl.v[0]]);
+    assert!(slot.requests.iter().any(|r| Some(r.run) == runs_a));
+
+    // A clip fading in from nothing is skipped on its first frame: nothing of it to decode.
+    eval.evaluate_into(60, 1, &mut slot);
+    assert_eq!(tracks(&slot), [tl.v[0]]);
+    assert_eq!(slot.requests.len(), 1);
+    eval.evaluate_into(61, 1, &mut slot);
+    assert_eq!(tracks(&slot), [tl.v[1], tl.v[0]]);
+    assert_eq!(slot.requests.len(), 2);
+}
+
+// ----------------------------------------------------------------------------------------
+// Cursors
+// ----------------------------------------------------------------------------------------
+
+#[test]
+fn a_same_file_dissolve_decodes_with_two_cursors_without_seeking_again() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let c = tl.file("c.mov", Time::ZERO);
+    // C at 1 s and C at 13 s, three seconds each, with a half-second dissolve between.
+    let x = tl.append(0, c, 24, 72);
+    let y = tl.append(0, c, 312, 72);
+    tl.transition(x, TransitionKind::CrossDissolve, 12, Alignment::Center);
+    let program = tl.program();
+    let (run_x, run_y) = (program.run_of(x).unwrap(), program.run_of(y).unwrap());
+    assert_ne!(run_x, run_y, "two parts of one file are two runs");
+    let (providers, lib) = tl.providers();
+    let file = tl.fake("c.mov");
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 7, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    let mut both = 0;
+    for n in 0..program.frames() {
+        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        assert!(slot.is_sealed() && slot.error.is_none(), "frame {n}: {:?}", slot.error);
+        let layer = slot.layers[0];
+        let out = shown(&slot, &layer.a);
+        let inc = layer.b.and_then(|b| shown(&slot, &b));
+        let expect = |clip_from: i64, clip_start: i64| (1, clip_from + n - clip_start);
+        match layer.mix {
+            Mix::Single if n < 72 => assert_eq!(out, Some(expect(24, 0)), "frame {n}"),
+            Mix::Single => assert_eq!(out, Some(expect(312, 72)), "frame {n}"),
+            Mix::Join { .. } => {
+                if layer.a.input.is_active() {
+                    assert_eq!(out, Some(expect(24, 0)), "frame {n}");
+                }
+                if let Some(inc) = inc {
+                    // Before its in point: the handle.
+                    assert_eq!(inc, expect(312, 72), "frame {n}");
+                    both += 1;
+                }
+            }
+        }
+        assert!(pool.sessions() <= 2);
+    }
+    assert_eq!(both, 11, "frames showing both parts");
+    assert_eq!(file.opens(), 2, "one session per run");
+    assert_eq!(file.seeks(), 2, "each session seeks once, when it opens");
+    assert_eq!(pool.stats().opens, 2);
+    drop(pool);
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pictures_are_the_last_frame_at_or_before_the_wanted_time() {
+    // Variable frame times from a nonzero stream origin.
+    let origin = Time::from_seconds(Rational::new(7, 10));
+    let pts: Vec<Time> = [0, 30, 70, 80, 130, 200, 210, 260, 300, 340, 400, 450, 500]
+        .iter()
+        .map(|&ms| origin + Time::from_seconds(Rational::new(ms, 1000)))
+        .collect();
+    let mut tl = Tl::new(FrameRate::FPS_60, 1);
+    let v = tl.add_file("v.mov", origin, FakeFile::variable(9, &pts));
+    tl.append(0, v, 0, 30);
+    let program = tl.program();
+    let (providers, _lib) = tl.providers();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 18, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    let mut keys = Vec::new();
+    for n in 0..30 {
+        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        let wanted = origin + tl.f(n);
+        let Input::File { wanted_pts, picture, .. } = slot.layers[0].a.input else {
+            panic!()
+        };
+        assert_eq!(wanted_pts, wanted, "the source's start plus the source time");
+        let p = slot.picture(picture).unwrap();
+        let expect = *pts.iter().rev().find(|&&t| t <= wanted).unwrap();
+        assert_eq!(p.actual_pts, expect, "frame {n}");
+        keys.push((p.key, p.frame.clone()));
+    }
+    // A picture shown on several frames is one lease and one key.
+    for pair in keys.windows(2) {
+        let ((k0, l0), (k1, l1)) = (&pair[0], &pair[1]);
+        assert_eq!(k0 == k1, l0.same(l1));
+    }
+    assert!(keys.windows(2).any(|w| w[0].0 == w[1].0));
+}
+
+#[test]
+fn handles_are_prepared_before_a_transition() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    let c = tl.file("c.mov", Time::ZERO);
+    let x = tl.append(0, a, 0, 96);
+    let y = tl.append(0, b, 240, 96);
+    tl.transition(x, TransitionKind::CrossDissolve, 24, Alignment::Center);
+    // A short clip between two cuts, well inside one window.
+    let s = tl.append(0, c, 50, 6);
+    tl.append(0, a, 1000, 48);
+    let program = tl.program();
+    let (run_b, run_s) = (program.run_of(y).unwrap(), program.run_of(s).unwrap());
+    let window = Duration::from_millis(1500);
+    assert_eq!(wanted_frames(window, FrameRate::FPS_24), 36);
+
+    let mut horizon = Horizon::new(&program, window);
+    let mut eval = Evaluator::new(&program);
+    horizon.seed(1, 0);
+    let mut prewarms: Vec<(i64, Prewarm)> = Vec::new();
+    let mut titles: Vec<TitleNeed> = Vec::new();
+    let mut found = Vec::new();
+    for playhead in 0..program.frames() {
+        found.clear();
+        horizon.advance(&mut eval, playhead, &mut found, &mut titles);
+        prewarms.extend(found.iter().map(|p| (playhead, *p)));
+    }
+    assert!(titles.is_empty());
+    // The incoming clip first contributes one frame into the dissolve (84..108), from its
+    // handle half a second before its in point, and is named 36 frames ahead.
+    let (asked, pb) = prewarms.iter().find(|(_, p)| p.run == run_b).unwrap();
+    assert_eq!(pb.frame, 85);
+    assert_eq!(*asked, 85 - 36);
+    assert_eq!(pb.clip, y);
+    assert_eq!(
+        pb.source_time,
+        tl.f(240) - tl.f(12) + tl.f(1),
+        "in the handle, at the first frame with weight"
+    );
+    // The short clip is not missed.
+    assert!(prewarms.iter().any(|(_, p)| p.run == run_s));
+    // Deadline order.
+    assert!(prewarms.windows(2).all(|w| w[0].1.frame <= w[1].1.frame));
+    assert_eq!(horizon.peak(), 2, "the dissolve needs two runs at once");
+
+    // Prepared on the opener's side, the incoming run shows without another seek.
+    let (providers, _lib) = tl.providers();
+    let file_b = tl.fake("b.mov");
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 7, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    assert_eq!(pool.expect(horizon.peak()), Ok(7));
+    for n in 0..program.frames() {
+        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        if n == *asked {
+            let source = sources.resolve(pb.media, &tl.names).unwrap().clone();
+            let job = pool.prepare(pb.run, &source, pb.source_time, pb.frame).unwrap();
+            assert!(pool.is_opening(run_b));
+            let reply = open_run(job, &providers, &|_| false);
+            assert_eq!(pool.accept(reply), Accepted::Ready);
+            assert!(pool.is_ready(run_b));
+            assert_eq!(file_b.seeks(), 1, "positioned once, by the opener");
+        }
+    }
+    assert_eq!(file_b.opens(), 1);
+    assert_eq!(file_b.seeks(), 1, "no seek when the incoming run starts");
+    // Later cuts switch the decoders their runs no longer need instead of opening more.
+    assert_eq!(pool.stats().opens, 1, "a here; b by the opener");
+    assert_eq!(pool.stats().switches, 2, "a's decoder to c, b's to a");
+}
+
+#[test]
+fn stale_opener_replies_are_rejected() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    tl.append(0, a, 0, 48);
+    let y = tl.append(0, b, 100, 48);
+    let program = tl.program();
+    let run_b = program.run_of(y).unwrap();
+    let (providers, lib) = tl.providers();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 7, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let source = sources.resolve(b, &tl.names).unwrap().clone();
+
+    // A seek arrives while the run opens: the reply is stale and doesn't count as prepared.
+    pool.begin(program.id(), 1);
+    let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
+    pool.begin(program.id(), 2);
+    let reply = open_run(job, &providers, &|_| false);
+    assert_eq!(reply.ticket.epoch, 1);
+    assert_eq!(pool.accept(reply), Accepted::Stale);
+    assert!(!pool.is_ready(run_b) && !pool.is_opening(run_b));
+    assert_eq!(pool.stats().stale_replies, 1);
+    // Its session is kept idle and still serves the run, at the new position.
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 70, 2);
+    assert_eq!(shown(&slot, &slot.layers[0].a), Some((2, 122)));
+    assert_eq!(tl.fake("b.mov").opens(), 1);
+
+    // A program switch makes pending opens stale too, and so does a cancelled job.
+    let edited = Program::compile(tl.seq(), Some(&program));
+    assert_ne!(edited.id(), program.id());
+    pool.begin(program.id(), 3);
+    pool.release(run_b);
+    let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
+    pool.begin(edited.id(), 3);
+    assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Stale);
+    let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
+    let cancelled = open_run(job, &providers, &|_| true);
+    pool.begin(edited.id(), 4);
+    assert_eq!(pool.accept(cancelled), Accepted::Stale);
+
+    // A reply for a session the pool closed meanwhile is closed.
+    pool.begin(edited.id(), 5);
+    let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
+    pool.clear();
+    assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Stale);
+    assert_eq!(pool.sessions(), 0);
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0, "every decoder closed");
+
+    // A current reply prepares the run.
+    let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
+    assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Ready);
+    assert!(pool.is_ready(run_b));
+}
+
+#[test]
+fn the_ledger_stays_within_its_ceilings() {
+    let limits = CompositionLimits::UNDER_PRESSURE;
+    let mut tl = Tl::new(FrameRate::FPS_24, 3);
+    let files: Vec<MediaId> = ["a.mov", "b.mov", "c.mov", "d.mov"]
+        .iter()
+        .map(|n| tl.file(n, Time::ZERO))
+        .collect();
+    // Cuts through four files, then three translucent layers at once.
+    for (i, &m) in files.iter().enumerate() {
+        tl.append(0, m, 10 * i as i64, 24);
+    }
+    let x = tl.place(0, files[0], 500, 120, 24);
+    let y = tl.place(1, files[1], 500, 120, 24);
+    let z = tl.place(2, files[2], 500, 120, 24);
+    for clip in [y, z] {
+        tl.opacity(clip, Opacity::new(0.5));
+    }
+    let program = tl.program();
+    let (providers, lib) = tl.providers();
+    let mut pool = CursorPool::new(limits, 7, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    for n in 0..96 {
+        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        assert!(slot.error.is_none(), "frame {n}: {:?}", slot.error);
+        assert!(pool.sessions() <= usize::from(limits.max_sessions), "frame {n}");
+        assert!(pool.held_surfaces() <= u32::from(limits.max_extra_surfaces), "frame {n}");
+        assert!(lib.sessions.load(Ordering::SeqCst) <= usize::from(limits.max_sessions));
+    }
+    assert_eq!(pool.stats().opens, 1, "later files switch the idle decoder");
+    assert_eq!(pool.stats().switches, 3);
+
+    // Two live runs fill the ledger: a speculative open waits.
+    let source = sources.resolve(files[3], &tl.names).unwrap().clone();
+    eval.evaluate_into(130, 1, &mut slot);
+    sources.resolve_slot(&mut slot, &tl.names);
+    assert_eq!(slot.requests.len(), 3);
+    let err = pool.reserve(&slot).unwrap_err();
+    assert_eq!(err, RunError::Overload { live: 3 });
+    // Decoding what fits, the third layer fails as overload and is said so.
+    decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+    let failed = slot
+        .pictures
+        .iter()
+        .filter(|p| matches!(p, PictureState::Failed(_)))
+        .count();
+    assert_eq!(failed, 1);
+    assert!(slot.error.is_some());
+    assert!(pool.sessions() <= usize::from(limits.max_sessions));
+    let run_x = program.run_of(x).unwrap();
+    assert!(pool.prepare(RunId(run_x.0 + 1000), &source, Time::ZERO, 200).is_none());
+    // Starting ceilings fit all three.
+    pool.set_limits(CompositionLimits::STARTING);
+    pool.begin(program.id(), 2);
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 130, 2);
+    assert!(slot.error.is_none(), "{:?}", slot.error);
+    assert!(pool.held_surfaces() <= u32::from(CompositionLimits::STARTING.max_extra_surfaces));
+}
+
+#[test]
+fn a_failing_run_is_retried_once_per_epoch() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let mut bad = FakeFile::regular(5, FrameRate::FPS_24, 100, Time::ZERO);
+    bad.fail_at = Some(10);
+    let m = tl.add_file("bad.mov", Time::ZERO, bad);
+    tl.append(0, m, 0, 48);
+    let program = tl.program();
+    let (providers, _lib) = tl.providers();
+    let file = tl.fake("bad.mov");
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 7, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    for n in 0..9 {
+        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        assert!(slot.error.is_none());
+    }
+    // Frame 9 needs frame 10 decoded next: the session fails, a fresh one fails too.
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 9, 1);
+    let error = slot.error.clone().expect("the run failed");
+    assert!(error.contains("corrupt frame"), "{error}");
+    assert_eq!(file.opens(), 2);
+    for n in 10..20 {
+        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        assert!(matches!(slot.pictures[0], PictureState::Failed(_)));
+    }
+    assert_eq!(file.opens(), 2, "no retry loop");
+    // The next epoch tries again.
+    pool.begin(program.id(), 2);
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 0, 2);
+    assert!(slot.error.is_none());
+    assert_eq!(file.opens(), 3);
+}
+
+// ----------------------------------------------------------------------------------------
+// Titles
+// ----------------------------------------------------------------------------------------
+
+#[test]
+fn titles_rasterize_once_per_size_off_the_caller_thread() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 2);
+    let fade = tl.f(6);
+    let a = tl.file("a.mov", Time::ZERO);
+    tl.append(0, a, 0, 96);
+    tl.generator(1, title("Amina", fade, fade), 0, 24);
+    tl.generator(1, title("Amina", Time::ZERO, Time::ZERO), 24, 24);
+    tl.generator(1, title("Haddad", fade, fade), 48, 24);
+    let mut empty = TitleSpec::new(Template::LowerThird, Vec::<String>::new());
+    empty.fade_in = Time::ZERO;
+    empty.fade_out = Time::ZERO;
+    let empty = Generator::title(fc_titles::FORMAT_VERSION, empty.to_value());
+    tl.generator(1, empty, 72, 24);
+    let program = tl.program();
+    // Fades don't change the picture: the first two share one image.
+    assert_eq!(program.titles().len(), 3);
+
+    let cache = Arc::new(TitleCache::default());
+    let woken = Arc::new(AtomicUsize::new(0));
+    let prep = {
+        let woken = Arc::clone(&woken);
+        TitlePrep::new(Arc::clone(&cache), 64 << 20, move || {
+            woken.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let (w, h) = (192, 108);
+    let mut horizon = Horizon::new(&program, Duration::from_millis(1500));
+    let mut eval = Evaluator::new(&program);
+    horizon.seed(1, 0);
+    let (mut runs, mut needs) = (Vec::new(), Vec::new());
+    for playhead in 0..program.frames() {
+        horizon.advance(&mut eval, playhead, &mut runs, &mut needs);
+    }
+    // Fading in from nothing, the first two show from their second frame.
+    assert_eq!(
+        needs.iter().map(|n| (n.title.0, n.frame)).collect::<Vec<_>>(),
+        [(0, 1), (1, 49), (2, 72)],
+        "each title once, as it comes into view"
+    );
+    for need in &needs {
+        prep.request(&program, need.title, w, h);
+        prep.request(&program, need.title, w, h);
+    }
+    prep.wait_idle();
+    assert_eq!(cache.renders(), 3, "one raster per appearance and size");
+    assert!(prep.generation() >= 3);
+    let bindings = prep.bindings(&program, w, h);
+    assert!(bindings.is_complete());
+    let view = bindings.get(needs[0].title).expect("a title with text draws");
+    assert!(view.crop.width > 0 && view.crop.width <= w);
+    assert_eq!(
+        view.pixels.len(),
+        view.crop.width as usize * view.crop.height as usize * 4
+    );
+    assert!(bindings.get(needs[2].title).is_none(), "an empty title draws nothing");
+    // Asked again at the same size: nothing new to do.
+    assert!(prep.request(&program, needs[0].title, w, h));
+    // A frame plan binds it: the title side's crop, at the title's opacity.
+    let mut slot = program.slot();
+    eval.evaluate_into(12, 1, &mut slot);
+    let looks = LookTable::new(&program, None);
+    let plan = bind(&slot, &looks, &bindings, target(w, h));
+    let mut groups = Vec::new();
+    plan.groups_into(&mut groups);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        groups[1].a.input,
+        fc_render::Input::Title { crop: view.crop },
+        "titles over the picture"
+    );
+    assert_eq!(groups[1].a.opacity, 1.0);
+}
+
+fn target(width: u32, height: u32) -> Target {
+    Target {
+        width,
+        height,
+        finish: Finish::DELIVERY,
+        matte: [0.0; 3],
+        device: 1,
+        surface: 1,
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// Allocations
+// ----------------------------------------------------------------------------------------
+
+#[test]
+fn warm_planning_scheduling_binding_and_decoding_allocate_nothing() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 2);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::from_seconds(Rational::new(1, 4)));
+    let x = tl.append(0, a, 60, 120);
+    let y = tl.append(0, b, 600, 120);
+    tl.transition(x, TransitionKind::CrossDissolve, 30, Alignment::Center);
+    tl.opacity(y, Opacity::default().with_fades(Time::ZERO, tl.f(20)));
+    let fade = tl.f(10);
+    tl.generator(1, title("Amina", fade, fade), 90, 60);
+    let program = tl.program();
+    let (providers, _lib) = tl.providers();
+    let luts = LutCache::default();
+    let prep = TitlePrep::new(Arc::new(TitleCache::default()), 64 << 20, || {});
+    prep.request_all(&program, 128, 72);
+    prep.wait_idle();
+    let titles: TitleBindings = prep.bindings(&program, 128, 72);
+    assert!(titles.is_complete());
+
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 18, prefs());
+    let mut sources = Sources::new(Resolve::Preview(PreviewCeiling::ProxyAtViewerSize));
+    let mut looks = LookTable::new(&program, None);
+    let mut eval = Evaluator::new(&program);
+    let mut horizon = Horizon::new(&program, Duration::from_millis(1500));
+    let mut slots = [program.slot(), program.slot()];
+    let mut groups = Vec::with_capacity(program.video_tracks());
+    let mut prewarms = Vec::with_capacity(16);
+    let mut needs = Vec::with_capacity(16);
+    let tgt = target(128, 72);
+
+    // Counts per stage: evaluate, resolve, decode, looks, bind/groups/compare, horizon.
+    let mut pass = |epoch: u64| -> [u64; 6] {
+        let mut counts = [0u64; 6];
+        pool.begin(program.id(), epoch);
+        horizon.seed(epoch, 0);
+        for n in 0..program.frames() {
+            let (cur, prev) = {
+                let (l, r) = slots.split_at_mut(1);
+                if n % 2 == 0 {
+                    (&mut l[0], &r[0])
+                } else {
+                    (&mut r[0], &l[0])
+                }
+            };
+            counts[0] += counted(|| eval.evaluate_into(n, epoch, cur)).0;
+            counts[1] += counted(|| sources.resolve_slot(cur, &tl.names)).0;
+            let (c, decoded) = counted(|| decode_slot(cur, &sources, &mut pool, &providers));
+            decoded.expect("nothing opening");
+            assert!(cur.error.is_none(), "frame {n}: {:?}", cur.error);
+            counts[2] += c;
+            counts[3] += counted(|| looks.prepare(cur, &program, &sources, &luts)).0;
+            counts[4] += counted(|| {
+                let plan = bind(cur, &looks, &titles, tgt);
+                plan.groups_into(&mut groups);
+                let before = bind(prev, &looks, &titles, tgt);
+                std::hint::black_box(plan.same_composition(&before));
+            })
+            .0;
+            counts[5] += counted(|| {
+                prewarms.clear();
+                needs.clear();
+                horizon.advance(&mut eval, n, &mut prewarms, &mut needs);
+            })
+            .0;
+        }
+        counts
+    };
+    let warm = pass(1);
+    assert!(warm.iter().sum::<u64>() > 0, "the first pass grows the buffers");
+    // A second pass settles how many frame cells are in use at once.
+    pass(2);
+    let steady = pass(3);
+    assert_eq!(
+        steady,
+        [0; 6],
+        "allocations per stage: evaluate, resolve, decode, looks, bind, horizon"
+    );
+    assert_eq!(pool.frames().overflow(), 0);
+    assert_eq!(pool.stats().opens, 2);
+}

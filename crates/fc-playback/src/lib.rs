@@ -21,6 +21,7 @@ mod cursor;
 mod engine;
 pub mod grade;
 mod health;
+pub mod plan;
 pub mod resolve;
 #[cfg(test)]
 mod test_support;
