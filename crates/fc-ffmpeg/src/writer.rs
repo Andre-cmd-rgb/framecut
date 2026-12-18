@@ -621,10 +621,11 @@ impl MediaWriter for FfmpegWriter {
             )));
         }
         v.last_pts = Some(ticks);
+        // Finding a free picture copies one away from the encoder when all are held.
+        let t = Instant::now();
         let i = free_picture(&mut v.pictures, &v.format)?;
         let pixels = &picture.pixels[..row * v.height as usize];
         let threads = v.threads;
-        let t = Instant::now();
         v.gain.get_or_insert_with(|| GainPool::new(threads)).apply(
             pixels,
             &mut v.scratch,

@@ -17,7 +17,8 @@ struct Job {
 }
 
 // SAFETY: a job points into buffers the caller of `GainPool::apply` keeps alive and doesn't
-// touch until every job it sent has reported back; parts never overlap.
+// touch until every job it sent has reported back (`Pending` waits, also while unwinding);
+// parts never overlap.
 unsafe impl Send for Job {}
 
 fn scale(src: &[u16], dst: &mut [u16], gain: u32) {
@@ -33,6 +34,25 @@ struct Done<'a>(&'a Sender<()>);
 impl Drop for Done<'_> {
     fn drop(&mut self) {
         let _ = self.0.send(());
+    }
+}
+
+/// Jobs sent and not yet reported back. Dropping it waits for them, so the buffers they
+/// point into outlive them even if the calling thread unwinds before it waits.
+struct Pending<'a> {
+    done: &'a Receiver<()>,
+    jobs: usize,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        for _ in 0..self.jobs {
+            // Every sent job reports back, even if its worker panicked (see `Done`); `recv`
+            // fails only once every worker has exited.
+            if self.done.recv().is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -106,7 +126,10 @@ impl GainPool {
         let (Some(own_src), Some(own_dst)) = (src_parts.next(), dst_parts.next()) else {
             return;
         };
-        let mut sent = 0;
+        let mut pending = Pending {
+            done: &self.done,
+            jobs: 0,
+        };
         for ((s, d), w) in src_parts.zip(dst_parts).zip(&self.workers) {
             let job = Job {
                 src: s.as_ptr(),
@@ -115,19 +138,14 @@ impl GainPool {
                 gain,
             };
             match w.jobs.as_ref().map(|tx| tx.send(job)) {
-                Some(Ok(())) => sent += 1,
+                Some(Ok(())) => pending.jobs += 1,
                 // A worker that's gone: do its part here.
                 _ => scale(s, d, gain),
             }
         }
         scale(own_src, own_dst, gain);
-        for _ in 0..sent {
-            // Every sent job reports back, even if its worker panicked (see `Done`); `recv`
-            // fails only once every worker has exited.
-            if self.done.recv().is_err() {
-                break;
-            }
-        }
+        // Waits for the workers' parts.
+        drop(pending);
     }
 }
 
@@ -186,5 +204,33 @@ mod tests {
         let mut out = Vec::new();
         pool.apply(&all, &mut out, 1 << 16);
         assert_eq!(out, all);
+    }
+
+    #[test]
+    fn an_unwinding_caller_still_waits_for_its_jobs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                finished.store(true, Ordering::SeqCst);
+                let _done = Done(&tx);
+            })
+        };
+        fn fail(_pending: Pending<'_>) {
+            panic!("the caller fails between sending and waiting");
+        }
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fail(Pending { done: &rx, jobs: 1 })
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "unwinding went on before the job reported back"
+        );
+        worker.join().unwrap();
     }
 }
