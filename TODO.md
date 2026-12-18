@@ -4,19 +4,45 @@ The live tracker. `[x]` done · `[ ]` to do · ⏳ in progress (who is on it) ·
 
 The coordinator keeps this file current as work lands; agents report back instead of editing it. Milestones follow [PLAN.md](PLAN.md); rules are in [AGENTS.md](AGENTS.md). Workflow: implementation agent → one review agent that fixes and commits → done.
 
-_Last updated: 2026-12-17._
+_Last updated: 2026-12-18._
 
 **Where we are:** milestones 0–2 essentially done, milestone 3 about half. Missing for a real film: dissolves, titles and layers on screen and in exports, and their UI. The GPT-6.3 Astra performance review (2026-12-17) is folded in below. Its order: protect export files and find the cut stalls, then GPU P010 export and live grading, then AMF texture input and present pacing.
 
-**Stopped for the night (2026-12-17, ~23:55).** Every agent was told to commit only verified work, leave unverified work uncommitted in the tree (described in its report) and stop. To resume, read the agents' final reports, then:
-1. Start reviews for whatever finished without one: export safety and timing, P010 shader, app UI wave 1 (incl. timeline scrubbing/scrolling), timeline chunk 2, Gemini's fast probe.
-2. Engine half of the scrubbing priority (Gemini 4 Neon), now that the engine review is done.
-3. Compositing wave 1 (fc-render passes after the P010 shader; fc-audio and fc-bench rows), then wave 2.
-4. Uncommitted files left in the tree belong to the agent whose report names them; check `git status` against the reports before committing anything.
-5. App UI: chunk 1 (shared pieces) is committed (`6bc8aac`). The timeline smoothness rewrite (cached panel views, only visible clips, at most one seek per frame with the latest winning, wheel/trackpad/pinch, vertical scroll, `FRAMECUT_UI_STATS=1`), recovery (chunk 12) and transport (chunk 14) are **uncommitted and never compiled**. fc-app in the working tree may not build. A backup is at `refs/wip/claude-ui-wave1` (`e7577a8`). Next: compile and fix it (the source viewer's scrub doesn't send its seek yet), measure before/after on the stress project, commit, review.
-8. Gemini's fast probe is **uncommitted** in `fc-ffmpeg/src/{lib,probe,probe_tests}.rs`. It's 5–15× faster per file and equal on every file tested so far. To fix before committing: the AAC `profile` differs on C057 (`find_stream_info` leaves it `None` there; the fast path decodes one packet and gets "LC"), and the test fixture's rotation sign (`probe_tests.rs` ~172). Then run all 34 equality files, tests, clippy, and the 9- and 600-clip benches.
-7. Engine review: `43b6cf5` (fc-audio swap fixes) and `0ddedf3` (fc-gpu-d3d11 releases closed decoders' views; strict clippy clean, so move it to the strict CI step) are in. Its fc-playback fixes are **uncommitted** pending the bench: the opener closes idle decoders after `clear()`, the render lead is capped at 4 ms, step-up backoff 2→32 s, no duplicate decoder at a cut, sturdier tests (`engine.rs`, `health.rs`, plus an ARCHITECTURE.md paragraph). To land them, run cuts at 24 and 60 fps plus `--seconds 60 --edit-every 3` in one `--exclusive` call, then commit with the drafted messages in the reviewer's scratchpad `msg/`. The app wiring (StatusSink forwarding, `set_video_visible`) lives in the uncommitted fc-app work.
-6. Timeline chunk 2 is committed (`19a14da`, needs review): `Project::preview` (0.3 ms per drag step at 200 clips, linear in clips), `RippleTrim`, `Slip`, `Slide`, track names (save format 1.2), `PlaceGeneratorOnNewTrack`. Then fc-app switches `edit_preview.rs` to `Project::preview`. Owner decision: with `with_linked: false`, ripple edits on a J-cut can shift a picture without its earlier-starting sound (sync breaks silently; the app defaults to `true`).
+**Running now (resumed 2026-12-18):**
+- ⏳ App UI wave 1 (Claude Opus): compile and finish the uncommitted timeline smoothness rewrite, recovery and transport (backup `refs/wip/claude-ui-wave1`), source viewer seek, measure on the stress project, switch drag previews to `Project::preview`
+- ⏳ Gemini 4 Neon: finish the fast probe (AAC profile on C057, rotation sign in the fixture), then a plan (advice only) for the engine half of scrubbing; an Opus agent implements it (owner: Gemini advises on performance, another agent implements)
+- ⏳ Gemini 4 Neon: ranked plan to make GitHub Actions much faster (advice only); the remote-checks agent implements it
+- 🔍 Export safety and timing review (Claude Opus): `83fa5ac` `af2c728` `a175104` `b12c1b6` `412d70a` `d6de7d0` `ead07b9` `82a78bf`
+- 🔍 GPT-6.3 Astra: review of timeline chunk 2 (`19a14da`, plus the J-cut ripple recommendation) and the P010 shader (`daac926`)
+- ⏳ Startup crash fix (Claude Opus): never mix D3D11 devices, check the texture's device in `gpu_views`
+- ⏳ Compositing wave 1c (Claude Opus): fc-audio mix kernel, final limiting, slot rings, no callback lock
+- [x] Remote checks (`143a0f8`, `2b9afd7`, `e28d4eb`; Gemini advised, Opus built): `scripts/remote.sh -- <paths>` checks HEAD + those paths on a GitHub Linux runner (Windows for Windows-only crates or `--windows`) in ~2–3.5 min for ~3 billed min, 120 billed min/day budget. CI: Linux + Windows only, nextest (hung tests killed at 2 min), Windows timeout 25 min, lld-link, cached apt. Needs review. Follow-ups: serialize or time-limit `encode.rs` `verified()` (two concurrent H.264 encoder probes deadlocked a Windows runner for 75 min), delete the old macOS caches (~1 GB) and stale Windows caches
+- [x] GPT-6.3 Astra: production-readiness audit → [docs/production-readiness.md](docs/production-readiness.md); blockers folded into "Production readiness" below. Export reviewer also takes blocker 3 + strict export decoding; crash agent also takes blocker 4 + the C075 frame-count lead
+- ⏳ Windows installer and DLL-checking launcher, Sandbox clean-machine test (Claude Opus, blocker 12)
+- ⏳ Media integrity in fc-catalog: source identity, relink proposals, input-profile diagnostics (Claude Opus, blockers 8 and 10)
+- ⏳ Compositing 1d + verification lane in fc-bench: dissolve/title/same-file fixtures, energy by rail, deterministic film scenario (Claude Opus)
+- Owner (2026-12-18): goal is production ready; CI on Linux and Windows only (no macOS runners; the Linux cross-check for macOS stays); compiles go to GitHub where possible; the PC is free for UI tests through `scripts/screen.sh`
+- Coordinator: landing the engine review's fc-playback fixes after the cuts benches (24, 60, editing)
+- Next: compositing 1a (fc-render, after the P010 review) and 1d (fc-bench), then wave 2. P010 D3D11 wiring is cut from v1 (audit).
+
+## Production readiness
+
+The owner's goal (2026-12-18) is production ready. Astra's audit ([docs/production-readiness.md](docs/production-readiness.md)) says hold the beta; its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged. Blockers, in its order:
+
+- [ ] 1. Project saves can overwrite footage: `.framecut` only, real destination confirmed, sources/proxies/LUTs refused, exclusive temp files (fc-app, fc-timeline)
+- [ ] 2. Save/Quit/recovery lossless: no continuation over newer edits, unique recovery copies, `.bak` recovery, autosave failures shown (fc-app)
+- [ ] 3. Export publication: handle kept through encoding, atomic no-replace publish, full protected-file inventory, cancel to the last moment (fc-export, fc-ffmpeg writer)
+- [ ] 4. Startup crash and unsafe boundaries: device checks, typed/unsafe surface contract, checked plane extents and strides, checked metadata strings and enums, crash dumps (fc-gpu-d3d11, fc-ffmpeg, fc-media)
+- [ ] 5. Presentation and shutdown: one swap-chain owner, no UI-thread blocking on present, device removal, DPI/sleep/minimize stress (fc-gpu-d3d11, fc-playback)
+- [ ] 6. Damaged projects and incomplete renders: bounded loading, checked frame math, strict export decoding, no frozen-film exports (fc-timeline, fc-ffmpeg, fc-export)
+- [ ] 7. Exact timing: C075 167 vs 166 (fallback seek re-emits a frame?), one timeline-end rule, real-PTS stepping (fc-ffmpeg, fc-app, fc-playback, fc-export)
+- [ ] 8. First run, import and relink: empty project instead of the demo, file and folder import separately, failures listed with Retry, source identity and relinking (fc-app, fc-catalog)
+- [ ] 9. Editing and audio workflow: audio-only media, track targeting, compositing in playback and export, envelopes and speed-changed audio (fc-app, fc-playback, fc-export, fc-audio)
+- [ ] 10. No silent color changes: input-profile choice, HDR flagged, grade/LUT preflight, LUT relink (fc-app, fc-playback, fc-catalog)
+- [ ] 11. Deliver runs a real export job: destination, range, snapshot, progress, cancel, retry, Show in Folder (fc-app)
+- [ ] 12. Windows installation: per-user installer with upgrade/uninstall, launcher that diagnoses missing DLLs, GPU and audio diagnostics instead of silent fallbacks (scripts, fc-app)
+
+Should-fix: thumbnail memory and atlas leak · stale-seek cancel and frame history · keyboard/focus/accessibility · undo coverage · logs, crash dumps and a diagnostic bundle · real-device regression gate. Cut from v1: P010/AMF export acceleration, reverse and fast shuttle, speed ramps, scopes, HDR delivery, macOS/Linux releases, generated proxies.
 
 ---
 
