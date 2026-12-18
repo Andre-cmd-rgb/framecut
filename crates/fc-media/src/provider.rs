@@ -97,9 +97,23 @@ impl StreamTimes {
     }
 }
 
+/// Work a video session has done since it opened, for traces. Counts only grow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeCounters {
+    /// Compressed packets handed to the decoder.
+    pub packets: u64,
+    /// Pictures the decoder produced, including those decoded only to reach a seek target
+    /// (preroll) and never returned.
+    pub frames: u64,
+}
+
 /// Sequential video decoding with exact seeking.
 pub trait VideoSession: Send + Debug {
     fn info(&self) -> &VideoSessionInfo;
+    /// Packets and pictures decoded so far. Providers that don't count report zeros.
+    fn counters(&self) -> DecodeCounters {
+        DecodeCounters::default()
+    }
     /// After this call, [`VideoSession::next_frame`] returns the frame displayed at `time`
     /// (the last frame whose pts is at or before `time`), then the frames after it.
     fn seek(&mut self, time: Time) -> Result<(), MediaError>;

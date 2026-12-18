@@ -233,6 +233,274 @@ pub fn write_jsonl(events: &[TraceEvent], path: &Path) -> std::io::Result<()> {
     f.flush()
 }
 
+// ----------------------------------------------------------------------------------------
+// Interactions: seeks and scrubs, apart from playback
+// ----------------------------------------------------------------------------------------
+
+/// How a decoder was found for a request, for interaction traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoderUse {
+    /// No decoder was needed (a gap, an offline clip) or none was reached.
+    #[default]
+    None,
+    /// The decoder already open on the file.
+    Reused,
+    /// One the opener thread prepared ahead.
+    Prepared,
+    /// An idle decoder switched to the file.
+    Switched,
+    /// A new decoder.
+    Opened,
+}
+
+/// What became of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fate {
+    /// Not finished when the trace was read: still waiting, decoding or queued.
+    #[default]
+    Pending,
+    /// Its frame was shown.
+    Shown,
+    /// Replaced by a newer request (or a pause, play or edit) before decoding started.
+    Replaced,
+    /// Replaced while decoding or queued; the decoder finished it and the frame was thrown
+    /// away unseen.
+    Discarded,
+    /// Decoding failed or there was nothing to show.
+    Failed,
+}
+
+/// One seek: when it was asked for, what the decoder did for it and when its frame was shown.
+/// Times are milliseconds since the interaction trace started; source times are in
+/// milliseconds too, for reading (exactness is decided on exact times).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Interaction {
+    /// Increases by one per request.
+    pub id: u64,
+    /// Timeline frame asked for.
+    pub index: i64,
+    /// Asked for while playing.
+    pub playing: bool,
+    pub submit_ms: f64,
+    /// When the decode thread started on it.
+    #[serde(default)]
+    pub start_ms: Option<f64>,
+    /// When its frame was decoded (or decoding gave up).
+    #[serde(default)]
+    pub decoded_ms: Option<f64>,
+    /// When the sink had drawn its frame (submitted to the GPU, for a GPU sink).
+    #[serde(default)]
+    pub shown_ms: Option<f64>,
+    /// Source file name; empty for a gap or before resolution.
+    #[serde(default)]
+    pub source: Arc<str>,
+    /// Source time wanted: the clip's media time at the frame, on the file's own timeline.
+    #[serde(default)]
+    pub target_ms: Option<f64>,
+    /// Presentation time of the frame decoded, and of the frame after it in the file: the
+    /// bracket that proves the answer (`None` after the last frame).
+    #[serde(default)]
+    pub pts_ms: Option<f64>,
+    #[serde(default)]
+    pub next_pts_ms: Option<f64>,
+    /// The decoded frame is the one displayed at the target: its pts at or before the target
+    /// and the next frame's after it. `None` when nothing was decoded.
+    #[serde(default)]
+    pub exact: Option<bool>,
+    /// Pictures decoded for it, including preroll the decoder never returned, and of those
+    /// the hidden preroll; packets sent; decoder seeks.
+    #[serde(default)]
+    pub frames: u32,
+    #[serde(default)]
+    pub hidden: u32,
+    #[serde(default)]
+    pub packets: u32,
+    #[serde(default)]
+    pub seeks: u32,
+    #[serde(default)]
+    pub decoder: DecoderUse,
+    #[serde(default)]
+    pub decode_ms: f64,
+    #[serde(default)]
+    pub resolve_ms: f64,
+    #[serde(default)]
+    pub fate: Fate,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Interaction {
+    /// Milliseconds from the request to its frame on screen.
+    pub fn latency_ms(&self) -> Option<f64> {
+        self.shown_ms.map(|s| s - self.submit_ms)
+    }
+
+    /// Its fate, deciding pending ones once a newer request exists (`superseded`): decoded
+    /// but never shown is discarded work; never started is replaced.
+    pub fn settled_fate(&self, superseded: bool) -> Fate {
+        match self.fate {
+            Fate::Pending if superseded => {
+                if self.decoded_ms.is_some() {
+                    Fate::Discarded
+                } else if self.start_ms.is_some() {
+                    // Still decoding when a newer one came: its work is thrown away too.
+                    Fate::Discarded
+                } else {
+                    Fate::Replaced
+                }
+            }
+            f => f,
+        }
+    }
+}
+
+/// Requests kept at most: hours of scrubbing would otherwise grow the trace for ever.
+pub const MAX_INTERACTIONS: usize = 1 << 13;
+
+/// The bounded interaction trace. Ids are consecutive, so finding one is an index.
+#[derive(Debug)]
+pub(crate) struct InteractionLog {
+    pub start: Instant,
+    records: std::collections::VecDeque<Interaction>,
+    next_id: u64,
+}
+
+impl Default for InteractionLog {
+    fn default() -> Self {
+        InteractionLog {
+            start: Instant::now(),
+            records: std::collections::VecDeque::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl InteractionLog {
+    pub fn ms(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.start).as_secs_f64() * 1000.0
+    }
+
+    /// Records a new request and returns its id.
+    pub fn begin(&mut self, index: i64, playing: bool) -> u64 {
+        if self.records.len() >= MAX_INTERACTIONS {
+            self.records.drain(..MAX_INTERACTIONS / 4);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let submit_ms = self.ms(Instant::now());
+        self.records.push_back(Interaction {
+            id,
+            index,
+            playing,
+            submit_ms,
+            ..Interaction::default()
+        });
+        id
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Interaction> {
+        let first = self.records.front()?.id;
+        let i = usize::try_from(id.checked_sub(first)?).ok()?;
+        self.records.get_mut(i)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Interaction> {
+        let first = self.records.front()?.id;
+        let i = usize::try_from(id.checked_sub(first)?).ok()?;
+        self.records.get(i)
+    }
+
+    pub fn last_id(&self) -> Option<u64> {
+        self.records.back().map(|r| r.id)
+    }
+
+    pub fn all(&self) -> Vec<Interaction> {
+        self.records.iter().cloned().collect()
+    }
+
+    /// Starts over, keeping the ids increasing.
+    pub fn reset(&mut self) {
+        self.records.clear();
+        self.start = Instant::now();
+    }
+}
+
+/// Aggregates for a list of requests (see [`summarize_interactions`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct InteractionSummary {
+    pub requests: u32,
+    pub shown: u32,
+    /// Replaced before decoding started.
+    pub replaced: u32,
+    /// Decoded (or decoding) for nothing: replaced before their frame was shown.
+    pub discarded: u32,
+    pub failed: u32,
+    pub pending: u32,
+    /// Shown frames that weren't the one displayed at the target.
+    pub inexact: u32,
+    /// Request to frame on screen, over shown requests.
+    pub p50_latency_ms: f64,
+    pub p95_latency_ms: f64,
+    pub max_latency_ms: f64,
+    /// Pictures decoded (hidden preroll included) per request, and of those hidden.
+    pub frames_per_request: f64,
+    pub hidden_per_request: f64,
+    /// Decoder opens (new decoders and switched idle ones) per request.
+    pub opens: u32,
+}
+
+/// Summarizes requests in id order: every request but the last is superseded by the next.
+pub fn summarize_interactions(list: &[Interaction]) -> InteractionSummary {
+    let mut s = InteractionSummary {
+        requests: list.len() as u32,
+        ..InteractionSummary::default()
+    };
+    let mut latency = Vec::new();
+    let (mut frames, mut hidden) = (0u64, 0u64);
+    for (i, r) in list.iter().enumerate() {
+        match r.settled_fate(i + 1 < list.len()) {
+            Fate::Pending => s.pending += 1,
+            Fate::Shown => s.shown += 1,
+            Fate::Replaced => s.replaced += 1,
+            Fate::Discarded => s.discarded += 1,
+            Fate::Failed => s.failed += 1,
+        }
+        if r.shown_ms.is_some() && r.exact == Some(false) {
+            s.inexact += 1;
+        }
+        latency.extend(r.latency_ms());
+        frames += u64::from(r.frames);
+        hidden += u64::from(r.hidden);
+        if matches!(r.decoder, DecoderUse::Switched | DecoderUse::Opened) {
+            s.opens += 1;
+        }
+    }
+    latency.sort_by(f64::total_cmp);
+    s.p50_latency_ms = percentile(&latency, 0.5);
+    s.p95_latency_ms = percentile(&latency, 0.95);
+    s.max_latency_ms = latency.last().copied().unwrap_or(0.0);
+    if !list.is_empty() {
+        s.frames_per_request = frames as f64 / list.len() as f64;
+        s.hidden_per_request = hidden as f64 / list.len() as f64;
+    }
+    s
+}
+
+/// Writes requests as JSON lines.
+pub fn write_interactions(list: &[Interaction], path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for r in list {
+        serde_json::to_writer(&mut f, r)?;
+        f.write_all(b"\n")?;
+    }
+    f.flush()
+}
+
 /// Shared copies of the few distinct names a trace records, so recording a frame clones a
 /// pointer instead of allocating a string.
 #[derive(Debug, Default)]
@@ -406,6 +674,84 @@ mod tests {
         assert!(r.events.len() <= MAX_EVENTS);
         assert_eq!(r.events.last().unwrap().index, (MAX_EVENTS + 9) as i64);
         assert!(r.events.windows(2).all(|w| w[1].index == w[0].index + 1));
+    }
+
+    fn request(id: u64, submit_ms: f64) -> Interaction {
+        Interaction {
+            id,
+            index: id as i64,
+            submit_ms,
+            ..Interaction::default()
+        }
+    }
+
+    #[test]
+    fn interaction_fates_and_latency() {
+        let mut log = InteractionLog::default();
+        let a = log.begin(10, false);
+        let b = log.begin(20, false);
+        assert_eq!(b, a + 1);
+        log.get_mut(a).unwrap().start_ms = Some(1.0);
+        assert_eq!(log.get(b).unwrap().index, 20);
+        assert_eq!(log.last_id(), Some(b));
+        assert!(log.get(b + 1).is_none() && log.get(0).is_none());
+
+        let list = vec![
+            // Never started: replaced.
+            request(1, 0.0),
+            // Decoded, then replaced: discarded.
+            Interaction {
+                start_ms: Some(1.0),
+                decoded_ms: Some(30.0),
+                frames: 12,
+                hidden: 10,
+                decoder: DecoderUse::Opened,
+                ..request(2, 0.5)
+            },
+            Interaction {
+                start_ms: Some(31.0),
+                decoded_ms: Some(50.0),
+                shown_ms: Some(52.0),
+                fate: Fate::Shown,
+                exact: Some(true),
+                frames: 2,
+                ..request(3, 20.0)
+            },
+            // The last one is not superseded: still pending.
+            Interaction {
+                start_ms: Some(60.0),
+                ..request(4, 59.0)
+            },
+        ];
+        let s = summarize_interactions(&list);
+        assert_eq!(
+            (s.requests, s.replaced, s.discarded, s.shown, s.pending),
+            (4, 1, 1, 1, 1)
+        );
+        assert_eq!((s.p95_latency_ms, s.inexact, s.opens), (32.0, 0, 1));
+        assert_eq!((s.frames_per_request, s.hidden_per_request), (3.5, 2.5));
+    }
+
+    #[test]
+    fn the_interaction_log_is_bounded_and_ids_stay_findable() {
+        let mut log = InteractionLog::default();
+        let mut last = 0;
+        for i in 0..(MAX_INTERACTIONS + 5) {
+            last = log.begin(i as i64, false);
+        }
+        assert!(log.all().len() <= MAX_INTERACTIONS);
+        assert_eq!(log.get(last).unwrap().index, (MAX_INTERACTIONS + 4) as i64);
+        assert!(log.get(1).is_none(), "the oldest were dropped");
+        log.reset();
+        assert!(log.get(last).is_none());
+        assert_eq!(log.begin(0, false), last + 1, "ids keep increasing");
+        // Old traces without the optional fields still read.
+        let json = r#"{"id":3,"index":7,"playing":false,"submit_ms":1.5}"#;
+        let r: Interaction = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            (r.id, r.fate, r.decoder),
+            (3, Fate::Pending, DecoderUse::None)
+        );
     }
 
     #[test]

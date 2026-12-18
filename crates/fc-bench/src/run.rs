@@ -103,7 +103,7 @@ fn tsc_hz() -> f64 {
 /// 15.6 ms timer tick and misses short bursts, cycle counts are exact. They tick at the
 /// timestamp counter's rate on x86-64.
 #[cfg(target_arch = "x86_64")]
-fn cpu_seconds() -> f64 {
+pub(crate) fn cpu_seconds() -> f64 {
     let mut cycles = 0u64;
     // SAFETY: plain out-parameter call on our own process.
     unsafe {
@@ -115,7 +115,7 @@ fn cpu_seconds() -> f64 {
 /// Process CPU time from `GetProcessTimes`: kernel plus user time, in 100 ns units. Coarser
 /// than cycle counts (charged per timer tick), but needs no counter rate.
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_seconds() -> f64 {
+pub(crate) fn cpu_seconds() -> f64 {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::GetProcessTimes;
     let (mut created, mut exited, mut kernel, mut user) = (

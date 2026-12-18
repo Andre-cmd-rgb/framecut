@@ -14,11 +14,13 @@ use fc_render::{OutputEncoding, RenderLook};
 use fc_timeline::{Sequence, TrackKind};
 
 use crate::clock::{Clock, ClockLink, EngineClock};
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, CursorStats};
 use crate::grade::{GradeParams, LutCache};
 use crate::health::{self, PlaybackHealth, PreviewQuality, RiskMonitor};
 use crate::resolve::{ResolvedSource, SourceResolver};
-use crate::trace::{Names, Recorder, TraceEvent, TraceSummary};
+use crate::trace::{
+    DecoderUse, Fate, Interaction, InteractionLog, Names, Recorder, TraceEvent, TraceSummary,
+};
 
 /// What the platform viewer implements.
 pub trait VideoSink: Send + Sync {
@@ -112,6 +114,8 @@ struct Queued {
     skipped_before: u32,
     /// Of `decode_ms`, the time spent resolving the clip's media to a file.
     resolve_ms: f64,
+    /// The interaction request (seek) this frame answers, if any.
+    request: Option<u64>,
 }
 
 type PositionListener = Arc<dyn Fn(Time, PlaybackState) + Send + Sync>;
@@ -184,6 +188,10 @@ struct State {
     blank: bool,
     shutdown: bool,
     trace: Recorder,
+    /// Seeks and scrubs, apart from playback.
+    interactions: InteractionLog,
+    /// The latest request, until the decode thread starts on it.
+    request: Option<u64>,
     listener: Option<PositionListener>,
     health: Health,
     health_listener: Option<HealthListener>,
@@ -290,6 +298,8 @@ impl Engine {
                 blank: false,
                 shutdown: false,
                 trace: Recorder::new(1000.0 / 24.0),
+                interactions: InteractionLog::default(),
+                request: None,
                 listener: None,
                 health: Health::default(),
                 health_listener: None,
@@ -476,6 +486,8 @@ impl Engine {
         if st.playing {
             self.shared.clock.set(seq.frame_rate().time_of_frame(index));
         }
+        let playing = st.playing;
+        st.request = Some(st.interactions.begin(index, playing));
         drop(st);
         self.shared.wake_all();
     }
@@ -590,6 +602,7 @@ impl Engine {
         st.still_pending = false;
         st.timeline_gen += 1;
         st.blank = had_timeline;
+        st.request = None;
         drop(st);
         self.shared.wake_all();
     }
@@ -628,6 +641,31 @@ impl Engine {
         let mut st = self.shared.lock();
         let interval = st.seq.as_deref().map_or(1000.0 / 24.0, frame_interval_ms);
         st.trace = Recorder::new(interval);
+    }
+
+    /// Seeks since the interaction trace was reset, oldest first: the most recent
+    /// [`MAX_INTERACTIONS`](crate::trace::MAX_INTERACTIONS) of them. Separate from the
+    /// playback trace.
+    pub fn interactions(&self) -> Vec<Interaction> {
+        self.shared.lock().interactions.all()
+    }
+
+    /// The request `id`, if it is still in the trace.
+    pub fn interaction(&self, id: u64) -> Option<Interaction> {
+        self.shared.lock().interactions.get(id).cloned()
+    }
+
+    /// The most recent request.
+    pub fn last_interaction(&self) -> Option<Interaction> {
+        let st = self.shared.lock();
+        st.interactions
+            .last_id()
+            .and_then(|id| st.interactions.get(id).cloned())
+    }
+
+    /// Empties the interaction trace; its times start again from now. Ids keep increasing.
+    pub fn reset_interactions(&self) {
+        self.shared.lock().interactions.reset();
     }
 }
 
@@ -895,35 +933,38 @@ impl Cursors<'_> {
         stream: u32,
         profile: &PowerProfile,
         epoch: u64,
-    ) -> Result<&mut Cursor, String> {
+    ) -> Result<(&mut Cursor, DecoderUse), String> {
         self.tick += 1;
         if let Some(i) = self.list.iter().position(|(c, _)| c.path == path) {
             self.list[i].1 = self.tick;
-            return Ok(&mut self.list[i].0);
+            return Ok((&mut self.list[i].0, DecoderUse::Reused));
         }
         if self.failed.get(path) == Some(&epoch) {
             return Err("the decoder failed; it is reopened at the next seek or play".into());
         }
         if let Some(cursor) = self.take_prepared(path) {
-            return Ok(self.add(cursor));
+            return Ok((self.add(cursor), DecoderUse::Prepared));
         }
         self.reclaim_idle();
         if let Some(i) = self.list.iter().position(|(c, _)| c.path == path) {
             self.list[i].1 = self.tick;
-            return Ok(&mut self.list[i].0);
+            return Ok((&mut self.list[i].0, DecoderUse::Reused));
         }
         // Not prepared in time (its request may still be resolving): this thread takes it on,
         // and tells the opener so it doesn't prepare a second decoder for the file.
         if let Some(i) = self.switch_idle(path, stream) {
             self.note_active(path);
-            return Ok(&mut self.list[i].0);
+            return Ok((&mut self.list[i].0, DecoderUse::Switched));
         }
         let session = shared
             .providers
             .open_video(path, stream, &decode_prefs(shared, profile))
             .map_err(|e| e.to_string())?;
         self.note_active(path);
-        Ok(self.add(Cursor::new(path.to_path_buf(), session)))
+        Ok((
+            self.add(Cursor::new(path.to_path_buf(), session)),
+            DecoderUse::Opened,
+        ))
     }
 
     /// Adds `path` to the files the opener knows this thread decodes.
@@ -932,6 +973,26 @@ impl Cursors<'_> {
         if !p.active.iter().any(|a| a == path) {
             p.active.push(path.to_path_buf());
         }
+    }
+}
+
+/// What decoding one frame did, for traces.
+#[derive(Debug, Default)]
+struct DecodeReport {
+    label: Option<Arc<str>>,
+    /// The frame after the one decoded, in the file: with it, the bracket that proves the
+    /// answer.
+    next_pts: Option<Time>,
+    stats: CursorStats,
+    decoder: DecoderUse,
+}
+
+impl DecodeReport {
+    fn add(&mut self, s: CursorStats) {
+        self.stats.returned += s.returned;
+        self.stats.frames += s.frames;
+        self.stats.packets += s.packets;
+        self.stats.seeks += s.seeks;
     }
 }
 
@@ -945,25 +1006,68 @@ fn decode_frame(
     profile: &PowerProfile,
     t: Time,
     epoch: u64,
-) -> (Result<Option<VideoFrame>, String>, Option<Arc<str>>) {
+) -> (Result<Option<VideoFrame>, String>, DecodeReport) {
     let mut retried = false;
+    let mut report = DecodeReport::default();
     loop {
-        let cursor = match cursors.get(shared, &src.path, src.stream, profile, epoch) {
+        let (cursor, decoder) = match cursors.get(shared, &src.path, src.stream, profile, epoch) {
             Ok(c) => c,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(e), report),
         };
-        let label = Arc::clone(&cursor.label);
-        match cursor.frame_at(t) {
-            Ok(frame) => return (Ok(frame), Some(label)),
+        if report.decoder == DecoderUse::None {
+            report.decoder = decoder;
+        }
+        report.label = Some(Arc::clone(&cursor.label));
+        let result = cursor.frame_at(t);
+        report.add(cursor.take_stats());
+        match result {
+            Ok(frame) => {
+                report.next_pts = cursor.next_pts();
+                return (Ok(frame), report);
+            }
             Err(e) => {
                 cursors.remove(&src.path);
                 if retried {
                     cursors.failed.insert(src.path.clone(), epoch);
-                    return (Err(e.to_string()), Some(label));
+                    return (Err(e.to_string()), report);
                 }
                 retried = true;
             }
         }
+    }
+}
+
+/// What a decoded frame is for and how it was found, for the interaction trace.
+#[derive(Debug, Default)]
+struct Detail {
+    /// Source time wanted.
+    target: Option<Time>,
+    pts: Option<Time>,
+    next_pts: Option<Time>,
+    stats: CursorStats,
+    decoder: DecoderUse,
+}
+
+impl Detail {
+    /// Fills in request `r` with what decoding `q` did.
+    fn record(&self, q: &Queued, r: &mut Interaction) {
+        let ms = |t: Time| t.as_secs_f64() * 1000.0;
+        r.source = Arc::clone(&q.source);
+        r.target_ms = self.target.map(ms);
+        r.pts_ms = self.pts.map(ms);
+        r.next_pts_ms = self.next_pts.map(ms);
+        r.exact = match (self.target, self.pts) {
+            (Some(t), Some(p)) => Some(p <= t && self.next_pts.is_none_or(|n| n > t)),
+            _ => None,
+        };
+        r.frames = self.stats.frames;
+        r.hidden = self.stats.frames.saturating_sub(self.stats.returned);
+        r.packets = self.stats.packets;
+        r.seeks = self.stats.seeks;
+        r.decoder = self.decoder;
+        r.decode_ms = q.decode_ms;
+        r.resolve_ms = q.resolve_ms;
+        r.error.clone_from(&q.error);
     }
 }
 
@@ -979,11 +1083,12 @@ fn produce(
     index: i64,
     epoch: u64,
     run: u64,
-) -> Queued {
+) -> (Queued, Detail) {
     let start = Instant::now();
     let t = seq.frame_rate().time_of_frame(index);
     let moment = seq.at(t);
     let none = names.get("");
+    let mut detail = Detail::default();
     let mut q = Queued {
         epoch,
         run,
@@ -996,9 +1101,10 @@ fn produce(
         error: None,
         skipped_before: 0,
         resolve_ms: 0.0,
+        request: None,
     };
     let Some(layer) = moment.video.first() else {
-        return q;
+        return (q, detail);
     };
     let resolving = Instant::now();
     let resolved = resolver.preview(layer.media, profile.preview);
@@ -1006,7 +1112,7 @@ fn produce(
     let Some(src) = resolved else {
         q.error = Some(format!("{} is offline", layer.media));
         q.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
-        return q;
+        return (q, detail);
     };
     cursors.note_media(&src.path, layer.media);
     q.source = names.get(
@@ -1028,19 +1134,18 @@ fn produce(
         pixel_aspect: src.pixel_aspect,
         output: shared.config.output,
     };
-    let (frame, label) = decode_frame(
-        shared,
-        cursors,
-        &src,
-        profile,
-        src.start + layer.source_time,
-        epoch,
-    );
-    if let Some(label) = label {
+    let target = src.start + layer.source_time;
+    detail.target = Some(target);
+    let (frame, report) = decode_frame(shared, cursors, &src, profile, target, epoch);
+    if let Some(label) = report.label {
         q.decode_path = label;
     }
+    detail.next_pts = report.next_pts;
+    detail.stats = report.stats;
+    detail.decoder = report.decoder;
     match frame {
         Ok(Some(frame)) => {
+            detail.pts = Some(frame.pts);
             shared.sink.prepare(&frame);
             q.content = Some((frame, look));
         }
@@ -1048,7 +1153,7 @@ fn produce(
         Err(e) => q.error = Some(e),
     }
     q.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
-    q
+    (q, detail)
 }
 
 /// Has the opener thread prepare the decoder for the next clip once its cut is `prewarm`
@@ -1169,6 +1274,8 @@ fn prepare(
         }
     };
     let _ = cursor.frame_at(at);
+    // The first request that uses it didn't pay for this.
+    let _ = cursor.take_stats();
     Some(cursor)
 }
 
@@ -1291,6 +1398,8 @@ enum DecodeWork {
         resolver: Arc<dyn SourceResolver>,
         profile: PowerProfile,
         playing: bool,
+        /// The seek this frame answers, if any.
+        request: Option<u64>,
     },
 }
 
@@ -1333,6 +1442,13 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                     } else {
                         0
                     };
+                    let request = st.request.take();
+                    if let Some(id) = request {
+                        let now = st.interactions.ms(Instant::now());
+                        if let Some(r) = st.interactions.get_mut(id) {
+                            r.start_ms = Some(now);
+                        }
+                    }
                     break DecodeWork::Frame {
                         epoch: st.epoch,
                         run: st.run,
@@ -1342,6 +1458,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                         resolver,
                         profile: st.profile,
                         playing: st.playing,
+                        request,
                     };
                 }
                 st = shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -1356,6 +1473,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
             resolver,
             profile,
             playing,
+            request,
         } = work
         else {
             if let DecodeWork::Release(seq, resolver, ceiling) = work {
@@ -1369,7 +1487,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
             prewarm_run = run;
             prewarmed = None;
         }
-        let mut q = produce(
+        let (mut q, detail) = produce(
             shared,
             &mut cursors,
             &mut names,
@@ -1383,6 +1501,14 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
         q.skipped_before = skipped;
         {
             let mut st = shared.lock();
+            if let Some(id) = request {
+                let now = st.interactions.ms(Instant::now());
+                if let Some(r) = st.interactions.get_mut(id) {
+                    detail.record(&q, r);
+                    r.decoded_ms = Some(now);
+                }
+                q.request = Some(id);
+            }
             if st.epoch == epoch && !st.shutdown {
                 st.queue.push_back(q);
                 st.next_decode = index + 1;
@@ -1425,6 +1551,7 @@ fn show(
     record: bool,
 ) -> Duration {
     let clock_at = shared.clock.now();
+    let request = q.request;
     let result = match q.content {
         Some((frame, look)) => shared.sink.show(frame, look),
         None => shared.sink.show_gap(),
@@ -1434,6 +1561,20 @@ fn show(
         Err(e) => (SinkPresent::default(), Some(e)),
     };
     let mut st = shared.lock();
+    if let Some(id) = request {
+        let now = st.interactions.ms(Instant::now());
+        if let Some(r) = st.interactions.get_mut(id) {
+            r.shown_ms = Some(now);
+            r.fate = if error.is_some() || r.error.is_some() {
+                Fate::Failed
+            } else {
+                Fate::Shown
+            };
+            if r.error.is_none() {
+                r.error.clone_from(&error);
+            }
+        }
+    }
     let mut health = None;
     if record {
         let now = Instant::now();
@@ -2199,6 +2340,58 @@ mod tests {
         );
         // Stills are not playback: the trace stays empty.
         assert_eq!(r.engine.trace_summary().frames, 0);
+    }
+
+    /// Waits for request `id` to reach the screen and returns it.
+    fn shown_request(engine: &Engine, id: u64) -> Interaction {
+        wait_until("the request on screen", || {
+            engine.interaction(id).is_some_and(|i| i.shown_ms.is_some())
+        });
+        engine.interaction(id).unwrap()
+    }
+
+    #[test]
+    fn seeks_are_traced_from_request_to_screen() {
+        let r = rig_with(Duration::from_millis(2), EngineConfig::default());
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.reset_interactions();
+        let ms = |f: i64| RATE.time_of_frame(f).as_secs_f64() * 1000.0;
+
+        r.engine.seek(RATE.time_of_frame(42));
+        let first = r.engine.last_interaction().unwrap();
+        let i = shown_request(&r.engine, first.id);
+        assert_eq!((i.index, i.fate, i.exact), (42, Fate::Shown, Some(true)));
+        assert_eq!(&*i.source, "a.mov");
+        assert_eq!((i.pts_ms, i.next_pts_ms), (Some(ms(42)), Some(ms(43))));
+        assert_eq!(i.target_ms, Some(ms(42)));
+        assert_eq!(i.decoder, DecoderUse::Reused);
+        // Less than two seconds ahead: decoded through, no seek.
+        assert_eq!(i.seeks, 0);
+        assert!(i.frames >= 40, "{i:?}");
+        let (start, decoded, shown) = (
+            i.start_ms.unwrap(),
+            i.decoded_ms.unwrap(),
+            i.shown_ms.unwrap(),
+        );
+        assert!(i.submit_ms <= start && start <= decoded && decoded <= shown);
+
+        // Two seeks in a row: the first is usually replaced or discarded, the second shown
+        // exactly.
+        r.engine.seek(RATE.time_of_frame(4000));
+        r.engine.seek(RATE.time_of_frame(3000));
+        let last = r.engine.last_interaction().unwrap();
+        let i = shown_request(&r.engine, last.id);
+        assert_eq!((i.index, i.exact, i.seeks), (3000, Some(true), 1));
+        std::thread::sleep(Duration::from_millis(50));
+        let list = r.engine.interactions();
+        assert_eq!(list.len(), 3);
+        let s = crate::trace::summarize_interactions(&list);
+        // The first may have been quick enough to show (a busy machine can pause this thread).
+        assert_eq!((s.shown + s.replaced + s.discarded, s.inexact), (3, 0));
+        assert!(s.shown >= 2, "{s:?}");
+        assert_eq!(r.screen.shown().last(), Some(&Some((1, 3000))));
     }
 
     #[test]

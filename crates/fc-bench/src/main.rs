@@ -4,11 +4,17 @@
 //! framecut-bench [--script NAME] [--fps 24|25|30|60|23.976|29.97|59.94] [--seconds 90]
 //!                [--label NAME] [--profile auto|battery|plugged] [--size 1280x720] [--silent]
 //!                [--headless] [--edit-every SECONDS] [--idle-seconds 5] [--strict]
-//!                [--control LABEL | --no-control]
+//!                [--control LABEL | --no-control] [--seed N]
 //!
 //! Scripts: cuts, single:<clip>, dissolves, dissolve-cuts, same-file, dips, titles, opacity,
 //! mixed-rate (24 fps sources; run at --fps 60), handles, film (the release gate's film; run
 //! it with --seconds 600), and the controls <script>-cuts: the same shots with hard cuts.
+//!
+//! `scrub` seeks and drags over the cuts timeline (always headless; `--seed` picks the
+//! requests) and reports request-to-picture latencies, decoder work per request and CPU in
+//! `traces/<label>.scrub.json`, with the interaction trace in
+//! `traces/<label>.interactions.jsonl`. It exits with code 2 when a final picture is missing
+//! or wrong; it keeps no baseline (compare labels by hand).
 //!
 //! `--headless` renders offscreen with no window and no sound (safe while someone uses the
 //! machine); presentation timing then excludes the display. `--edit-every` edits the timeline
@@ -46,6 +52,7 @@
 mod check;
 mod energy;
 mod script;
+mod scrub;
 
 use std::path::{Path, PathBuf};
 
@@ -70,6 +77,8 @@ struct Args {
     strict: bool,
     /// The control run's label to compare with, if any.
     control: Option<String>,
+    /// Seed of the scrub script's requests.
+    seed: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -86,6 +95,7 @@ fn parse_args() -> Result<Args, String> {
         idle_seconds: 5.0,
         strict: false,
         control: None,
+        seed: 1,
     };
     let mut strict = false;
     let mut control: Option<Option<String>> = None;
@@ -119,6 +129,7 @@ fn parse_args() -> Result<Args, String> {
             "--strict" => strict = true,
             "--control" => control = Some(Some(v()?)),
             "--no-control" => control = Some(None),
+            "--seed" => a.seed = v()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--idle-seconds" => {
                 a.idle_seconds = v()?.parse().map_err(|e| format!("--idle-seconds: {e}"))?;
                 if !(a.idle_seconds >= 0.0 && a.idle_seconds <= 600.0) {
@@ -530,6 +541,8 @@ fn conclude(
 
 #[cfg(windows)]
 mod run;
+#[cfg(windows)]
+mod scrub_run;
 
 fn main() {
     let args = match parse_args() {
@@ -541,6 +554,9 @@ fn main() {
     };
     #[cfg(windows)]
     {
+        if args.script == "scrub" {
+            std::process::exit(scrub_run::run(&args));
+        }
         let (report, events) = match run::run(&args) {
             Ok(r) => r,
             Err(e) => {

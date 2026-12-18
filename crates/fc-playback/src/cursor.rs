@@ -5,10 +5,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_core::{Rational, Time};
-use fc_media::{DecodePath, MediaError, VideoFrame, VideoSession};
+use fc_media::{DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession};
 
 /// How far ahead a forward jump may be before seeking beats decoding through.
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
+
+/// What a cursor did since its stats were last taken, for traces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CursorStats {
+    /// Frames the session returned.
+    pub returned: u32,
+    /// Pictures the decoder produced, including preroll the session never returned. At least
+    /// `returned` (providers that don't count report what was returned).
+    pub frames: u32,
+    /// Packets sent to the decoder (0 when the provider doesn't count).
+    pub packets: u32,
+    pub seeks: u32,
+}
 
 pub(crate) struct Cursor {
     pub path: PathBuf,
@@ -19,9 +32,10 @@ pub(crate) struct Cursor {
     current: Option<VideoFrame>,
     next: Option<VideoFrame>,
     at_end: bool,
-    /// Frames decoded since the last call, for traces.
-    pub decoded: u32,
-    pub seeks: u32,
+    /// Frames returned and seeks since [`Cursor::take_stats`], and the session's counters then.
+    returned: u32,
+    seeks: u32,
+    counted: DecodeCounters,
 }
 
 impl std::fmt::Debug for Cursor {
@@ -39,6 +53,7 @@ impl Cursor {
             DecodePath::Hardware { device, .. } => format!("hw:{device}"),
             DecodePath::Software { threads } => format!("sw:{threads}"),
         };
+        let counted = session.counters();
         Cursor {
             path,
             label: Arc::from(label),
@@ -46,8 +61,9 @@ impl Cursor {
             current: None,
             next: None,
             at_end: false,
-            decoded: 0,
+            returned: 0,
             seeks: 0,
+            counted,
         }
     }
 
@@ -59,7 +75,7 @@ impl Cursor {
         if f.is_none() {
             self.at_end = true;
         } else {
-            self.decoded += 1;
+            self.returned += 1;
         }
         Ok(f)
     }
@@ -103,6 +119,28 @@ impl Cursor {
             self.next = self.pull()?;
         }
         Ok(self.current.clone())
+    }
+
+    /// The presentation time of the frame after the current one: with the current frame's,
+    /// the bracket the last answer came from. `None` past the last frame (or before any).
+    pub fn next_pts(&self) -> Option<Time> {
+        self.next.as_ref().map(|f| f.pts)
+    }
+
+    /// What the cursor did since the last call, for traces.
+    pub fn take_stats(&mut self) -> CursorStats {
+        let now = self.session.counters();
+        let delta = |a: u64, b: u64| u32::try_from(a.saturating_sub(b)).unwrap_or(u32::MAX);
+        let stats = CursorStats {
+            returned: self.returned,
+            frames: delta(now.frames, self.counted.frames).max(self.returned),
+            packets: delta(now.packets, self.counted.packets),
+            seeks: self.seeks,
+        };
+        self.counted = now;
+        self.returned = 0;
+        self.seeks = 0;
+        stats
     }
 }
 

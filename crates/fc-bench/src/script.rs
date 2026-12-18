@@ -107,7 +107,7 @@ pub const CLIPS: &[TestClip] = &[
 /// Every script name, for help and errors.
 pub const NAMES: &str = "cuts, single:<clip>, dissolves, dissolve-cuts, same-file, same-file-cuts, \
 dips, dips-cuts, titles, titles-cuts, opacity, opacity-cuts, mixed-rate, mixed-rate-cuts, \
-handles, handles-cuts, film, film-cuts";
+handles, handles-cuts, film, film-cuts, scrub";
 
 pub struct Script {
     pub project: Project,
@@ -157,7 +157,8 @@ fn secs(v: f64) -> Time {
 ///   frame short on either edge are tried and must be refused (the joins stay cuts);
 /// - `film`: the release gate's film: shots of varied length cycling every clip with linked
 ///   sound, a dissolve at every third join, a dip to black at every seventh and to white at
-///   every eleventh, and a lower third every 45 seconds. Run it for 600 seconds.
+///   every eleventh, and a lower third every 45 seconds. Run it for 600 seconds;
+/// - `scrub`: the `cuts` timeline, for seeking and dragging over (see [`crate::scrub`]).
 ///
 /// A `-cuts` script is the control of the script without it (see [`control_of`]): the same
 /// shots and audio with hard cuts and no overlays.
@@ -212,6 +213,7 @@ pub(crate) fn build_unchecked(
             "mixed-rate" => mixed_rate(&mut b, length)?,
             "handles" => handles(&mut b, length)?,
             "film" => film(&mut b, length)?,
+            "scrub" => format!("scrub over {}", cuts(&mut b, length)?),
             _ => return Err(format!("unknown script {name} (use {NAMES})")),
         };
         if plain {

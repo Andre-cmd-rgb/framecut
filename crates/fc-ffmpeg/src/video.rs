@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{
-    DecodePath, DecodePreferences, FrameData, HardwarePreference, MediaError, Rect, VideoFrame,
-    VideoSession, VideoSessionInfo,
+    DecodeCounters, DecodePath, DecodePreferences, FrameData, HardwarePreference, MediaError, Rect,
+    VideoFrame, VideoSession, VideoSessionInfo,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
@@ -66,6 +66,8 @@ pub struct FfmpegVideoSession {
     packet: ffmpeg_next::Packet,
     /// Parameter sets of a newly switched-in source, sent with its first packet.
     new_extradata: Option<Vec<u8>>,
+    /// Packets sent and pictures received so far, for traces.
+    counters: DecodeCounters,
 }
 
 impl std::fmt::Debug for FfmpegVideoSession {
@@ -328,6 +330,7 @@ impl FfmpegVideoSession {
             pending: None,
             packet: ffmpeg_next::Packet::empty(),
             new_extradata: None,
+            counters: DecodeCounters::default(),
         })
     }
 
@@ -339,6 +342,7 @@ impl FfmpegVideoSession {
             // SAFETY: valid open decoder and frame.
             let r = unsafe { ffi::avcodec_receive_frame(self.decoder.ptr(), frame.0) };
             if r == 0 {
+                self.counters.frames += 1;
                 return Ok(Some(frame));
             }
             if r == ffi::AVERROR_EOF {
@@ -386,6 +390,9 @@ impl FfmpegVideoSession {
                         }
                         if s < 0 && s != AVERROR_EAGAIN {
                             return Err(ff_err("send packet", av_err(s)));
+                        }
+                        if s >= 0 {
+                            self.counters.packets += 1;
                         }
                         break;
                     }
@@ -664,6 +671,10 @@ impl VideoSession for FfmpegVideoSession {
 
     fn info(&self) -> &VideoSessionInfo {
         &self.info
+    }
+
+    fn counters(&self) -> DecodeCounters {
+        self.counters
     }
 
     fn seek(&mut self, time: Time) -> Result<(), MediaError> {
