@@ -237,3 +237,51 @@ fn lut_with_a_different_domain_per_channel_matches_cpu() {
     let differing = a.pixels.iter().zip(&b.pixels).filter(|(x, y)| x.abs_diff(**y) > 4).count();
     assert!(differing > a.pixels.len() / 20, "only {differing} values differ");
 }
+
+/// A renderer device without video support (the fallback of adapters that can't create one)
+/// gets CPU frames, decoded on a separate device or in software, with the reason in the
+/// session info. Never another device's textures: drawing those is undefined in the driver.
+#[test]
+fn device_without_video_gets_cpu_frames_gpu() {
+    let Some(proxy) = media("iphone/Proxy/A001_06150832_C075.mov") else { return };
+    let dev = match D3d11Device::without_video(AdapterPreference::MinimumPower) {
+        Ok(d) => d,
+        Err(e) => return eprintln!("skipping: no Direct3D 11 device ({e})"),
+    };
+    assert!(!dev.supports_video());
+    let prefs = DecodePreferences {
+        hardware: HardwarePreference::Prefer,
+        device: Some(dev.clone() as Arc<dyn GpuDevice>),
+        ..Default::default()
+    };
+    let mut s = FfmpegProvider::new().open_video(&proxy, 0, &prefs).unwrap();
+    let info = s.info().clone();
+    eprintln!("{info:?}");
+    assert!(!matches!(info.path, fc_media::DecodePath::Hardware { gpu_frames: true, .. }), "{info:?}");
+    let reason = info.fallback_reason.clone().unwrap_or_default();
+    assert!(reason.contains("video support"), "{info:?}");
+    let mut renderer = Renderer::new(dev).unwrap();
+    let look = RenderLook { color: apple_log(), grade: GradeSettings::default(), rotation: 0, pixel_aspect: (1, 1), output: OutputEncoding::Rec709 };
+    for _ in 0..10 {
+        let f = s.next_frame().unwrap().unwrap();
+        assert!(!f.is_gpu(), "a GPU frame reached a renderer whose device can't decode");
+        renderer.render_to_image(&f, &look, 320, 180).unwrap();
+    }
+    assert_eq!(renderer.cached_decoder_views(), 0);
+}
+
+/// Frames a decoder made on its own device (no renderer device given) are refused by a
+/// renderer on another device, with an error instead of a driver crash.
+#[test]
+fn frames_of_a_decoders_own_device_are_refused_gpu() {
+    let (Some(dev), Some(proxy)) = (device(), media("iphone/Proxy/A001_06150832_C075.mov")) else { return };
+    let own_device = DecodePreferences { hardware: HardwarePreference::Prefer, keep_on_gpu: true, ..Default::default() };
+    let frame = first_frame(&proxy, &own_device, 0);
+    if !frame.is_gpu() {
+        return eprintln!("skipping: no hardware decoder here");
+    }
+    let mut renderer = Renderer::new(dev).unwrap();
+    let look = RenderLook { color: apple_log(), grade: GradeSettings::default(), rotation: 0, pixel_aspect: (1, 1), output: OutputEncoding::Rec709 };
+    let err = renderer.render_to_image(&frame, &look, 320, 180).unwrap_err();
+    assert!(err.to_string().contains("another Direct3D 11 device"), "{err}");
+}

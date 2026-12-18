@@ -228,3 +228,31 @@ fn a_new_lut_replaces_the_cached_one() {
         );
     }
 }
+
+#[test]
+fn textures_of_another_device_are_refused_gpu() {
+    // Two devices on the same adapter, as when a decoder opens its own instead of the
+    // renderer's: drawing the other's texture must fail cleanly, never reach the driver.
+    let (Some(renderer_device), Some(decoder_device)) = (device(), device()) else {
+        return;
+    };
+    let Some(texture) = pool(&decoder_device) else {
+        return;
+    };
+    let foreign = frame(&texture);
+    let mut renderer = Renderer::new(renderer_device).unwrap();
+    let err = renderer
+        .render_to_image(&foreign, &look(GradeSettings::default()), SIZE, SIZE)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("another Direct3D 11 device"),
+        "{err}"
+    );
+    assert_eq!(renderer.cached_decoder_views(), 0);
+
+    // The same texture on its own device draws.
+    let mut own = Renderer::new(decoder_device).unwrap();
+    own.render_to_image(&foreign, &look(GradeSettings::default()), SIZE, SIZE)
+        .unwrap();
+    assert_eq!(own.cached_decoder_views(), 1);
+}

@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Interface, PCSTR};
+use windows::core::{IUnknown, Interface, PCSTR};
 
 use crate::{D3d11Device, GRADE_HLSL, entry_points};
 
@@ -169,6 +169,17 @@ fn dxgi_format(f: PlaneFormat) -> DXGI_FORMAT {
     }
 }
 
+/// Whether `texture` was created by `device`. Compares COM identities, so a texture made
+/// through another interface of the same device still counts as its own.
+pub(crate) fn owned_by(texture: &ID3D11Texture2D, device: &ID3D11Device) -> bool {
+    // SAFETY: GetDevice on a live texture returns its device with a new reference.
+    let Ok(owner) = (unsafe { texture.GetDevice() }) else { return false };
+    match (owner.cast::<IUnknown>(), device.cast::<IUnknown>()) {
+        (Ok(a), Ok(b)) => a.as_raw() == b.as_raw(),
+        _ => false,
+    }
+}
+
 fn array_srv_desc(format: DXGI_FORMAT, slice: u32) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
     D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -271,6 +282,16 @@ impl Renderer {
         let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&handle) }
             .ok_or_else(|| RenderError::Unsupported("null texture".into()))?
             .clone();
+        // Views of another device's texture are undefined in the driver (the runtime checks
+        // only with the debug layer) and can corrupt memory: refuse them. Cached entries
+        // passed this check and hold their texture, so a cache hit needs none.
+        if !owned_by(&texture, &self.dev.device) {
+            return Err(RenderError::Unsupported(
+                "decoder texture belongs to another Direct3D 11 device; decoders must use the renderer's device \
+                 or deliver CPU frames"
+                    .into(),
+            ));
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let mut views = Vec::with_capacity(2);
@@ -709,5 +730,125 @@ fn create_lut_texture(d: &ID3D11Device, n: u32, data: &[[f32; 4]]) -> Result<ID3
         let mut srv = None;
         d.CreateShaderResourceView(tex.as_ref().unwrap(), Some(&srv_desc), Some(&mut srv))?;
         Ok(srv.unwrap())
+    }
+}
+
+/// Device ownership checks on WARP, Direct3D's CPU rasterizer: no GPU needed.
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use fc_color::{BitDepth, ProfileRegistry, Range, YuvMatrix};
+    use fc_core::Time;
+    use fc_media::{ChromaSubsampling, ColorTags, GpuSurface, NativeTexture, PixelLayout, Rect};
+    use fc_render::{ColorSetup, OutputEncoding};
+
+    use super::*;
+
+    const SIZE: u32 = 64;
+
+    fn warp() -> Option<Arc<D3d11Device>> {
+        match D3d11Device::warp() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("skipping: no WARP device ({e})");
+                None
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct Surface(ID3D11Texture2D);
+
+    // SAFETY: Direct3D 11 resources are free-threaded.
+    unsafe impl Send for Surface {}
+    unsafe impl Sync for Surface {}
+
+    impl GpuSurface for Surface {
+        fn api(&self) -> GpuApi {
+            GpuApi::D3D11
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn native(&self) -> NativeTexture {
+            NativeTexture { handle: self.0.as_raw(), slice: 1 }
+        }
+    }
+
+    /// A two-slice texture array like a decoder's pool: NV12 where the device can sample it,
+    /// else R8 (the ownership check comes before any view is made).
+    fn pool(dev: &D3d11Device) -> ID3D11Texture2D {
+        let made = [DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM].into_iter().find_map(|format| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: SIZE,
+                Height: SIZE,
+                MipLevels: 1,
+                ArraySize: 2,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            // SAFETY: valid descriptor, no initial data.
+            unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok().and(tex)
+        });
+        made.expect("an R8 texture array")
+    }
+
+    fn frame(texture: &ID3D11Texture2D) -> VideoFrame {
+        VideoFrame {
+            stream: 0,
+            pts: Time::ZERO,
+            duration: None,
+            width: SIZE,
+            height: SIZE,
+            visible: Rect { x: 0, y: 0, width: SIZE, height: SIZE },
+            layout: PixelLayout {
+                format: "nv12".into(),
+                bit_depth: 8,
+                chroma: ChromaSubsampling::Cs420,
+                planar: true,
+                alpha: false,
+            },
+            color: ColorTags::UNKNOWN,
+            data: FrameData::Gpu(Arc::new(Surface(texture.clone()))),
+        }
+    }
+
+    fn look() -> RenderLook {
+        let profile = ProfileRegistry::with_builtins().get("apple-log").unwrap().clone();
+        RenderLook {
+            color: ColorSetup::from_profile(&profile, Some(YuvMatrix::Bt709), Some(Range::Limited), BitDepth::EIGHT),
+            grade: GradeSettings::default(),
+            rotation: 0,
+            pixel_aspect: (1, 1),
+            output: OutputEncoding::Rec709,
+        }
+    }
+
+    #[test]
+    fn textures_know_their_device() {
+        let (Some(a), Some(b)) = (warp(), warp()) else { return };
+        let texture = pool(&b);
+        assert!(owned_by(&texture, &b.device));
+        assert!(!owned_by(&texture, &a.device), "two devices on one adapter are still two devices");
+    }
+
+    #[test]
+    fn another_devices_texture_is_refused_not_drawn() {
+        let (Some(renderer_device), Some(decoder_device)) = (warp(), warp()) else { return };
+        let mut renderer = Renderer::new(renderer_device).unwrap();
+        let foreign = frame(&pool(&decoder_device));
+        for _ in 0..2 {
+            let err = renderer.render_to_image(&foreign, &look(), SIZE, SIZE).unwrap_err();
+            assert!(err.to_string().contains("another Direct3D 11 device"), "{err}");
+        }
+        assert_eq!(renderer.cached_decoder_views(), 0, "nothing of the foreign texture is kept");
+        assert!(renderer.begin_rgba16(&foreign, &look(), SIZE, SIZE).is_err());
+        assert_eq!(renderer.pictures_in_flight(), 0);
     }
 }
