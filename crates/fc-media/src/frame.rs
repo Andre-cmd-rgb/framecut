@@ -75,11 +75,19 @@ unsafe impl Sync for NativeTexture {}
 
 /// A GPU device owned by the renderer, handed to decoders so their frames land on the same
 /// device and can be sampled without copies.
-pub trait GpuDevice: Send + Sync + Debug {
+///
+/// # Safety
+///
+/// Providers call into the handle [`GpuDevice::native_handle`] returns (a D3D11 decoder reads
+/// the device's creation flags and immediate context and takes references to them), so an
+/// implementation must return either a null handle (decoders then don't share the device) or
+/// a live device of the type named there for [`GpuDevice::api`], the same one on every call,
+/// kept alive for as long as this object lives.
+pub unsafe trait GpuDevice: Send + Sync + Debug {
     fn api(&self) -> GpuApi;
     /// The native device: `ID3D11Device*`, `id<MTLDevice>`, `VkDevice` and so on. The
     /// renderer keeps it alive for as long as this object lives; decoders take their own
-    /// reference if they need one.
+    /// reference if they need one. See the trait's safety contract.
     fn native_handle(&self) -> *mut std::ffi::c_void;
 }
 

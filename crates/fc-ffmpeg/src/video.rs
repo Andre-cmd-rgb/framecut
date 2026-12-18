@@ -753,7 +753,8 @@ mod tests {
     #[derive(Debug)]
     struct Unshareable;
 
-    impl GpuDevice for Unshareable {
+    // SAFETY: a null handle, which providers never call into.
+    unsafe impl GpuDevice for Unshareable {
         fn api(&self) -> GpuApi {
             GpuApi::D3D11
         }

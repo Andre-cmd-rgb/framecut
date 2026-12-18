@@ -205,8 +205,10 @@ impl HwDevice {
             return Err("the renderer's GPU device has no native handle".into());
         }
         match device.api() {
+            // SAFETY: `GpuDevice`'s contract: a non-null handle of a D3D11 device is a live
+            // `ID3D11Device` while `device` lives, and `shared` takes its own references.
             #[cfg(windows)]
-            fc_media::GpuApi::D3D11 => d3d11::shared(native),
+            fc_media::GpuApi::D3D11 => unsafe { d3d11::shared(native) },
             api => Err(format!("decoders can't share a {api:?} device yet")),
         }
     }
@@ -341,7 +343,12 @@ mod d3d11 {
         }
     }
 
-    pub(super) fn shared(native: *mut c_void) -> Result<HwDevice, String> {
+    /// FFmpeg's D3D11VA device context on `native`.
+    ///
+    /// # Safety
+    ///
+    /// `native` is a live `ID3D11Device` for the duration of the call.
+    pub(super) unsafe fn shared(native: *mut c_void) -> Result<HwDevice, String> {
         // SAFETY: `native` is a live ID3D11Device. FFmpeg releases `device` and
         // `device_context` when the context is freed, so each gets its own reference.
         unsafe {

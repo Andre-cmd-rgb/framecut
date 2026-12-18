@@ -194,7 +194,8 @@ fn log_no_video_once(adapter: &str, error: &windows::core::Error) {
     }
 }
 
-impl GpuDevice for D3d11Device {
+// SAFETY: the handle is this object's own `ID3D11Device`, alive as long as it is.
+unsafe impl GpuDevice for D3d11Device {
     fn api(&self) -> GpuApi {
         GpuApi::D3D11
     }
