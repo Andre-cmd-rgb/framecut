@@ -255,6 +255,27 @@ pub fn pixel_layout(format: ffi::AVPixelFormat) -> PixelLayout {
     }
 }
 
+/// The color tags of a stream's codec parameters, read as plain numbers like
+/// [`frame_color_tags`]: demuxers store what the container says, which need not be a variant
+/// of the bindings' enums.
+///
+/// # Safety
+///
+/// `par` points to live codec parameters.
+// Unused until the probe reads its tags through it (the probe is being reworked).
+#[allow(dead_code)]
+pub unsafe fn codecpar_color_tags(par: *const ffi::AVCodecParameters) -> ColorTags {
+    // SAFETY: the fields are 4-byte integers in C (checked above) inside live parameters.
+    unsafe {
+        color_tags_raw(
+            ptr::addr_of!((*par).color_space).cast::<i32>().read(),
+            ptr::addr_of!((*par).color_primaries).cast::<i32>().read(),
+            ptr::addr_of!((*par).color_trc).cast::<i32>().read(),
+            ptr::addr_of!((*par).color_range).cast::<i32>().read(),
+        )
+    }
+}
+
 pub fn color_tags(
     space: ffi::AVColorSpace,
     primaries: ffi::AVColorPrimaries,
@@ -442,6 +463,25 @@ mod tests {
         }
         // SAFETY: a live frame.
         let tags = unsafe { frame_color_tags(frame.0) };
+        // The same through codec parameters, as a demuxer would store a container's tags.
+        // SAFETY: fresh parameters, written as integers, read, then freed.
+        unsafe {
+            let mut par = ffi::avcodec_parameters_alloc();
+            assert!(!par.is_null());
+            ptr::addr_of_mut!((*par).color_primaries)
+                .cast::<i32>()
+                .write(21);
+            ptr::addr_of_mut!((*par).color_space)
+                .cast::<i32>()
+                .write(ffi::AVColorSpace::AVCOL_SPC_BT709 as i32);
+            let tags = codecpar_color_tags(par);
+            assert_eq!(tags.primaries, ColorPrimaries::Other("21".into()));
+            assert_eq!(tags.matrix, MatrixCoefficients::Bt709);
+            ptr::addr_of_mut!((*par).color_primaries)
+                .cast::<i32>()
+                .write(2);
+            ffi::avcodec_parameters_free(&mut par);
+        }
         assert_eq!(tags.primaries, ColorPrimaries::Other("15".into()));
         assert_eq!(tags.transfer, TransferCharacteristic::Pq);
         // Put a valid value back before the frame is freed.
