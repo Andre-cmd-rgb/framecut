@@ -1,30 +1,47 @@
 //! The multitrack timeline: ruler, track headers, clips, playhead, zoom, scroll and drags.
 //!
-//! A drag shows a preview while the mouse moves and applies exactly one edit when it ends, so
-//! every drag is one undo step. All positions coming from the mouse are snapped to frames.
+//! Drawn in two layers, so the playhead moves without redrawing a single clip:
+//!
+//! - The clip lanes and track headers are a cached panel (`ui/panel.rs`), rebuilt only when
+//!   the sequence, the zoom, the scroll, the selection or a clip drag changes. Clips are kept
+//!   per track in a [`LaneCache`], built once per change to the project with their names and
+//!   short labels, so a rebuild finds the visible clips by binary search and touches nothing
+//!   off screen.
+//! - The ruler, the playhead and the timecode are drawn with the workspace on every frame,
+//!   which is cheap.
+//!
+//! Scrubbing moves the playhead on the next frame and asks the engine for at most one frame
+//! per drawn frame, the latest ([`Workspace::flush_seek`]). A clip drag shows a preview while
+//! the mouse moves and applies exactly one edit when it ends, so every drag is one undo step.
+//! All positions coming from the mouse are snapped to frames.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fc_core::{ClipId, MediaId, Rounding, Time, TrackId};
-use fc_timeline::{Edge, Edit, TrackFlags, TrackKind};
+use fc_timeline::{Edge, Edit, Sequence, TrackFlags, TrackKind};
 use gpui::{
-    Bounds, Context, CursorStyle, FontWeight, Hsla, ImageSource, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderImage, ScrollDelta,
-    ScrollEvent, Styled, TextAlign, TextRun, Window, canvas, div, fill, img, point, prelude::*, px,
-    size,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
+    FontWeight, Hitbox, HitboxBehavior, Hsla, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, Styled, TextAlign, TextRun, TruncateFrom, WeakEntity, Window, canvas, div, fill,
+    point, prelude::*, px, quad, size, transparent_black,
 };
 
 use crate::commands;
 use crate::icons::Icon;
 use crate::library::{HeadKey, Library};
+use crate::stats;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
 use crate::ui::menu::{MenuItem, MenuRow};
+use crate::ui::panel::{self, Panels};
 use crate::ui::{
-    HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, fit_name, header_note, header_title,
+    HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, header_note, header_title,
     icon_button, icon_toggle, keycap, panel_header, separator, tooltip,
 };
 use crate::workspace::{ViewerMode, Workspace};
@@ -35,7 +52,8 @@ pub const RULER_H: f32 = 26.0;
 pub const VIDEO_ROW: f32 = 44.0;
 pub const AUDIO_ROW: f32 = 34.0;
 const ROW_FILL_MAX: f32 = 1.8;
-pub const HEADER_W: f32 = 116.0;
+/// Track header width: ID, name and the track's buttons.
+pub const HEADER_W: f32 = 164.0;
 /// Clip label strip.
 const LABEL_H: f32 = 16.0;
 /// Average glyph width of the clip label font, for choosing a label that fits.
@@ -45,10 +63,14 @@ const EDGE_GRAB: f32 = 6.0;
 const SNAP_PX: f64 = 8.0;
 /// A press turns into a move after this many pixels.
 const DRAG_START_PX: f32 = 3.0;
+/// Clips this far beyond the lanes' edges are built too, so a small scroll shows no gap.
+const CULL_MARGIN_PX: f64 = 48.0;
+/// While a scrub is held past the lanes' edge, the timeline scrolls this often.
+const AUTOSCROLL_STEP: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TimelineDrag {
-    /// Scrubbing the playhead on the ruler.
+    /// Scrubbing the playhead on the ruler or in empty lane space.
     Playhead,
     Move {
         clip: ClipId,
@@ -133,6 +155,164 @@ impl Workspace {
     }
 }
 
+/// One clip as the lanes draw it, worked out once per change to the project.
+#[derive(Debug, Clone)]
+pub(crate) struct LaneClip {
+    pub id: ClipId,
+    pub start: Time,
+    pub duration: Time,
+    /// Start and end in (fractional) frames, for finding the visible clips.
+    pub start_f: f64,
+    pub end_f: f64,
+    pub media: MediaId,
+    pub source_in: Time,
+    pub generator: bool,
+    /// The name, then shorter forms for narrow clips (`A001…C075`, `C075`), with their
+    /// lengths in characters.
+    pub names: [SharedString; 3],
+    pub name_chars: [usize; 3],
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LaneTrack {
+    pub id: TrackId,
+    pub kind: TrackKind,
+    pub flags: TrackFlags,
+    /// `V1`, `A2`: what keys and messages call the track.
+    pub label: SharedString,
+    /// The name the user gave it, if any.
+    pub name: Option<SharedString>,
+    /// Sorted by start, never overlapping.
+    pub clips: Vec<LaneClip>,
+}
+
+/// The sequence as the lanes draw it, rebuilt only when the project or the media names
+/// change (never for a zoom, a scroll or a playhead move).
+#[derive(Debug, Default)]
+pub struct LaneCache {
+    key: Option<(u64, u64, usize, u64)>,
+    /// Top to bottom: the highest video track first, then A1, A2...
+    pub(crate) tracks: Vec<LaneTrack>,
+    /// Where each clip is: track and index.
+    index: HashMap<ClipId, (usize, usize)>,
+    pub clips: usize,
+    /// Clips on V1, for the header's summary.
+    pub shots: usize,
+    pub duration: Time,
+    /// Every clip edge, zero and the end, sorted: what the playhead snaps to.
+    pub edges: Vec<Time>,
+}
+
+/// `name` and the shorter forms [`crate::ui::fit_name`] would pick for narrow clips.
+fn name_forms(name: &str) -> ([SharedString; 3], [usize; 3]) {
+    let full: SharedString = name.to_string().into();
+    let mut forms = [full.clone(), full.clone(), full];
+    if let (Some((first, _)), Some((_, last))) = (name.split_once('_'), name.rsplit_once('_'))
+        && !last.is_empty()
+    {
+        forms[1] = format!("{first}\u{2026}{last}").into();
+        forms[2] = last.to_string().into();
+    }
+    let chars = [
+        forms[0].chars().count(),
+        forms[1].chars().count(),
+        forms[2].chars().count(),
+    ];
+    (forms, chars)
+}
+
+impl LaneClip {
+    /// The label that fits `width` pixels: the name, else a shorter form, else the name for
+    /// the label to cut with an ellipsis. `None` when there is no room for text.
+    fn label(&self, width: f64) -> Option<SharedString> {
+        let room = width - 10.0;
+        if room < 2.0 * LABEL_CHAR_W {
+            return None;
+        }
+        let fits = self
+            .names
+            .iter()
+            .zip(self.name_chars)
+            .find(|(_, n)| *n as f64 * LABEL_CHAR_W <= room)
+            .map(|(name, _)| name.clone());
+        Some(fits.unwrap_or_else(|| self.names[0].clone()))
+    }
+}
+
+/// The clips of `clips` (sorted, not overlapping) that reach into frames `from..to`.
+pub(crate) fn visible(clips: &[LaneClip], from: f64, to: f64) -> Range<usize> {
+    let first = clips.partition_point(|c| c.end_f < from);
+    let end = clips.partition_point(|c| c.start_f <= to);
+    first..end.max(first)
+}
+
+impl LaneCache {
+    /// Builds the cache for `seq`, naming clips with `name`.
+    pub(crate) fn build(seq: &Sequence, name: impl Fn(&fc_timeline::Clip) -> String) -> LaneCache {
+        let rate = seq.frame_rate().as_rational();
+        let frames = |t: Time| (t.seconds() * rate).to_f64();
+        let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
+        let order = video.into_iter().rev().chain(seq.tracks_of(TrackKind::Audio));
+        let mut cache = LaneCache {
+            duration: seq.duration(),
+            ..LaneCache::default()
+        };
+        let mut edges = vec![Time::ZERO, seq.duration()];
+        for track in order {
+            let clips: Vec<LaneClip> = track
+                .clips()
+                .iter()
+                .map(|c| {
+                    let (names, name_chars) = name_forms(&name(c));
+                    edges.extend([c.timeline_start, c.timeline_end()]);
+                    LaneClip {
+                        id: c.id,
+                        start: c.timeline_start,
+                        duration: c.duration,
+                        start_f: frames(c.timeline_start),
+                        end_f: frames(c.timeline_end()),
+                        media: c.media,
+                        source_in: c.source_in,
+                        generator: c.is_generator(),
+                        names,
+                        name_chars,
+                    }
+                })
+                .collect();
+            let t = cache.tracks.len();
+            for (i, c) in clips.iter().enumerate() {
+                cache.index.insert(c.id, (t, i));
+            }
+            cache.clips += clips.len();
+            cache.tracks.push(LaneTrack {
+                id: track.id(),
+                kind: track.kind(),
+                flags: track.flags(),
+                label: crate::names::track_label(seq, track.id()).into(),
+                name: track
+                    .name()
+                    .filter(|n| !n.is_empty())
+                    .map(|n| SharedString::from(n.to_string())),
+                clips,
+            });
+        }
+        cache.shots = seq
+            .tracks_of(TrackKind::Video)
+            .next()
+            .map_or(0, |t| t.clips().len());
+        edges.sort();
+        edges.dedup();
+        cache.edges = edges;
+        cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clip(&self, id: ClipId) -> Option<&LaneClip> {
+        let &(t, i) = self.index.get(&id)?;
+        self.tracks.get(t)?.clips.get(i)
+    }
+}
+
 /// A clip's box in its lane, in whole pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ClipBox {
@@ -175,7 +355,34 @@ fn clip_box(
     })
 }
 
+/// The scroll offset that keeps `0..content` inside a view `view` tall.
+fn clamp_scroll(scroll: f32, content: f32, view: f32) -> f32 {
+    scroll.clamp(0.0, (content - view).max(0.0))
+}
+
 impl Workspace {
+    /// Rebuilds the lane cache if the project or the media names changed since it was built.
+    pub(crate) fn refresh_lane_cache(&mut self) {
+        let key = (
+            self.file.id(),
+            self.file.generation(),
+            self.seq,
+            self.library_rev,
+        );
+        if self.tl.cache.key == Some(key) {
+            return;
+        }
+        let seq = self
+            .project
+            .sequence(self.seq)
+            .expect("the open sequence exists");
+        let mut cache = LaneCache::build(seq, |c| {
+            crate::names::clip_name(c, &self.media, &self.project)
+        });
+        cache.key = Some(key);
+        self.tl.cache = cache;
+    }
+
     /// Tracks top to bottom: highest video track first, then A1, A2...
     fn rows(&self) -> Vec<(TrackId, TrackKind, f32)> {
         let seq = self.sequence();
@@ -192,11 +399,27 @@ impl Workspace {
             .collect()
     }
 
+    fn row_height(&self, kind: TrackKind) -> f32 {
+        let base = match kind {
+            TrackKind::Video => VIDEO_ROW,
+            TrackKind::Audio => AUDIO_ROW,
+        };
+        (base * self.tl.row_fill).floor()
+    }
+
     /// Height of all tracks at their base size.
     fn base_rows_height(&self) -> f32 {
         let seq = self.sequence();
         seq.tracks_of(TrackKind::Video).count() as f32 * VIDEO_ROW
             + seq.tracks_of(TrackKind::Audio).count() as f32 * AUDIO_ROW
+    }
+
+    /// Height of all tracks as drawn now.
+    fn rows_height(&self) -> f32 {
+        self.sequence()
+            .tracks()
+            .map(|t| self.row_height(t.kind()))
+            .sum()
     }
 
     /// How much taller than their base height tracks are drawn so they fill `lanes_h`.
@@ -226,6 +449,7 @@ impl Workspace {
         wanted.min(max).max(crate::settings::MIN_TIMELINE)
     }
 
+    /// The track under window y. The lanes' recorded bounds move with the vertical scroll.
     fn row_at_y(&self, y: Pixels) -> Option<(TrackId, TrackKind)> {
         let lanes = self.tl.lanes.get();
         let mut top = f32::from(lanes.origin.y);
@@ -241,6 +465,10 @@ impl Workspace {
 
     fn lanes_x(&self, x: Pixels) -> f64 {
         f64::from(f32::from(x - self.tl.lanes.get().origin.x))
+    }
+
+    fn lanes_width(&self) -> f64 {
+        f64::from(f32::from(self.tl.lanes.get().size.width))
     }
 
     fn snap_threshold(&self) -> Time {
@@ -263,9 +491,127 @@ impl Workspace {
         v
     }
 
-    fn playhead_to_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let t = self.tl.scale.time_at_x(self.lanes_x(x), Rounding::Down);
-        self.seek_timeline(t, cx);
+    /// What the playhead snaps to while scrubbing: clip edges, zero, the end, the timeline's
+    /// marks and transition spans. Collected once when the scrub starts.
+    fn playhead_snap_targets(&self) -> Vec<Time> {
+        let mut v = self.tl.cache.edges.clone();
+        v.extend(self.timeline_marks.mark_in);
+        v.extend(self.timeline_marks.mark_out);
+        let seq = self.sequence();
+        for track in seq.tracks() {
+            for tr in track.transitions() {
+                if let Some(span) = track.transition_span(tr) {
+                    v.extend([span.start, span.end]);
+                }
+            }
+        }
+        v
+    }
+
+    /// The last frame's start: nothing is shown after it.
+    fn last_frame(&self) -> Time {
+        let rate = self.rate();
+        let end = self.sequence().duration();
+        rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0))
+    }
+
+    /// Mouse down on the ruler or in empty lane space: the playhead follows the pointer
+    /// until the button is released.
+    fn start_scrub(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.set_viewer_mode(ViewerMode::Timeline, cx);
+        self.tl.drag = Some(TimelineDrag::Playhead);
+        self.tl.scrub_targets = self.playhead_snap_targets();
+        self.scrub_to_x(e.position.x, e.modifiers, cx);
+    }
+
+    /// Moves the playhead to the frame under window x at once (the engine follows at the next
+    /// frame, see [`Workspace::flush_seek`]). Snaps to clip edges, marks and transitions;
+    /// Alt flips snapping for the drag. Past the lanes' edges, the timeline scrolls.
+    fn scrub_to_x(&mut self, x: Pixels, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let width = self.lanes_width();
+        let lx = self.lanes_x(x);
+        let over = if lx < 0.0 {
+            lx
+        } else if width > 0.0 && lx > width {
+            lx - width
+        } else {
+            0.0
+        };
+        self.set_autoscroll(over, cx);
+        let lx = if width > 0.0 { lx.clamp(0.0, width) } else { lx };
+        let mut t = self.tl.scale.time_at_x(lx, Rounding::Down);
+        if self.tl.snapping != modifiers.alt {
+            t = snap_to(t, &self.tl.scrub_targets, self.snap_threshold()).0;
+        }
+        self.scrub_to(t, cx);
+    }
+
+    /// The playhead goes to `t` (snapped down to a frame, inside the sequence) now; one seek
+    /// for the latest such move goes out with the next frame.
+    fn scrub_to(&mut self, t: Time, cx: &mut Context<Self>) {
+        let rate = self.rate();
+        let t = snap_to_frame(t.max(Time::ZERO), rate, Rounding::Down).min(self.last_frame());
+        if t != self.playhead {
+            self.playhead = t;
+            self.tl.pending_seek = Some(t);
+            cx.notify();
+        }
+    }
+
+    /// Sends the latest asked-for seeks (timeline and source viewer) to the engine. Called once
+    /// per drawn frame (from the workspace's render) and when a scrub ends, so scrubbing seeks
+    /// at most once a frame.
+    pub(crate) fn flush_seek(&mut self) {
+        if let Some(t) = self.tl.pending_seek.take() {
+            stats::seek();
+            self.tl.seek_target = Some(t);
+            self.timeline_transport.seek(t);
+        }
+        if let Some(t) = self.source_seek.take() {
+            stats::seek();
+            self.source_seek_target = Some(t);
+            self.source_transport.seek(t);
+        }
+    }
+
+    /// Starts, keeps or stops scrolling for a scrub held `over` pixels past the lanes' edge
+    /// (negative: left). Runs only while the button is held there.
+    fn set_autoscroll(&mut self, over: f64, cx: &mut Context<Self>) {
+        self.tl.autoscroll_over = over;
+        if over == 0.0 {
+            self.tl.autoscroll = None;
+            return;
+        }
+        if self.tl.autoscroll.is_some() {
+            return;
+        }
+        self.tl.autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTOSCROLL_STEP).await;
+                let go = this
+                    .update(cx, |this, cx| this.autoscroll_step(cx))
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One step of auto-scroll: faster the further past the edge, and the playhead stays at
+    /// the edge. Returns whether to keep going.
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let over = self.tl.autoscroll_over;
+        if over == 0.0 || self.tl.drag != Some(TimelineDrag::Playhead) {
+            return false;
+        }
+        let step = (over.abs() * 0.5).clamp(4.0, 80.0) * over.signum();
+        self.tl.scale.scroll_by_px(step);
+        let edge = if over < 0.0 { 0.0 } else { self.lanes_width() };
+        let t = self.tl.scale.time_at_x(edge, Rounding::Down);
+        self.scrub_to(t, cx);
+        cx.notify();
+        true
     }
 
     fn start_clip_drag(&mut self, clip: ClipId, e: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -366,7 +712,7 @@ impl Workspace {
         // Alt (Option) turns snapping off for one drag, as in most editors.
         let snapping = self.tl.snapping && !modifiers.alt;
         match drag {
-            TimelineDrag::Playhead => self.playhead_to_x(pos.x, cx),
+            TimelineDrag::Playhead => self.scrub_to_x(pos.x, modifiers, cx),
             TimelineDrag::Move {
                 clip,
                 start,
@@ -418,11 +764,14 @@ impl Workspace {
                     ..
                 }) = &mut self.tl.drag
                 {
+                    let changed = *dl != delta || *tg != new_target || !*ac;
                     *dl = delta;
                     *tg = new_target;
                     *ac = true;
+                    if changed {
+                        cx.notify();
+                    }
                 }
-                cx.notify();
             }
             TimelineDrag::Trim {
                 clip,
@@ -481,10 +830,12 @@ impl Workspace {
                         delta = delta.max(-(c.duration - one));
                     }
                 }
-                if let Some(TimelineDrag::Trim { delta: dl, .. }) = &mut self.tl.drag {
+                if let Some(TimelineDrag::Trim { delta: dl, .. }) = &mut self.tl.drag
+                    && *dl != delta
+                {
                     *dl = delta;
+                    cx.notify();
                 }
-                cx.notify();
             }
         }
     }
@@ -495,7 +846,13 @@ impl Workspace {
         };
         let with_linked = self.tl.linked;
         match drag {
-            TimelineDrag::Playhead => {}
+            TimelineDrag::Playhead => {
+                self.tl.autoscroll = None;
+                self.tl.autoscroll_over = 0.0;
+                self.tl.scrub_targets = Vec::new();
+                // The exact final frame, at once.
+                self.flush_seek();
+            }
             TimelineDrag::Move {
                 clip,
                 orig_start,
@@ -590,50 +947,81 @@ impl Workspace {
         out
     }
 
+    /// Wheel and trackpad over the tracks. Pixel deltas (trackpads) scroll by exactly that
+    /// much, sideways and up and down. A mouse wheel scrolls the tracks up and down when they
+    /// overflow, else along the timeline; Shift scrolls along it. Ctrl (Cmd) zooms around the
+    /// pointer.
     fn timeline_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (dx, dy) = match e.delta {
-            ScrollDelta::Pixels(p) => (f64::from(f32::from(p.x)), f64::from(f32::from(p.y))),
-            ScrollDelta::Lines(l) => (f64::from(l.x) * 40.0, f64::from(l.y) * 40.0),
+        let width = self.lanes_width().max(1.0);
+        let overflow = self.rows_height() > self.tl.view_h + 0.5;
+        let (dx, dy, lines) = match e.delta {
+            ScrollDelta::Pixels(p) => (f64::from(f32::from(p.x)), f64::from(f32::from(p.y)), false),
+            ScrollDelta::Lines(l) => (f64::from(l.x), f64::from(l.y), true),
         };
         if e.modifiers.control || e.modifiers.platform {
-            let anchor = self.lanes_x(e.position.x);
-            self.tl.scale.zoom_around((dy * 0.004).exp(), anchor);
+            let anchor = self.lanes_x(e.position.x).clamp(0.0, width);
+            // A wheel notch (3 lines) zooms by a quarter; trackpads by how far they move.
+            let factor = if lines {
+                1.08f64.powf(dy)
+            } else {
+                (dy * 0.004).exp()
+            };
+            self.tl.scale.zoom_around(factor, anchor);
         } else {
-            let d = if dx.abs() > dy.abs() { -dx } else { -dy };
-            self.tl.scale.scroll_by_px(d);
+            // A wheel line moves a thirtieth of the lanes, at least 24 px.
+            let line = (width / 30.0).max(24.0);
+            let (dx, dy) = if lines { (dx * line, dy * line) } else { (dx, dy) };
+            let (along, down) = if e.modifiers.shift || !overflow {
+                // Shift, or tracks with nothing to scroll down to: a vertical swipe or wheel
+                // scrolls along the timeline.
+                (if dx.abs() > dy.abs() { -dx } else { -dy }, 0.0)
+            } else {
+                (-dx, -dy)
+            };
+            self.tl.scale.scroll_by_px(along);
+            if down != 0.0 {
+                let content = self.rows_height();
+                self.tl.scroll_y =
+                    clamp_scroll(self.tl.scroll_y + down as f32, content, self.tl.view_h);
+            }
         }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// A trackpad pinch zooms around its center.
+    fn timeline_pinch(&mut self, e: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let width = self.lanes_width().max(1.0);
+        let anchor = self.lanes_x(e.position.x).clamp(0.0, width);
+        self.tl
+            .scale
+            .zoom_around(f64::from(1.0 + e.delta).max(0.1), anchor);
         cx.stop_propagation();
         cx.notify();
     }
 
     fn render_track_header(
         &self,
-        track: TrackId,
-        kind: TrackKind,
+        track: &LaneTrack,
         height: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let flags = self
-            .sequence()
-            .track(track)
-            .map(|t| t.flags())
-            .unwrap_or_default();
-        let label = self.track_label(track);
-        let flag_button = move |id: &'static str,
+        let (id, kind, flags) = (track.id, track.kind, track.flags);
+        let flag_button = move |name: &'static str,
                                 glyph: Icon,
                                 on: bool,
                                 tip: &'static str,
                                 set: fn(&mut TrackFlags),
                                 theme: &Theme,
                                 cx: &mut Context<Self>| {
-            icon_toggle((id, track.0), glyph, on, theme)
+            icon_toggle((name, id.0), glyph, on, theme)
                 .size(px(22.))
                 .tooltip(tooltip(tip, None))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut f = flags;
                     set(&mut f);
-                    this.set_track_flags(track, f, cx);
+                    this.set_track_flags(id, f, cx);
                 }))
         };
         let (mute_glyph, mute_tip) = match (kind, flags.muted) {
@@ -650,18 +1038,32 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(1.))
-            .pl_3()
+            .pl(px(10.))
             .pr_1()
             .border_b_1()
             .border_color(theme.border_soft)
             .bg(theme.panel)
             .child(
                 div()
+                    .w(px(22.))
+                    .flex_none()
+                    .font(mono_font())
+                    .text_size(px(TEXT_XS))
+                    .text_color(theme.text_dim)
+                    .child(track.label.clone()),
+            )
+            .child(
+                div()
                     .flex_1()
+                    .min_w_0()
+                    .ml_1()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(TEXT_SMALL))
                     .text_color(theme.text_muted)
-                    .child(label),
+                    .children(track.name.clone()),
             )
             .child(flag_button(
                 "lock",
@@ -698,21 +1100,22 @@ impl Workspace {
             })
     }
 
+    /// How a clip is painted, or `None` when it is off screen. `top` is its lane's top in the
+    /// lanes, `head` what shows at its head, `opacity` below 1 for a dimmed clip.
     #[allow(clippy::too_many_arguments)]
-    fn render_clip(
+    fn clip_paint(
         &self,
-        clip: ClipId,
+        clip: &LaneClip,
         placement: Placement,
         kind: TrackKind,
+        top: f32,
         row_h: f32,
         width: f64,
         head: Head,
-        ghost_origin: bool,
-        dimmed: bool,
-        locked: bool,
+        opacity: f32,
+        interactive: bool,
         theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    ) -> Option<ClipPaint> {
         let b = clip_box(
             &self.tl.scale,
             placement.start,
@@ -721,11 +1124,8 @@ impl Workspace {
             width,
             row_h,
         )?;
-        let w = f64::from(b.width);
-        let (left, clip_w, clip_h) = (b.left, b.width, b.height);
-        let selected = self.selection.contains_clip(clip);
-        let generator = self.sequence().clip(clip).is_some_and(|c| c.is_generator());
-        let color = match (kind, generator, selected) {
+        let selected = self.selection.contains_clip(clip.id);
+        let color = match (kind, clip.generator, selected) {
             (TrackKind::Video, true, false) => theme.clip_title,
             (TrackKind::Video, true, true) => theme.clip_title_selected,
             (TrackKind::Video, false, false) => theme.clip_video,
@@ -733,274 +1133,280 @@ impl Workspace {
             (TrackKind::Audio, _, false) => theme.clip_audio,
             (TrackKind::Audio, _, true) => theme.clip_audio_selected,
         };
-        let name = self
-            .sequence()
-            .clip(clip)
-            .map(|c| self.clip_name(c))
-            .unwrap_or_default();
-        let label = fit_name(&name, f64::from(clip_w) - 10.0, LABEL_CHAR_W);
-        let mut el = div()
-            .absolute()
-            .left(px(left))
-            .top(px(3.))
-            .h(px(clip_h))
-            .w(px(clip_w))
-            .bg(color)
-            .border_1()
-            .border_color(if selected { theme.accent } else { color })
-            .when(!selected && !locked && !ghost_origin, |d| {
-                let outline = theme.overlay_line;
-                d.hover(move |s| s.border_color(outline))
-            })
-            .rounded(px(3.))
-            .overflow_hidden()
-            .when(ghost_origin, |d| d.opacity(0.3))
-            .when(dimmed && !ghost_origin, |d| d.opacity(0.45))
-            .when_some(label, |d, label| {
-                d.child(
-                    div()
-                        .h(px(LABEL_H))
-                        .px_1p5()
-                        .flex()
-                        .items_center()
-                        .text_size(px(TEXT_XS))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.clip_text)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(label),
-                        ),
-                )
-            })
-            // The frame at the clip's in point, at the head of video clips with room for it.
-            .when_some(b.thumb, |d, (thumb_w, thumb_h)| {
-                let slot = div()
-                    .absolute()
-                    .left(px(1.))
-                    .top(px(LABEL_H))
-                    .w(px(thumb_w))
-                    .h(px(thumb_h))
-                    .rounded(px(2.))
-                    .overflow_hidden();
-                match &head {
-                    Head::Image(image) => {
-                        d.child(slot.child(img(ImageSource::Render(image.clone())).size_full()))
-                    }
-                    // On its way: rendered first once the slot is on screen.
-                    pending => match pending.promoter(&self.library) {
-                        Some(promote) => d.child(slot.child(promote.size_full())),
-                        None => d,
-                    },
-                }
-            });
-        if kind == TrackKind::Audio && w > 24.0 {
-            // A quiet center line until waveforms arrive from the audio crate.
-            el = el.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(LABEL_H + (clip_h - LABEL_H) * 0.5 - 1.0))
-                    .h(px(1.))
-                    .bg(theme.clip_audio_wave.opacity(0.55)),
-            );
-        }
-        if !locked && !ghost_origin {
-            el = el
-                .cursor(CursorStyle::PointingHand)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.start_clip_drag(clip, e, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                        this.clip_menu(clip, e.position, window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(EDGE_GRAB))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                this.start_trim(clip, Edge::In, e, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(EDGE_GRAB))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                this.start_trim(clip, Edge::Out, e, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
-                );
-        }
-        Some(el.into_any_element())
+        let bounds = Bounds::new(
+            point(px(b.left), px(top + 3.0)),
+            size(px(b.width), px(b.height)),
+        );
+        // The frame at the clip's in point sits below the label, inside the border.
+        let thumb = match (b.thumb, head) {
+            (None, _) | (_, Head::None) => None,
+            (Some((w, h)), head) => Some((
+                Bounds::new(
+                    point(px(b.left + 2.0), px(top + 4.0 + LABEL_H)),
+                    size(px(w), px(h)),
+                ),
+                head,
+            )),
+        };
+        Some(ClipPaint {
+            id: clip.id,
+            bounds,
+            color,
+            selected,
+            label: clip.label(f64::from(b.width)),
+            thumb,
+            wave: kind == TrackKind::Audio && b.width > 24.0,
+            opacity,
+            interactive,
+        })
     }
 
-    pub fn render_timeline(
-        &mut self,
-        theme: &Theme,
-        height: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    /// The lanes panel's key: everything [`Workspace::render_lanes`] draws. Not the playhead.
+    pub(crate) fn lanes_key(&self, h: &mut panel::KeyHasher, cx: &gpui::App) {
+        h.add(self.file.id())
+            .add(self.file.generation())
+            .add(self.seq)
+            .add(self.library_rev)
+            .add_f64(self.tl.scale.px_per_frame)
+            .add_f64(self.tl.scale.scroll_frames)
+            .add_f32(self.tl.scroll_y)
+            .add_f32(self.tl.row_fill)
+            .add(&self.selection)
+            .add(cx.global::<Theme>().dark)
+            .add(self.page as u8)
+            // Frames at clips' heads are asked for only while nothing plays.
+            .add(self.timeline_rate.is_zero() && self.source_rate.is_zero());
+        match &self.tl.drag {
+            None | Some(TimelineDrag::Playhead) => h.add(0u8),
+            Some(TimelineDrag::Move {
+                clip,
+                delta,
+                target,
+                active,
+                ..
+            }) => h.add(1u8).add(clip).add(delta).add(target).add(active),
+            Some(TimelineDrag::Trim {
+                clip, edge, delta, ..
+            }) => h.add(2u8).add(clip).add(*edge == Edge::In).add(delta),
+        };
+    }
+
+    /// Track headers and clip lanes: the timeline's cached panel. The lanes are one painted
+    /// element: only clips within the visible frames are worked out, and nothing is laid out
+    /// per clip, so the rebuild a scroll or a zoom needs stays cheap.
+    pub(crate) fn render_lanes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.global::<Theme>().clone();
         let mac = self.is_mac(cx);
-        // The timeline spans the window, so its track area width is known before layout.
+        self.refresh_lane_cache();
         let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
-        if !self.tl.fitted && width > 0.0 {
-            let d = self.sequence().duration();
-            self.tl.scale.fit(d, width);
-            self.tl.fitted = true;
-        }
-        // Tracks grow to fill the panel, so a short sequence leaves no empty band below.
-        self.tl.row_fill = self.row_fill_for(height - HEADER - RULER_H - 1.0);
         let scale = self.tl.scale;
-        let rate = self.rate();
-        let rows = self.rows();
         let placements = self.drag_placements();
-        let playhead_tc = timecode(self.playhead, rate);
-        let seq = self.sequence();
-        let clip_count: usize = seq.tracks().map(|t| t.clips().len()).sum();
-        let shots = seq
-            .tracks_of(TrackKind::Video)
-            .next()
-            .map_or(0, |t| t.clips().len());
-        let seq_duration = seq.duration();
-        // The frame at the in point of each video clip on screen with room to show it.
-        let wanted: Vec<(ClipId, MediaId, Time)> = rows
-            .iter()
-            .filter(|r| r.1 == TrackKind::Video)
-            .filter_map(|&(id, kind, h)| Some((seq.track(id)?, kind, h)))
-            .flat_map(|(t, kind, h)| {
-                t.clips().iter().filter_map(move |c| {
-                    clip_box(&scale, c.timeline_start, c.duration, kind, width, h)?.thumb?;
-                    Some((c.id, c.media, c.source_in))
-                })
-            })
-            .collect();
-        let heads: HashMap<ClipId, Head> = wanted
-            .into_iter()
-            .map(|(id, media, source_in)| (id, self.head(media, source_in)))
-            .collect();
+        let moving = matches!(self.tl.drag, Some(TimelineDrag::Move { .. }));
         // A trim at the head changes the in point: its preview shows no frame until it lands.
         let head_trim = matches!(
             self.tl.drag,
             Some(TimelineDrag::Trim { edge: Edge::In, .. })
         );
-
-        // Track headers.
-        let headers = rows
-            .iter()
-            .map(|&(id, kind, h)| {
-                self.render_track_header(id, kind, h, theme, cx)
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-
-        // Lanes with clips.
-        let mut lanes = Vec::new();
-        for &(track_id, kind, h) in &rows {
-            let Some(track) = self.sequence().track(track_id) else {
-                continue;
-            };
-            let flags = track.flags();
-            let mut clips: Vec<gpui::AnyElement> = Vec::new();
-            for c in track.clips() {
+        let margin = CULL_MARGIN_PX / scale.px_per_frame;
+        let from = scale.scroll_frames - margin;
+        let to = scale.scroll_frames + width / scale.px_per_frame + margin;
+        let tracks = std::mem::take(&mut self.tl.cache.tracks);
+        let mut headers = Vec::with_capacity(tracks.len());
+        let mut rows = Vec::with_capacity(tracks.len());
+        let mut clips = Vec::new();
+        let mut top = 0.0f32;
+        for track in &tracks {
+            let h = self.row_height(track.kind);
+            headers.push(self.render_track_header(track, h, &theme, cx).into_any_element());
+            let flags = track.flags;
+            let dim = if flags.muted { 0.45 } else { 1.0 };
+            for c in &track.clips[visible(&track.clips, from, to)] {
                 let moved = placements.contains_key(&c.id);
-                let p = Placement {
-                    track: track_id,
-                    start: c.timeline_start,
-                    duration: c.duration,
-                };
-                let ghost_origin = moved && matches!(self.tl.drag, Some(TimelineDrag::Move { .. }));
-                if moved && !ghost_origin {
+                let ghost = moved && moving;
+                if moved && !ghost {
                     continue; // trims draw only the preview
                 }
-                clips.extend(self.render_clip(
-                    c.id,
+                let p = Placement {
+                    track: track.id,
+                    start: c.start,
+                    duration: c.duration,
+                };
+                let head = match clip_box(&scale, c.start, c.duration, track.kind, width, h) {
+                    Some(ClipBox { thumb: Some(_), .. }) => self.head(c.media, c.source_in),
+                    _ => Head::None,
+                };
+                let opacity = if ghost { 0.3 } else { dim };
+                let interactive = !ghost && !flags.locked;
+                clips.extend(self.clip_paint(
+                    c,
                     p,
-                    kind,
+                    track.kind,
+                    top,
                     h,
                     width,
-                    heads.get(&c.id).cloned().unwrap_or(Head::None),
-                    ghost_origin,
-                    flags.muted,
-                    flags.locked,
-                    theme,
-                    cx,
+                    head,
+                    opacity,
+                    interactive,
+                    &theme,
                 ));
             }
             // Previews of dragged clips that land on this track.
             for (&id, p) in &placements {
-                if p.track == track_id {
-                    // A moved clip keeps its frame (looked up by its in point, which a move
-                    // does not change); requests wait for the drop.
-                    let head = match self.sequence().clip(id) {
-                        Some(c) if !head_trim => self
-                            .head_frame(c.media, c.source_in, false)
-                            .map_or(Head::None, Head::Image),
-                        _ => Head::None,
-                    };
-                    clips.extend(self.render_clip(
-                        id,
-                        *p,
-                        kind,
-                        h,
-                        width,
-                        head,
-                        false,
-                        flags.muted,
-                        true,
-                        theme,
-                        cx,
-                    ));
+                if p.track != track.id {
+                    continue;
                 }
+                let Some(c) = self.lane_clip_in(&tracks, id) else {
+                    continue;
+                };
+                // A moved clip keeps its frame (looked up by its in point, which a move does
+                // not change); requests wait for the drop.
+                let head = if head_trim {
+                    Head::None
+                } else {
+                    self.head_frame(c.media, c.source_in, false)
+                        .map_or(Head::None, Head::Image)
+                };
+                clips.extend(self.clip_paint(
+                    &c,
+                    *p,
+                    track.kind,
+                    top,
+                    h,
+                    width,
+                    head,
+                    dim,
+                    false,
+                    &theme,
+                ));
             }
-            lanes.push(
-                div()
-                    .h(px(h))
-                    .flex_none()
-                    .relative()
-                    .border_b_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.sunken)
-                    .children(clips)
-                    .when(flags.locked, |d| {
-                        d.child(div().absolute().size_full().bg(theme.track_off))
-                    })
-                    .into_any_element(),
-            );
+            rows.push(RowPaint {
+                top,
+                height: h,
+                locked: flags.locked,
+            });
+            top += h;
         }
+        let empty = tracks.iter().all(|t| t.clips.is_empty());
+        self.tl.cache.tracks = tracks;
+        // Its time counts with the timeline's prepaint (`stats::timed`), where GPUI builds it.
+        stats::lanes_built((clips.len() + headers.len()) as u32);
 
-        // Ruler: ticks and labels painted directly.
+        // An empty sequence says how to fill it.
+        let empty_hint = empty.then(|| {
+            let keys = |a: Option<&'static commands::Command>| {
+                a.and_then(|c| commands::shortcut(c, mac))
+                    .unwrap_or_default()
+            };
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .text_size(px(TEXT_SMALL))
+                .text_color(theme.text_dim)
+                .child("Select a clip in Media, mark")
+                .child(keycap(
+                    keys(commands::command_for::<commands::MarkIn>()),
+                    &theme,
+                ))
+                .child(keycap(
+                    keys(commands::command_for::<commands::MarkOut>()),
+                    &theme,
+                ))
+                .child("and press")
+                .child(keycap(
+                    keys(commands::command_for::<commands::AppendToTimeline>()),
+                    &theme,
+                ))
+                .child("to append it here")
+        });
+
+        let painted = Rc::new(LanesPaint {
+            rows,
+            clips,
+            colors: LaneColors::new(&theme),
+            hover: !matches!(
+                self.tl.drag,
+                Some(TimelineDrag::Move { .. } | TimelineDrag::Trim { .. })
+            ),
+        });
+        let lanes = self.lanes_element(painted, top, cx);
+        let content = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(-self.tl.scroll_y))
+            .flex()
+            .child(
+                div()
+                    .w(px(HEADER_W))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.panel)
+                    .children(headers),
+            )
+            .child(div().w(px(1.)).flex_none().self_stretch().bg(theme.border))
+            .child(lanes);
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(theme.app_bg)
+            .child(content)
+            .children(empty_hint)
+            .into_any_element()
+    }
+
+    /// The painted lanes, `height` tall: lane backgrounds, clips and locked veils, with one
+    /// hitbox per clip and per clip edge for cursors and presses.
+    fn lanes_element(
+        &self,
+        painted: Rc<LanesPaint>,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ws = cx.entity().downgrade();
+        let lanes_cell = Rc::clone(&self.tl.lanes);
+        let promote = Promote {
+            heads: self.library.head_frames().clone(),
+            posters: self.library.thumbnails().clone(),
+        };
+        let for_prepaint = Rc::clone(&painted);
+        div().flex_1().min_w_0().h(px(height)).child(
+            canvas(
+                move |bounds, window, _| {
+                    lanes_cell.set(bounds);
+                    prepaint_lanes(&for_prepaint, bounds, window)
+                },
+                move |bounds, hits, window, cx| {
+                    paint_lanes(&painted, bounds, hits, &ws, &promote, window, cx)
+                },
+            )
+            .size_full(),
+        )
+    }
+
+    /// The ruler panel's key: its zoom, scroll and the timeline's marks.
+    pub(crate) fn ruler_key(&self, h: &mut panel::KeyHasher) {
+        let marks = self.timeline_marks;
+        h.add_f64(self.tl.scale.px_per_frame)
+            .add_f64(self.tl.scale.scroll_frames)
+            .add(self.tl.scale.rate)
+            .add(marks.mark_in)
+            .add(marks.mark_out);
+    }
+
+    /// The ruler's ticks, labels and marked range: a cached panel, redrawn for a zoom, a
+    /// scroll or new marks only. A press scrubs. The playhead is drawn over it.
+    pub(crate) fn render_ruler(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.global::<Theme>().clone();
+        let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
+        let scale = self.tl.scale;
         let ruler_colors = (theme.text_dim, theme.text_muted, theme.border);
-        let ruler = canvas(
+        let ticks = canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| paint_ruler(bounds, scale, ruler_colors, window, cx),
         )
@@ -1024,150 +1430,152 @@ impl Workspace {
                 })
             }
         };
-        let ruler = div()
+        div()
             .id("ruler")
-            .h(px(RULER_H))
-            .flex_none()
+            .size_full()
             .relative()
+            .overflow_hidden()
             .bg(theme.bar)
-            .border_b_1()
-            .border_color(theme.border)
             .cursor(CursorStyle::ResizeLeftRight)
             .children(mark_band)
-            .child(ruler)
+            .child(ticks)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.set_viewer_mode(ViewerMode::Timeline, cx);
-                    this.tl.drag = Some(TimelineDrag::Playhead);
-                    this.playhead_to_x(e.position.x, cx);
+                    this.start_scrub(e, cx);
                     cx.stop_propagation();
                 }),
-            );
-
-        // An empty sequence says how to fill it.
-        let empty_hint = (clip_count == 0).then(|| {
-            let keys = |a: Option<&'static commands::Command>| {
-                a.and_then(|c| commands::shortcut(c, mac))
-                    .unwrap_or_default()
-            };
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_1p5()
-                .text_size(px(TEXT_SMALL))
-                .text_color(theme.text_dim)
-                .child("Select a clip in Media, mark")
-                .child(keycap(
-                    keys(commands::command_for::<commands::MarkIn>()),
-                    theme,
-                ))
-                .child(keycap(
-                    keys(commands::command_for::<commands::MarkOut>()),
-                    theme,
-                ))
-                .child("and press")
-                .child(keycap(
-                    keys(commands::command_for::<commands::AppendToTimeline>()),
-                    theme,
-                ))
-                .child("to append it here")
-        });
-
-        let lanes_cell = Rc::clone(&self.tl.lanes);
-        let lanes = div()
-            .id("lanes")
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(theme.app_bg)
-            .child(
-                canvas(move |bounds, _, _| lanes_cell.set(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
             )
-            .children(lanes)
-            .children(empty_hint)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.set_viewer_mode(ViewerMode::Timeline, cx);
-                    if this.selection.clear() {
-                        cx.notify();
-                    }
-                }),
-            );
+            .into_any_element()
+    }
 
+    /// A clip of the lane cache whose tracks are taken out (while the lanes are built).
+    fn lane_clip_in(&self, tracks: &[LaneTrack], id: ClipId) -> Option<LaneClip> {
+        let &(t, i) = self.tl.cache.index.get(&id)?;
+        tracks.get(t)?.clips.get(i).cloned()
+    }
+
+    /// The timeline panel. Everything here except the lanes is cheap and drawn every frame:
+    /// the header, the ruler with the playhead, the timecode and the playhead line over the
+    /// lanes, which are a cached panel.
+    pub fn render_timeline(
+        &mut self,
+        theme: &Theme,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let build_start = stats::enabled().then(Instant::now);
+        let mac = self.is_mac(cx);
+        // The timeline spans the window, so its track area width is known before layout.
+        let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
+        if !self.tl.fitted && width > 0.0 {
+            let d = self.sequence().duration();
+            self.tl.scale.fit(d, width);
+            self.tl.fitted = true;
+        }
+        // Tracks grow to fill the panel, so a short sequence leaves no empty band below; a
+        // panel too short for them scrolls.
+        self.tl.view_h = (height - HEADER - RULER_H - 1.0).max(0.0);
+        self.tl.row_fill = self.row_fill_for(self.tl.view_h);
+        let content = self.rows_height();
+        self.tl.scroll_y = clamp_scroll(self.tl.scroll_y, content, self.tl.view_h);
+        self.refresh_lane_cache();
+        let scale = self.tl.scale;
+        let rate = self.rate();
+        let playhead_tc = timecode(self.playhead, rate);
+
+        // The ruler is a cached panel; only the playhead is drawn over it every frame.
         let x = scale.x_of(self.playhead);
-        let playhead = (x >= -1.0 && x <= width + 1.0).then(|| {
-            let x = (x as f32).round(); // whole pixels keep the 1 px line crisp
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(x - 5.0))
-                .w(px(11.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(11.))
-                        .h(px(9.))
-                        .rounded_b(px(3.))
-                        .bg(theme.accent),
-                )
-                .child(div().w(px(1.)).flex_1().bg(theme.accent))
+        let on_screen = (-1.0..=width + 1.0).contains(&x);
+        let px_x = (x as f32).round(); // whole pixels keep the 1 px line crisp
+        let accent = theme.accent;
+        let marker = on_screen.then(|| {
+            canvas(
+                |_, _, _| {},
+                move |b, _, window, _| {
+                    let x = b.origin.x + px(px_x);
+                    window.paint_quad(quad(
+                        Bounds::new(point(x - px(5.), b.origin.y), size(px(11.), px(9.))),
+                        Corners {
+                            top_left: px(0.),
+                            top_right: px(0.),
+                            bottom_right: px(3.),
+                            bottom_left: px(3.),
+                        },
+                        accent,
+                        px(0.),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, b.origin.y), size(px(1.), b.size.height)),
+                        accent,
+                    ));
+                },
+            )
+            .absolute()
+            .size_full()
         });
-
-        let tracks_area = div()
-            .id("tracks-area")
+        let ruler = div()
             .flex_1()
             .min_w_0()
+            .h_full()
             .relative()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .on_scroll(cx.listener(Self::timeline_scroll))
-            .child(ruler)
-            .child(lanes)
-            .children(playhead);
-
-        let header_col = div()
-            .w(px(HEADER_W))
+            .child(Panels::element(&self.panels.ruler, panel::fill()))
+            .children(marker);
+        let ruler_row = div()
+            .h(px(RULER_H))
             .flex_none()
             .flex()
-            .flex_col()
-            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border)
             .child(
                 div()
-                    .h(px(RULER_H))
+                    .w(px(HEADER_W))
                     .flex_none()
                     .flex()
                     .items_center()
                     .px_3()
                     .bg(theme.bar)
-                    .border_b_1()
-                    .border_color(theme.border)
                     .font(mono_font())
                     .text_size(px(TEXT_SMALL))
                     .text_color(theme.accent_text)
                     .child(playhead_tc),
             )
-            .children(headers);
+            .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
+            .child(ruler);
 
-        let summary = if clip_count == 0 {
+        // The lanes, cached, with the playhead's line drawn over them.
+        let line = on_screen.then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(HEADER_W + 1.0 + px_x))
+                .w(px(1.))
+                .bg(theme.accent)
+        });
+        let body = div()
+            .id("tracks-area")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .on_scroll(cx.listener(Self::timeline_scroll))
+            .on_pinch(cx.listener(Self::timeline_pinch))
+            .child(Panels::element(&self.panels.lanes, panel::fill()))
+            .children(line);
+
+        let cache = &self.tl.cache;
+        let summary = if cache.clips == 0 {
             "Empty".to_string()
         } else {
             format!(
-                "{shots} {} \u{00b7} {}",
-                if shots == 1 { "shot" } else { "shots" },
-                timecode(seq_duration, rate)
+                "{} {} \u{00b7} {}",
+                cache.shots,
+                if cache.shots == 1 { "shot" } else { "shots" },
+                timecode(cache.duration, rate)
             )
         };
         let header = panel_header(theme)
@@ -1229,23 +1637,372 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.zoom_to_fit(w, cx))),
             );
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(theme.panel)
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(header_col)
-                    .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
-                    .child(tracks_area),
-            )
+        if let Some(start) = build_start {
+            stats::add_timeline(start.elapsed());
+        }
+        stats::timed(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(theme.panel)
+                .child(header)
+                .child(ruler_row)
+                .child(body),
+        )
     }
+}
+
+/// One clip as the lanes paint it, worked out when the lanes are rebuilt.
+struct ClipPaint {
+    id: ClipId,
+    /// In the lanes' coordinates.
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    selected: bool,
+    label: Option<SharedString>,
+    /// Where the frame at its head goes, and what shows there.
+    thumb: Option<(Bounds<Pixels>, Head)>,
+    /// An audio clip's center line.
+    wave: bool,
+    /// Below 1 for a muted track or a moved clip's ghost.
+    opacity: f32,
+    /// Takes presses: not on a locked track, not a ghost or a drag's preview.
+    interactive: bool,
+}
+
+/// One lane, top to bottom, in the lanes' coordinates.
+struct RowPaint {
+    top: f32,
+    height: f32,
+    locked: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LaneColors {
+    lane: Hsla,
+    lane_border: Hsla,
+    veil: Hsla,
+    accent: Hsla,
+    hover: Hsla,
+    text: Hsla,
+    wave: Hsla,
+}
+
+impl LaneColors {
+    fn new(theme: &Theme) -> LaneColors {
+        LaneColors {
+            lane: theme.sunken,
+            lane_border: theme.border_soft,
+            veil: theme.track_off,
+            accent: theme.accent,
+            hover: theme.overlay_line,
+            text: theme.clip_text,
+            wave: theme.clip_audio_wave.opacity(0.55),
+        }
+    }
+}
+
+/// Everything the lanes paint, built once per rebuild and painted as it is.
+struct LanesPaint {
+    rows: Vec<RowPaint>,
+    clips: Vec<ClipPaint>,
+    colors: LaneColors,
+    /// Clips outline under the pointer (not during a drag).
+    hover: bool,
+}
+
+/// What a press lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Body,
+    Edge(Edge),
+}
+
+struct ClipHits {
+    /// Index in [`LanesPaint::clips`].
+    index: usize,
+    body: Hitbox,
+    head: Hitbox,
+    tail: Hitbox,
+}
+
+struct LaneHits {
+    area: Hitbox,
+    clips: Vec<ClipHits>,
+}
+
+impl LaneHits {
+    /// The clip and zone under the pointer. Edges lie over the body, the tail over the head
+    /// (on clips narrower than two grab zones).
+    fn target(&self, painted: &LanesPaint, window: &Window) -> Option<(ClipId, Zone)> {
+        self.clips.iter().rev().find_map(|h| {
+            let zone = if h.tail.is_hovered(window) {
+                Zone::Edge(Edge::Out)
+            } else if h.head.is_hovered(window) {
+                Zone::Edge(Edge::In)
+            } else if h.body.is_hovered(window) {
+                Zone::Body
+            } else {
+                return None;
+            };
+            Some((painted.clips[h.index].id, zone))
+        })
+    }
+
+    /// The clip whose body is under the pointer, by index.
+    fn hovered(&self, window: &Window) -> Option<usize> {
+        self.clips
+            .iter()
+            .rev()
+            .find(|h| h.body.is_hovered(window))
+            .map(|h| h.index)
+    }
+}
+
+/// Asks for the frames of pending clip heads once they are on screen.
+struct Promote {
+    heads: crate::library::ThumbnailQueue<HeadKey>,
+    posters: crate::library::ThumbnailQueue,
+}
+
+fn offset(b: Bounds<Pixels>, by: Point<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(b.origin + by, b.size)
+}
+
+fn prepaint_lanes(painted: &LanesPaint, bounds: Bounds<Pixels>, window: &mut Window) -> LaneHits {
+    let area = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+    let grab = px(EDGE_GRAB);
+    let clips = painted
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.interactive)
+        .map(|(index, c)| {
+            let b = offset(c.bounds, bounds.origin);
+            let edge = |x| Bounds::new(point(x, b.origin.y), size(grab, b.size.height));
+            ClipHits {
+                index,
+                body: window.insert_hitbox(b, HitboxBehavior::Normal),
+                head: window.insert_hitbox(edge(b.origin.x), HitboxBehavior::Normal),
+                tail: window.insert_hitbox(edge(b.right() - grab), HitboxBehavior::Normal),
+            }
+        })
+        .collect();
+    LaneHits { area, clips }
+}
+
+fn paint_lanes(
+    painted: &Rc<LanesPaint>,
+    bounds: Bounds<Pixels>,
+    hits: LaneHits,
+    ws: &WeakEntity<Workspace>,
+    promote: &Promote,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let o = bounds.origin;
+    let colors = painted.colors;
+    let row_bounds = |row: &RowPaint| {
+        Bounds::new(
+            point(o.x, o.y + px(row.top)),
+            size(bounds.size.width, px(row.height)),
+        )
+    };
+    for row in &painted.rows {
+        let r = row_bounds(row);
+        window.paint_quad(fill(r, colors.lane));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(r.origin.x, r.bottom() - px(1.)),
+                size(r.size.width, px(1.)),
+            ),
+            colors.lane_border,
+        ));
+    }
+
+    let hovered = if painted.hover {
+        hits.hovered(window)
+    } else {
+        None
+    };
+    let mut font = window.text_style().font();
+    font.weight = FontWeight::MEDIUM;
+    let visible = window.content_mask().bounds;
+    for (i, clip) in painted.clips.iter().enumerate() {
+        let b = offset(clip.bounds, o);
+        let border = if clip.selected {
+            colors.accent
+        } else if hovered == Some(i) {
+            colors.hover
+        } else {
+            clip.color
+        };
+        window.paint_quad(quad(
+            b,
+            px(3.),
+            clip.color,
+            px(1.),
+            border,
+            BorderStyle::Solid,
+        ));
+        let inner = Bounds::new(
+            b.origin + point(px(1.), px(1.)),
+            size(b.size.width - px(2.), b.size.height - px(2.)),
+        );
+        window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
+            if let Some(label) = &clip.label {
+                let room = inner.size.width - px(12.);
+                paint_label(
+                    label,
+                    point(inner.origin.x + px(6.), inner.origin.y),
+                    room,
+                    &font,
+                    colors.text,
+                    window,
+                    cx,
+                );
+            }
+            if let Some((tb, head)) = &clip.thumb {
+                let tb = offset(*tb, o);
+                match head {
+                    Head::Image(image) => {
+                        let _ = window.paint_image(tb, tb, px(2.).into(), image.clone(), 0, false);
+                    }
+                    // On its way: asked for first once the slot is on screen.
+                    Head::Pending(key) if tb.intersects(&visible) => promote.heads.on_screen(*key),
+                    Head::PendingPoster(media) if tb.intersects(&visible) => {
+                        promote.posters.on_screen(*media)
+                    }
+                    _ => {}
+                }
+            }
+            if clip.wave {
+                // A quiet center line until waveforms arrive from the audio crate.
+                let y = inner.origin.y + px(LABEL_H) + (inner.size.height - px(LABEL_H)) * 0.5;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(inner.origin.x, y - px(1.)),
+                        size(inner.size.width, px(1.)),
+                    ),
+                    colors.wave,
+                ));
+            }
+        });
+        if clip.opacity < 1.0 {
+            // Seen through: the lane shows through the clip.
+            window.paint_quad(quad(
+                b,
+                px(3.),
+                colors.lane.opacity(1.0 - clip.opacity),
+                px(0.),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+    for row in painted.rows.iter().filter(|r| r.locked) {
+        window.paint_quad(fill(row_bounds(row), colors.veil));
+    }
+
+    for h in &hits.clips {
+        window.set_cursor_style(CursorStyle::PointingHand, &h.body);
+        window.set_cursor_style(CursorStyle::ResizeLeftRight, &h.head);
+        window.set_cursor_style(CursorStyle::ResizeLeftRight, &h.tail);
+    }
+
+    let hits = Rc::new(hits);
+    // One handler for every press: an edge trims, a clip moves (Right: its menu), empty lane
+    // space scrubs like the ruler.
+    {
+        let hits = Rc::clone(&hits);
+        let painted = Rc::clone(painted);
+        let ws = ws.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hits.area.is_hovered(window) {
+                return;
+            }
+            let target = hits.target(&painted, window);
+            let handled = ws
+                .update(cx, |this, cx| match (e.button, target) {
+                    (MouseButton::Left, Some((id, Zone::Edge(edge)))) => {
+                        this.start_trim(id, edge, e, cx);
+                        true
+                    }
+                    (MouseButton::Left, Some((id, Zone::Body))) => {
+                        this.start_clip_drag(id, e, cx);
+                        true
+                    }
+                    (MouseButton::Right, Some((id, _))) => {
+                        this.clip_menu(id, e.position, window, cx);
+                        true
+                    }
+                    (MouseButton::Left, None) => {
+                        this.selection.clear();
+                        this.start_scrub(e, cx);
+                        true
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+    }
+    // The outline follows the pointer: redraw the lanes when it moves onto another clip.
+    if painted.hover {
+        let view = window.current_view();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && e.pressed_button.is_none()
+                && hits.hovered(window) != hovered
+            {
+                cx.notify(view);
+            }
+        });
+    }
+}
+
+/// A clip's label at `origin`, cut with an ellipsis to `room`.
+fn paint_label(
+    text: &SharedString,
+    origin: Point<Pixels>,
+    room: Pixels,
+    font: &gpui::Font,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if room <= px(0.) {
+        return;
+    }
+    let run = |len| TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let size = px(TEXT_XS);
+    let mut line = window
+        .text_system()
+        .shape_line(text.clone(), size, &[run(text.len())], None);
+    if line.width > room {
+        let mut wrapper = cx.text_system().line_wrapper(font.clone(), size);
+        let (cut, _) = wrapper.truncate_line(
+            text.clone(),
+            room,
+            "\u{2026}",
+            &[run(text.len())],
+            TruncateFrom::End,
+        );
+        let len = cut.len();
+        line = window.text_system().shape_line(cut, size, &[run(len)], None);
+    }
+    let _ = line.paint(origin, px(LABEL_H), TextAlign::Left, None, window, cx);
 }
 
 fn paint_ruler(
@@ -1276,7 +2033,7 @@ fn paint_ruler(
                 if is_major { label_color } else { minor_color },
             ));
             if is_major {
-                let text: gpui::SharedString = ruler_label(f, scale.rate).into();
+                let text: SharedString = ruler_label(f, scale.rate).into();
                 let run = TextRun {
                     len: text.len(),
                     font: font.clone(),
@@ -1346,5 +2103,58 @@ mod tests {
         );
         // Off screen to the right: nothing to draw.
         assert!(clip_box(&scale, s(10), s(1), TrackKind::Video, 2000.0, row).is_none());
+    }
+
+    /// The lane cache holds each track's clips in order with their labels, so a redraw finds
+    /// the visible ones by binary search.
+    #[test]
+    fn lane_cache_finds_visible_clips_and_labels_fit() {
+        let d = crate::demo::demo();
+        let seq = d.project.sequence(0).unwrap();
+        let cache = LaneCache::build(seq, |c| {
+            crate::names::clip_name(c, &d.media, &d.project)
+        });
+        // V2 on top, then V1, A1, A2.
+        let labels: Vec<&str> = cache.tracks.iter().map(|t| t.label.as_ref()).collect();
+        assert_eq!(labels, ["V2", "V1", "A1", "A2"]);
+        assert_eq!(cache.shots, 5);
+        assert_eq!(cache.clips, seq.tracks().map(|t| t.clips().len()).sum::<usize>());
+        let v1 = &cache.tracks[1].clips;
+        assert!(v1.windows(2).all(|w| w[0].end_f <= w[1].start_f));
+        // The whole timeline: every clip. One frame inside the third clip: only it.
+        assert_eq!(visible(v1, 0.0, 1e9), 0..v1.len());
+        let mid = (v1[2].start_f + v1[2].end_f) / 2.0;
+        assert_eq!(visible(v1, mid, mid), 2..3);
+        // A cut is inside both clips that meet there.
+        assert_eq!(visible(v1, v1[1].end_f, v1[1].end_f), 1..3);
+        // Before the start and past the end: nothing.
+        assert!(visible(v1, -100.0, -1.0).is_empty());
+        assert!(visible(v1, 1e9, 2e9).is_empty());
+        assert_eq!(cache.clip(v1[3].id).map(|c| c.start), Some(v1[3].start));
+        assert!(cache.edges.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(cache.edges.first(), Some(&Time::ZERO));
+
+        // Labels: the name, then shorter forms, as fit_name would choose.
+        let (names, chars) = name_forms("A001_06150832_C075");
+        let c = LaneClip {
+            names,
+            name_chars: chars,
+            ..v1[0].clone()
+        };
+        for width in [10.0, 40.0, 80.0, 200.0, 400.0] {
+            assert_eq!(
+                c.label(width).map(|s| s.to_string()),
+                crate::ui::fit_name("A001_06150832_C075", width - 10.0, LABEL_CHAR_W),
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_scroll_stays_within_the_tracks() {
+        assert_eq!(clamp_scroll(50.0, 300.0, 200.0), 50.0);
+        assert_eq!(clamp_scroll(150.0, 300.0, 200.0), 100.0);
+        assert_eq!(clamp_scroll(-5.0, 300.0, 200.0), 0.0);
+        assert_eq!(clamp_scroll(40.0, 100.0, 200.0), 0.0, "nothing to scroll");
     }
 }

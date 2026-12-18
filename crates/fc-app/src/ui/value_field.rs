@@ -182,7 +182,7 @@ pub fn value_box(
 
 /// What a value field edits. Each kind says what its value means in `value_of` and
 /// `set_value`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueKey {
     Grade(GradeField),
 }

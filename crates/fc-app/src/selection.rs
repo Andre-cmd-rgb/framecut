@@ -7,7 +7,7 @@ use fc_core::ClipId;
 use fc_timeline::{Clip, Sequence, Track, TransitionId};
 
 /// Which side of an edit point is selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(
     dead_code,
     reason = "edit points are selected by the trim tools (chunks 9, 10)"
@@ -41,7 +41,7 @@ impl EditSide {
 /// always maps to `Edit::Trim { clip, edge }` without a lookup, and a free edge (no clip on the
 /// other side) is simply `Out` or `In`. [`TimelineSelection::cut`] gives the outgoing clip of
 /// any side.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum TimelineSelection {
     #[default]
     None,

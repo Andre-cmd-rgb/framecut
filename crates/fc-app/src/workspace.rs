@@ -50,7 +50,8 @@ use crate::transport::{
     shuttle,
 };
 use crate::ui::menu::Menu;
-use crate::ui::timeline::TimelineDrag;
+use crate::ui::panel::Panels;
+use crate::ui::timeline::{LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
 
@@ -134,7 +135,8 @@ pub struct DividerDrag {
 /// Timeline view state that is not part of the project.
 pub struct TimelineUi {
     pub scale: TimeScale,
-    /// Track area bounds from the last layout, in window coordinates.
+    /// Track area bounds from the last layout, in window coordinates (they move with the
+    /// vertical scroll).
     pub lanes: Rc<Cell<Bounds<Pixels>>>,
     pub drag: Option<TimelineDrag>,
     pub snapping: bool,
@@ -142,6 +144,21 @@ pub struct TimelineUi {
     pub fitted: bool,
     /// How much taller than their base height tracks are drawn, to fill the panel.
     pub row_fill: f32,
+    /// Height of the visible track area, and how far the tracks are scrolled up in it when
+    /// they don't fit.
+    pub view_h: f32,
+    pub scroll_y: f32,
+    /// The sequence as the lanes draw it, rebuilt once per change to the project.
+    pub cache: LaneCache,
+    /// A scrub's latest playhead, sent to the engine with the next frame (one seek a frame).
+    pub pending_seek: Option<Time>,
+    /// The last seek sent: engine positions for other frames are stale until it shows.
+    pub seek_target: Option<Time>,
+    /// What the playhead snaps to during a scrub, collected when it starts.
+    pub scrub_targets: Vec<Time>,
+    /// Scrolls while a scrub is held past the lanes' edge, by how far past.
+    pub autoscroll: Option<Task<()>>,
+    pub autoscroll_over: f64,
 }
 
 pub struct PaletteState {
@@ -191,6 +208,9 @@ pub struct Workspace {
     pub layout: Layout,
     pub divider_drag: Option<DividerDrag>,
     pub scrubbing_source: bool,
+    /// The source viewer's latest seek, sent with the next frame, and the last one sent.
+    pub(crate) source_seek: Option<Time>,
+    pub(crate) source_seek_target: Option<Time>,
     /// Source trim bar bounds from the last layout, in window coordinates.
     pub scrub_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub palette: Option<PaletteState>,
@@ -217,6 +237,14 @@ pub struct Workspace {
     /// The value field that is scrubbed, typed into or has focus.
     pub values: ValueEdit,
     pub value_focus: FocusHandle,
+    /// The cached panels: lanes, media browser, inspector, shot strip.
+    pub panels: Panels,
+    /// Bumped when the catalog reports anything the panels show (names, thumbnails, proxy
+    /// states), and when the source marks change.
+    pub library_rev: u64,
+    pub marks_rev: u64,
+    /// The layout this frame is drawn with, for the panels.
+    pub frame_layout: Layout,
     /// The media catalog, its importer and thumbnailer.
     pub library: Library,
     /// The Color inspector's drag and before/after state.
@@ -234,8 +262,8 @@ pub struct Workspace {
     pub(crate) save_queue: SaveQueue,
     pub(crate) window_title: String,
     settings_path: Option<PathBuf>,
-    timeline_transport: Rc<dyn Transport>,
-    source_transport: Rc<dyn Transport>,
+    pub(crate) timeline_transport: Rc<dyn Transport>,
+    pub(crate) source_transport: Rc<dyn Transport>,
     shuttle_hint_shown: bool,
     /// Clears the notice when its time is up; replaced (so cancelled) with the notice.
     notice_task: Option<Task<()>>,
@@ -244,6 +272,7 @@ pub struct Workspace {
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
     _visibility: Subscription,
+    _value_blur: Subscription,
 }
 
 impl Workspace {
@@ -368,6 +397,14 @@ impl Workspace {
             this.set_on_screen(visibility.is_visible(), cx);
         });
 
+        // A value field that loses the keyboard stops drawing as focused.
+        let value_blur = cx.on_blur(&value_focus, window, |this, _, cx| {
+            if this.values.focused.take().is_some() {
+                cx.notify();
+            }
+        });
+        let panels = Panels::new(cx);
+
         // Closing the window with unsaved changes asks first.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -407,10 +444,20 @@ impl Workspace {
                 linked: true,
                 fitted: false,
                 row_fill: 1.0,
+                view_h: 0.0,
+                scroll_y: 0.0,
+                cache: LaneCache::default(),
+                pending_seek: None,
+                seek_target: None,
+                scrub_targets: Vec::new(),
+                autoscroll: None,
+                autoscroll_over: 0.0,
             },
             layout: init.settings.layout,
             divider_drag: None,
             scrubbing_source: false,
+            source_seek: None,
+            source_seek_target: None,
             scrub_bounds: Rc::new(Cell::new(Bounds::default())),
             palette: None,
             inspector_tab: InspectorTab::Cut,
@@ -428,6 +475,10 @@ impl Workspace {
             menu_focus,
             values: ValueEdit::default(),
             value_focus,
+            panels,
+            library_rev: 0,
+            marks_rev: 0,
+            frame_layout: init.settings.layout,
             library,
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
@@ -449,6 +500,7 @@ impl Workspace {
             _tasks: vec![transport_task, power_task, library_task],
             _appearance: appearance,
             _visibility: visibility,
+            _value_blur: value_blur,
         };
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
@@ -694,8 +746,20 @@ impl Workspace {
     ) -> bool {
         let mut changed = false;
         if let Some(s) = latest[Slot::Timeline as usize] {
-            changed |= self.playhead != s.time || self.timeline_rate != s.rate;
-            self.playhead = s.time;
+            // While a scrub or a seek is on its way, the playhead already shows where it
+            // goes; positions of frames asked for before it are stale.
+            let scrubbing = matches!(self.tl.drag, Some(TimelineDrag::Playhead))
+                || self.tl.pending_seek.is_some();
+            let stale = s.rate.is_zero()
+                && (scrubbing || self.tl.seek_target.is_some_and(|want| want != s.time));
+            if !s.rate.is_zero() || self.tl.seek_target == Some(s.time) {
+                self.tl.seek_target = None;
+            }
+            if !stale {
+                changed |= self.playhead != s.time;
+                self.playhead = s.time;
+            }
+            changed |= self.timeline_rate != s.rate;
             self.timeline_rate = s.rate;
             if !s.rate.is_zero() {
                 let width = f64::from(f32::from(self.tl.lanes.get().size.width));
@@ -705,8 +769,19 @@ impl Workspace {
             }
         }
         if let Some(s) = latest[Slot::Source as usize] {
-            changed |= self.source_time != s.time || self.source_rate != s.rate;
-            self.source_time = s.time;
+            // The same for the source viewer's scrub.
+            let stale = s.rate.is_zero()
+                && (self.scrubbing_source
+                    || self.source_seek.is_some()
+                    || self.source_seek_target.is_some_and(|want| want != s.time));
+            if !s.rate.is_zero() || self.source_seek_target == Some(s.time) {
+                self.source_seek_target = None;
+            }
+            if !stale {
+                changed |= self.source_time != s.time;
+                self.source_time = s.time;
+            }
+            changed |= self.source_rate != s.rate;
             self.source_rate = s.rate;
         }
         let shown = self.hub.as_ref().and_then(|h| h.shown());
@@ -865,6 +940,7 @@ impl Workspace {
             h.set_profile(profile);
         }
         self.library.set_power_profile(&profile);
+        self.library_rev += 1;
         let paused = self.timeline_rate.is_zero() && self.source_rate.is_zero();
         if self.effective_quality() != quality && paused {
             self.refresh_resolver(None);
@@ -875,6 +951,7 @@ impl Workspace {
     /// Rebuilds the resolver from the catalog and hands it to the engine. `changed` limits the
     /// engine reload to programs that use those sources; `None` reloads the one on screen.
     pub(crate) fn refresh_resolver(&mut self, changed: Option<&HashSet<MediaId>>) {
+        self.library_rev += 1;
         self.resolver = Arc::new(CatalogResolver::build(
             &self.library.catalog,
             self.library.profiles(),
@@ -885,12 +962,13 @@ impl Workspace {
         }
     }
 
-    /// Moves the timeline playhead (snapped to a frame) and shows the timeline.
+    /// Moves the timeline playhead (snapped to a frame) now; the engine follows with the next
+    /// frame, so quick repeats (a held arrow key) seek once a frame, to the latest.
     pub fn seek_timeline(&mut self, time: Time, cx: &mut Context<Self>) {
         let rate = self.rate();
         let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
         self.playhead = t;
-        self.timeline_transport.seek(t);
+        self.tl.pending_seek = Some(t);
         cx.notify();
     }
 
@@ -898,7 +976,7 @@ impl Workspace {
         let rate = self.source_frame_rate();
         let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
         self.source_time = t;
-        self.source_transport.seek(t);
+        self.source_seek = Some(t);
         cx.notify();
     }
 
@@ -952,10 +1030,13 @@ impl Workspace {
             self.source_transport.pause();
             self.selected_media = Some(id);
             self.source_time = Time::ZERO;
+            self.source_seek = None;
+            self.source_seek_target = None;
             self.reload_source_program();
             self.source_transport.seek(Time::ZERO);
         }
         self.verify_when_opened(id);
+        self.library_rev += 1;
         self.set_viewer_mode(ViewerMode::Source, cx);
         cx.notify();
     }
@@ -1067,6 +1148,7 @@ impl Workspace {
         }
         if changed.is_empty() {
             if redraw {
+                self.library_rev += 1;
                 cx.notify();
             }
             return;
@@ -1088,6 +1170,7 @@ impl Workspace {
             self.project_changed(cx);
         }
         self.refresh_resolver(Some(&changed));
+        self.library_rev += 1;
         if self.selected_media.is_some_and(|id| changed.contains(&id)) {
             self.reload_source_program();
         }
@@ -1132,12 +1215,19 @@ impl Workspace {
             ),
             many => format!("{} items", many.len()),
         };
+        self.library_rev += 1;
         self.show_message(format!("Importing {what}…"), false, cx);
     }
 
-    /// The time on screen, from the transport itself: while playing, the UI's copy trails it
-    /// by up to a redraw.
+    /// The time on screen. While playing it comes from the transport itself (the UI's copy
+    /// trails it by up to a redraw); paused, the UI's copy is already where the last seek goes,
+    /// ahead of the engine.
     fn live_time(&self, mode: ViewerMode) -> Time {
+        match mode {
+            ViewerMode::Timeline if self.timeline_rate.is_zero() => return self.playhead,
+            ViewerMode::Source if self.source_rate.is_zero() => return self.source_time,
+            _ => {}
+        }
         self.transport(mode).status().time
     }
 
@@ -1159,6 +1249,7 @@ impl Workspace {
     /// J/K/L. The engine plays forwards at 1× only for now: L plays at 1×, and J steps back
     /// one second per press instead of playing backwards.
     fn shuttle_to(&mut self, forward: Option<bool>, cx: &mut Context<Self>) {
+        self.flush_seek();
         let mode = self.effective_viewer();
         let transport = Rc::clone(self.transport(mode));
         match forward {
@@ -1226,6 +1317,7 @@ impl Workspace {
     }
 
     pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.flush_seek();
         let mode = self.effective_viewer();
         let transport = Rc::clone(self.transport(mode));
         if transport.status().rate.is_zero() {
@@ -1325,6 +1417,7 @@ impl Workspace {
     }
 
     fn set_mark(&mut self, is_in: bool, cx: &mut Context<Self>) {
+        self.marks_rev += 1;
         let mode = self.effective_viewer();
         // Marks land on the frame on screen, also while playing.
         let t = self.live_time(mode);
@@ -1378,6 +1471,7 @@ impl Workspace {
             }
             ViewerMode::Timeline => self.timeline_marks = Marks::default(),
         }
+        self.marks_rev += 1;
         cx.notify();
     }
 
@@ -1678,6 +1772,14 @@ impl Workspace {
         self.head_frames.clear();
         self.shots_shown = None;
         self.library.clear();
+        self.library_rev += 1;
+        self.marks_rev += 1;
+        self.menu = None;
+        self.tl.scroll_y = 0.0;
+        self.tl.pending_seek = None;
+        self.tl.seek_target = None;
+        self.source_seek = None;
+        self.source_seek_target = None;
         self.grade = GradeEditor::default();
         self.autosave_task = None;
         self.timeline_marks = Marks::default();

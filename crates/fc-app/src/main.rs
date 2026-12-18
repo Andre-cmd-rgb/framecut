@@ -26,6 +26,7 @@ mod project_file;
 mod resolver;
 mod selection;
 mod settings;
+mod stats;
 #[cfg(test)]
 mod testing;
 mod theme;
@@ -33,6 +34,7 @@ mod timecode;
 mod timescale;
 mod transport;
 mod ui;
+mod ui_bench;
 mod viewer;
 mod workspace;
 
@@ -124,10 +126,9 @@ fn main() {
                 };
                 cx.new(|cx| Workspace::new(window, cx, init))
             });
-            cx.spawn(async move |_| {
-                if let Err(e) = opening.await {
-                    eprintln!("framecut: cannot open the main window: {e:#}");
-                }
+            cx.spawn(async move |cx| match opening.await {
+                Ok(window) => cx.update(|cx| ui_bench::start(window, cx)),
+                Err(e) => eprintln!("framecut: cannot open the main window: {e:#}"),
             })
             .detach();
             cx.activate(true);

@@ -5,6 +5,7 @@ pub mod inspector;
 pub mod media_browser;
 pub mod menu;
 pub mod palette;
+pub mod panel;
 pub mod shots;
 pub mod text_input;
 pub mod timeline;
@@ -19,6 +20,7 @@ use gpui::{
 
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
+use panel::{KeyHasher, PanelKind, Panels};
 use crate::settings::Layout;
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
@@ -28,6 +30,8 @@ pub const STATUS_BAR: f32 = 26.0;
 pub const HEADER: f32 = 32.0;
 /// The Deliver panel holds presets and file details, so it is wider than the inspector.
 const DELIVER_PANEL_MIN: f32 = 380.0;
+/// On the Media page the viewer takes this share of the width; the browser takes the rest.
+const VIEWER_SHARE: f32 = 0.46;
 
 /// Type scale: body text, secondary text, small labels, and labels over pictures (badges on
 /// thumbnails, shot numbers) and ruler timecode.
@@ -465,6 +469,9 @@ impl Workspace {
             self.value_scrub_move(e.position.x, e.modifiers.shift, cx);
             return;
         }
+        if self.tl.drag.is_some() || self.scrubbing_source {
+            crate::stats::pointer_move();
+        }
         if let Some(d) = self.divider_drag {
             let delta = e.position - d.start;
             let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
@@ -500,7 +507,10 @@ impl Workspace {
         if self.tl.drag.is_some() {
             self.timeline_drag_end(cx);
         }
-        self.scrubbing_source = false;
+        if std::mem::take(&mut self.scrubbing_source) {
+            // The exact final frame, at once.
+            self.flush_seek();
+        }
         // A value field's scrub previews through the grade drag; it ends both.
         if self.values.scrub.is_some() {
             self.value_scrub_end(window, cx);
@@ -757,6 +767,80 @@ impl Workspace {
             .child(div().px_1p5().whitespace_nowrap().child(khz))
     }
 
+    /// A cached panel's key: a hash of everything it draws (see `ui/panel.rs`). A value
+    /// missing here leaves the panel stale until something else changes, so each panel lists
+    /// all it reads.
+    pub fn panel_key(&self, kind: PanelKind, cx: &App) -> u64 {
+        let mut h = KeyHasher::new(kind);
+        let dark = cx.global::<Theme>().dark;
+        h.add(dark).add(self.page as u8);
+        match kind {
+            PanelKind::Lanes => self.lanes_key(&mut h, cx),
+            PanelKind::Ruler => self.ruler_key(&mut h),
+            PanelKind::MediaBrowser => {
+                h.add(self.library_rev)
+                    .add(self.marks_rev)
+                    .add(self.media.len())
+                    .add(self.selected_media)
+                    .add_f32(self.frame_layout.media_width);
+            }
+            PanelKind::Inspector => {
+                h.add(self.file.id())
+                    .add(self.file.generation())
+                    .add(self.seq)
+                    .add(self.library_rev)
+                    .add(&self.selection)
+                    .add(self.inspector_tab as u8)
+                    .add(self.grade_target())
+                    .add(self.grade.bypass)
+                    .add(self.values.focused)
+                    .add(self.values.typing.as_ref().map(|t| t.key))
+                    .add(self.values.scrub.as_ref().map(|s| s.0));
+                if let Some(d) = &self.grade.drag {
+                    h.add(d.clip).add(d.field).add_f64(d.field.get(&d.live));
+                }
+            }
+            PanelKind::Shots => {
+                h.add(self.file.id())
+                    .add(self.file.generation())
+                    .add(self.seq)
+                    .add(self.library_rev)
+                    .add(self.grade_target())
+                    .add(self.shots_shown)
+                    .add(self.timeline_rate.is_zero());
+            }
+        }
+        h.finish()
+    }
+
+    /// Draws a cached panel (see `ui/panel.rs`).
+    pub fn render_panel(
+        &mut self,
+        kind: PanelKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.global::<Theme>().clone();
+        match kind {
+            PanelKind::Lanes => self.render_lanes(window, cx),
+            PanelKind::Ruler => self.render_ruler(window, cx),
+            PanelKind::MediaBrowser => {
+                let grid = self.page == Page::Media;
+                let width = if grid {
+                    f32::from(window.viewport_size().width) * (1.0 - VIEWER_SHARE) - 1.0
+                } else {
+                    self.frame_layout.media_width
+                };
+                self.render_media_browser(grid, width, &theme, cx)
+                    .into_any_element()
+            }
+            PanelKind::Inspector => self
+                .render_inspector(&theme, window, cx)
+                .into_any_element(),
+            PanelKind::Shots => self.render_shots(&theme, cx).into_any_element(),
+        }
+    }
+
     fn render_body(
         &mut self,
         layout: Layout,
@@ -767,9 +851,7 @@ impl Workspace {
         match self.page {
             Page::Media => {
                 // The browser takes what the viewer leaves; the grid fills that width.
-                const VIEWER_SHARE: f32 = 0.46;
                 let window_w = f32::from(window.viewport_size().width);
-                let browser_w = window_w * (1.0 - VIEWER_SHARE);
                 div()
                     .flex_1()
                     .min_h_0()
@@ -780,7 +862,7 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(self.render_media_browser(true, browser_w - 1.0, theme, cx)),
+                            .child(Panels::element(&self.panels.media, panel::fill())),
                     )
                     .child(div().w(px(1.)).h_full().bg(theme.border))
                     .child(
@@ -816,12 +898,7 @@ impl Workspace {
                                 .flex_none()
                                 .flex()
                                 .flex_col()
-                                .child(self.render_media_browser(
-                                    false,
-                                    layout.media_width,
-                                    theme,
-                                    cx,
-                                )),
+                                .child(Panels::element(&self.panels.media, panel::fill())),
                         )
                         .child(self.divider(DividerKind::Media, theme, cx));
                 }
@@ -853,7 +930,7 @@ impl Workspace {
                                 .flex_none()
                                 .flex()
                                 .flex_col()
-                                .child(self.render_inspector(theme, window, cx)),
+                                .child(Panels::element(&self.panels.inspector, panel::fill())),
                         );
                 }
                 // Never taller than its tracks need: the viewer keeps the rest.
@@ -864,7 +941,7 @@ impl Workspace {
                         .flex_none()
                         .border_t_1()
                         .border_color(theme.border)
-                        .child(self.render_shots(theme, cx))
+                        .child(Panels::element(&self.panels.shots, panel::fill()))
                 });
                 div()
                     .flex_1()
@@ -911,12 +988,16 @@ fn trace_render() {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         trace_render();
+        crate::stats::begin_frame();
+        // A scrub or a held step key asked for a frame since the last one: one seek, the latest.
+        self.flush_seek();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
         let layout = self.layout.clamped(
             f32::from(size.width),
             f32::from(size.height) - TOP_BAR - STATUS_BAR,
         );
+        self.frame_layout = layout;
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
         let viewer = self.viewer_bounds.get();
@@ -972,7 +1053,15 @@ impl Render for Workspace {
             .child(editor)
             .child(status)
             .children(palette)
-            .children(menu);
+            .children(menu)
+            // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
+            .when(crate::stats::enabled(), |d| {
+                d.child(
+                    gpui::canvas(|_, _, _| {}, |_, _, _, _| crate::stats::end_frame())
+                        .absolute()
+                        .size_0(),
+                )
+            });
         commands::on_actions(root, cx)
     }
 }
