@@ -479,6 +479,8 @@ pub fn assess(
         s.shown = parts.iter().map(|p| p.shown).sum();
         s.pending = parts.iter().map(|p| p.pending).sum();
         s.failed = parts.iter().map(|p| p.failed).sum();
+        s.previews = parts.iter().map(|p| p.previews).sum();
+        s.cancelled = parts.iter().map(|p| p.cancelled).sum();
         s
     };
     let gesture_requests = requests_of(&mut gestures.iter().map(|g| (g.first_id, g.last_id)));

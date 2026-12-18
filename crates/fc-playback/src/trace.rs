@@ -254,6 +254,24 @@ pub enum DecoderUse {
     Opened,
 }
 
+/// What a seek is for. The engine finishes and shows a still already being decoded for an
+/// earlier move while the pointer drags, and stops work for earlier requests otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeekIntent {
+    /// Show exactly this frame: a click, a step, a jump. Work for earlier requests stops.
+    #[default]
+    Exact,
+    /// The pointer is moving: show this frame as soon as possible. A still already being
+    /// decoded for an earlier move is finished and shown on the way (a preview), so a drag
+    /// faster than the decoder still shows pictures. Asking again for the frame wanted or on
+    /// screen does nothing.
+    Dragging,
+    /// The drag ended here: show exactly this frame, at once. Preview work for earlier moves
+    /// stops; asking for the frame wanted or on screen decodes nothing more.
+    Settle,
+}
+
 /// What became of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -270,6 +288,10 @@ pub enum Fate {
     Discarded,
     /// Decoding failed or there was nothing to show.
     Failed,
+    /// Replaced while dragging; its decode was finished and shown on the way.
+    Preview,
+    /// Decoding stopped early: a newer request, a pause, a play or an edit made it useless.
+    Cancelled,
 }
 
 /// One seek: when it was asked for, what the decoder did for it and when its frame was shown.
@@ -283,6 +305,8 @@ pub struct Interaction {
     pub index: i64,
     /// Asked for while playing.
     pub playing: bool,
+    #[serde(default)]
+    pub intent: SeekIntent,
     pub submit_ms: f64,
     /// When the decode thread started on it.
     #[serde(default)]
@@ -293,6 +317,9 @@ pub struct Interaction {
     /// When the sink had drawn its frame (submitted to the GPU, for a GPU sink).
     #[serde(default)]
     pub shown_ms: Option<f64>,
+    /// When decoding noticed it was cancelled.
+    #[serde(default)]
+    pub cancelled_ms: Option<f64>,
     /// Source file name; empty for a gap or before resolution.
     #[serde(default)]
     pub source: Arc<str>,
@@ -383,7 +410,7 @@ impl InteractionLog {
     }
 
     /// Records a new request and returns its id.
-    pub fn begin(&mut self, index: i64, playing: bool) -> u64 {
+    pub fn begin(&mut self, index: i64, playing: bool, intent: SeekIntent) -> u64 {
         if self.records.len() >= MAX_INTERACTIONS {
             self.records.drain(..MAX_INTERACTIONS / 4);
         }
@@ -394,6 +421,7 @@ impl InteractionLog {
             id,
             index,
             playing,
+            intent,
             submit_ms,
             ..Interaction::default()
         });
@@ -438,6 +466,12 @@ pub struct InteractionSummary {
     pub discarded: u32,
     pub failed: u32,
     pub pending: u32,
+    /// Replaced while dragging and shown on the way.
+    #[serde(default)]
+    pub previews: u32,
+    /// Stopped while decoding.
+    #[serde(default)]
+    pub cancelled: u32,
     /// Shown frames that weren't the one displayed at the target.
     pub inexact: u32,
     /// Request to frame on screen, over shown requests.
@@ -466,6 +500,8 @@ pub fn summarize_interactions(list: &[Interaction]) -> InteractionSummary {
             Fate::Replaced => s.replaced += 1,
             Fate::Discarded => s.discarded += 1,
             Fate::Failed => s.failed += 1,
+            Fate::Preview => s.previews += 1,
+            Fate::Cancelled => s.cancelled += 1,
         }
         if r.shown_ms.is_some() && r.exact == Some(false) {
             s.inexact += 1;
@@ -688,8 +724,8 @@ mod tests {
     #[test]
     fn interaction_fates_and_latency() {
         let mut log = InteractionLog::default();
-        let a = log.begin(10, false);
-        let b = log.begin(20, false);
+        let a = log.begin(10, false, SeekIntent::Exact);
+        let b = log.begin(20, false, SeekIntent::Dragging);
         assert_eq!(b, a + 1);
         log.get_mut(a).unwrap().start_ms = Some(1.0);
         assert_eq!(log.get(b).unwrap().index, 20);
@@ -737,20 +773,44 @@ mod tests {
         let mut log = InteractionLog::default();
         let mut last = 0;
         for i in 0..(MAX_INTERACTIONS + 5) {
-            last = log.begin(i as i64, false);
+            last = log.begin(i as i64, false, SeekIntent::Exact);
         }
         assert!(log.all().len() <= MAX_INTERACTIONS);
         assert_eq!(log.get(last).unwrap().index, (MAX_INTERACTIONS + 4) as i64);
         assert!(log.get(1).is_none(), "the oldest were dropped");
         log.reset();
         assert!(log.get(last).is_none());
-        assert_eq!(log.begin(0, false), last + 1, "ids keep increasing");
+        assert_eq!(
+            log.begin(0, false, SeekIntent::Settle),
+            last + 1,
+            "ids keep increasing"
+        );
         // Old traces without the optional fields still read.
         let json = r#"{"id":3,"index":7,"playing":false,"submit_ms":1.5}"#;
         let r: Interaction = serde_json::from_str(json).unwrap();
         assert_eq!(
             (r.id, r.fate, r.decoder),
             (3, Fate::Pending, DecoderUse::None)
+        );
+        assert_eq!(r.intent, SeekIntent::Exact);
+        // Previews and cancellations count apart.
+        let list = vec![
+            Interaction {
+                fate: Fate::Preview,
+                shown_ms: Some(9.0),
+                ..request(1, 1.0)
+            },
+            Interaction {
+                fate: Fate::Cancelled,
+                start_ms: Some(2.0),
+                cancelled_ms: Some(3.0),
+                ..request(2, 2.0)
+            },
+        ];
+        let s = summarize_interactions(&list);
+        assert_eq!(
+            (s.previews, s.cancelled, s.discarded, s.max_latency_ms),
+            (1, 1, 0, 8.0)
         );
     }
 

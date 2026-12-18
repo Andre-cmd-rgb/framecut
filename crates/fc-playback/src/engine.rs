@@ -2,13 +2,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, Time};
-use fc_media::{DecodePreferences, GpuDevice, HardwarePreference, ProviderRegistry, VideoFrame};
+use fc_media::{
+    DecodeControl, DecodePreferences, GpuDevice, HardwarePreference, MediaError, ProviderRegistry,
+    VideoFrame,
+};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_render::{OutputEncoding, RenderLook};
 use fc_timeline::{Sequence, TrackKind};
@@ -19,7 +23,8 @@ use crate::grade::{GradeParams, LutCache};
 use crate::health::{self, PlaybackHealth, PreviewQuality, RiskMonitor};
 use crate::resolve::{ResolvedSource, SourceResolver};
 use crate::trace::{
-    DecoderUse, Fate, Interaction, InteractionLog, Names, Recorder, TraceEvent, TraceSummary,
+    DecoderUse, Fate, Interaction, InteractionLog, Names, Recorder, SeekIntent, TraceEvent,
+    TraceSummary,
 };
 
 /// What the platform viewer implements.
@@ -116,6 +121,8 @@ struct Queued {
     resolve_ms: f64,
     /// The interaction request (seek) this frame answers, if any.
     request: Option<u64>,
+    /// A still for an earlier move of a drag, shown on the way while the latest is decoded.
+    preview: bool,
 }
 
 type PositionListener = Arc<dyn Fn(Time, PlaybackState) + Send + Sync>;
@@ -192,9 +199,53 @@ struct State {
     interactions: InteractionLog,
     /// The latest request, until the decode thread starts on it.
     request: Option<u64>,
+    /// Settles that asked for the still already wanted: they complete with it.
+    settles: Vec<u64>,
+    /// The request whose still is on screen, while paused.
+    on_screen: Option<u64>,
+    /// The present thread took the still wanted off the queue and is drawing it.
+    drawing: bool,
+    /// The still the decode thread is decoding while paused, if any.
+    inflight: Option<Inflight>,
     listener: Option<PositionListener>,
     health: Health,
     health_listener: Option<HealthListener>,
+}
+
+impl State {
+    /// A new epoch: frames decoded for an older one are stale, and decoding work in flight
+    /// stops. The one place that cancels for the engine's own reasons (a drag's move instead
+    /// keeps the still in flight as a preview, see [`Engine::scrub`]).
+    fn new_epoch(&mut self, shared: &Shared) {
+        self.epoch += 1;
+        self.settles.clear();
+        shared.cancel();
+    }
+
+    /// A new run: frames no longer follow the ones before, and decoders the opener prepares
+    /// for the old run's cuts are obsolete.
+    fn new_run(&mut self, shared: &Shared) {
+        self.run += 1;
+        shared.run_generation.store(self.run, Ordering::Release);
+    }
+}
+
+/// Starts over at frame `index`: a new epoch and run, nothing queued; paused, the frame is
+/// decoded and drawn as a still.
+fn restart_from(shared: &Shared, st: &mut State, index: i64) {
+    st.new_epoch(shared);
+    st.new_run(shared);
+    st.queue.clear();
+    st.playhead = index;
+    st.next_decode = index;
+    st.still_pending = !st.playing;
+}
+
+/// A still being decoded while paused.
+#[derive(Debug, Clone, Copy)]
+struct Inflight {
+    /// A newer move of a drag replaced it: it is finished and shown on the way.
+    preview: bool,
 }
 
 struct Shared {
@@ -206,11 +257,35 @@ struct Shared {
     providers: ProviderRegistry,
     luts: LutCache,
     config: EngineConfig,
+    /// Advanced (by [`Shared::cancel`]) whenever decoding work in flight becomes useless: a
+    /// seek, pause, play, restart, edit, clear or shutdown. Work checks it through a
+    /// [`DecodeControl`] made when it started. Unlike `State::epoch` it doesn't move for a
+    /// drag's move, whose still in flight is finished as a preview.
+    cancel_generation: Arc<AtomicU64>,
+    /// `State::run`, for the opener: its requests are obsolete once the run they were made in
+    /// ends (an edit that keeps playing keeps the run, and the decoder prepared for a cut).
+    run_generation: Arc<AtomicU64>,
+    /// Decoders the opener thread prepares, shared with the decode thread.
+    opener: Opener,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stops decoding work in flight (see `cancel_generation`) and wakes the decode thread if
+    /// it waits for the opener.
+    fn cancel(&self) {
+        self.cancel_generation.fetch_add(1, Ordering::AcqRel);
+        // Under the opener's lock, so a wait that checked just before can't miss the wake.
+        drop(self.opener.lock());
+        self.opener.answered.notify_all();
+    }
+
+    /// A control for work starting now.
+    fn control(&self) -> DecodeControl {
+        DecodeControl::current(&self.cancel_generation)
     }
 
     fn wake_all(&self) {
@@ -300,6 +375,10 @@ impl Engine {
                 trace: Recorder::new(1000.0 / 24.0),
                 interactions: InteractionLog::default(),
                 request: None,
+                settles: Vec::new(),
+                on_screen: None,
+                drawing: false,
+                inflight: None,
                 listener: None,
                 health: Health::default(),
                 health_listener: None,
@@ -311,6 +390,9 @@ impl Engine {
             providers,
             luts: LutCache::default(),
             config,
+            cancel_generation: Arc::new(AtomicU64::new(0)),
+            run_generation: Arc::new(AtomicU64::new(0)),
+            opener: Opener::default(),
         });
         let d = Arc::clone(&shared);
         let p = Arc::clone(&shared);
@@ -356,15 +438,16 @@ impl Engine {
         st.timeline_gen += 1;
         st.blank = false;
         let last = (st.end - 1).max(0);
+        let shared = &*self.shared;
         if st.playing {
-            let kept = old.is_some_and(|old| Self::keep_unchanged(&mut st, &old, &seq) > 0);
+            let kept = old.is_some_and(|old| Self::keep_unchanged(shared, &mut st, &old, &seq) > 0);
             if !kept {
-                let from = rate.frame_at(self.shared.clock.now(), Rounding::Down);
-                Self::restart_from(&mut st, from.clamp(0, last));
+                let from = rate.frame_at(shared.clock.now(), Rounding::Down);
+                restart_from(shared, &mut st, from.clamp(0, last));
             }
         } else {
             let from = st.playhead;
-            Self::restart_from(&mut st, from.clamp(0, last));
+            restart_from(shared, &mut st, from.clamp(0, last));
         }
         drop(st);
         self.shared.wake_all();
@@ -374,7 +457,7 @@ impl Engine {
     /// first that doesn't, and decodes on after them. A decode in flight is stale (it may be
     /// a changed frame), so the kept frames move to a new epoch; they stay in the same run.
     /// Returns how many it kept.
-    fn keep_unchanged(st: &mut State, old: &Sequence, new: &Sequence) -> usize {
+    fn keep_unchanged(shared: &Shared, st: &mut State, old: &Sequence, new: &Sequence) -> usize {
         let (epoch, end) = (st.epoch, st.end);
         let keep = st
             .queue
@@ -382,7 +465,7 @@ impl Engine {
             .take_while(|q| q.epoch == epoch && q.index < end && same_picture(old, new, q.index))
             .count();
         st.queue.truncate(keep);
-        st.epoch += 1;
+        st.new_epoch(shared);
         let epoch = st.epoch;
         for q in &mut st.queue {
             q.epoch = epoch;
@@ -393,15 +476,6 @@ impl Engine {
         keep
     }
 
-    fn restart_from(st: &mut State, index: i64) {
-        st.epoch += 1;
-        st.run += 1;
-        st.queue.clear();
-        st.playhead = index;
-        st.next_decode = index;
-        st.still_pending = !st.playing;
-    }
-
     /// Plays from the frame on screen. At the end of the timeline, plays from the start.
     pub fn play(&self) {
         let mut st = self.shared.lock();
@@ -409,16 +483,21 @@ impl Engine {
         if st.playing {
             return;
         }
+        let shared = &*self.shared;
         if st.playhead >= st.end - 1 {
-            Self::restart_from(&mut st, 0);
+            restart_from(shared, &mut st, 0);
         }
         // The frame at the playhead is on screen unless a seek or edit is still decoding it.
         let on_screen = !st.still_pending;
         st.playing = true;
         st.still_pending = false;
-        if st.queue.front().is_none_or(|q| q.index != st.playhead) {
+        if st
+            .queue
+            .front()
+            .is_none_or(|q| q.index != st.playhead || q.preview)
+        {
             let from = st.playhead;
-            Self::restart_from(&mut st, from);
+            restart_from(shared, &mut st, from);
             st.still_pending = false;
             if on_screen {
                 // It keeps showing for its frame; resume with the frame after it.
@@ -440,8 +519,8 @@ impl Engine {
         st.playing = false;
         let stopped = self.shared.clock.stop();
         // Keep what's on screen; stop decoding ahead and release queued surfaces.
-        st.epoch += 1;
-        st.run += 1;
+        st.new_epoch(&self.shared);
+        st.new_run(&self.shared);
         st.queue.clear();
         if st.visible {
             st.next_decode = st.playhead + 1;
@@ -474,22 +553,93 @@ impl Engine {
         }
     }
 
-    /// Moves to the frame at `time` (snapped down to the frame grid).
+    /// Moves to the frame at `time` (snapped down to the frame grid), exactly: work for earlier
+    /// requests stops, and the frame is decoded and drawn again even when it is on screen (a
+    /// refresh). The same as [`Engine::scrub`] with [`SeekIntent::Exact`].
     pub fn seek(&self, time: Time) {
+        self.scrub(time, SeekIntent::Exact);
+    }
+
+    /// Moves to the frame at `time` (snapped down to the frame grid) for a drag of the
+    /// playhead (see [`SeekIntent`]). Send [`SeekIntent::Dragging`] for every move while the
+    /// pointer is down and [`SeekIntent::Settle`] once on release, even when the pointer
+    /// didn't move since; pause once when the drag starts. Clicks, steps and jumps use
+    /// [`Engine::seek`].
+    ///
+    /// While dragging, a still already being decoded for an earlier move is finished and
+    /// shown on the way (a preview: no position report, since the playhead is elsewhere), so
+    /// pictures keep coming when the pointer moves faster than the decoder; the latest move
+    /// is decoded next. Settling stops such preview work at once. Asking to drag or settle on
+    /// the frame wanted or on screen does nothing more. While playing, every intent is a
+    /// seek.
+    pub fn scrub(&self, time: Time, intent: SeekIntent) {
         let mut st = self.shared.lock();
         let Some(seq) = st.seq.clone() else { return };
+        let shared = &*self.shared;
         let index = seq
             .frame_rate()
             .frame_at(time, Rounding::Down)
             .clamp(0, (st.end - 1).max(0));
-        Self::restart_from(&mut st, index);
-        if st.playing {
-            self.shared.clock.set(seq.frame_rate().time_of_frame(index));
-        }
         let playing = st.playing;
-        st.request = Some(st.interactions.begin(index, playing));
+        if playing || intent == SeekIntent::Exact {
+            restart_from(shared, &mut st, index);
+            if playing {
+                shared.clock.set(seq.frame_rate().time_of_frame(index));
+            }
+            st.request = Some(st.interactions.begin(index, playing, intent));
+            drop(st);
+            shared.wake_all();
+            return;
+        }
+        let preview_in_flight = st.inflight.is_some_and(|f| f.preview);
+        if st.playhead == index {
+            // Wanted already: on screen, or being decoded, queued or drawn for this epoch
+            // (then it completes with that draw).
+            let id = st.interactions.begin(index, false, intent);
+            if st.still_pending || st.drawing {
+                st.settles.push(id);
+                if intent == SeekIntent::Settle && preview_in_flight {
+                    // The drag is over: an earlier move's still is useless now.
+                    shared.cancel();
+                }
+            } else {
+                let exact = st
+                    .on_screen
+                    .and_then(|s| st.interactions.get(s))
+                    .filter(|s| s.index == index)
+                    .and_then(|s| s.exact);
+                if let Some(r) = st.interactions.get_mut(id) {
+                    r.shown_ms = Some(r.submit_ms);
+                    r.fate = Fate::Shown;
+                    r.exact = exact;
+                }
+            }
+            drop(st);
+            shared.wake_all();
+            return;
+        }
+        match intent {
+            SeekIntent::Dragging => {
+                // Nothing is cancelled: the still in flight is finished and shown on the way,
+                // and so are queued stills of earlier moves.
+                if let Some(f) = st.inflight.as_mut() {
+                    f.preview = true;
+                }
+                st.epoch += 1;
+                st.settles.clear();
+                for q in &mut st.queue {
+                    q.preview = true;
+                }
+                st.new_run(shared);
+                st.playhead = index;
+                st.next_decode = index;
+                st.still_pending = true;
+            }
+            _ => restart_from(shared, &mut st, index),
+        }
+        st.request = Some(st.interactions.begin(index, false, intent));
         drop(st);
-        self.shared.wake_all();
+        shared.wake_all();
     }
 
     /// Steps `frames` frames from the playhead, pausing first.
@@ -563,12 +713,12 @@ impl Engine {
                     let from = rate
                         .frame_at(self.shared.clock.now(), Rounding::Down)
                         .clamp(0, (st.end - 1).max(0));
-                    Self::restart_from(&mut st, from);
+                    restart_from(&self.shared, &mut st, from);
                 }
             } else {
                 // Release queued surfaces; nothing more is decoded until shown.
-                st.epoch += 1;
-                st.run += 1;
+                st.new_epoch(&self.shared);
+                st.new_run(&self.shared);
                 st.queue.clear();
             }
         }
@@ -593,8 +743,8 @@ impl Engine {
         self.shared.clock.clear_timeline();
         let had_timeline = st.seq.take().is_some();
         st.resolver = None;
-        st.epoch += 1;
-        st.run += 1;
+        st.new_epoch(&self.shared);
+        st.new_run(&self.shared);
         st.queue.clear();
         st.playhead = 0;
         st.next_decode = 0;
@@ -603,6 +753,7 @@ impl Engine {
         st.timeline_gen += 1;
         st.blank = had_timeline;
         st.request = None;
+        st.on_screen = None;
         drop(st);
         self.shared.wake_all();
     }
@@ -672,6 +823,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.lock().shutdown = true;
+        self.shared.cancel();
         self.shared.wake_all();
         self.shared.clock.shutdown();
         for t in self.threads.drain(..) {
@@ -684,13 +836,29 @@ impl Drop for Engine {
 // Decode thread
 // ----------------------------------------------------------------------------------------
 
+/// A request to the opener not answered yet.
+#[derive(Debug)]
+struct Pending {
+    /// Unique per request: an answer removes only its own entry, never a newer request's for
+    /// the same media.
+    id: u64,
+    /// The decode run it was made in. A seek, pause or play since makes it obsolete: the
+    /// opener then skips it, or stops positioning the decoder it opened.
+    run: u64,
+    /// Its file, once the opener has resolved it.
+    path: Option<PathBuf>,
+}
+
 /// Decoders the opener thread prepares for upcoming clips, shared with the decode thread.
 #[derive(Default)]
 struct Prepared {
-    /// Ready, positioned at their clip's first frame.
+    /// Ready, positioned at their clip's first frame (or, when positioning was cancelled,
+    /// open but not positioned).
     ready: Vec<Cursor>,
-    /// Media requested and not answered yet, with its file once the opener has resolved it.
-    requested: HashMap<MediaId, Option<PathBuf>>,
+    /// Media requested and not answered yet.
+    requested: HashMap<MediaId, Pending>,
+    /// The id of the last request.
+    last_id: u64,
     /// Requested for a timeline that no longer uses them: closed when they arrive.
     retired: HashSet<MediaId>,
     /// Files the decode thread has decoders for, as of its last request: the opener doesn't
@@ -740,6 +908,10 @@ struct Cursors<'a> {
 /// thread doesn't need now) to the file if one can take it, or opens a new decoder, and
 /// positions it at the clip's first frame. Idle decoders it doesn't use go back.
 struct OpenRequest {
+    /// See [`Pending`].
+    id: u64,
+    /// Cancelled once the decode run it was made in ends.
+    control: DecodeControl,
     media: MediaId,
     resolver: Arc<dyn SourceResolver>,
     ceiling: PreviewCeiling,
@@ -907,16 +1079,25 @@ impl Cursors<'_> {
 
     /// The prepared decoder for `path`, waiting for it when the opener is preparing it
     /// (opening another here would only cost a second decoder). A request still resolving
-    /// its media isn't waited for: it may be for another file.
-    fn take_prepared(&self, path: &Path) -> Option<Cursor> {
+    /// its media isn't waited for: it may be for another file. Stops waiting once `control`
+    /// is cancelled ([`Shared::cancel`] wakes it).
+    fn take_prepared(
+        &self,
+        path: &Path,
+        control: &DecodeControl,
+    ) -> Result<Option<Cursor>, MediaError> {
         let mut p = self.opener.lock();
         loop {
             if let Some(i) = p.ready.iter().position(|c| c.path == path) {
-                return Some(p.ready.swap_remove(i));
+                return Ok(Some(p.ready.swap_remove(i)));
             }
-            let preparing = p.requested.values().any(|r| r.as_deref() == Some(path));
+            control.check()?;
+            let preparing = p
+                .requested
+                .values()
+                .any(|r| r.path.as_deref() == Some(path));
             if p.closed || !preparing {
-                return None;
+                return Ok(None);
             }
             p = self
                 .opener
@@ -933,16 +1114,19 @@ impl Cursors<'_> {
         stream: u32,
         profile: &PowerProfile,
         epoch: u64,
-    ) -> Result<(&mut Cursor, DecoderUse), String> {
+        control: &DecodeControl,
+    ) -> Result<(&mut Cursor, DecoderUse), Stop> {
         self.tick += 1;
         if let Some(i) = self.list.iter().position(|(c, _)| c.path == path) {
             self.list[i].1 = self.tick;
             return Ok((&mut self.list[i].0, DecoderUse::Reused));
         }
         if self.failed.get(path) == Some(&epoch) {
-            return Err("the decoder failed; it is reopened at the next seek or play".into());
+            return Err(Stop::Failed(
+                "the decoder failed; it is reopened at the next seek or play".into(),
+            ));
         }
-        if let Some(cursor) = self.take_prepared(path) {
+        if let Some(cursor) = self.take_prepared(path, control)? {
             return Ok((self.add(cursor), DecoderUse::Prepared));
         }
         self.reclaim_idle();
@@ -950,6 +1134,8 @@ impl Cursors<'_> {
             self.list[i].1 = self.tick;
             return Ok((&mut self.list[i].0, DecoderUse::Reused));
         }
+        // Opening is a long call that can't stop half way: not for work nobody wants.
+        control.check()?;
         // Not prepared in time (its request may still be resolving): this thread takes it on,
         // and tells the opener so it doesn't prepare a second decoder for the file.
         if let Some(i) = self.switch_idle(path, stream) {
@@ -959,7 +1145,7 @@ impl Cursors<'_> {
         let session = shared
             .providers
             .open_video(path, stream, &decode_prefs(shared, profile))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Stop::Failed(e.to_string()))?;
         self.note_active(path);
         Ok((
             self.add(Cursor::new(path.to_path_buf(), session)),
@@ -972,6 +1158,24 @@ impl Cursors<'_> {
         let mut p = self.opener.lock();
         if !p.active.iter().any(|a| a == path) {
             p.active.push(path.to_path_buf());
+        }
+    }
+}
+
+/// Why decoding a frame gave nothing.
+#[derive(Debug)]
+enum Stop {
+    /// Its control was cancelled: nobody wants it any more. Not a failure.
+    Cancelled,
+    Failed(String),
+}
+
+impl From<MediaError> for Stop {
+    fn from(e: MediaError) -> Stop {
+        if e.is_cancelled() {
+            Stop::Cancelled
+        } else {
+            Stop::Failed(e.to_string())
         }
     }
 }
@@ -998,7 +1202,8 @@ impl DecodeReport {
 
 /// Decodes the frame showing at media time `t` of `src`, and names the decode path. A decoder
 /// that fails is closed and a new one opened at `t`, once; if that fails too the source rests
-/// until the next epoch.
+/// until the next epoch. A cancelled decode keeps its decoder (and what it decoded) and is
+/// never retried or held against the source.
 fn decode_frame(
     shared: &Shared,
     cursors: &mut Cursors,
@@ -1006,30 +1211,33 @@ fn decode_frame(
     profile: &PowerProfile,
     t: Time,
     epoch: u64,
-) -> (Result<Option<VideoFrame>, String>, DecodeReport) {
+    control: &DecodeControl,
+) -> (Result<Option<VideoFrame>, Stop>, DecodeReport) {
     let mut retried = false;
     let mut report = DecodeReport::default();
     loop {
-        let (cursor, decoder) = match cursors.get(shared, &src.path, src.stream, profile, epoch) {
-            Ok(c) => c,
-            Err(e) => return (Err(e), report),
-        };
+        let (cursor, decoder) =
+            match cursors.get(shared, &src.path, src.stream, profile, epoch, control) {
+                Ok(c) => c,
+                Err(e) => return (Err(e), report),
+            };
         if report.decoder == DecoderUse::None {
             report.decoder = decoder;
         }
         report.label = Some(Arc::clone(&cursor.label));
-        let result = cursor.frame_at(t);
+        let result = cursor.frame_at_with(t, control);
         report.add(cursor.take_stats());
         match result {
             Ok(frame) => {
                 report.next_pts = cursor.next_pts();
                 return (Ok(frame), report);
             }
+            Err(e) if e.is_cancelled() => return (Err(Stop::Cancelled), report),
             Err(e) => {
                 cursors.remove(&src.path);
                 if retried {
                     cursors.failed.insert(src.path.clone(), epoch);
-                    return (Err(e.to_string()), report);
+                    return (Err(Stop::Failed(e.to_string())), report);
                 }
                 retried = true;
             }
@@ -1046,6 +1254,8 @@ struct Detail {
     next_pts: Option<Time>,
     stats: CursorStats,
     decoder: DecoderUse,
+    /// Decoding stopped early: its control was cancelled.
+    cancelled: bool,
 }
 
 impl Detail {
@@ -1071,7 +1281,9 @@ impl Detail {
     }
 }
 
-/// Decodes the frame for timeline frame `index`.
+/// Decodes the frame for timeline frame `index`. Stops early, with nothing to show and
+/// `Detail::cancelled`, once `control` is cancelled: around resolving the clip's media,
+/// opening a decoder, between decoded frames and before handing the frame to the sink.
 #[allow(clippy::too_many_arguments)]
 fn produce(
     shared: &Shared,
@@ -1083,6 +1295,7 @@ fn produce(
     index: i64,
     epoch: u64,
     run: u64,
+    control: &DecodeControl,
 ) -> (Queued, Detail) {
     let start = Instant::now();
     let t = seq.frame_rate().time_of_frame(index);
@@ -1102,10 +1315,19 @@ fn produce(
         skipped_before: 0,
         resolve_ms: 0.0,
         request: None,
+        preview: false,
     };
     let Some(layer) = moment.video.first() else {
         return (q, detail);
     };
+    let cancelled = |mut q: Queued, mut detail: Detail| {
+        detail.cancelled = true;
+        q.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        (q, detail)
+    };
+    if control.is_cancelled() {
+        return cancelled(q, detail);
+    }
     let resolving = Instant::now();
     let resolved = resolver.preview(layer.media, profile.preview);
     q.resolve_ms = resolving.elapsed().as_secs_f64() * 1000.0;
@@ -1122,6 +1344,9 @@ fn produce(
             .unwrap_or_default(),
     );
     q.proxy = src.is_proxy;
+    if control.is_cancelled() {
+        return cancelled(q, detail);
+    }
     let grade = seq
         .clip(layer.clip)
         .and_then(|c| GradeParams::from_operations(&c.operations))
@@ -1136,7 +1361,7 @@ fn produce(
     };
     let target = src.start + layer.source_time;
     detail.target = Some(target);
-    let (frame, report) = decode_frame(shared, cursors, &src, profile, target, epoch);
+    let (frame, report) = decode_frame(shared, cursors, &src, profile, target, epoch, control);
     if let Some(label) = report.label {
         q.decode_path = label;
     }
@@ -1144,13 +1369,18 @@ fn produce(
     detail.stats = report.stats;
     detail.decoder = report.decoder;
     match frame {
+        // GPU work for a frame nobody will see is not queued.
+        Ok(Some(_)) | Err(Stop::Cancelled) if control.is_cancelled() => {
+            return cancelled(q, detail);
+        }
         Ok(Some(frame)) => {
             detail.pts = Some(frame.pts);
             shared.sink.prepare(&frame);
             q.content = Some((frame, look));
         }
         Ok(None) => q.error = Some("no frame".into()),
-        Err(e) => q.error = Some(e),
+        Err(Stop::Cancelled) => return cancelled(q, detail),
+        Err(Stop::Failed(e)) => q.error = Some(e),
     }
     q.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     (q, detail)
@@ -1168,6 +1398,7 @@ fn prewarm(
     resolver: &Arc<dyn SourceResolver>,
     profile: &PowerProfile,
     index: i64,
+    run: u64,
     prewarmed: &mut Option<ClipId>,
 ) {
     let rate = seq.frame_rate();
@@ -1192,22 +1423,34 @@ fn prewarm(
     *prewarmed = Some(next.clip);
     {
         let p = cursors.opener.lock();
-        if p.closed || p.requested.contains_key(&next.media) {
+        // A request of an earlier run is obsolete: the opener skips it, so ask again.
+        if p.closed || p.requested.get(&next.media).is_some_and(|r| r.run == run) {
             return;
         }
     }
     // Cheapest: an idle decoder already on the file, or one that can take it (no new GPU
     // decoder or surfaces).
     let idle = cursors.take_idle();
-    let releases = {
+    let (id, releases) = {
         let mut p = cursors.opener.lock();
+        p.last_id += 1;
+        let id = p.last_id;
         // Before sending, so the answer always finds it.
-        p.requested.insert(next.media, None);
+        p.requested.insert(
+            next.media,
+            Pending {
+                id,
+                run,
+                path: None,
+            },
+        );
         p.retired.remove(&next.media);
         p.active = cursors.list.iter().map(|(c, _)| c.path.clone()).collect();
-        p.releases
+        (id, p.releases)
     };
     let request = OpenRequest {
+        id,
+        control: DecodeControl::new(Arc::clone(&shared.run_generation), run),
         media: next.media,
         resolver: Arc::clone(resolver),
         ceiling: profile.preview,
@@ -1217,7 +1460,11 @@ fn prewarm(
         releases,
     };
     if let Err(std::sync::mpsc::SendError(request)) = cursors.requests.send(request) {
-        cursors.opener.lock().requested.remove(&next.media);
+        let mut p = cursors.opener.lock();
+        if p.requested.get(&next.media).is_some_and(|r| r.id == id) {
+            p.requested.remove(&next.media);
+        }
+        drop(p);
         for c in request.idle {
             cursors.list.push((c, 0));
         }
@@ -1240,13 +1487,16 @@ impl Drop for OpenerGone<'_> {
 
 /// A decoder for `src` positioned at `at`: an idle one already on the file, one of `idle`
 /// switched to it when one can take the file, or a new one. Idle decoders that fail to switch
-/// are closed.
+/// are closed. When `control` is cancelled before anything was opened, none; once opened,
+/// the decoder is kept even if positioning stops early (opening is the expensive part, and
+/// the decoder seeks when used).
 fn prepare(
     shared: &Shared,
     src: &ResolvedSource,
     at: Time,
     prefs: &DecodePreferences,
     idle: &mut Vec<Cursor>,
+    control: &DecodeControl,
 ) -> Option<Cursor> {
     let mut switched = idle
         .iter()
@@ -1266,6 +1516,9 @@ fn prepare(
     let mut cursor = match switched {
         Some(c) => c,
         None => {
+            if control.is_cancelled() {
+                return None;
+            }
             let session = shared
                 .providers
                 .open_video(&src.path, src.stream, prefs)
@@ -1273,7 +1526,7 @@ fn prepare(
             Cursor::new(src.path.clone(), session)
         }
     };
-    let _ = cursor.frame_at(at);
+    let _ = cursor.frame_at_with(at, control);
     // The first request that uses it didn't pay for this.
     let _ = cursor.take_stats();
     Some(cursor)
@@ -1283,6 +1536,8 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
     let _gone = OpenerGone(opener);
     for req in requests {
         let OpenRequest {
+            id,
+            control,
             media,
             resolver,
             ceiling,
@@ -1291,8 +1546,9 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
             mut idle,
             releases,
         } = req;
-        // At shutdown, answer what is queued without resolving or opening anything.
-        let src = if shared.lock().shutdown {
+        // At shutdown, or for a run that ended (a seek, pause or play since), answer without
+        // resolving or opening anything.
+        let src = if shared.lock().shutdown || control.is_cancelled() {
             None
         } else {
             resolver.preview(media, ceiling)
@@ -1303,20 +1559,33 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
         let wanted = src.filter(|s| {
             let mut p = opener.lock();
             let known = p.active.contains(&s.path) || p.ready.iter().any(|c| c.path == s.path);
-            if !known && let Some(r) = p.requested.get_mut(&media) {
-                *r = Some(s.path.clone());
+            if !known
+                && let Some(r) = p.requested.get_mut(&media)
+                && r.id == id
+            {
+                r.path = Some(s.path.clone());
             }
             !known
         });
-        let cursor =
-            wanted.and_then(|s| prepare(shared, &s, s.start + source_in, &prefs, &mut idle));
+        let cursor = wanted
+            .and_then(|s| prepare(shared, &s, s.start + source_in, &prefs, &mut idle, &control));
         let mut p = opener.lock();
-        p.requested.remove(&media);
+        // Only this request's entry: a newer request for the same media keeps its own.
+        let ours = p.requested.get(&media).is_some_and(|r| r.id == id);
+        if ours {
+            p.requested.remove(&media);
+        }
         // A timeline that no longer uses it arrived meanwhile, or the decode thread reached the
-        // cut first and opened the file itself: close it.
-        let retired = p.retired.remove(&media);
+        // cut first and opened the file itself (or a decoder for it is ready): close it.
+        let retired = ours && p.retired.remove(&media);
         let (cursor, rejected) = match cursor {
-            Some(c) if retired || p.active.contains(&c.path) => (None, Some(c)),
+            Some(c)
+                if retired
+                    || p.active.contains(&c.path)
+                    || p.ready.iter().any(|r| r.path == c.path) =>
+            {
+                (None, Some(c))
+            }
             other => (other, None),
         };
         // Unused idle decoders go back, unless a new timeline (or none) arrived meanwhile: the
@@ -1341,24 +1610,30 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
 }
 
 fn decode_loop(shared: Arc<Shared>) {
-    let opener = Opener::default();
     let (requests, receiver) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        let (shared_ref, opener_ref) = (&*shared, &opener);
+        let shared_ref = &*shared;
         std::thread::Builder::new()
             .name("framecut-open".into())
-            .spawn_scoped(scope, move || opener_loop(shared_ref, receiver, opener_ref))
+            .spawn_scoped(scope, move || {
+                opener_loop(shared_ref, receiver, &shared_ref.opener)
+            })
             .expect("spawn opener");
         let cursors = Cursors {
             list: Vec::new(),
             tick: 0,
             requests,
-            opener: &opener,
+            opener: &shared.opener,
             failed: HashMap::new(),
             media_of: HashMap::new(),
         };
         decode_until_shutdown(&shared, cursors);
     });
+    // Prepared decoders nobody took close here, with the others, before the engine is gone.
+    let mut p = shared.opener.lock();
+    let left = (std::mem::take(&mut p.ready), std::mem::take(&mut p.idle));
+    drop(p);
+    drop(left);
 }
 
 /// How far the decoder may fall behind the clock before it skips to the frame due next.
@@ -1400,6 +1675,8 @@ enum DecodeWork {
         playing: bool,
         /// The seek this frame answers, if any.
         request: Option<u64>,
+        /// Cancelled when the frame becomes useless.
+        control: DecodeControl,
     },
 }
 
@@ -1433,8 +1710,11 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                 } else {
                     0
                 };
+                // Previews of a drag waiting to be shown don't count.
+                let epoch = st.epoch;
+                let queued = st.queue.iter().filter(|q| q.epoch == epoch).count();
                 if let (Some(seq), Some(resolver)) = (st.seq.clone(), st.resolver.clone())
-                    && st.queue.len() < want
+                    && queued < want
                     && st.next_decode < st.end
                 {
                     let skipped = if st.playing {
@@ -1449,6 +1729,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                             r.start_ms = Some(now);
                         }
                     }
+                    st.inflight = (!st.playing).then_some(Inflight { preview: false });
                     break DecodeWork::Frame {
                         epoch: st.epoch,
                         run: st.run,
@@ -1459,6 +1740,8 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                         profile: st.profile,
                         playing: st.playing,
                         request,
+                        // Under the lock, so it matches the epoch.
+                        control: shared.control(),
                     };
                 }
                 st = shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -1474,6 +1757,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
             profile,
             playing,
             request,
+            control,
         } = work
         else {
             if let DecodeWork::Release(seq, resolver, ceiling) = work {
@@ -1497,25 +1781,52 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
             index,
             epoch,
             run,
+            &control,
         );
         q.skipped_before = skipped;
-        {
+        // Anything cancelled now is useless, finished or not.
+        let cancelled = detail.cancelled || control.is_cancelled();
+        let discarded = {
             let mut st = shared.lock();
+            let inflight = st.inflight.take();
+            let now = st.interactions.ms(Instant::now());
             if let Some(id) = request {
-                let now = st.interactions.ms(Instant::now());
                 if let Some(r) = st.interactions.get_mut(id) {
                     detail.record(&q, r);
-                    r.decoded_ms = Some(now);
+                    if cancelled {
+                        r.fate = Fate::Cancelled;
+                        r.cancelled_ms = Some(now);
+                    } else {
+                        r.decoded_ms = Some(now);
+                    }
                 }
                 q.request = Some(id);
             }
-            if st.epoch == epoch && !st.shutdown {
+            let preview = !st.playing
+                && st.visible
+                && st.still_pending
+                && inflight.is_some_and(|f| f.preview)
+                && q.content.is_some();
+            if cancelled || st.shutdown {
+                Some(q)
+            } else if st.epoch == epoch {
                 st.queue.push_back(q);
                 st.next_decode = index + 1;
                 shared.present_cv.notify_all();
+                None
+            } else if preview {
+                // A drag moved on while this was decoded: shown on the way.
+                q.preview = true;
+                st.queue.push_back(q);
+                shared.present_cv.notify_all();
+                None
+            } else {
+                Some(q)
             }
-        }
-        if playing {
+        };
+        // Frames nobody will see are released outside the lock.
+        drop(discarded);
+        if playing && !cancelled {
             prewarm(
                 shared,
                 &mut cursors,
@@ -1523,6 +1834,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                 &resolver,
                 &profile,
                 index,
+                run,
                 &mut prewarmed,
             );
         }
@@ -1540,6 +1852,19 @@ fn report_health(listener: Option<HealthListener>, health: Option<PlaybackHealth
     }
 }
 
+/// What a presented frame is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// A frame of playback: traced, and reported.
+    Playback,
+    /// The still wanted while paused: reported, unless a newer request came while it was
+    /// drawn (the draw can't be recalled, but the stale position isn't reported).
+    Still,
+    /// A drag's earlier move, on the way to the still wanted: not reported, since the
+    /// playhead is elsewhere.
+    Preview,
+}
+
 /// Hands `q` to the sink, records it and tells the listeners. Returns how long the sink took.
 fn show(
     shared: &Shared,
@@ -1548,10 +1873,10 @@ fn show(
     dropped_before: u32,
     skipped_before: u32,
     queue_depth: u32,
-    record: bool,
+    kind: Shown,
 ) -> Duration {
     let clock_at = shared.clock.now();
-    let request = q.request;
+    let (request, epoch) = (q.request, q.epoch);
     let result = match q.content {
         Some((frame, look)) => shared.sink.show(frame, look),
         None => shared.sink.show_gap(),
@@ -1561,20 +1886,44 @@ fn show(
         Err(e) => (SinkPresent::default(), Some(e)),
     };
     let mut st = shared.lock();
-    if let Some(id) = request {
-        let now = st.interactions.ms(Instant::now());
-        if let Some(r) = st.interactions.get_mut(id) {
-            r.shown_ms = Some(now);
-            r.fate = if error.is_some() || r.error.is_some() {
-                Fate::Failed
-            } else {
-                Fate::Shown
-            };
-            if r.error.is_none() {
-                r.error.clone_from(&error);
-            }
+    let now = st.interactions.ms(Instant::now());
+    let stale = kind == Shown::Still && epoch != st.epoch;
+    if kind == Shown::Still {
+        st.drawing = false;
+    }
+    if let Some(id) = request
+        && let Some(r) = st.interactions.get_mut(id)
+    {
+        r.shown_ms = Some(now);
+        r.fate = if error.is_some() || r.error.is_some() {
+            Fate::Failed
+        } else if kind == Shown::Preview {
+            Fate::Preview
+        } else {
+            Fate::Shown
+        };
+        if r.error.is_none() {
+            r.error.clone_from(&error);
         }
     }
+    match kind {
+        Shown::Still if !stale => {
+            // Settles that asked for this still complete with it.
+            let exact = request
+                .and_then(|id| st.interactions.get(id))
+                .and_then(|r| r.exact);
+            for id in std::mem::take(&mut st.settles) {
+                if let Some(r) = st.interactions.get_mut(id) {
+                    r.shown_ms = Some(now);
+                    r.fate = Fate::Shown;
+                    r.exact = exact;
+                }
+            }
+            st.on_screen = request;
+        }
+        _ => st.on_screen = None,
+    }
+    let record = kind == Shown::Playback;
     let mut health = None;
     if record {
         let now = Instant::now();
@@ -1622,7 +1971,10 @@ fn show(
         st.trace.push(event);
         health = st.health.changed();
     }
-    let listener = st.listener.clone();
+    let listener = st
+        .listener
+        .clone()
+        .filter(|_| kind != Shown::Preview && !stale);
     let health_listener = health.and(st.health_listener.clone());
     let state = if st.playing {
         PlaybackState::Playing
@@ -1650,8 +2002,8 @@ fn stop_at_end(
     st.playing = false;
     st.playhead = last;
     if draw {
-        st.epoch += 1;
-        st.run += 1;
+        st.new_epoch(shared);
+        st.new_run(shared);
         st.queue.clear();
         st.next_decode = last;
         st.still_pending = true;
@@ -1719,16 +2071,32 @@ fn present_loop(shared: Arc<Shared>) {
 
         if !st.playing {
             // Hidden, a still decoded meanwhile waits in the queue until video can be seen.
+            let epoch = st.epoch;
+            let wanted = st.queue.iter().position(|q| q.epoch == epoch && !q.preview);
             if st.still_pending
                 && st.visible
-                && let Some(pos) = st.queue.iter().position(|q| q.epoch == st.epoch)
+                && let Some(pos) = wanted
                 && let Some(q) = st.queue.remove(pos)
             {
                 st.still_pending = false;
+                st.drawing = true;
                 st.playhead = q.index;
+                // Previews of earlier moves still waiting are too late now.
+                let late = std::mem::take(&mut st.queue);
+                drop(st);
+                drop(late);
+                let due = rate.time_of_frame(q.index);
+                show(&shared, q, due, 0, 0, 0, Shown::Still);
+                continue;
+            }
+            // A drag's earlier move, on the way to the still wanted.
+            if st.visible
+                && let Some(pos) = st.queue.iter().position(|q| q.preview)
+                && let Some(q) = st.queue.remove(pos)
+            {
                 drop(st);
                 let due = rate.time_of_frame(q.index);
-                show(&shared, q, due, 0, 0, 0, false);
+                show(&shared, q, due, 0, 0, 0, Shown::Preview);
                 continue;
             }
             drop(
@@ -1861,7 +2229,15 @@ fn present_loop(shared: Arc<Shared>) {
                 st.health.fixed_quality = true;
             }
         }
-        let took = show(&shared, q, due, dropped + skipped, skipped, depth, true);
+        let took = show(
+            &shared,
+            q,
+            due,
+            dropped + skipped,
+            skipped,
+            depth,
+            Shown::Playback,
+        );
         // Follows slow presents at once and fast ones slowly, at most a quarter frame and
         // never `MAX_LEAD`.
         let ceiling = Duration::from_secs_f64(rate.frame_duration().as_secs_f64() / 4.0);
@@ -1947,6 +2323,8 @@ mod tests {
         /// A one-time stall of `stall_ms` before decoding this source frame (-1: none).
         stall_at: AtomicI64,
         stall_ms: AtomicU64,
+        /// How long opening a decoder takes, in milliseconds.
+        open_ms: AtomicU64,
     }
 
     impl Default for Counts {
@@ -1961,6 +2339,7 @@ mod tests {
                 delay_us: AtomicU64::new(0),
                 stall_at: AtomicI64::new(-1),
                 stall_ms: AtomicU64::new(0),
+                open_ms: AtomicU64::new(0),
             }
         }
     }
@@ -2092,6 +2471,10 @@ mod tests {
             _: &DecodePreferences,
         ) -> Result<Box<dyn VideoSession>, MediaError> {
             self.counts.opens.fetch_add(1, Ordering::SeqCst);
+            let open_ms = self.counts.open_ms.load(Ordering::SeqCst);
+            if open_ms > 0 {
+                std::thread::sleep(Duration::from_millis(open_ms));
+            }
             self.counts.sessions.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Session {
                 info: VideoSessionInfo {
@@ -2389,9 +2772,312 @@ mod tests {
         assert_eq!(list.len(), 3);
         let s = crate::trace::summarize_interactions(&list);
         // The first may have been quick enough to show (a busy machine can pause this thread).
-        assert_eq!((s.shown + s.replaced + s.discarded, s.inexact), (3, 0));
+        assert_eq!(
+            (s.shown + s.replaced + s.discarded + s.cancelled, s.inexact),
+            (3, 0)
+        );
         assert!(s.shown >= 2, "{s:?}");
         assert_eq!(r.screen.shown().last(), Some(&Some((1, 3000))));
+    }
+
+    /// Records the position reports.
+    fn positions(engine: &Engine) -> Arc<Mutex<Vec<Time>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        engine.on_position(move |t, _| s.lock().unwrap().push(t));
+        seen
+    }
+
+    /// The last request made.
+    fn last_id(engine: &Engine) -> u64 {
+        engine.last_interaction().unwrap().id
+    }
+
+    fn wait_started(engine: &Engine, id: u64) {
+        wait_until("decoding to start", || {
+            engine.interaction(id).is_some_and(|i| i.start_ms.is_some())
+        });
+    }
+
+    #[test]
+    fn a_seek_stops_the_decode_in_flight() {
+        let r = rig_with(Duration::from_millis(3), EngineConfig::default());
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        let before = r.counts.decoded.load(Ordering::SeqCst);
+        // 110 frames ahead: decoded through, a third of a second.
+        r.engine.seek(RATE.time_of_frame(110));
+        let slow = last_id(&r.engine);
+        wait_started(&r.engine, slow);
+        std::thread::sleep(Duration::from_millis(30));
+        r.engine.seek(RATE.time_of_frame(4000));
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.index, i.exact), (4000, Some(true)));
+        let s = r.engine.interaction(slow).unwrap();
+        assert_eq!((s.fate, s.shown_ms), (Fate::Cancelled, None));
+        assert!(s.cancelled_ms.is_some());
+        let decoded = r.counts.decoded.load(Ordering::SeqCst) - before;
+        assert!(
+            decoded < 60,
+            "stopped long before the 110th frame: {decoded}"
+        );
+        assert_eq!(r.screen.shown(), vec![Some((1, 0)), Some((1, 4000))]);
+    }
+
+    #[test]
+    fn dragging_shows_the_still_in_flight_on_the_way() {
+        let r = rig_with(Duration::from_millis(3), EngineConfig::default());
+        let reported = positions(&r.engine);
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine
+            .scrub(RATE.time_of_frame(110), SeekIntent::Dragging);
+        let first = last_id(&r.engine);
+        wait_started(&r.engine, first);
+        std::thread::sleep(Duration::from_millis(20));
+        r.engine
+            .scrub(RATE.time_of_frame(4000), SeekIntent::Dragging);
+        // Decoded through from the preview's frame, a quarter of a second.
+        r.engine
+            .scrub(RATE.time_of_frame(200), SeekIntent::Dragging);
+        let last = last_id(&r.engine);
+        let i = shown_request(&r.engine, last);
+        assert_eq!(
+            (i.index, i.exact, i.intent),
+            (200, Some(true), SeekIntent::Dragging)
+        );
+        // The first move's still was finished and shown on the way; the second was never
+        // decoded.
+        let f = r.engine.interaction(first).unwrap();
+        assert_eq!((f.fate, f.exact), (Fate::Preview, Some(true)));
+        let middle = r.engine.interaction(first + 1).unwrap();
+        assert_eq!(middle.settled_fate(true), Fate::Replaced);
+        assert_eq!(
+            r.screen.shown(),
+            vec![Some((1, 0)), Some((1, 110)), Some((1, 200))]
+        );
+        // The preview's position was never reported: the playhead was elsewhere.
+        assert!(!reported.lock().unwrap().contains(&RATE.time_of_frame(110)));
+        assert_eq!(r.engine.position(), RATE.time_of_frame(200));
+    }
+
+    #[test]
+    fn settling_stops_preview_work_and_shows_the_frame_once() {
+        let r = rig_with(Duration::from_millis(3), EngineConfig::default());
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine
+            .scrub(RATE.time_of_frame(110), SeekIntent::Dragging);
+        let first = last_id(&r.engine);
+        wait_started(&r.engine, first);
+        std::thread::sleep(Duration::from_millis(20));
+        r.engine
+            .scrub(RATE.time_of_frame(4000), SeekIntent::Dragging);
+        // Released on the same frame: the earlier move's still is useless now.
+        r.engine.scrub(RATE.time_of_frame(4000), SeekIntent::Settle);
+        let settle = last_id(&r.engine);
+        let i = shown_request(&r.engine, settle);
+        assert_eq!((i.index, i.exact, i.fate), (4000, Some(true), Fate::Shown));
+        assert_eq!(r.engine.interaction(first).unwrap().fate, Fate::Cancelled);
+        let wanted = r.engine.interaction(settle - 1).unwrap();
+        assert_eq!((wanted.fate, wanted.index), (Fate::Shown, 4000));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.screen.shown(), vec![Some((1, 0)), Some((1, 4000))]);
+    }
+
+    #[test]
+    fn asking_again_for_the_frame_wanted_decodes_nothing_more() {
+        let r = rig();
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.scrub(RATE.time_of_frame(50), SeekIntent::Dragging);
+        r.screen.wait(|s| s.len() == 2);
+        let decoded = r.counts.decoded.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            r.engine.scrub(RATE.time_of_frame(50), SeekIntent::Dragging);
+        }
+        let half = RATE.frame_duration().scale(Rational::new(1, 2));
+        r.engine
+            .scrub(RATE.time_of_frame(50) + half, SeekIntent::Settle);
+        let i = r.engine.interaction(last_id(&r.engine)).unwrap();
+        assert_eq!(
+            (i.fate, i.exact, i.latency_ms()),
+            (Fate::Shown, Some(true), Some(0.0))
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.counts.decoded.load(Ordering::SeqCst), decoded);
+        assert_eq!(r.screen.shown().len(), 2);
+        // An exact seek is a refresh: drawn again.
+        r.engine.seek(RATE.time_of_frame(50));
+        r.screen.wait(|s| s.len() == 3);
+    }
+
+    /// A settle on the frame being drawn completes when the draw does, with its exactness,
+    /// not at once as if the frame were already on screen.
+    #[test]
+    fn a_settle_during_the_draw_completes_with_it() {
+        /// Draws take 150 ms, like a stalled GPU.
+        struct Slow(Sink);
+        impl VideoSink for Slow {
+            fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+                std::thread::sleep(Duration::from_millis(150));
+                self.0.show(frame, look)
+            }
+            fn show_gap(&self) -> Result<SinkPresent, String> {
+                self.0.show_gap()
+            }
+        }
+        let screen = Arc::new(Screen::default());
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(Files {
+            counts: Arc::default(),
+            frames: 100_000,
+        }));
+        let engine = Engine::new(
+            Arc::new(Slow(Sink(screen.clone()))),
+            providers,
+            profile(),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        engine.set_timeline(seq, resolver);
+        screen.wait(|s| s.len() == 1);
+        engine.scrub(RATE.time_of_frame(3000), SeekIntent::Dragging);
+        let moved = last_id(&engine);
+        wait_until("the draw to start", || {
+            engine
+                .interaction(moved)
+                .is_some_and(|i| i.decoded_ms.is_some())
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        engine.scrub(RATE.time_of_frame(3000), SeekIntent::Settle);
+        let settle = last_id(&engine);
+        let i = shown_request(&engine, settle);
+        let drawn = engine.interaction(moved).unwrap().shown_ms.unwrap();
+        assert_eq!((i.exact, i.shown_ms), (Some(true), Some(drawn)));
+        assert!(i.latency_ms().unwrap() > 50.0, "{i:?}");
+    }
+
+    #[test]
+    fn a_release_without_a_further_move_decodes_the_frame_once() {
+        let r = rig_with(Duration::from_millis(3), EngineConfig::default());
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        let seeks = r.counts.seeks.load(Ordering::SeqCst);
+        r.engine
+            .scrub(RATE.time_of_frame(300), SeekIntent::Dragging);
+        r.engine.scrub(RATE.time_of_frame(300), SeekIntent::Settle);
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.index, i.exact), (300, Some(true)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.screen.shown(), vec![Some((1, 0)), Some((1, 300))]);
+        assert_eq!(r.counts.seeks.load(Ordering::SeqCst), seeks + 1);
+    }
+
+    #[test]
+    fn playing_right_after_a_drag_starts_at_its_last_move() {
+        let r = rig_with(Duration::from_millis(3), EngineConfig::default());
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine
+            .scrub(RATE.time_of_frame(110), SeekIntent::Dragging);
+        let first = last_id(&r.engine);
+        wait_started(&r.engine, first);
+        std::thread::sleep(Duration::from_millis(20));
+        r.engine
+            .scrub(RATE.time_of_frame(3000), SeekIntent::Dragging);
+        r.engine.play();
+        let shown = r.screen.wait(|s| s.len() >= 6);
+        r.engine.pause();
+        let frames: Vec<i64> = shown[1..].iter().map(|s| s.unwrap().1).collect();
+        assert!(frames.iter().all(|&f| f >= 3000), "{frames:?}");
+        assert!(frames.windows(2).all(|w| w[1] > w[0]), "{frames:?}");
+        assert_eq!(r.engine.interaction(first).unwrap().fate, Fate::Cancelled);
+    }
+
+    #[test]
+    fn scrubbing_while_hidden_draws_only_the_last_frame_once_seen() {
+        let r = rig();
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.set_video_visible(false);
+        let decoded = r.counts.decoded.load(Ordering::SeqCst);
+        for f in [100, 2000, 3000] {
+            r.engine.scrub(RATE.time_of_frame(f), SeekIntent::Dragging);
+        }
+        r.engine.scrub(RATE.time_of_frame(3000), SeekIntent::Settle);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.counts.decoded.load(Ordering::SeqCst), decoded);
+        assert_eq!(r.screen.shown().len(), 1);
+        r.engine.set_video_visible(true);
+        let shown = r.screen.wait(|s| s.len() == 2);
+        assert_eq!(shown[1], Some((1, 3000)));
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.index, i.exact), (3000, Some(true)));
+    }
+
+    #[test]
+    fn scrubbing_opens_no_decoder_ahead() {
+        let r = rig();
+        let (seq, resolver) = timeline(&[("a.mov", 120), ("b.mov", 120), ("c.mov", 120)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        for f in (10..=110).step_by(10) {
+            r.engine.scrub(RATE.time_of_frame(f), SeekIntent::Dragging);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        r.engine.scrub(RATE.time_of_frame(110), SeekIntent::Settle);
+        shown_request(&r.engine, last_id(&r.engine));
+        std::thread::sleep(Duration::from_millis(100));
+        // Only the file under the playhead: nothing is prepared for cuts while paused.
+        assert_eq!(r.counts.opens.load(Ordering::SeqCst), 1);
+        r.engine
+            .scrub(RATE.time_of_frame(130), SeekIntent::Dragging);
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.index, i.decoder), (130, DecoderUse::Opened));
+        assert_eq!(r.counts.opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_seek_while_waiting_for_the_opener_answers_at_once() {
+        let r = rig_with(
+            Duration::ZERO,
+            EngineConfig {
+                prewarm: Duration::from_millis(400),
+                ..EngineConfig::default()
+            },
+        );
+        let (seq, resolver) = timeline(&[("a.mov", 30), ("b.alt", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        // Opening `b.alt` (prepared ahead of its cut, half a second in) takes 1.5 s, so the
+        // decode thread waits for the opener at the cut.
+        r.counts.open_ms.store(1500, Ordering::SeqCst);
+        r.engine.play();
+        wait_until("the opener to open b", || {
+            r.counts.opens.load(Ordering::SeqCst) == 2
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        r.engine.pause();
+        let asked = Instant::now();
+        r.engine.seek(RATE.time_of_frame(10));
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.index, i.exact), (10, Some(true)));
+        assert!(
+            asked.elapsed() < Duration::from_millis(700),
+            "waited {:?} for the opener",
+            asked.elapsed()
+        );
     }
 
     #[test]

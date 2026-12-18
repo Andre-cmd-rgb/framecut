@@ -24,4 +24,15 @@ pub enum MediaError {
         provider: &'static str,
         message: String,
     },
+    /// The caller cancelled the work through a [`crate::DecodeControl`]. Not a failure: the
+    /// file and the decoder are fine, and the session goes on from where it stopped.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl MediaError {
+    /// The work was cancelled, not failed (see [`MediaError::Cancelled`]).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, MediaError::Cancelled)
+    }
 }

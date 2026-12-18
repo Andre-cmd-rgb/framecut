@@ -9,7 +9,7 @@ use fc_core::{Rounding, Time};
 use fc_ffmpeg::FfmpegProvider;
 use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink};
 use fc_media::ProviderRegistry;
-use fc_playback::trace::{Fate, Interaction};
+use fc_playback::trace::{Fate, Interaction, SeekIntent};
 use fc_playback::{Engine, EngineConfig, ProbeResolver, SourceResolver, VideoSink};
 use fc_power::{PowerMonitor, ProfileKind, UserOverride};
 
@@ -66,9 +66,12 @@ fn finished(i: &Interaction) -> bool {
     i.shown_ms.is_some() || i.fate == Fate::Failed
 }
 
-/// Sends one move (or exact seek) and returns its request id.
-fn request(engine: &Engine, t: Time) -> u64 {
-    engine.seek(t);
+/// Sends one request and returns its id: an exact seek, or a scrub with `intent`.
+fn request(engine: &Engine, t: Time, intent: Option<SeekIntent>) -> u64 {
+    match intent {
+        Some(intent) => engine.scrub(t, intent),
+        None => engine.seek(t),
+    }
     engine.last_interaction().map_or(0, |i| i.id)
 }
 
@@ -155,7 +158,7 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     // Cold: every file once.
     let mut cold = Vec::new();
     for &f in &plan.cold {
-        let id = request(&engine, at(f));
+        let id = request(&engine, at(f), None);
         shows.wait(PATIENCE, || {
             engine.interaction(id).is_some_and(|i| finished(&i))
         });
@@ -168,7 +171,7 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let cpu0 = cpu_seconds();
     let t0 = Instant::now();
     for &f in &plan.isolated {
-        let id = request(&engine, at(f));
+        let id = request(&engine, at(f), None);
         shows.wait(PATIENCE, || {
             engine.interaction(id).is_some_and(|i| finished(&i))
         });
@@ -177,7 +180,9 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     }
     let (isolated_cpu, isolated_wall) = (cpu_seconds() - cpu0, t0.elapsed().as_secs_f64());
 
-    // Gestures.
+    // Gestures: drags (or, with --seek-only, exact seeks as the app sent before scrub
+    // intents).
+    let drag = (!args.seek_only).then_some(SeekIntent::Dragging);
     let mut gestures = Vec::new();
     let cpu0 = cpu_seconds();
     let t0 = Instant::now();
@@ -188,15 +193,18 @@ fn run_inner(args: &Args) -> Result<i32, String> {
         let mut last_move_id = 0;
         for (k, &f) in g.targets.iter().enumerate() {
             sleep_until(begin + interval * k as u32);
-            last_move_id = request(&engine, at(f));
+            last_move_id = request(&engine, at(f), drag);
             if k == 0 {
                 first_id = last_move_id;
             }
         }
         // The release, one input interval after the last move.
         sleep_until(begin + interval * g.targets.len() as u32);
-        let last_id = last_move_id;
         let final_index = *g.targets.last().unwrap_or(&0);
+        let last_id = match drag {
+            Some(_) => request(&engine, at(final_index), Some(SeekIntent::Settle)),
+            None => last_move_id,
+        };
         let release_ms = engine
             .interaction(last_move_id)
             .map_or(0.0, |i| i.submit_ms + interval.as_secs_f64() * 1000.0);
@@ -231,7 +239,7 @@ fn run_inner(args: &Args) -> Result<i32, String> {
         },
         power_source: format!("{:?}", observation.source),
         seed: args.seed,
-        mode: "seek".into(),
+        mode: if args.seek_only { "seek" } else { "scrub" }.into(),
         cpu_cores_isolated: isolated_cpu / isolated_wall.max(1e-9),
         cpu_cores_gestures: gesture_cpu / gesture_wall.max(1e-9),
         wall_seconds: t_start.elapsed().as_secs_f64(),
@@ -316,11 +324,14 @@ fn print_report(r: &ScrubReport) {
     }
     let q = &a.gesture_requests;
     eprintln!(
-        "gesture requests: {} | shown {}, replaced {}, discarded {}, failed {}, pending {} | {:.1} frames/request ({:.1} hidden)",
+        "gesture requests ({}): {} | shown {}, previews {}, replaced {}, discarded {}, cancelled {}, failed {}, pending {} | {:.1} frames/request ({:.1} hidden)",
+        r.mode,
         q.requests,
         q.shown,
+        q.previews,
         q.replaced,
         q.discarded,
+        q.cancelled,
         q.failed,
         q.pending,
         q.frames_per_request,

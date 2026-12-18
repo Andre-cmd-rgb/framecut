@@ -6,6 +6,7 @@
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fc_core::Time;
 
@@ -94,6 +95,52 @@ impl StreamTimes {
     /// End of the last picture, if its duration is known.
     pub fn end(&self) -> Option<Time> {
         self.last_duration.map(|d| self.last + d)
+    }
+}
+
+/// Lets a caller stop decoding work nobody wants any more (a newer seek, a pause, an edit).
+///
+/// The control shares a generation counter with whoever cancels: the work is cancelled once
+/// the counter moves away from the value the control expects. Checking is one atomic load,
+/// so a provider can check between packets and frames; cloning shares the counter.
+#[derive(Debug, Clone, Default)]
+pub struct DecodeControl {
+    generation: Option<Arc<AtomicU64>>,
+    expected: u64,
+}
+
+impl DecodeControl {
+    /// A control that is never cancelled.
+    pub fn none() -> DecodeControl {
+        DecodeControl::default()
+    }
+
+    /// Cancelled once `generation` holds anything but `expected`.
+    pub fn new(generation: Arc<AtomicU64>, expected: u64) -> DecodeControl {
+        DecodeControl {
+            generation: Some(generation),
+            expected,
+        }
+    }
+
+    /// Cancelled once `generation` moves on from its value now.
+    pub fn current(generation: &Arc<AtomicU64>) -> DecodeControl {
+        DecodeControl::new(Arc::clone(generation), generation.load(Ordering::Acquire))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.generation
+            .as_ref()
+            .is_some_and(|g| g.load(Ordering::Acquire) != self.expected)
+    }
+
+    /// [`MediaError::Cancelled`] once cancelled.
+    pub fn check(&self) -> Result<(), MediaError> {
+        if self.is_cancelled() {
+            Err(MediaError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -398,6 +445,22 @@ mod tests {
             .stream_times(Path::new("missing-file.mov"), 0)
             .unwrap_err();
         assert!(matches!(err, MediaError::NotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn controls_cancel_once_the_generation_moves_on() {
+        assert!(DecodeControl::none().check().is_ok());
+        let g = Arc::new(AtomicU64::new(7));
+        let c = DecodeControl::current(&g);
+        let copy = c.clone();
+        assert!(c.check().is_ok());
+        g.fetch_add(1, Ordering::AcqRel);
+        assert!(c.is_cancelled() && copy.is_cancelled());
+        let e = c.check().unwrap_err();
+        assert!(e.is_cancelled(), "{e}");
+        assert!(!MediaError::Unsupported("x".into()).is_cancelled());
+        // Work started now isn't cancelled by what happened before.
+        assert!(!DecodeControl::current(&g).is_cancelled());
     }
 
     #[test]

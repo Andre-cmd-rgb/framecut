@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_core::{Rational, Time};
-use fc_media::{DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession};
+use fc_media::{DecodeControl, DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession};
 
 /// How far ahead a forward jump may be before seeking beats decoding through.
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
@@ -31,6 +31,8 @@ pub(crate) struct Cursor {
     session: Box<dyn VideoSession>,
     current: Option<VideoFrame>,
     next: Option<VideoFrame>,
+    /// `next` hasn't been read yet (a cancelled read): read it before using it.
+    need_next: bool,
     at_end: bool,
     /// Frames returned and seeks since [`Cursor::take_stats`], and the session's counters then.
     returned: u32,
@@ -47,19 +49,24 @@ impl std::fmt::Debug for Cursor {
     }
 }
 
+fn label_of(path: &DecodePath) -> Arc<str> {
+    Arc::from(match path {
+        DecodePath::Hardware { device, .. } => format!("hw:{device}"),
+        DecodePath::Software { threads } => format!("sw:{threads}"),
+    })
+}
+
 impl Cursor {
     pub fn new(path: PathBuf, session: Box<dyn VideoSession>) -> Cursor {
-        let label = match &session.info().path {
-            DecodePath::Hardware { device, .. } => format!("hw:{device}"),
-            DecodePath::Software { threads } => format!("sw:{threads}"),
-        };
+        let label = label_of(&session.info().path);
         let counted = session.counters();
         Cursor {
             path,
-            label: Arc::from(label),
+            label,
             session,
             current: None,
             next: None,
+            need_next: false,
             at_end: false,
             returned: 0,
             seeks: 0,
@@ -67,10 +74,11 @@ impl Cursor {
         }
     }
 
-    fn pull(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+    fn pull(&mut self, control: &DecodeControl) -> Result<Option<VideoFrame>, MediaError> {
         if self.at_end {
             return Ok(None);
         }
+        control.check()?;
         let f = self.session.next_frame()?;
         if f.is_none() {
             self.at_end = true;
@@ -80,12 +88,18 @@ impl Cursor {
         Ok(f)
     }
 
-    fn seek(&mut self, t: Time) -> Result<(), MediaError> {
+    fn seek(&mut self, t: Time, control: &DecodeControl) -> Result<(), MediaError> {
+        control.check()?;
+        self.current = None;
+        self.next = None;
+        self.need_next = false;
         self.session.seek(t)?;
         self.seeks += 1;
         self.at_end = false;
-        self.current = self.pull()?;
-        self.next = self.pull()?;
+        self.current = self.pull(control)?;
+        self.need_next = true;
+        self.next = self.pull(control)?;
+        self.need_next = false;
         Ok(())
     }
 
@@ -95,28 +109,49 @@ impl Cursor {
     /// After an error the cursor forgets its position, so the next call seeks instead of
     /// answering with the frame it held when decoding failed.
     pub fn frame_at(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
-        let result = self.advance(t);
-        if result.is_err() {
+        self.frame_at_with(t, &DecodeControl::none())
+    }
+
+    /// [`Cursor::frame_at`] that stops with [`MediaError::Cancelled`] once `control` is
+    /// cancelled, keeping what it decoded: the next call goes on from there.
+    pub fn frame_at_with(
+        &mut self,
+        t: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        let result = self.advance(t, control);
+        if result.as_ref().is_err_and(|e| !e.is_cancelled()) {
             self.current = None;
             self.next = None;
+            self.need_next = false;
         }
         result
     }
 
-    fn advance(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
+    fn advance(
+        &mut self,
+        t: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
         let jump = match &self.current {
             None => true,
             Some(cur) => t < cur.pts || (t - cur.pts).seconds() > MAX_DECODE_THROUGH,
         };
         if jump {
-            self.seek(t)?;
+            self.seek(t, control)?;
         }
-        while let Some(next) = &self.next {
-            if next.pts > t {
-                break;
+        loop {
+            if self.need_next {
+                self.next = self.pull(control)?;
+                self.need_next = false;
             }
+            match &self.next {
+                Some(next) if next.pts <= t => {}
+                _ => break,
+            }
+            // A consistent pair at every point a cancellation can stop this.
             self.current = self.next.take();
-            self.next = self.pull()?;
+            self.need_next = true;
         }
         Ok(self.current.clone())
     }
@@ -154,6 +189,7 @@ impl Cursor {
         self.path = path.to_path_buf();
         self.current = None;
         self.next = None;
+        self.need_next = false;
         self.at_end = false;
         Ok(true)
     }

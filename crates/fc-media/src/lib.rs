@@ -21,8 +21,8 @@ pub use frame::{
     CpuPlanes, FrameData, GpuApi, GpuDevice, GpuSurface, NativeTexture, Rect, VideoFrame,
 };
 pub use provider::{
-    DecodeCounters, DecodePath, DecodePreferences, HardwarePreference, MediaProvider,
-    ProviderRegistry, StreamTimes, VideoSession, VideoSessionInfo,
+    DecodeControl, DecodeCounters, DecodePath, DecodePreferences, HardwarePreference,
+    MediaProvider, ProviderRegistry, StreamTimes, VideoSession, VideoSessionInfo,
 };
 pub use source::{
     AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients,
