@@ -344,6 +344,16 @@ if [ "$conclusion" != success ]; then
         }'
     exit 1
 fi
+if [ -z "$kind" ] && [ ${#paths[@]} -gt 0 ]; then
+    # For scripts/commit.sh's guard: the check commit (its tree holds exactly what was
+    # checked), the base it was built on and the paths.
+    rec="$root/target/.remote/checks"
+    mkdir -p "$rec"
+    find "$rec" -type f -mtime +3 -delete 2>/dev/null
+    { echo "check $commit"; echo "base $base"; echo "crates $crates"; printf 'path %s\n' "${paths[@]}"; } \
+        > "$rec/$(date +%s)-$$"
+    echo "recorded for scripts/commit.sh (base ${base:0:8})"
+fi
 if [ -n "$kind" ]; then
     dir="$root/target/remote-artifacts/$kind-${branch#check/}"
     mkdir -p "$dir"
