@@ -41,11 +41,12 @@ env:
   PORTABLE: >-
     fc-core fc-timeline fc-media fc-power fc-color fc-platform fc-render fc-catalog
     fc-audio fc-playback fc-ffmpeg fc-export fc-waveform fc-titles
-  # Crates the macOS cross-check covers (the `check-portable` alias; FFmpeg's bindings
-  # can't be generated for another target here).
+  # Crates the macOS cross-check covers: the `check-portable` alias, which includes
+  # fc-gpu-d3d11 (Windows-only otherwise, so the Linux job runs for it), but not fc-ffmpeg
+  # or fc-export (FFmpeg's bindings can't be generated for another target here).
   MAC_CHECKED: >-
     fc-core fc-timeline fc-media fc-power fc-color fc-platform fc-render fc-catalog
-    fc-audio fc-playback fc-waveform fc-titles
+    fc-audio fc-playback fc-gpu-d3d11 fc-waveform fc-titles
   # Same pin as ci.yml (the Linux twin of scripts/fetch-ffmpeg.ps1).
   FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44/ffmpeg-n9.1-54-gc04ebf51dc-linux64-lgpl-shared-9.1.tar.xz
   FFMPEG_SHA256: 6d5cb02fdf3943d23e0bb16027b94ba0a278786a155fff46f7e9c7a6c97a5228
@@ -108,13 +109,14 @@ jobs:
           shared-key: linux # ci.yml's Linux job
           save-if: false
       - name: Test
+        if: steps.crates.outputs.args != ''
         run: cargo nextest run --locked --profile ci --no-tests=pass ${{ steps.crates.outputs.args }}
       - name: Doc tests
         if: ${{ !cancelled() && steps.crates.outputs.lib_args != '' }}
         run: cargo test --locked --doc ${{ steps.crates.outputs.lib_args }}
       # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.crates.outputs.args != '' }}
         run: cargo clippy --locked --no-deps --all-targets ${{ steps.crates.outputs.args }} -- -D warnings
       - name: Check for macOS (cross, no linking)
         if: ${{ !cancelled() && steps.crates.outputs.mac_args != '' }}
