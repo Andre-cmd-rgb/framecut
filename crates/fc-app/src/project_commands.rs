@@ -17,7 +17,7 @@ use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::alerts::{self, AlertKind};
 use crate::media::MediaItem;
-use crate::project_file::{self, AUTOSAVE_DELAY, ProjectFile, Sidecar, Snapshot};
+use crate::project_file::{self, ProjectFile, Sidecar, Snapshot};
 use crate::project_save::{self, AfterSave, PlatformFs, Problem, SaveTo};
 use crate::workspace::Workspace;
 
@@ -56,7 +56,9 @@ impl Workspace {
             return;
         }
         self.autosave_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            cx.background_executor()
+                .timer(project_file::autosave_delay())
+                .await;
             let job = this
                 .update(cx, |this, _| {
                     let Some(dir) = project_file::autosave_dir() else {
@@ -135,6 +137,7 @@ impl Workspace {
     /// alert bar says until an autosave or a save works (it tries again after the same
     /// delay).
     fn autosave_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        log::warn!("autosave failed: {reason}");
         if self.alerts.set(
             AlertKind::AutosaveFailed,
             alerts::autosave_failed_text(reason),
@@ -256,6 +259,7 @@ impl Workspace {
                         }),
                     ),
                     Err(e) => {
+                        log::warn!("cannot open {}: {e}", path.display());
                         let problem = project_save::open_problem(&e, &path, backup);
                         this.show_problem(problem, window, cx);
                     }
@@ -275,6 +279,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Loaded { project, on_disk } = loaded;
+        log::info!("opened {} ({} bytes)", path.display(), on_disk.size());
         let file = ProjectFile::loaded(path.clone(), on_disk);
         let name = file.name().to_string();
         let (present, total) = self.open_loaded_project(project, file, window, cx);
@@ -464,6 +469,7 @@ impl Workspace {
                     self.schedule_autosave(cx);
                 }
                 let name = project_file::name_of(&path);
+                log::info!("saved {} ({} bytes)", path.display(), saved.on_disk.size());
                 self.show_message(format!("Saved {name}"), false, cx);
                 // What the user asked to do next (quit, open or restore another project)
                 // leaves this one behind, and the file holds it only as it was when the save
@@ -481,6 +487,7 @@ impl Workspace {
                 }
             }
             Err(e) => {
+                log::warn!("save to {} stopped: {e}", path.display());
                 let problem = project_save::save_problem(&e, &path, to);
                 match problem.retry {
                     Some(answer) if current => {

@@ -191,8 +191,8 @@ impl Workspace {
                 true
             }
             Err(e) => {
-                eprintln!(
-                    "framecut: cannot move the autosaved copy {} aside: {e}",
+                log::warn!(
+                    "cannot move the autosaved copy {} aside: {e}",
                     copy.display()
                 );
                 false

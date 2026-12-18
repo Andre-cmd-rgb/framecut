@@ -4,12 +4,18 @@
 //! media providers, the presentation adapter (`platform.rs`) and through it the playback
 //! engine's sink. Panels only talk to the workspace.
 //!
+//! Diagnostics start first, so everything after them is logged (`diagnostics.rs`): the log
+//! is under the local data folder (`FRAMECUT_LOG` sets its level), and a session that never
+//! reaches a clean quit, or the end of the user's Windows session, is reported at the next
+//! start.
+//!
 //! Usage: `framecut [--demo] [project.framecut]`. The demo project also opens on first launch.
 
 mod alerts;
 mod commands;
 mod delivery;
 mod demo;
+mod diagnostics;
 mod edit_errors;
 mod edit_preview;
 mod grade;
@@ -19,6 +25,7 @@ mod library;
 mod media;
 mod names;
 mod notice;
+mod paths;
 mod platform;
 mod playback;
 mod power;
@@ -26,6 +33,7 @@ mod project_commands;
 mod project_file;
 mod project_save;
 mod recovery;
+mod report;
 mod resolver;
 mod selection;
 mod settings;
@@ -63,6 +71,19 @@ fn media_providers() -> ProviderRegistry {
 }
 
 fn main() {
+    let diag = diagnostics::start(platform::os_description());
+    if let Some(d) = &diag {
+        d.set_detail(
+            "decoders",
+            &format!("FFmpeg ({})", fc_ffmpeg::library_versions()),
+        );
+        // The user signing out or shutting down ends the session cleanly too.
+        let ending = d.clone();
+        if let Err(e) = platform::on_session_end(Box::new(move || ending.end_session())) {
+            log::warn!("the end of the Windows session won't be noticed ({e})");
+        }
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let force_demo = args.iter().any(|a| a == "--demo");
     let open = args
@@ -77,19 +98,32 @@ fn main() {
     if !existed && let Some(path) = &settings_path {
         // Remember that Framecut has run, so the demo opens only the first time.
         if let Err(e) = settings.save(path) {
-            eprintln!("framecut: cannot save settings to {}: {e}", path.display());
+            log::warn!("cannot save settings to {}: {e}", path.display());
         }
     }
     let demo = force_demo || (!existed && open.is_none());
+    if let Err(e) = diagnostics::apply_crash_dumps(diag.as_ref(), settings.crash_dumps) {
+        log::warn!("crash dumps: {e}");
+    }
 
     // The power profile decides the GPU before the first window exists.
     let (power_tx, power_changes) = mpsc::unbounded::<PowerProfile>();
     let power = power::watch(power_tx);
     let profile = power.policy.current();
 
+    let app_diag = diag.clone();
     gpui_platform::application()
         .with_assets(icons::Assets)
         .run(move |cx| {
+            // Quitting (the window closed, Quit, or Windows ending the session through GPUI)
+            // ends the session cleanly.
+            if let Some(d) = app_diag.clone() {
+                cx.on_app_quit(move |_| {
+                    d.end_session();
+                    async {}
+                })
+                .detach();
+            }
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::value_field::key_bindings());
@@ -111,12 +145,16 @@ fn main() {
                 let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
                     Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
                     Err(e) => {
-                        eprintln!(
-                            "framecut: no native window handle ({e}); video surface disabled"
-                        );
+                        log::error!("no native window handle ({e}); video surface disabled");
                         Box::new(StubSurface)
                     }
                 };
+                if let Some(d) = &app_diag {
+                    let gpu = surface
+                        .adapter_name()
+                        .unwrap_or_else(|| "none (no video surface)".to_string());
+                    d.set_detail("gpu", &gpu);
+                }
                 let init = WorkspaceInit {
                     settings,
                     settings_path,
@@ -126,14 +164,18 @@ fn main() {
                     power,
                     power_changes,
                     providers: media_providers(),
+                    diag: app_diag,
                 };
                 cx.new(|cx| Workspace::new(window, cx, init))
             });
             cx.spawn(async move |cx| match opening.await {
                 Ok(window) => cx.update(|cx| ui_bench::start(window, cx)),
-                Err(e) => eprintln!("framecut: cannot open the main window: {e:#}"),
+                Err(e) => log::error!("cannot open the main window: {e:#}"),
             })
             .detach();
             cx.activate(true);
         });
+    if let Some(d) = &diag {
+        d.end_session();
+    }
 }

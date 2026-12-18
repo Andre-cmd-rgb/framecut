@@ -9,6 +9,9 @@ pub enum AlertKind {
     /// Autosave couldn't write its recovery copy. Cleared by the next autosave or save that
     /// works.
     AutosaveFailed,
+    /// An earlier session ended without a clean quit (a crash, a forced quit, a power loss).
+    /// Shown at startup until the user saves a diagnostic report or dismisses it.
+    PreviousCrash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

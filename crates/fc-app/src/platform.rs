@@ -1,6 +1,7 @@
-//! The platform presentation adapter, chosen once at startup. This is the only module of the
-//! app that names a platform: Windows presents through Direct3D 11, other platforms keep the
-//! stub surface (and the placeholder transport) until their adapter exists.
+//! The platform presentation adapter, chosen once at startup, and the app's other startup
+//! wiring that needs the operating system. This is the only module of the app that names a
+//! platform: Windows presents through Direct3D 11, other platforms keep the stub surface (and
+//! the placeholder transport) until their adapter exists.
 
 use crate::viewer::VideoSurfaceFactory;
 
@@ -9,6 +10,201 @@ use crate::viewer::VideoSurfaceFactory;
 pub const VIDEO_SURFACE: VideoSurfaceFactory = d3d11::surface;
 #[cfg(not(windows))]
 pub const VIDEO_SURFACE: VideoSurfaceFactory = crate::viewer::stub_surface;
+
+/// The operating system and its version, for logs and diagnostic reports:
+/// `Windows 10.0.26300 (Windows 11)`.
+pub fn os_description() -> String {
+    #[cfg(windows)]
+    {
+        session::windows_version()
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
+/// Calls `ended` when the user's session ends (sign-out, shutdown, restart) and the system is
+/// about to end Framecut, on a thread of its own: Windows sends `WM_ENDSESSION` to a hidden
+/// window that thread owns, which sleeps in the message loop until then. Elsewhere the app's
+/// quit handler is all there is.
+pub fn on_session_end(ended: Box<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        session::watch(ended)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ended;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod session {
+    use std::sync::OnceLock;
+
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
+        TranslateMessage, WM_ENDSESSION, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    };
+
+    /// The hidden window's class.
+    pub(super) const CLASS: &str = "FramecutSessionEnd";
+
+    static ENDED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    pub(super) fn windows_version() -> String {
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid OSVERSIONINFOW with its size set, as RtlGetVersion needs.
+        // Unlike GetVersionEx it reports the real version without an application manifest.
+        if unsafe { RtlGetVersion(&mut info) } != 0 {
+            return "Windows (version unknown)".to_string();
+        }
+        let name = if info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000 {
+            " (Windows 11)"
+        } else {
+            ""
+        };
+        format!(
+            "Windows {}.{}.{}{name}",
+            info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+        )
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // WPARAM is nonzero when the session really ends (not when a shutdown was cancelled).
+        if msg == WM_ENDSESSION && wparam != 0 {
+            if let Some(ended) = ENDED.get() {
+                ended();
+            }
+            return 0;
+        }
+        // SAFETY: the arguments are the window procedure's own.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub(super) fn watch(ended: Box<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
+        if ENDED.set(ended).is_err() {
+            // Already watching; one watcher per process.
+            return Ok(());
+        }
+        std::thread::Builder::new()
+            .name("framecut-session-end".into())
+            .spawn(run)?;
+        Ok(())
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Owns a hidden top-level window (message-only windows get no session broadcasts) and
+    /// waits in its message loop for the rest of the process.
+    fn run() {
+        let class = wide(CLASS);
+        // SAFETY: a null name asks for this executable's module, which lives as long as the
+        // process.
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `wc` and the class name it points to outlive the call.
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            log::warn!(
+                "session end: can't register the window class ({})",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        // SAFETY: the class was registered above with this module; the window is hidden,
+        // has no parent or menu and takes no creation parameter.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            log::warn!(
+                "session end: can't create the window ({})",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a valid MSG this thread owns; the loop ends on WM_QUIT or an error.
+        while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+            // SAFETY: `msg` was filled in by GetMessageW.
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW};
+
+        use super::*;
+
+        /// Windows ending the session reaches the callback; a cancelled shutdown doesn't.
+        #[test]
+        fn the_session_end_reaches_the_callback() {
+            let ended = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&ended);
+            watch(Box::new(move || flag.store(true, Ordering::SeqCst))).unwrap();
+            let class = wide(CLASS);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let hwnd = loop {
+                // SAFETY: a NUL-terminated class name, any window title.
+                let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+                if !hwnd.is_null() || Instant::now() > deadline {
+                    break hwnd;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(!hwnd.is_null(), "the hidden window exists");
+            // SAFETY: a window of this process; SendMessage waits for its thread to handle it.
+            unsafe { SendMessageW(hwnd, WM_ENDSESSION, 0, 0) };
+            assert!(!ended.load(Ordering::SeqCst), "the session goes on");
+            // SAFETY: as above.
+            unsafe { SendMessageW(hwnd, WM_ENDSESSION, 1, 0) };
+            assert!(ended.load(Ordering::SeqCst));
+            assert!(windows_version().starts_with("Windows "));
+        }
+    }
+}
 
 #[cfg(windows)]
 mod d3d11 {
@@ -36,20 +232,20 @@ mod d3d11 {
     /// drawn without copies, and the viewer's child window over the GPUI window.
     pub(super) fn surface(window: RawWindowHandle, power: &PowerProfile) -> Box<dyn VideoSurface> {
         let RawWindowHandle::Win32(handle) = window else {
-            eprintln!("framecut: not a Win32 window; video surface disabled");
+            log::error!("not a Win32 window; video surface disabled");
             return Box::new(StubSurface);
         };
         let device = match D3d11Device::new(adapter_preference(power.gpu)) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("framecut: no Direct3D 11 device ({e}); video surface disabled");
+                log::error!("no Direct3D 11 device ({e}); video surface disabled");
                 return Box::new(StubSurface);
             }
         };
         match Viewer::new(Arc::clone(&device), handle.hwnd.get()) {
             Ok(viewer) => Box::new(D3d11Surface::new(viewer)),
             Err(e) => {
-                eprintln!("framecut: cannot create the viewer ({e}); video surface disabled");
+                log::error!("cannot create the viewer ({e}); video surface disabled");
                 Box::new(StubSurface)
             }
         }
@@ -65,7 +261,7 @@ mod d3d11 {
             let target = Arc::clone(&viewer);
             let regrades = Latest::new("framecut-regrade", move |look| {
                 if let Err(e) = target.regrade(look) {
-                    eprintln!("framecut: regrade failed: {e}");
+                    log::warn!("regrade failed: {e}");
                 }
             });
             D3d11Surface { viewer, regrades }

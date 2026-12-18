@@ -117,6 +117,8 @@ commands! {
     DiscardRecovery, "Recovery: discard autosaved copy", [], WORKSPACE, Workspace::discard_recovery;
     ShowRecoveries, "Recovery: show autosaved copies", [], WORKSPACE, Workspace::show_recoveries;
     LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
+    SaveDiagnosticReport, "Help: Save diagnostic report…", [], WORKSPACE, Workspace::open_report_dialog;
+    ToggleCrashDumps, "Help: Write crash dumps (on / off)", [], WORKSPACE, Workspace::toggle_crash_dumps;
     Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;
 }
 
@@ -136,7 +138,7 @@ pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
                 cx,
             ) {
                 Ok(b) => bindings.push(b),
-                Err(e) => eprintln!("framecut: cannot bind {key:?} to {}: {e}", cmd.label),
+                Err(e) => log::error!("cannot bind {key:?} to {}: {e}", cmd.label),
             }
         }
     }

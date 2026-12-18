@@ -178,7 +178,7 @@ impl std::fmt::Debug for Library {
 
 /// `<cache dir>/Framecut`: probe and thumbnail caches. Safe to delete.
 pub fn cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("Framecut"))
+    crate::paths::cache_dir()
 }
 
 impl Library {
@@ -290,7 +290,7 @@ impl Library {
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("framecut: cannot follow the import: {e}");
+            log::error!("cannot follow the import: {e}");
             self.import_finished();
         }
     }
@@ -340,7 +340,7 @@ impl Library {
                     .request(spec, ThumbnailPriority::Background);
                 self.thumbnails.insert(media, ticket);
             }
-            Err(e) => eprintln!("framecut: no thumbnail for {media}: {e}"),
+            Err(e) => log::warn!("no thumbnail for {media}: {e}"),
         }
     }
 
@@ -457,7 +457,7 @@ fn forward<T: Send + 'static>(
             }
         });
     if let Err(e) = spawned {
-        eprintln!("framecut: cannot start {name}: {e}");
+        log::error!("cannot start {name}: {e}");
     }
 }
 

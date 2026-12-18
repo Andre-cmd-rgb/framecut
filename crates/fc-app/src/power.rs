@@ -38,7 +38,7 @@ pub fn watch(changes: UnboundedSender<PowerProfile>) -> PowerWatch {
     })) {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("framecut: power changes will not be followed ({e})");
+            log::warn!("power changes will not be followed ({e})");
             None
         }
     };

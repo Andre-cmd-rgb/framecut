@@ -202,7 +202,7 @@ impl<T: Send + 'static> Latest<T> {
                     run(next);
                 }
             })
-            .map_err(|e| eprintln!("framecut: cannot start {name}: {e}"))
+            .map_err(|e| log::error!("cannot start {name}: {e}"))
             .ok();
         Latest { shared, worker }
     }

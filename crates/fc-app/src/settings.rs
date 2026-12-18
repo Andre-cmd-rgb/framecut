@@ -1,4 +1,5 @@
-//! Small per-user settings: panel sizes and which panels are open.
+//! Small per-user settings: panel sizes, which panels are open, and whether crash dumps are
+//! written.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
@@ -67,12 +68,15 @@ impl Layout {
 #[serde(default)]
 pub struct Settings {
     pub layout: Layout,
+    /// Have the operating system write a crash dump when Framecut crashes (off by default:
+    /// dumps hold parts of memory, which may include names of the user's files).
+    pub crash_dumps: bool,
 }
 
 impl Settings {
     /// `<config dir>/Framecut/settings.json`, or `None` if the platform has no config dir.
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("Framecut").join("settings.json"))
+        crate::paths::config_dir().map(|d| d.join("settings.json"))
     }
 
     /// Reads settings; returns defaults when the file is missing or invalid. The flag tells

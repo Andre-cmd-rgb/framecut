@@ -42,6 +42,15 @@ pub const EXTENSION: &str = fc_timeline::PROJECT_EXTENSION;
 /// Delay from the first unsaved change to the autosave.
 pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(180);
 
+/// The delay autosave waits: [`AUTOSAVE_DELAY`], or `FRAMECUT_AUTOSAVE_SECONDS` (at least one)
+/// for checks that must see an autosave happen.
+pub fn autosave_delay() -> Duration {
+    std::env::var("FRAMECUT_AUTOSAVE_SECONDS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(AUTOSAVE_DELAY, |s| Duration::from_secs(s.max(1)))
+}
+
 /// Which project a file or a recovery copy holds, and how far into one session's edits:
 /// [`Project::id`] and [`Project::revision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,9 +273,9 @@ impl ProjectFile {
     }
 }
 
-/// `<local data dir>/Framecut/Autosave`.
+/// `<local data dir>/Framecut/Autosave` (see `paths.rs`).
 pub fn autosave_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("Framecut").join("Autosave"))
+    crate::paths::data_dir().map(|d| d.join("Autosave"))
 }
 
 /// The project name for a file: its name without the extension.

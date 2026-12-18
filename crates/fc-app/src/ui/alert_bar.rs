@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! ⚠ Autosave failed, so your latest changes are only in memory. Save the project …   [Save] ✕
+//! ⚠ Framecut closed unexpectedly the last time it ran. …        [Save report…] [Dismiss]
 //! ```
 
 use gpui::{AnyElement, Context, Div, Role, Stateful, div, prelude::*, px};
@@ -11,7 +12,7 @@ use crate::alerts::{Alert, AlertKind};
 use crate::commands;
 use crate::icons::Icon;
 use crate::theme::Theme;
-use crate::ui::{TEXT_SMALL, accent_button, icon, icon_button, tooltip};
+use crate::ui::{TEXT_SMALL, accent_button, button, icon, icon_button, tooltip};
 use crate::workspace::Workspace;
 
 /// One alert's line.
@@ -40,17 +41,50 @@ impl Workspace {
                     .tooltip(crate::ui::action_tooltip::<commands::SaveProject>(mac))
                     .on_click(cx.listener(|this, _, window, cx| this.save_project(window, cx))),
             ),
+            AlertKind::PreviousCrash => actions
+                .child(
+                    accent_button(
+                        "alert-report",
+                        Icon::Export,
+                        "Save report\u{2026}",
+                        false,
+                        theme,
+                    )
+                    .role(Role::Button)
+                    .aria_label("Save a diagnostic report")
+                    .tooltip(crate::ui::action_tooltip::<commands::SaveDiagnosticReport>(
+                        mac,
+                    ))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_report_dialog(window, cx)),
+                    ),
+                )
+                .child(
+                    button("alert-dismiss", "Dismiss", theme)
+                        .role(Role::Button)
+                        .aria_label("Dismiss the crash notice")
+                        .tooltip(tooltip("Don't report this crash again", None))
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_previous_crashes(cx))),
+                ),
         }
     }
 
-    fn alert_close(&self, kind: AlertKind, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The ✕ that hides an alert, for alerts that have one.
+    fn alert_close(
+        &self,
+        kind: AlertKind,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let (label, tip) = match kind {
             AlertKind::AutosaveFailed => (
                 "Hide the autosave warning",
                 "Hide until autosave works again",
             ),
+            // Dismiss says what ✕ would.
+            AlertKind::PreviousCrash => return None,
         };
-        icon_button(("alert-close", kind as usize), Icon::Close, theme)
+        let close = icon_button(("alert-close", kind as usize), Icon::Close, theme)
             .role(Role::Button)
             .aria_label(label)
             .tooltip(tooltip(tip, None))
@@ -58,7 +92,8 @@ impl Workspace {
                 if this.alerts.hide(kind) {
                     cx.notify();
                 }
-            }))
+            }));
+        Some(close)
     }
 
     pub fn render_alert_bar(
@@ -96,7 +131,7 @@ impl Workspace {
                         .tooltip(tooltip(alert.text.clone(), None)),
                 )
                 .child(self.alert_actions(alert, theme, cx))
-                .child(self.alert_close(alert.kind, theme, cx))
+                .children(self.alert_close(alert.kind, theme, cx))
         });
         Some(
             div()

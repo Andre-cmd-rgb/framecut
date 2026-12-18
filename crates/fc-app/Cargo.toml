@@ -25,6 +25,9 @@ fc-catalog.workspace = true
 fc-ffmpeg.workspace = true
 # Export presets and which of them this machine can encode, for the Deliver page.
 fc-export.workspace = true
+# Rotating logs, crash markers and the diagnostic report.
+fc-diag.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -43,9 +46,18 @@ unicode-segmentation = "=1.14.0"
 # Already in GPUI's tree (same features); local time for "Autosaved today 14:32".
 jiff = "=0.2.46"
 
-# The Windows presentation adapter, chosen in `src/platform.rs`.
+# The Windows presentation adapter, chosen in `src/platform.rs`, and the startup wiring there
+# that needs Windows itself (OS version, the session-end window, DLL search).
 [target.'cfg(windows)'.dependencies]
 fc-gpu-d3d11.workspace = true
+windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 # Embeds the window and taskbar icon into the Windows executable. Does nothing elsewhere.

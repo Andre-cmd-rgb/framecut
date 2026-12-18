@@ -8,6 +8,7 @@ pub mod menu;
 pub mod palette;
 pub mod panel;
 pub mod recovery_bar;
+pub mod report_dialog;
 pub mod shots;
 pub mod text_input;
 pub mod timeline;
@@ -1010,7 +1011,12 @@ impl Render for Workspace {
             .as_ref()
             .is_some_and(|m| m.bounds().intersects(&viewer));
         self.surface
-            .set_visible(self.palette.is_none() && !menu_over_video && self.viewer_has_picture());
+            .set_visible(
+                self.palette.is_none()
+                    && self.report.is_none()
+                    && !menu_over_video
+                    && self.viewer_has_picture(),
+            );
         let title = self.file.window_title();
         if title != self.window_title {
             window.set_window_title(&title);
@@ -1023,6 +1029,7 @@ impl Render for Workspace {
         let body = self.render_body(layout, &theme, window, cx);
         let status = self.render_status_bar(&theme, cx);
         let palette = self.render_palette(&theme, cx);
+        let report = self.render_report_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
 
         let editor = div()
@@ -1061,6 +1068,7 @@ impl Render for Workspace {
             .child(editor)
             .child(status)
             .children(palette)
+            .children(report)
             .children(menu)
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {

@@ -178,6 +178,8 @@ pub struct WorkspaceInit {
     pub power_changes: UnboundedReceiver<PowerProfile>,
     /// The media providers registered at startup; the engine and catalog see only the registry.
     pub providers: ProviderRegistry,
+    /// This session's diagnostics, if its log folder could be opened.
+    pub diag: Option<fc_diag::Diagnostics>,
 }
 
 pub struct Workspace {
@@ -272,7 +274,7 @@ pub struct Workspace {
     /// Saves asked for while another was writing; each runs when the one before finishes.
     pub(crate) save_queue: SaveQueue,
     pub(crate) window_title: String,
-    settings_path: Option<PathBuf>,
+    pub(crate) settings_path: Option<PathBuf>,
     pub(crate) timeline_transport: Rc<dyn Transport>,
     pub(crate) source_transport: Rc<dyn Transport>,
     shuttle_hint_shown: bool,
@@ -284,6 +286,17 @@ pub struct Workspace {
     _appearance: Subscription,
     _visibility: Subscription,
     _value_blur: Subscription,
+    /// This session's diagnostics: logs, crash markers and reports (`None` without a log
+    /// folder).
+    pub diag: Option<fc_diag::Diagnostics>,
+    /// The "Save diagnostic report" dialog, while it is open.
+    pub report: Option<crate::diagnostics::ReportDialog>,
+    pub report_focus: FocusHandle,
+    pub(crate) report_task: Option<Task<()>>,
+    /// Whether the system writes crash dumps of Framecut (a setting).
+    pub crash_dumps: bool,
+    /// How the last frame shown was decoded (on the GPU), as the session details say it.
+    decode_detail: Option<bool>,
 }
 
 impl Workspace {
@@ -292,6 +305,7 @@ impl Workspace {
         let palette_focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
         let value_focus = cx.focus_handle();
+        let report_focus = cx.focus_handle();
         window.focus(&editor_focus, cx);
 
         let (project, media) = if init.demo {
@@ -539,6 +553,12 @@ impl Workspace {
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
+            diag: init.diag,
+            report: None,
+            report_focus,
+            report_task: None,
+            crash_dumps: init.settings.crash_dumps,
+            decode_detail: None,
         };
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
@@ -547,8 +567,9 @@ impl Workspace {
         if let Some(path) = init.open {
             ws.open_project_at(path, window, cx);
         }
-        // The scripted UI bench leaves the autosave folder alone.
+        // The scripted UI bench leaves the autosave folder and crash reports alone.
         if !crate::ui_bench::requested() {
+            ws.offer_crash_report();
             ws.list_recoveries(false, cx);
         }
         ws
@@ -671,7 +692,7 @@ impl Workspace {
             && !playing
             && let Err(e) = self.library.request_head_frame(key)
         {
-            eprintln!("framecut: no frame at {source_in:?} of {media}: {e}");
+            log::warn!("no frame at {source_in:?} of {media}: {e}");
             self.head_frames.insert(key, None);
         }
         None
@@ -856,6 +877,7 @@ impl Workspace {
         let shown = self.hub.as_ref().and_then(|h| h.shown());
         changed |= shown != self.shown;
         self.shown = shown;
+        self.note_decode(shown);
         if changed {
             cx.notify();
         }
@@ -973,6 +995,19 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Notes in the session details how the frame on screen was decoded, when that changes
+    /// (hardware decoding falling back to software shows in reports).
+    fn note_decode(&mut self, shown: Option<Shown>) {
+        if let Some(Shown::Frame { gpu, .. }) = shown
+            && self.decode_detail != Some(gpu)
+        {
+            self.decode_detail = Some(gpu);
+            if let Some(d) = &self.diag {
+                d.set_detail("video decode", if gpu { "GPU" } else { "CPU" });
+            }
+        }
+    }
+
     /// The window became visible or was minimized or covered. Hidden, the viewer skips
     /// frames and regrades (playback and sound go on); visible again, it catches up.
     fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
@@ -989,9 +1024,10 @@ impl Workspace {
         if let Some(path) = &self.settings_path {
             let settings = Settings {
                 layout: self.layout,
+                crash_dumps: self.crash_dumps,
             };
             if let Err(e) = settings.save(path) {
-                eprintln!("framecut: cannot save settings to {}: {e}", path.display());
+                log::warn!("cannot save settings to {}: {e}", path.display());
             }
         }
     }
@@ -1166,7 +1202,7 @@ impl Workspace {
                             crate::ui::media_browser::render_image(&library::thumbnail(thumbnail))
                         }
                         ThumbnailEvent::Failed { error, .. } => {
-                            eprintln!("framecut: no frame at {:?} of {}: {error}", key.1, key.0);
+                            log::warn!("no frame at {:?} of {}: {error}", key.1, key.0);
                             None
                         }
                     };
@@ -1196,7 +1232,7 @@ impl Workspace {
                         self.show_message(text, error, cx);
                     }
                     ImportEvent::Failed { path, error } => {
-                        eprintln!("framecut: cannot import {}: {error}", path.display());
+                        log::warn!("cannot import {}: {error}", path.display());
                     }
                     ImportEvent::ScanFinished { .. } | ImportEvent::Skipped { .. } => {}
                 },
@@ -1219,7 +1255,7 @@ impl Workspace {
                     error,
                 }) => {
                     let _ = self.library.thumbnail_finished(media, ticket);
-                    eprintln!("framecut: no thumbnail for {media}: {error}");
+                    log::warn!("no thumbnail for {media}: {error}");
                 }
             }
         }
