@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::file::{FileStamp, SourceFile};
 use crate::hash::hex_digest;
+use crate::identity::SourceIdentity;
 use crate::pairing::FrameSpan;
 
 /// Version of the probe record format. Bumping it moves the cache to a fresh folder.
@@ -62,7 +63,9 @@ pub struct ProbeRecord {
     pub format: u32,
     pub key: ProbeKey,
     pub description: SourceDescription,
-    pub head_hash: Option<String>,
+    /// The original's identity; `None` for proxies and records written before identities.
+    #[serde(default)]
+    pub identity: Option<SourceIdentity>,
     pub frame_span: Option<FrameSpan>,
 }
 
@@ -71,7 +74,7 @@ impl ProbeRecord {
         SourceFile {
             description: self.description.clone(),
             stamp: self.key.stamp,
-            head_hash: self.head_hash.clone(),
+            identity: self.identity.clone(),
             frame_span: self.frame_span,
         }
     }
@@ -474,7 +477,7 @@ mod tests {
                 tags: BTreeMap::new(),
                 probed_by: "ffmpeg=1".into(),
             },
-            head_hash: Some("ab".into()),
+            identity: None,
             frame_span: None,
         };
         assert_eq!(cache.load(&k), None);
@@ -515,7 +518,7 @@ mod tests {
                 tags: BTreeMap::new(),
                 probed_by: "ffmpeg=1".into(),
             },
-            head_hash: Some("aa".into()),
+            identity: None,
             frame_span: None,
         };
         cache.stage_in_bundle(r1.clone());
@@ -561,7 +564,7 @@ mod tests {
                 probed_by: "ffmpeg=1".into(),
             },
             key,
-            head_hash: None,
+            identity: None,
             frame_span: None,
         }
     }
@@ -653,7 +656,14 @@ mod tests {
         let loaded = ProbeCache::new(&dir);
         assert!(loaded.load(&r.key).is_some());
         let mut hashed = verified.clone();
-        hashed.head_hash = Some("ab".into());
+        hashed.identity = Some(crate::identity::SourceIdentity {
+            format: crate::identity::IDENTITY_FORMAT,
+            size: 100,
+            slices: "ab".into(),
+            duration: None,
+            streams: Vec::new(),
+            created: None,
+        });
         loaded.store(&hashed).unwrap();
         assert_eq!(ProbeCache::new(&dir).load(&r.key), Some(hashed));
 

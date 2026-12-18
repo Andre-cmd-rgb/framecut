@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use common::{Fake, TempDir, fake_registry, on_battery, plugged_in, rec709_tags};
 use fc_catalog::{
     CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
-    PairingIssue, PairingStatus, PictureShape, ProbeCache, RelinkMatch, SkipReason, SourceRole,
+    MatchQuality, PairingIssue, PairingStatus, PictureShape, ProbeCache, SkipReason, SourceRole,
     ThumbnailColor, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, Thumbnailer, VerifyPolicy,
 };
 use fc_color::ProfileRegistry;
@@ -132,7 +132,9 @@ fn imports_a_card_pairs_proxies_and_skips_the_rest() {
     assert_eq!(c053.preview_source().role, SourceRole::Proxy);
     assert!(c053.preview_source().mapping.is_identity());
     assert!(c053.original.frame_span.is_some());
-    assert!(c053.original.head_hash.is_some());
+    assert!(c053.identity().is_some());
+    // Proxies are found by name next to their original; they carry no identity.
+    assert!(pairing.file.as_ref().unwrap().identity.is_none());
 
     let c119 = catalog
         .get(by_name(&catalog, "A001_07201956_C119.mov"))
@@ -444,8 +446,9 @@ fn relinks_a_moved_original() {
     import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
     let id = by_name(&catalog, "A001_06101310_C053.mov");
     catalog.overrides_mut(id).unwrap().disable_proxy = true;
-    let fingerprint = catalog.get(id).unwrap().fingerprint();
-    assert!(fingerprint.head_hash.is_some());
+    let entry = catalog.get(id).unwrap();
+    let lost = entry.saved().lost(id, entry.path());
+    assert!(lost.identity.is_some());
 
     // Move the card into a new folder; keep a renamed copy elsewhere too.
     let new_home = moved.join("Archive/2026/Card 1");
@@ -457,7 +460,7 @@ fn relinks_a_moved_original() {
         moved.join("Copies/renamed.mov"),
     )
     .unwrap();
-    // Same name and size but different content: rejected by the head hash.
+    // Same name and size but different content: not the source.
     let decoy = moved.join("Decoy/A001_06101310_C053.mov");
     std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
     let mut bytes = std::fs::read(new_home.join("A001_06101310_C053.mov")).unwrap();
@@ -465,28 +468,34 @@ fn relinks_a_moved_original() {
     std::fs::write(&decoy, bytes).unwrap();
 
     assert!(catalog.missing().contains(&id));
-    let results = s
+    let found = &s
         .importer
-        .find_moved(&[(id, fingerprint)], moved.path(), &AtomicBool::new(false))
-        .unwrap();
-    let found = &results[0];
-    assert_eq!(found.candidates.len(), 2, "{found:?}");
-    assert_eq!(found.candidates[0].matched, RelinkMatch::SameName);
-    assert_eq!(found.candidates[1].matched, RelinkMatch::Renamed);
-    let path = found.unique().unwrap().to_path_buf();
-    assert_eq!(
-        path,
-        fc_catalog::file::SourceFile::path(
-            &s.importer
-                .probe_file(&new_home.join("A001_06101310_C053.mov"), false)
-                .unwrap()
-                .0
+        .find_relink_candidates(
+            &[lost],
+            &[moved.path().to_path_buf()],
+            &AtomicBool::new(false),
         )
+        .unwrap()[0];
+    let qualities: Vec<MatchQuality> = found.candidates.iter().map(|c| c.quality).collect();
+    assert_eq!(
+        qualities,
+        [
+            MatchQuality::Exact,
+            MatchQuality::Renamed,
+            MatchQuality::Different
+        ],
+        "{found:?}"
     );
+    // Two identical files: the user chooses; the one under its own name is preselected.
+    assert!(found.is_ambiguous());
+    assert_eq!(found.safe_choice(), None);
+    let path = found.preselected().unwrap().path.clone();
+    assert_eq!(path, new_home.join("A001_06101310_C053.mov"));
 
-    let proxy = new_home.join("Proxy/A001_06101310_C053.mov");
-    let clip = s.importer.import_clip(&path, Some(&proxy)).unwrap();
-    catalog.relink(id, clip).unwrap();
+    let clip = s.importer.relink_clip(&path).unwrap();
+    let invalidation = catalog.relink(id, clip).unwrap();
+    assert!(invalidation.decoders && invalidation.proxy);
+    assert!(!invalidation.thumbnails, "same content");
     let entry = catalog.get(id).unwrap();
     assert_eq!(entry.path(), path);
     assert!(entry.overrides.disable_proxy, "overrides survive relinking");

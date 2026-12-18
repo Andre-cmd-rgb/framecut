@@ -31,7 +31,8 @@ use crate::cache::{PROBE_CACHE_FORMAT, ProbeCache, ProbeKey, ProbeRecord, provid
 use crate::day::{RecordingDay, recording_day_from_maps};
 use crate::discover::{self, DiscoveryHints, Found, WalkItem};
 use crate::error::CatalogError;
-use crate::file::{FileStamp, SourceFile, absolute, file_name_of, head_hash};
+use crate::file::{FileStamp, SourceFile, absolute, file_name_of};
+use crate::identity::{SourceIdentity, read_slices};
 use crate::pairing::{
     FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, packet_frame_span,
     read_frame_span,
@@ -72,6 +73,13 @@ pub struct ImportOptions {
     pub recursive: bool,
     pub verify: VerifyPolicy,
     pub discovery: DiscoveryHints,
+    /// Read every original's identity slices again (128 KiB each) even when the probe cache
+    /// already knows the file, so each clip's [`SourceFile::identity`] describes the bytes on
+    /// disk now. The cache recognizes a file by path, size and modified time; a different
+    /// file with the same three would otherwise be reported with the old identity. Set it
+    /// when reopening a project, whose clips are then checked against their saved
+    /// identities; a plain folder import does not need it.
+    pub recheck_content: bool,
 }
 
 impl Default for ImportOptions {
@@ -80,8 +88,34 @@ impl Default for ImportOptions {
             recursive: true,
             verify: VerifyPolicy::default(),
             discovery: DiscoveryHints::default(),
+            recheck_content: false,
         }
     }
+}
+
+/// How much of a file's identity to establish while probing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Identify {
+    /// None (proxies).
+    No,
+    /// Take an identity when the cache has none.
+    #[default]
+    IfMissing,
+    /// Read the slices again even when the cache has an identity; a cached record whose
+    /// identity no longer matches the bytes is probed again.
+    Fresh,
+}
+
+/// Steps of [`Importer::import_clip_counted`] beyond probing.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClipSteps {
+    /// The paths are absolute already.
+    already_absolute: bool,
+    /// Check proxy timestamps from packet times now, when a provider can.
+    eager_packet_verify: bool,
+    /// Stage cache records in their folder's bundle instead of writing them one by one.
+    bundled_cache: bool,
+    identify: Identify,
 }
 
 /// Why a file was not imported.
@@ -233,16 +267,28 @@ impl Importer {
         }
     }
 
-    /// Probes one file through the cache. With `hash_head`, also records the hash of its
-    /// first mebibyte (originals need it for relinking). Returns whether the cache answered.
+    /// Probes one file through the cache. With `identify`, also records its
+    /// [`SourceIdentity`] (originals need it to be checked and relinked; one already in the
+    /// cache is reused). Returns whether the cache answered.
     pub fn probe_file(
         &self,
         path: &Path,
-        hash_head: bool,
+        identify: bool,
     ) -> Result<(SourceFile, bool), CatalogError> {
+        let identify = if identify {
+            Identify::IfMissing
+        } else {
+            Identify::No
+        };
         let mut stats = ProbeStats::default();
-        let file = self.probe_file_counted(path, hash_head, &mut stats)?;
+        let file = self.probe_file_counted(path, identify, &mut stats)?;
         Ok((file, stats.probed == 0))
+    }
+
+    /// Probes and identifies one file, reading its identity slices again even when the cache
+    /// has them, so the identity describes the bytes on disk now.
+    pub(crate) fn probe_fresh(&self, path: &Path) -> Result<SourceFile, CatalogError> {
+        self.probe_file_counted(path, Identify::Fresh, &mut ProbeStats::default())
     }
 
     fn make_record(&self, file: &SourceFile) -> ProbeRecord {
@@ -250,7 +296,7 @@ impl Importer {
             format: PROBE_CACHE_FORMAT,
             key: self.key(file.path().to_path_buf(), file.stamp),
             description: file.description.clone(),
-            head_hash: file.head_hash.clone(),
+            identity: file.identity.clone(),
             frame_span: file.frame_span,
         }
     }
@@ -277,7 +323,7 @@ impl Importer {
         path: &Path,
         known_stamp: Option<FileStamp>,
         already_absolute: bool,
-        hash_head: bool,
+        identify: Identify,
         bundled: bool,
         stats: &mut ProbeStats,
     ) -> Result<(SourceFile, bool), CatalogError> {
@@ -291,27 +337,48 @@ impl Importer {
             None => FileStamp::read(&path).map_err(|e| CatalogError::io(&path, e))?,
         };
         let key = self.key(path, stamp);
+        let mut slices = (identify == Identify::Fresh).then(|| read_slices(&key.path));
         if let Some((mut record, in_bundle)) = self.cache.load_located(&key) {
-            let mut dirty = bundled && !in_bundle;
-            if hash_head && record.head_hash.is_none() {
-                record.head_hash = head_hash(&key.path).ok();
-                dirty = true;
+            // A record is keyed by path, size and modified time. Bytes that no longer match
+            // its identity belong to another file with the same size and time: probe again.
+            let stale = matches!(
+                (&slices, &record.identity),
+                (Some(Ok(now)), Some(id)) if !id.same_slices(now)
+            );
+            if !stale {
+                stats.cache_hits += 1;
+                if matches!(slices, Some(Err(_))) {
+                    // The content could not be read now: report no identity (unverified)
+                    // rather than the cached one, and leave the record as it is.
+                    let mut file = record.source_file();
+                    file.identity = None;
+                    return Ok((file, false));
+                }
+                let mut dirty = bundled && !in_bundle;
+                if identify != Identify::No && record.identity.is_none() {
+                    let now = slices.take().unwrap_or_else(|| read_slices(&key.path));
+                    record.identity = now
+                        .ok()
+                        .map(|s| SourceIdentity::new(&record.description, s));
+                    dirty |= record.identity.is_some();
+                }
+                return Ok((record.source_file(), dirty));
             }
-            stats.cache_hits += 1;
-            return Ok((record.source_file(), dirty));
         }
         stats.probed += 1;
         let description = self.registry.probe(&key.path)?;
-        let head = if hash_head {
-            head_hash(&key.path).ok()
-        } else {
-            None
+        let identity = match identify {
+            Identify::No => None,
+            Identify::IfMissing | Identify::Fresh => slices
+                .unwrap_or_else(|| read_slices(&key.path))
+                .ok()
+                .map(|s| SourceIdentity::new(&description, s)),
         };
         let record = ProbeRecord {
             format: PROBE_CACHE_FORMAT,
             key,
             description,
-            head_hash: head,
+            identity,
             frame_span: None,
         };
         Ok((record.source_file(), true))
@@ -320,10 +387,10 @@ impl Importer {
     fn probe_file_counted(
         &self,
         path: &Path,
-        hash_head: bool,
+        identify: Identify,
         stats: &mut ProbeStats,
     ) -> Result<SourceFile, CatalogError> {
-        let (file, dirty) = self.probe_file_staged(path, None, false, hash_head, false, stats)?;
+        let (file, dirty) = self.probe_file_staged(path, None, false, identify, false, stats)?;
         if dirty {
             self.store_source_file(&file, false);
         }
@@ -357,9 +424,31 @@ impl Importer {
             None,
             proxy,
             None,
-            false,
-            false,
-            false,
+            ClipSteps::default(),
+            &mut ProbeStats::default(),
+            &mut 0,
+        )
+    }
+
+    /// Imports a relink candidate the user accepted: the file at `path` with the camera
+    /// proxy next to it, if any. Its identity is read from the bytes on disk now, and the
+    /// proxy's timestamps are checked from packet times when the provider can (no decoding);
+    /// otherwise the pairing still needs [`Importer::verify_pairing`]. Give the result to
+    /// [`crate::Catalog::relink`].
+    pub fn relink_clip(&self, path: &Path) -> Result<ImportedClip, CatalogError> {
+        let path = absolute(path);
+        let proxy = discover::proxy_for(&path, &DiscoveryHints::default());
+        self.import_clip_counted(
+            &path,
+            None,
+            proxy.as_deref(),
+            None,
+            ClipSteps {
+                already_absolute: true,
+                eager_packet_verify: true,
+                identify: Identify::Fresh,
+                ..ClipSteps::default()
+            },
             &mut ProbeStats::default(),
             &mut 0,
         )
@@ -372,17 +461,21 @@ impl Importer {
         original_stamp: Option<FileStamp>,
         proxy: Option<&Path>,
         proxy_stamp: Option<FileStamp>,
-        already_absolute: bool,
-        eager_packet_verify: bool,
-        bundled_cache: bool,
+        steps: ClipSteps,
         stats: &mut ProbeStats,
         spans_measured: &mut usize,
     ) -> Result<ImportedClip, CatalogError> {
+        let ClipSteps {
+            already_absolute,
+            eager_packet_verify,
+            bundled_cache,
+            identify,
+        } = steps;
         let (mut file, mut orig_dirty) = self.probe_file_staged(
             original,
             original_stamp,
             already_absolute,
-            true,
+            identify,
             bundled_cache,
             stats,
         )?;
@@ -399,7 +492,7 @@ impl Importer {
                     p,
                     proxy_stamp,
                     already_absolute,
-                    false,
+                    Identify::No,
                     bundled_cache,
                     stats,
                 ) {
@@ -764,9 +857,16 @@ impl Shared {
             found.original_stamp,
             found.proxy.as_deref(),
             found.proxy_stamp,
-            true,
-            eager_packet_verify,
-            true,
+            ClipSteps {
+                already_absolute: true,
+                eager_packet_verify,
+                bundled_cache: true,
+                identify: if self.options.recheck_content {
+                    Identify::Fresh
+                } else {
+                    Identify::IfMissing
+                },
+            },
             &mut stats,
             &mut spans_measured,
         );

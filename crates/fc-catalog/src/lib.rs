@@ -14,10 +14,15 @@
 //! - [`pairing`]: proxy checks in two stages, metadata then decoded first/last timestamps, and
 //!   the [`TimeMapping`] from original to proxy time once verified.
 //! - [`day`]: the recording day from local-time tags, the camera clip name or UTC tags.
-//! - [`suggest`]: input profile suggestion from color tags and raw container tags.
+//! - [`suggest`]: input profile suggestion from color tags and raw container tags, and the
+//!   [`ProfileDiagnosis`] that says whether a profile is known, assumed or unsupported (HDR).
 //! - [`thumbnail`]: small display-ready pictures through `fc_color`'s reference pipeline,
 //!   cached on disk, requested with priority and cancellation through a [`Thumbnailer`].
-//! - [`relink`]: finding moved originals by name, size, duration and a head hash.
+//! - [`identity`]: each original's [`SourceIdentity`] (size, duration, stream layout,
+//!   creation tag and a hash of its first and last 64 KiB), saved with the project through
+//!   [`SavedSource`], and [`Importer::check_source`]: is the file at a path still that source?
+//! - [`relink`]: finding moved or renamed originals by identity, as proposals for the user
+//!   to review, and the [`Invalidation`] a relink causes.
 //! - [`Catalog`]: the entries by stable [`fc_core::MediaId`], with user overrides kept apart
 //!   from probed data, grouped by recording day.
 //!
@@ -41,6 +46,7 @@ pub mod discover;
 pub mod error;
 pub mod file;
 mod hash;
+pub mod identity;
 pub mod import;
 pub mod pairing;
 mod pool;
@@ -54,12 +60,16 @@ mod test_support;
 
 pub use cache::{ProbeCache, ProbeKey, ProbeRecord, providers_key};
 pub use catalog::{
-    Catalog, CatalogEntry, DayGroup, EntryWarning, PreviewSource, SourceRole, UserOverrides,
+    Catalog, CatalogEntry, DayGroup, EntryWarning, PreviewSource, SavedSource, SourceRole,
+    UserOverrides,
 };
 pub use day::{CalendarDate, DaySource, RecordingDay};
 pub use discover::DiscoveryHints;
 pub use error::CatalogError;
 pub use file::{FileStamp, FileTime, SourceFile};
+pub use identity::{
+    IdentityCheck, IdentityDifference, SourceCheck, SourceIdentity, StreamSignature,
+};
 pub use import::{
     ImportEvent, ImportJob, ImportOptions, ImportSummary, ImportedClip, Importer, SkipReason,
     VerifyPolicy,
@@ -67,8 +77,11 @@ pub use import::{
 pub use pairing::{
     FrameSpan, PairingIssue, PairingStatus, PictureShape, ProxyPairing, Side, TimeMapping,
 };
-pub use relink::{Fingerprint, RelinkCandidate, RelinkMatch, RelinkResult};
-pub use suggest::{ProfileSuggestion, SuggestionReason};
+pub use relink::{Invalidation, LostSource, MatchQuality, RelinkCandidate, RelinkProposal};
+pub use suggest::{
+    AssumedBasis, ExportGate, KnownBasis, ProfileDiagnosis, ProfileSuggestion, SuggestionReason,
+    UnsupportedColor,
+};
 pub use thumbnail::{
     Thumbnail, ThumbnailCache, ThumbnailColor, ThumbnailEvent, ThumbnailPriority, ThumbnailSize,
     ThumbnailSpec, ThumbnailTicket, Thumbnailer,

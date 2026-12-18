@@ -11,12 +11,14 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::{TempDir, on_battery, plugged_in};
+use fc_catalog::identity::read_slices;
 use fc_catalog::pairing::{decode_frame_span, packet_frame_span};
 use fc_catalog::thumbnail::{render_thumbnail, render_thumbnail_reference};
 use fc_catalog::{
-    CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
-    PairingStatus, PictureShape, ProbeCache, SourceRole, Thumbnail, ThumbnailEvent,
-    ThumbnailPriority, ThumbnailSize, Thumbnailer,
+    CalendarDate, Catalog, DaySource, IdentityCheck, IdentityDifference, ImportEvent,
+    ImportOptions, ImportSummary, Importer, MatchQuality, PairingStatus, PictureShape, ProbeCache,
+    SourceCheck, SourceIdentity, SourceRole, Thumbnail, ThumbnailEvent, ThumbnailPriority,
+    ThumbnailSize, Thumbnailer,
 };
 use fc_color::ProfileRegistry;
 use fc_core::{IdAllocator, MediaId, Time};
@@ -212,7 +214,10 @@ fn imports_the_test_set() {
         let day = entry.recorded.as_ref().unwrap();
         assert_eq!(day.date, expected_day(name), "{name}");
         assert!(matches!(day.source, DaySource::LocalTag { .. }), "{name}");
-        assert!(entry.original.head_hash.is_some());
+        let identity = entry.identity().expect("originals are identified");
+        assert_eq!(identity.size, entry.original.stamp.size, "{name}");
+        assert!(!identity.streams.is_empty(), "{name}");
+        assert!(identity.created.is_some(), "{name}");
     }
 
     let days = catalog.days();
@@ -722,4 +727,220 @@ fn import_and_thumbnail_timings() {
         "30 thumbnails one at a time: f64 reference with a fresh decoder each {reference:?}, \
          fast path with a fresh decoder each {fast:?}"
     );
+}
+
+/// What taking a source identity costs on the test set: the two 64 KiB slices beside a
+/// probe and a plain 1 MiB read (what the old head hash read). Every file's identity must be
+/// distinct and stable. Prints timings with `--nocapture`; run with `--release` for real
+/// numbers (the hash is a byte loop, slow in debug builds). The OS cache is warm after the
+/// first pass, so the "first" column is the closest to a cold read this test can get.
+#[test]
+fn identity_cost_on_the_test_set() {
+    let Some(_) = test_set() else {
+        return;
+    };
+    let media = repo().join("media");
+    let registry = registry();
+    let mut seen = HashMap::new();
+    let mut totals = [Duration::ZERO; 4];
+    let mut rows = Vec::new();
+    for c in clips() {
+        for role in ["original", "proxy"] {
+            let path = media.join(c[role]["file"].as_str().unwrap());
+            let t = Instant::now();
+            let first = read_slices(&path).unwrap();
+            let cold = t.elapsed();
+            let t = Instant::now();
+            let again = read_slices(&path).unwrap();
+            let warm = t.elapsed();
+            assert_eq!(first, again, "{}", path.display());
+            assert_eq!(first.size, c[role]["size"].as_u64().unwrap());
+            let t = Instant::now();
+            let desc = registry.probe(&path).unwrap();
+            let probe = t.elapsed();
+            let t = Instant::now();
+            let mut head = vec![0u8; 1 << 20];
+            std::io::Read::read_exact(&mut std::fs::File::open(&path).unwrap(), &mut head).unwrap();
+            let mebibyte = t.elapsed();
+            let identity = SourceIdentity::new(&desc, first);
+            if let Some(other) = seen.insert(identity.slices.clone(), path.clone()) {
+                panic!(
+                    "{} and {} share an identity",
+                    path.display(),
+                    other.display()
+                );
+            }
+            for (i, d) in [cold, warm, probe, mebibyte].into_iter().enumerate() {
+                totals[i] += d;
+            }
+            rows.push(format!(
+                "{} {role}: slices {:.2}/{:.2} ms, probe {:.1} ms, 1 MiB read {:.2} ms",
+                c["id"].as_str().unwrap(),
+                cold.as_secs_f64() * 1e3,
+                warm.as_secs_f64() * 1e3,
+                probe.as_secs_f64() * 1e3,
+                mebibyte.as_secs_f64() * 1e3
+            ));
+            // Generous: only reading far more than two slices would come near it.
+            assert!(
+                warm < Duration::from_millis(250),
+                "{}: {warm:?}",
+                path.display()
+            );
+        }
+    }
+    let n = rows.len() as u32;
+    eprintln!(
+        "identity cost over {n} files, mean: slices first {:?}, again {:?}; probe {:?}; \
+         1 MiB read {:?}\n  {}",
+        totals[0] / n,
+        totals[1] / n,
+        totals[2] / n,
+        totals[3] / n,
+        rows.join("\n  ")
+    );
+}
+
+/// Copies of real camera files (the small proxies, used as originals) checked and relinked
+/// through FFmpeg: a moved and renamed card, a different movie at the old path, a truncated
+/// copy, two identical copies, and Unicode and long paths. Never touches `media/`.
+#[test]
+fn real_clips_are_checked_and_relinked() {
+    let Some(set) = test_set() else {
+        return;
+    };
+    let (work, cache) = (TempDir::new("footage-integrity"), TempDir::new("cache"));
+    let card = work.join("Card 1");
+    std::fs::create_dir_all(&card).unwrap();
+    let (a, b, c) = (
+        "A001_07201956_C119.mov",
+        "A001_07201958_C120.mov",
+        "A001_07230629_C128.mov",
+    );
+    for name in [a, b] {
+        std::fs::copy(set.join("Proxy").join(name), card.join(name)).unwrap();
+    }
+    let imp = importer(cache.path());
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    for e in imp
+        .import_folder(&card, &plugged_in(), ImportOptions::default())
+        .wait()
+    {
+        catalog.apply(&e, &mut ids);
+    }
+    let id_of = |catalog: &Catalog, name: &str| {
+        catalog
+            .entries()
+            .find(|e| e.file_name() == name)
+            .unwrap()
+            .id
+    };
+    let (ida, idb) = (id_of(&catalog, a), id_of(&catalog, b));
+    let saved = |id| catalog.get(id).unwrap().saved();
+    let (sa, sb) = (saved(ida), saved(idb));
+    let identity_a = sa.identity.clone().unwrap();
+    assert!(imp.check_source(&card.join(a), &identity_a).is_same());
+    assert!(
+        identity_a.streams.len() >= 2,
+        "video and audio: {:?}",
+        identity_a.streams
+    );
+
+    // The card moves; one file is renamed into a long Unicode folder.
+    let archive = work.join("Archive 2026");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::rename(&card, archive.join("Card 1")).unwrap();
+    let deep: PathBuf = (0..6)
+        .map(|i| format!("{i} Prises de vue — 東京 🎬 avec un nom assez long"))
+        .collect();
+    let long_dir = archive.join(&deep);
+    std::fs::create_dir_all(&long_dir).unwrap();
+    let renamed = long_dir.join("Plan n°2 🎞.mov");
+    std::fs::rename(archive.join("Card 1").join(b), &renamed).unwrap();
+    // Two identical copies of `a` elsewhere make it ambiguous.
+    std::fs::create_dir_all(work.join("Backup/Card 1")).unwrap();
+    std::fs::copy(
+        archive.join("Card 1").join(a),
+        work.join("Backup/Card 1").join(a),
+    )
+    .unwrap();
+
+    let lost = [sa.lost(ida, &card.join(a)), sb.lost(idb, &card.join(b))];
+    let t = Instant::now();
+    let proposals = imp
+        .find_relink_candidates(&lost, &[work.path().to_path_buf()], &AtomicBool::new(false))
+        .unwrap();
+    eprintln!(
+        "relink search over {} with real clips: {:?}",
+        work.path().display(),
+        t.elapsed()
+    );
+    let pa = &proposals[0];
+    assert!(pa.is_ambiguous(), "{pa:?}");
+    assert_eq!(pa.safe_choice(), None);
+    assert_eq!(pa.identical().count(), 2);
+    let pb = &proposals[1];
+    let long_path_works = renamed.as_os_str().len() > 260 && pb.preselected().is_some();
+    match pb.preselected() {
+        Some(choice) => {
+            assert_eq!(choice.path, renamed);
+            assert_eq!(choice.quality, MatchQuality::Renamed);
+        }
+        // Never offered without proof: a provider that cannot open the path offers nothing.
+        None => eprintln!(
+            "FINDING: the provider cannot probe {} ({} bytes): {:?}",
+            renamed.display(),
+            renamed.as_os_str().len(),
+            imp.probe_file(&renamed, false).err()
+        ),
+    }
+    eprintln!("long Unicode path probed: {long_path_works}");
+
+    // Relink `a` to the copy the user picks; the id, overrides and identity hold.
+    let pick = pa.preselected().unwrap().path.clone();
+    let clip = imp.relink_clip(&pick).unwrap();
+    assert_eq!(
+        identity_a.check(clip.original.identity()),
+        IdentityCheck::Same
+    );
+    let inv = catalog.relink(ida, clip).unwrap();
+    assert!(inv.decoders && !inv.thumbnails && !inv.waveforms, "{inv:?}");
+    assert_eq!(catalog.get(ida).unwrap().path(), pick);
+
+    // A different movie at the old path.
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::copy(set.join("Proxy").join(c), card.join(a)).unwrap();
+    let SourceCheck::Changed {
+        differences,
+        file: Some(_),
+        ..
+    } = imp.check_source(&card.join(a), &identity_a)
+    else {
+        panic!("a different movie must be reported changed");
+    };
+    assert!(
+        differences.contains(&IdentityDifference::Content),
+        "{differences:?}"
+    );
+    assert!(
+        differences
+            .iter()
+            .any(|d| matches!(d, IdentityDifference::Size { .. })),
+        "{differences:?}"
+    );
+
+    // A truncated copy.
+    let bytes = std::fs::read(&pick).unwrap();
+    std::fs::write(card.join(a), &bytes[..bytes.len() * 2 / 3]).unwrap();
+    match imp.check_source(&card.join(a), &identity_a) {
+        SourceCheck::Changed {
+            differences,
+            probe_error,
+            ..
+        } => {
+            assert!(differences.contains(&IdentityDifference::Content));
+            eprintln!("truncated copy: {differences:?}, probe error {probe_error:?}");
+        }
+        other => panic!("a truncated copy must be reported changed: {other:?}"),
+    }
 }

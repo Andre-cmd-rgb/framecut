@@ -6,7 +6,7 @@
 //! camera-specific tags without code changes.
 
 use fc_color::profile::{SelectionReason, hint_keys};
-use fc_color::{ProfileRegistry, Range, SourceHints, UnhandledTransfer, YuvMatrix};
+use fc_color::{ProfileRegistry, Range, SourceHints, TaggedTransfer, UnhandledTransfer, YuvMatrix};
 use fc_media::{
     ColorPrimaries, ColorRange, MatrixCoefficients, SourceDescription, TransferCharacteristic,
 };
@@ -206,6 +206,254 @@ pub fn suggest_profile(desc: &SourceDescription, profiles: &ProfileRegistry) -> 
             .iter()
             .map(|s| s.profile.id.clone())
             .collect(),
+    }
+}
+
+/// The profile assumed for video that no profile rule recognizes and that is not tagged
+/// HDR or wide gamut.
+pub const DEFAULT_SDR_PROFILE: &str = "rec709";
+
+/// Rules scoring at least this recognize a source (a camera, or explicit transfer tags).
+/// Weaker rules only guess, such as "untagged video is usually Rec.709" or "BT.2020 without
+/// a transfer tag is possibly a log recording".
+pub const CONFIDENT_SCORE: u32 = 50;
+
+/// Why a profile is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownBasis {
+    /// The user chose it.
+    UserChoice,
+    /// A profile rule recognized the source's metadata.
+    Recognized { rule: String, score: u32 },
+}
+
+/// Why a profile is only assumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssumedBasis {
+    /// Only a weak rule (below [`CONFIDENT_SCORE`]) matched.
+    WeakMatch { rule: String, score: u32 },
+    /// No rule matched; [`DEFAULT_SDR_PROFILE`] is assumed.
+    NoMatch,
+}
+
+/// Why a source's colors cannot be converted correctly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsupportedColor {
+    /// Tagged PQ or HLG (HDR), which Framecut cannot convert yet.
+    Hdr(UnhandledTransfer),
+    /// Tagged with wide-gamut primaries (FFmpeg / H.273 name) that no profile recognizes:
+    /// showing it as Rec.709 would change its colors.
+    WideGamut { primaries: String },
+    /// The chosen or suggested profile is not installed.
+    MissingProfile(String),
+}
+
+/// What happens to a source's colors, stated explicitly so the app never assumes silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileDiagnosis {
+    /// The user chose the profile, or a rule recognized the source.
+    Known { profile: String, basis: KnownBasis },
+    /// The profile is a guess: flag it, and let the user confirm it (by choosing it, which
+    /// makes it [`KnownBasis::UserChoice`]) or choose another.
+    Assumed {
+        profile: String,
+        basis: AssumedBasis,
+    },
+    /// No profile converts this source correctly. `chosen` is the user's explicit choice,
+    /// if any (it is used, with a warning); otherwise preview falls back to
+    /// [`DEFAULT_SDR_PROFILE`], flagged, and exports are blocked.
+    Unsupported {
+        problem: UnsupportedColor,
+        chosen: Option<String>,
+    },
+    /// Audio only.
+    NotVideo,
+}
+
+/// What an export of a sequence using a source should do about its colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExportGate {
+    Allow,
+    /// Export, but tell the user first (the colors rest on an assumption or an explicit
+    /// choice for an unsupported source).
+    Warn,
+    /// Do not export until the user chooses a profile: the output would silently show
+    /// wrong colors.
+    Block,
+}
+
+fn wide_gamut(p: &ColorPrimaries) -> bool {
+    matches!(
+        p,
+        ColorPrimaries::Bt2020 | ColorPrimaries::DciP3 | ColorPrimaries::DisplayP3
+    )
+}
+
+impl ProfileDiagnosis {
+    /// The profile to preview (and, unless blocked, export) with.
+    pub fn preview_profile(&self) -> Option<&str> {
+        match self {
+            ProfileDiagnosis::Known { profile, .. } | ProfileDiagnosis::Assumed { profile, .. } => {
+                Some(profile.as_str())
+            }
+            ProfileDiagnosis::Unsupported {
+                chosen: Some(c), ..
+            } => Some(c.as_str()),
+            ProfileDiagnosis::Unsupported { chosen: None, .. } => Some(DEFAULT_SDR_PROFILE),
+            ProfileDiagnosis::NotVideo => None,
+        }
+    }
+
+    pub fn export_gate(&self) -> ExportGate {
+        match self {
+            ProfileDiagnosis::Known { .. } | ProfileDiagnosis::NotVideo => ExportGate::Allow,
+            ProfileDiagnosis::Assumed { .. } => ExportGate::Warn,
+            ProfileDiagnosis::Unsupported {
+                chosen: Some(_), ..
+            } => ExportGate::Warn,
+            ProfileDiagnosis::Unsupported { chosen: None, .. } => ExportGate::Block,
+        }
+    }
+
+    /// Whether the UI should flag the source (anything but a known profile or no video).
+    pub fn needs_attention(&self) -> bool {
+        self.export_gate() != ExportGate::Allow
+    }
+
+    /// A sentence for the inspector and the export preflight.
+    pub fn explanation(&self) -> String {
+        match self {
+            ProfileDiagnosis::Known {
+                profile,
+                basis: KnownBasis::UserChoice,
+            } => format!("{profile}: chosen by you"),
+            ProfileDiagnosis::Known {
+                profile,
+                basis: KnownBasis::Recognized { rule, .. },
+            } if rule.is_empty() => format!("{profile}: recognized from the clip's metadata"),
+            ProfileDiagnosis::Known {
+                profile,
+                basis: KnownBasis::Recognized { rule, .. },
+            } => format!("{profile}: {rule}"),
+            ProfileDiagnosis::Assumed {
+                profile,
+                basis: AssumedBasis::WeakMatch { rule, .. },
+            } => format!("{profile} assumed ({rule}); choose a profile to confirm"),
+            ProfileDiagnosis::Assumed {
+                profile,
+                basis: AssumedBasis::NoMatch,
+            } => format!(
+                "{profile} assumed: no profile recognizes this clip's metadata; choose one to confirm"
+            ),
+            ProfileDiagnosis::Unsupported { problem, chosen } => {
+                let what = match problem {
+                    UnsupportedColor::Hdr(UnhandledTransfer::Pq) => {
+                        "tagged PQ (HDR10), which Framecut cannot convert yet".to_string()
+                    }
+                    UnsupportedColor::Hdr(UnhandledTransfer::Hlg) => {
+                        "tagged HLG (HDR), which Framecut cannot convert yet".to_string()
+                    }
+                    UnsupportedColor::WideGamut { primaries } => {
+                        format!("tagged with {primaries} primaries, which no profile recognizes")
+                    }
+                    UnsupportedColor::MissingProfile(id) => {
+                        format!("profile {id} is not installed")
+                    }
+                };
+                match chosen {
+                    Some(c) => format!("{what}; converting as {c} because you chose it"),
+                    None => format!(
+                        "{what}; previewed as {DEFAULT_SDR_PROFILE} and not exported until you choose a profile"
+                    ),
+                }
+            }
+            ProfileDiagnosis::NotVideo => "no picture to convert".into(),
+        }
+    }
+}
+
+/// Diagnoses a source's input profile from its probe, the catalog's suggestion and the
+/// user's choice, against the profiles installed now.
+pub fn diagnose_profile(
+    desc: &SourceDescription,
+    suggestion: &ProfileSuggestion,
+    user_choice: Option<&str>,
+    profiles: &ProfileRegistry,
+) -> ProfileDiagnosis {
+    let Some((_, video)) = desc.video() else {
+        return ProfileDiagnosis::NotVideo;
+    };
+    let hdr = suggestion.unhandled_transfer.or_else(|| {
+        TaggedTransfer::from_tag(Some(transfer_tag(&video.color.transfer))).unhandled()
+    });
+    let installed = |id: &str| profiles.get(id).is_some();
+    if let Some(choice) = user_choice {
+        return if !installed(choice) {
+            ProfileDiagnosis::Unsupported {
+                problem: UnsupportedColor::MissingProfile(choice.to_string()),
+                chosen: None,
+            }
+        } else if let Some(t) = hdr {
+            ProfileDiagnosis::Unsupported {
+                problem: UnsupportedColor::Hdr(t),
+                chosen: Some(choice.to_string()),
+            }
+        } else {
+            ProfileDiagnosis::Known {
+                profile: choice.to_string(),
+                basis: KnownBasis::UserChoice,
+            }
+        };
+    }
+    if let Some(t) = hdr {
+        return ProfileDiagnosis::Unsupported {
+            problem: UnsupportedColor::Hdr(t),
+            chosen: None,
+        };
+    }
+    if let (SuggestionReason::Matched { score, rule }, Some(id)) =
+        (&suggestion.reason, &suggestion.profile)
+    {
+        return if !installed(id) {
+            ProfileDiagnosis::Unsupported {
+                problem: UnsupportedColor::MissingProfile(id.clone()),
+                chosen: None,
+            }
+        } else if *score >= CONFIDENT_SCORE {
+            ProfileDiagnosis::Known {
+                profile: id.clone(),
+                basis: KnownBasis::Recognized {
+                    rule: rule.clone(),
+                    score: *score,
+                },
+            }
+        } else {
+            ProfileDiagnosis::Assumed {
+                profile: id.clone(),
+                basis: AssumedBasis::WeakMatch {
+                    rule: rule.clone(),
+                    score: *score,
+                },
+            }
+        };
+    }
+    if wide_gamut(&video.color.primaries) {
+        return ProfileDiagnosis::Unsupported {
+            problem: UnsupportedColor::WideGamut {
+                primaries: primaries_tag(&video.color.primaries).to_string(),
+            },
+            chosen: None,
+        };
+    }
+    if !installed(DEFAULT_SDR_PROFILE) {
+        return ProfileDiagnosis::Unsupported {
+            problem: UnsupportedColor::MissingProfile(DEFAULT_SDR_PROFILE.to_string()),
+            chosen: None,
+        };
+    }
+    ProfileDiagnosis::Assumed {
+        profile: DEFAULT_SDR_PROFILE.to_string(),
+        basis: AssumedBasis::NoMatch,
     }
 }
 

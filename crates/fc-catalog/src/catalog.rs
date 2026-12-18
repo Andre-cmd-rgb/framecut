@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use crate::day::{CalendarDate, RecordingDay};
 use crate::error::CatalogError;
 use crate::file::SourceFile;
+use crate::identity::SourceIdentity;
 use crate::import::{ImportEvent, ImportedClip};
 use crate::pairing::{PairingIssue, PairingStatus, ProxyPairing, TimeMapping};
-use crate::relink::Fingerprint;
-use crate::suggest::{ProfileSuggestion, SuggestionReason};
+use crate::relink::{Invalidation, LostSource};
+use crate::suggest::{ProfileDiagnosis, ProfileSuggestion, SuggestionReason, diagnose_profile};
 use crate::thumbnail::{ThumbnailSize, ThumbnailSpec};
 
 /// Choices the user made about a source. Stored apart from probed data, so re-probing or
@@ -112,6 +113,19 @@ impl CatalogEntry {
             .or(self.profile.profile.as_deref())
     }
 
+    /// How the source's colors will be converted and how sure that is: a known profile, an
+    /// assumed one, or a source Framecut cannot convert. Show it instead of silently
+    /// assuming; use [`ProfileDiagnosis::preview_profile`] for preview and
+    /// [`ProfileDiagnosis::export_gate`] before an export.
+    pub fn profile_diagnosis(&self, profiles: &ProfileRegistry) -> ProfileDiagnosis {
+        diagnose_profile(
+            &self.original.description,
+            &self.profile,
+            self.overrides.input_profile.as_deref(),
+            profiles,
+        )
+    }
+
     /// The proxy, when it is verified and not disabled.
     pub fn usable_proxy(&self) -> Option<&ProxyPairing> {
         self.proxy
@@ -173,13 +187,90 @@ impl CatalogEntry {
         out
     }
 
-    /// What identifies the original if it moves: name, size, duration and head hash.
-    pub fn fingerprint(&self) -> Fingerprint {
-        Fingerprint {
-            file_name: self.file_name(),
-            size: self.original.stamp.size,
-            duration: self.duration(),
-            head_hash: self.original.head_hash.clone(),
+    /// What identifies the original wherever it is, when its content could be read.
+    pub fn identity(&self) -> Option<&SourceIdentity> {
+        self.original.identity()
+    }
+
+    /// What the project file should keep about this entry.
+    pub fn saved(&self) -> SavedSource {
+        SavedSource {
+            overrides: self.overrides.clone(),
+            identity: self.original.identity.clone(),
+        }
+    }
+}
+
+/// What a project file keeps about one source, in its media reference's metadata under
+/// [`SavedSource::METADATA_KEY`]: the user's overrides and the source's identity. Both are
+/// optional on disk, so projects written before either load, and a damaged field loses only
+/// itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSource {
+    #[serde(default)]
+    pub overrides: UserOverrides,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SourceIdentity>,
+}
+
+impl SavedSource {
+    /// The key of the catalog's object in a media reference's metadata.
+    pub const METADATA_KEY: &'static str = "framecut.catalog";
+
+    /// Reads the catalog's part of a media reference's metadata. Missing or unreadable
+    /// fields read as unset.
+    pub fn from_metadata(metadata: &serde_json::Value) -> SavedSource {
+        let Some(saved) = metadata.get(Self::METADATA_KEY) else {
+            return SavedSource::default();
+        };
+        let field = |name: &str| saved.get(name).cloned();
+        SavedSource {
+            overrides: field("overrides")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+            identity: field("identity").and_then(|v| serde_json::from_value(v).ok()),
+        }
+    }
+
+    /// Writes the catalog's part into a media reference's metadata, leaving other keys
+    /// alone, and removes it when there is nothing to keep. Returns whether `metadata`
+    /// changed.
+    pub fn write_metadata(&self, metadata: &mut serde_json::Value) -> bool {
+        let before = metadata.clone();
+        let mut saved = serde_json::Map::new();
+        if self.overrides != UserOverrides::default()
+            && let Ok(v) = serde_json::to_value(&self.overrides)
+        {
+            saved.insert("overrides".into(), v);
+        }
+        if let Some(id) = &self.identity
+            && let Ok(v) = serde_json::to_value(id)
+        {
+            saved.insert("identity".into(), v);
+        }
+        match &mut *metadata {
+            serde_json::Value::Object(map) if saved.is_empty() => {
+                map.remove(Self::METADATA_KEY);
+            }
+            serde_json::Value::Object(map) => {
+                map.insert(Self::METADATA_KEY.into(), saved.into());
+            }
+            _ if saved.is_empty() => {}
+            other => {
+                let mut map = serde_json::Map::new();
+                map.insert(Self::METADATA_KEY.into(), saved.into());
+                *other = map.into();
+            }
+        }
+        *metadata != before
+    }
+
+    /// The lost-source description to search for, when this source is not at `path`.
+    pub fn lost(&self, media: MediaId, path: &Path) -> LostSource {
+        LostSource {
+            media,
+            path: path.to_path_buf(),
+            identity: self.identity.clone(),
         }
     }
 }
@@ -274,13 +365,22 @@ impl Catalog {
         }
     }
 
-    /// Points an entry at a relinked original. Keeps the id and the user's overrides.
-    pub fn relink(&mut self, id: MediaId, clip: ImportedClip) -> Result<(), CatalogError> {
-        if !self.entries.contains_key(&id) {
-            return Err(CatalogError::UnknownMedia(id));
-        }
+    /// Points an entry at a relinked (or re-probed) original. Keeps the id and the user's
+    /// overrides, and returns what the caller must refresh for it. The caller is
+    /// responsible for having asked before pointing a source at a file that is not
+    /// identical to it (see [`crate::RelinkProposal`]).
+    pub fn relink(
+        &mut self,
+        id: MediaId,
+        clip: ImportedClip,
+    ) -> Result<Invalidation, CatalogError> {
+        let old = self
+            .entries
+            .get(&id)
+            .ok_or(CatalogError::UnknownMedia(id))?;
+        let invalidation = Invalidation::between(old, &clip);
         self.replace_probed(id, clip);
-        Ok(())
+        Ok(invalidation)
     }
 
     /// The user's choices for an entry, to change them.

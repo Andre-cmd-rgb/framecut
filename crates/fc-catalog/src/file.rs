@@ -1,8 +1,6 @@
 //! What the catalog records about a file on disk: its size and modified time (the cache
-//! identity), a hash of its first mebibyte (for relinking) and the probe result.
+//! key), its [`SourceIdentity`] (for checking and relinking) and the probe result.
 
-use std::cell::RefCell;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,11 +8,8 @@ use fc_core::Time;
 use fc_media::{SourceDescription, StreamDescription, VideoStreamInfo};
 use serde::{Deserialize, Serialize};
 
-use crate::hash::Fnv128;
+use crate::identity::SourceIdentity;
 use crate::pairing::FrameSpan;
-
-/// How many leading bytes [`head_hash`] reads.
-pub const HEAD_HASH_BYTES: u64 = 1 << 20;
 
 /// A file time as seconds and nanoseconds since the Unix epoch (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -67,36 +62,16 @@ impl FileStamp {
     }
 }
 
-/// Hash of the first [`HEAD_HASH_BYTES`] of a file, as 32 hex digits. Cheap enough to take
-/// at import, and enough (with name, size and duration) to recognize a moved file.
-pub fn head_hash(path: &Path) -> std::io::Result<String> {
-    thread_local! {
-        static READ_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
-    }
-    let mut file = std::fs::File::open(path)?.take(HEAD_HASH_BYTES);
-    let mut h = Fnv128::new();
-    READ_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        Ok::<(), std::io::Error>(())
-    })?;
-    Ok(h.hex())
-}
-
 /// One probed file: the provider's description plus what the catalog measured itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceFile {
     /// The provider's probe. `description.path` is the file's absolute path.
     pub description: SourceDescription,
     pub stamp: FileStamp,
-    /// Hash of the first mebibyte, taken for originals so they can be relinked.
-    pub head_hash: Option<String>,
+    /// Taken for originals, so they can be checked when a project reopens and found again
+    /// when they move. `None` for proxies, and for a file whose content could not be read.
+    #[serde(default)]
+    pub identity: Option<SourceIdentity>,
     /// Decoded first and last video frame times, once measured.
     pub frame_span: Option<FrameSpan>,
 }
@@ -104,6 +79,10 @@ pub struct SourceFile {
 impl SourceFile {
     pub fn path(&self) -> &Path {
         &self.description.path
+    }
+
+    pub fn identity(&self) -> Option<&SourceIdentity> {
+        self.identity.as_ref()
     }
 
     /// The file name, lossily converted for display and matching.
