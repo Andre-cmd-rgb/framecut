@@ -15,7 +15,10 @@ use fc_render::{
 };
 
 fn media(rel: &str) -> Option<PathBuf> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../media").join(rel);
+    // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
+    // get this checkout, while env! holds the build machine's path.
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let p = Path::new(&dir).join("../../media").join(rel);
     if p.exists() {
         Some(p)
     } else {

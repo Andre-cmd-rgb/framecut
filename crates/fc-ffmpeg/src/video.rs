@@ -751,8 +751,13 @@ mod tests {
 
     #[test]
     fn a_renderer_device_decoders_cant_use_gets_cpu_frames() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../media/iphone/Proxy/A001_06150832_C075.mov");
+        // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
+        // get this checkout, while env! holds the build machine's path.
+        let path = Path::new(
+            &std::env::var_os("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+        )
+        .join("../../media/iphone/Proxy/A001_06150832_C075.mov");
         if !path.exists() {
             return eprintln!("skipping: {} not present", path.display());
         }

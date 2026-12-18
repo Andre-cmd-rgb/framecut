@@ -13,7 +13,13 @@ use fc_media::{
 use serde_json::Value;
 
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
+    // get this checkout, while env! holds the build machine's path.
+    Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("../..")
 }
 
 fn manifest() -> Value {

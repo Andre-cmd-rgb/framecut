@@ -18,7 +18,13 @@ use fc_waveform::{
 };
 
 fn originals() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../media/iphone");
+    // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
+    // get this checkout, while env! holds the build machine's path.
+    let dir = Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("../../media/iphone");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         eprintln!("skipping: {} not present", dir.display());
         return Vec::new();

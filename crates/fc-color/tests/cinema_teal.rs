@@ -8,7 +8,12 @@ use std::path::PathBuf;
 use fc_color::{CubeLut, Interpolation};
 
 fn cinema_teal() -> Option<CubeLut> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../media/luts/Cinema Teal.cube");
+    // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
+    // get this checkout, while env! holds the build machine's path.
+    let path = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("../../media/luts/Cinema Teal.cube");
     if !path.is_file() {
         eprintln!("skipping: {} not found", path.display());
         return None;
