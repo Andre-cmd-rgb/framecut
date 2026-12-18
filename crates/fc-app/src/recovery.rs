@@ -374,6 +374,11 @@ impl Workspace {
             project_file::session(),
         );
         let _ = project_file::write_sidecar(own, &sidecar);
+        // The copy is this running session's now: other Framecuts must not offer it.
+        if let Some(dir) = own.parent() {
+            self.recovery_writer
+                .hold_session(dir, project_file::session());
+        }
         true
     }
 

@@ -822,9 +822,13 @@ pub(crate) fn read_project(path: &Path, find_copy: bool) -> Result<Opened, FileE
         .and_then(|dir| {
             let name = project_file::name_of(path);
             let copy = project_file::autosave_path_for(&dir, &name, loaded.project.id());
-            project_file::recovery_for(&copy, false)
-        })
-        .filter(|r| r.session != project_file::session());
+            // Not this session's own, nor the safety net of another Framecut that has the
+            // project open right now.
+            project_file::recovery_for(&copy, false).filter(|r| {
+                r.session != project_file::session()
+                    && !project_file::session_is_running(&dir, &r.session)
+            })
+        });
     Ok(Opened {
         loaded,
         present,

@@ -24,6 +24,12 @@
 //! the listing deletes none for being older than its saved file: a file's time says when it
 //! was written, not what is in it.
 //!
+//! Several Framecuts may run at once (every project opened from the file manager starts
+//! one). A running session holds a lock in the autosave folder from its first copy on, so
+//! the others don't offer its copies as left behind, or let the user discard them there
+//! ([`session_is_running`]). The system lets go of the lock when the session ends, also in a
+//! crash, and the copies are offered from then on.
+//!
 //! Autosave writes a copy on a background thread while the user goes on working: a save may
 //! finish, the changes may be given up or another project opened before the copy is on disk.
 //! So nothing is taken for granted when the write ends ([`record_autosave`]): the copy counts
@@ -455,10 +461,16 @@ pub fn write_recovery(project: &Project, copy: &Path, sidecar: &Sidecar) -> Resu
 /// thread, and the last one, on the thread that quits ([`RecoveryWriter::last`]). The last
 /// write waits for one in progress and lets none follow, so an autosave that started earlier
 /// with an older version of the project never replaces what the last one wrote.
+///
+/// From its first copy on it also holds the session's lock in the autosave folder
+/// ([`RecoveryWriter::hold_session`]), which tells other running Framecuts that this
+/// session's copies are not ones Framecut closed on ([`session_is_running`]).
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryWriter {
     /// Held while a copy is written; true once the last one was.
     closed: Arc<Mutex<bool>>,
+    /// The session's lock file, held open (and locked) until the session ends.
+    running: Arc<Mutex<Option<fs::File>>>,
 }
 
 impl RecoveryWriter {
@@ -469,7 +481,25 @@ impl RecoveryWriter {
         if *closed {
             return Ok(false);
         }
+        if let Some(dir) = copy.parent() {
+            self.hold_session(dir, &sidecar.session);
+        }
         write_recovery(project, copy, sidecar).map(|()| true)
+    }
+
+    /// Marks `session`, the running one, as running for other Framecuts that look into
+    /// `dir`, the autosave folder: locks its lock file there until this writer goes (the
+    /// session ends, however it ends). Does nothing if it is already held. Without the
+    /// lock (a file system that has none) the session's copies look like an ended session's
+    /// to them, which is how every copy looked before.
+    pub fn hold_session(&self, dir: &Path, session: &str) {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if running.is_none() {
+            match lock_session(dir, session) {
+                Ok(file) => *running = Some(file),
+                Err(e) => log::warn!("other Framecuts won't know this session is running: {e}"),
+            }
+        }
     }
 
     /// Runs `write`, the session's last write of a recovery copy, once any autosave in
@@ -479,6 +509,61 @@ impl RecoveryWriter {
         *closed = true;
         write()
     }
+}
+
+/// How long a file in the autosave folder is left alone by another Framecut's tidying: a
+/// running session may be in the middle of writing what belongs with it.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// Whether the file at `path` was last written at least [`SETTLED`] ago.
+fn settled(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SETTLED))
+}
+
+/// The lock file of `session` in `dir`, the autosave folder: `session-<session>.lock`.
+/// `None` for a name that is not a session's (sidecars are files anyone can write): only
+/// letters, digits and hyphens make one.
+fn session_lock_path(dir: &Path, session: &str) -> Option<PathBuf> {
+    let named = !session.is_empty()
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    named.then(|| dir.join(format!("session-{session}.lock")))
+}
+
+/// Creates `session`'s lock file in `dir` and locks it. The lock lasts while the returned
+/// file is open, and the system lets go of it when the process ends, crash or not.
+fn lock_session(dir: &Path, session: &str) -> std::io::Result<fs::File> {
+    let path = session_lock_path(dir, session)
+        .ok_or_else(|| std::io::Error::other("not a session name"))?;
+    fs::create_dir_all(dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(std::io::ErrorKind::WouldBlock.into()),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Whether `session`, which wrote a recovery copy in `dir`, is a Framecut that is still
+/// running: it holds its lock there ([`RecoveryWriter::hold_session`]). Its copies are its
+/// own safety net, not something Framecut closed on, so another running Framecut neither
+/// offers nor discards them. A session that names no lock (older builds), whose lock file
+/// is gone or can be taken, or on a file system without locks, counts as ended.
+pub fn session_is_running(dir: &Path, session: &str) -> bool {
+    let Some(path) = session_lock_path(dir, session) else {
+        return false;
+    };
+    let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
 /// Deletes a recovery copy and its sidecar (after a save, or "Don't Save").
@@ -767,11 +852,15 @@ fn name_without_hash(stem: &str) -> String {
     }
 }
 
-/// The recovery copies in `dir`, newest first, but those `session` (the running one) wrote.
-/// Tidies the folder as it reads: copies the user discarded and sidecars without a copy are
-/// deleted. No copy is: one older than its saved file is listed too
-/// ([`Recovery::older_than_saved`]). Reads every copy to check it opens, so call it off the
-/// UI thread.
+/// The recovery copies in `dir` that Framecut closed on, newest first: not those `session`
+/// (the running one) wrote, nor those of another Framecut that is still running
+/// ([`session_is_running`]), which are that session's own safety net.
+///
+/// Tidies the folder as it reads: copies the user discarded, sidecars without a copy and
+/// the lock files of sessions that ended are deleted (the last two only once they are a
+/// minute old: a running session writes a sidecar before its copy). No copy is: one older
+/// than its saved file is listed too ([`Recovery::older_than_saved`]). Reads every copy to
+/// check it opens, so call it off the UI thread.
 pub fn list_recoveries(dir: &Path, session: &str) -> Vec<Recovery> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -790,7 +879,16 @@ pub fn list_recoveries(dir: &Path, session: &str) -> Vec<Recovery> {
         }
         if file_name.ends_with(&format!(".{EXTENSION}.json")) {
             let copy = path.with_extension("");
-            if !copy.exists() {
+            if !copy.exists() && settled(&path) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if let Some(ended) = file_name
+            .strip_prefix("session-")
+            .and_then(|name| name.strip_suffix(".lock"))
+        {
+            if ended != session && settled(&path) && !session_is_running(dir, ended) {
                 let _ = fs::remove_file(&path);
             }
             continue;
@@ -798,7 +896,11 @@ pub fn list_recoveries(dir: &Path, session: &str) -> Vec<Recovery> {
         if path.extension().is_none_or(|e| e != EXTENSION) || !path.is_file() {
             continue;
         }
-        out.extend(recovery_for(&path, true).filter(|r| r.session != session));
+        let writer = read_sidecar(&path).map(|s| s.session).unwrap_or_default();
+        if writer == session || session_is_running(dir, &writer) {
+            continue;
+        }
+        out.extend(recovery_for(&path, true));
     }
     out.sort_by_key(|r| std::cmp::Reverse(r.autosaved));
     out
@@ -1122,6 +1224,10 @@ mod tests {
         fs::write(&gone, "x").unwrap();
         let orphan = autosave.join("Lost.framecut.json");
         fs::write(&orphan, "{}").unwrap();
+        set_modified(&orphan, now - hour);
+        // A sidecar just written, whose copy another running Framecut is still writing.
+        let writing = autosave.join("Writing.framecut.json");
+        fs::write(&writing, "{}").unwrap();
 
         let list = list_recoveries(&autosave, NOW);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
@@ -1159,6 +1265,7 @@ mod tests {
         assert!(wedding_copy.exists() && sidecar_path(&wedding_copy).exists());
         assert!(wedding.exists(), "the user's file is never touched");
         assert!(!gone.exists() && !orphan.exists());
+        assert!(writing.exists(), "left for its writer");
         assert!(list_recoveries(&dir.path().join("missing"), NOW).is_empty());
         // Opening the project asks about its copy the same way, and deletes nothing either.
         let again = recovery_for(&wedding_copy, false).expect("still there");
@@ -1725,6 +1832,57 @@ mod tests {
         assert!(finished.load(Ordering::SeqCst), "it waited");
         assert!(!late.exists() && !sidecar_path(&late).exists());
         assert_eq!(last.join().unwrap(), 7);
+    }
+
+    /// A copy written by a Framecut that is still running is that window's safety net, not
+    /// something Framecut closed on: a second Framecut (every project opened from the file
+    /// manager starts one) neither offers it nor, by offering it, lets the user discard it.
+    /// Once the first one ends, however it ends, the copy is offered.
+    #[test]
+    fn copies_of_a_running_session_are_not_offered() {
+        let tmp = TempDir::new("running");
+        let project = crate::demo::demo().project;
+        let copy = tmp.path().join(format!("Trip-{}.framecut", project.id()));
+        let other = "4242-0f0e0d0c-0b0a-4908-8706-050403020100";
+        let sidecar = Sidecar::new(Snapshot::of(&project), None, "Trip", None, other);
+        let running = RecoveryWriter::default();
+        assert_eq!(running.write(&project, &copy, &sidecar), Ok(true));
+        assert!(session_is_running(tmp.path(), other));
+        assert!(list_recoveries(tmp.path(), NOW).is_empty());
+        assert!(copy.exists() && sidecar_path(&copy).exists(), "left alone");
+        // A copy from a session that holds no lock (it ended, or an older build wrote it)
+        // is offered as before, next to it.
+        let ended = tmp
+            .path()
+            .join(format!("Wedding-{}.framecut", ProjectId::new()));
+        autosave_copy(&project, &ended, None, "Wedding", EARLIER);
+        assert!(!session_is_running(tmp.path(), EARLIER));
+        assert!(!session_is_running(tmp.path(), ""));
+        assert!(
+            !session_is_running(tmp.path(), "../4242"),
+            "not a session's name"
+        );
+        let names = |list: Vec<Recovery>| list.into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(names(list_recoveries(tmp.path(), NOW)), ["Wedding"]);
+
+        // The session ends (a quit, a crash: the system lets go of the lock either way).
+        drop(running);
+        assert!(!session_is_running(tmp.path(), other));
+        let mut offered = names(list_recoveries(tmp.path(), NOW));
+        offered.sort();
+        assert_eq!(offered, ["Trip", "Wedding"]);
+        // Its lock file is tidied away once it is old enough not to be one just made.
+        let lock = tmp.path().join(format!("session-{other}.lock"));
+        assert!(lock.exists(), "too new to be sure");
+        set_modified(&lock, SystemTime::now() - Duration::from_secs(3600));
+        assert_eq!(list_recoveries(tmp.path(), NOW).len(), 2);
+        assert!(!lock.exists());
+        // A running session's lock is never tidied away, however old.
+        let again = RecoveryWriter::default();
+        again.hold_session(tmp.path(), other);
+        set_modified(&lock, SystemTime::now() - Duration::from_secs(3600));
+        assert_eq!(names(list_recoveries(tmp.path(), NOW)), ["Wedding"]);
+        assert!(lock.exists() && session_is_running(tmp.path(), other));
     }
 
     /// Moving a copy aside, discarding one and bringing one back never replace another
