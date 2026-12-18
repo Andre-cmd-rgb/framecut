@@ -1,7 +1,25 @@
-//! Probing: container and stream metadata without decoding.
+//! Probing: container and stream metadata.
+//!
+//! A description is what `avformat_find_stream_info` leaves in the format context: that is the
+//! reference ([`probe_full`]). It reads up to `probesize` (5 MB) of packets from the start of
+//! the file and decodes some of them, which is most of a cold import's time.
+//!
+//! For MOV and MP4 files [`probe`] replays that function instead of running it. The demuxer's
+//! sample index, built from the header, says which packets it would read before it stops (its
+//! read order is replayed sample by sample); the decoders are opened with the options it uses;
+//! only the first packets it would decode are read and decoded, everything else is skipped; the
+//! decoders' parameters are copied back with its rules and the container timing is computed
+//! with its formula. Whatever the replay can't reproduce with certainty falls back to the
+//! reference: other containers, codecs outside a short list, a stream that needs more than one
+//! packet, read orders the file layout and the replay disagree on, anything FFmpeg warns about.
+//! Both paths give identical descriptions; the tests compare them field by field. The replay
+//! follows FFmpeg 9.1 (`libavformat/demux.c` and `mov.c`); update it with FFmpeg.
 
 use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::os::raw::c_int;
 use std::path::Path;
+use std::ptr;
 
 use fc_core::{Time, TimeBase};
 use fc_media::{
@@ -10,34 +28,931 @@ use fc_media::{
 use ffmpeg_next::ffi;
 use ffmpeg_next::media::Type as Medium;
 
-use crate::convert::{self, cstr};
-use crate::open_input;
+use crate::convert::{self, NOPTS, cstr};
+use crate::{AVERROR_EAGAIN, log, open_container, open_input};
 
-fn dict(d: ffmpeg_next::DictionaryRef<'_>) -> BTreeMap<String, String> {
-    d.iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+/// Which path [`probe_with_mode`] took.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbePath {
+    Fast,
+    Fallback(&'static str),
+}
+
+pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaError> {
+    match fast_probe(path) {
+        Ok(input) => Ok(describe(&input, path, probed_by)),
+        Err(_) => probe_full(path, probed_by),
+    }
+}
+
+/// The reference: the description after `avformat_find_stream_info`.
+pub(crate) fn probe_full(path: &Path, probed_by: String) -> Result<SourceDescription, MediaError> {
+    let input = open_input(path)?;
+    Ok(describe(&input, path, probed_by))
+}
+
+#[cfg(test)]
+pub(crate) fn probe_with_mode(
+    path: &Path,
+    probed_by: String,
+) -> Result<(SourceDescription, ProbePath), MediaError> {
+    match fast_probe(path) {
+        Ok(input) => Ok((describe(&input, path, probed_by), ProbePath::Fast)),
+        Err(reason) => Ok((probe_full(path, probed_by)?, ProbePath::Fallback(reason))),
+    }
+}
+
+/// The fast path's outcome: the value, or why the reference has to run instead.
+type Replayed<T> = Result<T, &'static str>;
+
+/// The container with its parameters as `avformat_find_stream_info` would leave them. Fails,
+/// with the reason, whenever that can't be reproduced with certainty, including when the file
+/// doesn't open (the reference then reports the error).
+fn fast_probe(path: &Path) -> Replayed<ffmpeg_next::format::context::Input> {
+    // Both paths read the header the same way, so its warnings matter only where they mean
+    // something the replay doesn't model (an external track the demuxer won't read, say):
+    // all but the known harmless ones fall back.
+    let (opened, warnings) = log::capture(|| open_container(path));
+    let mut input = opened.map_err(|_| "could not open")?;
+    if !warnings.iter().all(|w| harmless_header_warning(w)) {
+        return Err("FFmpeg warned while reading the header");
+    }
+    // During the replay any warning (a damaged packet, a profile the decoder doesn't know)
+    // falls back.
+    // SAFETY: an open input context, used on this thread only.
+    let (replayed, warnings) = log::capture(|| unsafe { replay_stream_info(input.as_mut_ptr()) });
+    replayed?;
+    if !warnings.is_empty() {
+        return Err("FFmpeg logged a warning");
+    }
+    Ok(input)
+}
+
+/// Header warnings that change nothing the replay depends on: the MOV demuxer skipping a
+/// metadata item that isn't text (Blackmagic Camera writes some), which it does the same way
+/// for the reference.
+fn harmless_header_warning(line: &str) -> bool {
+    line.starts_with("Skipping unhandled metadata ")
+}
+
+/// FFmpeg's MOV/MP4 demuxer, the only one whose read order is replayed.
+const MOV_DEMUXER: &CStr = c"mov,mp4,m4a,3gp,3g2,mj2";
+
+/// Video codecs whose decoders are replayed. HEVC needs no packet (its parameters come from
+/// the `hvcC` header), H.264 and ProRes one each.
+const VIDEO_CODECS: [ffi::AVCodecID; 3] = [
+    ffi::AVCodecID::AV_CODEC_ID_H264,
+    ffi::AVCodecID::AV_CODEC_ID_HEVC,
+    ffi::AVCodecID::AV_CODEC_ID_PRORES,
+];
+
+/// Audio codecs whose decoders are replayed: AAC (one packet, the decoder has
+/// `AV_CODEC_CAP_CHANNEL_CONF`) and PCM (no packet).
+const AUDIO_CODECS: [ffi::AVCodecID; 11] = [
+    ffi::AVCodecID::AV_CODEC_ID_AAC,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_S16BE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_S24LE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_S24BE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_S32LE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_S32BE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_F32LE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_F32BE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_F64LE,
+    ffi::AVCodecID::AV_CODEC_ID_PCM_F64BE,
+];
+
+/// Decoders the replay may hand a packet, and whether they have
+/// `FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM` (internal to libavcodec, so listed here from FFmpeg
+/// 9.1's sources): `try_decode_frame` sets `skip_frame` to `AVDISCARD_ALL` for those.
+const PACKET_DECODERS: [(&CStr, bool); 4] = [
+    (c"h264", false),
+    (c"hevc", true),
+    (c"prores", true),
+    (c"aac", false),
+];
+
+// Enum fields are read and written as numbers: decoders store what the bitstream says (ProRes
+// copies header bytes), which need not be a variant of the bindings' enums.
+const _: () = assert!(
+    size_of::<ffi::AVColorRange>() == 4
+        && size_of::<ffi::AVColorPrimaries>() == 4
+        && size_of::<ffi::AVColorTransferCharacteristic>() == 4
+        && size_of::<ffi::AVColorSpace>() == 4
+        && size_of::<ffi::AVChromaLocation>() == 4
+        && size_of::<ffi::AVPixelFormat>() == 4
+        && size_of::<ffi::AVSampleFormat>() == 4
+);
+
+/// Reads a 4-byte C enum field as its number.
+///
+/// # Safety
+///
+/// `field` points to a live 4-byte enum field.
+unsafe fn read_enum<E>(field: *const E) -> i32 {
+    // SAFETY: per the contract; the sizes are checked above.
+    unsafe { field.cast::<i32>().read() }
+}
+
+/// Writes a number into a 4-byte C enum field.
+///
+/// # Safety
+///
+/// `field` points to a live, writable 4-byte enum field.
+unsafe fn write_enum<E>(field: *mut E, value: i32) {
+    // SAFETY: per the contract; the sizes are checked above.
+    unsafe { field.cast::<i32>().write(value) }
+}
+
+/// What the replay knows about one stream.
+struct Track {
+    st: *mut ffi::AVStream,
+    /// Audio or video: `avformat_find_stream_info` reads at least one packet of it.
+    media: bool,
+    /// Sample index entries (every sample of a non-fragmented MOV, from the header).
+    entries: c_int,
+    /// The stream's time base is `1/time_scale` (checked).
+    time_scale: i64,
+}
+
+/// Index entry `idx` of `st`, copied.
+///
+/// # Safety
+///
+/// `st` is a stream of an open format context.
+unsafe fn index_entry(st: *mut ffi::AVStream, idx: c_int) -> Replayed<(i64, i64, i64)> {
+    // SAFETY: per the contract; FFmpeg bounds-checks `idx` and returns null outside.
+    let e = unsafe { ffi::avformat_index_get_entry(st, idx) };
+    if e.is_null() {
+        return Err("sample index entry missing");
+    }
+    // SAFETY: a live entry of the stream's index.
+    let e = unsafe { &*e };
+    if e.timestamp == NOPTS || e.pos < 0 {
+        return Err("sample index entry without time or position");
+    }
+    Ok((e.pos, e.timestamp, i64::from(e.size().max(0))))
+}
+
+/// Makes the format context look as `avformat_find_stream_info` would leave it, or says why
+/// that can't be replayed for this file.
+///
+/// # Safety
+///
+/// `ic` is an open input format context, used on this thread only.
+unsafe fn replay_stream_info(ic: *mut ffi::AVFormatContext) -> Replayed<()> {
+    // SAFETY: `ic` is open; its streams, parameters and index entries are live and owned by it.
+    unsafe {
+        let iformat = (*ic).iformat;
+        if iformat.is_null() || CStr::from_ptr((*iformat).name) != MOV_DEMUXER {
+            return Err("not a MOV/MP4 container");
+        }
+        if (*ic).ctx_flags & ffi::AVFMTCTX_NOHEADER != 0
+            || (*ic).nb_streams == 0
+            || (*ic).nb_programs != 0
+        {
+            return Err("container layout not replayed");
+        }
+        if (*ic).pb.is_null() || (*(*ic).pb).seekable & ffi::AVIO_SEEKABLE_NORMAL == 0 {
+            return Err("input not seekable");
+        }
+        if (*ic).probesize <= 0 {
+            return Err("no probe size");
+        }
+
+        let tracks = tracks(ic)?;
+        let reached = first_packets_read(ic, &tracks)?;
+        let contexts = replay_decoders(ic, &tracks, &reached)?;
+
+        // `avformat_find_stream_info` copies every stream's codec context back
+        // (`parameters_from_context`).
+        for (track, ctx) in tracks.iter().zip(&contexts) {
+            parameters_from_context((*track.st).codecpar, ctx.0)?;
+        }
+        // `estimate_timings`: every stream has a start and a duration (checked), so
+        // `fill_all_stream_timings` adds nothing to `update_stream_timings`, which is
+        // idempotent.
+        update_stream_timings(ic);
+        Ok(())
+    }
+}
+
+/// Checks every stream is one the replay handles and collects what it needs.
+///
+/// # Safety
+///
+/// `ic` is an open input format context.
+unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
+    use ffi::AVMediaType as M;
+    // SAFETY: per the contract.
+    unsafe {
+        let mut tracks = Vec::with_capacity((*ic).nb_streams as usize);
+        for i in 0..(*ic).nb_streams as usize {
+            let st = *(*ic).streams.add(i);
+            let par = (*st).codecpar;
+            let tb = (*st).time_base;
+            if tb.num != 1 || tb.den <= 0 {
+                return Err("stream time base not 1/n");
+            }
+            if (*st).start_time == NOPTS || (*st).duration == NOPTS {
+                return Err("stream without start or duration");
+            }
+            if (*st).disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 {
+                return Err("attached picture");
+            }
+            let id = (*par).codec_id;
+            let media = match (*par).codec_type {
+                M::AVMEDIA_TYPE_VIDEO => {
+                    if !VIDEO_CODECS.contains(&id) {
+                        return Err("video codec not replayed");
+                    }
+                    let (r, a) = ((*st).r_frame_rate, (*st).avg_frame_rate);
+                    if r.num <= 0 || r.den <= 0 || a.num <= 0 || a.den <= 0 {
+                        return Err("video stream without frame rates");
+                    }
+                    if id != ffi::AVCodecID::AV_CODEC_ID_PRORES
+                        && ((*par).extradata.is_null() || (*par).extradata_size <= 0)
+                    {
+                        return Err("video stream without decoder configuration");
+                    }
+                    true
+                }
+                M::AVMEDIA_TYPE_AUDIO => {
+                    if !AUDIO_CODECS.contains(&id) {
+                        return Err("audio codec not replayed");
+                    }
+                    true
+                }
+                // Timecode and metadata tracks: nothing decodes them.
+                M::AVMEDIA_TYPE_DATA => {
+                    if !ffi::avcodec_find_decoder(id).is_null() {
+                        return Err("data stream with a decoder");
+                    }
+                    false
+                }
+                _ => return Err("stream type not replayed"),
+            };
+            let entries = ffi::avformat_index_get_entries_count(st);
+            // A fragmented file has no samples in its header (`nb_frames` comes from `stts`).
+            if media && (entries <= 0 || (*st).nb_frames <= 0) {
+                return Err("no sample index in the header");
+            }
+            tracks.push(Track {
+                st,
+                media,
+                entries: entries.max(0),
+                time_scale: i64::from(tb.den),
+            });
+        }
+        Ok(tracks)
+    }
+}
+
+/// Whether `avformat_find_stream_info` reads each stream's first packet before it stops,
+/// found by replaying its read loop over the sample index without reading anything.
+///
+/// The loop reads packets in the demuxer's order (`mov_find_next_sample`) until every
+/// audio and video stream has one ("all info found", which can't happen before), until it has
+/// read `probesize` bytes (checked before each read), or until a stream it reads spans
+/// `max_analyze_duration`. The last one isn't replayed exactly: a stream spanning half of it
+/// before every first packet is in makes the replay give up.
+///
+/// # Safety
+///
+/// `ic` is an open input format context and `tracks` its streams.
+unsafe fn first_packets_read(
+    ic: *mut ffi::AVFormatContext,
+    tracks: &[Track],
+) -> Replayed<Vec<bool>> {
+    const SECOND: i64 = ffi::AV_TIME_BASE as i64;
+    // SAFETY: per the contract.
+    let (probesize, analyze) = unsafe { ((*ic).probesize, (*ic).max_analyze_duration) };
+    // `max_stream_analyze_duration` for a MOV file.
+    let limit = if analyze > 0 { analyze } else { 5 * SECOND };
+    let microseconds = ffi::AVRational {
+        num: 1,
+        den: ffi::AV_TIME_BASE,
+    };
+
+    let mut next = vec![0 as c_int; tracks.len()];
+    let mut reads = vec![0i64; tracks.len()];
+    let mut first_ts = vec![0i64; tracks.len()];
+    let mut reached = vec![false; tracks.len()];
+    let mut read_size = 0i64;
+    loop {
+        if tracks.iter().zip(&reached).all(|(t, &r)| !t.media || r) || read_size >= probesize {
+            return Ok(reached);
+        }
+        // `mov_find_next_sample` on a seekable file with `interleaved_read` (the default) and
+        // every track in this file: the earliest position among samples within a second of
+        // the best one so far, else the earliest time.
+        let mut pick: Option<(usize, i64)> = None;
+        let mut best_dts = i64::MAX;
+        for (i, t) in tracks.iter().enumerate() {
+            if next[i] >= t.entries {
+                continue;
+            }
+            // SAFETY: a stream of the open context.
+            let (pos, ts, _) = unsafe { index_entry(t.st, next[i]) }?;
+            // SAFETY: plain arithmetic.
+            let dts = unsafe { ffi::av_rescale(ts, SECOND, t.time_scale) };
+            let diff = if best_dts > dts {
+                (best_dts as u64).wrapping_sub(dts as u64)
+            } else {
+                (dts as u64).wrapping_sub(best_dts as u64)
+            };
+            let better = match pick {
+                None => true,
+                Some((_, best_pos)) => {
+                    (diff <= SECOND as u64 && pos < best_pos)
+                        || (diff > SECOND as u64 && dts < best_dts)
+                }
+            };
+            if better {
+                pick = Some((i, pos));
+                best_dts = dts;
+            }
+        }
+        // End of file before every first packet: can't happen with a sample in each stream.
+        let Some((s, _)) = pick else {
+            return Ok(reached);
+        };
+        // SAFETY: as above.
+        let (_, ts, size) = unsafe { index_entry(tracks[s].st, next[s]) }?;
+        next[s] += 1;
+        if reads[s] == 0 {
+            first_ts[s] = ts;
+            reached[s] = true;
+        } else if reads[s] > 1 {
+            // SAFETY: a stream of the open context; plain arithmetic.
+            let (span, frames) = unsafe {
+                let span =
+                    ffi::av_rescale(ts.saturating_sub(first_ts[s]), SECOND, tracks[s].time_scale);
+                let rate = (*tracks[s].st).avg_frame_rate;
+                let frames = if rate.num > 0 && rate.den > 0 {
+                    let period = ffi::AVRational {
+                        num: rate.den,
+                        den: rate.num,
+                    };
+                    ffi::av_rescale_q(reads[s], period, microseconds)
+                } else {
+                    0
+                };
+                (span, frames)
+            };
+            if span.max(frames) >= limit / 2 {
+                return Err("probe may stop at the analysis duration");
+            }
+        }
+        read_size = read_size.saturating_add(size);
+        reads[s] += 1;
+    }
+}
+
+/// Whether `target`'s first packet comes before `probesize` bytes of other packets in file
+/// order. The replayed read order follows file order within a second; this cross-check makes
+/// a decision that depends on the replay of the ordering rule fall back instead.
+///
+/// # Safety
+///
+/// `tracks` are streams of an open format context.
+unsafe fn first_packet_within_probe_by_position(
+    tracks: &[Track],
+    target: usize,
+    probesize: i64,
+) -> Replayed<bool> {
+    // SAFETY: per the contract.
+    let (first, _, _) = unsafe { index_entry(tracks[target].st, 0) }?;
+    let mut bytes = 0i64;
+    for (k, t) in tracks.iter().enumerate() {
+        if k == target {
+            continue;
+        }
+        for j in 0..t.entries {
+            // SAFETY: per the contract.
+            let (pos, _, size) = unsafe { index_entry(t.st, j) }?;
+            if pos < first {
+                bytes = bytes.saturating_add(size);
+                if bytes >= probesize {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// An owned codec context.
+struct CodecContext(*mut ffi::AVCodecContext);
+
+impl Drop for CodecContext {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `avcodec_alloc_context3`, freed once.
+        unsafe { ffi::avcodec_free_context(&mut self.0) };
+    }
+}
+
+/// An owned packet.
+struct Packet(*mut ffi::AVPacket);
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `av_packet_alloc`, freed once.
+        unsafe { ffi::av_packet_free(&mut self.0) };
+    }
+}
+
+/// An owned frame.
+struct Frame(*mut ffi::AVFrame);
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `av_frame_alloc`, freed once.
+        unsafe { ffi::av_frame_free(&mut self.0) };
+    }
+}
+
+/// `has_codec_parameters` for the replayed codecs, with a decoder found (`found_decoder >= 0`).
+///
+/// # Safety
+///
+/// `c` is a live codec context.
+unsafe fn has_codec_parameters(c: *const ffi::AVCodecContext) -> bool {
+    use ffi::AVCodecID as C;
+    use ffi::AVMediaType as M;
+    // SAFETY: per the contract. Codec id and type come from the stream parameters the demuxer
+    // set; formats are read as numbers.
+    unsafe {
+        let (id, kind) = ((*c).codec_id, (*c).codec_type);
+        if id == C::AV_CODEC_ID_NONE && kind != M::AVMEDIA_TYPE_DATA {
+            return false;
+        }
+        match kind {
+            M::AVMEDIA_TYPE_AUDIO => {
+                let determinable_frame_size = matches!(
+                    id,
+                    C::AV_CODEC_ID_MP1
+                        | C::AV_CODEC_ID_MP2
+                        | C::AV_CODEC_ID_MP3
+                        | C::AV_CODEC_ID_CODEC2
+                );
+                // DTS also needs a decoded frame; it isn't replayed.
+                !((*c).frame_size == 0 && determinable_frame_size)
+                    && read_enum(ptr::addr_of!((*c).sample_fmt))
+                        != ffi::AVSampleFormat::AV_SAMPLE_FMT_NONE as i32
+                    && (*c).sample_rate != 0
+                    && (*c).ch_layout.nb_channels != 0
+                    && id != C::AV_CODEC_ID_DTS
+            }
+            M::AVMEDIA_TYPE_VIDEO => {
+                (*c).width != 0
+                    && read_enum(ptr::addr_of!((*c).pix_fmt))
+                        != ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
+            }
+            _ => true,
+        }
+    }
+}
+
+/// `find_probe_decoder`: FFmpeg's own H.264 decoder, else the registered decoder for the
+/// codec, avoiding one that asks not to be used for probing.
+fn find_probe_decoder(id: ffi::AVCodecID) -> *const ffi::AVCodec {
+    let avoid = (ffi::AV_CODEC_CAP_AVOID_PROBING | ffi::AV_CODEC_CAP_EXPERIMENTAL) as c_int;
+    // SAFETY: lookups in libavcodec's static codec list.
+    unsafe {
+        if id == ffi::AVCodecID::AV_CODEC_ID_H264 {
+            return ffi::avcodec_find_decoder_by_name(c"h264".as_ptr());
+        }
+        let codec = ffi::avcodec_find_decoder(id);
+        if codec.is_null() || (*codec).capabilities & ffi::AV_CODEC_CAP_AVOID_PROBING as c_int == 0
+        {
+            return codec;
+        }
+        let mut iter = ptr::null_mut();
+        loop {
+            let probe = ffi::av_codec_iterate(&mut iter);
+            if probe.is_null() {
+                return codec;
+            }
+            if (*probe).id == id
+                && ffi::av_codec_is_decoder(probe) != 0
+                && (*probe).capabilities & avoid == 0
+            {
+                return probe;
+            }
+        }
+    }
+}
+
+/// Opens the decoder the way `avformat_find_stream_info` does: one thread, no `lowres`.
+///
+/// # Safety
+///
+/// `c` is a live, unopened codec context.
+unsafe fn open_like_probe(c: *mut ffi::AVCodecContext) -> Replayed<()> {
+    // SAFETY: per the contract; the options dictionary is freed before returning.
+    unsafe {
+        let codec = find_probe_decoder((*c).codec_id);
+        if codec.is_null() {
+            return Err("no decoder");
+        }
+        let mut options = ptr::null_mut();
+        ffi::av_dict_set(&mut options, c"threads".as_ptr(), c"1".as_ptr(), 0);
+        ffi::av_dict_set(&mut options, c"lowres".as_ptr(), c"0".as_ptr(), 0);
+        let r = ffi::avcodec_open2(c, codec, &mut options);
+        ffi::av_dict_free(&mut options);
+        if r < 0 {
+            return Err("decoder failed to open");
+        }
+        Ok(())
+    }
+}
+
+/// Replays `avformat_find_stream_info`'s codec contexts: opened when the stream's parameters
+/// are incomplete or when its first packet is read, and given the first packet when its
+/// `try_decode_frame` would decode it. Returns one context per stream, ready to copy back.
+///
+/// # Safety
+///
+/// `ic` is an open input format context, `tracks` its streams and `reached` from
+/// [`first_packets_read`].
+unsafe fn replay_decoders(
+    ic: *mut ffi::AVFormatContext,
+    tracks: &[Track],
+    reached: &[bool],
+) -> Replayed<Vec<CodecContext>> {
+    // SAFETY: per the contract.
+    unsafe {
+        let probesize = (*ic).probesize;
+        let mut contexts = Vec::with_capacity(tracks.len());
+        let mut decode_first = vec![false; tracks.len()];
+        for (i, t) in tracks.iter().enumerate() {
+            let ctx = CodecContext(ffi::avcodec_alloc_context3(ptr::null()));
+            if ctx.0.is_null() {
+                return Err("out of memory");
+            }
+            if ffi::avcodec_parameters_to_context(ctx.0, (*t.st).codecpar) < 0 {
+                return Err("codec parameters not copied");
+            }
+            // `avpriv_set_pts_info` sets this on the stream's internal context.
+            (*ctx.0).pkt_timebase = (*t.st).time_base;
+            if t.media {
+                let opened_at_start = !has_codec_parameters(ctx.0);
+                if opened_at_start {
+                    open_like_probe(ctx.0)?;
+                }
+                // Whether the decision hangs on the first packet being read: it opens the
+                // decoder or gets decoded.
+                let reach_matters = if opened_at_start {
+                    let decode = would_decode_first(ctx.0);
+                    decode_first[i] = reached[i] && decode;
+                    decode
+                } else {
+                    if reached[i] {
+                        open_like_probe(ctx.0)?;
+                        decode_first[i] = would_decode_first(ctx.0);
+                    }
+                    true
+                };
+                if reach_matters
+                    && first_packet_within_probe_by_position(tracks, i, probesize)? != reached[i]
+                {
+                    return Err("probe read order uncertain");
+                }
+                if !reached[i] && !has_codec_parameters(ctx.0) {
+                    return Err("stream left incomplete by the probe");
+                }
+            }
+            contexts.push(ctx);
+        }
+
+        if decode_first.contains(&true) {
+            decode_first_packets(ic, tracks, &contexts, &decode_first)?;
+        }
+        for (ctx, &decoded) in contexts.iter().zip(&decode_first) {
+            if decoded && !has_codec_parameters(ctx.0) {
+                return Err("stream needs more than one packet");
+            }
+        }
+        Ok(contexts)
+    }
+}
+
+/// Whether `try_decode_frame` decodes a stream's first packet: when the parameters are still
+/// incomplete, for H.264 (it decodes until it has guessed the reorder delay) and for decoders
+/// that configure their channels from the data.
+///
+/// # Safety
+///
+/// `c` is a live, open codec context.
+unsafe fn would_decode_first(c: *const ffi::AVCodecContext) -> bool {
+    // SAFETY: per the contract; an open context has its codec.
+    unsafe {
+        let channel_conf =
+            (*(*c).codec).capabilities & ffi::AV_CODEC_CAP_CHANNEL_CONF as c_int != 0;
+        !has_codec_parameters(c)
+            || (*c).codec_id == ffi::AVCodecID::AV_CODEC_ID_H264
+            || channel_conf
+    }
+}
+
+/// Reads and decodes the first packet of each stream in `which`, skipping every other packet
+/// without reading it (the demuxer seeks past discarded streams' samples).
+///
+/// # Safety
+///
+/// As for [`replay_decoders`]; `contexts` are open where `which` is set.
+unsafe fn decode_first_packets(
+    ic: *mut ffi::AVFormatContext,
+    tracks: &[Track],
+    contexts: &[CodecContext],
+    which: &[bool],
+) -> Replayed<()> {
+    // SAFETY: per the contract.
+    unsafe {
+        let mut skip_frame = vec![false; tracks.len()];
+        for (i, t) in tracks.iter().enumerate() {
+            (*t.st).discard = if which[i] {
+                let name = CStr::from_ptr((*(*contexts[i].0).codec).name);
+                let Some(&(_, skip)) = PACKET_DECODERS.iter().find(|(n, _)| *n == name) else {
+                    return Err("decoder not replayed");
+                };
+                skip_frame[i] = skip;
+                ffi::AVDiscard::AVDISCARD_DEFAULT
+            } else {
+                ffi::AVDiscard::AVDISCARD_ALL
+            };
+        }
+
+        let packet = Packet(ffi::av_packet_alloc());
+        let frame = Frame(ffi::av_frame_alloc());
+        if packet.0.is_null() || frame.0.is_null() {
+            return Err("out of memory");
+        }
+        let mut pending = which.to_vec();
+        // Only the wanted streams' packets come out; the bound guards against surprises.
+        for _ in 0..4 * tracks.len() + 16 {
+            if !pending.contains(&true) {
+                return Ok(());
+            }
+            if ffi::av_read_frame(ic, packet.0) < 0 {
+                return Err("first packet not read");
+            }
+            let s = usize::try_from((*packet.0).stream_index).unwrap_or(usize::MAX);
+            if s < pending.len() && pending[s] {
+                let (first, _, _) = index_entry(tracks[s].st, 0)?;
+                if (*packet.0).pos != first {
+                    ffi::av_packet_unref(packet.0);
+                    return Err("first packet not where the index says");
+                }
+                decode_once(contexts[s].0, packet.0, frame.0, skip_frame[s]);
+                pending[s] = false;
+                (*tracks[s].st).discard = ffi::AVDiscard::AVDISCARD_ALL;
+            }
+            ffi::av_packet_unref(packet.0);
+        }
+        Err("first packets not found")
+    }
+}
+
+/// One pass of `try_decode_frame`'s loop: send the packet, take one frame if there is one.
+///
+/// # Safety
+///
+/// `c` is an open decoder, `packet` and `frame` live.
+unsafe fn decode_once(
+    c: *mut ffi::AVCodecContext,
+    packet: *const ffi::AVPacket,
+    frame: *mut ffi::AVFrame,
+    skip_frame: bool,
+) {
+    // SAFETY: per the contract.
+    unsafe {
+        let saved = (*c).skip_frame;
+        if skip_frame {
+            (*c).skip_frame = ffi::AVDiscard::AVDISCARD_ALL;
+        }
+        let r = ffi::avcodec_send_packet(c, packet);
+        if r >= 0 || r == AVERROR_EAGAIN || r == ffi::AVERROR_EOF {
+            ffi::avcodec_receive_frame(c, frame);
+            ffi::av_frame_unref(frame);
+        }
+        (*c).skip_frame = saved;
+    }
+}
+
+/// `parameters_from_context`: the codec context's parameters, except that color tags and the
+/// chroma location the container states, and its channel layout when the context has none,
+/// are kept.
+///
+/// # Safety
+///
+/// `par` and `c` are live.
+unsafe fn parameters_from_context(
+    par: *mut ffi::AVCodecParameters,
+    c: *const ffi::AVCodecContext,
+) -> Replayed<()> {
+    // SAFETY: per the contract; the saved layout is uninitialized before returning.
+    unsafe {
+        let kept = [
+            (
+                read_enum(ptr::addr_of!((*par).color_range)),
+                ffi::AVColorRange::AVCOL_RANGE_UNSPECIFIED as i32,
+            ),
+            (
+                read_enum(ptr::addr_of!((*par).color_primaries)),
+                ffi::AVColorPrimaries::AVCOL_PRI_UNSPECIFIED as i32,
+            ),
+            (
+                read_enum(ptr::addr_of!((*par).color_trc)),
+                ffi::AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED as i32,
+            ),
+            (
+                read_enum(ptr::addr_of!((*par).color_space)),
+                ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED as i32,
+            ),
+            (
+                read_enum(ptr::addr_of!((*par).chroma_location)),
+                ffi::AVChromaLocation::AVCHROMA_LOC_UNSPECIFIED as i32,
+            ),
+        ];
+        let mut layout: ffi::AVChannelLayout = std::mem::zeroed();
+        if ffi::av_channel_layout_copy(&mut layout, &(*par).ch_layout) < 0 {
+            return Err("channel layout not copied");
+        }
+        let mut result = Ok(());
+        if ffi::avcodec_parameters_from_context(par, c) < 0 {
+            result = Err("codec parameters not copied back");
+        } else {
+            let fields: [*mut i32; 5] = [
+                ptr::addr_of_mut!((*par).color_range).cast(),
+                ptr::addr_of_mut!((*par).color_primaries).cast(),
+                ptr::addr_of_mut!((*par).color_trc).cast(),
+                ptr::addr_of_mut!((*par).color_space).cast(),
+                ptr::addr_of_mut!((*par).chroma_location).cast(),
+            ];
+            for (field, (value, unspecified)) in fields.into_iter().zip(kept) {
+                if value != unspecified {
+                    write_enum(field, value);
+                }
+            }
+            if layout.nb_channels > 0
+                && (*par).ch_layout.nb_channels == 0
+                && ffi::av_channel_layout_copy(&mut (*par).ch_layout, &layout) < 0
+            {
+                result = Err("channel layout not restored");
+            }
+        }
+        ffi::av_channel_layout_uninit(&mut layout);
+        result
+    }
+}
+
+/// `update_stream_timings` without programs (checked absent): the container's start and
+/// duration from its streams', text and data streams counting only within a second of the
+/// others or when there are no others.
+///
+/// # Safety
+///
+/// `ic` is an open input format context whose streams have nonzero time bases.
+unsafe fn update_stream_timings(ic: *mut ffi::AVFormatContext) {
+    const SECOND: u64 = ffi::AV_TIME_BASE as u64;
+    let q = ffi::AVRational {
+        num: 1,
+        den: ffi::AV_TIME_BASE,
+    };
+    // `av_rescale_q_rnd` with `AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX`.
+    let rescale_pass_minmax = |a: i64, tb: ffi::AVRational| {
+        if a == i64::MIN || a == i64::MAX {
+            a
+        } else {
+            // SAFETY: plain arithmetic.
+            unsafe { ffi::av_rescale_q(a, tb, q) }
+        }
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        let (mut start, mut start_text) = (i64::MAX, i64::MAX);
+        let (mut end, mut end_text) = (i64::MIN, i64::MIN);
+        let (mut duration, mut duration_text) = (i64::MIN, i64::MIN);
+        for i in 0..(*ic).nb_streams as usize {
+            let st = *(*ic).streams.add(i);
+            let tb = (*st).time_base;
+            let text = matches!(
+                (*(*st).codecpar).codec_type,
+                ffi::AVMediaType::AVMEDIA_TYPE_SUBTITLE | ffi::AVMediaType::AVMEDIA_TYPE_DATA
+            );
+            if (*st).start_time != NOPTS && tb.den != 0 {
+                let start1 = ffi::av_rescale_q((*st).start_time, tb, q);
+                if text {
+                    start_text = start_text.min(start1);
+                } else {
+                    start = start.min(start1);
+                }
+                let end1 = rescale_pass_minmax((*st).duration, tb);
+                let fits = if end1 > 0 {
+                    start1 <= i64::MAX - end1
+                } else {
+                    start1 >= i64::MIN - end1
+                };
+                if end1 != NOPTS && fits {
+                    let end1 = end1 + start1;
+                    if text {
+                        end_text = end_text.max(end1);
+                    } else {
+                        end = end.max(end1);
+                    }
+                }
+            }
+            if (*st).duration != NOPTS {
+                let duration1 = ffi::av_rescale_q((*st).duration, tb, q);
+                if text {
+                    duration_text = duration_text.max(duration1);
+                } else {
+                    duration = duration.max(duration1);
+                }
+            }
+        }
+        // The unsigned differences are C's `x - (uint64_t)y`.
+        if start == i64::MAX
+            || (start > start_text && (start as u64).wrapping_sub(start_text as u64) < SECOND)
+        {
+            start = start_text;
+        }
+        if end == i64::MIN
+            || (end < end_text && (end_text as u64).wrapping_sub(end as u64) < SECOND)
+        {
+            end = end_text;
+        }
+        if duration == i64::MIN
+            || (duration < duration_text
+                && (duration_text as u64).wrapping_sub(duration as u64) < SECOND)
+        {
+            duration = duration_text;
+        }
+        if start != i64::MAX {
+            (*ic).start_time = start;
+            if end != i64::MIN
+                && end >= start
+                && (end as u64).wrapping_sub(start as u64) <= i64::MAX as u64
+            {
+                duration = duration.max(end.wrapping_sub(start));
+            }
+        }
+        if duration != i64::MIN && duration > 0 && (*ic).duration == NOPTS {
+            (*ic).duration = duration;
+        }
+    }
+}
+
+/// A metadata dictionary's entries. Metadata comes from the file and nothing makes it UTF-8,
+/// so keys and values are read as C strings and converted lossily.
+///
+/// # Safety
+///
+/// `d` is null or a live dictionary.
+unsafe fn tags(d: *const ffi::AVDictionary) -> BTreeMap<String, String> {
+    let mut tags = BTreeMap::new();
+    let mut entry = ptr::null();
+    loop {
+        // SAFETY: iterating a live dictionary (null is an empty one) from its previous entry.
+        entry = unsafe { ffi::av_dict_iterate(d, entry) };
+        if entry.is_null() {
+            return tags;
+        }
+        // SAFETY: a live entry; its strings are NUL-terminated or null.
+        let (key, value) = unsafe { ((*entry).key, (*entry).value) };
+        if let Some(key) = cstr(key) {
+            tags.insert(key, cstr(value).unwrap_or_default());
+        }
+    }
 }
 
 /// Clockwise display rotation in degrees (0, 90, 180, 270) from the display matrix side data.
-fn rotation(par: &ffi::AVCodecParameters) -> u16 {
+///
+/// # Safety
+///
+/// `par` points to live codec parameters.
+unsafe fn rotation(par: *const ffi::AVCodecParameters) -> u16 {
     // SAFETY: `coded_side_data` has `nb_coded_side_data` entries, owned by the parameters.
     let sd = unsafe {
         ffi::av_packet_side_data_get(
-            par.coded_side_data,
-            par.nb_coded_side_data,
+            (*par).coded_side_data,
+            (*par).nb_coded_side_data,
             ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
         )
     };
     if sd.is_null() {
         return 0;
     }
-    // SAFETY: display matrix side data holds nine i32 values.
+    // SAFETY: a live side data entry.
     let sd = unsafe { &*sd };
     if sd.size < 9 * 4 || sd.data.is_null() {
         return 0;
     }
     // `av_display_rotation_get` is counterclockwise; negate for the clockwise display turn.
+    // SAFETY: display matrix side data holds nine i32 values (size checked).
     let ccw = unsafe { ffi::av_display_rotation_get(sd.data as *const i32) };
     if ccw.is_nan() {
         return 0;
@@ -46,8 +961,11 @@ fn rotation(par: &ffi::AVCodecParameters) -> u16 {
     (((cw % 360) + 360) % 360) as u16 / 90 * 90
 }
 
-pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaError> {
-    let input = open_input(path)?;
+fn describe(
+    input: &ffmpeg_next::format::context::Input,
+    path: &Path,
+    probed_by: String,
+) -> SourceDescription {
     let container = input.format().name().to_string();
     // SAFETY: the format context is valid while `input` lives.
     let raw_duration = unsafe { (*input.as_ptr()).duration };
@@ -59,59 +977,66 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
             continue;
         };
         let params = stream.parameters();
+        // Read through the pointer, field by field: the color fields may hold numbers that
+        // are no variant of their enums.
         // SAFETY: parameters stay valid while `input` lives.
-        let par = unsafe { &*params.as_ptr() };
-        let codec = cstr(unsafe { ffi::avcodec_get_name(par.codec_id) }).unwrap_or_default();
-        let profile = (par.profile != ffi::AV_PROFILE_UNKNOWN)
-            .then(|| cstr(unsafe { ffi::avcodec_profile_name(par.codec_id, par.profile) }))
-            .flatten();
-        let codec_tag = (par.codec_tag != 0).then(|| {
-            let b = par.codec_tag.to_le_bytes();
+        let par = unsafe { params.as_ptr() };
+        // SAFETY: fields of live parameters; FFmpeg's name lookups accept any codec and
+        // profile and return static strings or null.
+        let (codec, profile, codec_tag) = unsafe {
+            let id = (*par).codec_id;
+            let profile = (*par).profile;
+            (
+                cstr(ffi::avcodec_get_name(id)).unwrap_or_default(),
+                (profile != ffi::AV_PROFILE_UNKNOWN)
+                    .then(|| cstr(ffi::avcodec_profile_name(id, profile)))
+                    .flatten(),
+                (*par).codec_tag,
+            )
+        };
+        let codec_tag = (codec_tag != 0).then(|| {
+            let b = codec_tag.to_le_bytes();
             b.iter()
                 .map(|&c| if c.is_ascii_graphic() { c as char } else { '?' })
                 .collect::<String>()
         });
 
         let kind = match params.medium() {
-            Medium::Video => {
-                let pix = convert::pix_fmt(par.format);
-                let sar = convert::rational(par.sample_aspect_ratio)
+            // SAFETY: fields of live parameters; the enum fields are read as numbers.
+            Medium::Video => unsafe {
+                let pix = convert::pix_fmt((*par).format);
+                let sar = convert::rational((*par).sample_aspect_ratio)
                     .filter(|r| r.is_positive())
                     .map(|r| (r.num() as u32, r.den() as u32));
                 StreamKind::Video(VideoStreamInfo {
-                    width: par.width.max(0) as u32,
-                    height: par.height.max(0) as u32,
+                    width: (*par).width.max(0) as u32,
+                    height: (*par).height.max(0) as u32,
                     rotation: rotation(par),
                     nominal_rate: convert::frame_rate(stream.rate().into()),
                     average_rate: convert::frame_rate(stream.avg_frame_rate().into()),
                     pixel: convert::pixel_layout(pix),
-                    color: convert::color_tags(
-                        par.color_space,
-                        par.color_primaries,
-                        par.color_trc,
-                        par.color_range,
-                    ),
+                    color: convert::codecpar_color_tags(par),
                     sample_aspect_ratio: sar,
                 })
-            }
-            Medium::Audio => {
-                let fmt = convert::sample_fmt(par.format);
+            },
+            // SAFETY: fields of live parameters; the layout description is written into a
+            // buffer of the given size, NUL-terminated, and the sample format name lookup
+            // accepts any variant.
+            Medium::Audio => unsafe {
+                let fmt = convert::sample_fmt((*par).format);
                 let mut layout_buf = [0 as std::os::raw::c_char; 64];
-                let n = unsafe {
-                    ffi::av_channel_layout_describe(
-                        &par.ch_layout,
-                        layout_buf.as_mut_ptr(),
-                        layout_buf.len(),
-                    )
-                };
+                let n = ffi::av_channel_layout_describe(
+                    ptr::addr_of!((*par).ch_layout),
+                    layout_buf.as_mut_ptr(),
+                    layout_buf.len(),
+                );
                 StreamKind::Audio(AudioStreamInfo {
-                    sample_rate: par.sample_rate.max(0) as u32,
-                    channels: par.ch_layout.nb_channels.max(0) as u16,
+                    sample_rate: (*par).sample_rate.max(0) as u32,
+                    channels: (*par).ch_layout.nb_channels.max(0) as u16,
                     channel_layout: (n > 0).then(|| cstr(layout_buf.as_ptr())).flatten(),
-                    sample_format: cstr(unsafe { ffi::av_get_sample_fmt_name(fmt) })
-                        .unwrap_or_default(),
+                    sample_format: cstr(ffi::av_get_sample_fmt_name(fmt)).unwrap_or_default(),
                 })
-            }
+            },
             Medium::Data | Medium::Attachment | Medium::Subtitle => StreamKind::Data,
             _ => StreamKind::Unknown,
         };
@@ -127,16 +1052,22 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
             profile,
             codec_tag,
             kind,
-            tags: dict(stream.metadata()),
+            // SAFETY: the stream's metadata, live while `input` lives.
+            tags: unsafe { tags((*stream.as_ptr()).metadata) },
         });
     }
 
-    Ok(SourceDescription {
+    SourceDescription {
         path: path.to_path_buf(),
         container,
         duration,
         streams,
-        tags: dict(input.metadata()),
+        // SAFETY: the container's metadata, live while `input` lives.
+        tags: unsafe { tags((*input.as_ptr()).metadata) },
         probed_by,
-    })
+    }
 }
+
+#[cfg(test)]
+#[path = "probe_tests.rs"]
+mod tests;

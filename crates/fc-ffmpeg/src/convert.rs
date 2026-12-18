@@ -262,8 +262,6 @@ pub fn pixel_layout(format: ffi::AVPixelFormat) -> PixelLayout {
 /// # Safety
 ///
 /// `par` points to live codec parameters.
-// Unused until the probe reads its tags through it (the probe is being reworked).
-#[allow(dead_code)]
 pub unsafe fn codecpar_color_tags(par: *const ffi::AVCodecParameters) -> ColorTags {
     // SAFETY: the fields are 4-byte integers in C (checked above) inside live parameters.
     unsafe {
@@ -274,20 +272,6 @@ pub unsafe fn codecpar_color_tags(par: *const ffi::AVCodecParameters) -> ColorTa
             ptr::addr_of!((*par).color_range).cast::<i32>().read(),
         )
     }
-}
-
-pub fn color_tags(
-    space: ffi::AVColorSpace,
-    primaries: ffi::AVColorPrimaries,
-    transfer: ffi::AVColorTransferCharacteristic,
-    range: ffi::AVColorRange,
-) -> ColorTags {
-    color_tags_raw(
-        space as i32,
-        primaries as i32,
-        transfer as i32,
-        range as i32,
-    )
 }
 
 /// Color tags from their numbers, without trusting them: numbers that are no variant of
@@ -436,16 +420,17 @@ mod tests {
             TransferCharacteristic::Other("bt470m".into())
         );
         assert_eq!(other.range, ColorRange::Full);
-        // The enum-typed entry point agrees.
-        assert_eq!(
-            color_tags(
-                ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL,
-                ffi::AVColorPrimaries::AVCOL_PRI_BT2020,
-                ffi::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67,
-                ffi::AVColorRange::AVCOL_RANGE_MPEG,
-            ),
-            color_tags_raw(9, 9, 18, 1)
+        // The enums' own numbers map to the tags they name.
+        let hlg = color_tags_raw(
+            ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL as i32,
+            ffi::AVColorPrimaries::AVCOL_PRI_BT2020 as i32,
+            ffi::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 as i32,
+            ffi::AVColorRange::AVCOL_RANGE_MPEG as i32,
         );
+        assert_eq!(hlg.matrix, MatrixCoefficients::Bt2020Ncl);
+        assert_eq!(hlg.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(hlg.transfer, TransferCharacteristic::Hlg);
+        assert_eq!(hlg.range, ColorRange::Limited);
     }
 
     #[test]
