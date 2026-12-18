@@ -69,6 +69,11 @@ use crate::theme::Theme;
 use crate::viewer::{StubSurface, VideoSurface};
 use crate::workspace::{Workspace, WorkspaceInit};
 
+/// How long the watcher for the end of the Windows session leaves the app's quit handlers to
+/// write unsaved changes and end the session themselves, before it ends the session for them.
+/// Windows allows an app a few seconds in all.
+const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The media providers Framecut registers. The engine and catalog see only the registry.
 fn media_providers() -> ProviderRegistry {
     let mut r = ProviderRegistry::new();
@@ -88,9 +93,25 @@ fn main() {
             "decoders",
             &format!("FFmpeg ({})", fc_ffmpeg::library_versions()),
         );
-        // The user signing out or shutting down ends the session cleanly too.
+        // The user signing out or shutting down ends the session cleanly too. The app's quit
+        // handlers do that (GPUI runs them when Windows ends the session): the workspace
+        // writes unsaved changes to their recovery copy, then the session ends. This watcher
+        // is for when they can't run in time. It waits a moment first, so that it never
+        // closes the log, or calls the session clean, ahead of that write.
         let ending = d.clone();
-        if let Err(e) = platform::on_session_end(Box::new(move || ending.end_session())) {
+        let ended = move || {
+            let later = ending.clone();
+            let waiting = std::thread::Builder::new()
+                .name("framecut-session-ended".into())
+                .spawn(move || {
+                    std::thread::sleep(SESSION_END_GRACE);
+                    later.end_session();
+                });
+            if waiting.is_err() {
+                ending.end_session();
+            }
+        };
+        if let Err(e) = platform::on_session_end(Box::new(ended)) {
             log::warn!("the end of the Windows session won't be noticed ({e})");
         }
     }
@@ -131,15 +152,7 @@ fn main() {
             // The identity the installer's shortcuts carry (Windows AppUserModelID): the taskbar
             // groups the window with them and pins the app, not the launcher.
             cx.set_app_identity("Framecut.Framecut", "Framecut");
-            // Quitting (the window closed, Quit, or Windows ending the session through GPUI)
-            // ends the session cleanly.
-            if let Some(d) = app_diag.clone() {
-                cx.on_app_quit(move |_| {
-                    d.end_session();
-                    async {}
-                })
-                .detach();
-            }
+            let quit_diag = app_diag.clone();
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::value_field::key_bindings());
@@ -184,9 +197,24 @@ fn main() {
                 };
                 cx.new(|cx| Workspace::new(window, cx, init))
             });
-            cx.spawn(async move |cx| match opening.await {
-                Ok(window) => cx.update(|cx| ui_bench::start(window, cx)),
-                Err(e) => log::error!("cannot open the main window: {e:#}"),
+            cx.spawn(async move |cx| {
+                match opening.await {
+                    Ok(window) => cx.update(|cx| ui_bench::start(window, cx)),
+                    Err(e) => log::error!("cannot open the main window: {e:#}"),
+                }
+                // Quitting (the window closed, Quit, or Windows ending the session through
+                // GPUI) ends the session cleanly. Registered once the workspace exists, so it
+                // runs after the workspace's own quit handler, which writes unsaved changes
+                // to their recovery copy and logs how that went: the log closes here.
+                if let Some(d) = quit_diag {
+                    cx.update(|cx| {
+                        cx.on_app_quit(move |_| {
+                            d.end_session();
+                            async {}
+                        })
+                        .detach();
+                    });
+                }
             })
             .detach();
             cx.activate(true);

@@ -38,8 +38,8 @@ use crate::names;
 use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
 use crate::power::PowerWatch;
-use crate::project_commands::SaveQueue;
-use crate::project_file::ProjectFile;
+use crate::project_commands::{SaveQueue, Then};
+use crate::project_file::{ProjectFile, RecoveryWriter};
 use crate::recovery::RecoveryBar;
 use crate::resolver::CatalogResolver;
 use crate::selection::TimelineSelection;
@@ -267,12 +267,23 @@ pub struct Workspace {
     pub alerts: crate::alerts::Alerts,
     /// Autosaved copies offered back at startup or when a project opens.
     pub recovery: RecoveryBar,
+    /// The autosave timer, while there are changes no copy holds and none is being written.
     pub(crate) autosave_task: Option<Task<()>>,
+    /// An autosave is writing a recovery copy on a background thread, of the project with
+    /// this [`ProjectFile::id`]. It reports back when the write ends, whatever happened to
+    /// the project meanwhile.
+    pub(crate) autosave_writing: Option<u64>,
+    /// This session's writes of recovery copies, one at a time: autosave's and the one
+    /// made when Framecut quits without the user deciding about unsaved changes.
+    pub(crate) recovery_writer: RecoveryWriter,
     pub(crate) save_task: Option<Task<()>>,
     /// Reading a project file to open it.
     pub(crate) open_task: Option<Task<()>>,
     /// Saves asked for while another was writing; each runs when the one before finishes.
     pub(crate) save_queue: SaveQueue,
+    /// What waits for the save being written: closing the window, quitting or opening
+    /// another project (see `confirm_discard`).
+    pub(crate) after_saves: Option<Then>,
     pub(crate) window_title: String,
     pub(crate) settings_path: Option<PathBuf>,
     pub(crate) timeline_transport: Rc<dyn Transport>,
@@ -286,6 +297,7 @@ pub struct Workspace {
     _appearance: Subscription,
     _visibility: Subscription,
     _value_blur: Subscription,
+    _quit: Subscription,
     /// This session's diagnostics: logs, crash markers and reports (`None` without a log
     /// folder).
     pub diag: Option<fc_diag::Diagnostics>,
@@ -452,6 +464,14 @@ impl Workspace {
         });
         let panels = Panels::new(cx);
 
+        // Quitting without the user having decided about unsaved changes (the operating
+        // system ends the session) writes them to the recovery copy first, on this thread:
+        // GPUI calls this before it closes the window, and nothing may run after it.
+        let quit = cx.on_app_quit(|this, _| {
+            this.write_recovery_at_quit();
+            async {}
+        });
+
         // Closing the window with unsaved changes asks first.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -538,9 +558,12 @@ impl Workspace {
             alerts: Default::default(),
             recovery: RecoveryBar::default(),
             autosave_task: None,
+            autosave_writing: None,
+            recovery_writer: RecoveryWriter::default(),
             save_task: None,
             open_task: None,
             save_queue: SaveQueue::new(),
+            after_saves: None,
             window_title: String::new(),
             settings_path: init.settings_path,
             timeline_transport,
@@ -553,6 +576,7 @@ impl Workspace {
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
+            _quit: quit,
             diag: init.diag,
             report: None,
             report_focus,

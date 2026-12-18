@@ -242,16 +242,23 @@ impl Library {
                 files.push(p.clone());
             }
         }
-        if !files.is_empty() {
-            let source = match files.as_slice() {
-                [one] => display_name(one),
-                many => format!("{} files", many.len()),
-            };
-            let job = self
-                .importer
-                .import_files(files, &self.power, ImportOptions::default());
-            self.forward_job(source, job);
+        self.import_files(files);
+    }
+
+    /// Imports `files` in the background as one job. The caller knows they are files (a
+    /// project being opened looked off the UI thread): none is looked at again here.
+    pub fn import_files(&self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
         }
+        let source = match files.as_slice() {
+            [one] => display_name(one),
+            many => format!("{} files", many.len()),
+        };
+        let job = self
+            .importer
+            .import_files(files, &self.power, ImportOptions::default());
+        self.forward_job(source, job);
     }
 
     /// Whether an import of this project is still running (its proxies are being checked).
