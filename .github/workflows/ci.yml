@@ -1,19 +1,31 @@
-# Continuous integration for Framecut. Private repo, so minutes are billed: Linux 1x,
-# Windows 2x, macOS 10x. Linux does the portability work on every change, Windows builds
-# and tests the whole workspace, macOS only checks the portable crates natively on `main`.
+# Continuous integration for Framecut. Private repo, so minutes are billed (Linux 1x,
+# Windows 2x). Only Linux and Windows runners, one job each: Linux tests and lints every
+# portable crate and cross-checks them for macOS (`cargo check-portable`, no linking);
+# Windows tests and lints the whole workspace. No macOS runners (owner's decision: 10x
+# minutes, and the Linux cross-check keeps the crates portable). Agents' remote checks are
+# check.yml, which shares this file's setup and restores its caches (keep them in step).
 #
-# Caches are written only by runs on `main`; pull requests restore them.
+# Caches (Rust, FFmpeg, apt packages) are written only by runs on `main`; pull requests and
+# check branches restore them.
 
 name: CI
 
 on:
   push:
     branches: [main]
-    paths-ignore: &docs-only
+    paths-ignore: &not-built
       - '**/*.md'
+      - 'docs/**'
       - 'previews/**'
+      # Coordination scripts and the remote-check workflow don't affect the build.
+      - 'scripts/commit.sh'
+      - 'scripts/heavy.sh'
+      - 'scripts/remote.sh'
+      - 'scripts/screen.sh'
+      - '.github/check-crates.sh'
+      - '.github/workflows/check.yml'
   pull_request:
-    paths-ignore: *docs-only
+    paths-ignore: *not-built
   workflow_dispatch:
 
 # A new push to a pull request cancels its running checks. On `main` a running check
@@ -36,39 +48,62 @@ jobs:
   linux:
     name: Linux (portable crates)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
       # The Linux twin of the pinned Windows build in scripts/fetch-ffmpeg.ps1 (same
-      # autobuild, FFmpeg 9.1, LGPL, shared). Update both together; see third_party/README.md.
+      # autobuild, FFmpeg 9.1, LGPL, shared). Update both together (and check.yml); see
+      # third_party/README.md.
       FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44/ffmpeg-n9.1-54-gc04ebf51dc-linux64-lgpl-shared-9.1.tar.xz
       FFMPEG_SHA256: 6d5cb02fdf3943d23e0bb16027b94ba0a278786a155fff46f7e9c7a6c97a5228
       # .cargo/config.toml points FFMPEG_DIR at third_party/ffmpeg; tests load its .so files.
       LD_LIBRARY_PATH: ${{ github.workspace }}/third_party/ffmpeg/lib
+      # ALSA headers for cpal. FFmpeg-Builds' Linux libraries load libva lazily and abort
+      # the process when it is missing, so its runtime too (no GPU is needed).
+      APT_PACKAGES: libasound2-dev pkg-config libva2 libva-drm2 libva-x11-2
       # Every crate that must build off Windows (the `check-portable` set plus fc-ffmpeg and
       # fc-export), with tests and examples. fc-gpu-d3d11 is library-only here (its example
       # is Windows-only); the macOS cross-check below covers it.
       CRATES: >-
         -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform
         -p fc-render -p fc-catalog -p fc-audio -p fc-playback -p fc-ffmpeg -p fc-export
+        -p fc-waveform -p fc-titles
       # Every portable crate is held to -D warnings.
       LINT_STRICT: >-
         -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform
         -p fc-render -p fc-catalog -p fc-audio -p fc-export -p fc-ffmpeg -p fc-playback
+        -p fc-waveform -p fc-titles
     steps:
       - uses: actions/checkout@v7
 
-      # ALSA headers for cpal. FFmpeg-Builds' Linux libraries load libva lazily and abort
-      # the process when it is missing, so install its runtime too (no GPU is needed).
+      # The .deb files are cached per runner image: installing them skips `apt-get update`.
+      - name: Image
+        id: image
+        run: echo "id=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - name: Restore apt packages
+        id: apt
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/apt-debs
+          key: apt-${{ steps.image.outputs.id }}-${{ env.APT_PACKAGES }}
       - name: Install system libraries
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
-            libasound2-dev pkg-config libva2 libva-drm2 libva-x11-2
+        id: apt-install
+        run: bash .github/apt-install.sh ~/apt-debs "${{ steps.apt.outputs.cache-hit }}"
+      - name: Save apt packages
+        if: github.ref == 'refs/heads/main' && steps.apt-install.outputs.debs == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/apt-debs
+          key: apt-${{ steps.image.outputs.id }}-${{ env.APT_PACKAGES }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: aarch64-apple-darwin
+
+      # Prebuilt; .config/nextest.toml (profile `ci`) kills a test hung for 2 minutes.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
       - name: Cache FFmpeg
         id: ffmpeg
@@ -85,8 +120,14 @@ jobs:
           mkdir -p third_party/ffmpeg
           tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C third_party/ffmpeg --strip-components=1
 
+      # shared-key: check.yml restores this cache under the same name.
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
+          # Cache version: bump when a change alters every build without changing Cargo.lock
+          # (profile, linker or rustflags settings), or runs keep restoring the stale cache.
+          prefix-key: v1-rust
+          shared-key: linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
@@ -94,33 +135,22 @@ jobs:
         run: cargo check-portable --locked
 
       - name: Test
-        run: cargo test --locked --no-fail-fast $CRATES
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked --profile ci $CRATES
+
+      - name: Doc tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --doc $CRATES
 
       # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --no-deps --all-targets $LINT_STRICT -- -D warnings
 
-  macos:
-    name: macOS (portable crates)
-    # 10x minutes: only after a change lands on `main`, or when started by hand.
-    if: github.event_name != 'pull_request'
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Check
-        run: cargo check-portable --locked
-
   windows:
     name: Windows (workspace)
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -128,41 +158,59 @@ jobs:
         with:
           components: clippy
 
-      - name: Find libclang (for FFmpeg's bindgen)
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      # LLVM is on the image: libclang for FFmpeg's bindgen, and lld-link, which links much
+      # faster than link.exe (CI only: release packages keep link.exe). Set in the user's
+      # cargo config rather than CARGO_* variables so rust-cache's key stays the same.
+      - name: LLVM
         shell: pwsh
         run: |
           $llvm = 'C:\Program Files\LLVM\bin'
           if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
           "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          "[target.x86_64-pc-windows-msvc]`nlinker = '$llvm\lld-link.exe'" | Add-Content "$home_\config.toml"
 
       - name: Cache FFmpeg
+        id: ffmpeg
         uses: actions/cache@v6
         with:
           path: third_party/ffmpeg
           key: ffmpeg-win64-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
 
       - name: Fetch FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./scripts/fetch-ffmpeg.ps1
 
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
+          # Cache version: bump when a change alters every build without changing Cargo.lock
+          # (profile, linker or rustflags settings), or runs keep restoring the stale cache.
+          prefix-key: v1-rust
+          shared-key: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - name: Build
-        run: cargo build --locked --workspace
-
-      # Tests that need footage (media/) or a Direct3D 11 GPU skip themselves.
+      # No separate build step: nextest builds every test target, and clippy --all-targets
+      # checks the rest. Tests that need footage (media/) or a Direct3D 11 GPU skip themselves.
       - name: Test
-        run: cargo test --locked --no-fail-fast --workspace
+        run: cargo nextest run --locked --profile ci --workspace
+
+      - name: Doc tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --doc --workspace
 
       # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
         run: >-
-          cargo clippy --locked --no-deps --workspace --all-targets --exclude fc-gpu-d3d11
-          -- -D warnings
+          cargo clippy --locked --no-deps --workspace --all-targets
+          --exclude fc-gpu-d3d11 -- -D warnings
 
       # TODO: fc-gpu-d3d11 joins the strict step once its warnings are fixed (engine work).
       - name: Clippy (warnings allowed, TODO)
