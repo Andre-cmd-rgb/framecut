@@ -381,7 +381,8 @@ fn a_generator_on_a_new_track_is_one_undo_step() {
     assert_eq!(fx.spans(created.track.unwrap()), [(secs(0), t(1, 2))]);
     assert_eq!(video(&fx).last(), created.track.as_ref());
 
-    // Refused edits add no track.
+    // Refused edits add no track and must not consume its ID or change the saved file.
+    let before = fx.p.to_json().unwrap();
     let on_new = |generator, placement, duration| Edit::PlaceGeneratorOnNewTrack {
         index: None,
         placement,
@@ -389,6 +390,8 @@ fn a_generator_on_a_new_track_is_one_undo_step() {
         duration,
     };
     let overwrite = Placement::Overwrite(secs(0));
+    let valid = on_new(title.clone(), overwrite, secs(1));
+    let (preview, ids) = fx.p.preview(0, &valid).unwrap();
     fx.refuse(
         on_new(title.clone(), overwrite, secs(0)),
         EditError::EmptyClip,
@@ -405,4 +408,7 @@ fn a_generator_on_a_new_track_is_one_undo_step() {
         on_new(title, Placement::Overwrite(secs(-1)), secs(1)),
         EditError::NegativeTime(secs(-1)),
     );
+    assert_eq!(fx.p.to_json().unwrap(), before);
+    assert_eq!(fx.edit(valid), ids);
+    assert_eq!(*fx.seq(), preview);
 }

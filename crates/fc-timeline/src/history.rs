@@ -58,7 +58,11 @@ impl Project {
             .sequences
             .get(sequence)
             .ok_or(EditError::NoSuchSequence(sequence))?;
-        let (work, created) = edit::apply_checked(old, &mut self.ids, &self.media, &edit)?;
+        // An edit can allocate IDs before a later check fails (e.g. creating a track
+        // before placing its title). Publish the allocator only on success.
+        let mut ids = self.ids.clone();
+        let (work, created) = edit::apply_checked(old, &mut ids, &self.media, &edit)?;
+        self.ids = ids;
         if work == *old {
             return Ok(created);
         }
