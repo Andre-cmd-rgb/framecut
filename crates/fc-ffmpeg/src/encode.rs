@@ -7,13 +7,15 @@
 //! and fail on the first frame (Media Foundation's HEVC encoder does on some drivers).
 //! Results are cached per process, keyed by encoder and settings. Checks run one at a time
 //! (drivers can deadlock when two encoders initialize together) on a worker thread with a
-//! time limit, so a stuck driver costs its encoder, not the caller.
+//! time limit, so a stuck driver costs its encoder, not the caller; while a check is stuck,
+//! other hardware encoders are skipped rather than started beside it.
 
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::ptr;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use fc_media::{
@@ -591,20 +593,37 @@ fn verdicts() -> &'static Mutex<HashMap<ProbeKey, Result<(), String>>> {
 /// log their failures; those messages end up in the result instead of on stderr.
 fn verified(cand: &'static Candidate, video: &VideoEncoding) -> Result<(), String> {
     let settings = video.clone();
-    verified_with((cand.name, probe_key(video)), VERIFY_TIMEOUT, move || {
-        let (result, logged) = log::capture(|| verify(cand, &settings));
-        result.map_err(|e| with_reason(e, &logged))
-    })
+    verified_with(
+        (cand.name, probe_key(video)),
+        cand.hardware,
+        VERIFY_TIMEOUT,
+        move || {
+            let (result, logged) = log::capture(|| verify(cand, &settings));
+            result.map_err(|e| with_reason(e, &logged))
+        },
+    )
 }
 
+/// Checks that ran out of time and are still running: their threads are stuck, most likely
+/// in a driver, which may hold the driver's locks.
+static STUCK: AtomicUsize = AtomicUsize::new(0);
+
 /// The verdict for `key`: remembered, or from `check` run under the verdicts' lock within
-/// `timeout`.
+/// `timeout`. While an earlier check is stuck, a hardware encoder (`hardware`) is unavailable
+/// at once, whatever its verdict, and nothing is remembered: starting another encoder in a
+/// driver that hangs is what makes drivers deadlock (the export's writer opens the chosen
+/// encoder right after, without a time limit), and every unchecked candidate would wait out
+/// its time limit. Hardware encoders are back once the stuck check has returned.
 fn verified_with(
     key: ProbeKey,
+    hardware: bool,
     timeout: Duration,
     check: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     let mut verdicts = verdicts().lock().unwrap_or_else(|e| e.into_inner());
+    if hardware && STUCK.load(Ordering::SeqCst) > 0 {
+        return Err("skipped: an earlier test encode is still stuck in the driver".into());
+    }
     if let Some(known) = verdicts.get(&key) {
         return known.clone();
     }
@@ -614,15 +633,31 @@ fn verified_with(
 }
 
 /// Runs `check` on its own thread and waits at most `timeout` for it. A check still running
-/// then keeps its thread (nothing can stop a call stuck in a driver) and counts as failed.
+/// then keeps its thread (nothing can stop a call stuck in a driver), counts as failed and
+/// counts in [`STUCK`] until it returns.
 fn within(
     timeout: Duration,
     check: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    const RUNNING: u8 = 0;
+    const DONE: u8 = 1;
+    const ABANDONED: u8 = 2;
+    let state = Arc::new(AtomicU8::new(RUNNING));
+    let worker_state = state.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("framecut-encoder-check".into())
         .spawn(move || {
+            // Counted as stuck until it ends, even if `check` panics.
+            struct Ends(Arc<AtomicU8>);
+            impl Drop for Ends {
+                fn drop(&mut self) {
+                    if self.0.swap(DONE, Ordering::SeqCst) == ABANDONED {
+                        STUCK.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            let _ends = Ends(worker_state);
             let _ = tx.send(check());
         })
         .map_err(|e| format!("could not start the test encode: {e}"))?;
@@ -631,10 +666,21 @@ fn within(
             let _ = worker.join();
             result
         }
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "the test encode did not finish within {} s",
-            timeout.as_secs_f64()
-        )),
+        Err(RecvTimeoutError::Timeout) => {
+            // Counted before it is marked, so the worker never takes away a count not added.
+            STUCK.fetch_add(1, Ordering::SeqCst);
+            if state.swap(ABANDONED, Ordering::SeqCst) == RUNNING {
+                return Err(format!(
+                    "the test encode did not finish within {} s",
+                    timeout.as_secs_f64()
+                ));
+            }
+            // It finished just now: not stuck after all.
+            STUCK.fetch_sub(1, Ordering::SeqCst);
+            let _ = worker.join();
+            rx.try_recv()
+                .unwrap_or_else(|_| Err("the test encode crashed".into()))
+        }
         Err(RecvTimeoutError::Disconnected) => {
             let _ = worker.join();
             Err("the test encode crashed".into())
@@ -732,13 +778,13 @@ mod tests {
         ];
         std::thread::scope(|s| {
             for name in names {
-                s.spawn(move || verified_with(key(name), Duration::from_secs(10), check));
+                s.spawn(move || verified_with(key(name), false, Duration::from_secs(10), check));
             }
         });
         assert_eq!(MOST.load(Ordering::SeqCst), 1, "two checks ran at once");
         assert_eq!(RUNS.load(Ordering::SeqCst), 3, "each encoder checked once");
         // Remembered: a later caller doesn't run its check.
-        let again = verified_with(key("test-serial-b"), Duration::from_secs(10), || {
+        let again = verified_with(key("test-serial-b"), false, Duration::from_secs(10), || {
             panic!("checked again")
         });
         assert_eq!(again, Ok(()));
@@ -746,23 +792,54 @@ mod tests {
 
     #[test]
     fn a_check_that_hangs_fails_after_the_timeout() {
+        let wait = Duration::from_secs(10);
+        let known = verified_with(key("test-hw-known"), true, wait, || Ok(()));
+        assert_eq!(known, Ok(()));
+
         let started = Instant::now();
-        let r = verified_with(key("test-hang"), Duration::from_millis(100), || {
-            std::thread::sleep(Duration::from_secs(3));
+        let r = verified_with(key("test-hang"), true, Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(2));
             Ok(())
         });
         let err = r.unwrap_err();
         assert!(err.contains("did not finish within 0.1 s"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(2));
-        // The verdict stands; the next caller doesn't wait again.
+        assert!(started.elapsed() < Duration::from_millis(1500));
+
+        // While it is stuck no hardware encoder starts in the driver beside it, not even one
+        // that worked before (the writer would open it next, without a time limit), and
+        // nobody waits out a time limit; software encoders are still checked.
         let started = Instant::now();
-        let again = verified_with(key("test-hang"), Duration::from_secs(10), || Ok(()));
-        assert_eq!(again, Err(err));
+        for name in ["test-hang", "test-hw-known", "test-hw-later"] {
+            let skipped = verified_with(key(name), true, wait, || {
+                panic!("a hardware check ran beside a stuck one")
+            });
+            assert!(skipped.unwrap_err().contains("stuck"), "{name}");
+        }
+        let software = verified_with(key("test-sw-later"), false, wait, || Ok(()));
+        assert_eq!(software, Ok(()));
         assert!(started.elapsed() < Duration::from_millis(500));
-        // A check that panics fails instead of taking the caller down.
-        let crashed = verified_with(key("test-crash"), Duration::from_secs(10), || {
-            panic!("driver bug")
-        });
+
+        // Once the stuck check returns, hardware encoders are back: the verdicts stand (the
+        // one that hung isn't checked again) and the skipped one is checked now.
+        let deadline = Instant::now() + wait;
+        while STUCK.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < deadline, "the stuck check never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let again = verified_with(key("test-hang"), true, wait, || panic!("checked again"));
+        assert_eq!(again, Err(err));
+        assert_eq!(
+            verified_with(key("test-hw-known"), true, wait, || Ok(())),
+            Ok(())
+        );
+        assert_eq!(
+            verified_with(key("test-hw-later"), true, wait, || Ok(())),
+            Ok(())
+        );
+
+        // A check that panics fails instead of taking the caller down, and isn't stuck.
+        let crashed = verified_with(key("test-crash"), true, wait, || panic!("driver bug"));
         assert!(crashed.unwrap_err().contains("crashed"));
+        assert_eq!(STUCK.load(Ordering::SeqCst), 0);
     }
 }
