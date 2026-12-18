@@ -45,3 +45,15 @@ todo = "warn"
 
 [profile.release]
 debug = "line-tables-only"
+
+# Tests that run CPU pixel loops (fc-render's shader mirror) or rasterize text (fc-titles)
+# take seconds unoptimized and a fraction of that optimized; everything else stays at the
+# dev profile's opt-level 0 for fast builds.
+[profile.dev.package.fc-render]
+opt-level = 2
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 2
+[profile.dev.package.skrifa]
+opt-level = 2
+[profile.dev.package.harfrust]
+opt-level = 2
