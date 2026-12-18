@@ -16,7 +16,7 @@ use std::sync::Arc;
 use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
-use fc_playback::{EngineConfig, PlaybackHealth};
+use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
 use fc_playback::grade::LutCache;
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
@@ -230,6 +230,8 @@ pub struct Workspace {
     /// The viewer's video area from the last layout, in window coordinates: popups over it
     /// hide the native surface.
     pub viewer_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Physical pixels per logical pixel, from the last frame.
+    pub(crate) scale_factor: f32,
     /// The status bar's notice.
     pub notices: Notices,
     /// The open right-click menu, which has the keyboard while open.
@@ -497,6 +499,7 @@ impl Workspace {
             providers: providers.clone(),
             surface,
             viewer_bounds: Rc::new(Cell::new(Bounds::default())),
+            scale_factor: 1.0,
             notices: Notices::default(),
             menu: None,
             menu_focus,
@@ -721,6 +724,23 @@ impl Workspace {
         }
     }
 
+    /// While playback runs with the preview stepped down (see `PlaybackHealth`): the size
+    /// the viewer renders at, in pixels. `None` at full quality, and while paused: a paused
+    /// frame is always shown at full quality.
+    pub fn reduced_preview(&self) -> Option<(u32, u32)> {
+        let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
+        if !playing || self.health.quality == PreviewQuality::Full {
+            return None;
+        }
+        let size = self.viewer_bounds.get().size;
+        let px = |v: Pixels| (f32::from(v) * self.scale_factor).round().max(1.0) as u32;
+        Some(
+            self.health
+                .quality
+                .render_size((px(size.width), px(size.height))),
+        )
+    }
+
     pub fn power_label(&self) -> &'static str {
         match self.power.kind {
             ProfileKind::Battery => "On battery",
@@ -749,9 +769,12 @@ impl Workspace {
             })
         });
         let decode = if gpu { "GPU decode" } else { "CPU decode" };
+        let preview = self
+            .reduced_preview()
+            .map_or_else(String::new, |(_, h)| format!(" · preview {h}p"));
         Some(match source {
-            Some(s) => format!("{s} {width}×{height} · {decode}"),
-            None => format!("{width}×{height} · {decode}"),
+            Some(s) => format!("{s} {width}×{height} · {decode}{preview}"),
+            None => format!("{width}×{height} · {decode}{preview}"),
         })
     }
 

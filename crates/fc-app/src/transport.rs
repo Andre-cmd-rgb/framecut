@@ -376,6 +376,32 @@ impl Transport for StubTransport {
     }
 }
 
+/// The transport's rate chip: empty when paused or at 1×, else the rate the transport reports
+/// (`2×`, `−4×`, `½×`).
+pub fn rate_chip(rate: Rational) -> Option<String> {
+    if rate.is_zero() || rate == Rational::ONE {
+        return None;
+    }
+    let sign = if rate.is_negative() { "\u{2212}" } else { "" };
+    let a = rate.abs();
+    let body = if a.den() == 1 {
+        a.num().to_string()
+    } else if a == Rational::new(1, 2) {
+        "\u{bd}".to_string()
+    } else if a == Rational::new(1, 4) {
+        "\u{bc}".to_string()
+    } else {
+        format!("{}/{}", a.num(), a.den())
+    };
+    Some(format!("{sign}{body}\u{d7}"))
+}
+
+/// Sound plays at 1× and, without pitch correction, at 2×; above that and in reverse it is
+/// off, and the transport says so.
+pub fn sound_off(rate: Rational) -> bool {
+    rate.is_negative() || rate > Rational::from_int(2)
+}
+
 /// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops.
 pub fn shuttle(current: Rational, forward: bool) -> Rational {
     let max = Rational::from_int(8);
@@ -405,6 +431,29 @@ mod tests {
         assert_eq!(shuttle(Rational::from_int(4), false), -one);
         assert_eq!(shuttle(-one, false), Rational::from_int(-2));
         assert_eq!(shuttle(-one, true), one);
+    }
+
+    #[test]
+    fn rate_chip_shows_the_rate_that_runs() {
+        let r = Rational::from_int;
+        assert_eq!(rate_chip(Rational::ZERO), None);
+        assert_eq!(rate_chip(Rational::ONE), None);
+        assert_eq!(rate_chip(r(2)).as_deref(), Some("2\u{d7}"));
+        assert_eq!(rate_chip(r(8)).as_deref(), Some("8\u{d7}"));
+        assert_eq!(rate_chip(-Rational::ONE).as_deref(), Some("\u{2212}1\u{d7}"));
+        assert_eq!(rate_chip(r(-4)).as_deref(), Some("\u{2212}4\u{d7}"));
+        assert_eq!(rate_chip(Rational::new(1, 2)).as_deref(), Some("\u{bd}\u{d7}"));
+        assert_eq!(
+            rate_chip(Rational::new(-1, 2)).as_deref(),
+            Some("\u{2212}\u{bd}\u{d7}")
+        );
+        assert_eq!(rate_chip(Rational::new(3, 2)).as_deref(), Some("3/2\u{d7}"));
+
+        assert!(!sound_off(Rational::ONE));
+        assert!(!sound_off(r(2)), "2x plays fast, without pitch correction");
+        assert!(sound_off(r(4)));
+        assert!(sound_off(-Rational::ONE));
+        assert!(!sound_off(Rational::new(1, 2)));
     }
 
     #[test]

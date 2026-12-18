@@ -994,6 +994,7 @@ impl Render for Workspace {
         self.flush_seek();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
+        self.scale_factor = window.scale_factor();
         // The recovery bar, when it shows, pushes the page down.
         let layout = self.layout.clamped(
             f32::from(size.width),

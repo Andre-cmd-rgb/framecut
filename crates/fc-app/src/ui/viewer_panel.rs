@@ -13,14 +13,17 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{rate_label, timecode};
+use crate::transport::{rate_chip, sound_off};
 use crate::ui::{
-    TEXT, TEXT_SMALL, accent_button, action_tooltip, header_note, header_title, icon, icon_button,
-    labeled_button, panel_header, segment, segmented, separator,
+    TEXT, TEXT_SMALL, TEXT_XS, accent_button, action_tooltip, header_note, header_title, icon,
+    icon_button, labeled_button, panel_header, segment, segmented, separator, tooltip,
 };
 use crate::workspace::{Page, ViewerMode, Workspace};
 
 /// Below this width the transport leaves Go to start and Go to end to Home and End.
 const COMPACT_VIEWER: f32 = 480.0;
+/// Room for the rate chip and the sound-off mark (`{2212}4{d7} 🔇`).
+const RATE_SLOT: f32 = 40.0;
 
 impl Workspace {
     pub fn source_scrub_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -210,11 +213,30 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_grade_bypass(w, cx))),
             );
         }
-        header = header.child(
-            labeled_button("viewer-quality", Icon::Monitor, self.quality_label(), theme)
-                .tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx))),
-        );
+        // Playback stepped the preview down to keep every frame on time: a quiet dot, and the
+        // size in the tooltip. Nothing while paused.
+        let reduced = self.reduced_preview();
+        let quality = labeled_button("viewer-quality", Icon::Monitor, self.quality_label(), theme)
+            .on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx)));
+        header = match reduced {
+            Some((w, h)) => header
+                .child(
+                    div()
+                        .size(px(6.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme.accent_text),
+                )
+                .child(quality.tooltip(tooltip(
+                    format!(
+                        "Preview stepped down to {w}\u{d7}{h} to keep every frame on time. \
+                         It returns to full size when playback is steady."
+                    ),
+                    None,
+                ))),
+            None => header
+                .child(quality.tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))),
+        };
 
         // Without a picture the viewer says where it is; with one, the native surface covers
         // all of this. The viewer stays dark in both themes, like a monitor.
@@ -374,6 +396,24 @@ impl Workspace {
                                 .tooltip(action_tooltip::<commands::MarkOut>(mac))
                                 .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
                         )
+                    }),
+            )
+            // The rate the transport reports, in a fixed slot so the buttons never shift.
+            .child(
+                div()
+                    .id("rate-chip")
+                    .w(px(RATE_SLOT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .font(mono_font())
+                    .text_size(px(TEXT_XS))
+                    .text_color(theme.accent_text)
+                    .children(rate_chip(play_rate))
+                    .when(!play_rate.is_zero() && sound_off(play_rate), |d| {
+                        d.child(icon(Icon::SpeakerOff, 12., theme.text_dim))
+                            .tooltip(tooltip("Sound is off above 2\u{d7} and in reverse.", None))
                     }),
             )
             .child(
