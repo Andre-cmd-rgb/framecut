@@ -74,9 +74,27 @@ impl RotatingFile {
         }
     }
 
-    fn open(&mut self) -> io::Result<()> {
+    /// Opens `stem.log`, appending, or emptied when `start_over`. Makes the folder again if
+    /// it was removed while running (a cleanup tool), so logging recovers.
+    fn open(&mut self, start_over: bool) -> io::Result<()> {
         let path = self.rotation.path(0);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let open = || {
+            let mut o = OpenOptions::new();
+            o.create(true);
+            if start_over {
+                o.write(true).truncate(true);
+            } else {
+                o.append(true);
+            }
+            o.open(&path)
+        };
+        let file = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.rotation.dir)?;
+                open()?
+            }
+            other => other?,
+        };
         self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
         self.file = Some(BufWriter::with_capacity(64 * 1024, file));
         Ok(())
@@ -108,18 +126,35 @@ impl RotatingFile {
         let len = line.len() as u64;
         let result = (|| {
             if self.file.is_none() {
-                self.open()?;
+                self.open(false)?;
             }
             if self.size > 0 && self.size + len > cap {
-                self.rotate()?;
-                self.open()?;
+                match self.rotate() {
+                    Ok(()) => self.open(false)?,
+                    Err(e) => {
+                        // A program holds an older file without sharing it (a viewer that
+                        // follows the log, a scanner). Retrying on every line would lose
+                        // every line; start this file over instead, which keeps the cap.
+                        self.open(true)?;
+                        let note = format!(
+                            "{} WARN  [fc-diag-log] fc_diag: cannot rotate the log ({e}); \
+                             started this file over\n",
+                            now_iso()
+                        );
+                        if note.len() as u64 + len <= cap {
+                            let f = self.file.as_mut().expect("opened above");
+                            f.write_all(note.as_bytes())?;
+                            self.size += note.len() as u64;
+                        }
+                    }
+                }
             }
             let f = self.file.as_mut().expect("opened above");
             f.write_all(line.as_bytes())?;
             self.size += len;
             Ok::<(), io::Error>(())
         })();
-        self.report(result);
+        self.report(result, false);
     }
 
     pub fn flush(&mut self) {
@@ -127,17 +162,25 @@ impl RotatingFile {
             Some(f) => f.flush(),
             None => Ok(()),
         };
-        self.report(result);
+        self.report(result, true);
     }
 
-    /// Says once on stderr that logging failed; the next line tries a fresh file.
-    fn report(&mut self, result: io::Result<()>) {
+    /// Says once on stderr that logging failed; the next line tries a fresh file. Only a
+    /// successful flush counts as recovered: buffered writes succeed even on a full disk.
+    fn report(&mut self, result: io::Result<()>, flushed: bool) {
         match result {
-            Ok(()) => self.failed = false,
+            Ok(()) => {
+                if flushed && self.file.is_some() {
+                    self.failed = false;
+                }
+            }
             Err(e) => {
                 self.file = None;
                 if !self.failed {
-                    eprintln!(
+                    // `eprintln!` panics when stderr is gone (a closed pipe); this runs on the
+                    // writer thread, which must outlive any stderr.
+                    let _ = writeln!(
+                        io::stderr(),
                         "framecut: cannot write the log in {}: {e}",
                         self.rotation.dir.display()
                     );
@@ -292,7 +335,7 @@ fn run(rx: Receiver<Msg>, mut file: RotatingFile, dropped: &AtomicU64, echo: boo
             match msg {
                 Msg::Line(line) => {
                     if echo {
-                        eprint!("{line}");
+                        let _ = io::stderr().write_all(line.as_bytes());
                     }
                     file.write_line(&line);
                 }
@@ -444,6 +487,41 @@ mod tests {
         f.flush();
         assert!(fs::metadata(r.path(0)).unwrap().len() <= 300);
         assert!(!r.path(1).exists());
+    }
+
+    #[test]
+    fn a_failing_rotation_starts_the_file_over_instead_of_losing_lines() {
+        let dir = crate::testdir::TestDir::new("stuck");
+        let r = rotation(dir.path(), 1000, 3);
+        // The oldest file can't be removed (here a folder; in life a program holding it).
+        fs::create_dir_all(r.path(2).join("held")).unwrap();
+        let mut f = RotatingFile::new(r.clone());
+        for i in 0..100 {
+            f.write_line(&format!("line {i:04} {}\n", "x".repeat(80)));
+        }
+        f.flush();
+        let current = fs::read_to_string(r.path(0)).unwrap();
+        assert!(current.contains("line 0099"), "{current}");
+        assert!(current.contains("cannot rotate the log"), "{current}");
+        assert!(current.len() <= 1000, "{} bytes", current.len());
+        assert!(r.path(2).is_dir());
+    }
+
+    #[test]
+    fn logging_recovers_when_the_folder_is_removed() {
+        let dir = crate::testdir::TestDir::new("removed");
+        let sub = dir.path().join("logs");
+        fs::create_dir_all(&sub).unwrap();
+        let r = rotation(&sub, 1 << 20, 2);
+        let mut f = RotatingFile::new(r.clone());
+        f.write_line("before\n");
+        f.flush();
+        drop(f); // a running writer keeps its handle; removal works once it is closed
+        fs::remove_dir_all(&sub).unwrap();
+        let mut f = RotatingFile::new(r.clone());
+        f.write_line("after\n");
+        f.flush();
+        assert_eq!(fs::read_to_string(r.path(0)).unwrap(), "after\n");
     }
 
     #[test]

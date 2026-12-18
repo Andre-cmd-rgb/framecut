@@ -49,17 +49,28 @@ pub(crate) struct SessionMarker {
 }
 
 impl SessionMarker {
+    /// Writes and locks the marker under a temporary name, then renames it to `.running`:
+    /// an instance starting at the same moment must never find an unlocked `.running` file
+    /// of a live session (it would report it as crashed). A file system without locks
+    /// doesn't stop the session; its markers are then never collected.
     pub fn create(dir: &Path, id: &str, details: &str) -> io::Result<SessionMarker> {
         fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{id}.running"));
+        let starting = dir.join(format!("{id}.starting"));
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&path)?;
-        file.write_all(details.as_bytes())?;
-        file.flush()?;
-        file.lock()?;
+            .open(&starting)?;
+        let _ = file.lock();
+        let ready = file
+            .write_all(details.as_bytes())
+            .and_then(|()| file.flush())
+            .and_then(|()| fs::rename(&starting, dir.join(format!("{id}.running"))));
+        if let Err(e) = ready {
+            drop(file);
+            let _ = fs::remove_file(&starting);
+            return Err(e);
+        }
         Ok(SessionMarker {
             dir: dir.to_owned(),
             id: id.to_owned(),
@@ -111,33 +122,56 @@ fn read_text(path: &Path) -> Option<String> {
         .map(|_| s)
 }
 
+/// Whether another live process holds the marker at `path`. When that can't be told (the
+/// file can't be opened, the file system has no locks), it counts as held: a live session
+/// must never be reported as crashed.
+fn held(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return true;
+    };
+    file.try_lock().is_err()
+}
+
+/// A `.starting` marker older than this belongs to a process that died while starting.
+const STARTING_GRACE_MS: u64 = 60_000;
+
 /// Turns dead `.running` markers into `.crashed` ones and returns every crash not yet
-/// dismissed, newest first. `own` is the current session, which is skipped.
+/// dismissed, newest first. `own` is the current session, which is skipped. Also removes
+/// leftovers: `.starting` markers of processes that died while starting, and `.panic` files
+/// without a session (a panic after a clean exit).
 pub(crate) fn collect(dir: &Path, own: &str) -> Vec<PreviousCrash> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
+    let now = crate::time::unix_millis(SystemTime::now());
     let mut crashed = Vec::new();
+    let mut panics = Vec::new();
+    let mut live = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(id) = stem_with_ext(&path, "running") else {
-            if let Some(id) = stem_with_ext(&path, "crashed") {
-                crashed.push(id);
-            }
-            continue;
-        };
-        if id == own {
-            continue;
-        }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
-        };
-        if file.try_lock().is_err() {
-            continue; // another instance is running
-        }
-        drop(file);
-        if fs::rename(&path, dir.join(format!("{id}.crashed"))).is_ok() {
+        if let Some(id) = stem_with_ext(&path, "crashed") {
             crashed.push(id);
+        } else if let Some(id) = stem_with_ext(&path, "panic") {
+            panics.push(id);
+        } else if let Some(id) = stem_with_ext(&path, "starting") {
+            if session_start(&id).saturating_add(STARTING_GRACE_MS) < now && !held(&path) {
+                let _ = fs::remove_file(&path);
+            } else {
+                live.push(id);
+            }
+        } else if let Some(id) = stem_with_ext(&path, "running") {
+            if id == own || held(&path) {
+                live.push(id); // another instance is running
+            } else if fs::rename(&path, dir.join(format!("{id}.crashed"))).is_ok() {
+                crashed.push(id);
+            } else {
+                live.push(id);
+            }
+        }
+    }
+    for id in panics {
+        if id != own && !live.contains(&id) && !crashed.contains(&id) {
+            let _ = fs::remove_file(dir.join(format!("{id}.panic")));
         }
     }
     crashed.sort_by_key(|id| std::cmp::Reverse(session_start(id)));
@@ -265,5 +299,40 @@ mod tests {
         let crashes = collect(dir.path(), "9999-9");
         assert_eq!(crashes.len(), KEEP_CRASHED);
         assert_eq!(crashes[0].session, "1011-1");
+    }
+
+    #[test]
+    fn a_marker_is_complete_and_locked_before_it_is_called_running() {
+        let dir = TestDir::new("starting");
+        let mut live = SessionMarker::create(dir.path(), "1000-1", "details").unwrap();
+        assert!(!dir.path().join("1000-1.starting").exists());
+        // Locked: on Windows not even this process can read it through another handle.
+        assert!(dir.path().join("1000-1.running").is_file());
+        // A marker still being written (or left by a process that died while starting
+        // moments ago) is neither a crash nor removed.
+        let now = crate::time::unix_millis(SystemTime::now());
+        let fresh = format!("{now}-2.starting");
+        fs::write(dir.path().join(&fresh), "").unwrap();
+        // One left long ago by a process that died while starting is cleaned up.
+        fs::write(dir.path().join("2000-3.starting"), "").unwrap();
+        assert!(collect(dir.path(), "5000-5").is_empty());
+        assert!(dir.path().join(&fresh).exists());
+        assert!(!dir.path().join("2000-3.starting").exists());
+        assert!(dir.path().join("1000-1.running").exists());
+        live.end();
+        assert!(!dir.path().join("1000-1.running").exists());
+    }
+
+    #[test]
+    fn panic_files_without_a_session_are_removed() {
+        let dir = TestDir::new("orphan");
+        let mut live = SessionMarker::create(dir.path(), "1000-1", "x").unwrap();
+        append_panic(&live.panic_path(), "caught panic in a worker").unwrap();
+        // A panic written after a clean exit has no marker left to report it with.
+        append_panic(&dir.path().join("3000-3.panic"), "late").unwrap();
+        assert!(collect(dir.path(), "5000-5").is_empty());
+        assert!(live.panic_path().exists(), "a live session's panic is kept");
+        assert!(!dir.path().join("3000-3.panic").exists());
+        live.end();
     }
 }

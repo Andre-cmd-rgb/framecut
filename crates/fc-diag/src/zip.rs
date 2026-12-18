@@ -7,7 +7,11 @@ use std::io::{self, Write};
 
 use crate::time::Utc;
 
-const MAX_ZIP: u64 = u32::MAX as u64 - 1024 * 1024;
+/// Every offset and size in a zip without zip64 must fit in 32 bits, and the count in 16.
+const MAX_ZIP: u64 = u32::MAX as u64 - 1; // all ones means "see zip64"
+const MAX_ENTRIES: usize = u16::MAX as usize - 1;
+/// The extended timestamp extra field: id, size, flags, modification time.
+const EXTRA_LEN: usize = 9;
 
 fn crc_table() -> [u32; 256] {
     let mut t = [0u32; 256];
@@ -45,19 +49,32 @@ pub(crate) struct ZipWriter<W: Write> {
     out: W,
     offset: u64,
     entries: Vec<Central>,
+    /// Bytes the central directory will take.
+    central: u64,
     date: u16,
     time: u16,
+    /// The same time as UTC Unix seconds (extended timestamp field, 0x5455): DOS times are
+    /// local time to readers, and this crate doesn't know the time zone.
+    extra: [u8; EXTRA_LEN],
 }
 
 impl<W: Write> ZipWriter<W> {
-    pub fn new(out: W, when: Utc) -> ZipWriter<W> {
-        let (date, time) = when.dos();
+    pub fn new(out: W, unix_ms: u64) -> ZipWriter<W> {
+        let (date, time) = Utc::from_unix_millis(unix_ms).dos();
+        let secs = u32::try_from(unix_ms / 1000).unwrap_or(u32::MAX);
+        let mut extra = [0u8; EXTRA_LEN];
+        extra[..2].copy_from_slice(&0x5455u16.to_le_bytes());
+        extra[2..4].copy_from_slice(&5u16.to_le_bytes());
+        extra[4] = 1; // modification time present
+        extra[5..].copy_from_slice(&secs.to_le_bytes());
         ZipWriter {
             out,
             offset: 0,
             entries: Vec::new(),
+            central: 0,
             date,
             time,
+            extra,
         }
     }
 
@@ -69,7 +86,12 @@ impl<W: Write> ZipWriter<W> {
 
     pub fn add(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         let too_big = || io::Error::other("diagnostic bundle too large for a zip");
-        if self.offset + data.len() as u64 + 1024 > MAX_ZIP || name.len() > u16::MAX as usize {
+        // Refuse (no zip64) unless this entry, the whole central directory and its end
+        // record still fit: a zip past 4 GiB or 65535 entries would be unreadable.
+        let name_len = name.len() as u64;
+        let entry = name_len + EXTRA_LEN as u64;
+        let end = self.offset + 30 + entry + data.len() as u64 + self.central + 46 + entry + 22;
+        if end > MAX_ZIP || name.len() > u16::MAX as usize || self.entries.len() >= MAX_ENTRIES {
             return Err(too_big());
         }
         let crc = crc32(data);
@@ -86,8 +108,9 @@ impl<W: Write> ZipWriter<W> {
         h.extend_from_slice(&size.to_le_bytes());
         h.extend_from_slice(&size.to_le_bytes());
         h.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&(EXTRA_LEN as u16).to_le_bytes());
         h.extend_from_slice(name.as_bytes());
+        h.extend_from_slice(&self.extra);
         self.put(&h)?;
         self.put(data)?;
         self.entries.push(Central {
@@ -96,6 +119,7 @@ impl<W: Write> ZipWriter<W> {
             size,
             offset,
         });
+        self.central += 46 + entry;
         Ok(())
     }
 
@@ -115,9 +139,11 @@ impl<W: Write> ZipWriter<W> {
             h.extend_from_slice(&e.size.to_le_bytes());
             h.extend_from_slice(&e.size.to_le_bytes());
             h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-            h.extend_from_slice(&[0; 12]); // extra, comment, disk, internal and external attributes
+            h.extend_from_slice(&(EXTRA_LEN as u16).to_le_bytes());
+            h.extend_from_slice(&[0; 10]); // comment, disk, internal and external attributes
             h.extend_from_slice(&e.offset.to_le_bytes());
             h.extend_from_slice(e.name.as_bytes());
+            h.extend_from_slice(&self.extra);
             self.put(&h)?;
         }
         let size = (self.offset - start) as u32;
@@ -158,7 +184,7 @@ pub(crate) fn read(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
         let data = zip[data_at..data_at + size].to_vec();
         assert_eq!(crc32(&data), crc, "{name}");
         out.push((name, data));
-        p += 46 + name_len;
+        p += 46 + name_len + u16_at(p + 30) + u16_at(p + 32);
     }
     out
 }
@@ -175,7 +201,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut z = ZipWriter::new(Vec::new(), Utc::from_unix_millis(1_797_589_353_123));
+        let mut z = ZipWriter::new(Vec::new(), 1_797_589_353_123);
         z.add("README.txt", b"hello").unwrap();
         z.add("logs/día.log", "ünïcode".as_bytes()).unwrap();
         z.add("empty", b"").unwrap();
@@ -186,5 +212,44 @@ mod tests {
         assert_eq!(files[1].0, "logs/día.log");
         assert_eq!(files[1].1, "ünïcode".as_bytes());
         assert!(files[2].1.is_empty());
+        // The first local header carries the UTC time as an extended timestamp.
+        let extra = &bytes[30 + "README.txt".len()..][..EXTRA_LEN];
+        assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]) as usize, EXTRA_LEN);
+        assert_eq!(extra[..5], [0x55, 0x54, 5, 0, 1]);
+        assert_eq!(
+            u32::from_le_bytes(extra[5..].try_into().unwrap()),
+            1_797_589_353
+        );
+    }
+
+    #[test]
+    fn refuses_what_needs_zip64() {
+        let mut z = ZipWriter::new(io::sink(), 0);
+        z.add("a", b"x").unwrap();
+        // Pretend 4 GiB were written: the next entry, its central record and the end record
+        // must still fit in 32-bit offsets.
+        z.offset = MAX_ZIP - 200;
+        assert!(z.add("b", &[0; 100]).is_err());
+        z.offset = MAX_ZIP - 400;
+        z.add("b", &[0; 100]).unwrap();
+        z.finish().unwrap();
+    }
+
+    /// With `FC_DIAG_ZIP_OUT` set, writes a sample zip there for other readers to check
+    /// (`Expand-Archive`, `tar -tvf`, `unzip -t`). Otherwise does nothing.
+    #[test]
+    fn sample_zip_for_other_readers() {
+        let Some(dest) = std::env::var_os("FC_DIAG_ZIP_OUT") else {
+            return;
+        };
+        let out = std::fs::File::create(dest).unwrap();
+        let when = crate::time::unix_millis(std::time::SystemTime::now());
+        let mut z = ZipWriter::new(io::BufWriter::new(out), when);
+        z.add("README.txt", b"hello\r\n").unwrap();
+        z.add("logs/día 1 映画.log", "ünïcode\n".as_bytes()).unwrap();
+        z.add("empty.txt", b"").unwrap();
+        let binary: Vec<u8> = (0..=255u8).cycle().take(300_001).collect();
+        z.add("crash-dumps/x.dmp", &binary).unwrap();
+        z.finish().unwrap();
     }
 }

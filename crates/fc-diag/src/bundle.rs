@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use crate::crash::newest_files;
 use crate::redact::Redactor;
-use crate::time::Utc;
+use crate::time::{Utc, unix_millis};
 use crate::zip::ZipWriter;
 
 /// Largest text file taken into a bundle; longer files keep their end.
@@ -22,7 +22,8 @@ const MAX_TEXT_FILE: u64 = 16 * 1024 * 1024;
 /// What goes into a bundle and how.
 #[derive(Debug, Clone)]
 pub struct BundleOptions {
-    /// Redacts personal paths and names. `None` means the user chose to share them.
+    /// Redacts personal paths and names (by default knowing the current user's home and
+    /// name, see [`Redactor::for_current_user`]). `None` means the user chose to share them.
     pub redactor: Option<Redactor>,
     /// Adds the newest crash dumps from the registered dump folders.
     pub include_crash_dumps: bool,
@@ -35,7 +36,7 @@ pub struct BundleOptions {
 impl Default for BundleOptions {
     fn default() -> BundleOptions {
         BundleOptions {
-            redactor: Some(Redactor::new()),
+            redactor: Some(Redactor::for_current_user()),
             include_crash_dumps: false,
             max_dumps: 3,
             max_total_bytes: 256 * 1024 * 1024,
@@ -145,14 +146,18 @@ impl Bundle {
             Some(r) => r.redact(s),
             None => s.to_owned(),
         };
-        let mut files = Vec::new();
+        let mut files: Vec<BundleFile> = Vec::new();
         let mut skipped = Vec::new();
-        let mut total = 0u64;
+        let total = std::cell::Cell::new(0u64);
+        let fits = |len: u64| total.get().saturating_add(len) <= options.max_total_bytes;
         let mut push = |name: String, data: Vec<u8>, skipped: &mut Vec<String>| {
-            if total + data.len() as u64 > options.max_total_bytes {
+            if !fits(data.len() as u64) {
                 skipped.push(format!("{name}: over the bundle's size limit"));
             } else {
-                total += data.len() as u64;
+                // Two sources can give one name (dumps from two folders, two redacted names
+                // that collide); a zip with duplicates loses one of them when unpacked.
+                let name = unique_name(name, |n| files.iter().any(|f| f.name == n));
+                total.set(total.get() + data.len() as u64);
                 files.push(BundleFile { name, data });
             }
         };
@@ -181,6 +186,12 @@ impl Bundle {
             for path in dumps {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
                 let name = entry_name(&format!("crash-dumps/{}", redact(&file)));
+                // A full-memory dump can be gigabytes: check its size before reading it.
+                let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if !fits(len) {
+                    skipped.push(format!("{name}: over the bundle's size limit"));
+                    continue;
+                }
                 match fs::read(&path) {
                     Ok(data) => push(name, data, &mut skipped),
                     Err(e) => skipped.push(format!("{name}: {e}")),
@@ -245,7 +256,7 @@ impl Bundle {
                 .create(true)
                 .truncate(true)
                 .open(&tmp)?;
-            let mut zip = ZipWriter::new(BufWriter::new(out), Utc::of(SystemTime::now()));
+            let mut zip = ZipWriter::new(BufWriter::new(out), unix_millis(SystemTime::now()));
             for f in &files {
                 zip.add(&f.name, &f.data)?;
             }
@@ -278,6 +289,22 @@ fn entry_name(name: &str) -> String {
     } else {
         parts.join("/")
     }
+}
+
+/// `name`, or `name-2.ext`, `name-3.ext` … when `taken` says it is in use.
+fn unique_name(name: String, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(&name) {
+        return name;
+    }
+    let slash = name.rfind('/').map_or(0, |s| s + 1);
+    let (stem, ext) = match name[slash..].rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(slash + dot),
+        _ => (name.as_str(), ""),
+    };
+    (2u32..)
+        .map(|n| format!("{stem}-{n}{ext}"))
+        .find(|n| !taken(n))
+        .expect("some suffix is free")
 }
 
 /// Reads a text file; one too large keeps its last [`MAX_TEXT_FILE`] bytes.
@@ -378,6 +405,49 @@ mod tests {
         let (files, skipped) = b.render(&options);
         assert_eq!(files.len(), 2); // README and a.txt
         assert_eq!(skipped.len(), 1);
+    }
+
+    #[test]
+    fn same_names_get_distinct_entries_and_big_dumps_are_not_read() {
+        let dir = TestDir::new("dupes");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("framecut.dmp"), b"one").unwrap();
+        fs::write(b.join("framecut.dmp"), b"two").unwrap();
+        fs::write(b.join("huge.dmp"), vec![0u8; 4096]).unwrap();
+        let mut bundle = Bundle::new("t");
+        bundle
+            .add_text("notes.txt", "1")
+            .add_text("notes.txt", "2")
+            .add_crash_dump_dir(a.as_path())
+            .add_crash_dump_dir(b.as_path());
+        let options = BundleOptions {
+            redactor: None,
+            include_crash_dumps: true,
+            max_total_bytes: 1024,
+            ..BundleOptions::default()
+        };
+        let (files, skipped) = bundle.render(&options);
+        let mut names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "README.txt",
+                "crash-dumps/framecut-2.dmp",
+                "crash-dumps/framecut.dmp",
+                "notes-2.txt",
+                "notes.txt"
+            ]
+        );
+        assert!(skipped.iter().any(|s| s.contains("huge.dmp")), "{skipped:?}");
+        // And the zip of it reads back with every entry.
+        let dest = dir.path().join("r.zip");
+        bundle.write_zip(&dest, &options).unwrap();
+        assert_eq!(crate::zip::read(&fs::read(&dest).unwrap()).len(), 5);
+        assert_eq!(unique_name("x".into(), |n| n == "x"), "x-2");
+        assert_eq!(unique_name("d.v/x".into(), |n| n == "d.v/x"), "d.v/x-2");
     }
 
     #[test]

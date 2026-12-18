@@ -38,7 +38,7 @@ mod zip;
 mod testdir;
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -187,7 +187,9 @@ impl Diagnostics {
             .truncate(false)
             .write(true)
             .open(config.dir.join(format!("{}.lock", config.file_stem)))?;
-        let primary = lock_file.try_lock().is_ok();
+        // Only "another instance holds it" makes this one secondary: on a file system
+        // without locks every start would otherwise open a new file that is never pruned.
+        let primary = !matches!(lock_file.try_lock(), Err(fs::TryLockError::WouldBlock));
         let stem = if primary {
             writer::prune_other_instances(&config.dir, &config.file_stem, config.max_files);
             config.file_stem.clone()
@@ -329,7 +331,8 @@ impl Diagnostics {
             i.session_id,
         );
         if let Err(e) = crash::append_panic(&i.panic_path, &text) {
-            eprintln!("framecut: cannot record the panic: {e}");
+            // Not `eprintln!`: it panics when stderr is gone, and a panic in the hook aborts.
+            let _ = writeln!(std::io::stderr(), "framecut: cannot record the panic: {e}");
         }
         i.logger.write_line(format!(
             "{} ERROR [{}] panic: {text}",

@@ -107,6 +107,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "framecut", "xml", "fcpxml", "edl", "srt", "vtt", "aaf", "otio",
 ];
 
+/// Registered words shorter than this many characters are replaced only as whole words.
+const WHOLE_WORD_BELOW: usize = 5;
+
 /// Removes personal paths and names from text. See the module docs.
 #[derive(Debug, Clone)]
 pub struct Redactor {
@@ -132,19 +135,52 @@ impl Redactor {
         }
     }
 
+    /// A redactor that knows this account's home folder and user name, read from the
+    /// environment (`USERPROFILE` or `HOME`, `USERNAME` or `USER`). Bundles use it by
+    /// default, so the user name is redacted where it appears alone, not only in paths.
+    pub fn for_current_user() -> Redactor {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let mut r = Redactor::new();
+        if let Some(home) = var("USERPROFILE").or_else(|| var("HOME")) {
+            r = r.home(home);
+        }
+        if let Some(user) = var("USERNAME").or_else(|| var("USER")) {
+            r = r.user(&user);
+        }
+        r
+    }
+
     /// The user's home folder; any path inside it starts with `<home>`. Its last component
-    /// (usually the user name) is also redacted where it appears alone.
+    /// (usually the user name) is also redacted where it appears alone. A root (`/`, `C:\`)
+    /// is ignored: it would turn every path into `<home>`.
     pub fn home(mut self, path: impl AsRef<Path>) -> Redactor {
         let text = path.as_ref().to_string_lossy().into_owned();
-        self.home = components(&text).map(lower).collect();
+        let comps: Vec<String> = components(&text).map(lower).collect();
+        let root_only = comps.is_empty() || (comps.len() == 1 && comps[0].ends_with(':'));
+        if root_only {
+            return self;
+        }
+        self.home = comps;
         if let Some(user) = components(&text).last() {
-            self = self.secret(user, "<user>");
+            self = self.user(user);
+        }
+        self
+    }
+
+    /// Redacts a user or account name as `<user>`, and each word of it (`Andre Smith`,
+    /// `andre.smith`): a path cut at a space leaves the rest of a name behind.
+    pub fn user(mut self, name: &str) -> Redactor {
+        self = self.secret(name, "<user>");
+        for part in name.split([' ', '.', '_', '-']) {
+            self = self.secret(part, "<user>");
         }
         self
     }
 
     /// Replaces `word` (case-insensitive) with `placeholder` everywhere, e.g. the computer
-    /// name with `<host>`. Words shorter than 3 characters are ignored.
+    /// name with `<host>`. Words shorter than 3 characters are ignored; shorter than
+    /// 5 characters, only whole words are replaced (a user `ann` must not
+    /// turn `channel` into `ch<user>el`).
     pub fn secret(mut self, word: &str, placeholder: &str) -> Redactor {
         let chars: Vec<char> = word.trim().chars().collect();
         if chars.len() >= 3 && !self.words.iter().any(|(w, _)| *w == chars) {
@@ -497,7 +533,11 @@ impl Redactor {
         let mut i = 0;
         'outer: while i < chars.len() {
             for (word, placeholder) in &self.words {
-                if starts_with_ci(&chars[i..], word) {
+                let whole = |k: usize| chars.get(k).is_none_or(|ch| !ch.is_alphanumeric());
+                if starts_with_ci(&chars[i..], word)
+                    && (word.len() >= WHOLE_WORD_BELOW
+                        || (i.checked_sub(1).is_none_or(whole) && whole(i + word.len())))
+                {
                     out.push_str(placeholder);
                     i += word.len();
                     continue 'outer;
@@ -550,13 +590,26 @@ fn path_start(c: &[char], i: usize) -> Option<Kind> {
         return Some(Kind::Tilde);
     }
     if ch == '/' {
+        // `key:/path` too, and the path of a `file:` URL (`file:///home/…`,
+        // `file://server/share/…`); `https://host/…` stays, as its slashes follow `:/`.
+        let file_url = |n: usize| {
+            i >= n && {
+                let before: String = c[i - n..i].iter().collect();
+                before.eq_ignore_ascii_case(&"file://"[..n])
+            }
+        };
         let before_ok = i == 0
             || c[i - 1].is_whitespace()
             || matches!(
                 c[i - 1],
-                '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ',' | ';'
-            );
-        if before_ok && at(i + 1) != Some('/') && name_char(at(i + 1)) {
+                '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ',' | ';' | ':'
+            )
+            || file_url(6)
+            || file_url(7);
+        // `file:///C:/…` is left to the drive path that starts after the slash.
+        let drive_next = at(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic())
+            && at(i + 2) == Some(':');
+        if before_ok && at(i + 1) != Some('/') && !drive_next && name_char(at(i + 1)) {
             return Some(Kind::Unix);
         }
     }
@@ -833,5 +886,64 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with(r#".MP4","late_ms":1.5}"#), "{out}");
+    }
+
+    #[test]
+    fn file_urls_and_key_paths() {
+        let red = r();
+        let out = red.redact("open file:///home/andre/Notes/plan.json failed");
+        assert!(out.starts_with("open file:///home/<user>/<name-"), "{out}");
+        assert!(out.ends_with(".json failed"), "{out}");
+        assert_clean(&out, &["andre", "Notes", "plan"]);
+        let out = red.redact("FILE://nas-andre/footage/x.json");
+        assert!(out.starts_with("FILE://<name-"), "{out}");
+        assert_clean(&out, &["nas-andre", "footage"]);
+        let out = red.redact("file:///C:/Users/andre%20s/Docs/a.json");
+        assert!(out.starts_with("file:///C:/Users/<user>/<name-"), "{out}");
+        assert_clean(&out, &["andre", "Docs"]);
+        let out = red.redact("config:/home/andre/x.toml");
+        assert!(out.starts_with("config:/home/<user>/<name-"), "{out}");
+        assert_eq!(
+            red.redact("see https://example.com/a/b"),
+            "see https://example.com/a/b"
+        );
+    }
+
+    #[test]
+    fn user_names_alone_and_in_parts() {
+        let red = r().home(r"C:\Users\Andre Smith");
+        // A path cut at the space leaves the surname: it is redacted on its own.
+        let out = red.redact(r"home is C:\Users\Andre Smith");
+        assert_clean(&out, &["andre", "smith"]);
+        assert_eq!(
+            red.redact("signed in as andre smith; SMITH ok"),
+            "signed in as <user>; <user> ok"
+        );
+        // Short names are replaced as whole words only.
+        let red = r().user("ann");
+        assert_eq!(
+            red.redact("channel ann: Ann's clip"),
+            "channel <user>: <user>'s clip"
+        );
+        // A root is no home: it would swallow every path.
+        for root in [r"C:\", "/"] {
+            let red = r().home(root);
+            assert_eq!(
+                red.redact(r"C:\Program Files\Framecut\x.dll"),
+                r"C:\Program Files\Framecut\x.dll"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_knows_the_current_user() {
+        let red = Redactor::for_current_user();
+        let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER"));
+        if let Ok(user) = user
+            && user.trim().chars().count() >= 3
+        {
+            let out = red.redact(&format!("user {user} signed in"));
+            assert!(!out.contains(user.trim()), "{out}");
+        }
     }
 }
