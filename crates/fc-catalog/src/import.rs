@@ -489,6 +489,16 @@ impl Importer {
             }
             return Err(CatalogError::NotMedia(file.path().to_path_buf()));
         }
+        // A video stream without a duration of its own (common in Matroska) would be bounded
+        // by the container's, which may include a longer audio tail: read where its pictures
+        // end from packet times (no decoding) when a provider can, so clips stop at the last
+        // picture (`SourceFile::duration`). Otherwise the container's duration stays.
+        if file.video().is_some_and(|(s, _)| s.duration.is_none())
+            && let Ok(true) = self.try_packet_frame_span(&mut file)
+        {
+            orig_dirty = true;
+            *spans_measured += 1;
+        }
         let mut proxy_dirty = false;
         let mut proxy = match proxy {
             Some(p) if file.description.video().is_some() => Some(

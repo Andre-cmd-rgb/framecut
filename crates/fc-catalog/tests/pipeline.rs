@@ -749,6 +749,53 @@ fn spans_reach_the_last_frame_when_the_duration_is_unknown() {
     assert_eq!(span.last, fc_core::FrameRate::FPS_24.time_of_frame(47));
 }
 
+/// Like Matroska: the video stream declares no duration, and the container's includes a
+/// longer audio tail. Clips must end at the last picture, or an export would hold it frozen.
+#[test]
+fn clips_end_at_the_last_picture_when_the_video_declares_no_duration() {
+    let (folder, cache) = (TempDir::new("mkv-tail"), TempDir::new("cache"));
+    let mut f = Fake::video(64, 36, 48).build();
+    f.description.duration = Some(fc_core::Time::from_secs_int(5));
+    f.description.streams[0].duration = None;
+    f.write(&folder.join("interview.mkv"));
+    let two = fc_core::FrameRate::FPS_24.time_of_frame(48);
+
+    // Without packet times the container's duration stays.
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    let entry = catalog.entries().next().unwrap();
+    assert_eq!(entry.duration(), Some(fc_core::Time::from_secs_int(5)));
+
+    // With them, read without decoding even on battery and cached.
+    let cache = TempDir::new("cache-pkt");
+    let profiles = Arc::new(ProfileRegistry::with_builtins());
+    for (round, expected_reads) in [(0, 1), (1, 0)] {
+        let (registry, counters) = common::fake_registry_with_stream_times();
+        let importer = Importer::new(
+            registry,
+            Arc::clone(&profiles),
+            ProbeCache::new(cache.path()),
+        );
+        let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+        import(&importer, &folder, &on_battery(), &mut catalog, &mut ids);
+        let entry = catalog.entries().next().unwrap();
+        assert_eq!(entry.duration(), Some(two), "round {round}");
+        assert_eq!(counters.stream_times(), expected_reads, "round {round}");
+        assert_eq!(counters.opens(), 0, "no decoding");
+    }
+
+    // A file whose video declares its own duration isn't read again.
+    let other = TempDir::new("mkv-own");
+    Fake::video(64, 36, 48).write(&other.join("clip.mkv"));
+    let (registry, counters) = common::fake_registry_with_stream_times();
+    let importer = Importer::new(registry, profiles, ProbeCache::new(cache.path()));
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&importer, &other, &on_battery(), &mut catalog, &mut ids);
+    assert_eq!(catalog.entries().next().unwrap().duration(), Some(two));
+    assert_eq!(counters.stream_times(), 0);
+}
+
 #[test]
 fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     let (folder, cache) = (TempDir::new("pkt-battery"), TempDir::new("cache"));
