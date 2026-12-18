@@ -1,0 +1,164 @@
+# Prebuilt Windows binaries for the owner's PC, which no longer compiles anything. Started by
+# `scripts/remote.sh --artifact <kind>`, which pushes HEAD plus the caller's paths to a
+# throwaway `check/<id>` branch, waits, downloads the result into target/remote-artifacts/
+# and deletes the branch. check.yml skips these commits (Check-Linux: no).
+#
+# The head commit's message says what to build, in trailer lines:
+#   Artifact-Kind: release|tests|package
+#   Artifact-Crates: fc-ffmpeg fc-catalog   (tests only: whose test binaries to archive)
+#   Artifact-Profile: debug|release         (tests only; default debug)
+#
+#   release   every binary and example of the workspace, release profile (line-table
+#             debuginfo and .pdb files), linked like ci.yml (lld-link)
+#   tests     a cargo-nextest archive (tests.tar.zst) of the crates' test binaries, run here
+#             with scripts/run-tests.sh against local footage and the GPU
+#   package   scripts/package.ps1's output (static C runtime, link.exe): the zip, and any
+#             installer it writes to dist/
+#
+# Nothing is uploaded but the build output and BUILD-INFO.txt (footage never exists here).
+# Artifacts are public (the repo is) and kept for 1 day. Caches: debug from ci.yml's
+# `windows` job, release from its `windows-release` job; restored, never saved.
+
+name: Artifact
+
+on:
+  push:
+    branches: ['check/**']
+
+concurrency:
+  group: artifact-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Same CARGO_*/RUST* variables as ci.yml (rust-cache hashes them into its key).
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+  MESSAGE: ${{ github.event.head_commit.message }}
+
+jobs:
+  build:
+    name: Windows artifact
+    if: "${{ !github.event.deleted && contains(github.event.head_commit.message, 'Artifact-Kind: ') }}"
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Request
+        id: req
+        shell: bash
+        run: |
+          trailer() { printf '%s\n' "$MESSAGE" | sed -n "s/^$1:[[:space:]]*//p" | head -1 | tr -d '\r'; }
+          kind="$(trailer Artifact-Kind)"
+          profile="$(trailer Artifact-Profile)"; profile="${profile:-debug}"
+          [ "$kind" = tests ] || profile=release   # release and package builds
+          case "$kind" in release|tests|package) ;; *) echo "::error::unknown Artifact-Kind: $kind"; exit 1 ;; esac
+          case "$profile" in debug|release) ;; *) echo "::error::unknown Artifact-Profile: $profile"; exit 1 ;; esac
+          args=""
+          for c in $(trailer Artifact-Crates); do
+            case "$c" in fc-*) ;; *) echo "::error::not a crate name: $c"; exit 1 ;; esac
+            case "$c" in *[!a-z0-9-]*) echo "::error::not a crate name: $c"; exit 1 ;; esac
+            [ -f "crates/$c/Cargo.toml" ] || { echo "::error::no crate $c"; exit 1; }
+            args="$args -p $c"
+          done
+          if [ "$kind" = tests ] && [ -z "$args" ]; then
+            echo "::error::Artifact-Crates is empty"; exit 1
+          fi
+          # The cache main saved for this kind of build.
+          cache=windows
+          [ "$kind" = release ] || [ "$profile" = release ] && cache=windows-release
+          [ "$kind" = package ] && cache=windows-package
+          echo "kind=$kind profile=$profile cache=$cache crates:$args"
+          { echo "kind=$kind"; echo "profile=$profile"; echo "args=$args"; echo "cache=$cache"; } >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        if: steps.req.outputs.kind == 'tests'
+        with:
+          tool: cargo-nextest
+
+      # As in ci.yml: libclang for FFmpeg's bindgen, lld-link (except for packages, which
+      # keep link.exe) set in the user's cargo config.
+      - name: LLVM
+        shell: pwsh
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          if ('${{ steps.req.outputs.kind }}' -ne 'package') {
+            $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+            "[target.x86_64-pc-windows-msvc]`nlinker = '$llvm\lld-link.exe'" | Add-Content "$home_\config.toml"
+          }
+
+      - name: Restore FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@v6
+        with:
+          path: third_party/ffmpeg
+          key: ffmpeg-win64-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+      - name: Fetch FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust # ci.yml's cache version
+          shared-key: ${{ steps.req.outputs.cache }}
+          workspaces: ${{ steps.req.outputs.kind == 'package' && '. -> target/package' || '. -> target' }}
+          save-if: false
+
+      - name: Build release binaries
+        if: steps.req.outputs.kind == 'release'
+        shell: bash
+        run: |
+          cargo build --locked --release --workspace --bins --examples
+          mkdir -p out/examples
+          # Binaries and their .pdb files; examples without cargo's hashed duplicates.
+          cp target/release/*.exe target/release/*.pdb out/
+          ls target/release/examples/*.exe target/release/examples/*.pdb |
+            grep -vE -- '-[0-9a-f]{16}\.(exe|pdb)$' | xargs -I{} cp {} out/examples/
+
+      - name: Archive tests
+        if: steps.req.outputs.kind == 'tests'
+        shell: bash
+        run: |
+          mkdir -p out
+          profile=()
+          [ "${{ steps.req.outputs.profile }}" = release ] && profile=(--cargo-profile release)
+          cargo nextest archive --locked "${profile[@]}" ${{ steps.req.outputs.args }} --archive-file out/tests.tar.zst
+          cargo nextest --version | head -1 > out/nextest-version.txt
+
+      - name: Package
+        if: steps.req.outputs.kind == 'package'
+        shell: pwsh
+        run: |
+          ./scripts/package.ps1
+          New-Item -ItemType Directory -Force out | Out-Null
+          Get-ChildItem dist -File | Where-Object { $_.Extension -in '.zip', '.exe', '.msi', '.msix' } | Copy-Item -Destination out
+
+      - name: Build info
+        shell: bash
+        run: |
+          {
+            echo "commit: ${{ github.sha }}"
+            echo "kind: ${{ steps.req.outputs.kind }}"
+            echo "profile: ${{ steps.req.outputs.profile }}"
+            echo "crates:${{ steps.req.outputs.args }}"
+            echo "built: $(date -u +%FT%TZ)"
+            rustc --version
+          } > out/BUILD-INFO.txt
+          ls -la out out/examples 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: framecut-${{ steps.req.outputs.kind }}
+          path: out/
+          retention-days: 1
+          if-no-files-found: error

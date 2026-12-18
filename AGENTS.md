@@ -15,6 +15,8 @@ Notes for anyone changing the code, human or agent. Read [README.md](README.md) 
 
 ## Setup (Windows)
 
+This PC builds nothing (see [Checking a change](#checking-a-change)): it needs Git, the GitHub CLI (`gh`, signed in) and FFmpeg (step 3) to run downloaded binaries. Steps 1, 2 and 4 are for machines that build.
+
 1. Rust (stable, edition 2024) and the MSVC build tools.
 2. LLVM for bindgen: `winget install LLVM.LLVM`.
 3. FFmpeg: `powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1` (see [third_party/README.md](third_party/README.md)).
@@ -37,6 +39,7 @@ Notes for anyone changing the code, human or agent. Read [README.md](README.md) 
 | `fc-audio` | Audio output (cpal), lock-free sample ring (queued audio swapped without stopping the clock), audio and monotonic clocks, mixer | `fc-media` |
 | `fc-waveform` | Audio waveform summaries: multi-level min/max/RMS per channel, disk cache, prioritized background service that obeys the power profile | `fc-media`, `fc-power` |
 | `fc-titles` | Titles and lower thirds: versioned `TitleSpec`, layout in the safe area, shaping and antialiased rasterization with the bundled Inter font (OFL), premultiplied Rec.709 images, cache, fades | `fc-core` |
+| `fc-diag` | Rotating logs, panic markers, redacted diagnostic bundles | — |
 | `fc-render` | Portable rendering description: the grade shader (`shaders/grade.wgsl`), shader parameters, plane layouts, viewer geometry, a CPU mirror of the shader | `fc-color`, `fc-media` |
 | `fc-playback` | Playback engine: decode, present and opener threads, decoder lifetime, at-risk health and preview step-down, audio feed, clocks, timeline audio mixing, source resolution, traces | `fc-timeline`, `fc-media`, `fc-render`, `fc-audio`, `fc-power` |
 | `fc-gpu-d3d11` | Windows adapter: D3D11 device shared with decoders, zero-copy frame import, grade renderer, viewer child window with its own swap chain, offscreen sink and 16-bit readback | `fc-render`, `fc-playback` |
@@ -49,21 +52,25 @@ The shader is written once in WGSL and translated by naga at build time (HLSL to
 
 ## Checking a change
 
+Nothing compiles on this PC (the owner's rule: builds make it hot, loud and unusable). GitHub builds, tests and lints everything; this PC only runs what it downloads.
+
 ```
-cargo test -p <crate>               # the crate you changed
-cargo clippy -p <crate> --all-targets
-cargo test                          # everything, before you finish
-cargo check-portable                # crates still build for macOS
-cargo check-portable-linux          # and for Linux (crates without ALSA)
+scripts/remote.sh -- <your paths>                                     # nextest, clippy -D warnings, macOS cross-check (Linux)
+scripts/remote.sh --windows -- <your paths>                           # also Windows: cfg(windows) code, Windows-only crates
+scripts/remote.sh --artifact tests --crates "fc-x" -- <your paths>    # test archive, for footage and GPU tests...
+scripts/run-tests.sh target/remote-artifacts/tests-<id> [filters]     # ...run here, without compiling
+scripts/remote.sh --artifact release -- <your paths>                  # framecut, framecut-bench, framecut-export, examples
+scripts/remote.sh --artifact package -- <your paths>                  # scripts/package.ps1's zip
 ```
 
-Tests that need footage skip when `media/` is missing. Tests that need a GPU or a battery say so in their name and skip when the hardware is absent.
+`remote.sh` builds HEAD plus only your paths (include `Cargo.lock` when you add dependencies; builds are `--locked`), checks the crates owning them plus their dependents (`--dry-run` shows them), prints failing tests and the first compiler errors, and prints the folder an artifact was downloaded to. Run it in the background; several can run at once. Tests that need footage skip when `media/` is missing (it never leaves this PC), and GPU tests skip on runners: before committing a crate that has them, run its test archive here once. Run downloaded programs with FFmpeg's DLLs on the path: `scripts/with-ffmpeg.cmd <exe> ...`.
 
 Playback and power changes must also run the bench and compare against the last saved trace. A regression in dropped frames, underflows, hitches or energy blocks the change:
 
 ```
-cargo run --release -p fc-bench -- --headless --script cuts --fps 24 --seconds 90
-cargo run --release -p fc-bench -- --headless --script cuts --fps 60 --seconds 90
+scripts/remote.sh --artifact release -- <your paths>
+scripts/heavy.sh --exclusive scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --headless --script cuts --fps 24 --seconds 90
+scripts/heavy.sh --exclusive scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --headless --script cuts --fps 60 --seconds 90
 ```
 
 It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits with code 2 on a regression. Without `--headless` it opens a window and plays sound; only the owner runs that (presentation timing and battery energy need the real display and a battery).
@@ -71,8 +78,8 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 ## Working in parallel
 
 - **`TODO.md` is the tracker, kept by the coordinator.** Read it to see what's done, running and next. Don't edit it; put new findings and leftovers in your final report instead.
-- **Heavy commands go through the queue.** Wrap every cargo build, test, clippy, bench or export run in `scripts/heavy.sh` (e.g. `scripts/heavy.sh cargo test -p fc-timeline`). At most two run at once, first come, first served. After any heavy command finishes, the next one waits out a **3-minute cooldown** so the laptop's chassis cools down (the owner's rule; `FRAMECUT_HEAVY_COOLDOWN` seconds). So batch related steps into one call and pay it once, e.g. `scripts/heavy.sh bash -c 'cargo test -p fc-x && cargo clippy -p fc-x --all-targets -- -D warnings'`, and don't split a check into many small runs. Start them in the background with a long timeout (waits can take a while) and keep working; only block when you have nothing else to do. Timing-sensitive runs (benches) use `scripts/heavy.sh --exclusive` so nothing else runs beside them. `scripts/heavy.sh --status` shows the queue and the cooldown. Never edit `scripts/heavy.sh` in place (running copies read it from disk); write a new file and rename it over.
-- **Check portable crates remotely.** For build, test and clippy iterations use `scripts/remote.sh [--crates "fc-a fc-b"] -- <your paths>`: it checks HEAD plus only your paths on a GitHub Linux runner (nextest, clippy `-D warnings` and a macOS cross-check; crates default to those owning the paths plus their dependents, `--dry-run` shows them), deletes its `check/*` branch and exits non-zero on failure. Run it in the background; several agents can run at once and it costs no laptop time. Minutes are billed, so batch fixes before re-checking; once the daily budget is spent it exits 75 (`--status` shows today's spend) and you fall back to `scripts/heavy.sh`. Keep `scripts/heavy.sh` for benches, footage tests, GPU and visual checks, and Windows-only crates (`fc-gpu-d3d11`, `fc-app`, `fc-bench`, `fc-export-cli`) unless `--windows` (2x minutes) is worth it. Before committing a crate with footage or GPU tests, run its tests locally once.
+- **This PC only runs prebuilt binaries, through the queue.** `scripts/heavy.sh <command>` runs test archives (through `scripts/run-tests.sh`), benches, exports and app checks one or two at a time, with a 3-minute cooldown after each so the chassis cools down (`FRAMECUT_HEAVY_COOLDOWN` seconds); timing-sensitive runs use `--exclusive`. It refuses cargo builds, tests, lints and `cargo run`. Batch related runs into one call, start it in the background with a long timeout and keep working. `--status` shows the queue. A plain `kill` of a waiting `heavy.sh` doesn't stop a command it already started: kill the tree (`taskkill //T //F //PID <winpid>`, the Windows pid from `ps -W`).
+- **Replacing a script someone may be running** (`heavy.sh`, `remote.sh`, `run-tests.sh`): write a new file and rename it over. On Windows a rename doesn't protect a running copy, so these scripts are wrapped as `main() { ... }; main "$@"; exit $?` (bash parses the whole file first); keep that wrapper, with the `exit` on the same line.
 - Stay inside the crate you own for the task. If you need a change in a shared contract, make it in the same change as every implementation, or ask.
 - Run `cargo fmt -p <crate>`, not a workspace-wide format, while others are working.
 - **Commit only your paths, with `scripts/commit.sh`:** `scripts/commit.sh -m "fc-x: subject" [-m "body"] -- <your paths>`. Others' files sit modified in the same checkout, and a plain `git commit` (even from a private index) can silently undo another agent's commit when two commits race; the script builds on the HEAD it read and moves the branch only if nobody committed meanwhile. Never `git add` to the shared index, never `git reset --soft`/`--hard` or `--amend` (others commit on the same branch), and don't push; the coordinator does.
@@ -84,4 +91,4 @@ It writes `traces/<label>.jsonl` and `traces/<label>.summary.json` and exits wit
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
-Builds `framecut.exe` with a static C runtime (in `target/package`), copies only the FFmpeg DLLs it imports (found by reading the PE import tables), adds FFmpeg's license, and writes `dist/Framecut/` and `dist/Framecut-windows-x64.zip`. The release checks in [PLAN.md](PLAN.md#release-checks) run against that folder on a clean machine.
+On GitHub, not here: `scripts/remote.sh --artifact package -- <your paths>` runs it and downloads the result. Builds `framecut.exe` with a static C runtime (in `target/package`), copies only the FFmpeg DLLs it imports (found by reading the PE import tables), adds FFmpeg's license, and writes `dist/Framecut/` and `dist/Framecut-windows-x64.zip`. The release checks in [PLAN.md](PLAN.md#release-checks) run against that folder on a clean machine.

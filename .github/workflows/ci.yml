@@ -1,6 +1,6 @@
 # Continuous integration for Framecut. Private repo, so minutes are billed (Linux 1x,
 # Windows 2x). Only Linux and Windows runners, one job each: Linux tests and lints every
-# portable crate and cross-checks them for macOS (`cargo check-portable`, no linking);
+# portable crate and cross-checks them for macOS (cargo check, no linking);
 # Windows tests and lints the whole workspace. No macOS runners (owner's decision: 10x
 # minutes, and the Linux cross-check keeps the crates portable). Agents' remote checks are
 # check.yml, which shares this file's setup and restores its caches (keep them in step).
@@ -24,6 +24,8 @@ on:
       - 'scripts/screen.sh'
       - '.github/check-crates.sh'
       - '.github/workflows/check.yml'
+      - '.github/workflows/artifact.yml'
+      - 'scripts/run-tests.sh'
   pull_request:
     paths-ignore: *not-built
   workflow_dispatch:
@@ -60,20 +62,18 @@ jobs:
       # ALSA headers for cpal. FFmpeg-Builds' Linux libraries load libva lazily and abort
       # the process when it is missing, so its runtime too (no GPU is needed).
       APT_PACKAGES: libasound2-dev pkg-config libva2 libva-drm2 libva-x11-2
-      # Every crate that must build off Windows (the `check-portable` set plus fc-ffmpeg and
-      # fc-export), with tests and examples. fc-gpu-d3d11 is library-only here (its example
-      # is Windows-only); the macOS cross-check below covers it.
-      CRATES: >-
-        -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform
-        -p fc-render -p fc-catalog -p fc-audio -p fc-playback -p fc-ffmpeg -p fc-export
-        -p fc-waveform -p fc-titles
-      # Every portable crate is held to -D warnings.
-      LINT_STRICT: >-
-        -p fc-core -p fc-timeline -p fc-media -p fc-power -p fc-color -p fc-platform
-        -p fc-render -p fc-catalog -p fc-audio -p fc-export -p fc-ffmpeg -p fc-playback
-        -p fc-waveform -p fc-titles
     steps:
       - uses: actions/checkout@v7
+
+      # Every portable crate (all but the Windows-only ones in .github/crate-sets.sh), with
+      # tests and examples, held to -D warnings; MAC_ARGS also covers fc-gpu-d3d11.
+      - name: Crates
+        run: |
+          . .github/crate-sets.sh
+          args() { for c in "$@"; do printf -- "-p %s " "$c"; done; }
+          echo "CRATES=$(args $PORTABLE)" >> "$GITHUB_ENV"
+          echo "MAC_ARGS=$(args $MAC_CHECKED)" >> "$GITHUB_ENV"
+          echo "portable: $PORTABLE"; echo "macOS cross-check: $MAC_CHECKED"
 
       # The .deb files are cached per runner image: installing them skips `apt-get update`.
       - name: Image
@@ -132,7 +132,7 @@ jobs:
           cache-on-failure: true
 
       - name: Check for macOS (cross, no linking)
-        run: cargo check-portable --locked
+        run: cargo check --locked --target aarch64-apple-darwin $MAC_ARGS
 
       - name: Test
         if: ${{ !cancelled() }}
@@ -145,7 +145,7 @@ jobs:
       # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked --no-deps --all-targets $LINT_STRICT -- -D warnings
+        run: cargo clippy --locked --no-deps --all-targets $CRATES -- -D warnings
 
   windows:
     name: Windows (workspace)
@@ -216,3 +216,46 @@ jobs:
       - name: Clippy (warnings allowed, TODO)
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --no-deps --all-targets -p fc-gpu-d3d11
+
+  # Builds what `scripts/remote.sh --artifact release` builds, so main saves the release cache
+  # those runs restore (artifact.yml). Same setup as the Windows job.
+  windows-release:
+    name: Windows release build
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: LLVM
+        shell: pwsh
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          "[target.x86_64-pc-windows-msvc]`nlinker = '$llvm\lld-link.exe'" | Add-Content "$home_\config.toml"
+
+      - name: Cache FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v6
+        with:
+          path: third_party/ffmpeg
+          key: ffmpeg-win64-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+
+      - name: Fetch FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Build
+        run: cargo build --locked --release --workspace --bins --examples

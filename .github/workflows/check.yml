@@ -37,16 +37,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   RUST_BACKTRACE: 1
   MESSAGE: ${{ github.event.head_commit.message }}
-  # Crates that build and test on Linux. The rest of the workspace is Windows-only.
-  PORTABLE: >-
-    fc-core fc-timeline fc-media fc-power fc-color fc-platform fc-render fc-catalog
-    fc-audio fc-playback fc-ffmpeg fc-export fc-waveform fc-titles
-  # Crates the macOS cross-check covers: the `check-portable` alias, which includes
-  # fc-gpu-d3d11 (Windows-only otherwise, so the Linux job runs for it), but not fc-ffmpeg
-  # or fc-export (FFmpeg's bindings can't be generated for another target here).
-  MAC_CHECKED: >-
-    fc-core fc-timeline fc-media fc-power fc-color fc-platform fc-render fc-catalog
-    fc-audio fc-playback fc-gpu-d3d11 fc-waveform fc-titles
+  # Crate sets (PORTABLE, MAC_CHECKED, WINDOWS_ONLY) come from .github/crate-sets.sh.
   # Same pin as ci.yml (the Linux twin of scripts/fetch-ffmpeg.ps1).
   FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44/ffmpeg-n9.1-54-gc04ebf51dc-linux64-lgpl-shared-9.1.tar.xz
   FFMPEG_SHA256: 6d5cb02fdf3943d23e0bb16027b94ba0a278786a155fff46f7e9c7a6c97a5228

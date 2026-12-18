@@ -4,7 +4,8 @@
 #   bash .github/check-crates.sh linux|windows
 #
 # Reads the `Check-Crates:` trailer from $MESSAGE (the head commit's message); without one,
-# every crate in $PORTABLE. On Linux, crates outside $PORTABLE are dropped. Writes cargo
+# every portable crate. On Linux, crates outside PORTABLE are dropped (the sets come from
+# .github/crate-sets.sh). Writes cargo
 # arguments to $GITHUB_OUTPUT:
 #   args         -p for every crate (may be empty on Linux: only a macOS cross-check)
 #   lib_args     -p for crates with a library (doc tests)
@@ -13,6 +14,7 @@
 set -eu
 os="$1"
 out="${GITHUB_OUTPUT:-/dev/stdout}"
+. .github/crate-sets.sh
 
 requested="$(printf '%s\n' "${MESSAGE:-}" | sed -n 's/^Check-Crates:[[:space:]]*//p' | head -1)"
 [ -n "$requested" ] || requested="$PORTABLE"
