@@ -1,0 +1,15 @@
+# cargo-nextest settings. CI uses the `ci` profile (`cargo nextest run --profile ci`): every
+# test runs in its own process, and one that hangs is killed instead of holding a runner
+# until the job's timeout.
+
+[profile.ci]
+fail-fast = false
+# Runners have 2 vCPUs, and many tests wait on wall-clock timers or I/O; run more at once.
+test-threads = 4
+# Report a test as slow after 15 s (listed at the end); kill it after 8 periods (2 minutes).
+slow-timeout = { period = "15s", terminate-after = 8 }
+# Output of failing tests at the end, where `scripts/remote.sh` looks for it.
+failure-output = "final"
+success-output = "never"
+status-level = "fail"
+final-status-level = "slow"

@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# Remote checks: build, test and lint crates on GitHub Actions instead of this laptop.
+#
+#   scripts/remote.sh [--windows] [--no-linux] [--crates "fc-a fc-b"] [--no-dependents] -- <paths...>
+#   scripts/remote.sh --status
+#   scripts/remote.sh --dry-run ...     # show what would be checked, push nothing
+#
+# Makes a commit of HEAD plus only <paths> (your work, nobody else's) in a private index,
+# pushes it to a throwaway `check/<id>` branch, waits for .github/workflows/check.yml, prints
+# a short result and deletes the branch (also on Ctrl-C, which cancels the run too). No
+# local branch, the shared index or anyone's files are touched. With no paths it checks HEAD.
+#
+# Crates: exactly --crates if given; else the crates owning <paths> (crates/<name>/...) plus
+# every crate depending on them (--no-dependents: owners only); else every portable crate.
+# Linux runs nextest, clippy -D warnings and a macOS cross-check in one job. Windows (2x
+# minutes) runs with --windows, or when a named or owning crate is Windows-only or
+# fc-platform. Windows-only dependents don't start Windows on their own: pass --windows
+# when you change a shared contract they implement.
+#
+# Exit codes: 0 passed, 1 failed, 2 usage, 75 daily budget used up (check locally with
+# scripts/heavy.sh instead). Minutes are billed; the budget is FRAMECUT_REMOTE_BUDGET
+# billed-equivalent minutes per day (default 120; Linux 1x, Windows 2x, each job rounded up
+# to whole minutes), counted in target/.heavy/remote-ledger.
+set -u
+
+PORTABLE="fc-core fc-timeline fc-media fc-power fc-color fc-platform fc-render fc-catalog fc-audio fc-playback fc-ffmpeg fc-export fc-waveform fc-titles"
+WINDOWS_ONLY="fc-gpu-d3d11 fc-app fc-bench fc-export-cli"
+# Crates whose changes start the Windows job (their Windows code is cfg(windows)).
+WINDOWS_TRIGGER="$WINDOWS_ONLY fc-platform"
+WORKFLOW=check.yml
+
+root="$(git rev-parse --show-toplevel)" || exit 2
+cd "$root" || exit 2
+ledger="$root/target/.heavy/remote-ledger"
+budget="${FRAMECUT_REMOTE_BUDGET:-120}"
+case "$budget" in ''|*[!0-9]*) budget=120 ;; esac
+today="$(date +%F)"
+
+spent_today() {
+    [ -f "$ledger" ] || { echo 0; return; }
+    awk -v d="$today" '$1 == d { s += $2 } END { print s + 0 }' "$ledger"
+}
+
+usage() {
+    echo "usage: scripts/remote.sh [--windows] [--no-linux] [--crates \"fc-a fc-b\"] [--no-dependents] -- <paths...>" >&2
+    echo "       scripts/remote.sh --status" >&2
+    exit 2
+}
+
+windows=0 linux=1 crates="" status=0 dependents=1 dry=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --windows) windows=1; shift ;;
+        --no-linux) linux=0; shift ;;
+        --crates) [ $# -ge 2 ] || usage; crates="$2"; dependents=0; shift 2 ;;
+        --no-dependents) dependents=0; shift ;;
+        --status) status=1; shift ;;
+        --dry-run) dry=1; shift ;;
+        --) shift; break ;;
+        -h|--help) usage ;;
+        *) break ;;
+    esac
+done
+
+if [ "$status" = 1 ]; then
+    echo "remote checks today: $(spent_today) of $budget billed minutes"
+    [ -f "$ledger" ] && awk -v d="$today" '$1 == d' "$ledger" | tail -5 | sed 's/^/  /'
+    echo "check branches on origin:"
+    git ls-remote --heads origin 'check/*' | awk '{ sub("refs/heads/", "", $2); print "  " $2 }'
+    gh run list --workflow "$WORKFLOW" -L 5 2>/dev/null | sed 's/^/  /'
+    exit 0
+fi
+
+in_list() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# Workspace crates that `crate` depends on (normal, dev, build or target-specific), from
+# the `fc-x.workspace = true` / `fc-x = { path = ... }` lines of its manifest.
+deps_of() {
+    sed -n -E 's/^[[:space:]]*(fc-[a-z0-9-]+)[[:space:]]*(\.workspace|=).*/\1/p' "crates/$1/Cargo.toml" | sort -u
+}
+
+paths=()
+for p in "$@"; do
+    p="$(printf '%s' "$p" | tr '\\' /)"
+    p="${p#./}"
+    paths+=("$p")
+done
+owners=""
+if [ -z "$crates" ] && [ ${#paths[@]} -gt 0 ]; then
+    for p in "${paths[@]}"; do
+        case "$p" in
+            crates/*) c="${p#crates/}"; c="${c%%/*}"
+                      [ -f "crates/$c/Cargo.toml" ] && ! in_list "$c" "$owners" && owners="$owners $c" ;;
+        esac
+    done
+    crates="$owners"
+    if [ "$dependents" = 1 ] && [ -n "$owners" ]; then
+        # Add crates depending on any crate in the set until nothing changes.
+        all="$(ls crates)"
+        changed=1
+        while [ "$changed" = 1 ]; do
+            changed=0
+            for c in $all; do
+                in_list "$c" "$crates" && continue
+                for d in $(deps_of "$c"); do
+                    if in_list "$d" "$crates"; then crates="$crates $c"; changed=1; break; fi
+                done
+            done
+        done
+    fi
+fi
+[ -n "$(echo $crates)" ] || { crates="$PORTABLE"; owners="none"; }
+crates="$(echo $crates)"
+[ -n "$owners" ] || owners="$crates"   # --crates: the named crates
+any_portable=0
+for c in $crates; do
+    case "$c" in fc-*) ;; *) echo "remote.sh: not a crate: $c" >&2; exit 2 ;; esac
+    [ -f "crates/$c/Cargo.toml" ] || { echo "remote.sh: no crate $c" >&2; exit 2; }
+    in_list "$c" "$PORTABLE" && any_portable=1
+done
+for c in $owners; do
+    in_list "$c" "$WINDOWS_TRIGGER" && windows=1
+done
+[ "$any_portable" = 1 ] || linux=0
+if [ "$linux" = 0 ] && [ "$windows" = 0 ]; then
+    echo "remote.sh: nothing to run (no Linux crates and no --windows)" >&2
+    exit 2
+fi
+if [ "$dry" = 1 ]; then
+    echo "crates: $crates"
+    echo "linux: $linux  windows: $windows"
+    exit 0
+fi
+
+spent="$(spent_today)"
+if [ "$spent" -ge "$budget" ]; then
+    echo "remote.sh: today's budget is used up ($spent of $budget billed minutes)." >&2
+    echo "Check locally instead: scripts/heavy.sh bash -c 'cargo test -p <crate> && cargo clippy -p <crate> --all-targets -- -D warnings'" >&2
+    exit 75
+fi
+
+# The commit: HEAD plus the given paths, built in a private index.
+base="$(git rev-parse HEAD)" || exit 2
+index="$(git rev-parse --git-dir)/remote-sh-$$.index"
+branch="check/$(date -u +%Y%m%d-%H%M%S)-${base:0:8}-$$"
+pushed=0 run="" done=0
+cleanup() {
+    rm -f "$index"
+    if [ -n "$run" ] && [ "$done" = 0 ]; then
+        gh run cancel "$run" >/dev/null 2>&1 && echo "remote.sh: cancelled run $run" >&2
+    fi
+    if [ "$pushed" = 1 ]; then
+        git push -q origin --delete "refs/heads/$branch" 2>/dev/null ||
+            echo "remote.sh: could not delete origin $branch; delete it by hand" >&2
+        pushed=0
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+GIT_INDEX_FILE="$index" git read-tree "$base" || exit 2
+if [ ${#paths[@]} -gt 0 ]; then
+    GIT_INDEX_FILE="$index" git add -A -- "${paths[@]}" || exit 2
+fi
+tree="$(GIT_INDEX_FILE="$index" git write-tree)" || exit 2
+yn() { [ "$1" = 1 ] && echo yes || echo no; }
+commit="$(printf 'remote check: %s\n\n%s\n\nCheck-Crates: %s\nCheck-Linux: %s\nCheck-Windows: %s\n' \
+    "$crates" "$branch" "$crates" "$(yn "$linux")" "$(yn "$windows")" |
+    git commit-tree "$tree" -p "$base")" || exit 2
+
+os="Linux"
+[ "$linux" = 1 ] && [ "$windows" = 1 ] && os="Linux + Windows"
+[ "$linux" = 0 ] && os="Windows"
+echo "remote check of $crates on $os (${commit:0:8}, today $spent of $budget billed minutes)"
+start=$(date +%s)
+out="$(git push -q origin "$commit:refs/heads/$branch" 2>&1)" ||
+    { echo "$out" >&2; echo "remote.sh: push failed" >&2; exit 1; }
+pushed=1
+
+for _ in $(seq 1 24); do
+    run="$(gh run list --workflow "$WORKFLOW" --commit "$commit" -L 1 --json databaseId -q '.[0].databaseId' 2>/dev/null)"
+    [ -n "$run" ] && break
+    sleep 5
+done
+if [ -z "$run" ]; then
+    echo "remote.sh: no run started for $commit within 2 minutes" >&2
+    exit 1
+fi
+echo "run: $(gh run view "$run" --json url -q .url 2>/dev/null)"
+
+# `gh run watch` asks every 15 s; if it drops out (network), look again gently.
+until gh run watch "$run" --exit-status -i 15 >/dev/null 2>&1 ||
+    [ "$(gh run view "$run" --json status -q .status 2>/dev/null)" = completed ]; do
+    sleep 30
+done
+done=1
+conclusion="$(gh run view "$run" --json conclusion -q .conclusion)"
+elapsed=$(( $(date +%s) - start ))
+
+# Per job: name, conclusion, seconds, billed minutes.
+jobs="$(gh run view "$run" --json jobs -q '.jobs[] |
+    (if .conclusion == "skipped" or .startedAt == null or .completedAt == null then 0
+     else ((.completedAt | fromdate) - (.startedAt | fromdate)) end) as $s |
+    (if $s <= 0 then 0 else (($s + 59) / 60 | floor) end) as $m |
+    "\(.name)\t\(.conclusion)\t\($s)\t\(if (.name | startswith("Windows")) then $m * 2 else $m end)"')"
+billed="$(printf '%s\n' "$jobs" | awk -F'\t' '{ s += $4 } END { print s + 0 }')"
+mkdir -p "$(dirname "$ledger")"
+echo "$today $billed $run ${commit:0:8} $crates" >> "$ledger"
+
+[ -n "$jobs" ] || echo "  no jobs ran: is .github/workflows/$WORKFLOW valid in HEAD? (run actionlint)"
+printf '%s\n' "$jobs" | awk -F'\t' 'NF >= 4 && $2 != "skipped" { printf "  %-12s %-9s %dm%02ds\n", $1, $2, $3 / 60, $3 % 60 }'
+printf 'result: %s in %dm%02ds, %s billed minutes (today %s of %s)\n' \
+    "$conclusion" $((elapsed / 60)) $((elapsed % 60)) "$billed" "$(spent_today)" "$budget"
+
+if [ "$conclusion" != success ]; then
+    gh run view "$run" --json jobs -q '.jobs[] | .name as $j | .steps[] |
+        select(.conclusion == "failure") | "  failed step: \($j) / \(.name)"' 2>/dev/null
+    # Failing tests and the first compiler errors, from the failed jobs' logs (color codes
+    # come both as escape bytes and as literal "^[[...m" text).
+    esc="$(printf '\033')"
+    gh run view "$run" --log-failed 2>/dev/null |
+        sed -e "s/${esc}\[[0-9;]*m//g" -e 's/\^\[\[[0-9;]*m//g' |
+        awk -F'\t' '{
+            job = $1; line = $0; sub(/^[^\t]*\t[^\t]*\t[^ ]* ?/, "", line)
+            if (line ~ /^(error(\[E[0-9]+\])?:|[[:space:]]*(FAIL|TIMEOUT|SIGSEGV|SIGABRT|LEAK) \[|thread .* panicked at)/) { ctx = 8 }
+            if (ctx > 0 && n[job] < 40) { print "  [" job "] " line; n[job]++; ctx-- }
+        }'
+    exit 1
+fi
+exit 0
