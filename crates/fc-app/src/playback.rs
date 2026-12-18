@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
 use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
 use fc_playback::{
-    Engine, EngineConfig, PlaybackState, ResolvedSource, SinkPresent, SourceResolver, VideoSink,
+    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource,
+    SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
 use fc_render::RenderLook;
@@ -102,6 +103,17 @@ impl VideoSink for StatusSink {
             return Ok(SinkPresent::default());
         }
         self.inner.show_gap()
+    }
+
+    /// The engine steps preview quality down while frames are at risk; the viewer does the
+    /// rendering, so the request goes straight through.
+    fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
+        self.inner.set_preview_quality(quality, redraw)
+    }
+
+    /// The decode thread hands the decoder's queued GPU work to the viewer early.
+    fn prepare(&self, frame: &VideoFrame) {
+        self.inner.prepare(frame);
     }
 }
 
@@ -308,11 +320,13 @@ impl PlaybackHub {
         })
     }
 
-    /// The window was minimized or covered (`false`), or can be seen again. Hidden, frames are
-    /// skipped instead of drawn, and playback and sound go on. Seen again while paused after
-    /// a skipped frame, the frame under the playhead is drawn again.
+    /// The window was minimized or covered (`false`), or can be seen again. Hidden, the engine
+    /// decodes and draws nothing and releases its queued frames, while the clock and sound go
+    /// on; seen again, it resumes at the clock's frame. A frame already on its way when the
+    /// window hid is skipped by the sink, and drawn again once seen while paused.
     pub fn set_on_screen(&self, on_screen: bool) {
         self.sink.hidden.store(!on_screen, Ordering::Release);
+        self.engine.set_video_visible(on_screen);
         if on_screen
             && self.sink.missed.swap(false, Ordering::AcqRel)
             && self.active_has_program()
@@ -320,6 +334,22 @@ impl PlaybackHub {
         {
             self.engine.seek(self.engine.position());
         }
+    }
+
+    /// Calls `listener` from the engine's present thread when playback becomes at risk or
+    /// recovers, or the preview quality changes. Never per frame.
+    pub fn on_health(&self, listener: impl Fn(PlaybackHealth) + Send + Sync + 'static) {
+        self.engine.on_health(listener);
+    }
+
+    /// The project closed: playback stops, every decoder closes and the viewer lets go of
+    /// its frame. Both programs are forgotten; loading new ones starts afresh.
+    pub fn clear(&self) {
+        self.engine.clear();
+        let mut st = self.state.borrow_mut();
+        st.programs = [None, None];
+        st.times = [Time::ZERO; 2];
+        lock(&self.routing).expect = None;
     }
 
     pub fn transport(self: &Rc<Self>, slot: Slot) -> EngineTransport {
@@ -816,20 +846,21 @@ mod tests {
         assert_eq!(source.status().time, rate.time_of_frame(30));
         assert!(sink.gaps.load(std::sync::atomic::Ordering::SeqCst) >= 3);
 
-        // Minimized or covered: a seek draws nothing. Seen again, the paused frame is drawn.
+        // Minimized or covered: a seek draws nothing (the engine holds the frame, and the sink
+        // skips anything already on its way). Seen again, the held frame is drawn and its
+        // position reported.
         let drawn = || sink.gaps.load(std::sync::atomic::Ordering::SeqCst);
         let before = drawn();
         hub.set_on_screen(false);
         timeline.seek(rate.time_of_frame(50));
-        wait_for(Slot::Timeline, rate.time_of_frame(50));
-        assert_eq!(drawn(), before);
+        assert_eq!(drawn(), before, "nothing reaches the viewer while hidden");
         hub.set_on_screen(true);
+        wait_for(Slot::Timeline, rate.time_of_frame(50));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while drawn() == before && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(drawn(), before + 1);
-        wait_for(Slot::Timeline, rate.time_of_frame(50));
+        assert!(drawn() > before, "the held frame is drawn once seen");
         timeline.seek(rate.time_of_frame(48));
         wait_for(Slot::Timeline, rate.time_of_frame(48));
 

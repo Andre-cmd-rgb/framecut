@@ -16,7 +16,7 @@ use std::sync::Arc;
 use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
-use fc_playback::EngineConfig;
+use fc_playback::{EngineConfig, PlaybackHealth};
 use fc_playback::grade::LutCache;
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
@@ -257,6 +257,8 @@ pub struct Workspace {
     pub(crate) resolver: Arc<CatalogResolver>,
     pub(crate) luts: LutCache,
     pub(crate) hub: Option<Rc<PlaybackHub>>,
+    /// The engine's latest word on playback health (at risk, preview stepped down).
+    pub health: PlaybackHealth,
     /// Autosaved copies offered back at startup or when a project opens.
     pub recovery: RecoveryBar,
     pub(crate) autosave_task: Option<Task<()>>,
@@ -375,6 +377,28 @@ impl Workspace {
             .await;
         });
 
+        // Health changes come from the engine's present thread, rarely (the engine holds a state
+        // for seconds before leaving it), never per frame.
+        let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
+        if let Some(h) = &hub {
+            h.on_health(move |health| {
+                let _ = health_tx.unbounded_send(health);
+            });
+        }
+        let health_task = cx.spawn(async move |this, cx| {
+            while let Some(mut health) = health_rx.next().await {
+                while let Ok(next) = health_rx.try_recv() {
+                    health = next;
+                }
+                if this
+                    .update(cx, |this, cx| this.set_health(health, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut power_rx = init.power_changes;
         let power_task = cx.spawn(async move |this, cx| {
             while let Some(mut profile) = power_rx.next().await {
@@ -489,6 +513,7 @@ impl Workspace {
             resolver,
             luts: LutCache::default(),
             hub,
+            health: PlaybackHealth::default(),
             recovery: RecoveryBar::default(),
             autosave_task: None,
             save_task: None,
@@ -501,7 +526,7 @@ impl Workspace {
             notice_task: None,
             _power: power_watch,
             _transport_subscriptions: subscriptions,
-            _tasks: vec![transport_task, power_task, library_task],
+            _tasks: vec![transport_task, power_task, library_task, health_task],
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
@@ -938,6 +963,14 @@ impl Workspace {
     /// Takes a new power profile: the engine, thumbnails and imports follow it at their next
     /// safe point. While paused, the frame on screen is resolved again if the preview quality
     /// changed; playback is never interrupted to switch.
+    /// The engine's playback health changed. Redraws only when it did.
+    fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
+        if self.health != health {
+            self.health = health;
+            cx.notify();
+        }
+    }
+
     fn set_power_profile(&mut self, profile: PowerProfile, cx: &mut Context<Self>) {
         if profile == self.power {
             return;
@@ -1768,6 +1801,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Playback stops, every decoder of the old project closes and the viewer lets go of
+        // its frame; the new programs load below.
+        if let Some(hub) = &self.hub {
+            hub.clear();
+        }
         self.timeline_transport.pause();
         self.source_transport.pause();
         self.project = project;
