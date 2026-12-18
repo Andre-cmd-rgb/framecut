@@ -7,7 +7,11 @@
 // Order: codes -> Y'PbPr -> R'G'B' -> input curve -> working space (with exposure and white
 // balance folded into the matrix) -> contrast -> saturation -> output (neutral Rec.709 with a
 // highlight shoulder for sources with headroom, or a creative LUT fed with display or
-// re-encoded log signal) -> dither.
+// re-encoded log signal) -> monitor conversion -> dither.
+//
+// vs_main + fs_main draw one source straight into the target. Steps 2-5 (`grade_codes`), 6
+// (`to_monitor`) and 7 (`dither`) are functions of their inputs, so composite.wgsl, appended
+// to this file, runs the same code for every source it blends.
 
 struct Params {
     fmt: vec4<f32>,        // code scale Y, code scale C, plane count, dither amplitude
@@ -150,12 +154,12 @@ fn mul3(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, v: vec3<f32>) -> vec3<f32> 
     return vec3<f32>(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
 }
 
-fn lut_sample(v: vec3<f32>) -> vec3<f32> {
+fn lut_sample(src: Params, lt: texture_3d<f32>, v: vec3<f32>) -> vec3<f32> {
     // Lattice point i sits at the center of texel i, so [0, 1] maps to [0.5/n, 1 - 0.5/n].
-    let n = p.output.z;
-    let t = clamp((v - p.lut_min.xyz) / (p.lut_max.xyz - p.lut_min.xyz), vec3<f32>(0.0), vec3<f32>(1.0));
+    let n = src.output.z;
+    let t = clamp((v - src.lut_min.xyz) / (src.lut_max.xyz - src.lut_min.xyz), vec3<f32>(0.0), vec3<f32>(1.0));
     let coord = (t * (n - 1.0) + vec3<f32>(0.5)) / n;
-    return textureSampleLevel(lut, samp, coord, 0.0).rgb;
+    return textureSampleLevel(lt, samp, coord, 0.0).rgb;
 }
 
 // Highlight roll-off in display-linear light (fc_color::Shoulder): identity up to the knee,
@@ -169,6 +173,67 @@ fn roll_off(x: f32, knee: f32, a: f32) -> f32 {
 
 fn hash(pos: vec2<f32>) -> f32 {
     return fract(sin(dot(pos, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+}
+
+// Steps 2-5 for one source: code values to the output signal, before any monitor conversion
+// or dither. The source's parameters and LUT are arguments, so the compositing passes
+// (composite.wgsl) grade two sources with this same code.
+fn grade_codes(src: Params, lt: texture_3d<f32>, codes: vec3<f32>) -> vec3<f32> {
+    // 2. Y'PbPr and R'G'B'.
+    let ypbpr = vec3<f32>(
+        (codes.x - src.levels.x) / src.levels.y,
+        (codes.y - src.levels.z) / src.levels.w,
+        (codes.z - src.levels.z) / src.levels.w,
+    );
+    let rgb = mul3(src.yuv0, src.yuv1, src.yuv2, ypbpr);
+
+    // 3. Input curve, then working space with exposure and white balance.
+    let lin = tf_decode3(rgb, src.in_tf, src.in_tf2);
+    var w = mul3(src.in0, src.in1, src.in2, lin);
+
+    // 4. Contrast around the pivot, then saturation around Rec.2020 luma.
+    if (src.look.x != 1.0) {
+        w = sign(w) * src.look.y * pow(abs(w) / src.look.y, vec3<f32>(src.look.x));
+    }
+    if (src.look.z != 1.0) {
+        let luma = dot(w, vec3<f32>(0.2627, 0.6780, 0.0593));
+        w = vec3<f32>(luma) + (w - vec3<f32>(luma)) * src.look.z;
+    }
+
+    // 5. Output: Rec.709 primaries, shoulder, clip, curve.
+    var display = max(mul3(src.out0, src.out1, src.out2, w), vec3<f32>(0.0));
+    if (src.shoulder.x > 0.0) {
+        let k = src.shoulder.x;
+        let a = src.shoulder.y;
+        display = vec3<f32>(roll_off(display.x, k, a), roll_off(display.y, k, a), roll_off(display.z, k, a));
+    }
+    display = min(display, vec3<f32>(1.0));
+    var out = tf_encode3(display, vec4<f32>(src.output.x, 0.0, 0.0, 0.0), vec4<f32>(0.0));
+    if (src.output.y > 0.5) {
+        var lut_in = out;
+        if (src.output.y > 1.5) {
+            lut_in = tf_encode3(mul3(src.log0, src.log1, src.log2, w), src.log_tf, src.log_tf2);
+        }
+        out = mix(out, lut_sample(src, lt, lut_in), src.look.w);
+    }
+    return out;
+}
+
+// 6. On an sRGB desktop monitor (srgb_display 1): the light a BT.1886 (gamma 2.4) display
+// would show, re-encoded with the sRGB curve. Otherwise the signal as it is.
+fn to_monitor(signal: vec3<f32>, srgb_display: f32) -> vec3<f32> {
+    if (srgb_display > 0.5) {
+        let light = pow(clamp(signal, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4));
+        return tf_encode3(light, vec4<f32>(2.0, 0.0, 0.0, 0.0), vec4<f32>(0.0));
+    }
+    return signal;
+}
+
+// 7. Dither before quantization: up to `amplitude` (one step of the target, 0 = off) either
+// way, from the pixel position.
+fn dither(color: vec3<f32>, pos: vec2<f32>, amplitude: f32) -> vec3<f32> {
+    let noise = hash(pos) + hash(pos.yx + vec2<f32>(0.37, 0.71)) - 1.0;
+    return color + vec3<f32>(noise * amplitude);
 }
 
 @fragment
@@ -187,52 +252,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         cr = textureSample(plane_v, samp, cuv, 0).r * p.fmt.y;
     }
 
-    // 2. Y'PbPr and R'G'B'.
-    let ypbpr = vec3<f32>(
-        (y - p.levels.x) / p.levels.y,
-        (cb - p.levels.z) / p.levels.w,
-        (cr - p.levels.z) / p.levels.w,
-    );
-    let rgb = mul3(p.yuv0, p.yuv1, p.yuv2, ypbpr);
+    // 2-5. The graded output signal.
+    let signal = grade_codes(p, lut, vec3<f32>(y, cb, cr));
 
-    // 3. Input curve, then working space with exposure and white balance.
-    let lin = tf_decode3(rgb, p.in_tf, p.in_tf2);
-    var w = mul3(p.in0, p.in1, p.in2, lin);
-
-    // 4. Contrast around the pivot, then saturation around Rec.2020 luma.
-    if (p.look.x != 1.0) {
-        w = sign(w) * p.look.y * pow(abs(w) / p.look.y, vec3<f32>(p.look.x));
-    }
-    if (p.look.z != 1.0) {
-        let luma = dot(w, vec3<f32>(0.2627, 0.6780, 0.0593));
-        w = vec3<f32>(luma) + (w - vec3<f32>(luma)) * p.look.z;
-    }
-
-    // 5. Output: Rec.709 primaries, shoulder, clip, curve.
-    var display = max(mul3(p.out0, p.out1, p.out2, w), vec3<f32>(0.0));
-    if (p.shoulder.x > 0.0) {
-        let k = p.shoulder.x;
-        let a = p.shoulder.y;
-        display = vec3<f32>(roll_off(display.x, k, a), roll_off(display.y, k, a), roll_off(display.z, k, a));
-    }
-    display = min(display, vec3<f32>(1.0));
-    var out = tf_encode3(display, vec4<f32>(p.output.x, 0.0, 0.0, 0.0), vec4<f32>(0.0));
-    if (p.output.y > 0.5) {
-        var lut_in = out;
-        if (p.output.y > 1.5) {
-            lut_in = tf_encode3(mul3(p.log0, p.log1, p.log2, w), p.log_tf, p.log_tf2);
-        }
-        out = mix(out, lut_sample(lut_in), p.look.w);
-    }
-
-    // 6. On an sRGB desktop monitor: the light a BT.1886 (gamma 2.4) display would show.
-    if (p.output.w > 0.5) {
-        let light = pow(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4));
-        out = tf_encode3(light, vec4<f32>(2.0, 0.0, 0.0, 0.0), vec4<f32>(0.0));
-    }
-
-    // 7. Dither before quantization to the swap chain.
-    let noise = hash(v.pos.xy) + hash(v.pos.yx + vec2<f32>(0.37, 0.71)) - 1.0;
-    out = out + vec3<f32>(noise * p.fmt.w);
-    return vec4<f32>(out, 1.0);
+    // 6-7. Monitor conversion and dither.
+    return vec4<f32>(dither(to_monitor(signal, p.output.w), v.pos.xy, p.fmt.w), 1.0);
 }

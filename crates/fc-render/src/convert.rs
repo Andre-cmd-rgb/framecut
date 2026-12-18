@@ -592,6 +592,18 @@ mod tests {
                 crate::CONVERT_WGSL,
                 &["vs_convert", "fs_luma", "fs_chroma"][..],
             ),
+            (
+                "grade.wgsl + composite.wgsl",
+                crate::COMPOSITE_WGSL,
+                &[
+                    "vs_main",
+                    "fs_main",
+                    "vs_canvas",
+                    "fs_group",
+                    "fs_group_finish",
+                    "fs_finish",
+                ][..],
+            ),
         ] {
             let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
@@ -630,6 +642,26 @@ mod tests {
                     hlsl.contains("Texture2D<float4> graded : register(t1)"),
                     "{hlsl}"
                 );
+            }
+            if source == crate::COMPOSITE_WGSL {
+                // The registers fc-render's crate docs promise the Direct3D 11 backend.
+                for declaration in [
+                    "cbuffer p : register(b0)",
+                    "Texture2DArray<float4> plane_y : register(t1)",
+                    "Texture3D<float4> lut : register(t4)",
+                    "cbuffer pb : register(b6)",
+                    "Texture2DArray<float4> plane_yb : register(t7)",
+                    "Texture2DArray<float4> plane_vb : register(t9)",
+                    "Texture3D<float4> lut_b : register(t10)",
+                    "cbuffer comp : register(b11)",
+                    "Texture2D<float4> title_a : register(t12)",
+                    "Texture2D<float4> title_b : register(t13)",
+                    "Texture2D<float4> accum : register(t14)",
+                    "nagaGroup0SamplerIndexArray[5]",
+                ] {
+                    assert!(hlsl.contains(declaration), "{declaration}");
+                }
+                assert_eq!(hlsl.matches("nagaSamplerHeap[nagaGroup0").count(), 1);
             }
 
             // Missing bindings otherwise produce invalid Metal attributes, or skip

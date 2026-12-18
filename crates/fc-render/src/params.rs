@@ -168,6 +168,15 @@ pub fn white_balance_gains(temperature: f64, tint: f64) -> [f64; 3] {
     [r / s, g / s, b / s]
 }
 
+/// One step of a target of `bits` (1 to 16), the dither amplitude; 0 (off) for `None` or an
+/// out-of-range depth.
+pub(crate) fn dither_amplitude(bits: Option<u8>) -> f32 {
+    match bits {
+        Some(b @ 1..=16) => 1.0 / ((1u32 << b) - 1) as f32,
+        _ => 0.0,
+    }
+}
+
 /// The shader packing of a curve (see `tf_decode` in grade.wgsl).
 pub(crate) fn curve(c: &TransferCurve) -> Result<([f32; 4], [f32; 4]), ParamsError> {
     Ok(match c {
@@ -250,10 +259,7 @@ pub fn build_params(
 ) -> Result<ShaderParams, ParamsError> {
     let mut p = [[0.0f32; 4]; PARAM_VEC4S];
 
-    let dither = match dither_bits {
-        Some(b @ 1..=16) => 1.0 / ((1u32 << b) - 1) as f32,
-        _ => 0.0,
-    };
+    let dither = dither_amplitude(dither_bits);
     p[idx::LAYOUT] = [
         planes.code_scale,
         planes.code_scale,

@@ -69,9 +69,91 @@ impl UvTransform {
     }
 }
 
+/// Where a decoded picture goes in an `area` and how it reads its texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// The displayed picture fitted into the area ([`fit_rect`]).
+    pub fit: PixelRect,
+    /// Output uv over `fit` to texture uv, for [`crate::build_params`].
+    pub uv: UvTransform,
+}
+
+/// Places the `visible` part of a `texture`-sized surface (padded decoder surfaces are
+/// larger than the picture) into `area`: displayed shape with `pixel_aspect` applied first
+/// (anamorphic proxies), then the clockwise `rotation`; uv offset by the visible origin.
+pub fn place(
+    visible: fc_media::Rect,
+    texture: (u32, u32),
+    rotation: u16,
+    pixel_aspect: (u32, u32),
+    area: (u32, u32),
+) -> Placement {
+    let (w, h) = (visible.width.max(1), visible.height.max(1));
+    let (tw, th) = (texture.0.max(1) as f32, texture.1.max(1) as f32);
+    let (pn, pd) = (
+        u64::from(pixel_aspect.0.max(1)),
+        u64::from(pixel_aspect.1.max(1)),
+    );
+    let square = (((u64::from(w) * pn + pd / 2) / pd).max(1) as u32, h);
+    let displayed = if rotation % 180 == 90 {
+        (square.1, square.0)
+    } else {
+        square
+    };
+    let mut uv = UvTransform::new(rotation, (w as f32 / tw, h as f32 / th));
+    uv.tx += visible.x as f32 / tw;
+    uv.ty += visible.y as f32 / th;
+    Placement {
+        fit: fit_rect(displayed, area),
+        uv,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_fits_the_displayed_shape_and_reads_the_visible_texels() {
+        let rect = |x, y, width, height| fc_media::Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // As the Direct3D 11 renderer places a 1920x1080 picture in a 1920x1088 surface.
+        let p = place(rect(0, 0, 1920, 1080), (1920, 1088), 0, (1, 1), (1280, 720));
+        assert_eq!(p.fit, fit_rect((1920, 1080), (1280, 720)));
+        assert_eq!(p.uv, UvTransform::new(0, (1.0, 1080.0 / 1088.0)));
+        // Anamorphic 4:3 stored as 1440x1080 with 4:3 pixels, then rotated.
+        let p = place(
+            rect(0, 0, 1440, 1080),
+            (1440, 1088),
+            90,
+            (4, 3),
+            (1000, 1000),
+        );
+        assert_eq!(p.fit, fit_rect((1080, 1920), (1000, 1000)));
+        // A visible origin moves every corner by it, for each rotation.
+        for rotation in [0, 90, 180, 270] {
+            let p = place(
+                rect(16, 8, 1920, 1080),
+                (1952, 1104),
+                rotation,
+                (1, 1),
+                (640, 360),
+            );
+            let mut corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+                .map(|q| p.uv.apply(q))
+                .map(|(u, v)| ((u * 1952.0).round() as i32, (v * 1104.0).round() as i32));
+            corners.sort();
+            assert_eq!(
+                corners,
+                [(16, 8), (16, 1088), (1936, 8), (1936, 1088)],
+                "{rotation}"
+            );
+        }
+    }
 
     #[test]
     fn fits_landscape_and_portrait() {

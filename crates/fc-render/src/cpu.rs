@@ -2,16 +2,22 @@
 //!
 //! - [`shade`] mirrors `fs_main` in `grade.wgsl`, in `f32` like the GPU. It takes code
 //!   values instead of sampling textures. Tests compare it with the `fc-color` reference;
-//!   GPU backends compare rendered pixels with it.
+//!   GPU backends compare rendered pixels with it. [`grade`] and [`to_monitor`] are its two
+//!   halves, which compositing uses separately.
+//! - [`side`], [`group`], [`over`], [`half`] and [`finish`] mirror `composite.wgsl`, with
+//!   [`source_uv`] and [`title_texel`] for its geometry; one opaque file through them gives
+//!   [`shade`]'s values bit for bit. [`dither_noise`] matches the shaders' dither in
+//!   distribution only.
 //! - [`convert_luma`], [`convert_chroma`] and [`convert_420`] mirror the export conversion
 //!   in `convert.wgsl` bit for bit: same integer arithmetic, same codes. [`reference_420`]
 //!   is the exact conversion in `f64` that tests hold both against.
 
 use fc_color::{Interpolation, Lut3d, YuvFormat};
 
+use crate::composite::{FILE, NOTHING, SOLID, TITLE};
 use crate::convert::{CHROMA_WEIGHTS, Fixed, SUM_BITS};
 use crate::params::idx;
-use crate::{ConvertParams, ShaderParams, Yuv420};
+use crate::{CompositeParams, ConvertParams, ShaderParams, Yuv420};
 
 fn tf_decode(v: f32, k: [f32; 4], k2: [f32; 4]) -> f32 {
     let kind = k[0];
@@ -94,12 +100,20 @@ fn mul3(m: &[[f32; 4]], v: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
 
-/// Shades one pixel from its code values, without dither.
+/// Shades one pixel from its code values, without dither: `fs_main` in `grade.wgsl`, which is
+/// [`grade`] followed by [`to_monitor`].
 ///
 /// `lut` must be the LUT the params were built with (the shader reads its domain from the
 /// params, this mirror from the LUT); it is sampled trilinearly, as the GPU's filtering does.
 /// With no `lut`, the LUT step is skipped.
 pub fn shade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f32; 3] {
+    to_monitor(grade(params, codes, lut), params.0[idx::OUTPUT][3] > 0.5)
+}
+
+/// Steps 2–5 of `grade.wgsl` (`grade_codes`): code values to the output signal, before the
+/// monitor conversion and dither. Compositing grades each source with this, its params built
+/// by [`crate::source_params`]. `lut` as for [`shade`].
+pub fn grade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f32; 3] {
     let p = &params.0;
     let lv = p[idx::LEVELS];
     let ypbpr = [
@@ -145,11 +159,174 @@ pub fn shade(params: &ShaderParams, codes: [f32; 3], lut: Option<&Lut3d>) -> [f3
             out = [0, 1, 2].map(|i| out[i] + (s[i] - out[i]) * t);
         }
     }
-    if p[idx::OUTPUT][3] > 0.5 {
-        let srgb = [2.0, 0.0, 0.0, 0.0];
-        out = out.map(|v| tf_encode(v.clamp(0.0, 1.0).powf(2.4), srgb, [0.0; 4]));
-    }
     out
+}
+
+/// Step 6 of `grade.wgsl` (`to_monitor`): on an sRGB desktop monitor, the light a BT.1886
+/// (gamma 2.4) display would show, re-encoded with the sRGB curve; otherwise `signal` as it is.
+pub fn to_monitor(signal: [f32; 3], srgb_display: bool) -> [f32; 3] {
+    if srgb_display {
+        let srgb = [2.0, 0.0, 0.0, 0.0];
+        signal.map(|v| tf_encode(v.clamp(0.0, 1.0).powf(2.4), srgb, [0.0; 4]))
+    } else {
+        signal
+    }
+}
+
+/// The dither noise `grade.wgsl` adds at the pixel whose center is `(x, y)`, before scaling
+/// by the amplitude: in [−1, 1), triangular around 0. GPUs compute `sin` with less precision,
+/// so this matches them in distribution, not value.
+pub fn dither_noise(x: f32, y: f32) -> f32 {
+    let hash = |x: f32, y: f32| {
+        // The shader's 43758.5453, spelled as the f32 it becomes.
+        let s = (x * 12.9898 + y * 78.233).sin() * 43_758.547;
+        s - s.floor()
+    };
+    hash(x, y) + hash(y + 0.37, x + 0.71) - 1.0
+}
+
+/// The center of `pixel`, as `@builtin(position)` gives it.
+fn center(pixel: (u32, u32)) -> [f32; 2] {
+    [pixel.0 as f32 + 0.5, pixel.1 as f32 + 0.5]
+}
+
+/// `in_rect` in `composite.wgsl`.
+fn in_rect(r: [f32; 4], pos: [f32; 2]) -> bool {
+    pos[0] >= r[0] && pos[1] >= r[1] && pos[0] < r[2] && pos[1] < r[3]
+}
+
+/// The luma and chroma uv a file side reads at `pixel` (`file_side` in `composite.wgsl`),
+/// or `None` outside its fit, where the side shows its matte. `source` is the side's params.
+pub fn source_uv(
+    params: &CompositeParams,
+    side: usize,
+    source: &ShaderParams,
+    pixel: (u32, u32),
+) -> Option<([f32; 2], [f32; 2])> {
+    let (r, pos) = (params.rect(side), center(pixel));
+    if !in_rect(r, pos) {
+        return None;
+    }
+    let q = [
+        (pos[0] - r[0]) / (r[2] - r[0]),
+        (pos[1] - r[1]) / (r[3] - r[1]),
+    ];
+    let (u0, u1) = (source.0[idx::UV0], source.0[idx::UV1]);
+    let uv = [
+        u0[0] * q[0] + u0[1] * q[1] + u0[2],
+        u1[0] * q[0] + u1[1] * q[1] + u1[2],
+    ];
+    Some((uv, [uv[0] + u0[3], uv[1] + u1[3]]))
+}
+
+/// The crop texel a title side reads at `pixel` (`title_side`), or `None` outside the crop,
+/// where it is transparent black.
+pub fn title_texel(params: &CompositeParams, side: usize, pixel: (u32, u32)) -> Option<(u32, u32)> {
+    let (r, pos) = (params.rect(side), center(pixel));
+    in_rect(r, pos).then_some(((pos[0] - r[0]) as u32, (pos[1] - r[1]) as u32))
+}
+
+/// What a side reads, for [`side`].
+#[derive(Clone, Copy)]
+pub enum SideSample<'a> {
+    /// A file: its params, its LUT (as for [`shade`]), and its code values at a luma and a
+    /// chroma uv, as its planes would be sampled there.
+    File {
+        source: &'a ShaderParams,
+        lut: Option<&'a Lut3d>,
+        codes: &'a dyn Fn([f32; 2], [f32; 2]) -> [f32; 3],
+    },
+    /// A title: its crop's RGBA16 texel at `(x, y)`.
+    Title(&'a dyn Fn(u32, u32) -> [u16; 4]),
+    /// A solid color or nothing: the params hold everything.
+    Params,
+}
+
+impl std::fmt::Debug for SideSample<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SideSample::File { .. } => "SideSample::File",
+            SideSample::Title(_) => "SideSample::Title",
+            SideSample::Params => "SideSample::Params",
+        })
+    }
+}
+
+/// `side_a` / `side_b` in `composite.wgsl`: side `side`'s premultiplied color at `pixel`,
+/// before its factor.
+///
+/// # Panics
+///
+/// If a file or title side gets no [`SideSample`] of its kind.
+pub fn side(
+    params: &CompositeParams,
+    side: usize,
+    pixel: (u32, u32),
+    sample: SideSample,
+) -> [f32; 4] {
+    match (params.kinds[side], sample) {
+        (FILE, SideSample::File { source, lut, codes }) => {
+            match source_uv(params, side, source, pixel) {
+                Some((luma, chroma)) => {
+                    let [r, g, b] = grade(source, codes(luma, chroma), lut);
+                    [r, g, b, 1.0]
+                }
+                None => params.color(side),
+            }
+        }
+        (TITLE, SideSample::Title(texel)) => match title_texel(params, side, pixel) {
+            Some((x, y)) => texel(x, y).map(|v| f32::from(v) / 65535.0),
+            None => [0.0; 4],
+        },
+        (SOLID, _) => params.color(side),
+        (NOTHING, _) => [0.0; 4],
+        (kind, _) => panic!("side {side} of kind {kind} needs its sample"),
+    }
+}
+
+/// `group_color` in `composite.wgsl`: the group's premultiplied `L` from its sides' colors
+/// ([`side`]). A side or dip with factor 0 is left out, as the shader never evaluates it.
+pub fn group(params: &CompositeParams, a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [fa, fb, fd, _] = params.factors;
+    let mut l = [0.0; 4];
+    if fa != 0.0 {
+        l = a.map(|v| fa * v);
+    }
+    if fb != 0.0 {
+        l = [0, 1, 2, 3].map(|i| l[i] + fb * b[i]);
+    }
+    if fd != 0.0 {
+        let dip = [params.dip[0], params.dip[1], params.dip[2], 1.0];
+        l = [0, 1, 2, 3].map(|i| l[i] + fd * dip[i]);
+    }
+    l
+}
+
+/// The accumulation blend, premultiplied over: `L + (1 − L.a)·D`.
+pub fn over(l: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    [0, 1, 2, 3].map(|i| l[i] + (1.0 - l[3]) * d[i])
+}
+
+/// `v` as the `R16G16B16A16_FLOAT` accumulator stores it: the nearest IEEE binary16 value,
+/// ties to even, infinite beyond its range.
+pub fn half(v: f32) -> f32 {
+    if !v.is_finite() || v == 0.0 {
+        return v;
+    }
+    let a = v.abs();
+    // Halfway between the largest half (65504) and the next step rounds up to infinity.
+    if a >= 65520.0 {
+        return f32::INFINITY.copysign(v);
+    }
+    // binary16 keeps 10 fraction bits down to 2^-14, then a fixed step of 2^-24.
+    let exponent = (a.to_bits() >> 23) as i32 - 127;
+    let step = f32::powi(2.0, exponent.max(-14) - 10);
+    ((a / step).round_ties_even() * step).copysign(v)
+}
+
+/// `finished` in `composite.wgsl` without dither: the blended signal for the target.
+pub fn finish(params: &CompositeParams, signal: [f32; 3]) -> [f32; 3] {
+    to_monitor(signal, params.finish[0] > 0.5)
 }
 
 /// `rgb16` in `convert.wgsl` for one channel: the 16-bit code of a texel value. For a
