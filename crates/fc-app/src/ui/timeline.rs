@@ -2154,6 +2154,49 @@ mod tests {
         assert!(clip_box(&scale, s(10), s(1), TrackKind::Video, 2000.0, row).is_none());
     }
 
+    /// A press trims at a clip's edge only where that edge is: not where a clip that starts or
+    /// ends off screen is cut at the lanes' edge, and never outside the clip's own box.
+    #[test]
+    fn trim_zones_are_at_real_edges_and_inside_the_clip() {
+        let mut scale = TimeScale::new(FrameRate::FPS_24);
+        scale.px_per_frame = 10.0; // one second is 240 px
+        let s = Time::from_secs_int;
+        let (lanes_w, row) = (1000.0, VIDEO_ROW);
+        let inside = clip_box(&scale, s(1), s(1), TrackKind::Video, lanes_w, row).unwrap();
+        assert!(!inside.cut_left && !inside.cut_right);
+        // Scrolled 1.5 s in, a ten-second clip from 1 s passes through both edges: its box is
+        // the lanes' width (and 4 px more each side), and neither side of it is an edge.
+        scale.scroll_frames = 36.0;
+        let passing = clip_box(&scale, s(1), s(10), TrackKind::Video, lanes_w, row).unwrap();
+        assert_eq!((passing.left, passing.width), (-4.0, 1007.0));
+        assert!(passing.cut_left && passing.cut_right);
+        // Its end in view: the tail is real.
+        let ending = clip_box(&scale, s(1), s(2), TrackKind::Video, lanes_w, row).unwrap();
+        assert!(ending.cut_left && !ending.cut_right);
+        // An edge a few pixels outside the lanes still shows part of its zone.
+        scale.scroll_frames = 24.3;
+        let near = clip_box(&scale, s(1), s(1), TrackKind::Video, lanes_w, row).unwrap();
+        assert_eq!(near.left, -3.0);
+        assert!(!near.cut_left);
+
+        let at = |left: f32, width: f32| {
+            Bounds::new(point(px(left), px(3.)), size(px(width), px(38.)))
+        };
+        let span = |zone: Option<Bounds<Pixels>>| zone.map(|z| (z.origin.x, z.size.width));
+        let (head, tail) = edge_zones(at(100., 200.), (true, true));
+        assert_eq!(head, Some(at(100., EDGE_GRAB)));
+        assert_eq!(tail, Some(at(294., EDGE_GRAB)));
+        // No zone at an edge that is off screen.
+        let (head, tail) = edge_zones(at(-4., 1007.), (false, false));
+        assert_eq!((head, tail), (None, None));
+        let (head, tail) = edge_zones(at(-4., 500.), (false, true));
+        assert_eq!((head, span(tail)), (None, Some((px(490.), px(EDGE_GRAB)))));
+        // A clip 2 px wide is all zone, and its zones don't reach over the clips beside it.
+        let (head, tail) = edge_zones(at(100., 2.), (true, true));
+        assert_eq!(span(head), Some((px(100.), px(2.))));
+        assert_eq!(head, tail);
+    }
+
     /// The lane cache holds each track's clips in order with their labels, so a redraw finds
     /// the visible ones by binary search.
     #[test]
