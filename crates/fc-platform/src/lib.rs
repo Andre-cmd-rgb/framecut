@@ -49,6 +49,8 @@ mod windows;
 #[cfg(windows)]
 mod windows_battery;
 #[cfg(windows)]
+mod windows_crash;
+#[cfg(windows)]
 mod windows_device;
 #[cfg(windows)]
 mod windows_emi;
@@ -116,4 +118,72 @@ pub fn energy_meter() -> EnergyMeter {
         sources.extend(energy::BatterySource::open(macos::battery));
     }
     EnergyMeter::from_sources(sources)
+}
+
+/// Crash dumps of this app, written by the OS when the process crashes, to diagnose a crash
+/// after the fact (open them with the build's `.pdb` for symbols). Off unless the app turns
+/// them on; the setting is per user and per executable and lasts until turned off.
+///
+/// On Windows, Windows Error Reporting writes them (`LocalDumps` in the current user's
+/// registry hive, for this executable's file name). It catches what in-process handlers
+/// can't: a heap corruption ends the process with a fail-fast that skips them. Dumps are
+/// WER's default type, minidumps with every thread's stack (the type can only be set
+/// machine-wide). Other platforms have no adapter yet.
+pub mod crash_dumps {
+    use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    fn exe_name() -> Result<String, String> {
+        let exe =
+            std::env::current_exe().map_err(|e| format!("can't find this executable: {e}"))?;
+        exe.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| "this executable has no file name".to_string())
+    }
+
+    /// Writes a dump into `folder` (created if missing) whenever this executable crashes,
+    /// keeping the newest `keep` (at least one).
+    pub fn enable(folder: &Path, keep: u32) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+            crate::windows_crash::enable(
+                crate::windows_crash::LOCAL_DUMPS,
+                &exe_name()?,
+                folder,
+                keep,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (folder, keep);
+            Err("crash dumps are not supported on this platform yet".into())
+        }
+    }
+
+    /// Stops writing dumps for this executable. Dumps already written stay.
+    pub fn disable() -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            crate::windows_crash::disable(crate::windows_crash::LOCAL_DUMPS, &exe_name()?)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    }
+
+    /// Where dumps of this executable go, if they are on.
+    pub fn folder() -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            let exe = exe_name().ok()?;
+            crate::windows_crash::current(crate::windows_crash::LOCAL_DUMPS, &exe)
+                .map(|(folder, _)| folder)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
 }
