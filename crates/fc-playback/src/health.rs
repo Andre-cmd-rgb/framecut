@@ -10,7 +10,10 @@
 //! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs). When the
 //! trouble repeats within the same at-risk stretch (a decoder or renderer that can't keep up,
 //! rather than one slow moment) the engine also asks the viewer for
-//! [`PreviewQuality::Reduced`]. The frame rate, the audio clock and export are never touched.
+//! [`PreviewQuality::Reduced`]. It steps back up after the same healthy stretch, and after
+//! twice as long each further time it had to step down while playing, so a picture too heavy
+//! at full quality settles at reduced quality rather than stepping up and down every few
+//! seconds. The frame rate, the audio clock and export are never touched.
 
 use std::time::{Duration, Instant};
 
@@ -74,6 +77,9 @@ pub(crate) struct Shown {
     pub draining: bool,
 }
 
+/// The longest playback must stay healthy before the preview steps back up.
+const MAX_HOLD: Duration = Duration::from_secs(32);
+
 #[derive(Debug, Default)]
 pub(crate) struct RiskMonitor {
     at_risk: bool,
@@ -85,6 +91,12 @@ pub(crate) struct RiskMonitor {
     run_frames: usize,
     /// Signs of trouble since playback last became at risk.
     episode: u32,
+    /// The preview is stepped down (see [`RiskMonitor::step_down`]).
+    reduced: bool,
+    /// Step-downs since playback started. Each doubles how long playback must stay healthy
+    /// before stepping back up, so a picture too heavy at full quality settles at reduced
+    /// quality instead of stepping up and back down every few seconds.
+    step_downs: u32,
 }
 
 fn low_water(capacity: usize) -> usize {
@@ -100,10 +112,20 @@ impl RiskMonitor {
         self.at_risk
     }
 
-    /// At risk, and the trouble repeated: worth stepping preview quality down. One slow
-    /// moment is not, since a smaller picture wouldn't have helped it.
-    pub fn sustained(&self) -> bool {
-        self.at_risk && self.episode >= 2
+    /// Worth rendering the preview at reduced quality: the trouble repeated within one
+    /// at-risk stretch (one slow moment is not enough, since a smaller picture wouldn't have
+    /// helped it), and playback hasn't been healthy for long enough since. That takes
+    /// [`RECOVER`] after the first step-down and twice as long after each further one, up to
+    /// [`MAX_HOLD`].
+    pub fn step_down(&self) -> bool {
+        self.reduced
+    }
+
+    /// Healthy time needed to step back up.
+    fn hold(&self) -> Duration {
+        RECOVER
+            .saturating_mul(1 << self.step_downs.saturating_sub(1).min(8))
+            .min(MAX_HOLD)
     }
 
     /// Takes in a shown frame. Returns the new state when it changed.
@@ -125,12 +147,15 @@ impl RiskMonitor {
         if trouble {
             return self.trouble(f.at);
         }
-        let recovered = self.at_risk
-            && (f.draining || f.queue_depth >= high_water(f.capacity))
-            && self
-                .last_trouble
-                .is_none_or(|t| f.at.saturating_duration_since(t) >= RECOVER);
-        if recovered {
+        let healthy = f.draining || f.queue_depth >= high_water(f.capacity);
+        let quiet_for = |hold: Duration| {
+            self.last_trouble
+                .is_none_or(|t| f.at.saturating_duration_since(t) >= hold)
+        };
+        if self.reduced && healthy && quiet_for(self.hold()) {
+            self.reduced = false;
+        }
+        if self.at_risk && healthy && quiet_for(RECOVER) {
             self.at_risk = false;
             return Some(false);
         }
@@ -143,6 +168,10 @@ impl RiskMonitor {
         self.last_trouble = Some(at);
         if self.at_risk {
             self.episode = self.episode.saturating_add(1);
+            if self.episode >= 2 && !self.reduced {
+                self.reduced = true;
+                self.step_downs = self.step_downs.saturating_add(1);
+            }
             return None;
         }
         self.at_risk = true;
@@ -220,7 +249,7 @@ mod tests {
         let mut r = Run::new();
         r.healthy(60);
         assert_eq!(r.show(17, 2, 0.3), Some(true));
-        assert!(!r.monitor.sustained(), "one slow moment: no quality step");
+        assert!(!r.monitor.step_down(), "one slow moment: no quality step");
         // Healthy again at once, but not for long enough.
         let early = r.healthy((RECOVER.as_secs_f64() * 60.0) as u32 - 5);
         assert!(early.is_empty(), "{early:?}");
@@ -240,8 +269,42 @@ mod tests {
             changes.extend(r.healthy(59));
         }
         assert_eq!(changes, vec![true], "entered once, never left in between");
-        assert!(r.monitor.sustained(), "repeated trouble steps quality down");
+        assert!(r.monitor.step_down(), "repeated trouble steps quality down");
         assert_eq!(r.healthy(200), vec![false]);
+        assert!(
+            !r.monitor.step_down(),
+            "and back up after two quiet seconds"
+        );
+    }
+
+    #[test]
+    fn a_picture_too_heavy_at_full_quality_steps_back_up_less_and_less_often() {
+        let mut r = Run::new();
+        r.healthy(60);
+        // Full quality can't keep up (every tenth frame is late); reduced quality can.
+        let (mut ups, mut was) = (Vec::new(), false);
+        for i in 0..60 * 60 {
+            let late = if !r.monitor.step_down() && i % 10 == 0 {
+                12.0
+            } else {
+                0.3
+            };
+            r.show(17, 0, late);
+            let now = r.monitor.step_down();
+            if was && !now {
+                ups.push(r.frame);
+            }
+            was = now;
+        }
+        // Back up after 2, 4, 8 and 16 s at reduced quality: not every couple of seconds.
+        let gaps: Vec<u32> = ups.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(ups.len() <= 5, "stepped up {} times: {ups:?}", ups.len());
+        assert!(gaps.windows(2).all(|g| g[1] > g[0] * 3 / 2), "{gaps:?}");
+        assert!(was, "settled at reduced quality");
+        // Pausing forgets it: the next run starts at full quality with the short hold.
+        r.monitor.reset();
+        assert!(!r.monitor.step_down());
+        assert_eq!(r.monitor.hold(), RECOVER);
     }
 
     #[test]

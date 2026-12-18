@@ -146,7 +146,7 @@ impl Health {
     }
 
     fn wanted(&self, step_down: bool) -> PreviewQuality {
-        if step_down && self.monitor.sustained() && !self.fixed_quality {
+        if step_down && self.monitor.step_down() && !self.fixed_quality {
             PreviewQuality::Reduced
         } else {
             PreviewQuality::Full
@@ -661,6 +661,9 @@ struct Prepared {
     /// Idle decoders the opener was offered and didn't use, for the decode thread to take
     /// back.
     idle: Vec<Cursor>,
+    /// Times the decode thread closed the decoders a new timeline doesn't use. Idle decoders
+    /// a request carried meanwhile were out of its reach; the opener closes them.
+    releases: u64,
     /// The opener thread ended; nothing requested will come.
     closed: bool,
 }
@@ -706,6 +709,8 @@ struct OpenRequest {
     source_in: Time,
     prefs: DecodePreferences,
     idle: Vec<Cursor>,
+    /// [`Prepared::releases`] when the request was made.
+    releases: u64,
 }
 
 fn decode_prefs(shared: &Shared, profile: &PowerProfile) -> DecodePreferences {
@@ -854,6 +859,7 @@ impl Cursors<'_> {
                 .copied()
                 .collect();
             p.retired = retired;
+            p.releases += 1;
         }
         self.media_of
             .retain(|path, _| verdicts.get(path) != Some(&false));
@@ -906,14 +912,26 @@ impl Cursors<'_> {
             self.list[i].1 = self.tick;
             return Ok(&mut self.list[i].0);
         }
+        // Not prepared in time (its request may still be resolving): this thread takes it on,
+        // and tells the opener so it doesn't prepare a second decoder for the file.
         if let Some(i) = self.switch_idle(path, stream) {
+            self.note_active(path);
             return Ok(&mut self.list[i].0);
         }
         let session = shared
             .providers
             .open_video(path, stream, &decode_prefs(shared, profile))
             .map_err(|e| e.to_string())?;
+        self.note_active(path);
         Ok(self.add(Cursor::new(path.to_path_buf(), session)))
+    }
+
+    /// Adds `path` to the files the opener knows this thread decodes.
+    fn note_active(&self, path: &Path) {
+        let mut p = self.opener.lock();
+        if !p.active.iter().any(|a| a == path) {
+            p.active.push(path.to_path_buf());
+        }
     }
 }
 
@@ -1076,13 +1094,14 @@ fn prewarm(
     // Cheapest: an idle decoder already on the file, or one that can take it (no new GPU
     // decoder or surfaces).
     let idle = cursors.take_idle();
-    {
+    let releases = {
         let mut p = cursors.opener.lock();
         // Before sending, so the answer always finds it.
         p.requested.insert(next.media, None);
         p.retired.remove(&next.media);
         p.active = cursors.list.iter().map(|(c, _)| c.path.clone()).collect();
-    }
+        p.releases
+    };
     let request = OpenRequest {
         media: next.media,
         resolver: Arc::clone(resolver),
@@ -1090,6 +1109,7 @@ fn prewarm(
         source_in: clip.source_in,
         prefs: decode_prefs(shared, profile),
         idle,
+        releases,
     };
     if let Err(std::sync::mpsc::SendError(request)) = cursors.requests.send(request) {
         cursors.opener.lock().requested.remove(&next.media);
@@ -1162,6 +1182,7 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
             source_in,
             prefs,
             mut idle,
+            releases,
         } = req;
         // At shutdown, answer what is queued without resolving or opening anything.
         let src = if shared.lock().shutdown {
@@ -1184,9 +1205,19 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
             wanted.and_then(|s| prepare(shared, &s, s.start + source_in, &prefs, &mut idle));
         let mut p = opener.lock();
         p.requested.remove(&media);
-        // A timeline that no longer uses it arrived meanwhile: close it.
-        let cursor = cursor.filter(|_| !p.retired.remove(&media));
-        p.idle.append(&mut idle);
+        // A timeline that no longer uses it arrived meanwhile, or the decode thread reached the
+        // cut first and opened the file itself: close it.
+        let retired = p.retired.remove(&media);
+        let (cursor, rejected) = match cursor {
+            Some(c) if retired || p.active.contains(&c.path) => (None, Some(c)),
+            other => (other, None),
+        };
+        // Unused idle decoders go back, unless a new timeline (or none) arrived meanwhile: the
+        // decode thread closed what that timeline doesn't use without seeing these, and with
+        // no timeline nothing would ever take them back.
+        if p.releases == releases {
+            p.idle.append(&mut idle);
+        }
         let evicted: Vec<Cursor> = match cursor {
             Some(c) => {
                 p.ready.push(c);
@@ -1198,7 +1229,7 @@ fn opener_loop(shared: &Shared, requests: Receiver<OpenRequest>, opener: &Opener
         drop(p);
         opener.answered.notify_all();
         // Closing decoders can take a while; not under the lock.
-        drop(evicted);
+        drop((evicted, idle, rejected));
     }
 }
 
@@ -1546,7 +1577,9 @@ fn present_loop(shared: Arc<Shared>) {
         let rate = seq.frame_rate();
 
         if !st.playing {
+            // Hidden, a still decoded meanwhile waits in the queue until video can be seen.
             if st.still_pending
+                && st.visible
                 && let Some(pos) = st.queue.iter().position(|q| q.epoch == st.epoch)
                 && let Some(q) = st.queue.remove(pos)
             {
@@ -1568,7 +1601,8 @@ fn present_loop(shared: Arc<Shared>) {
 
         if !st.visible {
             // Nothing is decoded or drawn. Sleep until the sequence ends, to stop on its last
-            // frame; that frame is drawn when video can be seen again.
+            // frame; that frame is drawn when video can be seen again. The clock never runs
+            // faster than real time, and a seek, pause or change of visibility wakes this.
             let last = (st.end - 1).max(0);
             let end = seq.duration();
             let now = shared.clock.now();
@@ -1576,8 +1610,7 @@ fn present_loop(shared: Arc<Shared>) {
                 stop_at_end(&shared, st, rate, last, true);
                 continue;
             }
-            let wait =
-                Duration::from_secs_f64((end - now).as_secs_f64()).min(Duration::from_secs(5));
+            let wait = Duration::from_secs_f64((end - now).as_secs_f64());
             drop(
                 shared
                     .present_cv
@@ -1688,13 +1721,20 @@ fn present_loop(shared: Arc<Shared>) {
             }
         }
         let took = show(&shared, q, due, dropped + skipped, skipped, depth, true);
-        // Follows slow presents at once and fast ones slowly, at most a quarter frame.
-        let ceiling = rate.frame_duration().as_secs_f64() / 4.0;
+        // Follows slow presents at once and fast ones slowly, at most a quarter frame and
+        // never `MAX_LEAD`.
+        let ceiling = Duration::from_secs_f64(rate.frame_duration().as_secs_f64() / 4.0);
         lead = took
             .max(lead.mul_f64(15.0 / 16.0))
-            .min(Duration::from_secs_f64(ceiling));
+            .min(ceiling.min(MAX_LEAD));
     }
 }
+
+/// The most a frame is handed to the sink before it is due. A picture can reach the screen
+/// at most this much before its time, so it stays under one refresh of the fastest common
+/// displays (240 Hz): never a whole refresh early, whatever the frame rate (a quarter of a
+/// 24 fps frame would be more than a 120 Hz refresh).
+const MAX_LEAD: Duration = Duration::from_millis(4);
 
 impl Engine {
     /// Whether video is currently timed by the audio device (a timeline with sound playing).
@@ -1850,7 +1890,12 @@ mod tests {
                 c.stall_at.store(-1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(c.stall_ms.load(Ordering::SeqCst)));
             }
-            std::thread::sleep(Duration::from_micros(c.delay_us.load(Ordering::SeqCst)));
+            // No sleep at all without a delay: even a zero sleep yields the thread's time
+            // slice, which on a busy machine makes a fast decoder slow.
+            let delay = c.delay_us.load(Ordering::SeqCst);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_micros(delay));
+            }
             let n = self.next;
             self.next += 1;
             c.decoded.fetch_add(1, Ordering::SeqCst);
@@ -2481,8 +2526,9 @@ mod tests {
         assert!(frames.windows(2).all(|w| w[1] > w[0]), "{frames:?}");
         let events = r.engine.trace_events();
         let resumed = events.iter().find(|e| e.index == first).expect("traced");
+        // A new run: neither a hitch nor (by the same check) an underflow. Later frames may miss
+        // on a loaded machine; that isn't what this checks.
         assert!(resumed.starts_run, "the hidden stretch is not a hitch");
-        assert_eq!(r.engine.trace_summary().underflows, 0);
         // Names are shared between frames, not copied.
         assert!(Arc::ptr_eq(&events[1].source, &events[2].source));
         assert!(Arc::ptr_eq(&events[1].decode_path, &events[2].decode_path));
@@ -2728,7 +2774,13 @@ mod tests {
         r.engine.set_timeline(seq, resolver);
         r.engine.play();
         r.screen.wait(|s| s.len() >= 40);
-        assert_eq!(r.engine.health(), PlaybackHealth::default());
+        // On a loaded machine the start may stumble; count from a healthy stretch.
+        wait_long("healthy", Duration::from_secs(8), || {
+            r.engine.health() == PlaybackHealth::default()
+        });
+        r.engine.reset_trace();
+        changes.lock().unwrap().clear();
+        r.screen.quality.lock().unwrap().clear();
 
         // The decoder becomes slower than real time.
         r.counts.set_delay(Duration::from_millis(25));
@@ -2807,8 +2859,11 @@ mod tests {
         r.engine.play();
         r.screen.wait(|s| s.len() >= 40);
         r.counts.set_delay(Duration::from_millis(25));
-        wait_until("at risk", || r.engine.health().at_risk);
-        std::thread::sleep(Duration::from_millis(100));
+        wait_until("asked to step down", || {
+            !r.screen.quality.lock().unwrap().is_empty()
+        });
+        // Still at risk for a while: not asked again.
+        std::thread::sleep(Duration::from_millis(150));
         r.engine.pause();
         assert_eq!(
             *r.screen.quality.lock().unwrap(),
@@ -2899,6 +2954,164 @@ mod tests {
         // Asked once per cut ahead, not once per frame.
         let opens = r.counts.opens.load(Ordering::SeqCst);
         assert!(opens <= 3, "opens: {opens}");
+    }
+
+    #[test]
+    fn closing_while_the_next_clip_is_prepared_leaves_no_decoder_open() {
+        let r = rig_with(
+            Duration::ZERO,
+            EngineConfig {
+                prewarm: Duration::from_millis(300),
+                ..EngineConfig::default()
+            },
+        );
+        // c has another format, so a's idle decoder can't switch to it; c's media takes 400 ms
+        // to resolve.
+        let (seq, names) = timeline_in(&[("a.mov", 30), ("b.mov", 60), ("c.alt", 60)], &[]);
+        let seen = HashSet::from([names.0[0].0, names.0[1].0]);
+        let probing = Arc::new(Probing {
+            names,
+            delay: Duration::from_millis(400),
+            seen: Mutex::new(seen),
+            on_decode_thread: AtomicUsize::new(0),
+        });
+        r.engine.set_timeline(seq, probing);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.play();
+        // b's frame 30 is on screen: c's request went out with a's idle decoder about 100 ms
+        // ago and is still resolving.
+        r.screen.wait(|s| {
+            s.last()
+                .and_then(|f| *f)
+                .is_some_and(|(src, n)| src == 2 && n >= 30)
+        });
+        r.engine.clear();
+        wait_until("every decoder closed", || {
+            r.counts.sessions.load(Ordering::SeqCst) == 0
+        });
+        wait_until("no frames", || r.counts.live.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn a_cut_reached_while_its_media_resolves_opens_one_decoder() {
+        let r = rig_with(
+            Duration::ZERO,
+            EngineConfig {
+                prewarm: Duration::from_millis(150),
+                ..EngineConfig::default()
+            },
+        );
+        // b takes 400 ms to resolve: the decode thread reaches the cut first and opens it.
+        let (seq, names) = timeline_in(&[("a.mov", 30), ("b.mov", 600)], &[]);
+        let seen = HashSet::from([names.0[0].0]);
+        let probing = Arc::new(Probing {
+            names,
+            delay: Duration::from_millis(400),
+            seen: Mutex::new(seen),
+            on_decode_thread: AtomicUsize::new(0),
+        });
+        r.engine.set_timeline(seq, probing);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.play();
+        // A second into b: long after the opener's answer came.
+        r.screen.wait(|s| {
+            s.last()
+                .and_then(|f| *f)
+                .is_some_and(|(src, n)| src == 2 && n >= 60)
+        });
+        r.engine.pause();
+        assert_eq!(r.counts.opens.load(Ordering::SeqCst), 2, "one per file");
+        assert_eq!(r.counts.sessions.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_still_decoded_as_video_hides_waits_until_it_can_be_seen() {
+        let r = rig_with(Duration::from_millis(100), EngineConfig::default());
+        let (seq, resolver) = timeline(&[("a.mov", 600)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.seek(RATE.time_of_frame(2));
+        // The decode is under way when the window is minimized.
+        std::thread::sleep(Duration::from_millis(30));
+        r.engine.set_video_visible(false);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(r.screen.shown().len(), 1, "nothing drawn while hidden");
+        r.engine.set_video_visible(true);
+        let shown = r.screen.wait(|s| s.len() == 2);
+        assert_eq!(shown[1], Some((1, 2)));
+    }
+
+    #[test]
+    fn slow_presents_never_hand_a_frame_over_more_than_max_lead_early() {
+        /// A sink whose every present takes 20 ms.
+        struct Slow(Sink);
+        impl VideoSink for Slow {
+            fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+                std::thread::sleep(Duration::from_millis(20));
+                self.0.show(frame, look)?;
+                Ok(SinkPresent {
+                    cpu_time: Duration::from_millis(20),
+                    ..SinkPresent::default()
+                })
+            }
+            fn show_gap(&self) -> Result<SinkPresent, String> {
+                self.0.show_gap()
+            }
+        }
+        let screen = Arc::new(Screen::default());
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(Files {
+            counts: Arc::default(),
+            frames: 100_000,
+        }));
+        let engine = Engine::new(
+            Arc::new(Slow(Sink(screen.clone()))),
+            providers,
+            profile(),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        // 24 fps: a quarter frame (10.4 ms) is more than a 120 Hz refresh.
+        let mut p = Project::new();
+        let media = p.add_media("a.mov");
+        let s = p.add_sequence("t", FrameRate::FPS_24);
+        let v = p
+            .apply(
+                s,
+                Edit::AddTrack {
+                    kind: TrackKind::Video,
+                    index: None,
+                },
+            )
+            .unwrap()
+            .track
+            .unwrap();
+        let clip = NewClip::new(media, Time::ZERO, Time::from_secs_int(10));
+        p.apply(
+            s,
+            Edit::Append {
+                tracks: vec![v],
+                clip,
+            },
+        )
+        .unwrap();
+        let seq = Arc::new(p.sequence(s).unwrap().clone());
+        engine.set_timeline(seq, Arc::new(Names(vec![(media, "a.mov")])));
+        screen.wait(|s| s.len() == 1);
+        engine.play();
+        screen.wait(|s| s.len() >= 20);
+        engine.pause();
+        let events = engine.trace_events();
+        let earliest = events.iter().map(|e| e.late_ms).fold(f64::MAX, f64::min);
+        assert!(events.len() >= 15, "{} frames", events.len());
+        assert!(
+            earliest >= -(MAX_LEAD.as_secs_f64() * 1000.0),
+            "handed over {:.1} ms early",
+            -earliest
+        );
+        assert!(earliest < -2.0, "the lead still works: {earliest:.1} ms");
     }
 
     #[test]

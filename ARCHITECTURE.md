@@ -105,6 +105,8 @@ Expose **can import**, **can play in real time at this rate**, and **can export*
 
 **Viewer presentation.** Present decoded and graded frames through shared GPU textures without CPU readback. If GPUI's redraw loop cannot hold the source cadence, give the viewer its own swap chain so that UI redraws and video presentation never wait on each other. The texture sharing is per platform and lives in the platform adapter.
 
+**When playback can't keep up.** The engine reports playback at risk when a frame is dropped, late or missing or the queue runs low, and clears it after two quiet seconds; the app pauses background work meanwhile. If the trouble repeats, the viewer renders smaller (two thirds, at most 720 lines) until playback has been healthy for a while, twice as long each time it has to step down again; pausing restores full quality. Frame rate, audio clock and export never change. A decoder that falls more than three frames behind skips to the frame due next. While video can't be seen, nothing is decoded or drawn and sound plays on. Edits during playback keep the queued frames and sound they don't change; a new timeline closes the decoders it no longer uses.
+
 ## Extending Framecut
 
 Every extension registers at startup in one place. The engine asks registries for capabilities; it never names a vendor, codec or camera.
