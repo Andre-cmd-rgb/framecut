@@ -1,6 +1,6 @@
 [package]
 name = "fc-gpu-d3d11"
-description = "Direct3D 11 backend (platform adapter): renders fc-render's grade shader, imports decoded frames without copies and presents the viewer through its own swap chain. On other platforms only the shader translation and its portability checks build."
+description = "Direct3D 11 backend (platform adapter): renders fc-render's grade and compositing shaders, imports decoded frames without copies and presents the viewer through its own swap chain. On other platforms only the shader translation and its portability checks build."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ fc-core.workspace = true
 fc-media.workspace = true
 fc-render.workspace = true
 fc-playback.workspace = true
+fc-titles.workspace = true
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -33,6 +34,8 @@ naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-
 
 [dev-dependencies]
 fc-ffmpeg.workspace = true
+fc-power.workspace = true
+fc-timeline.workspace = true
 
 [lints]
 workspace = true

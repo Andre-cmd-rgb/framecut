@@ -1365,7 +1365,10 @@ dependencies = [
  "fc-ffmpeg",
  "fc-media",
  "fc-playback",
+ "fc-power",
  "fc-render",
+ "fc-timeline",
+ "fc-titles",
  "naga",
  "windows 0.101.0",
 ]

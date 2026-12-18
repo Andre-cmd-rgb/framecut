@@ -6,12 +6,18 @@ use std::time::Instant;
 
 use fc_media::VideoFrame;
 use fc_playback::PreviewQuality;
-use fc_render::RenderLook;
+use fc_playback::plan::{FramePlan, Target as PlanTarget};
+use fc_render::{OutputEncoding, RenderLook};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
 use crate::D3d11Device;
+use crate::assets::Assets;
+use crate::composite::{prepare, sink_target};
 use crate::renderer::{RenderError, Renderer};
+use crate::viewer::{PresentInfo, TargetListener};
+
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 struct Target {
     rtv: ID3D11RenderTargetView,
@@ -49,6 +55,25 @@ struct State {
     /// The target at [`PreviewQuality::Reduced`], made on first use.
     reduced: Option<Target>,
     quality: PreviewQuality,
+    /// Counts changes of the size frames render at ([`PlanTarget::surface`]).
+    surface: u64,
+}
+
+impl State {
+    /// The target frames render into now, made if needed.
+    fn target(&mut self, device: &D3d11Device) -> Result<(ID3D11RenderTargetView, (u32, u32)), RenderError> {
+        match self.quality {
+            PreviewQuality::Full => Ok((self.full.rtv.clone(), self.full.size)),
+            PreviewQuality::Reduced => {
+                let size = PreviewQuality::Reduced.render_size(self.full.size);
+                if self.reduced.as_ref().is_none_or(|t| t.size != size) {
+                    self.reduced = Some(Target::new(device, size)?);
+                }
+                let t = self.reduced.as_ref().expect("made above");
+                Ok((t.rtv.clone(), t.size))
+            }
+        }
+    }
 }
 
 /// Renders every shown frame into an offscreen target and flushes it to the GPU. At reduced
@@ -56,7 +81,9 @@ struct State {
 /// scaling is done by the compositor, so it has no counterpart here).
 pub struct OffscreenSink {
     device: Arc<D3d11Device>,
+    assets: Arc<Assets>,
     state: Mutex<State>,
+    on_target_change: Mutex<Option<TargetListener>>,
 }
 
 // SAFETY: D3D11 work is serialized by the mutex and the device's multithread protection.
@@ -75,7 +102,9 @@ impl OffscreenSink {
         let renderer = Renderer::new(device.clone())?;
         Ok(Arc::new(OffscreenSink {
             device,
-            state: Mutex::new(State { renderer, full, reduced: None, quality: PreviewQuality::Full }),
+            assets: renderer.assets.clone(),
+            state: Mutex::new(State { renderer, full, reduced: None, quality: PreviewQuality::Full, surface: 0 }),
+            on_target_change: Mutex::new(None),
         }))
     }
 
@@ -94,6 +123,62 @@ impl OffscreenSink {
     pub fn cached_decoder_views(&self) -> usize {
         self.lock().renderer.cached_decoder_views()
     }
+
+    /// GPU resources the sink's renderer holds, for tests and traces.
+    pub fn resources(&self) -> crate::Resources {
+        self.lock().renderer.resources()
+    }
+
+    /// What frame plans for this sink are bound for: the size it renders at now, `output`
+    /// with 8-bit dither, a black matte, this device and the surface generation.
+    pub fn target(&self, output: OutputEncoding) -> PlanTarget {
+        let s = self.lock();
+        sink_target(&self.device, s.quality.render_size(s.full.size), output, BLACK, s.surface)
+    }
+
+    /// As [`crate::Viewer::set_on_target_change`]: called when a quality step changes the
+    /// target.
+    pub fn set_on_target_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
+    }
+
+    /// As [`crate::Viewer::prepare_plan`].
+    pub fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), RenderError> {
+        if plan.target.device != self.device.id() {
+            return Err(RenderError::TargetChanged);
+        }
+        prepare(&self.device, &self.assets, plan)
+    }
+
+    /// Draws `plan` into the current target and flushes it, as [`crate::Viewer::show_plan`]
+    /// presents it (black instead of the viewer's background). Fails with
+    /// [`RenderError::TargetChanged`], drawing nothing, for a plan bound to another target.
+    pub fn show_plan(&self, plan: &FramePlan<'_>) -> Result<PresentInfo, RenderError> {
+        let start = Instant::now();
+        let mut s = self.lock();
+        let t = &plan.target;
+        let size = s.quality.render_size(s.full.size);
+        if (t.width, t.height) != size || t.surface != s.surface || t.device != self.device.id() {
+            return Err(RenderError::TargetChanged);
+        }
+        let (rtv, _) = s.target(&self.device)?;
+        let render = s.renderer.draw_plan(plan, &rtv, BLACK)?;
+        let submitting = Instant::now();
+        // SAFETY: submitting recorded work.
+        unsafe { self.device.context.Flush() };
+        Ok(PresentInfo {
+            render,
+            presented_at: Instant::now(),
+            cpu_time: start.elapsed(),
+            submit: submitting.elapsed(),
+            present_count: None,
+        })
+    }
+
+    /// Releases every GPU resource the sink's renderer holds (see [`Renderer::release_all`]).
+    pub fn release_all(&self) {
+        self.lock().renderer.release_all();
+    }
 }
 
 impl fc_playback::VideoSink for OffscreenSink {
@@ -104,18 +189,8 @@ impl fc_playback::VideoSink for OffscreenSink {
     fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<fc_playback::SinkPresent, String> {
         let start = Instant::now();
         let mut s = self.lock();
-        let (rtv, size) = match s.quality {
-            PreviewQuality::Full => (s.full.rtv.clone(), s.full.size),
-            PreviewQuality::Reduced => {
-                let size = PreviewQuality::Reduced.render_size(s.full.size);
-                if s.reduced.as_ref().is_none_or(|t| t.size != size) {
-                    s.reduced = Some(Target::new(&self.device, size).map_err(|e| e.to_string())?);
-                }
-                let t = s.reduced.as_ref().expect("made above");
-                (t.rtv.clone(), t.size)
-            }
-        };
-        let stats = s.renderer.draw(&frame, &look, &rtv, size, Some(8), [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.to_string())?;
+        let (rtv, size) = s.target(&self.device).map_err(|e| e.to_string())?;
+        let stats = s.renderer.draw(&frame, &look, &rtv, size, Some(8), BLACK).map_err(|e| e.to_string())?;
         let submitting = Instant::now();
         // SAFETY: submitting recorded work.
         unsafe { self.device.context.Flush() };
@@ -136,9 +211,9 @@ impl fc_playback::VideoSink for OffscreenSink {
         // SAFETY: clearing our own targets, then submitting the work (which also lets D3D11
         // destroy the released views).
         unsafe {
-            self.device.context.ClearRenderTargetView(&s.full.rtv, &[0.0, 0.0, 0.0, 1.0]);
+            self.device.context.ClearRenderTargetView(&s.full.rtv, &BLACK);
             if let Some(t) = &s.reduced {
-                self.device.context.ClearRenderTargetView(&t.rtv, &[0.0, 0.0, 0.0, 1.0]);
+                self.device.context.ClearRenderTargetView(&t.rtv, &BLACK);
             }
             submitting = Instant::now();
             self.device.context.Flush();
@@ -147,7 +222,20 @@ impl fc_playback::VideoSink for OffscreenSink {
     }
 
     fn set_preview_quality(&self, quality: PreviewQuality, _redraw: bool) -> bool {
-        self.lock().quality = quality;
+        let mut s = self.lock();
+        let before = s.quality.render_size(s.full.size);
+        s.quality = quality;
+        let changed = s.quality.render_size(s.full.size) != before;
+        if changed {
+            s.surface += 1;
+        }
+        drop(s);
+        if changed {
+            let listener = self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(listener) = listener {
+                listener();
+            }
+        }
         true
     }
 

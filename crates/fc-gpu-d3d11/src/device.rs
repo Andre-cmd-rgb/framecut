@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fc_media::{GpuApi, GpuDevice};
 use windows::Win32::Foundation::{E_POINTER, HMODULE};
@@ -36,6 +36,7 @@ pub struct D3d11Device {
     adapter: String,
     feature_level: D3D_FEATURE_LEVEL,
     video: bool,
+    id: u64,
 }
 
 // SAFETY: the device is free-threaded and multithread protection is enabled on the
@@ -154,12 +155,27 @@ impl D3d11Device {
         let multithread: ID3D11Multithread = context.cast()?;
         // SAFETY: plain setter on a live context.
         let _ = unsafe { multithread.SetMultithreadProtected(true) };
-        Ok(Arc::new(D3d11Device { device, context, multithread, adapter, feature_level: level, video }))
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(D3d11Device { device, context, multithread, adapter, feature_level: level, video, id }))
     }
 
     /// The adapter's name, for traces and the status bar.
     pub fn adapter_name(&self) -> &str {
         &self.adapter
+    }
+
+    /// Identifies this device within the process (never 0, never reused): a frame plan's
+    /// `Target::device`, since uploaded titles, LUTs and imported views belong to one device.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The reason the device stopped working, if it did (removed, reset, hung or a driver
+    /// error). Everything made on it is then useless: release it and make a new device.
+    pub fn lost(&self) -> Option<windows::core::Error> {
+        // SAFETY: plain query on a live device.
+        unsafe { self.device.GetDeviceRemovedReason() }.err()
     }
 
     /// Whether the device was created with video decoding support. Without it, hardware

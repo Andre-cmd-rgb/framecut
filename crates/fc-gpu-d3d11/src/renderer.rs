@@ -1,24 +1,32 @@
-//! Draws decoded frames through the grade shader.
+//! Draws decoded frames through the grade shader. Frame plans and compositions go through the
+//! compositing passes (`composite.rs`), which share this file's imports, uploads and caches.
+//!
+//! Every submission prepares outside the device context's lock (decoder views, upload
+//! textures, LUT and title textures, shader parameters: device calls only), then takes the
+//! lock for the uploads, the bind/draw/unbind sequence and copies, and leaves the context with
+//! nothing bound and default state.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fc_color::Lut3d;
 use fc_media::{FrameData, GpuApi, NativeTexture, VideoFrame};
+use fc_playback::plan::FrameLease;
 use fc_render::{
-    GradeSettings, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams, UvTransform,
-    build_params, fit_rect,
+    OutputEncoding, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams, build_params, place,
+    source_params,
 };
-use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE3D;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown, Interface, PCSTR};
 
+use crate::assets::{Assets, create_lut_texture};
+use crate::composite::{Compositor, FileInput, Scratch};
 use crate::{D3d11Device, GRADE_HLSL, entry_points};
 
 #[derive(Debug)]
@@ -26,6 +34,13 @@ pub enum RenderError {
     Unsupported(String),
     Params(ParamsError),
     Device(windows::core::Error),
+    /// The device stopped working (removed, reset, hung): the renderer has released
+    /// everything it held. Make a new device and renderer.
+    DeviceLost(windows::core::Error),
+    /// The plan was bound for another target (size, surface generation or device) than the
+    /// sink has now. Nothing was drawn and the previous picture stays; bind the frame again
+    /// with the sink's current target.
+    TargetChanged,
 }
 
 impl std::fmt::Display for RenderError {
@@ -34,6 +49,8 @@ impl std::fmt::Display for RenderError {
             RenderError::Unsupported(s) => write!(f, "unsupported frame: {s}"),
             RenderError::Params(e) => write!(f, "{e}"),
             RenderError::Device(e) => write!(f, "Direct3D 11: {e}"),
+            RenderError::DeviceLost(e) => write!(f, "Direct3D 11 device lost: {e}"),
+            RenderError::TargetChanged => write!(f, "the frame was bound for a target the sink no longer has"),
         }
     }
 }
@@ -55,7 +72,7 @@ impl From<ParamsError> for RenderError {
 /// Per-draw measurements for traces.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderStats {
-    /// The frame was sampled straight from the decoder's texture.
+    /// Every file drawn was sampled straight from its decoder's texture.
     pub zero_copy: bool,
     /// Bytes uploaded from CPU memory for this draw.
     pub upload_bytes: usize,
@@ -64,8 +81,18 @@ pub struct RenderStats {
     /// Of `cpu_time`, waiting for the device context's lock, which hardware decoders on
     /// other threads share.
     pub lock_wait: Duration,
-    /// Where the picture landed in the target.
+    /// Where the picture landed in the target: the fit of a direct draw, the whole target
+    /// for a composite.
     pub rect: PixelRect,
+    /// Groups that contributed: 0 for a gap, 1 for a direct draw or a single group.
+    pub layers: u16,
+    /// Draw calls recorded (clears not counted).
+    pub draws: u16,
+    /// The frame went through the accumulator (several groups).
+    pub intermediate: bool,
+    /// Sides the plan shows that the renderer had nothing to draw for (a file without a
+    /// look, a title whose image doesn't match its crop): drawn as transparent.
+    pub missing: u16,
 }
 
 /// An 8-bit RGBA image read back from the GPU.
@@ -74,6 +101,33 @@ pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+/// GPU resources a renderer holds, for tests, traces and leak checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resources {
+    /// Decoder texture slices with cached views (each keeps its decoder's pool alive).
+    pub decoder_views: usize,
+    /// Upload texture sets for CPU frames, and their bytes.
+    pub upload_sets: usize,
+    pub upload_bytes: usize,
+    /// Resident LUT textures and their bytes.
+    pub luts: usize,
+    pub lut_bytes: usize,
+    /// Resident title textures and their bytes.
+    pub titles: usize,
+    pub title_bytes: usize,
+    /// The compositing accumulator, if one is allocated.
+    pub accumulator_bytes: usize,
+    /// Readback targets: in flight, spare and the one for synchronous reads.
+    pub readback_slots: usize,
+    /// Export pictures started and not yet finished, and the frames they hold.
+    pub in_flight: usize,
+    pub held_frames: usize,
+    /// Totals since the renderer was made: upload sets, LUT and title textures created.
+    pub upload_sets_made: u64,
+    pub lut_uploads: u64,
+    pub title_uploads: u64,
 }
 
 struct SrvEntry {
@@ -85,17 +139,111 @@ struct SrvEntry {
     last_use: u64,
 }
 
-struct UploadPlane {
-    texture: ID3D11Texture2D,
-    view: ID3D11ShaderResourceView,
-    size: (u32, u32),
-    format: PlaneFormat,
+const SRV_CACHE: usize = 48;
+/// Submissions after which an unused decoder view is dropped: longer than any decoder's pool
+/// takes to come round, short enough (1.6 s at 60 fps, 4 s at 24) to free old pools after a
+/// cut.
+const SRV_STALE_DRAWS: u64 = 2 * SRV_CACHE as u64;
+
+/// Submissions that may still be reading an upload set: a set written for submission `s` is
+/// written again at `s + UPLOAD_LAG` at the earliest, so an upload never targets a texture a
+/// submitted draw still reads (which makes the driver copy or wait).
+const UPLOAD_LAG: u64 = 2;
+/// Upload sets kept at most while frames use fewer: two concurrent software inputs times the
+/// submissions that may be in flight.
+const MAX_UPLOAD_SETS: usize = 2 * UPLOAD_LAG as usize;
+/// Submissions after which an unused upload set is dropped.
+const UPLOAD_STALE: u64 = 120;
+
+/// Plane formats and sizes of a CPU frame's upload textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadShape {
+    planes: u8,
+    formats: [PlaneFormat; 3],
+    sizes: [(u32, u32); 3],
 }
 
-const SRV_CACHE: usize = 48;
-/// Draws after which an unused decoder view is dropped: longer than any decoder's pool takes
-/// to come round, short enough (1.6 s at 60 fps, 4 s at 24) to free old pools after a cut.
-const SRV_STALE_DRAWS: u64 = 2 * SRV_CACHE as u64;
+impl UploadShape {
+    fn of(setup: &PlaneSetup, width: u32, height: u32) -> UploadShape {
+        UploadShape {
+            planes: setup.planes,
+            formats: setup.formats,
+            sizes: [0, 1, 2].map(|i| setup.plane_size(i, width, height)),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        (0..self.planes as usize)
+            .map(|i| self.sizes[i].0 as usize * self.sizes[i].1 as usize * self.formats[i].bytes_per_texel() as usize)
+            .sum()
+    }
+}
+
+struct UploadSet {
+    shape: UploadShape,
+    textures: Vec<ID3D11Texture2D>,
+    views: [ID3D11ShaderResourceView; 3],
+    /// The submission that last wrote it.
+    last_use: u64,
+}
+
+impl UploadSet {
+    fn new(d: &ID3D11Device, shape: UploadShape) -> Result<UploadSet, RenderError> {
+        let mut textures = Vec::with_capacity(3);
+        let mut views = Vec::with_capacity(3);
+        for i in 0..shape.planes as usize {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: shape.sizes[i].0,
+                Height: shape.sizes[i].1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: dxgi_format(shape.formats[i]),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            let mut srv = None;
+            // SAFETY: valid descriptors.
+            unsafe {
+                d.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                let tex = tex.as_ref().expect("texture");
+                d.CreateShaderResourceView(tex, Some(&array_srv_desc(desc.Format, 0)), Some(&mut srv))?;
+            }
+            textures.push(tex.expect("texture"));
+            views.push(srv.expect("view"));
+        }
+        // Two-plane layouts read the chroma pair for Cb and Cr.
+        let third = views.get(2).unwrap_or(&views[1]).clone();
+        let views = [views[0].clone(), views[1].clone(), third];
+        Ok(UploadSet { shape, textures, views, last_use: 0 })
+    }
+}
+
+/// What the passes need of one file, prepared outside the context lock.
+pub(crate) struct BoundFile {
+    /// Planes for bindings 1–3 (or 7–9); a two-plane frame repeats its chroma view.
+    pub views: [ID3D11ShaderResourceView; 3],
+    pub lut: ID3D11ShaderResourceView,
+    pub params: ShaderParams,
+    /// The displayed picture in the target.
+    pub fit: PixelRect,
+    pub zero_copy: bool,
+    /// The upload set to fill inside the lock and its bytes, for a CPU frame not yet
+    /// uploaded in this submission.
+    pub upload: Option<(usize, usize)>,
+}
+
+/// A frame kept alive by an export picture in flight: held for its drop, never read.
+#[allow(dead_code)]
+pub(crate) enum Held {
+    /// The plan's lease, so the frame pool counts it as in use.
+    Lease(FrameLease),
+    /// A frame given without a lease: its buffer or decoder surface.
+    Data(FrameData),
+}
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,27 +251,35 @@ impl std::fmt::Debug for Renderer {
     }
 }
 
-/// Draws frames with the grade shader. Used from one thread at a time; renderers on other
-/// threads may share the device (each draw holds the context lock).
+/// Draws frames with the grade shader and composites frame plans. Used from one thread at a
+/// time; renderers on other threads may share the device (each submission holds the context
+/// lock while it records).
 pub struct Renderer {
-    dev: Arc<D3d11Device>,
+    pub(crate) dev: Arc<D3d11Device>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuffer: ID3D11Buffer,
-    sampler: ID3D11SamplerState,
-    dummy_lut: ID3D11ShaderResourceView,
-    lut: Option<(Arc<Lut3d>, ID3D11ShaderResourceView)>,
+    pub(crate) sampler: ID3D11SamplerState,
+    pub(crate) dummy_lut: ID3D11ShaderResourceView,
+    /// LUT and title textures, shared with the sink for uploads ahead of time.
+    pub(crate) assets: Arc<Assets>,
     srvs: Vec<SrvEntry>,
-    uploads: Vec<UploadPlane>,
-    tick: u64,
+    uploads: Vec<UploadSet>,
+    upload_sets_made: u64,
+    /// Counts submissions (one per draw or composite).
+    pub(crate) submission: u64,
+    /// The compositing pipeline, made on the first composite.
+    pub(crate) compositor: Option<Compositor>,
+    pub(crate) scratch: Scratch,
     readback_targets: Option<ReadbackTargets>,
     /// Pipelined export readback: pictures submitted and not yet read, oldest first, and
     /// targets ready for reuse.
-    in_flight: std::collections::VecDeque<ReadbackTargets>,
+    pub(crate) in_flight: VecDeque<ReadbackTargets>,
     spare_targets: Vec<ReadbackTargets>,
 }
 
-pub(crate) fn compile(entry: &str, target: &str) -> Result<ID3DBlob, RenderError> {
+/// Compiles `entry` of the HLSL `source` for `target` (`vs_5_0`, `ps_5_0`).
+pub(crate) fn compile(source: &str, entry: &str, target: &str) -> Result<ID3DBlob, RenderError> {
     let entry = std::ffi::CString::new(entry).unwrap();
     let target = std::ffi::CString::new(target).unwrap();
     let mut blob = None;
@@ -131,9 +287,9 @@ pub(crate) fn compile(entry: &str, target: &str) -> Result<ID3DBlob, RenderError
     // SAFETY: source and names are valid for the call.
     let r = unsafe {
         D3DCompile(
-            GRADE_HLSL.as_ptr() as *const c_void,
-            GRADE_HLSL.len(),
-            PCSTR(c"grade.hlsl".as_ptr() as *const u8),
+            source.as_ptr() as *const c_void,
+            source.len(),
+            PCSTR(c"framecut.hlsl".as_ptr() as *const u8),
             None,
             None,
             PCSTR(entry.as_ptr() as *const u8),
@@ -156,7 +312,7 @@ pub(crate) fn compile(entry: &str, target: &str) -> Result<ID3DBlob, RenderError
     Ok(blob.expect("blob"))
 }
 
-fn blob_bytes(b: &ID3DBlob) -> &[u8] {
+pub(crate) fn blob_bytes(b: &ID3DBlob) -> &[u8] {
     // SAFETY: the blob owns this memory for its lifetime.
     unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
 }
@@ -212,7 +368,7 @@ pub(crate) fn owned_by(texture: &ID3D11Texture2D, device: &ID3D11Device) -> bool
     }
 }
 
-fn array_srv_desc(format: DXGI_FORMAT, slice: u32) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn array_srv_desc(format: DXGI_FORMAT, slice: u32) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
     D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -222,10 +378,31 @@ fn array_srv_desc(format: DXGI_FORMAT, slice: u32) -> D3D11_SHADER_RESOURCE_VIEW
     }
 }
 
+/// Checks that a CPU frame's planes hold what `setup` reads at the frame's size. Returns the
+/// bytes an upload copies.
+fn check_cpu_planes(frame: &VideoFrame, setup: &PlaneSetup) -> Result<usize, RenderError> {
+    let FrameData::Cpu(planes) = &frame.data else { unreachable!("a CPU frame") };
+    let mut bytes = 0;
+    for i in 0..setup.planes as usize {
+        let size = setup.plane_size(i, frame.width, frame.height);
+        let row_bytes = (size.0 as usize).checked_mul(setup.formats[i].bytes_per_texel() as usize);
+        let stride = planes.stride(i);
+        let needed = stride.checked_mul(size.1 as usize);
+        let (Some(row_bytes), Some(needed), Ok(_)) = (row_bytes, needed, u32::try_from(stride)) else {
+            return Err(RenderError::Unsupported(format!("plane {i}'s size is out of range")));
+        };
+        if planes.plane(i).len() < needed || stride < row_bytes {
+            return Err(RenderError::Unsupported(format!("plane {i} is smaller than expected")));
+        }
+        bytes += needed;
+    }
+    Ok(bytes)
+}
+
 impl Renderer {
     pub fn new(dev: Arc<D3d11Device>) -> Result<Renderer, RenderError> {
-        let vs_blob = compile(entry_points::VS_MAIN, "vs_5_0")?;
-        let ps_blob = compile(entry_points::FS_MAIN, "ps_5_0")?;
+        let vs_blob = compile(GRADE_HLSL, entry_points::VS_MAIN, "vs_5_0")?;
+        let ps_blob = compile(GRADE_HLSL, entry_points::FS_MAIN, "ps_5_0")?;
         let d = &dev.device;
         // SAFETY: standard resource creation with valid descriptors.
         unsafe {
@@ -234,16 +411,8 @@ impl Renderer {
             let mut ps = None;
             d.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps))?;
 
-            let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: std::mem::size_of::<ShaderParams>() as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                MiscFlags: 0,
-                StructureByteStride: 0,
-            };
             let mut cbuffer = None;
-            d.CreateBuffer(&cb_desc, None, Some(&mut cbuffer))?;
+            d.CreateBuffer(&constant_buffer_desc(std::mem::size_of::<ShaderParams>()), None, Some(&mut cbuffer))?;
 
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -262,18 +431,21 @@ impl Renderer {
 
             let dummy_lut = create_lut_texture(d, 2, &[[0.0f32; 4]; 8])?;
             Ok(Renderer {
+                assets: Arc::new(Assets::new(dev.clone())),
                 dev,
                 vs: vs.expect("vs"),
                 ps: ps.expect("ps"),
                 cbuffer: cbuffer.expect("cbuffer"),
                 sampler: sampler.expect("sampler"),
                 dummy_lut,
-                lut: None,
                 srvs: Vec::new(),
                 uploads: Vec::new(),
-                tick: 0,
+                upload_sets_made: 0,
+                submission: 0,
+                compositor: None,
+                scratch: Scratch::default(),
                 readback_targets: None,
-                in_flight: std::collections::VecDeque::new(),
+                in_flight: VecDeque::new(),
                 spare_targets: Vec::new(),
             })
         }
@@ -295,25 +467,94 @@ impl Renderer {
         self.srvs.len()
     }
 
-    /// Views of a decoder texture slice, cached by texture and slice.
+    /// Releases every GPU resource the renderer holds beyond its shaders and states: decoder
+    /// views, upload textures, LUTs, titles, the accumulator and readback targets, and the
+    /// export pictures in flight with the frames they hold. For a closed timeline or a lost
+    /// device; everything is made again on demand.
+    pub fn release_all(&mut self) {
+        self.srvs.clear();
+        self.uploads.clear();
+        self.assets.clear();
+        if let Some(c) = self.compositor.as_mut() {
+            c.release();
+        }
+        self.scratch.release();
+        self.readback_targets = None;
+        self.in_flight.clear();
+        self.spare_targets.clear();
+    }
+
+    /// What the renderer holds now.
+    pub fn resources(&self) -> Resources {
+        let assets = self.assets.counts();
+        let held = self.in_flight.iter().map(|t| t.held.len()).sum();
+        Resources {
+            decoder_views: self.srvs.len(),
+            upload_sets: self.uploads.len(),
+            upload_bytes: self.uploads.iter().map(|s| s.shape.bytes()).sum(),
+            luts: assets.luts,
+            lut_bytes: assets.lut_bytes,
+            titles: assets.titles,
+            title_bytes: assets.title_bytes,
+            accumulator_bytes: self.compositor.as_ref().map_or(0, Compositor::accumulator_bytes),
+            readback_slots: self.in_flight.len() + self.spare_targets.len() + usize::from(self.readback_targets.is_some()),
+            in_flight: self.in_flight.len(),
+            held_frames: held,
+            upload_sets_made: self.upload_sets_made,
+            lut_uploads: assets.lut_uploads,
+            title_uploads: assets.title_uploads,
+        }
+    }
+
+    /// Classifies a failed submission: when the device is gone, releases everything and says
+    /// so; otherwise passes the error on.
+    pub(crate) fn on_error(&mut self, e: RenderError) -> RenderError {
+        if matches!(e, RenderError::Params(_) | RenderError::TargetChanged | RenderError::DeviceLost(_)) {
+            return e;
+        }
+        match self.dev.lost() {
+            Some(reason) => {
+                self.release_all();
+                RenderError::DeviceLost(reason)
+            }
+            None => e,
+        }
+    }
+
+    /// Starts a submission: ages the caches by one and drops what went stale.
+    pub(crate) fn begin_submission(&mut self) {
+        self.submission += 1;
+        let now = self.submission;
+        self.srvs.retain(|e| now - e.last_use <= SRV_STALE_DRAWS);
+        self.uploads.retain(|s| now - s.last_use <= UPLOAD_STALE);
+        self.scratch.uploaded.clear();
+        self.assets.tick();
+        if let Some(c) = self.compositor.as_mut() {
+            c.age(now);
+        }
+    }
+
+    /// Views of a decoder texture slice, cached by texture and slice, with the texture's size.
     ///
     /// An entry keeps its texture alive (so the key can't be reused by another texture), and
     /// with it the decoder's whole surface pool. Entries not drawn for [`SRV_STALE_DRAWS`]
-    /// draws are dropped, so a closed decoder's pool is freed shortly after a cut instead of
-    /// staying pinned while newer pools fill the cache.
+    /// submissions are dropped, so a closed decoder's pool is freed shortly after a cut
+    /// instead of staying pinned while newer pools fill the cache.
     ///
     /// Before any view is made, the handle must be a texture of this renderer's device whose
     /// format holds `setup`'s planes and which has the slice: anything else is refused with
     /// an error, never handed to the driver. Cached entries passed these checks for the same
     /// texture, slice and plane formats, and hold their texture, so a cache hit needs none.
-    fn gpu_views(&mut self, native: NativeTexture, setup: &PlaneSetup) -> Result<usize, RenderError> {
-        self.tick += 1;
-        let tick = self.tick;
-        self.srvs.retain(|e| tick - e.last_use <= SRV_STALE_DRAWS);
+    fn gpu_views(
+        &mut self,
+        native: NativeTexture,
+        setup: &PlaneSetup,
+    ) -> Result<([ID3D11ShaderResourceView; 2], (u32, u32)), RenderError> {
+        let now = self.submission;
         let key = (native.handle as usize, native.slice, [setup.formats[0], setup.formats[1]]);
-        if let Some(i) = self.srvs.iter().position(|e| e.key == key) {
-            self.srvs[i].last_use = self.tick;
-            return Ok(i);
+        if let Some(e) = self.srvs.iter_mut().find(|e| e.key == key) {
+            e.last_use = now;
+            return Ok((e.views.clone(), e.size));
         }
         // SAFETY: `GpuSurface` implementations guarantee a null handle or a live
         // `ID3D11Texture2D` for a D3D11 surface. QueryInterface checks that it is one.
@@ -351,89 +592,134 @@ impl Renderer {
             self.srvs.swap_remove(oldest);
         }
         let views: [ID3D11ShaderResourceView; 2] = [views[0].clone(), views[1].clone()];
-        self.srvs.push(SrvEntry { key, _texture: texture, views, size: (desc.Width, desc.Height), last_use: self.tick });
-        Ok(self.srvs.len() - 1)
+        let size = (desc.Width, desc.Height);
+        self.srvs.push(SrvEntry { key, _texture: texture, views: views.clone(), size, last_use: now });
+        Ok((views, size))
     }
 
-    /// Uploads CPU planes into reusable textures. Returns bytes uploaded.
-    fn upload(&mut self, frame: &VideoFrame, setup: &PlaneSetup) -> Result<usize, RenderError> {
-        let FrameData::Cpu(planes) = &frame.data else { unreachable!() };
-        let mut bytes = 0;
-        for i in 0..setup.planes as usize {
-            let size = setup.plane_size(i, frame.width, frame.height);
-            let format = setup.formats[i];
-            let reuse = self.uploads.get(i).is_some_and(|p| p.size == size && p.format == format);
-            if !reuse {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: size.0,
-                    Height: size.1,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: dxgi_format(format),
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                let mut srv = None;
-                // SAFETY: valid descriptors.
-                unsafe {
-                    self.dev.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-                    let tex = tex.as_ref().expect("texture");
-                    self.dev.device.CreateShaderResourceView(tex, Some(&array_srv_desc(desc.Format, 0)), Some(&mut srv))?;
+    /// An upload set for a CPU frame of `shape` in this submission, one no recent submission
+    /// wrote (see [`UPLOAD_LAG`]). Beyond [`MAX_UPLOAD_SETS`], the least recently written set
+    /// not used by this submission is reused (same shape) or remade.
+    fn acquire_upload(&mut self, shape: UploadShape) -> Result<usize, RenderError> {
+        let now = self.submission;
+        let free = self
+            .uploads
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.shape == shape && s.last_use + UPLOAD_LAG <= now)
+            .min_by_key(|(_, s)| s.last_use)
+            .map(|(i, _)| i);
+        let i = match free {
+            Some(i) => i,
+            None if self.uploads.len() < MAX_UPLOAD_SETS => {
+                self.uploads.push(UploadSet::new(&self.dev.device, shape)?);
+                self.upload_sets_made += 1;
+                self.uploads.len() - 1
+            }
+            None => {
+                let reuse = self
+                    .uploads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.last_use < now)
+                    .min_by_key(|(_, s)| (s.shape != shape, s.last_use))
+                    .map(|(i, _)| i);
+                match reuse {
+                    Some(i) if self.uploads[i].shape == shape => i,
+                    Some(i) => {
+                        self.uploads[i] = UploadSet::new(&self.dev.device, shape)?;
+                        self.upload_sets_made += 1;
+                        i
+                    }
+                    // Every set is in use by this very submission (many software layers).
+                    None => {
+                        self.uploads.push(UploadSet::new(&self.dev.device, shape)?);
+                        self.upload_sets_made += 1;
+                        self.uploads.len() - 1
+                    }
                 }
-                let plane = UploadPlane { texture: tex.unwrap(), view: srv.unwrap(), size, format };
-                if i < self.uploads.len() {
-                    self.uploads[i] = plane;
-                } else {
-                    self.uploads.push(plane);
-                }
             }
-            let data = planes.plane(i);
-            let stride = planes.stride(i);
-            let row_bytes = (size.0 as usize).checked_mul(format.bytes_per_texel() as usize);
-            let needed = stride.checked_mul(size.1 as usize);
-            let (Some(row_bytes), Some(needed), Ok(pitch)) = (row_bytes, needed, u32::try_from(stride)) else {
-                return Err(RenderError::Unsupported(format!("plane {i}'s size is out of range")));
-            };
-            if data.len() < needed || stride < row_bytes {
-                return Err(RenderError::Unsupported(format!("plane {i} is smaller than expected")));
-            }
-            // SAFETY: `data` holds `size.1` rows of `pitch` bytes, each at least a texture row.
-            unsafe {
-                self.dev.context.UpdateSubresource(&self.uploads[i].texture, 0, None, data.as_ptr() as *const c_void, pitch, 0);
-            }
-            bytes += needed;
-        }
-        Ok(bytes)
-    }
-
-    fn lut_view(&mut self, grade: &GradeSettings) -> Result<ID3D11ShaderResourceView, RenderError> {
-        let Some(setup) = grade.lut.as_ref().filter(|l| l.strength > 0.0) else {
-            return Ok(self.dummy_lut.clone());
         };
-        // Holding the `Arc` keeps its address from being reused by a different LUT.
-        if let Some((cached, v)) = &self.lut
-            && Arc::ptr_eq(cached, &setup.lut)
-        {
-            return Ok(v.clone());
+        self.uploads[i].last_use = now;
+        Ok(i)
+    }
+
+    /// Copies a CPU frame's planes into upload set `set`. Inside the context lock; the planes
+    /// were checked by [`check_cpu_planes`] for this set's shape.
+    pub(crate) fn write_upload(&self, set: usize, frame: &VideoFrame) {
+        let FrameData::Cpu(planes) = &frame.data else { unreachable!("a CPU frame") };
+        for (i, texture) in self.uploads[set].textures.iter().enumerate() {
+            let data = planes.plane(i);
+            let pitch = planes.stride(i) as u32;
+            // SAFETY: `data` holds the plane's rows of `pitch` bytes, each at least a texture
+            // row (checked before the lock was taken).
+            unsafe { self.dev.context.UpdateSubresource(texture, 0, None, data.as_ptr() as *const c_void, pitch, 0) };
         }
-        let lut = &setup.lut;
-        let n = lut.size();
-        let mut data = Vec::with_capacity(n * n * n);
-        for b in 0..n {
-            for g in 0..n {
-                for r in 0..n {
-                    let v = lut.at(r, g, b);
-                    data.push([v[0] as f32, v[1] as f32, v[2] as f32, 1.0]);
+    }
+
+    /// Prepares `file` for drawing into a canvas of `canvas` size, outside the context lock:
+    /// its plane views (the decoder's texture, checked, or an upload set), placement, shader
+    /// parameters and LUT. `direct` gives the target's output encoding and dither for the
+    /// grade draw; `None` builds the compositing parameters (Rec.709, no dither).
+    pub(crate) fn bind_file(
+        &mut self,
+        file: &FileInput<'_>,
+        canvas: (u32, u32),
+        direct: Option<(OutputEncoding, Option<u8>)>,
+    ) -> Result<BoundFile, RenderError> {
+        let frame = file.frame;
+        let setup = PlaneSetup::for_layout(&frame.layout)
+            .ok_or_else(|| RenderError::Unsupported(format!("pixel format {}", frame.layout.format)))?;
+        let v = frame.visible;
+        let inside = |start: u32, len: u32, total: u32| u64::from(start) + u64::from(len) <= u64::from(total);
+        if !inside(v.x, v.width, frame.width) || !inside(v.y, v.height, frame.height) {
+            return Err(RenderError::Unsupported(format!(
+                "visible region {v:?} outside the {}x{} picture",
+                frame.width, frame.height
+            )));
+        }
+        let (views, tex_size, zero_copy, upload) = match &frame.data {
+            FrameData::Gpu(surface) => {
+                if surface.api() != GpuApi::D3D11 {
+                    return Err(RenderError::Unsupported(format!("{:?} surface", surface.api())));
                 }
+                let (views, size) = self.gpu_views(surface.native(), &setup)?;
+                if frame.width > size.0 || frame.height > size.1 {
+                    return Err(RenderError::Unsupported(format!(
+                        "a {}x{} frame on a {}x{} decoder texture",
+                        frame.width, frame.height, size.0, size.1
+                    )));
+                }
+                let [y, c] = views;
+                ([y, c.clone(), c], size, true, None)
             }
-        }
-        let view = create_lut_texture(&self.dev.device, n as u32, &data)?;
-        self.lut = Some((Arc::clone(&setup.lut), view.clone()));
-        Ok(view)
+            FrameData::Cpu(planes) => {
+                let bytes = check_cpu_planes(frame, &setup)?;
+                // The same picture twice in one submission (a clip dissolving into itself at
+                // a held frame) is uploaded once.
+                let key = Arc::as_ptr(planes) as *const () as usize;
+                let (set, upload) = match self.scratch.uploaded.iter().find(|(k, _)| *k == key) {
+                    Some(&(_, set)) => (set, None),
+                    None => {
+                        let set = self.acquire_upload(UploadShape::of(&setup, frame.width, frame.height))?;
+                        self.scratch.uploaded.push((key, set));
+                        (set, Some((set, bytes)))
+                    }
+                };
+                (self.uploads[set].views.clone(), (frame.width, frame.height), false, upload)
+            }
+        };
+        let placed = place(frame.visible, tex_size, file.rotation, file.pixel_aspect, canvas);
+        let chroma = (tex_size.0.div_ceil(setup.chroma_div.0), tex_size.1.div_ceil(setup.chroma_div.1));
+        let params = match direct {
+            Some((output, dither)) => build_params(&setup, file.color, file.grade, output, placed.uv, chroma, dither)?,
+            None => source_params(&setup, file.color, file.grade, placed.uv, chroma)?,
+        };
+        let lut = match file.grade.lut.as_ref().filter(|l| l.strength > 0.0) {
+            Some(l) => self.assets.lut(&l.lut)?,
+            None => self.dummy_lut.clone(),
+        };
+        Ok(BoundFile { views, lut, params, fit: placed.fit, zero_copy, upload })
     }
 
     /// Records a draw of `frame` into `rtv`, fitted into a `target` of the given size and
@@ -448,70 +734,48 @@ impl Renderer {
         background: [f32; 4],
     ) -> Result<RenderStats, RenderError> {
         let start = Instant::now();
-        let setup = PlaneSetup::for_layout(&frame.layout)
-            .ok_or_else(|| RenderError::Unsupported(format!("pixel format {}", frame.layout.format)))?;
-        let v = frame.visible;
-        let inside = |start: u32, len: u32, total: u32| u64::from(start) + u64::from(len) <= u64::from(total);
-        if !inside(v.x, v.width, frame.width) || !inside(v.y, v.height, frame.height) {
-            return Err(RenderError::Unsupported(format!(
-                "visible region {v:?} outside the {}x{} picture",
-                frame.width, frame.height
-            )));
-        }
+        self.begin_submission();
+        let file = FileInput {
+            frame,
+            lease: None,
+            color: &look.color,
+            grade: &look.grade,
+            rotation: look.rotation,
+            pixel_aspect: look.pixel_aspect,
+        };
+        self.draw_direct(&file, look.output, rtv, target, dither_bits, background, start).map_err(|e| self.on_error(e))
+    }
+
+    /// The direct draw (today's grade draw): `file` with its own look straight into `rtv`,
+    /// viewport on its fit, cleared to `background` around it. One draw, no intermediate. In
+    /// a submission already begun.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_direct(
+        &mut self,
+        file: &FileInput<'_>,
+        output: OutputEncoding,
+        rtv: &ID3D11RenderTargetView,
+        target: (u32, u32),
+        dither_bits: Option<u8>,
+        background: [f32; 4],
+        start: Instant,
+    ) -> Result<RenderStats, RenderError> {
+        let bound = self.bind_file(file, target, Some((output, dither_bits)))?;
+        let rect = bound.fit;
         // The whole sequence (upload, state, draw, unbind) runs without another thread's
         // context calls in between, so renderers on other threads can share the device.
         let dev = Arc::clone(&self.dev);
         let waiting = Instant::now();
         let _context = dev.lock_context();
         let lock_wait = waiting.elapsed();
-
-        let (views, tex_size, zero_copy, upload_bytes) = match &frame.data {
-            FrameData::Gpu(surface) => {
-                if surface.api() != GpuApi::D3D11 {
-                    return Err(RenderError::Unsupported(format!("{:?} surface", surface.api())));
-                }
-                let i = self.gpu_views(surface.native(), &setup)?;
-                let e = &self.srvs[i];
-                if frame.width > e.size.0 || frame.height > e.size.1 {
-                    return Err(RenderError::Unsupported(format!(
-                        "a {}x{} frame on a {}x{} decoder texture",
-                        frame.width, frame.height, e.size.0, e.size.1
-                    )));
-                }
-                ((e.views[0].clone(), e.views[1].clone(), e.views[1].clone()), e.size, true, 0)
-            }
-            FrameData::Cpu(_) => {
-                let bytes = self.upload(frame, &setup)?;
-                let v0 = self.uploads[0].view.clone();
-                let v1 = self.uploads[1].view.clone();
-                let v2 = if setup.planes == 3 { self.uploads[2].view.clone() } else { v1.clone() };
-                ((v0, v1, v2), (frame.width, frame.height), false, bytes)
-            }
-        };
-
-        let visible = (frame.visible.width.max(1), frame.visible.height.max(1));
-        // Displayed shape: pixel aspect first (anamorphic proxies), then rotation.
-        let (pn, pd) = (look.pixel_aspect.0.max(1) as u64, look.pixel_aspect.1.max(1) as u64);
-        let square = (((visible.0 as u64 * pn + pd / 2) / pd).max(1) as u32, visible.1);
-        let displayed = if look.rotation % 180 == 90 { (square.1, square.0) } else { square };
-        let rect = fit_rect(displayed, target);
-        let uv = UvTransform::new(
-            look.rotation,
-            (visible.0 as f32 / tex_size.0 as f32, visible.1 as f32 / tex_size.1 as f32),
-        );
-        let chroma = (tex_size.0.div_ceil(setup.chroma_div.0), tex_size.1.div_ceil(setup.chroma_div.1));
-        let params = build_params(&setup, &look.color, &look.grade, look.output, uv, chroma, dither_bits)?;
-        let lut = self.lut_view(&look.grade)?;
-
+        if let Some((set, _)) = bound.upload {
+            self.write_upload(set, file.frame);
+        }
         let ctx = &self.dev.context;
         // SAFETY: all resources belong to this device; the constant buffer is mapped for
         // writing exactly its size.
         unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-            std::ptr::copy_nonoverlapping(params.as_bytes().as_ptr(), mapped.pData as *mut u8, params.as_bytes().len());
-            ctx.Unmap(&self.cbuffer, 0);
-
+            write_constants(ctx, &self.cbuffer, bound.params.as_bytes())?;
             ctx.ClearRenderTargetView(rtv, &background);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -533,16 +797,27 @@ impl Renderer {
             ctx.PSSetShader(&self.ps, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
-            ctx.PSSetShaderResources(1, Some(&[Some(views.0), Some(views.1), Some(views.2), Some(lut)]));
+            let [v0, v1, v2] = bound.views;
+            ctx.PSSetShaderResources(1, Some(&[Some(v0), Some(v1), Some(v2), Some(bound.lut)]));
             ctx.PSSetSamplers(5, Some(&[Some(self.sampler.clone())]));
-            if rect.width > 0 && rect.height > 0 {
+            let drawn = rect.width > 0 && rect.height > 0;
+            if drawn {
                 ctx.Draw(3, 0);
             }
             // Unbind so decoders can write to these textures again without hazards.
             ctx.PSSetShaderResources(1, Some(&[None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
+            Ok(RenderStats {
+                zero_copy: bound.zero_copy,
+                upload_bytes: bound.upload.map_or(0, |(_, b)| b),
+                cpu_time: start.elapsed(),
+                lock_wait,
+                rect,
+                layers: 1,
+                draws: u16::from(drawn),
+                ..Default::default()
+            })
         }
-        Ok(RenderStats { zero_copy, upload_bytes, cpu_time: start.elapsed(), lock_wait, rect })
     }
 
     /// Renders `frame` into a new `width` x `height` RGBA8 image (letterboxed) and reads it
@@ -554,8 +829,11 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<RgbaImage, RenderError> {
-        let bytes = self.readback(frame, look, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 4, Some(8))?;
-        Ok(RgbaImage { width, height, pixels: bytes })
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        self.readback_into((width, height), DXGI_FORMAT_R8G8B8A8_UNORM, 4, &mut pixels, |r, rtv| {
+            r.draw(frame, look, rtv, (width, height), Some(8), [0.0, 0.0, 0.0, 1.0])
+        })?;
+        Ok(RgbaImage { width, height, pixels })
     }
 
     /// Renders `frame` at export quality into a `width` x `height` RGBA image with 16 bits
@@ -588,61 +866,38 @@ impl Renderer {
         // SAFETY: any bytes are a valid u16; the texture holds little-endian values, the
         // byte order of every machine Direct3D 11 runs on.
         let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 2) };
-        self.readback_into(frame, look, width, height, DXGI_FORMAT_R16G16B16A16_UNORM, 8, None, bytes)
+        self.readback_into((width, height), DXGI_FORMAT_R16G16B16A16_UNORM, 8, bytes, |r, rtv| {
+            r.draw(frame, look, rtv, (width, height), None, [0.0, 0.0, 0.0, 1.0])
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn readback(
+    /// Draws with `draw` into the readback target of `size` and `format`, copies it to the
+    /// staging texture and reads `size.1` rows of `size.0 * bytes_per_pixel` bytes into `out`.
+    pub(crate) fn readback_into(
         &mut self,
-        frame: &VideoFrame,
-        look: &RenderLook,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
         format: DXGI_FORMAT,
         bytes_per_pixel: usize,
-        dither_bits: Option<u8>,
-    ) -> Result<Vec<u8>, RenderError> {
-        let mut pixels = vec![0; width as usize * height as usize * bytes_per_pixel];
-        self.readback_into(frame, look, width, height, format, bytes_per_pixel, dither_bits, &mut pixels)?;
-        Ok(pixels)
-    }
-
-    /// Draws into the readback target, copies it to the staging texture and reads `height`
-    /// rows of `width * bytes_per_pixel` bytes into `out`.
-    #[allow(clippy::too_many_arguments)]
-    fn readback_into(
-        &mut self,
-        frame: &VideoFrame,
-        look: &RenderLook,
-        width: u32,
-        height: u32,
-        format: DXGI_FORMAT,
-        bytes_per_pixel: usize,
-        dither_bits: Option<u8>,
         out: &mut [u8],
+        draw: impl FnOnce(&mut Renderer, &ID3D11RenderTargetView) -> Result<RenderStats, RenderError>,
     ) -> Result<(), RenderError> {
-        let reuse = self.readback_targets.as_ref().is_some_and(|t| t.size == (width, height) && t.format == format);
+        let reuse = self.readback_targets.as_ref().is_some_and(|t| t.size == size && t.format == format);
         if !reuse {
-            self.readback_targets = Some(ReadbackTargets::new(&self.dev.device, (width, height), format)?);
+            self.readback_targets = Some(ReadbackTargets::new(&self.dev.device, size, format)?);
         }
         let t = self.readback_targets.as_ref().unwrap();
         let (target, rtv, staging) = (t.target.clone(), t.rtv.clone(), t.staging.clone());
-        self.draw(frame, look, &rtv, (width, height), dither_bits, [0.0, 0.0, 0.0, 1.0])?;
-        let row_bytes = width as usize * bytes_per_pixel;
-        assert!(out.len() >= row_bytes * height as usize, "readback buffer too small");
-        // SAFETY: the staging texture is mapped for reading `height` rows of `row_bytes`.
-        unsafe {
-            let ctx = &self.dev.context;
-            ctx.CopyResource(&staging, &target);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for (row, dst) in out.chunks_exact_mut(row_bytes).take(height as usize).enumerate() {
-                let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
-            }
-            ctx.Unmap(&staging, 0);
-            Ok(())
+        draw(self, &rtv)?;
+        let row_bytes = size.0 as usize * bytes_per_pixel;
+        assert!(out.len() >= row_bytes * size.1 as usize, "readback buffer too small");
+        {
+            let _context = self.dev.lock_context();
+            // SAFETY: copying between our own textures of one size and format.
+            unsafe { self.dev.context.CopyResource(&staging, &target) };
         }
+        // SAFETY: the staging texture is mapped for reading `size.1` rows of `row_bytes`.
+        let result = unsafe { read_staging(&self.dev.context, &staging, out, row_bytes) };
+        result.map_err(|e| self.on_error(e.into()))
     }
 
     /// Starts rendering `frame` like [`Renderer::render_to_rgba16`] without waiting for the
@@ -651,31 +906,45 @@ impl Renderer {
     /// one picture in flight the GPU renders the next frame while the CPU reads the last.
     /// At most [`Renderer::PIPELINE_DEPTH`] pictures can be in flight.
     pub fn begin_rgba16(&mut self, frame: &VideoFrame, look: &RenderLook, width: u32, height: u32) -> Result<(), RenderError> {
+        self.begin_with((width, height), |r, rtv| r.draw(frame, look, rtv, (width, height), None, [0.0, 0.0, 0.0, 1.0]))
+    }
+
+    /// Takes a readback slot of `size`, draws into it with `draw`, copies it to its staging
+    /// texture, submits the work and queues the slot for [`Renderer::finish_rgba16`].
+    pub(crate) fn begin_with(
+        &mut self,
+        size: (u32, u32),
+        draw: impl FnOnce(&mut Renderer, &ID3D11RenderTargetView) -> Result<RenderStats, RenderError>,
+    ) -> Result<(), RenderError> {
         if self.in_flight.len() >= Self::PIPELINE_DEPTH {
             return Err(RenderError::Unsupported("too many pictures in flight; finish one first".into()));
         }
         let format = DXGI_FORMAT_R16G16B16A16_UNORM;
-        let slot = match self.spare_targets.iter().position(|t| t.size == (width, height) && t.format == format) {
+        let slot = match self.spare_targets.iter().position(|t| t.size == size && t.format == format) {
             Some(i) => self.spare_targets.swap_remove(i),
-            None => ReadbackTargets::new(&self.dev.device, (width, height), format)?,
+            None => ReadbackTargets::new(&self.dev.device, size, format).map_err(|e| self.on_error(e))?,
         };
-        if let Err(e) = self.draw(frame, look, &slot.rtv, (width, height), None, [0.0, 0.0, 0.0, 1.0]) {
+        if let Err(e) = draw(self, &slot.rtv) {
             self.spare_targets.push(slot);
             return Err(e);
         }
-        // SAFETY: copying between our own textures, then submitting the recorded work.
-        unsafe {
-            self.dev.context.CopyResource(&slot.staging, &slot.target);
-            self.dev.context.Flush();
+        {
+            let _context = self.dev.lock_context();
+            // SAFETY: copying between our own textures, then submitting the recorded work.
+            unsafe {
+                self.dev.context.CopyResource(&slot.staging, &slot.target);
+                self.dev.context.Flush();
+            }
         }
         self.in_flight.push_back(slot);
         Ok(())
     }
 
-    /// Waits for the oldest picture started with [`Renderer::begin_rgba16`] and reads it into
-    /// `out` (resized to `width * height * 4` values, RGBA rows).
+    /// Waits for the oldest picture started with [`Renderer::begin_rgba16`] (or
+    /// [`Renderer::begin_plan_rgba16`]) and reads it into `out` (resized to
+    /// `width * height * 4` values, RGBA rows). Frames the picture held are released.
     pub fn finish_rgba16(&mut self, out: &mut Vec<u16>) -> Result<(), RenderError> {
-        let slot = self.in_flight.pop_front().ok_or_else(|| RenderError::Unsupported("no picture in flight".into()))?;
+        let mut slot = self.in_flight.pop_front().ok_or_else(|| RenderError::Unsupported("no picture in flight".into()))?;
         let (width, height) = slot.size;
         let row_bytes = width as usize * 8;
         out.resize(width as usize * height as usize * 4, 0);
@@ -683,19 +952,24 @@ impl Renderer {
         // `height` rows of `row_bytes`.
         let result = unsafe {
             let bytes = std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 2);
-            let ctx = &self.dev.context;
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&slot.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map(|()| {
-                for (row, dst) in bytes.chunks_exact_mut(row_bytes).enumerate() {
-                    let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                    dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
-                }
-                ctx.Unmap(&slot.staging, 0);
-            })
+            read_staging(&self.dev.context, &slot.staging, bytes, row_bytes)
         };
+        // The map completed (or failed): the GPU is done with the frames this picture drew.
+        slot.held.clear();
         self.spare_targets.push(slot);
         self.spare_targets.truncate(Self::PIPELINE_DEPTH);
-        Ok(result?)
+        result.map_err(|e| self.on_error(e.into()))
+    }
+
+    /// Abandons the export pictures in flight (a cancelled job): their frames are released
+    /// at once and their targets kept for reuse. The GPU may still finish them; nothing reads
+    /// them.
+    pub fn cancel_in_flight(&mut self) {
+        while let Some(mut slot) = self.in_flight.pop_front() {
+            slot.held.clear();
+            self.spare_targets.push(slot);
+        }
+        self.spare_targets.truncate(Self::PIPELINE_DEPTH);
     }
 
     /// Pictures started with [`Renderer::begin_rgba16`] and not yet finished.
@@ -707,12 +981,73 @@ impl Renderer {
     pub const PIPELINE_DEPTH: usize = 2;
 }
 
-struct ReadbackTargets {
-    size: (u32, u32),
+/// Maps `staging` for reading and copies its first rows of `row_bytes` into `out`, as many as
+/// `out` holds.
+///
+/// # Safety
+///
+/// `staging` is a CPU-readable texture of this context with at least `out.len() / row_bytes`
+/// rows of `row_bytes` bytes.
+unsafe fn read_staging(
+    ctx: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    out: &mut [u8],
+    row_bytes: usize,
+) -> windows::core::Result<()> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: the caller's contract; rows are read within the mapped pitch.
+    unsafe {
+        ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        for (row, dst) in out.chunks_exact_mut(row_bytes).enumerate() {
+            let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+            dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
+        }
+        ctx.Unmap(staging, 0);
+    }
+    Ok(())
+}
+
+/// A dynamic constant buffer of `bytes` (a multiple of 16).
+pub(crate) fn constant_buffer_desc(bytes: usize) -> D3D11_BUFFER_DESC {
+    D3D11_BUFFER_DESC {
+        ByteWidth: bytes as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    }
+}
+
+/// Replaces the contents of a dynamic constant buffer of `bytes.len()` bytes.
+///
+/// # Safety
+///
+/// `buffer` is a dynamic constant buffer of this context at least `bytes.len()` long, and the
+/// caller holds the context lock.
+pub(crate) unsafe fn write_constants(
+    ctx: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    bytes: &[u8],
+) -> Result<(), RenderError> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: the caller's contract; exactly `bytes.len()` bytes are written.
+    unsafe {
+        ctx.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData as *mut u8, bytes.len());
+        ctx.Unmap(buffer, 0);
+    }
+    Ok(())
+}
+
+pub(crate) struct ReadbackTargets {
+    pub(crate) size: (u32, u32),
     format: DXGI_FORMAT,
     target: ID3D11Texture2D,
-    rtv: ID3D11RenderTargetView,
+    pub(crate) rtv: ID3D11RenderTargetView,
     staging: ID3D11Texture2D,
+    /// Frames the picture drew, held until it is read or abandoned.
+    pub(crate) held: Vec<Held>,
 }
 
 impl ReadbackTargets {
@@ -745,7 +1080,14 @@ impl ReadbackTargets {
             d.CreateRenderTargetView(&target, None, Some(&mut rtv))?;
             let mut staging = None;
             d.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-            Ok(ReadbackTargets { size, format, target, rtv: rtv.unwrap(), staging: staging.unwrap() })
+            Ok(ReadbackTargets {
+                size,
+                format,
+                target,
+                rtv: rtv.unwrap(),
+                staging: staging.unwrap(),
+                held: Vec::new(),
+            })
         }
     }
 }
@@ -759,38 +1101,6 @@ pub struct Rgba16Image {
     pub pixels: Vec<u16>,
 }
 
-fn create_lut_texture(d: &ID3D11Device, n: u32, data: &[[f32; 4]]) -> Result<ID3D11ShaderResourceView, RenderError> {
-    let desc = D3D11_TEXTURE3D_DESC {
-        Width: n,
-        Height: n,
-        Depth: n,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-        Usage: D3D11_USAGE_IMMUTABLE,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let init = D3D11_SUBRESOURCE_DATA {
-        pSysMem: data.as_ptr() as *const c_void,
-        SysMemPitch: n * 16,
-        SysMemSlicePitch: n * n * 16,
-    };
-    let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE3D,
-        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D11_TEX3D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
-    };
-    // SAFETY: `data` holds n³ RGBA f32 texels.
-    unsafe {
-        let mut tex = None;
-        d.CreateTexture3D(&desc, Some(&init), Some(&mut tex))?;
-        let mut srv = None;
-        d.CreateShaderResourceView(tex.as_ref().unwrap(), Some(&srv_desc), Some(&mut srv))?;
-        Ok(srv.unwrap())
-    }
-}
-
 /// Device and texture checks on WARP, Direct3D's CPU rasterizer: no GPU needed.
 #[cfg(test)]
 mod tests {
@@ -799,7 +1109,7 @@ mod tests {
     use fc_color::{BitDepth, ProfileRegistry, Range, YuvMatrix};
     use fc_core::Time;
     use fc_media::{ChromaSubsampling, ColorTags, GpuSurface, PixelLayout, Rect};
-    use fc_render::{ColorSetup, OutputEncoding};
+    use fc_render::{ColorSetup, GradeSettings};
 
     use super::*;
 

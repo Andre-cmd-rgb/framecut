@@ -30,13 +30,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, w};
 
+use crate::assets::Assets;
+use crate::composite::{prepare, sink_target};
 use crate::renderer::{RenderError, RenderStats, Renderer};
 use fc_playback::PreviewQuality;
-use fc_render::RenderLook;
+use fc_playback::plan::{FramePlan, Target};
+use fc_render::{OutputEncoding, RenderLook};
 use crate::D3d11Device;
 
 /// Background around the picture: the app's panel color.
 const BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
+
+/// Called when a sink's target changes (size, quality step) or it needs a redraw (shown
+/// again): bind the retained frame again with the new target and show it.
+pub(crate) type TargetListener = Arc<dyn Fn() + Send + Sync>;
 
 /// What one `show` did, for playback traces.
 #[derive(Debug, Clone, Copy)]
@@ -65,15 +72,23 @@ struct State {
     renderer: Renderer,
     last: Option<(VideoFrame, RenderLook)>,
     visible: bool,
+    /// The size the next present renders at: the window's at the current quality.
+    wanted: (u32, u32),
+    /// Counts changes of `wanted`: frame plans name the surface generation they were bound
+    /// for ([`Target::surface`]).
+    surface: u64,
 }
 
 /// A child window that shows video. Create it on the parent window's UI thread and call
-/// `set_bounds` and `set_visible` there; `show`, `regrade` and `clear` may be called from any
-/// thread. It may be dropped on any thread.
+/// `set_bounds` and `set_visible` there; `show`, `show_plan`, `regrade` and `clear` may be
+/// called from any thread. It may be dropped on any thread.
 pub struct Viewer {
     hwnd: isize,
     device: Arc<D3d11Device>,
+    /// The renderer's LUT and title textures, for uploads ahead of time without the state lock.
+    assets: Arc<Assets>,
     state: Mutex<State>,
+    on_target_change: Mutex<Option<TargetListener>>,
 }
 
 // SAFETY: the HWND is only used with thread-agnostic calls (SetWindowPos, ShowWindow,
@@ -171,6 +186,7 @@ impl Viewer {
             Ok(Arc::new(Viewer {
                 hwnd: hwnd.0 as isize,
                 device,
+                assets: renderer.assets.clone(),
                 state: Mutex::new(State {
                     swapchain,
                     rtv: None,
@@ -181,7 +197,10 @@ impl Viewer {
                     renderer,
                     last: None,
                     visible: false,
+                    wanted: (8, 8),
+                    surface: 0,
                 }),
+                on_target_change: Mutex::new(None),
             }))
         }
     }
@@ -204,8 +223,14 @@ impl Viewer {
         }
         let mut s = self.lock();
         s.window = (w, h);
-        if Self::resize_for(&mut s) && s.visible && s.last.is_some() {
+        let pending = Self::resize_for(&mut s);
+        let changed = Self::publish_surface(&mut s);
+        if pending && s.visible && s.last.is_some() {
             let _ = Self::render_last(&mut s);
+        }
+        drop(s);
+        if changed {
+            self.notify_target_change();
         }
     }
 
@@ -218,14 +243,32 @@ impl Viewer {
         s.pending_size.is_some()
     }
 
+    /// Advances the surface generation if the size frames render at changed. Returns whether
+    /// it did.
+    fn publish_surface(s: &mut State) -> bool {
+        let want = s.quality.render_size(s.window);
+        if want == s.wanted {
+            return false;
+        }
+        s.wanted = want;
+        s.surface += 1;
+        true
+    }
+
     /// Renders the frames that follow at `quality` (see [`PreviewQuality`]); with `redraw`,
     /// presents the current picture again at once. Reduced, the swap chain's buffer shrinks
     /// and the compositor scales it to the window, which costs nothing here.
     pub fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) {
         let mut s = self.lock();
         s.quality = quality;
-        if Self::resize_for(&mut s) && redraw && s.visible && s.last.is_some() {
+        let pending = Self::resize_for(&mut s);
+        let changed = Self::publish_surface(&mut s);
+        if pending && redraw && s.visible && s.last.is_some() {
             let _ = Self::render_last(&mut s);
+        }
+        drop(s);
+        if changed {
+            self.notify_target_change();
         }
     }
 
@@ -235,10 +278,85 @@ impl Viewer {
             let _ = ShowWindow(self.hwnd(), if visible { SW_SHOWNA } else { SW_HIDE });
         }
         let mut s = self.lock();
+        let shown = visible && !s.visible;
         s.visible = visible;
         if visible && s.last.is_some() {
             let _ = Self::render_last(&mut s);
         }
+        drop(s);
+        if shown {
+            self.notify_target_change();
+        }
+    }
+
+    /// Calls `listener` (outside the viewer's locks, on the thread that made the change) when
+    /// the target frame plans are bound for changes, or the viewer is shown again: the engine
+    /// then binds its retained frame with [`Viewer::target`] and shows it. Replaces any
+    /// listener set before.
+    pub fn set_on_target_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
+    }
+
+    fn notify_target_change(&self) {
+        let listener = self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+
+    /// What frame plans for this viewer are bound for: the size the next present renders at
+    /// (the window's, smaller at reduced quality), `output` with 8-bit dither, the
+    /// background as the matte around fitted files, this device and the surface generation.
+    pub fn target(&self, output: OutputEncoding) -> Target {
+        let s = self.lock();
+        sink_target(&self.device, s.wanted, output, BACKGROUND, s.surface)
+    }
+
+    /// Uploads the titles and LUTs `plan` draws, starts compiling the compositing shaders if
+    /// it may need them and hands decoders' queued work to the GPU. For the decode thread,
+    /// well before [`Viewer::show_plan`]; takes no lock `show_plan` holds while drawing.
+    pub fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), RenderError> {
+        if plan.target.device != self.device.id() {
+            return Err(RenderError::TargetChanged);
+        }
+        prepare(&self.device, &self.assets, plan)
+    }
+
+    /// Draws `plan` and presents it at the next vertical blank. A plan without layers shows
+    /// the background (a gap). Fails with [`RenderError::TargetChanged`], presenting nothing
+    /// and keeping the current picture, when the plan was bound for another size, surface
+    /// generation or device than [`Viewer::target`] gives now.
+    ///
+    /// The viewer keeps no reference to the plan: the engine retains its frame for redraws
+    /// ([`Viewer::set_on_target_change`] says when one is needed).
+    pub fn show_plan(&self, plan: &FramePlan<'_>) -> Result<PresentInfo, RenderError> {
+        let start = Instant::now();
+        let mut s = self.lock();
+        let t = &plan.target;
+        if (t.width, t.height) != s.wanted || t.surface != s.surface || t.device != self.device.id() {
+            return Err(RenderError::TargetChanged);
+        }
+        // A frame shown the old way is no longer what the viewer holds.
+        s.last = None;
+        Self::prepare_target(&mut s)?;
+        let rtv = s.rtv.clone().expect("rtv");
+        let render = s.renderer.draw_plan(plan, &rtv, BACKGROUND)?;
+        let submitting = Instant::now();
+        // SAFETY: presenting our swap chain with vsync.
+        if let Err(e) = unsafe { s.swapchain.Present(1, DXGI_PRESENT(0)).ok() } {
+            return Err(s.renderer.on_error(e.into()));
+        }
+        let submit = submitting.elapsed();
+        let present_count = unsafe { s.swapchain.GetLastPresentCount() }.ok();
+        Ok(PresentInfo { render, presented_at: Instant::now(), cpu_time: start.elapsed(), submit, present_count })
+    }
+
+    /// Releases every GPU resource the viewer's renderer holds (see [`Renderer::release_all`])
+    /// and the frame it holds.
+    pub fn release_all(&self) {
+        let mut s = self.lock();
+        s.last = None;
+        s.renderer.release_all();
     }
 
     /// Draws `frame` and presents it at the next vertical blank.

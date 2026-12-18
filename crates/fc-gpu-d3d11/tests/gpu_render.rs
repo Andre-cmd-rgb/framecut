@@ -288,3 +288,78 @@ fn frames_of_a_decoders_own_device_are_refused_gpu() {
     let err = renderer.render_to_image(&frame, &look, 320, 180).unwrap_err();
     assert!(err.to_string().contains("another Direct3D 11 device"), "{err}");
 }
+
+/// A dissolve between a hardware frame, sampled from the decoder's texture, and a software
+/// frame of another moment of the same clip, one side through a creative LUT, matches the
+/// CPU mirror within the footage limits: each side graded on its own, blended in the Rec.709
+/// signal.
+#[test]
+fn footage_dissolve_matches_cpu() {
+    use fc_gpu_d3d11::{Composition, FileInput, SideInput};
+    use fc_render::{Finish, Group, Input, Side, place, source_params};
+    let (Some(dev), Some(proxy), Some(lut_path)) =
+        (device(), media("iphone/Proxy/A001_06150832_C075.mov"), media("luts/Cinema Teal.cube"))
+    else {
+        return;
+    };
+    let CubeLut::ThreeD(lut) = CubeLut::load(&lut_path).unwrap() else { panic!("3D LUT") };
+    let lut = Arc::new(lut);
+    let gpu_prefs = DecodePreferences {
+        hardware: HardwarePreference::Require,
+        device: Some(dev.clone() as Arc<dyn GpuDevice>),
+        ..Default::default()
+    };
+    let sw_prefs = DecodePreferences { hardware: HardwarePreference::Avoid, max_threads: 4, keep_on_gpu: false, ..Default::default() };
+    let hw = first_frame(&proxy, &gpu_prefs, 30);
+    let sw_a = first_frame(&proxy, &sw_prefs, 30);
+    let sw_b = first_frame(&proxy, &sw_prefs, 10);
+    assert!(hw.is_gpu() && hw.pts == sw_a.pts);
+    let (w, h) = (hw.visible.width, hw.visible.height);
+    let color = apple_log();
+    let ga = GradeSettings { lut: Some(LutSetup { lut: lut.clone(), strength: 1.0, input: LutInput::SourceLog }), ..Default::default() };
+    let gb = GradeSettings { exposure_stops: -0.3, ..Default::default() };
+    let fit = |f: &VideoFrame| place(f.visible, (f.width, f.height), 0, (1, 1), (w, h)).fit;
+    let groups = [Group::dissolve(Side::opaque(Input::File { fit: fit(&hw) }), Side::opaque(Input::File { fit: fit(&sw_b) }), [0.5, 0.5])];
+    let side = |frame, grade| SideInput::File(FileInput { frame, lease: None, color: &color, grade, rotation: 0, pixel_aspect: (1, 1) });
+    let inputs = vec![[side(&hw, &ga), side(&sw_b, &gb)]];
+    let c = Composition { groups: &groups, inputs: &inputs, width: w, height: h, finish: Finish::DELIVERY, matte: [0.0; 3] };
+    let mut renderer = Renderer::new(dev).unwrap();
+    renderer.begin_composition_rgba16(&c).unwrap();
+    let mut out = Vec::new();
+    renderer.finish_rgba16(&mut out).unwrap();
+
+    // Each side's signal from the software frames' codes at the same pixel, limited to 0-1.
+    let setup = PlaneSetup::for_layout(&sw_a.layout).unwrap();
+    let chroma = (w / 2, h / setup.chroma_div.1);
+    let identity = UvTransform::new(0, (1.0, 1.0));
+    let pa = source_params(&setup, &color, &ga, identity, chroma).unwrap();
+    let pb = source_params(&setup, &color, &gb, identity, chroma).unwrap();
+    let codes = |f: &VideoFrame, x: usize, y: usize| {
+        let FrameData::Cpu(planes) = &f.data else { panic!("cpu frame") };
+        let cy = y / setup.chroma_div.1 as usize;
+        [
+            read_u16(planes.plane(0), planes.stride(0), x, y),
+            read_u16(planes.plane(1), planes.stride(1), x / 2, cy),
+            read_u16(planes.plane(2), planes.stride(2), x / 2, cy),
+        ]
+    };
+    let mut errors = Vec::new();
+    for gy in 0..32 {
+        for gx in 0..32 {
+            let x = ((gx * 2 + 1) * w as usize / 64) & !1;
+            let y = ((gy * 2 + 1) * h as usize / 64) & !1;
+            let a = cpu::grade(&pa, codes(&sw_a, x, y), Some(&lut));
+            let b = cpu::grade(&pb, codes(&sw_b, x, y), None);
+            let px = &out[(y * w as usize + x) * 4..][..3];
+            for c in 0..3 {
+                let expected = 0.5 * a[c].clamp(0.0, 1.0) + 0.5 * b[c].clamp(0.0, 1.0);
+                errors.push((f32::from(px[c]) / 65535.0 - expected).abs() * 255.0);
+            }
+        }
+    }
+    errors.sort_by(f32::total_cmp);
+    let (median, p99) = (errors[errors.len() / 2], errors[errors.len() * 99 / 100]);
+    eprintln!("footage dissolve: median error {median:.2}/255, p99 {p99:.2}/255");
+    assert!(median <= 1.0 && p99 <= 5.0, "median {median} p99 {p99}");
+    assert_eq!(renderer.cached_decoder_views(), 1, "the hardware side was sampled from its texture");
+}
