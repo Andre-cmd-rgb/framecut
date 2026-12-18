@@ -23,6 +23,7 @@ _Last updated: 2026-12-18._
 - ⏳ Media integrity in fc-catalog: source identity, relink proposals, input-profile diagnostics (Claude Opus, blockers 8 and 10)
 - ⏳ Compositing 1d + verification lane in fc-bench: dissolve/title/same-file fixtures, energy by rail, deterministic film scenario (Claude Opus)
 - ⏳ README screenshots redone with synthetic test footage (Claude Opus); then the coordinator makes the repo public (owner, 2026-12-18: replace the screenshots, keep history as is)
+- Owner (2026-12-18): NOTHING compiles on this PC (hot, loud, unusable). Local heavy queue paused by a blocking ticket; all builds on GitHub via `scripts/remote.sh`; the PC only runs GitHub-built binaries (artifact mode being added by the remote-checks agent). Repo made PUBLIC (free runners, no daily cap); old screenshots removed (`87a2b48`), new ones with synthetic footage coming. Engine fixes A/B to redo with GitHub-built binaries.
 - Owner (2026-12-18): goal is production ready; CI on Linux and Windows only (no macOS runners; the Linux cross-check for macOS stays); compiles go to GitHub where possible; the PC is free for UI tests through `scripts/screen.sh`
 - Coordinator: landing the engine review's fc-playback fixes after the cuts benches (24, 60, editing)
 - ⏳ Compositing 1a in fc-render: group equations, dissolve/dip/opacity/title passes, CPU mirror, direct-path parity (Claude Opus)
