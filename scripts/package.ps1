@@ -9,7 +9,8 @@
 #
 # Layout (crates/fc-installer/src/lib.rs explains it):
 #   Framecut.exe        the launcher (fc-installer's framecut-launcher): checks app\, starts the app
-#   app\framecut.exe    the app, with a static C runtime (a clean Windows may lack VCRUNTIME140.dll)
+#   app\framecut.exe    the app, with a static C runtime (a clean Windows may lack VCRUNTIME140.dll),
+#                       linked to load its DLLs only from app\ and System32 (never PATH)
 #   app\*.dll           only the FFmpeg DLLs the app imports, found by reading PE import tables
 #   uninstall.exe       the setup without program files (fc-installer's framecut-setup)
 #   licenses\           our notice, FFmpeg's license and build notes, font licenses, Rust crates
@@ -43,10 +44,13 @@ if (-not $SkipBuild) {
     Push-Location $Root
     try {
         # Static C runtime; a separate target dir so this doesn't invalidate everyday builds.
+        # FRAMECUT_PACKAGE links the app so its imports load only from app\ and System32
+        # (crates/fc-app/build.rs); checked below.
         $env:RUSTFLAGS = '-C target-feature=+crt-static'
+        $env:FRAMECUT_PACKAGE = '1'
         cargo build --release -p fc-app -p fc-installer --target-dir $TargetDir
         $ok = $LASTEXITCODE -eq 0
-        Remove-Item Env:RUSTFLAGS
+        Remove-Item Env:RUSTFLAGS, Env:FRAMECUT_PACKAGE
         if (-not $ok) { throw "cargo build failed" }
     } finally {
         Pop-Location
@@ -109,13 +113,14 @@ Copy-Item $Launcher (Join-Path $Dist 'Framecut.exe')
 Copy-Item $Stub (Join-Path $Dist 'uninstall.exe')
 Copy-Item $AppExe (Join-Path $AppDir 'framecut.exe')
 
-# The names of the DLLs a PE file imports (no external tools needed).
-function Get-PeImports([string]$Path) {
+# What packaging checks in a PE file (no external tools needed): the DLLs it imports, delay-
+# loaded ones included, and the DependentLoadFlags of its load configuration (where Windows
+# looks for those DLLs; $null when not set).
+function Read-Pe([string]$Path) {
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $pe = [BitConverter]::ToInt32($bytes, 0x3C)
     $magic = [BitConverter]::ToUInt16($bytes, $pe + 24)
     $dirOffset = if ($magic -eq 0x20B) { $pe + 24 + 112 } else { $pe + 24 + 96 }
-    $importRva = [BitConverter]::ToInt32($bytes, $dirOffset + 8)
     $sections = [BitConverter]::ToUInt16($bytes, $pe + 6)
     $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
     $secTable = $pe + 24 + $optSize
@@ -129,19 +134,50 @@ function Get-PeImports([string]$Path) {
         }
         return -1
     }
-    $names = @()
-    $off = RvaToOffset $importRva
-    if ($off -lt 0) { return $names }
-    while ($true) {
-        $nameRva = [BitConverter]::ToInt32($bytes, $off + 12)
-        if ($nameRva -eq 0) { break }
-        $n = RvaToOffset $nameRva
+    function Read-Name([int]$rva) {
+        $n = RvaToOffset $rva
         $end = $n
         while ($bytes[$end] -ne 0) { $end++ }
-        $names += [System.Text.Encoding]::ASCII.GetString($bytes, $n, $end - $n)
-        $off += 20
+        return [System.Text.Encoding]::ASCII.GetString($bytes, $n, $end - $n)
     }
-    return $names
+    function Get-DirRva([int]$index) { return [BitConverter]::ToInt32($bytes, $dirOffset + 8 * $index) }
+    $names = @()
+    # Import descriptors (directory 1): 20 bytes each, the DLL name's RVA at +12.
+    # Delay-load descriptors (directory 13): 32 bytes each, the DLL name's RVA at +4.
+    foreach ($table in @(@(1, 20, 12), @(13, 32, 4))) {
+        $rva = Get-DirRva $table[0]
+        if ($rva -eq 0) { continue }
+        $off = RvaToOffset $rva
+        if ($off -lt 0) { continue }
+        while ($true) {
+            $nameRva = [BitConverter]::ToInt32($bytes, $off + $table[2])
+            if ($nameRva -eq 0) { break }
+            $names += Read-Name $nameRva
+            $off += $table[1]
+        }
+    }
+    # Load configuration (directory 10); DependentLoadFlags is the 16-bit field at 0x4E of the
+    # 64-bit structure, whose first field is its size.
+    $flags = $null
+    $cfgRva = Get-DirRva 10
+    if ($magic -eq 0x20B -and $cfgRva -ne 0) {
+        $cfg = RvaToOffset $cfgRva
+        if ($cfg -ge 0 -and [BitConverter]::ToUInt32($bytes, $cfg) -ge 0x50) {
+            $flags = [BitConverter]::ToUInt16($bytes, $cfg + 0x4E)
+        }
+    }
+    return @{ Imports = $names; DependentLoadFlags = $flags }
+}
+
+# Where Windows may look for each executable's imports: the app only in app\ and System32
+# (never the current folder or PATH, which may hold another FFmpeg), the launcher and the
+# setup only in System32 (no DLL planted next to a downloaded setup). The linker drops the
+# flag silently in some cases, so check what it wrote.
+foreach ($expected in @(@('app\framecut.exe', 0xA00), @('Framecut.exe', 0x800), @('uninstall.exe', 0x800))) {
+    $flags = (Read-Pe (Join-Path $Dist $expected[0])).DependentLoadFlags
+    if ($flags -ne $expected[1]) {
+        throw ("$($expected[0]) has DependentLoadFlags {0}, expected 0x{1:X} (built without FRAMECUT_PACKAGE=1?)" -f $(if ($null -eq $flags) { 'none' } else { '0x{0:X}' -f $flags }), $expected[1])
+    }
 }
 
 # Copy the FFmpeg DLLs the app imports, and the FFmpeg DLLs those import. Record every other
@@ -155,7 +191,7 @@ while ($queue.Count -gt 0) {
     $module = $queue.Dequeue()
     $moduleName = Split-Path -Leaf $module
     $external = @()
-    foreach ($dll in Get-PeImports $module) {
+    foreach ($dll in (Read-Pe $module).Imports) {
         $src = Join-Path $FfmpegBin $dll
         if (Test-Path $src) {
             if (-not $copied.ContainsKey($dll.ToLower())) {
@@ -169,8 +205,13 @@ while ($queue.Count -gt 0) {
             if (-not $isApiSet -and -not (Test-Path (Join-Path $system32 $dll))) {
                 throw "$moduleName imports $dll, which is neither packaged nor part of Windows"
             }
-            if ($dll -match '^(vcruntime|msvcp|concrt)') {
+            # The build machine's System32 holds more than a clean Windows: Visual C++
+            # redistributables, and DLLs that come with GPU drivers or old DirectX runtimes.
+            if ($dll -match '^(vcruntime|msvcp|concrt|vcomp|vccorlib|mfc\d|msvcr\d|ucrtbased)') {
                 throw "$moduleName imports ${dll}: build with the static C runtime"
+            }
+            if ($dll -match '^(opencl|vulkan-1|nvcuda|nvencodeapi|nvml|amfrt|libmfx|libvpl|d3dx|xinput1_[1-3]|xaudio2_[0-7]|x3daudio|d3dcompiler_(3\d|4[0-6])\.)') {
+                throw "$moduleName imports $dll, which comes with drivers or redistributables, not with every Windows"
             }
         }
     }
@@ -179,7 +220,7 @@ while ($queue.Count -gt 0) {
 }
 if ($copied.Count -eq 0) { throw "framecut.exe imports no FFmpeg DLLs; check the build" }
 foreach ($exe in 'Framecut.exe', 'uninstall.exe') {
-    $systemImports[$exe] = ((Get-PeImports (Join-Path $Dist $exe)) | Sort-Object -Unique) -join ', '
+    $systemImports[$exe] = ((Read-Pe (Join-Path $Dist $exe)).Imports | Sort-Object -Unique) -join ', '
 }
 
 Copy-Item (Join-Path $Root 'crates\fc-installer\res\NOTICE.txt') (Join-Path $Licenses 'NOTICE.txt')
