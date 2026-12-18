@@ -16,8 +16,8 @@ use std::sync::Arc;
 use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
-use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
 use fc_playback::grade::LutCache;
+use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
     Clip, Created, Edit, EditError, NewClip, Project, Sequence, TrackFlags, TrackKind,
@@ -265,6 +265,8 @@ pub struct Workspace {
     pub recovery: RecoveryBar,
     pub(crate) autosave_task: Option<Task<()>>,
     pub(crate) save_task: Option<Task<()>>,
+    /// Reading a project file to open it.
+    pub(crate) open_task: Option<Task<()>>,
     /// Saves asked for while another was writing; each runs when the one before finishes.
     pub(crate) save_queue: SaveQueue,
     pub(crate) window_title: String,
@@ -520,6 +522,7 @@ impl Workspace {
             recovery: RecoveryBar::default(),
             autosave_task: None,
             save_task: None,
+            open_task: None,
             save_queue: SaveQueue::new(),
             window_title: String::new(),
             settings_path: init.settings_path,
@@ -808,7 +811,10 @@ impl Workspace {
                 || self.tl.pending_seek.is_some();
             // The frame the last seek shows: the transport clamps a seek to its program
             // (after an append the playhead asks for the end, and gets the last frame).
-            let awaited = self.tl.seek_target.map(|t| self.timeline_transport.frame_at(t));
+            let awaited = self
+                .tl
+                .seek_target
+                .map(|t| self.timeline_transport.frame_at(t));
             let reported = judge(s, scrubbing, awaited);
             if reported.settled {
                 self.tl.seek_target = None;
@@ -830,7 +836,9 @@ impl Workspace {
             // The same for the source viewer's scrub, whose bar reaches a last part of a frame
             // that the program does not play.
             let scrubbing = self.scrubbing_source || self.source_seek.is_some();
-            let awaited = self.source_seek_target.map(|t| self.source_transport.frame_at(t));
+            let awaited = self
+                .source_seek_target
+                .map(|t| self.source_transport.frame_at(t));
             let reported = judge(s, scrubbing, awaited);
             if reported.settled {
                 self.source_seek_target = None;
@@ -1853,6 +1861,8 @@ impl Workspace {
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
         self.autosave_task = None;
+        // A project still being read to open would replace this one later.
+        self.open_task = None;
         self.timeline_marks = Marks::default();
         self.selected_media = self.media.first().map(|m| m.id);
         self.viewer_mode = ViewerMode::Timeline;

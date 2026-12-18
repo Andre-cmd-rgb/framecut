@@ -1,19 +1,23 @@
 //! Project file commands: save, save as, open, autosave and the unsaved-changes prompt.
 //!
-//! Saves write a copy of the project on a background thread through `fc-timeline`'s atomic
-//! save, one at a time (two writes to one file at once would share its temporary file), and
-//! never on the UI thread, including the save the unsaved-changes prompt asks for. Autosave is
-//! a single timer that exists only while there are changes no copy holds yet (see
+//! Saves write a copy of the project on a background thread through `fc-timeline`'s safe
+//! save, one at a time, and never on the UI thread, including the save the unsaved-changes
+//! prompt asks for. A save replaces only the version of the file Framecut expects (see
+//! `project_save.rs`): a file someone else changed is asked about, anything that is not a
+//! Framecut project (a movie, a LUT, a damaged file) and the project's own source files are
+//! never written. Opening reads and checks the file on a background thread too. Autosave is a
+//! single timer that exists only while there are changes no copy holds yet (see
 //! `project_file.rs`).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use fc_timeline::Project;
+use fc_timeline::{Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions, Saved};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::media::MediaItem;
-use crate::project_file::{self, AUTOSAVE_DELAY, ProjectFile, with_extension};
+use crate::project_file::{self, AUTOSAVE_DELAY, ProjectFile};
+use crate::project_save::{self, PlatformFs, Problem, SaveTo};
 use crate::workspace::Workspace;
 
 /// What to do after the user agreed to leave the current project.
@@ -21,11 +25,17 @@ pub type Then = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspa
 
 /// One save: the project as it was when the save was asked for.
 pub(crate) struct SaveJob {
+    /// With the identity the file gets: a new one for a Save As copy of a saved project.
     project: Project,
     path: PathBuf,
+    to: SaveTo,
     /// The [`ProjectFile::id`] it belongs to.
     file: u64,
     generation: u64,
+    /// The open project's identity when the save was asked for.
+    was: ProjectId,
+    /// The project's originals, proxies and LUTs, which the save must never write.
+    protected: Vec<PathBuf>,
     /// Runs after the save worked (the unsaved-changes prompt's next step).
     then: Option<Then>,
 }
@@ -108,7 +118,7 @@ impl Workspace {
 
     pub fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.file.path().map(Path::to_path_buf) {
-            Some(path) => self.write_project(path, None, window, cx),
+            Some(path) => self.write_project(path, SaveTo::Same, None, None, window, cx),
             None => self.save_project_as(window, cx),
         }
     }
@@ -117,18 +127,32 @@ impl Workspace {
         self.save_as_then(None, window, cx);
     }
 
-    /// Asks where to save, saves there, then runs `then` if the save worked.
+    /// Asks where to save, saves there, then runs `then` if the save worked. A name without
+    /// `.framecut` gets it, and a project already under the completed name is asked about.
     fn save_as_then(&mut self, then: Option<Then>, window: &mut Window, cx: &mut Context<Self>) {
         let chosen =
             cx.prompt_for_new_path(&self.project_dir(), Some(&self.file.suggested_file_name()));
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = chosen.await {
+            if let Ok(Ok(Some(chosen))) = chosen.await {
+                let (path, to) = project_save::save_as_target(chosen);
                 let _ = this.update_in(cx, move |this, window, cx| {
-                    this.write_project(with_extension(path), then, window, cx)
+                    this.write_project(path, to, None, then, window, cx)
                 });
             }
         })
         .detach();
+    }
+
+    /// The identity a save to `path` gives the file: Save As of a saved project to another
+    /// file makes a copy, a project of its own, so the two never claim each other's recovery
+    /// copies. The first save of a new project, and a save to its own file, keep it.
+    fn identity_for(&self, path: &Path, to: SaveTo) -> ProjectId {
+        match (to, self.file.path()) {
+            (SaveTo::Confirmed | SaveTo::Completed, Some(current)) if current != path => {
+                ProjectId::new()
+            }
+            _ => self.project.id(),
+        }
     }
 
     pub fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,18 +180,54 @@ impl Workspace {
         );
     }
 
-    /// Opens the project at `path`. Its media is probed again through the catalog (cached
-    /// probes make this instant); until then the browser lists the files by name. A recovery
-    /// copy newer than the file is offered in the recovery bar.
+    /// Opens the project at `path`: reads and checks it on a background thread (a movie or a
+    /// file too large to be a project is refused after its first bytes), then makes it the
+    /// open project. If the open project changed while the file was read, the unsaved-changes
+    /// question is asked again first.
     pub fn open_project_at(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let project = match Project::load(&path) {
-            Ok(p) => p,
-            Err(e) => {
-                self.show_message(format!("Cannot open {}: {e}", path.display()), true, cx);
-                return;
-            }
-        };
-        let file = ProjectFile::opened(path.clone());
+        let before = (self.file.id(), self.file.generation());
+        let target = path.clone();
+        let reading = cx.background_executor().spawn(async move {
+            let result = Project::load_file(&target, &LoadLimits::DEFAULT);
+            let backup = result.is_err() && Project::backup_path(&target).is_file();
+            (result, backup)
+        });
+        self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let (result, backup) = reading.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.open_task = None;
+                match result {
+                    Ok(loaded) if (this.file.id(), this.file.generation()) == before => {
+                        this.finish_open(path, loaded, window, cx)
+                    }
+                    Ok(loaded) => this.confirm_discard(
+                        window,
+                        cx,
+                        Box::new(move |this, window, cx| {
+                            this.finish_open(path, loaded, window, cx)
+                        }),
+                    ),
+                    Err(e) => {
+                        let problem = project_save::open_problem(&e, &path, backup);
+                        this.show_problem(problem, window, cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    /// Makes `loaded`, read from `path`, the open project. Its media is probed again through
+    /// the catalog (cached probes make this instant); until then the browser lists the files
+    /// by name. A recovery copy of it is offered in the recovery bar.
+    fn finish_open(
+        &mut self,
+        path: PathBuf,
+        loaded: Loaded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Loaded { project, on_disk } = loaded;
+        let file = ProjectFile::loaded(path.clone(), on_disk);
         let name = file.name().to_string();
         let (present, total) = self.open_loaded_project(project, file, window, cx);
         let offline = total - present;
@@ -225,19 +285,33 @@ impl Workspace {
     }
 
     /// Saves the project as it is now to `path` on a background thread, then runs `then` if
-    /// the save worked. A save asked for while another is writing waits for it.
+    /// the save worked. `to` says how `path` was chosen; `id` is the identity the file gets
+    /// (`None`: see [`Workspace::identity_for`]). A save asked for while another is writing
+    /// waits for it.
     fn write_project(
         &mut self,
         path: PathBuf,
+        to: SaveTo,
+        id: Option<ProjectId>,
         then: Option<Then>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut project = self.project.clone();
+        let was = project.id();
+        project.set_id(id.unwrap_or_else(|| self.identity_for(&path, to)));
+        let paired = self.library.catalog.entries().flat_map(|e| {
+            std::iter::once(e.path().to_path_buf()).chain(e.proxy.as_ref().map(|p| p.path.clone()))
+        });
+        let protected = project_save::protected_paths(&self.project, paired);
         let job = SaveJob {
-            project: self.project.clone(),
+            project,
             path,
+            to,
             file: self.file.id(),
             generation: self.file.generation(),
+            was,
+            protected,
             then,
         };
         if self.save_task.is_some() {
@@ -247,49 +321,77 @@ impl Workspace {
         }
     }
 
+    /// What a save of `job` may replace, decided when it starts: a plain Save replaces only
+    /// the version the save before it wrote (or the open read).
+    fn expect_for(&self, job: &SaveJob) -> Expect {
+        let same_file = self.file.id() == job.file && self.file.path() == Some(job.path.as_path());
+        project_save::expect_for(job.to, self.file.on_disk().filter(|_| same_file))
+    }
+
     fn start_save(&mut self, job: SaveJob, window: &mut Window, cx: &mut Context<Self>) {
+        let expect = self.expect_for(&job);
         let SaveJob {
             project,
             path,
+            to,
             file,
             generation,
+            was,
+            protected,
             then,
         } = job;
+        let id = project.id();
         self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
             let target = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { write(&project, &target) })
+                .spawn(async move { write(&project, &target, expect, protected) })
                 .await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.save_task = None;
-                let ok = this.saved(file, generation, path, result, cx);
+                let done = SaveDone {
+                    path,
+                    to,
+                    file,
+                    generation,
+                    was,
+                    id,
+                };
+                this.saved(done, result, then, window, cx);
                 if let Some(next) = this.save_queue.pop_front() {
                     this.start_save(next, window, cx);
-                }
-                // What the user asked to do next (quit, open or restore another project) leaves
-                // this one behind, and the file holds it only as it was when the save began. A
-                // change made while it was written is asked about again, not lost.
-                if ok && let Some(then) = then {
-                    this.confirm_discard(window, cx, then);
                 }
             });
         }));
     }
 
     /// A save finished. Only a save of the project still open changes its file state; one of
-    /// a project closed meanwhile is just reported. Returns whether it worked.
+    /// a project closed meanwhile is just reported. A failure is explained, and a file someone
+    /// else changed (or a project under a name the user didn't confirm) is asked about: the
+    /// answer saves again over it, `then` and all.
     fn saved(
         &mut self,
-        file: u64,
-        generation: u64,
-        path: PathBuf,
-        result: Result<(), String>,
+        done: SaveDone,
+        result: Result<Saved, FileError>,
+        then: Option<Then>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
+        let SaveDone {
+            path,
+            to,
+            file,
+            generation,
+            was,
+            id,
+        } = done;
+        let current =
+            self.file.id() == file && (self.project.id() == was || self.project.id() == id);
         match result {
-            Ok(()) => {
-                if self.file.id() == file {
+            Ok(saved) => {
+                if current {
+                    // A Save As copy: the open project is the copy now.
+                    self.project.set_id(id);
                     // The project's own recovery copy goes once the file holds what it does;
                     // a copy the recovery bar offers under the same name is not its own.
                     let dir = project_file::autosave_dir();
@@ -297,6 +399,7 @@ impl Workspace {
                         &mut self.file,
                         generation,
                         path.clone(),
+                        saved.on_disk,
                         dir.as_deref(),
                     );
                     if !self.file.is_dirty() {
@@ -307,13 +410,67 @@ impl Workspace {
                 }
                 let name = project_file::name_of(&path);
                 self.show_message(format!("Saved {name}"), false, cx);
-                true
+                // What the user asked to do next (quit, open or restore another project)
+                // leaves this one behind, and the file holds it only as it was when the save
+                // began. A change made while it was written is asked about again, not lost.
+                if let Some(then) = then {
+                    self.confirm_discard(window, cx, then);
+                }
             }
             Err(e) => {
-                self.show_message(format!("Cannot save {}: {e}", path.display()), true, cx);
-                false
+                let problem = project_save::save_problem(&e, &path, to);
+                match problem.retry {
+                    Some(answer) if current => {
+                        self.show_message(problem.title.clone(), true, cx);
+                        let question = window.prompt(
+                            PromptLevel::Warning,
+                            &problem.title,
+                            Some(&problem.detail),
+                            &[answer, "Cancel"],
+                            cx,
+                        );
+                        cx.spawn_in(window, async move |this, cx| {
+                            if let Ok(0) = question.await {
+                                let _ = this.update_in(cx, move |this, window, cx| {
+                                    this.write_project(
+                                        path,
+                                        SaveTo::Replace,
+                                        Some(id),
+                                        then,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    _ => self.show_problem(problem, window, cx),
+                }
             }
         }
+    }
+
+    /// Says why a save or an open didn't go ahead: in a dialog, since the user asked for it
+    /// and is waiting, and in the status bar.
+    pub(crate) fn show_problem(
+        &mut self,
+        problem: Problem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_message(problem.title.clone(), true, cx);
+        let shown = window.prompt(
+            PromptLevel::Critical,
+            &problem.title,
+            Some(&problem.detail),
+            &["OK"],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, _| {
+            let _ = shown.await;
+        })
+        .detach();
     }
 
     /// Runs `then` once the user has saved or discarded unsaved changes. Without changes it
@@ -367,7 +524,7 @@ impl Workspace {
     /// the save fails or the user cancels the dialog, `then` never runs.
     fn save_then(&mut self, window: &mut Window, cx: &mut Context<Self>, then: Then) {
         match self.file.path().map(Path::to_path_buf) {
-            Some(path) => self.write_project(path, Some(then), window, cx),
+            Some(path) => self.write_project(path, SaveTo::Same, None, Some(then), window, cx),
             None => self.save_as_then(Some(then), window, cx),
         }
     }
@@ -393,12 +550,36 @@ impl Workspace {
     }
 }
 
-/// Writes `project` atomically, creating the folder if needed.
-fn write(project: &Project, path: &Path) -> Result<(), String> {
-    if let Some(dir) = path.parent()
+/// What a finished save was, for [`Workspace::saved`].
+struct SaveDone {
+    path: PathBuf,
+    to: SaveTo,
+    file: u64,
+    generation: u64,
+    was: ProjectId,
+    /// The identity the file has now.
+    id: ProjectId,
+}
+
+/// Saves `project` to `path` if `expect` allows what is there, never over one of the
+/// `protected` files. A file the user confirmed or is creating gets its folder made if it is
+/// missing; a plain Save to a folder that went away asks first (the file is gone too).
+fn write(
+    project: &Project,
+    path: &Path,
+    expect: Expect,
+    protected: Vec<PathBuf>,
+) -> Result<Saved, FileError> {
+    let fs = PlatformFs::protecting(protected);
+    if !matches!(expect, Expect::Unchanged(_))
+        && let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|source| FileError::Io {
+            action: "create the folder for",
+            path: path.to_path_buf(),
+            source,
+        })?;
     }
-    project.save(path).map_err(|e| e.to_string())
+    project.save_with(path, SaveOptions::new(expect).with_fs(&fs))
 }

@@ -24,11 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fc_timeline::Project;
+use fc_timeline::{DiskVersion, Project};
 use serde::{Deserialize, Serialize};
 
 /// Project files end in `.framecut`.
-pub const EXTENSION: &str = "framecut";
+pub const EXTENSION: &str = fc_timeline::PROJECT_EXTENSION;
 
 /// Delay from the first unsaved change to the autosave.
 pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(180);
@@ -48,6 +48,9 @@ pub struct ProjectFile {
     /// from. `None` while it has none: a file under that name is then an earlier session's,
     /// and the user's to decide about.
     copy: Option<u64>,
+    /// What the file at `path` held when Framecut last read or wrote it: a plain Save
+    /// replaces only that version ([`fc_timeline::Expect::Unchanged`]). `None` when unknown.
+    on_disk: Option<DiskVersion>,
 }
 
 impl ProjectFile {
@@ -62,6 +65,7 @@ impl ProjectFile {
             saved: 0,
             autosaved: 0,
             copy: None,
+            on_disk: None,
         }
     }
 
@@ -70,13 +74,26 @@ impl ProjectFile {
         self.id
     }
 
-    /// A project just read from `path`.
+    /// A project at `path`, whose contents Framecut doesn't know.
     pub fn opened(path: PathBuf) -> ProjectFile {
         ProjectFile {
             name: name_of(&path),
             path: Some(path),
             ..ProjectFile::new("")
         }
+    }
+
+    /// A project just read from `path`, which held `on_disk`.
+    pub fn loaded(path: PathBuf, on_disk: DiskVersion) -> ProjectFile {
+        ProjectFile {
+            on_disk: Some(on_disk),
+            ..ProjectFile::opened(path)
+        }
+    }
+
+    /// What the file held when Framecut last read or wrote it, if known.
+    pub fn on_disk(&self) -> Option<DiskVersion> {
+        self.on_disk
     }
 
     /// A project restored from a recovery copy: it belongs to `original` (or was never saved,
@@ -117,13 +134,14 @@ impl ProjectFile {
         self.generation != self.saved
     }
 
-    /// The project as it was at `generation` is now in `path`. Changes made while it was being
-    /// written keep the project dirty.
-    pub fn saved(&mut self, generation: u64, path: PathBuf) {
+    /// The project as it was at `generation` is now in `path`, which holds `on_disk`. Changes
+    /// made while it was being written keep the project dirty.
+    pub fn saved(&mut self, generation: u64, path: PathBuf, on_disk: DiskVersion) {
         self.saved = generation;
         self.autosaved = self.autosaved.max(generation);
         self.name = name_of(&path);
         self.path = Some(path);
+        self.on_disk = Some(on_disk);
     }
 
     /// A recovery copy of `generation` was written at [`ProjectFile::autosave_path`]: the
@@ -220,15 +238,6 @@ pub fn name_of(path: &Path) -> String {
     )
 }
 
-/// `path` with the `.framecut` extension if it has none (save dialogs may drop it).
-pub fn with_extension(path: PathBuf) -> PathBuf {
-    if path.extension().is_some() {
-        path
-    } else {
-        path.with_extension(EXTENSION)
-    }
-}
-
 /// What a recovery copy's sidecar says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Sidecar {
@@ -299,18 +308,25 @@ pub fn remove_recovery(copy: &Path) {
     let _ = fs::remove_file(sidecar_path(copy));
 }
 
-/// A save of `file` as it was at `generation` reached `path`: records it, and deletes the
-/// project's own recovery copy in `dir` once the saved file holds everything in it.
+/// A save of `file` as it was at `generation` reached `path`, which now holds `on_disk`:
+/// records it, and deletes the project's own recovery copy in `dir` once the saved file
+/// holds everything in it.
 ///
 /// Only the copy this session wrote goes ([`ProjectFile::has_copy`]). A copy an earlier
 /// session left under the same name, which the recovery bar offers, is not this project's
 /// and stays until the user decides about it there. Saved under a new name while its copy
 /// holds newer changes, the project leaves that copy under the old name (to be offered if
 /// Framecut ends first) and needs a new one.
-pub fn record_save(file: &mut ProjectFile, generation: u64, path: PathBuf, dir: Option<&Path>) {
+pub fn record_save(
+    file: &mut ProjectFile,
+    generation: u64,
+    path: PathBuf,
+    on_disk: DiskVersion,
+    dir: Option<&Path>,
+) {
     // Under the name the project had until now.
     let own = dir.map(|d| file.autosave_path(d));
-    file.saved(generation, path);
+    file.saved(generation, path, on_disk);
     if file.take_saved_copy() {
         if let Some(copy) = &own {
             remove_recovery(copy);
@@ -335,7 +351,10 @@ pub fn discard_recovery(copy: &Path) -> std::io::Result<()> {
 /// `Trip-1a2b3c4d.recovered-1797516720.framecut`, next to it.
 pub fn aside_path(copy: &Path, now: SystemTime) -> PathBuf {
     let stem = copy.file_stem().unwrap_or_default().to_string_lossy();
-    copy.with_file_name(format!("{stem}.recovered-{}.{EXTENSION}", unix_seconds(now)))
+    copy.with_file_name(format!(
+        "{stem}.recovered-{}.{EXTENSION}",
+        unix_seconds(now)
+    ))
 }
 
 /// Moves a recovery copy and its sidecar, discarded or not, from `from` to `to`.
@@ -393,7 +412,9 @@ impl Recovery {
 fn name_without_hash(stem: &str) -> String {
     match stem.rsplit_once('-') {
         Some((name, hash))
-            if hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !name.is_empty() =>
+            if hash.len() == 8
+                && hash.chars().all(|c| c.is_ascii_hexdigit())
+                && !name.is_empty() =>
         {
             name.to_string()
         }
@@ -412,7 +433,11 @@ pub fn list_recoveries(dir: &Path) -> Vec<Recovery> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if file_name.ends_with(&format!(".{DISCARDED}")) {
             let _ = fs::remove_file(&path);
             continue;
@@ -489,6 +514,11 @@ mod tests {
     use fc_playback::grade::GradeParams;
     use fc_timeline::{Edit, NewClip, Project, TrackKind};
 
+    /// A version for saves whose contents the test does not look at.
+    fn v() -> DiskVersion {
+        DiskVersion::from_parts(0, 0)
+    }
+
     #[test]
     fn dirty_tracking_title_and_autosave_policy() {
         let mut f = ProjectFile::new("Untitled");
@@ -508,10 +538,10 @@ mod tests {
 
         // A save that started before the last change leaves the project dirty.
         let started = f.generation() - 1;
-        f.saved(started, PathBuf::from("C:/films/Trip.framecut"));
+        f.saved(started, PathBuf::from("C:/films/Trip.framecut"), v());
         assert_eq!(f.name(), "Trip");
         assert!(f.is_dirty());
-        f.saved(f.generation(), PathBuf::from("C:/films/Trip.framecut"));
+        f.saved(f.generation(), PathBuf::from("C:/films/Trip.framecut"), v());
         assert!(!f.is_dirty());
         assert!(!f.needs_autosave());
         assert_eq!(f.window_title(), "Trip \u{2014} Framecut");
@@ -535,14 +565,15 @@ mod tests {
         // Every project gets its own identity, so late saves can tell them apart.
         assert_ne!(ProjectFile::new("A").id(), ProjectFile::new("A").id());
         assert_eq!(f.clone().id(), f.id());
+        // A plain Save replaces only the version the last save wrote.
+        assert_eq!(f.on_disk(), Some(v()));
         assert_eq!(
-            with_extension(PathBuf::from("a/b")),
-            PathBuf::from("a/b.framecut")
+            ProjectFile::opened(PathBuf::from("C:/a.framecut")).on_disk(),
+            None
         );
-        assert_eq!(
-            with_extension(PathBuf::from("a/b.json")),
-            PathBuf::from("a/b.json")
-        );
+        let loaded = ProjectFile::loaded(PathBuf::from("C:/a.framecut"), DiskVersion::of(b"{}"));
+        assert_eq!(loaded.on_disk(), Some(DiskVersion::of(b"{}")));
+        assert_eq!(loaded.name(), "a");
     }
 
     /// Save and open through `fc-timeline`'s atomic save: edits, grades and media survive.
@@ -581,7 +612,7 @@ mod tests {
         let mut file = ProjectFile::new("Untitled");
         file.changed();
         project.save(&path).unwrap();
-        file.saved(file.generation(), path.clone());
+        file.saved(file.generation(), path.clone(), v());
         assert!(!file.is_dirty());
 
         let opened = Project::load(&path).unwrap();
@@ -660,7 +691,11 @@ mod tests {
 
         let list = list_recoveries(&autosave);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["Untitled", "Trip", "Wedding", "Broken"], "newest first");
+        assert_eq!(
+            names,
+            ["Untitled", "Trip", "Wedding", "Broken"],
+            "newest first"
+        );
         let trip_row = &list[1];
         assert_eq!(trip_row.original.as_deref(), Some(trip.as_path()));
         assert_eq!(trip_row.copy, trip_copy);
@@ -669,7 +704,10 @@ mod tests {
         assert!(!trip_row.older_than_saved());
         assert_eq!(list[0].original, None);
         assert_eq!(list[0].saved, None);
-        assert!(!list[0].older_than_saved(), "never saved: nothing to be older than");
+        assert!(
+            !list[0].older_than_saved(),
+            "never saved: nothing to be older than"
+        );
         assert!(list[3].problem.is_some(), "the broken copy says why");
         assert_eq!(list[3].original, None);
 
@@ -706,7 +744,7 @@ mod tests {
         // A save of the project as it is now, as the workspace records one.
         let save_now = |file: &mut ProjectFile, to: &Path| {
             let generation = file.generation();
-            record_save(file, generation, to.to_path_buf(), Some(&autosave));
+            record_save(file, generation, to.to_path_buf(), v(), Some(&autosave));
         };
 
         // An untitled project's session ended without a decision. The next session's
@@ -728,7 +766,10 @@ mod tests {
         // The same for a file with a copy from an earlier session: saving the open project
         // leaves it, and the next launch still lists it, as older than the file.
         let own = file.autosave_path(&autosave);
-        assert_eq!(own, ProjectFile::opened(trip.clone()).autosave_path(&autosave));
+        assert_eq!(
+            own,
+            ProjectFile::opened(trip.clone()).autosave_path(&autosave)
+        );
         write_recovery(&project, &own, Some(&trip), "Trip").unwrap();
         set_modified(&own, SystemTime::now() - Duration::from_secs(3600));
         file.changed();
@@ -749,17 +790,20 @@ mod tests {
         assert!(file.has_copy() && !file.needs_autosave());
         let held = file.generation();
         file.changed();
-        record_save(&mut file, held, trip.clone(), Some(&autosave));
+        record_save(&mut file, held, trip.clone(), v(), Some(&autosave));
         assert!(!own.exists() && !sidecar_path(&own).exists());
         assert!(!file.has_copy());
         assert!(file.is_dirty() && file.needs_autosave());
-        assert!(aside.exists(), "the earlier session's copy is still the user's");
+        assert!(
+            aside.exists(),
+            "the earlier session's copy is still the user's"
+        );
 
         // A copy newer than the save (autosaved while the save was written) stays until a
         // save holds it.
         write_recovery(&project, &own, Some(&trip), "Trip").unwrap();
         file.autosaved(file.generation());
-        record_save(&mut file, held, trip.clone(), Some(&autosave));
+        record_save(&mut file, held, trip.clone(), v(), Some(&autosave));
         assert!(own.exists() && file.has_copy());
         save_now(&mut file, &trip);
         assert!(!own.exists() && !file.has_copy() && !file.is_dirty());
@@ -771,7 +815,7 @@ mod tests {
         file.autosaved(file.generation());
         let cut = films.join("Cut.framecut");
         let before = file.generation() - 1;
-        record_save(&mut file, before, cut.clone(), Some(&autosave));
+        record_save(&mut file, before, cut.clone(), v(), Some(&autosave));
         assert!(own.exists(), "it holds changes no file has");
         assert!(!file.has_copy() && file.needs_autosave());
         assert_ne!(file.autosave_path(&autosave), own);
@@ -795,7 +839,10 @@ mod tests {
         assert!(f.needs_autosave() && !f.has_copy());
         f.autosaved(f.generation());
         assert!(!f.needs_autosave(), "the copy already holds it");
-        assert!(f.has_copy(), "a save or Don't Save deletes it as the project's own");
+        assert!(
+            f.has_copy(),
+            "a save or Don't Save deletes it as the project's own"
+        );
         assert_eq!(f.window_title(), "Trip* \u{2014} Framecut");
         let dir = Path::new("C:/data");
         assert_eq!(
@@ -849,7 +896,10 @@ mod tests {
         write_recovery(&project, &copy, None, "Untitled").unwrap();
         let list = list_recoveries(tmp.path());
         assert_eq!(list.len(), 2);
-        assert!(list.iter().all(|r| r.name == "Untitled" && r.problem.is_none()));
+        assert!(
+            list.iter()
+                .all(|r| r.name == "Untitled" && r.problem.is_none())
+        );
         // A discarded copy moves with its sidecar too.
         discard_recovery(&aside).unwrap();
         let again = aside_path(&aside, UNIX_EPOCH);
@@ -865,7 +915,13 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_797_516_000);
         let ago = |secs: u64| now - Duration::from_secs(secs);
         assert_eq!(autosaved_label(ago(28 * 60), now, &tz), "today 14:32");
-        assert_eq!(autosaved_label(ago(16 * 3600 + 50 * 60), now, &tz), "yesterday 22:10");
-        assert_eq!(autosaved_label(ago(5 * 86400 + 6 * 3600), now, &tz), "12 Dec 09:00");
+        assert_eq!(
+            autosaved_label(ago(16 * 3600 + 50 * 60), now, &tz),
+            "yesterday 22:10"
+        );
+        assert_eq!(
+            autosaved_label(ago(5 * 86400 + 6 * 3600), now, &tz),
+            "12 Dec 09:00"
+        );
     }
 }

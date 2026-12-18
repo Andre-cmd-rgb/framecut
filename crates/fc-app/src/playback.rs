@@ -136,7 +136,8 @@ fn source_sequence(
     let mut project = Project::new();
     let local = project.add_media(Path::new("source"));
     project.media_mut(local)?.duration = Some(duration);
-    let seq = project.add_sequence("Source", rate);
+    // The rate comes from the media: one a project could not hold gives no source program.
+    let seq = project.try_add_sequence("Source", rate).ok()?;
     let mut tracks = Vec::new();
     let kinds: &[TrackKind] = if has_audio {
         &[TrackKind::Video, TrackKind::Audio]
