@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use fc_render::PixelRect;
 use fc_titles::{PixelFormat, Pixels, TitleCache, TitleImage, TitleSpec};
 
-use super::{Program, ProgramId, TitleId, crop_of};
+use super::{Program, ProgramId, TitleAsset, TitleId, crop_of};
 
 /// Identity of a rasterized title: how it looks, at which size, with which fonts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,6 +88,28 @@ struct Job {
     spec: Arc<TitleSpec>,
 }
 
+/// One cursor over the immutable program assets. A whole-program request can exceed
+/// the queue length without blocking the caller or dropping the last titles.
+#[derive(Debug)]
+struct Batch {
+    titles: Arc<Vec<TitleAsset>>,
+    next: usize,
+    width: u32,
+    height: u32,
+    font: u32,
+}
+
+impl TitleKey {
+    fn new(asset: &TitleAsset, width: u32, height: u32, font: u32) -> TitleKey {
+        TitleKey {
+            appearance: Arc::clone(&asset.appearance),
+            width,
+            height,
+            font,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Resident {
     image: Arc<TitleImage>,
@@ -98,6 +120,7 @@ struct Resident {
 struct State {
     queue: VecDeque<Job>,
     queued: HashSet<TitleKey>,
+    batch: Option<Batch>,
     resident: HashMap<TitleKey, Resident>,
     /// Keys the newest bindings use: never evicted.
     pinned: HashSet<TitleKey>,
@@ -105,6 +128,28 @@ struct State {
     clock: u64,
     generation: u64,
     shutdown: bool,
+}
+
+impl State {
+    fn next_job(&mut self) -> Option<Job> {
+        // A specific deadline takes priority over the rest of a batch.
+        if let Some(job) = self.queue.pop_front() {
+            return Some(job);
+        }
+        let batch = self.batch.as_mut()?;
+        while let Some(asset) = batch.titles.get(batch.next) {
+            batch.next += 1;
+            let key = TitleKey::new(asset, batch.width, batch.height, batch.font);
+            if !self.resident.contains_key(&key) && self.queued.insert(key.clone()) {
+                return Some(Job {
+                    key,
+                    spec: Arc::clone(&asset.spec),
+                });
+            }
+        }
+        self.batch = None;
+        None
+    }
 }
 
 struct Shared {
@@ -178,23 +223,13 @@ impl TitlePrep {
         }
     }
 
-    fn key(&self, program: &Program, title: TitleId, width: u32, height: u32) -> Option<TitleKey> {
-        let asset = program.title(title)?;
-        Some(TitleKey {
-            appearance: Arc::clone(&asset.appearance),
-            width,
-            height,
-            font: self.font,
-        })
-    }
-
     /// Asks for `title` of `program` at `width` × `height`. Returns whether it is ready
     /// already. Requests for a title queued or ready are ignored.
     pub fn request(&self, program: &Program, title: TitleId, width: u32, height: u32) -> bool {
-        let (Some(key), Some(asset)) = (self.key(program, title, width, height), program.title(title))
-        else {
+        let Some(asset) = program.title(title) else {
             return false;
         };
+        let key = TitleKey::new(asset, width, height, self.font);
         let mut st = self.shared.lock();
         if st.resident.contains_key(&key) {
             return true;
@@ -212,27 +247,47 @@ impl TitlePrep {
         false
     }
 
-    /// Asks for every title of `program` at the size: for a paused frame or a new target.
+    /// Asks for every title at this size. Supersedes any earlier batch and pins this
+    /// set until the next bindings or batch. For playback prefer individual deadlines.
     pub fn request_all(&self, program: &Program, width: u32, height: u32) {
-        for i in 0..program.titles().len() {
-            self.request(program, TitleId(i as u32), width, height);
-        }
+        let batch = Batch {
+            titles: Arc::clone(&program.titles),
+            next: 0,
+            width,
+            height,
+            font: self.font,
+        };
+        let pinned = batch
+            .titles
+            .iter()
+            .map(|asset| TitleKey::new(asset, width, height, self.font))
+            .collect();
+        let mut st = self.shared.lock();
+        st.pinned = pinned;
+        st.batch = Some(batch);
+        evict(&mut st, self.shared.budget, None);
+        drop(st);
+        self.shared.work.notify_one();
     }
 
     /// The program's titles at the size, as far as they are ready, and pins them. Make new
     /// bindings when the program, the size or [`TitlePrep::generation`] changes.
     pub fn bindings(&self, program: &Program, width: u32, height: u32) -> TitleBindings {
-        let keys: Vec<Option<TitleKey>> = (0..program.titles().len())
-            .map(|i| self.key(program, TitleId(i as u32), width, height))
+        let keys: Vec<_> = program
+            .titles()
+            .iter()
+            .map(|asset| TitleKey::new(asset, width, height, self.font))
             .collect();
+        let pinned = keys.iter().cloned().collect();
         let mut st = self.shared.lock();
         st.clock += 1;
         let now = st.clock;
-        st.pinned = keys.iter().flatten().cloned().collect();
+        st.pinned = pinned;
+        evict(&mut st, self.shared.budget, None);
         let images = keys
             .iter()
             .map(|k| {
-                let r = st.resident.get_mut(k.as_ref()?)?;
+                let r = st.resident.get_mut(k)?;
                 r.last_used = now;
                 Some(Arc::clone(&r.image))
             })
@@ -259,7 +314,7 @@ impl TitlePrep {
     /// Waits until nothing is queued or being rasterized, for tests and export preflight.
     pub fn wait_idle(&self) {
         let mut st = self.shared.lock();
-        while !st.queued.is_empty() && !st.shutdown {
+        while (!st.queued.is_empty() || st.batch.is_some()) && !st.shutdown {
             st = self
                 .shared
                 .ready
@@ -289,16 +344,21 @@ fn work(shared: &Shared) {
                     shared.ready.notify_all();
                     return;
                 }
-                if let Some(job) = st.queue.pop_front() {
+                if let Some(job) = st.next_job() {
                     break job;
                 }
+                // A batch can finish without a render when its images were resident.
+                shared.ready.notify_all();
                 st = shared.work.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
         // Layout, shaping and rasterization, outside the lock.
-        let image = shared
-            .cache
-            .get(&job.spec, job.key.width, job.key.height, PixelFormat::Rgba16);
+        let image = shared.cache.get(
+            &job.spec,
+            job.key.width,
+            job.key.height,
+            PixelFormat::Rgba16,
+        );
         {
             let mut st = shared.lock();
             st.queued.remove(&job.key);
@@ -314,7 +374,8 @@ fn work(shared: &Shared) {
             ) {
                 st.bytes -= old.image.byte_len();
             }
-            evict(&mut st, shared.budget);
+            // Even a single image larger than the budget must survive until it can bind.
+            evict(&mut st, shared.budget, Some(now));
             st.generation += 1;
         }
         shared.ready.notify_all();
@@ -324,12 +385,12 @@ fn work(shared: &Shared) {
 
 /// Drops unpinned images, least recently used first, until within `budget`. Bindings that
 /// still hold one keep its pixels alive.
-fn evict(st: &mut State, budget: usize) {
+fn evict(st: &mut State, budget: usize, newest: Option<u64>) {
     while st.bytes > budget {
         let oldest = st
             .resident
             .iter()
-            .filter(|(k, _)| !st.pinned.contains(*k))
+            .filter(|(k, r)| Some(r.last_used) != newest && !st.pinned.contains(*k))
             .min_by_key(|(_, r)| r.last_used)
             .map(|(k, _)| k.clone());
         let Some(key) = oldest else { break };

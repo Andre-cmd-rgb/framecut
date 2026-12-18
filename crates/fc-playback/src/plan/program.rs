@@ -81,7 +81,8 @@ pub struct Program {
     /// Where each video clip sits: (index among video tracks, index in its track).
     positions: HashMap<ClipId, (usize, usize)>,
     runs: Vec<Run>,
-    titles: Vec<TitleAsset>,
+    /// Also held by the title worker while it walks a whole-program request.
+    pub(super) titles: Arc<Vec<TitleAsset>>,
     looks: Vec<LookAsset>,
     /// Clips the program can't draw as saved (a title from a newer version, say), for the
     /// status line. Preview leaves them out; export refuses them in its own preflight.
@@ -102,7 +103,7 @@ impl Program {
             clips: HashMap::new(),
             positions: HashMap::new(),
             runs: Vec::new(),
-            titles: Vec::new(),
+            titles: Arc::new(Vec::new()),
             looks: Vec::new(),
             problems: Vec::new(),
         };
@@ -187,7 +188,7 @@ impl Program {
         let title = *appearances
             .entry(Arc::clone(&asset.appearance))
             .or_insert_with(|| {
-                self.titles.push(asset.clone());
+                Arc::make_mut(&mut self.titles).push(asset.clone());
                 TitleId((self.titles.len() - 1) as u32)
             });
         // Inside a transition the title shows in its handles, where its own clip-local time

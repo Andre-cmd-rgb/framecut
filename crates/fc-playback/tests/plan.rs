@@ -1787,6 +1787,83 @@ fn a_failing_run_is_retried_once_per_epoch() {
 // ----------------------------------------------------------------------------------------
 
 #[test]
+fn title_batches_finish_beyond_queue_capacity_and_unpin_old_sizes() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    for i in 0..36 {
+        tl.generator(0, title(&format!("Name {i}"), Time::ZERO, Time::ZERO), i, 1);
+    }
+    let program = tl.program();
+    assert_eq!(program.titles().len(), 36);
+    let cache = Arc::new(TitleCache::default());
+    // Nothing unpinned fits. The batch must survive until its first snapshot.
+    let prep = TitlePrep::new(Arc::clone(&cache), 0, || {});
+    prep.request_all(&program, 192, 108);
+    prep.wait_idle();
+    let titles = prep.bindings(&program, 192, 108);
+    assert!(titles.is_complete());
+    assert!(prep.resident_bytes() > 0);
+    prep.request_all(&program, 192, 108);
+    prep.wait_idle();
+    assert_eq!(cache.renders(), 36);
+    assert_eq!(
+        prep.generation(),
+        36,
+        "no duplicate work for resident titles"
+    );
+
+    let mut slot = program.slot();
+    Evaluator::new(&program).evaluate_into(35, 1, &mut slot);
+    let Input::Title(id) = slot.layers[0].a.input else {
+        panic!()
+    };
+    let looks = LookTable::new(&program, None);
+    let mut groups = Vec::new();
+    bind(&slot, &looks, &titles, target(384, 216)).groups_into(&mut groups);
+    assert!(
+        !groups[0].contributes(),
+        "never draw an old crop on a resized target"
+    );
+    let resized = prep.bindings(&program, 384, 216);
+    assert!(!resized.is_complete());
+    assert_eq!(
+        prep.resident_bytes(),
+        0,
+        "resize releases unpinned images immediately"
+    );
+    assert!(
+        titles.get(id).is_some(),
+        "an old in-flight snapshot stays alive"
+    );
+
+    let single = TitlePrep::new(cache, 0, || {});
+    single.request(&program, id, 192, 108);
+    single.wait_idle();
+    assert!(single.bindings(&program, 192, 108).get(id).is_some());
+}
+
+#[test]
+fn a_transition_replaces_only_the_joined_title_fade() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let spec = title("Guide", tl.f(8), tl.f(4));
+    let a = tl.generator(0, spec.clone(), 0, 24);
+    tl.generator(0, spec, 24, 24);
+    tl.transition(a, TransitionKind::CrossDissolve, 6, Alignment::Center);
+    let program = tl.program();
+    assert_eq!(program.titles().len(), 1);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    for (n, expected) in [(4, 0.5), (20, 1.0), (27, 1.0), (46, 0.5), (47, 0.25)] {
+        eval.evaluate_into(n, 1, &mut slot);
+        assert_eq!(slot.layers[0].a.opacity, expected, "frame {n}");
+    }
+    for n in 22..27 {
+        eval.evaluate_into(n, 1, &mut slot);
+        let l = slot.layers[0];
+        assert_eq!((l.a.opacity, l.b.unwrap().opacity), (1.0, 1.0));
+    }
+}
+
+#[test]
 fn titles_rasterize_once_per_size_off_the_caller_thread() {
     let mut tl = Tl::new(FrameRate::FPS_24, 2);
     let fade = tl.f(6);
