@@ -6,7 +6,7 @@ mod common;
 use common::{Fx, mapped, secs, t};
 use fc_core::{ClipId, FrameRate, Rational, Rounding, Time};
 use fc_timeline::{
-    Alignment, Edge, Edit, EditError, Generator, NewClip, TransitionKind, TransitionSpec,
+    Alignment, Edge, Edit, EditError, Generator, NewClip, Project, TransitionKind, TransitionSpec,
 };
 use serde_json::json;
 
@@ -112,6 +112,170 @@ fn ripple_trims_keep_split_edits_in_sync() {
     assert_eq!(fx.spans(fx.v1), spans(&[(0, 2), (2, 5)]));
     assert_eq!(fx.spans(fx.a1), spans(&[(0, 1), (1, 5)]));
     assert_eq!(fx.clip(vb).source_in, fx.clip(ab).source_in + secs(1));
+}
+
+#[test]
+fn a_retimed_j_cut_stays_in_sync_through_linked_edits_and_reload() {
+    for rate in [FrameRate::new(24000, 1001), FrameRate::new(30000, 1001)] {
+        let mut fx = Fx::new(rate);
+        let f = |n| rate.time_of_frame(n);
+        let mut pair = |src, speed| {
+            let ids = fx
+                .edit(Edit::Append {
+                    tracks: vec![fx.v1, fx.a1],
+                    clip: NewClip::new(fx.shot, f(src), f(48)).with_speed(speed),
+                })
+                .clips;
+            (ids[0], ids[1])
+        };
+        let (a, aa) = pair(120, Rational::new(3, 2));
+        let speed = Rational::new(2, 3);
+        let (b, ab) = pair(360, speed);
+        let (c, ac) = pair(720, Rational::ONE);
+        fx.edit(Edit::Roll {
+            clip: aa,
+            delta: -f(5),
+            with_linked: false,
+        });
+        let transitions =
+            [a, b].map(|id| fx.add_transition(id, TransitionSpec::cross_dissolve(f(7)), true));
+        for edit in [
+            ripple(a, Edge::Out, -f(2), true),
+            Edit::Slip {
+                clip: ab,
+                delta: f(3),
+                with_linked: true,
+            },
+            Edit::Slide {
+                clip: b,
+                delta: f(4),
+                with_linked: true,
+            },
+            ripple(ab, Edge::In, f(2), true),
+        ] {
+            let (preview, created) = fx.p.preview(0, &edit).unwrap();
+            assert_eq!(fx.edit(edit), created);
+            assert_eq!(*fx.seq(), preview);
+            assert!(created.removed_transitions.is_empty());
+            assert_eq!(fx.clip(b).timeline_start - fx.clip(ab).timeline_start, f(5));
+            for (picture, sound) in [(a, aa), (b, ab), (c, ac)] {
+                let (v, s) = (fx.clip(picture), fx.clip(sound));
+                let start = v.timeline_start.max(s.timeline_start);
+                assert_eq!(v.source_time_at(start), s.source_time_at(start));
+                assert_eq!(v.speed, s.speed);
+            }
+        }
+        assert_eq!(fx.clip(b).source_in, f(360) + f(5).scale(speed));
+        let loaded = Project::from_json(&fx.p.to_json().unwrap()).unwrap();
+        assert_eq!(loaded.sequence(0), Some(fx.seq()));
+        for ids in transitions {
+            assert_eq!(ids.len(), 2);
+            assert!(ids.iter().all(|&id| fx.seq().transition_span(id).is_some()));
+        }
+    }
+}
+
+#[test]
+fn ripple_follows_links_from_each_tracks_own_cut() {
+    let rate = FrameRate::new(30000, 1001);
+    let mut fx = Fx::new(rate);
+    let (picture, sound) = fx.append_av(10, 8);
+    fx.edit(trim(sound, Edge::Out, secs(-5)));
+    // Both of these linked pairs end before the primary picture cut at eight.
+    // A1's first moving clip pulls A2 along, which in turn pulls V2 along.
+    let pair = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.a1, fx.a2],
+            clip: fx.shot(20, 1),
+        })
+        .clips;
+    let next = fx
+        .edit(Edit::Append {
+            tracks: vec![fx.a2, fx.v2],
+            clip: fx.shot(30, 1),
+        })
+        .clips;
+    let delta = rate.time_of_frame(7);
+    let edit = ripple(picture, Edge::Out, delta, true);
+    fx.set_locked(fx.v2, true);
+    assert_eq!(fx.p.preview(0, &edit), Err(EditError::TrackLocked(fx.v2)));
+    fx.refuse(edit.clone(), EditError::TrackLocked(fx.v2));
+    fx.set_locked(fx.v2, false);
+    let (preview, created) = fx.p.preview(0, &edit).unwrap();
+    assert_eq!(fx.edit(edit), created);
+    assert_eq!(*fx.seq(), preview);
+    for (ids, start) in [(pair, secs(3)), (next, secs(4))] {
+        for id in ids {
+            assert_eq!(fx.clip(id).timeline_start, start + delta);
+        }
+    }
+}
+
+#[test]
+fn linked_ripple_includes_earlier_sound_on_a_following_track() {
+    let mut fx = fx();
+    let a = fx.append_on(fx.v1, fx.shot(10, 4));
+    let (b, sound) = fx.append_av(20, 4);
+    fx.edit(trim(sound, Edge::In, secs(-1)));
+    fx.edit(ripple(a, Edge::In, t(1, 3), true));
+    assert_eq!(fx.clip(b).timeline_start, t(11, 3));
+    assert_eq!(fx.clip(sound).timeline_start, t(8, 3));
+    assert_eq!(fx.clip(sound).source_time_at(t(11, 3)), Some(secs(20)));
+}
+
+#[test]
+fn a_ripple_cannot_jump_over_a_stationary_clip_on_a_following_track() {
+    let mut fx = fx();
+    let a = fx.append_on(fx.v1, fx.shot(10, 8));
+    let stays = fx
+        .edit(Edit::Overwrite {
+            tracks: vec![fx.a1],
+            at: secs(5),
+            clip: fx.shot(1, 1),
+        })
+        .clips[0];
+    let (_, follows) = fx.append_av(20, 1);
+    fx.refuse(
+        ripple(a, Edge::Out, secs(-5), true),
+        EditError::Overlap {
+            track: fx.a1,
+            first: stays,
+            second: follows,
+        },
+    );
+}
+
+#[test]
+fn a_linked_ripple_cannot_open_an_internal_cut_or_leave_a_partner_behind() {
+    let mut fx = fx();
+    let (picture, sound) = fx.append_av(10, 8);
+    fx.edit(Edit::Split {
+        clip: picture,
+        at: secs(4),
+        with_linked: false,
+    });
+    let cut = fx.add_transition(picture, TransitionSpec::cross_dissolve(secs(1)), false)[0];
+    let edit = ripple(sound, Edge::Out, secs(-1), true);
+    assert_eq!(
+        fx.p.preview(0, &edit),
+        Err(EditError::RippleConflict(fx.v1))
+    );
+    fx.refuse(edit, EditError::RippleConflict(fx.v1));
+    assert!(fx.seq().transition(cut).is_some());
+
+    // The later picture's partner precedes the trimmed sound, so moving it would
+    // require moving the cut that the ripple must keep anchored.
+    let mut fx = self::fx();
+    let earlier = fx.append_on(fx.a1, fx.shot(1, 1));
+    let (middle, _) = fx.append_av(10, 4);
+    let later = fx.append_on(fx.v1, fx.shot(20, 1));
+    fx.edit(Edit::Link {
+        clips: vec![earlier, later],
+    });
+    fx.refuse(
+        ripple(middle, Edge::Out, secs(-1), true),
+        EditError::RippleConflict(fx.a1),
+    );
 }
 
 /// Without its sound, a picture can't ripple past sound that stays: the later sound would

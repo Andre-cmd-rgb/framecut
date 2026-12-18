@@ -147,12 +147,17 @@ pub enum Edit {
     /// in point keeps the clip's start where it is: the clip shows other first frames and its
     /// end and the later material move by `-delta`.
     ///
-    /// Later material moves by the ripple rules above: each track holding a trimmed clip moves
-    /// from that clip's old end, and the tracks of clips linked to anything that moves follow;
-    /// unlinked tracks stay. With `with_linked`, the clips linked to `clip` are trimmed too.
+    /// Each trimmed track ripples from its own clip's old end. Tracks linked to moving
+    /// clips follow from the named clip's old end. Unlinked tracks stay put.
     ///
-    /// Every cut it touches still meets afterwards, so a transition on the trimmed edge stays
-    /// and is checked as after a roll: refused if a clip would need source material that is
+    /// With `with_linked`, the clips linked to `clip` are trimmed too, and an earlier-starting
+    /// partner on a following track moves with its picture. A track cannot ripple from two
+    /// linked trims or move a partner that must stay before its trimmed clip
+    /// ([`EditError::RippleConflict`]). With linked selection off, an earlier-starting partner
+    /// can stay behind and lose sync.
+    ///
+    /// The clips on each trimmed cut still meet, so a transition there stays and is
+    /// checked as after a roll. The edit is refused if a clip would need source material that is
     /// not there ([`EditError::NotEnoughHandles`]) or get too short for its transitions
     /// ([`EditError::TransitionDoesNotFit`]). Also refused where [`Edit::Trim`] is
     /// ([`EditError::OutsideMedia`], [`EditError::EmptyClip`]), where later material would
@@ -180,7 +185,8 @@ pub enum Edit {
     /// the out point of the clip that ends where it starts and the in point of the clip that
     /// starts where it ends move with it, so the timeline keeps its length. A side without a
     /// clip meeting it moves into or away from the gap there. With `with_linked`, the clips
-    /// linked to it slide by the same `delta` between their own neighbors.
+    /// linked to it slide by the same `delta` between their own neighbors. Adjacent linked
+    /// clips slide together, keeping their shared cut.
     ///
     /// Transitions on its two cuts stay, checked as after two rolls. Refused where a
     /// neighbor would extend past its media ([`EditError::OutsideMedia`]), vanish
@@ -522,33 +528,26 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             if *delta == Time::ZERO {
                 return Ok(Created::default());
             }
-            // Where later material starts on each trimmed clip's track: its old end (the
-            // earliest, should one link group hold two clips on a track).
-            let mut ends: Vec<(usize, Time)> = Vec::new();
-            for id in &members {
-                let (ti, ci) = cx.seq.locate(*id)?;
-                let old = &cx.seq.tracks[ti].clips[ci];
-                let end = old.try_end()?;
-                match ends.iter_mut().find(|(t, _)| *t == ti) {
-                    Some((_, e)) => *e = (*e).min(end),
-                    None => ends.push((ti, end)),
-                }
-                let c = trimmed(old, *edge, *delta, true, cx.media)?;
+            let cuts = members
+                .iter()
+                .map(|&id| cx.seq.locate(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let first = cx.seq.ripple_trim_starts(&cuts, *with_linked)?;
+            for (ti, ci) in cuts {
+                let c = trimmed(&cx.seq.tracks[ti].clips[ci], *edge, *delta, true, cx.media)?;
                 cx.seq.track_mut(ti).clips[ci] = c;
             }
             let shift = match edge {
                 Edge::Out => *delta,
                 Edge::In => math::sub(Time::ZERO, *delta)?,
             };
-            // The named clip comes first.
-            let primary_end = ends[0].1;
-            let seed: Vec<usize> = ends.iter().map(|(t, _)| *t).collect();
-            for ti in cx.seq.ripple_tracks(&seed, primary_end)? {
-                let from = ends
-                    .iter()
-                    .find(|(t, _)| *t == ti)
-                    .map_or(primary_end, |(_, e)| *e);
-                cx.seq.shift_from(ti, from, shift, &members)?;
+            for (ti, start) in first.into_iter().enumerate() {
+                if start < cx.seq.tracks[ti].clips.len() {
+                    // Keep the order so validation also catches a leap over a stationary clip.
+                    for c in &mut cx.seq.track_mut(ti).clips[start..] {
+                        c.timeline_start = math::add(c.timeline_start, shift)?;
+                    }
+                }
             }
             Ok(Created::default())
         }
@@ -563,15 +562,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             for id in members {
                 let (ti, ci) = cx.seq.locate(id)?;
-                let mut c = cx.seq.tracks[ti].clips[ci].clone();
-                let old_source = c.source_in..c.try_source_out()?;
-                c.source_in = math::add(c.source_in, math::mul(*delta, c.speed)?)?;
-                check_clip_shape(&c)?;
-                // Generators have no length limit.
-                if !c.is_generator() {
-                    let new_source = c.source_in..c.try_source_out()?;
-                    check_extension(cx.media, c.media, old_source, new_source)?;
-                }
+                let c = slipped(&cx.seq.tracks[ti].clips[ci], *delta, cx.media)?;
                 cx.seq.track_mut(ti).clips[ci] = c;
             }
             Ok(Created::default())
@@ -581,10 +572,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             delta,
             with_linked,
         } => {
-            for id in cx.seq.with_partners(*clip, *with_linked)? {
-                let (ti, ci) = cx.seq.locate(id)?;
-                cx.seq.slide_clip(ti, ci, *delta, cx.media)?;
-            }
+            cx.seq.slide(*clip, *delta, *with_linked, cx.media)?;
             Ok(Created::default())
         }
         Edit::Roll {
@@ -989,6 +977,18 @@ fn trimmed(
     Ok(c)
 }
 
+/// Advances both source edges by the same amount, keeping the duration.
+fn slipped(old: &Clip, delta: Time, media: &[MediaRef]) -> Result<Clip, EditError> {
+    let mut c = old.clone();
+    c.source_in = math::add(c.source_in, math::mul(delta, c.speed)?)?;
+    check_clip_shape(&c)?;
+    if !c.is_generator() {
+        let before = old.source_in..old.try_source_out()?;
+        check_extension(media, c.media, before, c.source_in..c.try_source_out()?)?;
+    }
+    Ok(c)
+}
+
 /// A clip being placed: a source range, or a generator (whose `clip` names [`NO_MEDIA`]).
 struct Placed<'a> {
     clip: NewClip,
@@ -1228,41 +1228,52 @@ impl Sequence {
         Ok(())
     }
 
-    /// Moves clip `(ti, ci)` by `delta`, keeping its frames. The out point of the clip that
-    /// ends where it starts and the in point of the clip that starts where it ends move with
-    /// it, as trims do (so they stay inside their media and keep a length). Transitions on the
-    /// two cuts stay (they join the same clips) and are checked with the sequence.
-    fn slide_clip(
+    /// Compute every moving edge from the original cuts. A split without linked selection
+    /// can leave several pieces of one link group on a track. None may trim another.
+    fn slide(
         &mut self,
-        ti: usize,
-        ci: usize,
+        id: ClipId,
         delta: Time,
+        with_linked: bool,
         media: &[MediaRef],
     ) -> Result<(), EditError> {
+        let (primary, ci) = self.locate(id)?;
         if delta == Time::ZERO {
             return Ok(());
         }
-        let clips = &self.tracks[ti].clips;
-        let mut moved = clips[ci].clone();
-        let (start, end) = (moved.timeline_start, moved.try_end()?);
-        moved.timeline_start = math::add(start, delta)?;
-        check_clip_shape(&moved)?;
-        let mut before = None;
-        if let Some(p) = ci.checked_sub(1)
-            && clips[p].try_end()? == start
-        {
-            before = Some((p, trimmed(&clips[p], Edge::Out, delta, false, media)?));
-        }
-        let mut after = None;
-        if let Some(next) = clips.get(ci + 1)
-            && next.timeline_start == end
-        {
-            after = Some((ci + 1, trimmed(next, Edge::In, delta, false, media)?));
-        }
-        let track = self.track_mut(ti);
-        track.clips[ci] = moved;
-        for (i, c) in before.into_iter().chain(after) {
-            track.clips[i] = c;
+        let group = self.tracks[primary].clips[ci].link.filter(|_| with_linked);
+        let moves = |c: &Clip| c.id == id || (group.is_some() && c.link == group);
+        for ti in 0..self.tracks.len() {
+            if ti != primary && group.is_none() {
+                continue;
+            }
+            let original = Arc::clone(&self.tracks[ti]);
+            let clips = &original.clips;
+            for (i, clip) in clips.iter().enumerate() {
+                let mut changed = if moves(clip) {
+                    clip.clone()
+                } else {
+                    let left = i > 0
+                        && moves(&clips[i - 1])
+                        && clips[i - 1].try_end()? == clip.timeline_start;
+                    let right = clips.get(i + 1).is_some_and(moves)
+                        && clip.try_end()? == clips[i + 1].timeline_start;
+                    match (left, right) {
+                        (false, false) => continue,
+                        // Both cuts of a shared neighbor follow. Its length stays fixed
+                        // even if the slide is longer than the neighbor itself.
+                        (true, true) => slipped(clip, delta, media)?,
+                        _ => {
+                            let edge = if left { Edge::In } else { Edge::Out };
+                            self.track_mut(ti).clips[i] = trimmed(clip, edge, delta, false, media)?;
+                            continue;
+                        }
+                    }
+                };
+                changed.timeline_start = math::add(clip.timeline_start, delta)?;
+                check_clip_shape(&changed)?;
+                self.track_mut(ti).clips[i] = changed;
+            }
         }
         // Not sorted again: a clip moved across a gap onto or past another clip overlaps its
         // neighbor in the list, which the sequence check refuses.
@@ -1473,18 +1484,68 @@ impl Sequence {
         Ok(out)
     }
 
-    /// Tracks that must shift together when material from `from` on moves: `seed`, plus,
-    /// repeatedly, the tracks of clips linked to any clip that ends after `from`.
-    fn ripple_tracks(&self, seed: &[usize], from: Time) -> Result<Vec<usize>, EditError> {
-        let mut group_tracks: HashMap<LinkGroup, Vec<usize>> = HashMap::new();
+    fn link_positions(&self) -> HashMap<LinkGroup, Vec<(usize, usize)>> {
+        let mut groups: HashMap<_, Vec<_>> = HashMap::new();
         for (ti, t) in self.tracks.iter().enumerate() {
-            for group in t.clips.iter().filter_map(|c| c.link) {
-                let tracks = group_tracks.entry(group).or_default();
-                if !tracks.contains(&ti) {
-                    tracks.push(ti);
+            for (ci, c) in t.clips.iter().enumerate() {
+                if let Some(group) = c.link {
+                    groups.entry(group).or_default().push((ti, ci));
                 }
             }
         }
+        groups
+    }
+
+    /// First moving clip on each track, before changing any cuts. Each trimmed track
+    /// has its own fixed boundary. Other tracks follow from the primary cut, or earlier
+    /// if needed to keep a moving clip's linked partners in sync.
+    fn ripple_trim_starts(
+        &self,
+        cuts: &[(usize, usize)],
+        with_linked: bool,
+    ) -> Result<Vec<usize>, EditError> {
+        let (ti, ci) = cuts[0];
+        let end = self.tracks[ti].clips[ci].try_end()?;
+        let mut fixed = vec![None; self.tracks.len()];
+        let mut pending = Vec::new();
+        for &(ti, ci) in cuts {
+            if fixed[ti].replace(ci + 1).is_some() {
+                return Err(EditError::RippleConflict(self.tracks[ti].id));
+            }
+            pending.push((ti, ci + 1));
+        }
+        let mut first: Vec<_> = self.tracks.iter().map(|t| t.clips.len()).collect();
+        let mut groups = self.link_positions();
+        // Only scan newly included clips and follow each link group once.
+        while let Some((ti, start)) = pending.pop() {
+            if start >= first[ti] {
+                continue;
+            }
+            let prev = std::mem::replace(&mut first[ti], start);
+            for c in &self.tracks[ti].clips[start..prev] {
+                let Some(partners) = c.link.and_then(|g| groups.remove(&g)) else {
+                    continue;
+                };
+                for (other, pos) in partners {
+                    if let Some(boundary) = fixed[other] {
+                        if with_linked && pos < boundary {
+                            return Err(EditError::RippleConflict(self.tracks[other].id));
+                        }
+                        continue;
+                    }
+                    let clips = &self.tracks[other].clips;
+                    let at = clips.partition_point(|c| c.timeline_start < end);
+                    pending.push((other, if with_linked { at.min(pos) } else { at }));
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    /// Tracks that must shift together when material from `from` on moves: `seed`, plus,
+    /// repeatedly, the tracks of clips linked to any clip that ends after `from`.
+    fn ripple_tracks(&self, seed: &[usize], from: Time) -> Result<Vec<usize>, EditError> {
+        let mut groups = self.link_positions();
         let mut set: Vec<usize> = Vec::new();
         for &ti in seed {
             if !set.contains(&ti) {
@@ -1496,8 +1557,9 @@ impl Sequence {
             for c in &self.tracks[set[i]].clips {
                 if let Some(group) = c.link
                     && c.try_end()? > from
+                    && let Some(partners) = groups.remove(&group)
                 {
-                    for &tj in &group_tracks[&group] {
+                    for (tj, _) in partners {
                         if !set.contains(&tj) {
                             set.push(tj);
                         }

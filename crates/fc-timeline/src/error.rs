@@ -48,6 +48,10 @@ pub enum EditError {
     NotInsideClip { clip: ClipId, at: Time },
     #[error("linking needs at least two clips")]
     LinkNeedsTwo,
+    /// Two linked trims on one track, or a link across the ripple boundary on a
+    /// trimmed track, would require shifting and keeping the same material.
+    #[error("the linked clips cannot stay in sync across this cut")]
+    RippleConflict(TrackId),
     #[error("operation {id} appears more than once on {clip}")]
     DuplicateOperation { clip: ClipId, id: u64 },
     #[error("{0} is used more than once")]

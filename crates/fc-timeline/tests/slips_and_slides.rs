@@ -273,6 +273,60 @@ fn slides_move_a_clip_between_its_neighbors() {
 }
 
 #[test]
+fn linked_slide_keeps_both_halves_of_a_split_picture_in_sync() {
+    let rate = FrameRate::new(24000, 1001);
+    let f = |n| rate.time_of_frame(n);
+    let mut fx = Fx::new(rate);
+    fx.append_av(10, 4);
+    let (left, sound) = fx.append_av(20, 4);
+    fx.append_av(30, 4);
+    let right = fx
+        .edit(Edit::Split {
+            clip: left,
+            at: secs(4) + f(32),
+            with_linked: false,
+        })
+        .clips[0];
+    let dissolve = fx.add_transition(left, TransitionSpec::cross_dissolve(f(11)), false)[0];
+    let cut = fx.seq().transition_span(dissolve).unwrap();
+    let ids = [left, right, sound];
+    let before = ids.map(|id| fx.clip(id).clone());
+    for (id, delta) in [(sound, f(5)), (right, -f(3)), (left, f(7))] {
+        let edit = slide(id, delta, true);
+        let (preview, created) = fx.p.preview(0, &edit).unwrap();
+        assert!(created.removed_transitions.is_empty());
+        assert_eq!(fx.edit(edit), created);
+        assert_eq!(*fx.seq(), preview);
+        for old in &before {
+            let new = fx.clip(old.id);
+            assert_eq!(new.timeline_start, old.timeline_start + delta);
+            assert_eq!(new.source_range(), old.source_range());
+        }
+        assert_eq!(
+            fx.seq().transition_span(dissolve),
+            Some(cut.start + delta..cut.end + delta)
+        );
+        assert!(fx.p.undo());
+    }
+}
+
+#[test]
+fn sliding_both_neighbors_moves_both_cuts_of_a_short_clip_at_once() {
+    let mut fx = fx();
+    let first = fx.append_on(fx.v1, fx.shot(10, 4));
+    let middle = fx.append_on(fx.v1, fx.shot(20, 1));
+    let last = fx.append_on(fx.v1, fx.shot(30, 4));
+    fx.edit(Edit::Link {
+        clips: vec![first, last],
+    });
+    fx.edit(slide(first, secs(2), true));
+    assert_eq!(fx.spans(fx.v1), spans(&[(2, 6), (6, 7), (7, 11)]));
+    assert_eq!(fx.clip(middle).source_range(), secs(22)..secs(23));
+    fx.edit(slide(last, secs(-2), true));
+    assert_eq!(fx.clip(middle).source_range(), secs(20)..secs(21));
+}
+
+#[test]
 fn slides_stop_at_the_neighbors_media() {
     let mut fx = fx();
     let (v1, shot) = (fx.v1, fx.shot);
