@@ -124,11 +124,14 @@ pub fn energy_meter() -> EnergyMeter {
 /// after the fact (open them with the build's `.pdb` for symbols). Off unless the app turns
 /// them on; the setting is per user and per executable and lasts until turned off.
 ///
-/// On Windows, Windows Error Reporting writes them (`LocalDumps` in the current user's
-/// registry hive, for this executable's file name). It catches what in-process handlers
-/// can't: a heap corruption ends the process with a fail-fast that skips them. Dumps are
-/// WER's default type, minidumps with every thread's stack (the type can only be set
-/// machine-wide). Other platforms have no adapter yet.
+/// On Windows, Windows Error Reporting writes them: a key for this executable's file name
+/// under `LocalDumps` in the current user's registry hive turns them on. WER runs outside the
+/// process, so it catches what in-process handlers can't: a heap corruption ends the process
+/// with a fail-fast that skips them. Without an administrator WER can't be told where to put
+/// them, how many to keep or what to include (its per-user key honors none of those
+/// settings): dumps are default minidumps, named `<exe>.<process id>.dmp`, in WER's own
+/// folder ([`folder`]), which keeps the newest 10 files. Other programs' dumps may share it,
+/// so pick ours with [`is_own_dump`]. Other platforms have no adapter yet.
 pub mod crash_dumps {
     use std::path::{Path, PathBuf};
 
@@ -141,22 +144,17 @@ pub mod crash_dumps {
             .ok_or_else(|| "this executable has no file name".to_string())
     }
 
-    /// Writes a dump into `folder` (created if missing) whenever this executable crashes,
-    /// keeping the newest `keep` (at least one).
-    pub fn enable(folder: &Path, keep: u32) -> Result<(), String> {
+    /// Has a dump written whenever this executable crashes. Returns the folder they go to.
+    pub fn enable() -> Result<PathBuf, String> {
         #[cfg(windows)]
         {
-            std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-            crate::windows_crash::enable(
-                crate::windows_crash::LOCAL_DUMPS,
-                &exe_name()?,
-                folder,
-                keep,
-            )
+            let folder = crate::windows_crash::folder()
+                .ok_or_else(|| "no local application data folder".to_string())?;
+            crate::windows_crash::enable(crate::windows_crash::LOCAL_DUMPS, &exe_name()?)?;
+            Ok(folder)
         }
         #[cfg(not(windows))]
         {
-            let _ = (folder, keep);
             Err("crash dumps are not supported on this platform yet".into())
         }
     }
@@ -178,12 +176,27 @@ pub mod crash_dumps {
         #[cfg(windows)]
         {
             let exe = exe_name().ok()?;
-            crate::windows_crash::current(crate::windows_crash::LOCAL_DUMPS, &exe)
-                .map(|(folder, _)| folder)
+            crate::windows_crash::enabled(crate::windows_crash::LOCAL_DUMPS, &exe)
+                .then(crate::windows_crash::folder)
+                .flatten()
         }
         #[cfg(not(windows))]
         {
             None
+        }
+    }
+
+    /// Whether `file` (in [`folder`]) is a dump of this executable rather than of another
+    /// program writing to the same folder.
+    pub fn is_own_dump(file: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            exe_name().is_ok_and(|exe| crate::windows_crash::is_dump_of(file, &exe))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            false
         }
     }
 }
