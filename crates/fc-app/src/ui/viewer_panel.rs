@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use fc_core::{Rounding, Time};
 use gpui::{
-    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Styled, canvas, div,
-    prelude::*, px,
+    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled, canvas,
+    div, prelude::*, px,
 };
 
 use crate::commands;
@@ -217,23 +217,30 @@ impl Workspace {
         // size in the tooltip. Nothing while paused.
         let reduced = self.reduced_preview();
         let quality = labeled_button("viewer-quality", Icon::Monitor, self.quality_label(), theme)
+            .role(Role::Button)
+            .aria_label(self.quality_label())
             .on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx)));
         header = match reduced {
-            Some((w, h)) => header
-                .child(
-                    div()
-                        .size(px(6.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(theme.accent_text),
-                )
-                .child(quality.tooltip(tooltip(
-                    format!(
-                        "Preview stepped down to {w}\u{d7}{h} to keep every frame on time. \
-                         It returns to full size when playback is steady."
-                    ),
-                    None,
-                ))),
+            Some((w, h)) => {
+                // The dot is all a sighted user gets; a screen reader gets the sentence.
+                let note = format!(
+                    "Preview stepped down to {w}\u{d7}{h} to keep every frame on time. \
+                     It returns to full size when playback is steady."
+                );
+                header
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme.accent_text),
+                    )
+                    .child(
+                        quality
+                            .aria_description(note.clone())
+                            .tooltip(tooltip(note, None)),
+                    )
+            }
             None => header
                 .child(quality.tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))),
         };
@@ -412,7 +419,13 @@ impl Workspace {
                     .text_color(theme.accent_text)
                     .children(rate_chip(play_rate))
                     .when(!play_rate.is_zero() && sound_off(play_rate), |d| {
+                        // The mark is an icon: its meaning in words for a screen reader.
                         d.child(icon(Icon::SpeakerOff, 12., theme.text_dim))
+                            .role(Role::Status)
+                            .aria_label(format!(
+                                "{} Sound is off above 2\u{d7} and in reverse.",
+                                rate_chip(play_rate).unwrap_or_default()
+                            ))
                             .tooltip(tooltip("Sound is off above 2\u{d7} and in reverse.", None))
                     }),
             )
