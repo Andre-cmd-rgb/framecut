@@ -1,7 +1,11 @@
 # End-to-end test of the Windows installer (scripts/package.ps1 output): install to a Unicode
-# folder, launcher checks, the DLL diagnosis (missing, wrong and unloadable DLLs), repair, a
-# running app blocking setup, update, downgrade, uninstall, and the long-path limits. Writes
-# PASS/FAIL lines to -Log and exits 0 when every check passed.
+# folder, launcher checks, the DLL diagnosis (missing, wrong and unloadable DLLs, and a missing
+# DLL never taken from PATH or the current folder), repair, a running app blocking setup,
+# update, downgrade, uninstall, and the long-path limits; and what setup must never touch: a
+# folder holding other files, a folder that isn't an installation (--dir), someone's file where
+# an update puts a new one, files behind a junction inside the installation, and another
+# program's .framecut file type. Writes PASS/FAIL lines to -Log and exits 0 when every check
+# passed.
 #
 # Headless on this machine (no window opens; the app is started only where Windows refuses to
 # load it):
@@ -90,7 +94,7 @@ function Invoke-Setup([string]$exe, [string[]]$more) {
     return Invoke-Exe $exe (@('--quiet', '--log', (Join-Path $Work 'setup.log')) + $more)
 }
 # The launcher with a report file instead of dialogs. Returns @(exit code, report text).
-function Invoke-Launcher([string]$dir, [switch]$CheckOnly, [string[]]$appArgs = @(), [switch]$CleanPath) {
+function Invoke-Launcher([string]$dir, [switch]$CheckOnly, [string[]]$appArgs = @(), [switch]$CleanPath, [string]$PrependPath) {
     $report = Join-Path $Work 'launcher-report.txt'
     Remove-Item $report -ErrorAction SilentlyContinue
     $env:FRAMECUT_LAUNCHER_REPORT = $report
@@ -98,6 +102,7 @@ function Invoke-Launcher([string]$dir, [switch]$CheckOnly, [string[]]$appArgs = 
     $savedPath = $env:PATH
     # Only Windows' folders: a DLL missing from the installation must not be found elsewhere.
     if ($CleanPath) { $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot" }
+    if ($PrependPath) { $env:PATH = "$PrependPath;$env:PATH" }
     try {
         $code = Invoke-Exe (Join-Path $dir 'Framecut.exe') $appArgs 60
     } finally {
@@ -133,6 +138,13 @@ function Get-ShortcutTarget([string]$lnk) {
     return $item.GetLink.Path
 }
 # Removes whatever an installation under $Work (or the default folder) left registered.
+# Removes a junction itself, never what it points to (Remove-Item -Recurse in Windows
+# PowerShell 5.1 may delete the target's contents).
+function Remove-Junction([string]$path) {
+    if ((Test-Path $path) -and ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        cmd /c rmdir "$path" | Out-Null
+    }
+}
 function Clear-Registration([string[]]$dirs) {
     $mine = { param($text) $text -and ($dirs | Where-Object { $text -like "*$_*" }) }
     if (Test-Path $ArpKey) {
@@ -180,8 +192,28 @@ Write-Line "Version $Version, installing to $Dir"
 $Aside = Join-Path $Work 'aside'
 New-Item -ItemType Directory -Force $Aside | Out-Null
 
+$Occupied = Join-Path $Work 'occupied'
+$NotInstalled = Join-Path $Work 'not-installed'
+$Linked = Join-Path $Work 'linked\Framecut'
+$Victim = Join-Path $Work 'victim'
+$OtherProgId = 'Framecut.InstallerTest.OtherEditor'
+$OtherProgKey = "HKCU:\Software\Classes\$OtherProgId"
+
 try {
     $dataBefore = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
+
+    Test-Step 'setup refuses a folder holding files that are not Framecut''s, and changes nothing there' {
+        New-Item -ItemType Directory -Force (Join-Path $Occupied '.setup-mine') | Out-Null
+        # Named like files setup installs and like its work folders.
+        Set-Content (Join-Path $Occupied 'build.txt') 'my notes' -Encoding UTF8
+        Set-Content (Join-Path $Occupied '.setup-mine\keep.txt') 'keep' -Encoding UTF8
+        $before = Get-Snapshot $Occupied
+        $code = Invoke-Setup $Setup @('--dir', $Occupied)
+        Assert ($code -eq 8) "exit code $code"
+        Assert ((Get-Snapshot $Occupied) -eq $before) 'the folder changed'
+        Assert (@(Get-ChildItem $Occupied -Force).Count -eq 2) 'setup wrote into the folder'
+        Assert (-not (Test-Path $ArpKey)) 'registered anyway'
+    }
 
     Test-Step 'install to a Unicode folder' {
         $more = if ($DefaultDir) { @() } else { @('--dir', $Dir) }
@@ -211,6 +243,22 @@ try {
     Test-Step 'launcher finds every file' {
         $r = Invoke-Launcher $Dir -CheckOnly
         Assert ($r[0] -eq 0 -and $r[1] -match '^ok') "exit $($r[0]): $($r[1])"
+    }
+
+    Test-Step 'uninstall and repair act only on installations' {
+        New-Item -ItemType Directory -Force (Join-Path $NotInstalled '.setup-old') | Out-Null
+        Set-Content (Join-Path $NotInstalled 'Framecut.exe') 'not a program' -Encoding UTF8
+        Set-Content (Join-Path $NotInstalled 'uninstall.exe') 'not a program' -Encoding UTF8
+        Set-Content (Join-Path $NotInstalled '.setup-old\keep.txt') 'keep' -Encoding UTF8
+        $before = Get-Snapshot $NotInstalled
+        foreach ($mode in '--uninstall', '--repair') {
+            $code = Invoke-Setup (Join-Path $Dir 'uninstall.exe') @($mode, '--dir', $NotInstalled)
+            Assert ($code -eq 1) "$mode exit code $code"
+        }
+        Assert ((Get-Snapshot $NotInstalled) -eq $before) 'the folder changed'
+        Assert (Test-Path $ArpKey) 'the real installation was unregistered'
+        $r = Invoke-Launcher $Dir -CheckOnly
+        Assert ($r[0] -eq 0) "launcher: $($r[1])"
     }
 
     if ($LaunchApp) {
@@ -312,6 +360,52 @@ try {
         }
     }
 
+    Test-Step 'a DLL missing from app\ is never taken from PATH or the current folder' {
+        # As above, but the DLL is on PATH and in the folder the app starts in: the app is
+        # linked to look only in app\ and System32, so Windows still refuses to load it.
+        $manifest = Join-Path $Dir 'manifest.txt'
+        Copy-Item $manifest $Aside -Force
+        Move-Item $avutil $Aside -Force
+        $planted = Join-Path $Work 'avutil-61.dll'
+        Copy-Item (Join-Path $Aside 'avutil-61.dll') $planted -Force
+        try {
+            $text = Get-Content $manifest -Encoding UTF8 | Where-Object { $_ -notmatch 'avutil-61\.dll' }
+            [System.IO.File]::WriteAllLines($manifest, [string[]]$text)
+            $r = Invoke-Launcher $Dir -PrependPath $Aside
+            Stop-App $Dir
+            Assert ($r[0] -eq 11) "exit $($r[0]): $($r[1])"
+            Assert ($r[1] -match 'loader-failed 0xC0000135') $r[1]
+        } finally {
+            Stop-App $Dir
+            Remove-Item $planted -Force -ErrorAction SilentlyContinue
+            Move-Item (Join-Path $Aside 'avutil-61.dll') $avutil -Force
+            Copy-Item (Join-Path $Aside 'manifest.txt') $manifest -Force
+        }
+    }
+
+    Test-Step 'repair refuses to follow a junction inside the installation' {
+        # Someone's folder, holding files named like ours, linked in place of licenses\.
+        $licenses = Join-Path $Dir 'licenses'
+        New-Item -ItemType Directory -Force $Victim | Out-Null
+        foreach ($f in Get-ChildItem $licenses -File) {
+            Set-Content (Join-Path $Victim $f.Name) "someone else's $($f.Name)" -Encoding UTF8
+        }
+        $before = Get-Snapshot $Victim
+        Move-Item $licenses (Join-Path $Aside 'licenses')
+        try {
+            cmd /c mklink /J "$licenses" "$Victim" | Out-Null
+            Assert ($LASTEXITCODE -eq 0) 'mklink /J failed'
+            $code = Invoke-Setup (Join-Path $Dir 'uninstall.exe') @('--repair')
+            Assert ($code -eq 1) "repair exit code $code"
+            Assert ((Get-Snapshot $Victim) -eq $before) 'files behind the junction changed'
+        } finally {
+            Remove-Junction $licenses
+            Move-Item (Join-Path $Aside 'licenses') $licenses
+        }
+        $code = Invoke-Exe (Join-Path $Dir 'uninstall.exe') @('--verify', '--quiet')
+        Assert ($code -eq 0) "verify after restoring licenses\: $code"
+    }
+
     Test-Step 'repair restores deleted and damaged files' {
         Remove-Item (Join-Path $Dir 'app\swscale-10.dll')
         Add-Content (Join-Path $Dir 'licenses\NOTICE.txt') 'damage'
@@ -355,6 +449,16 @@ try {
         & $Pack setup --stub $Stub --dir $NextFolder --out $NextSetup --level 1 | Out-Null
         Assert ($LASTEXITCODE -eq 0) 'pack setup failed'
         Set-Content $sentinel 'mine' -Encoding UTF8
+        # Someone's file where the new version puts one of its own: the update stops before
+        # changing anything.
+        $inTheWay = Join-Path $Dir 'licenses\NEW.txt'
+        Set-Content $inTheWay 'mine too' -Encoding UTF8
+        $code = Invoke-Setup $NextSetup @()
+        Assert ($code -eq 1) "update over someone's file: exit code $code"
+        Assert ((Get-Content $inTheWay -Raw) -match 'mine too') "someone's file was replaced"
+        Assert ((Get-Manifest $Dir).Version -eq $Version) 'updated anyway'
+        Assert (-not (Get-ChildItem $Dir -Force -Filter '.setup-*')) 'work folders left behind'
+        Remove-Item $inTheWay
         $code = Invoke-Setup $NextSetup @()
         Assert ($code -eq 0) "update exit code $code"
         Assert ((Get-ItemProperty $ArpKey).DisplayVersion -eq $nextVersion) 'DisplayVersion not updated'
@@ -397,6 +501,38 @@ try {
         Write-Line "      uninstaller moved to the temporary folder: $($moved.Count) file(s)"
     }
 
+    Test-Step "another program's .framecut file type is kept; uninstall never follows a junction" {
+        # A file type someone else registered (its ProgID exists): setup only joins Open with.
+        New-Item -Path $OtherProgKey -Force | Out-Null
+        New-Item -Path $ExtKey -Force | Out-Null
+        Set-Item -Path $ExtKey -Value $OtherProgId
+        $code = Invoke-Setup $Setup @('--dir', $Linked)
+        Assert ($code -eq 0) "install exit code $code"
+        Assert ((Get-ItemProperty $ExtKey).'(default)' -eq $OtherProgId) '.framecut taken over'
+        Assert ($null -ne (Get-ItemProperty "$ExtKey\OpenWithProgids").'Framecut.Project') 'not in Open with'
+        # Someone's folder, holding files named like ours, linked in place of licenses\.
+        $licenses = Join-Path $Linked 'licenses'
+        New-Item -ItemType Directory -Force $Victim | Out-Null
+        foreach ($f in Get-ChildItem $licenses -File) {
+            Set-Content (Join-Path $Victim $f.Name) "someone else's $($f.Name)" -Encoding UTF8
+        }
+        $before = Get-Snapshot $Victim
+        Remove-Item -Recurse -Force $licenses
+        cmd /c mklink /J "$licenses" "$Victim" | Out-Null
+        Assert ($LASTEXITCODE -eq 0) 'mklink /J failed'
+        try {
+            $code = Invoke-Setup (Join-Path $Linked 'uninstall.exe') @('--uninstall')
+            Assert ($code -eq 7) "uninstall exit code $code (expected 7: files behind the junction left)"
+            Assert ((Get-Snapshot $Victim) -eq $before) 'files behind the junction changed'
+            Assert (-not (Test-Path (Join-Path $Linked 'Framecut.exe'))) 'Framecut.exe left'
+            Assert (-not (Test-Path $ArpKey)) 'Add/Remove Programs entry left'
+            Assert ((Get-ItemProperty $ExtKey).'(default)' -eq $OtherProgId) ".framecut's owner changed"
+            Assert (-not (Test-Path $ProgKey)) 'Framecut.Project left'
+        } finally {
+            Remove-Junction $licenses
+        }
+    }
+
     if (-not $LaunchApp) {
         Test-Step 'setup never touched projects, settings or caches' {
             $dataAfter = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
@@ -434,12 +570,24 @@ try {
     }
 } finally {
     Stop-App $Dir
+    Remove-Junction (Join-Path $Dir 'licenses')
+    Remove-Junction (Join-Path $Linked 'licenses')
     Clear-Registration @($Work, $Dir)
-    $leftovers = @($Dir, $Aside) + @('long', 'next', 'package', 'test-tools' | ForEach-Object { Join-Path $Work $_ })
+    # The other program's file type the junction test made up.
+    if ((Test-Path $ExtKey) -and (Get-ItemProperty $ExtKey).'(default)' -eq $OtherProgId) {
+        Remove-Item $ExtKey -Recurse -Force
+    }
+    if (Test-Path $OtherProgKey) { Remove-Item $OtherProgKey -Recurse -Force }
+    $leftovers = @($Dir, $Aside, $Occupied, $NotInstalled, $Victim) +
+        @('linked', 'long', 'next', 'package', 'test-tools' | ForEach-Object { Join-Path $Work $_ })
     if (-not $DefaultDir) { $leftovers += Split-Path -Parent $Dir }
     foreach ($d in $leftovers) {
         if (Test-Path $d) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
     }
+    # The uninstallers that moved themselves out of their folders (the next setup run would
+    # delete them; no setup runs after the test).
+    Get-ChildItem $env:TEMP -Filter 'Framecut-uninstall-*.tmp' -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 $failed = @($script:results | Where-Object { -not $_ }).Count

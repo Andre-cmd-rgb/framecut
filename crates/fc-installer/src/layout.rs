@@ -38,8 +38,35 @@ pub const PROJECT_PROG_ID: &str = "Framecut.Project";
 /// whatever the long-path setting says.
 pub const MAX_FULL_PATH: usize = 259;
 
+/// Whether `name` (one path component) is a folder setup itself creates and removes again:
+/// [`STAGING`], [`BACKUP`], or `BACKUP-<n>`. Nothing else in a folder is ever removed as a
+/// whole.
+pub fn is_work_folder(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == STAGING
+        || name == BACKUP
+        || name
+            .strip_prefix(BACKUP)
+            .and_then(|n| n.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Names Windows maps to devices in every folder (`NUL`, `con.txt`, `COM1`…).
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
 /// A validated path relative to the installation folder: `/`-separated, no empty, `.` or `..`
-/// components, no drive or stream (`:`), nothing a Windows file name can't hold.
+/// components, no drive or stream (`:`), no device names, nothing a Windows file name can't
+/// hold. Uninstall removes exactly these paths under the installation folder, so nothing a
+/// manifest names can point outside it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
@@ -65,6 +92,7 @@ impl RelPath {
                 || invalid_char
                 || part.ends_with(' ')
                 || part.ends_with('.')
+                || is_device_name(part)
             {
                 return Err(bad());
             }
@@ -163,8 +191,22 @@ mod tests {
             "trail.",
             "x?",
             "a\0b",
+            "..",
+            r"..\x",
+            r"app\..\..\x",
+            r"\\server\share\x",
+            r"\\?\C:\x",
+            "C:x",
+            "NUL",
+            "app/con.txt",
+            "Com1",
+            "lpt9.dll",
+            "aux .txt",
         ] {
             assert!(RelPath::new(bad).is_err(), "{bad:?} should be rejected");
+        }
+        for fine in ["console.txt", "COM10", "com0", "nul-x.txt", "LPT"] {
+            assert!(RelPath::new(fine).is_ok(), "{fine:?} should be accepted");
         }
         for layout in [
             LAUNCHER,
@@ -176,6 +218,31 @@ mod tests {
             BACKUP,
         ] {
             fixed(layout);
+        }
+    }
+
+    #[test]
+    fn only_setups_own_work_folders_count() {
+        for ours in [
+            ".setup-new",
+            ".setup-old",
+            ".SETUP-OLD",
+            ".setup-old-2",
+            ".setup-old-17",
+        ] {
+            assert!(is_work_folder(ours), "{ours}");
+        }
+        for theirs in [
+            ".setup-",
+            ".setup-mine",
+            ".setup-old-",
+            ".setup-old-x",
+            ".setup-old-2b",
+            ".setup-new2",
+            ".setup-old-1234567890",
+            "setup",
+        ] {
+            assert!(!is_work_folder(theirs), "{theirs}");
         }
     }
 

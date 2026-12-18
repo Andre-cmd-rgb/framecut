@@ -7,6 +7,12 @@
 //! update didn't change) are left alone. Files of the old version the new one no longer has are
 //! removed; anything else in the folder (a user's own files) is never touched.
 //!
+//! What may be replaced or removed is decided before anything is written: only files the
+//! installed `manifest.txt` lists (plus the manifest and the cached setup). Without a readable
+//! manifest, only a folder holding nothing but this setup's own files (what an interrupted run
+//! left) is used at all ([`foreign_file`]). Links (symbolic links, junctions) inside the folder
+//! are never followed: a file reached through one is neither replaced nor removed.
+//!
 //! Renaming works even for a running executable, but the caller still asks the user to close
 //! Framecut first (see `win::is_in_use`): a running old version next to new DLLs is no state to
 //! leave anyone in.
@@ -28,6 +34,19 @@ pub enum Error {
     Payload(#[from] payload::Error),
     #[error("cancelled")]
     Cancelled,
+    /// Something setup didn't install is where it would put or remove a file. Nothing changed.
+    #[error(
+        "{} isn't one of Framecut's files, and setup never replaces or removes files it didn't install",
+        .0.display()
+    )]
+    NotOurs(PathBuf),
+    /// A folder on the way to a file is a link to another place. Nothing changed.
+    #[error("{} is a link to another place, and setup doesn't follow links", .0.display())]
+    Link(PathBuf),
+    /// A step failed and not every change could be undone; the replaced files that couldn't be
+    /// put back are in `backup`. Running setup again repairs the installation.
+    #[error("{error}; not every change could be undone (replaced files are in {})", .backup.display())]
+    Incomplete { error: Box<Error>, backup: PathBuf },
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
@@ -101,10 +120,22 @@ pub fn install(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Outcome, Error> {
-    fs::create_dir_all(root).map_err(io_err(root))?;
+    // Whose files are in the folder: the installed manifest's, or (without one) only a folder
+    // holding nothing but this setup's own files is used.
+    let old = Manifest::read(root).ok();
+    if old.is_none()
+        && let Some(file) = foreign_file(root, &payload.manifest())
+    {
+        return Err(Error::NotOurs(file));
+    }
     let leftovers = remove_work_folders(root);
     let staging = layout::fixed(layout::STAGING).under(root);
     let backup = backup_folder(root);
+    for work in [&staging, &backup] {
+        if is_link(work) {
+            return Err(Error::Link(work.clone()));
+        }
+    }
 
     // What needs writing.
     let mut todo: Vec<Work> = Vec::new();
@@ -136,6 +167,22 @@ pub fn install(
             source: Source::Disk(&copy.from),
         });
     }
+    // The old version's files the new one no longer has.
+    let new_keys: HashSet<String> = payload
+        .files
+        .iter()
+        .map(|f| f.entry.path.key())
+        .chain(copies.iter().map(|c| c.path.key()))
+        .collect();
+    let stale: Vec<RelPath> = old
+        .iter()
+        .flat_map(|old| &old.entries)
+        .map(|e| e.path.clone())
+        .filter(|p| !new_keys.contains(&p.key()))
+        .collect();
+    preflight(root, old.as_ref(), &todo, &stale)?;
+    fs::create_dir_all(root).map_err(io_err(root))?;
+
     let total = todo.iter().map(|w| w.size).sum();
     let mut done = 0;
     progress(Progress { done, total });
@@ -150,30 +197,18 @@ pub fn install(
         return Err(e);
     }
 
-    // The old version's files the new one no longer has.
-    let new_keys: HashSet<String> = payload
-        .files
-        .iter()
-        .map(|f| f.entry.path.key())
-        .chain(copies.iter().map(|c| c.path.key()))
-        .collect();
-    let stale: Vec<RelPath> = match Manifest::read(root) {
-        Ok(old) => old
-            .entries
-            .into_iter()
-            .map(|e| e.path)
-            .filter(|p| !new_keys.contains(&p.key()))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-
     // Swap. Every step is a rename recorded in `journal`, undone in reverse on failure.
     let mut journal: Vec<(PathBuf, PathBuf)> = Vec::new();
     if let Err(e) = swap(root, &staging, &backup, &todo, &stale, &mut journal) {
-        for (from, to) in journal.iter().rev() {
-            let _ = fs::rename(to, from);
-        }
+        let undone = undo(&journal);
         let _ = fs::remove_dir_all(&staging);
+        if !undone {
+            // Keep what couldn't be put back; the error says where it is.
+            return Err(Error::Incomplete {
+                error: Box::new(e),
+                backup,
+            });
+        }
         let _ = fs::remove_dir_all(&backup);
         return Err(e);
     }
@@ -190,6 +225,150 @@ pub fn install(
         outcome.leftovers.push(backup);
     }
     Ok(outcome)
+}
+
+/// Checks, before anything is written, that every file `install` would replace or remove is
+/// setup's to touch: listed by the installed manifest (any file, when there is no manifest and
+/// [`foreign_file`] found the folder holds only this setup's files), never a folder, and never
+/// reached through a link.
+fn preflight(
+    root: &Path,
+    old: Option<&Manifest>,
+    todo: &[Work],
+    stale: &[RelPath],
+) -> Result<(), Error> {
+    for path in todo.iter().map(|w| w.path).chain(stale) {
+        if let Some(link) = linked_parent(root, path) {
+            return Err(Error::Link(link));
+        }
+    }
+    let setup_files = [layout::MANIFEST, layout::SETUP_CACHE].map(|p| layout::fixed(p).key());
+    for w in todo {
+        let target = w.path.under(root);
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        let listed =
+            setup_files.contains(&w.path.key()) || old.is_none_or(|old| old.get(w.path).is_some());
+        if meta.is_dir() || !listed {
+            return Err(Error::NotOurs(target));
+        }
+    }
+    Ok(())
+}
+
+/// Undoes the renames in `journal`, newest first. False when any couldn't be undone.
+fn undo(journal: &[(PathBuf, PathBuf)]) -> bool {
+    let mut all = true;
+    for (from, to) in journal.iter().rev() {
+        if fs::rename(to, from).is_err() {
+            all = false;
+        }
+    }
+    all
+}
+
+/// Whether `path` is a symbolic link or junction (any name-surrogate reparse point). Setup
+/// never follows one.
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// The first folder between `root` (excluded: the user chose it) and `path` that is a link.
+fn linked_parent(root: &Path, path: &RelPath) -> Option<PathBuf> {
+    let parents: Vec<&str> = path.parents().collect();
+    for dir in parents.into_iter().rev() {
+        let full = RelPath::new(dir)
+            .expect("parent of a valid path")
+            .under(root);
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_symlink() => return Some(full),
+            Ok(_) => {}
+            // Missing: nothing below it exists either.
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// The first thing in `root` that a setup carrying `manifest` didn't put there: anything but
+/// files identical to the manifest's, the cached setup, setup's work folders and empty folders.
+/// A file named like one of ours with other contents counts (it may be someone's), so do links
+/// and anything that can't be read. `None` for a missing or empty folder, or one holding only
+/// what an interrupted run of this setup left: the only folders setup installs into when no
+/// `manifest.txt` says what belongs to an installation.
+pub fn foreign_file(root: &Path, manifest: &Manifest) -> Option<PathBuf> {
+    let cache = layout::fixed(layout::SETUP_CACHE);
+    let own_manifest = layout::fixed(layout::MANIFEST);
+    let ours = |rel: &RelPath, path: &Path| {
+        rel.key() == cache.key()
+            // A damaged manifest of ours (what Repair is for), not someone's manifest.txt.
+            || (rel.key() == own_manifest.key() && looks_like_a_manifest(path))
+            || manifest
+                .get(rel)
+                .is_some_and(|e| manifest::file_matches(path, e.size, &e.sha256))
+    };
+    match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(root.to_path_buf()),
+        Ok(m) if !m.is_dir() && !m.file_type().is_symlink() => return Some(root.to_path_buf()),
+        Ok(_) => {}
+    }
+    first_foreign(root, root, &ours)
+}
+
+/// Whether the file starts like a Framecut manifest of any format version.
+fn looks_like_a_manifest(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(4096).read_to_end(&mut head))
+        .is_ok_and(|_| {
+            let tag = manifest::FORMAT.trim_end_matches(|c: char| c.is_ascii_digit());
+            head.windows(tag.len()).any(|w| w == tag.as_bytes())
+        })
+}
+
+fn first_foreign(
+    root: &Path,
+    dir: &Path,
+    ours: &dyn Fn(&RelPath, &Path) -> bool,
+) -> Option<PathBuf> {
+    let Ok(items) = fs::read_dir(dir) else {
+        return Some(dir.to_path_buf());
+    };
+    for item in items {
+        let Ok(item) = item else {
+            return Some(dir.to_path_buf());
+        };
+        let path = item.path();
+        let Ok(kind) = item.file_type() else {
+            return Some(path);
+        };
+        if kind.is_symlink() {
+            return Some(path);
+        }
+        if kind.is_dir() {
+            let work = dir == root
+                && item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(layout::is_work_folder);
+            if !work && let Some(found) = first_foreign(root, &path, ours) {
+                return Some(found);
+            }
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|r| r.to_str())
+            .and_then(|r| RelPath::new(r).ok());
+        if !rel.is_some_and(|r| ours(&r, &path)) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Unpacks or copies every file of `todo` into `staging`; `progress` gets bytes written.
@@ -247,18 +426,20 @@ fn swap(
 /// A backup folder that doesn't exist yet (`.setup-old`, or `.setup-old-2` when a file in the
 /// previous one is still in use).
 fn backup_folder(root: &Path) -> PathBuf {
+    let free = |p: &Path| fs::symlink_metadata(p).is_err();
     let base = layout::fixed(layout::BACKUP).under(root);
-    if !base.exists() {
+    if free(&base) {
         return base;
     }
     (2..)
         .map(|n| root.join(format!("{}-{n}", layout::BACKUP)))
-        .find(|p| !p.exists())
+        .find(|p| free(p))
         .expect("unbounded")
 }
 
-/// Removes staging and backup folders a previous run left (`.setup-*`); returns those that
-/// are still there.
+/// Removes the staging and backup folders a previous run left (exactly the names
+/// [`layout::is_work_folder`] accepts, never anything else); returns those that are still
+/// there. A link with such a name is removed as a link; what it points to is left alone.
 fn remove_work_folders(root: &Path) -> Vec<PathBuf> {
     let mut left = Vec::new();
     let Ok(items) = fs::read_dir(root) else {
@@ -266,12 +447,22 @@ fn remove_work_folders(root: &Path) -> Vec<PathBuf> {
     };
     for item in items.flatten() {
         let name = item.file_name();
-        let is_ours = name.to_str().is_some_and(|n| n.starts_with(".setup-"));
-        if is_ours
-            && item.file_type().is_ok_and(|t| t.is_dir())
-            && fs::remove_dir_all(item.path()).is_err()
-        {
-            left.push(item.path());
+        if !name.to_str().is_some_and(layout::is_work_folder) {
+            continue;
+        }
+        let Ok(kind) = item.file_type() else {
+            continue;
+        };
+        let path = item.path();
+        let removed = if kind.is_symlink() {
+            fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))
+        } else if kind.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            continue;
+        };
+        if removed.is_err() {
+            left.push(path);
         }
     }
     left
@@ -298,16 +489,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Removes the now-empty folders above `path` inside `root` (never `root` itself).
+/// Removes the now-empty folders above `path` inside `root` (never `root` itself, never a
+/// link).
 fn remove_empty_parents(root: &Path, path: &RelPath) {
     for dir in path.parents() {
-        if fs::remove_dir(
-            RelPath::new(dir)
-                .expect("parent of a valid path")
-                .under(root),
-        )
-        .is_err()
-        {
+        let full = RelPath::new(dir)
+            .expect("parent of a valid path")
+            .under(root);
+        if is_link(&full) || fs::remove_dir(full).is_err() {
             break;
         }
     }
@@ -323,13 +512,19 @@ pub struct Removal {
 }
 
 /// Removes the files `manifest` names, the manifest, the cached setup and the work folders,
-/// then every folder that became empty, up to and including `root`. Nothing else.
+/// then every folder that became empty, up to and including `root`. Nothing else: no folder
+/// that isn't empty, and nothing reached through a link inside `root`.
 pub fn remove(root: &Path, manifest: &Manifest) -> Removal {
     let mut out = Removal::default();
     let mut paths: Vec<RelPath> = manifest.entries.iter().map(|e| e.path.clone()).collect();
     paths.push(layout::fixed(layout::MANIFEST));
     paths.push(layout::fixed(layout::SETUP_CACHE));
     for path in &paths {
+        if let Some(link) = linked_parent(root, path) {
+            let why = format!("{} is a link to another place; left alone", link.display());
+            out.failed.push((path.clone(), io::Error::other(why)));
+            continue;
+        }
         match fs::remove_file(path.under(root)) {
             Ok(()) => out.removed += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -356,13 +551,15 @@ pub fn remove(root: &Path, manifest: &Manifest) -> Removal {
     });
     dirs.dedup();
     for dir in dirs {
-        let _ = fs::remove_dir(
-            RelPath::new(dir)
-                .expect("parent of a valid path")
-                .under(root),
-        );
+        let full = RelPath::new(dir)
+            .expect("parent of a valid path")
+            .under(root);
+        if !is_link(&full) {
+            let _ = fs::remove_dir(full);
+        }
     }
-    out.folder_removed = fs::remove_dir(root).is_ok() || !root.exists();
+    out.folder_removed =
+        fs::symlink_metadata(root).is_err() || (!is_link(root) && fs::remove_dir(root).is_ok());
     out
 }
 
@@ -537,6 +734,258 @@ mod tests {
         assert_eq!(Manifest::read(&root).unwrap().version, "1.0.0");
         assert_eq!(fs::read(root.join("b")).unwrap(), b"in the way");
         assert!(!root.join(layout::STAGING).exists());
+    }
+
+    /// Every file under `dir` with its contents, sorted: proves a step left a folder alone.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for item in fs::read_dir(&d).unwrap() {
+                let path = item.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.file_type().is_symlink() {
+                    out.push((path, b"<link>".to_vec()));
+                } else if meta.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    out.push((path, bytes));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A link at `link` to the folder `target`: a junction on Windows (no privileges needed,
+    /// the common kind there), a symbolic link elsewhere.
+    fn dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Removes the link itself, never what it points to.
+    fn remove_dir_link(link: &Path) {
+        fs::remove_dir(link)
+            .or_else(|_| fs::remove_file(link))
+            .unwrap();
+    }
+
+    #[test]
+    fn new_installations_go_only_into_folders_without_other_files() {
+        let f = Fixture::new("files-foreign");
+        let v1 = f.setup(
+            "v1",
+            "1.0.0",
+            &[
+                ("Framecut.exe", "launcher 1"),
+                ("build.txt", "build record"),
+                ("app/framecut.exe", "app 1"),
+            ],
+        );
+        let payload = Payload::open(&v1).unwrap().unwrap();
+
+        // A folder holding someone's files, among them one named like ours and folders named
+        // almost like setup's work folders: refused, nothing written or removed.
+        let docs = f.dir.join("Documents");
+        fs::create_dir_all(docs.join(".setup-mine")).unwrap();
+        fs::create_dir_all(docs.join(".setup-old-x")).unwrap();
+        fs::write(docs.join("build.txt"), b"my notes").unwrap();
+        fs::write(docs.join(".setup-mine").join("keep.txt"), b"keep").unwrap();
+        fs::write(docs.join(".setup-old-x").join("keep.txt"), b"keep").unwrap();
+        let before = snapshot(&docs);
+        assert!(foreign_file(&docs, &payload.manifest()).is_some());
+        let r = run(&docs, &v1, &[]);
+        assert!(matches!(r, Err(Error::NotOurs(_))), "{r:?}");
+        assert_eq!(snapshot(&docs), before);
+        assert!(!docs.join(layout::STAGING).exists() && !docs.join("app").exists());
+
+        // Only someone's file, named like one of ours: still refused, still theirs.
+        let only = f.dir.join("only");
+        fs::create_dir_all(&only).unwrap();
+        fs::write(only.join("build.txt"), b"my notes").unwrap();
+        let r = run(&only, &v1, &[]);
+        assert!(
+            matches!(&r, Err(Error::NotOurs(p)) if p.ends_with("build.txt")),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(only.join("build.txt")).unwrap(), b"my notes");
+        assert_eq!(fs::read_dir(&only).unwrap().count(), 1);
+
+        // Missing, empty, or holding what an interrupted run of this setup left: fine.
+        assert_eq!(
+            foreign_file(&f.dir.join("missing"), &payload.manifest()),
+            None
+        );
+        let partial = f.dir.join("partial");
+        fs::create_dir_all(partial.join("app")).unwrap();
+        fs::create_dir_all(partial.join("licenses")).unwrap();
+        fs::create_dir_all(partial.join(layout::STAGING).join("app")).unwrap();
+        fs::write(partial.join(layout::STAGING).join("app").join("x"), b"half").unwrap();
+        fs::write(partial.join("app").join("framecut.exe"), b"app 1").unwrap();
+        assert_eq!(foreign_file(&partial, &payload.manifest()), None);
+        run(&partial, &v1, &[]).unwrap();
+        assert_eq!(
+            fs::read(partial.join("build.txt")).unwrap(),
+            b"build record"
+        );
+        assert!(!partial.join(layout::STAGING).exists());
+
+        // A damaged manifest of ours doesn't stop a repair; someone's manifest.txt does.
+        let manifest = partial.join(layout::MANIFEST);
+        fs::write(
+            &manifest,
+            format!("{}\nversion 1.0.0\ngarbage\n", manifest::FORMAT),
+        )
+        .unwrap();
+        assert!(Manifest::read(&partial).is_err());
+        run(&partial, &v1, &[]).unwrap();
+        assert_eq!(Manifest::read(&partial).unwrap().version, "1.0.0");
+        let list = f.dir.join("list");
+        fs::create_dir_all(&list).unwrap();
+        fs::write(list.join("Manifest.txt"), b"shopping list").unwrap();
+        assert!(matches!(run(&list, &v1, &[]), Err(Error::NotOurs(_))));
+        assert_eq!(
+            fs::read(list.join("Manifest.txt")).unwrap(),
+            b"shopping list"
+        );
+    }
+
+    #[test]
+    fn updates_never_replace_files_the_installation_doesnt_list() {
+        let f = Fixture::new("files-unlisted");
+        let v1 = f.setup("v1", "1.0.0", &[("Framecut.exe", "launcher 1")]);
+        let v2 = f.setup(
+            "v2",
+            "2.0.0",
+            &[
+                ("Framecut.exe", "launcher 2"),
+                ("app/plugins/new.dll", "new"),
+            ],
+        );
+        let root = f.dir.join("install");
+        run(&root, &v1, &[]).unwrap();
+        // Someone's file where the new version puts one of its own.
+        let theirs = root.join("app").join("plugins").join("new.dll");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, b"mine").unwrap();
+        let r = run(&root, &v2, &[]);
+        assert!(
+            matches!(&r, Err(Error::NotOurs(p)) if *p == theirs),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(&theirs).unwrap(), b"mine");
+        assert_eq!(fs::read(root.join("Framecut.exe")).unwrap(), b"launcher 1");
+        assert_eq!(Manifest::read(&root).unwrap().version, "1.0.0");
+        // A folder where the new version puts a file: also refused.
+        fs::remove_file(&theirs).unwrap();
+        fs::create_dir(&theirs).unwrap();
+        fs::write(theirs.join("inside.txt"), b"mine").unwrap();
+        assert!(matches!(run(&root, &v2, &[]), Err(Error::NotOurs(_))));
+        assert_eq!(fs::read(theirs.join("inside.txt")).unwrap(), b"mine");
+        // Moved away, the update goes through.
+        fs::remove_dir_all(&theirs).unwrap();
+        run(&root, &v2, &[]).unwrap();
+        assert_eq!(fs::read(&theirs).unwrap(), b"new");
+    }
+
+    #[test]
+    fn only_setups_own_work_folders_are_removed() {
+        let f = Fixture::new("files-work");
+        let v1 = f.setup("v1", "1.0.0", &[("Framecut.exe", "launcher 1")]);
+        let root = f.dir.join("install");
+        run(&root, &v1, &[]).unwrap();
+        for name in [".setup-mine", ".setup-old-x", ".setup-"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("keep.txt"), b"keep").unwrap();
+        }
+        fs::create_dir_all(root.join(".setup-old-3").join("app")).unwrap();
+        fs::write(root.join(".setup-old-3").join("app").join("x.dll"), b"old").unwrap();
+        run(&root, &v1, &[]).unwrap();
+        assert!(!root.join(".setup-old-3").exists());
+        let removal = remove(&root, &Manifest::read(&root).unwrap());
+        assert!(removal.failed.is_empty(), "{:?}", removal.failed);
+        assert!(!removal.folder_removed);
+        for name in [".setup-mine", ".setup-old-x", ".setup-"] {
+            assert_eq!(fs::read(root.join(name).join("keep.txt")).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn links_inside_the_installation_are_never_followed() {
+        let f = Fixture::new("files-links");
+        let v1 = f.setup(
+            "v1",
+            "1.0.0",
+            &[("Framecut.exe", "launcher 1"), ("app/old.dll", "old")],
+        );
+        let v2 = f.setup(
+            "v2",
+            "2.0.0",
+            &[("Framecut.exe", "launcher 2"), ("app/new.dll", "new")],
+        );
+        let root = f.dir.join("install");
+        run(&root, &v1, &[]).unwrap();
+        // Someone else's folder, holding files named like ours, linked in place of `app`.
+        let elsewhere = f.dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("old.dll"), b"theirs").unwrap();
+        fs::write(elsewhere.join("new.dll"), b"theirs too").unwrap();
+        fs::remove_dir_all(root.join("app")).unwrap();
+        dir_link(&elsewhere, &root.join("app"));
+        // ...and a link named like setup's staging folder.
+        let other = f.dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("keep.txt"), b"keep").unwrap();
+        dir_link(&other, &root.join(layout::STAGING));
+        let theirs = snapshot(&elsewhere);
+        let others = snapshot(&other);
+
+        let r = run(&root, &v2, &[]);
+        assert!(
+            matches!(&r, Err(Error::Link(p)) if *p == root.join("app")),
+            "{r:?}"
+        );
+        assert_eq!(snapshot(&elsewhere), theirs);
+        assert_eq!(snapshot(&other), others);
+        assert!(
+            !is_link(&root.join(layout::STAGING)),
+            "the link itself goes"
+        );
+        assert_eq!(fs::read(root.join("Framecut.exe")).unwrap(), b"launcher 1");
+
+        let removal = remove(&root, &Manifest::read(&root).unwrap());
+        let failed: Vec<_> = removal.failed.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(failed, ["app/old.dll"]);
+        assert_eq!(snapshot(&elsewhere), theirs);
+        assert!(is_link(&root.join("app")) && !removal.folder_removed);
+        assert!(!root.join("Framecut.exe").exists());
+        remove_dir_link(&root.join("app"));
+        assert_eq!(snapshot(&elsewhere), theirs);
+    }
+
+    #[test]
+    fn undo_reports_moves_it_couldnt_undo() {
+        let f = Fixture::new("files-undo");
+        let (a, b) = (f.dir.join("a"), f.dir.join("b"));
+        fs::write(&b, b"moved").unwrap();
+        assert!(undo(&[(a.clone(), b.clone())]));
+        assert_eq!(fs::read(&a).unwrap(), b"moved");
+        assert!(!undo(&[(b.clone(), f.dir.join("gone"))]));
     }
 
     #[test]

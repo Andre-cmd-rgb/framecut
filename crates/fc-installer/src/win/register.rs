@@ -72,8 +72,13 @@ pub fn register(dir: &Path, version: &str, size_bytes: u64) -> io::Result<()> {
         u32::try_from(size_bytes / 1024).unwrap_or(u32::MAX),
     )?;
 
-    // `.framecut` opens with the launcher. Other programs can add themselves to "Open with".
-    Key::create(&classes(PROJECT_EXTENSION))?.set("", PROJECT_PROG_ID)?;
+    // `.framecut` opens with the launcher, unless another program that still exists claims the
+    // type: then Framecut only joins "Open with". Other programs can add themselves there too.
+    let ext = Key::create(&classes(PROJECT_EXTENSION))?;
+    if may_claim(ext.get("")?.as_deref(), registry::class_exists) {
+        ext.set("", PROJECT_PROG_ID)?;
+    }
+    drop(ext);
     Key::create(&classes(&format!(r"{PROJECT_EXTENSION}\OpenWithProgids")))?
         .set(PROJECT_PROG_ID, "")?;
     let prog = Key::create(&classes(PROJECT_PROG_ID))?;
@@ -177,6 +182,17 @@ pub fn unregister(dir: &Path) -> Vec<String> {
     problems
 }
 
+/// Whether setup may make `.framecut` open with Framecut, given the type's current default
+/// ProgID: when there is none, it is Framecut's, or the program it names is gone (its ProgID no
+/// longer exists). Another program's claim is left alone.
+fn may_claim(current: Option<&str>, prog_id_exists: impl Fn(&str) -> bool) -> bool {
+    match current.map(str::trim) {
+        None | Some("") => true,
+        Some(p) if p.eq_ignore_ascii_case(PROJECT_PROG_ID) => true,
+        Some(p) => !prog_id_exists(p),
+    }
+}
+
 /// Whether a registry command or icon string names a file inside `dir`.
 fn mentions(value: &str, dir: &Path) -> bool {
     let path = value.trim_start_matches('"');
@@ -210,5 +226,21 @@ mod tests {
             dir
         ));
         assert!(!mentions(r#""D:\dev\framecut.exe" "%1""#, dir));
+    }
+
+    #[test]
+    fn claims_the_file_type_only_when_nobody_else_holds_it() {
+        let exists = |p: &str| p == "Other.Editor";
+        assert!(may_claim(None, exists));
+        assert!(may_claim(Some(""), exists));
+        assert!(may_claim(Some(PROJECT_PROG_ID), exists));
+        assert!(may_claim(Some("framecut.project"), exists));
+        assert!(
+            may_claim(Some("Gone.Editor"), exists),
+            "a removed program's claim"
+        );
+        assert!(!may_claim(Some("Other.Editor"), exists));
+        assert!(registry::class_exists(".txt") || registry::class_exists("txtfile"));
+        assert!(!registry::class_exists("Framecut.Test.Missing.ProgId"));
     }
 }

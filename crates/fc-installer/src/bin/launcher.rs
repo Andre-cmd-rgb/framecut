@@ -308,7 +308,14 @@ mod app {
 
     fn start_repair(root: &Path) {
         let uninstaller = fixed(UNINSTALLER).under(root);
-        if let Err(e) = win::start(&uninstaller, &[OsStr::new("--repair")], root) {
+        // This installation, even when its manifest is what's damaged (without `--dir`, the
+        // uninstaller would fall back to the registered installation, which may be another).
+        let args = [
+            OsStr::new("--repair"),
+            OsStr::new("--dir"),
+            root.as_os_str(),
+        ];
+        if let Err(e) = win::start(&uninstaller, &args, root) {
             dialog::error(
                 TITLE,
                 "Repair couldn't start",

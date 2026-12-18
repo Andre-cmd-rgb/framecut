@@ -21,14 +21,20 @@ manifest.txt          every file's size and SHA-256
 Setup also registers, all under `HKEY_CURRENT_USER` and the user's Start menu:
 
 - a Start menu shortcut to `Framecut.exe` (application user model ID `Framecut.Framecut`),
-- the `.framecut` file type (ProgID `Framecut.Project`, opens with `Framecut.exe "%1"`),
+- the `.framecut` file type (ProgID `Framecut.Project`, opens with `Framecut.exe "%1"`). If
+  another program that is still installed already owns `.framecut`, setup leaves it the
+  default and only adds Framecut to Open with;
 - an Add/Remove Programs entry: Uninstall, and Modify (Repair or Uninstall).
 
 Projects, settings, autosaves and caches live in `%APPDATA%\Framecut` and
 `%LOCALAPPDATA%\Framecut`, never in the program folder, so neither updating nor uninstalling
-touches them. Setup refuses to install inside those folders, on a network path, in the Windows
-folder, or where any installed file's path would exceed 259 characters (Windows can't start
-programs from longer paths, whatever the long-path setting).
+touches them. Setup refuses to install inside those folders, on a network path (also a mapped
+drive), in the Windows folder, directly in one of the user's own folders or Windows' program
+folders (the profile, Desktop, Documents, Downloads, `%LOCALAPPDATA%`, Program Files…: a
+folder inside one is fine), in a folder that already holds files that aren't Framecut's, or
+where any installed file's path would exceed 259 characters (Windows can't start programs from
+longer paths, whatever the long-path setting). Folders are compared as Windows reaches them
+(8.3 short names and junctions resolved).
 
 `dist/Framecut-windows-x64.zip` holds the same folder for people who prefer no installer; the
 launcher works the same there (without Repair).
@@ -40,15 +46,29 @@ installed one: install, update (`Update Framecut 0.1.0 to 0.2.0`), repair (same 
 Uninstall), or a warned downgrade. Files are unpacked into `.setup-new`, checked against their
 SHA-256, then swapped in file by file, each replaced file moving to `.setup-old`; if any step
 fails, every move is undone, so the folder holds the old version or the new one, never a mix.
-Files that already match are left alone (a repair of an intact installation writes nothing;
-an update rewrites only what changed). Files of the old version the new one lacks are removed;
-files setup didn't install (a user's own) are never touched. Setup asks to close Framecut first
-and retries.
+(Should undoing itself fail, say because antivirus software holds a file, setup says so,
+keeps the replaced files in `.setup-old` and asks to run it again, which repairs.) Files that
+already match are left alone (a repair of an intact installation writes nothing; an update
+rewrites only what changed). Files of the old version the new one lacks are removed. Setup asks
+to close Framecut first and retries.
+
+**What setup never touches.** It replaces or removes only files the installation's
+`manifest.txt` lists (plus the manifest and the cached setup), checked before anything is
+written: when an update would put a file where a file it didn't install is, it stops and
+changes nothing. Without a readable manifest it uses a folder only if it is empty or holds
+nothing but files identical to the ones it installs (what an interrupted run left). It never
+follows a symbolic link or junction inside the installation: a file reached through one is
+neither replaced nor removed. Of whole folders it removes only its own `.setup-new`,
+`.setup-old` and `.setup-old-<n>`, and folders it emptied.
 
 **Uninstall** removes exactly the files `manifest.txt` names, the cached setup, the
-registrations that still point at this installation, and folders that became empty. The
-running `uninstall.exe` renames itself into `%TEMP%` (a running program can be renamed but not
-deleted) and the next setup run deletes it.
+registrations that still point at this installation, and folders that became empty. It acts
+only on an installation: the folder must hold a readable `manifest.txt` or be the registered
+one (`--dir` naming any other folder changes nothing). The running `uninstall.exe` renames
+itself into `%TEMP%` (a running program can be renamed but not deleted) and the next setup run
+deletes it. When `%TEMP%` is on another drive than the installation, it goes next to the
+installation folder instead (`.Framecut-uninstall-<n>.tmp`), and only setup runs for the
+default folder clean that place up.
 
 **Launcher.** `Framecut.exe` checks that every file in `app\` exists with the size the
 manifest records (a few metadata reads, no hashing), starts `app\framecut.exe` with the same
@@ -65,7 +85,16 @@ loader error:
 - *the app stopped right after starting* (an error exit within those ten seconds, say a
   panic): says so, with the exit code, instead of nothing happening.
 
-Repair runs `uninstall.exe --repair`, which restores files from `setup\Framecut-Setup.exe`.
+Repair runs `uninstall.exe --repair --dir <this installation>`, which restores files from
+`setup\Framecut-Setup.exe`.
+
+The check is a diagnosis, not a security boundary: whoever can change files in the user's
+installation folder runs code as that user anyway. What matters is that the app never picks up
+a different FFmpeg: `app\framecut.exe` is linked with `/DEPENDENTLOADFLAG:0xA00` (in package
+builds, `FRAMECUT_PACKAGE=1`), so Windows resolves its imports only in `app\` and System32,
+never the current folder or `PATH`; a DLL missing from `app\` stops the start with the
+explained loader error. The launcher and the setup use `0x800` (System32 only), so a DLL
+planted next to a downloaded setup isn't loaded. `package.ps1` checks all three flags.
 
 ## Command line
 
@@ -76,7 +105,9 @@ uninstall.exe --uninstall | --repair | --maintain | --verify [--quiet] [--log <f
 
 `--quiet` (or `/S`) shows no dialogs; the exit code tells the result (`fc_installer::exit`:
 0 done, 3 cancelled, 4 Framecut is running, 5 a newer version is installed, 6 damaged files
-found by `--verify`, 7 incomplete, 8 unusable folder). `--dir` applies to new installations.
+found by `--verify`, 7 incomplete, 8 unusable folder). For the setup, `--dir` chooses the
+folder of a new installation; for `uninstall.exe` it names the installation to act on, which
+must hold a readable `manifest.txt` or be the registered one (else exit 1, nothing changed).
 For support: `uninstall.exe --verify` checks every file's SHA-256.
 
 The launcher reads two variables for tests: `FRAMECUT_LAUNCHER_REPORT=<file>` writes the
@@ -90,8 +121,10 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
 It builds `fc-app` and `fc-installer` with the static C runtime (`target/package`), lays out
-`dist/Framecut/`, copies only the FFmpeg DLLs the app imports (and fails if any module imports
-a DLL that is neither packaged nor part of Windows, or a Visual C++ runtime), writes the
+`dist/Framecut/`, checks each executable's DependentLoadFlags (see Launcher), copies only the
+FFmpeg DLLs the app imports (and fails if any module imports, directly or delay-loaded, a DLL
+that is neither packaged nor in System32, or that comes with a Visual C++ redistributable, a
+GPU driver or an old DirectX runtime rather than with every Windows), writes the
 notices (`framecut-pack notices` reads `cargo metadata`) and `build.txt`, writes the manifest,
 zips the folder, appends the folder to `framecut-setup.exe` (`framecut-pack setup`), checks
 the result (`framecut-pack verify`), and copies `framecut-pack.exe` and the bare setup to
@@ -130,8 +163,12 @@ install to a Unicode folder, the registrations, the launcher's check, a missing 
 DLL, an unloadable app (the loader's error, explained), repair from `uninstall.exe` and from
 the setup, a running Framecut blocking setup, an update that changes, removes and adds files
 while keeping a user's file, downgrade refusal and `--allow-downgrade`, uninstall (user data
-folders unchanged), and the 259/260-character path limit. It removes everything it registered,
-also on failure, and refuses to run if Framecut is installed for the user.
+folders unchanged), and the 259/260-character path limit; and what setup must never touch: a
+folder holding other files, `--dir` naming a folder that isn't an installation, someone's file
+where an update puts a new one, files behind a junction inside the installation (repair and
+uninstall), another program's `.framecut` file type, and a missing DLL that is on `PATH` and
+in the current folder (the app must still refuse to load). It removes everything it
+registered, also on failure, and refuses to run if Framecut is installed for the user.
 
 ```text
 scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/installer-test.ps1 -Work <scratch> [-Dist <dist>] [-LaunchApp]

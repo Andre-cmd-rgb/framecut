@@ -1,4 +1,5 @@
-//! A small wrapper over `HKEY_CURRENT_USER`. Framecut never writes anywhere else.
+//! A small wrapper over `HKEY_CURRENT_USER`. Framecut never writes anywhere else (it only
+//! reads `HKEY_CLASSES_ROOT`, to see whether a file type's owner still exists).
 
 use std::io;
 use std::ptr::{null, null_mut};
@@ -7,7 +8,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
     RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
@@ -166,6 +167,28 @@ impl Key {
             )
         };
         code == ERROR_SUCCESS && subkeys == 0 && values == 0
+    }
+}
+
+/// Whether `HKEY_CLASSES_ROOT\<name>` exists (the user's and the machine's file types merged).
+/// Read only.
+pub fn class_exists(name: &str) -> bool {
+    let mut key = null_mut();
+    // SAFETY: valid wide string, out pointer to a local; the key is closed below.
+    let code = unsafe {
+        RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            wide(name).as_ptr(),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if code == ERROR_SUCCESS {
+        drop(Key(key));
+        true
+    } else {
+        false
     }
 }
 

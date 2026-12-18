@@ -34,9 +34,7 @@ mod app {
     use std::path::{Path, PathBuf};
 
     use fc_installer::files::{self, CopyFile};
-    use fc_installer::layout::{
-        self, APP_EXE, LAUNCHER, MANIFEST, SETUP_CACHE, UNINSTALLER, fixed,
-    };
+    use fc_installer::layout::{self, APP_EXE, LAUNCHER, SETUP_CACHE, UNINSTALLER, fixed};
     use fc_installer::manifest::{Depth, Manifest};
     use fc_installer::payload::Payload;
     use fc_installer::win::dialog::{self, Answer, Dialog, Dismiss, Icon, ProgressSink};
@@ -201,19 +199,19 @@ mod app {
             Mode::Install => install(&opts, &mut ui),
             Mode::Repair => match installed_dir(&opts) {
                 Some(dir) => repair(&mut ui, &dir),
-                None => not_installed(&mut ui),
+                None => not_installed(&mut ui, &opts),
             },
             Mode::Uninstall => match installed_dir(&opts) {
                 Some(dir) => uninstall(&mut ui, &dir),
-                None => not_installed(&mut ui),
+                None => not_installed(&mut ui, &opts),
             },
             Mode::Maintain => match installed_dir(&opts) {
                 Some(dir) => maintain(&mut ui, &dir),
-                None => not_installed(&mut ui),
+                None => not_installed(&mut ui, &opts),
             },
             Mode::Verify => match installed_dir(&opts) {
                 Some(dir) => verify(&mut ui, &dir),
-                None => not_installed(&mut ui),
+                None => not_installed(&mut ui, &opts),
             },
         };
         ui.log(&format!("exit {code}"));
@@ -223,31 +221,40 @@ mod app {
     const USAGE: &str = "Framecut-Setup.exe [--quiet] [--dir <folder>] [--log <file>] [--allow-downgrade]\n\
                          uninstall.exe --uninstall | --repair | --maintain | --verify [--quiet] [--log <file>]";
 
-    fn not_installed(ui: &mut Ui) -> i32 {
-        ui.fail(
-            exit::FAILED,
-            "Framecut isn't installed",
-            "There is no installation of Framecut for this account.",
-            None,
-        )
+    fn not_installed(ui: &mut Ui, opts: &Options) -> i32 {
+        let content = match &opts.dir {
+            Some(dir) => format!(
+                "{} holds no installation of Framecut, so nothing there was changed.",
+                abs(dir).display()
+            ),
+            None => "There is no installation of Framecut for this account.".to_string(),
+        };
+        ui.fail(exit::FAILED, "Framecut isn't installed", &content, None)
     }
 
     fn own_exe() -> PathBuf {
         std::env::current_exe().unwrap_or_default()
     }
 
+    /// Whether `dir` is the installation registered in Add/Remove Programs.
+    fn is_registered(dir: &Path) -> bool {
+        register::installed().is_some_and(|r| win::same_path(&r.dir, dir))
+    }
+
     /// The installation to act on: `--dir`, the folder this `uninstall.exe` sits in, or the
-    /// registered one.
+    /// registered one. Only a folder with a readable `manifest.txt`, or the registered one, is
+    /// an installation: uninstall and repair never act on any other folder.
     fn installed_dir(opts: &Options) -> Option<PathBuf> {
         if let Some(dir) = &opts.dir {
-            return Some(std::path::absolute(dir).unwrap_or_else(|_| dir.clone()));
+            let dir = abs(dir);
+            return (Manifest::read(&dir).is_ok() || is_registered(&dir)).then_some(dir);
         }
         let exe = own_exe();
         if let Some(dir) = exe.parent()
             && exe
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case(UNINSTALLER))
-            && fixed(MANIFEST).under(dir).is_file()
+            && Manifest::read(dir).is_ok()
         {
             return Some(dir.to_path_buf());
         }
@@ -257,44 +264,62 @@ mod app {
     /// Why Framecut can't be installed in `dir`, if it can't.
     fn check_folder(dir: &Path, manifest: &Manifest) -> Result<(), String> {
         let text = dir.as_os_str().to_string_lossy();
+        if dir.to_str().is_none() {
+            return Err(format!(
+                "{text} contains characters Windows can't record for an installation. Choose another folder."
+            ));
+        }
         if !dir.is_absolute() {
             return Err(format!(
                 "{text} isn't a full path. Choose a folder such as C:\\Users\\you\\Programs\\Framecut."
             ));
         }
-        if text.starts_with(r"\\") {
+        // Compare the folder as spelled and as Windows reaches it (8.3 names, junctions).
+        let real = win::resolve(dir);
+        let either = |f: &dyn Fn(&Path) -> bool| f(dir) || f(&real);
+        if either(&|d: &Path| win::is_network(d)) {
             return Err("Install Framecut on this computer, not on a network path.".into());
         }
-        if dir.parent().is_none() {
+        if dir.parent().is_none() || real.parent().is_none() {
             return Err("Choose a folder, not the root of a drive.".into());
         }
-        if let Some(data) = win::data_dirs()
-            .into_iter()
-            .find(|d| win::is_within(dir, d))
-        {
+        if let Some(data) = win::data_dirs().into_iter().find(|d| {
+            either(&|p: &Path| win::is_within(p, d) || win::is_within(p, &win::resolve(d)))
+        }) {
             return Err(format!(
                 "{} holds Framecut's autosaves, settings or caches. Choose another folder.",
                 data.display()
             ));
         }
         if let Some(windows) = std::env::var_os("SystemRoot")
-            && win::is_within(dir, Path::new(&windows))
+            && either(&|p: &Path| win::is_within(p, Path::new(&windows)))
         {
             return Err("Choose a folder outside the Windows folder.".into());
+        }
+        if win::shared_dirs().iter().any(|d| {
+            either(&|p: &Path| win::same_path(p, d) || win::same_path(p, &win::resolve(d)))
+        }) {
+            return Err(format!(
+                "{text} holds other things. Choose a folder of its own for Framecut, such as {}.",
+                dir.join(layout::DEFAULT_DIR_NAME).display()
+            ));
         }
         if dir.is_file() {
             return Err(format!("{text} is a file."));
         }
-        if let Some((path, len)) = files::too_long(dir, manifest)
-            .into_iter()
-            .max_by_key(|(_, len)| *len)
-        {
-            return Err(format!(
-                "The folder's path is too long: {} would be {len} characters, and Windows can't start \
-                 programs from paths longer than {}. Choose a shorter folder.",
-                path.under(dir).display(),
-                layout::MAX_FULL_PATH
-            ));
+        // Both spellings: a short (8.3) name can stand for a much longer path.
+        for root in [dir, real.as_path()] {
+            if let Some((path, len)) = files::too_long(root, manifest)
+                .into_iter()
+                .max_by_key(|(_, len)| *len)
+            {
+                return Err(format!(
+                    "The folder's path is too long: {} would be {len} characters, and Windows can't \
+                     start programs from paths longer than {}. Choose a shorter folder.",
+                    path.under(root).display(),
+                    layout::MAX_FULL_PATH
+                ));
+            }
         }
         Ok(())
     }
@@ -362,6 +387,24 @@ mod app {
                 exit::BAD_FOLDER,
                 "Framecut can't be installed in this folder",
                 &why,
+                None,
+            );
+        }
+        // Without a manifest saying what belongs to an installation, only a folder that is
+        // empty (or holds what an interrupted run of this setup left) is used.
+        if Manifest::read(&dir).is_err()
+            && let Some(file) = files::foreign_file(&dir, &manifest)
+        {
+            return ui.fail(
+                exit::BAD_FOLDER,
+                "Framecut can't be installed in this folder",
+                &format!(
+                    "{} already holds files that aren't Framecut's, such as {}. Setup never replaces or \
+                     removes files it didn't install. Choose an empty folder, or a new one such as {}.",
+                    dir.display(),
+                    file.display(),
+                    dir.join(layout::DEFAULT_DIR_NAME).display()
+                ),
                 None,
             );
         }
@@ -513,6 +556,16 @@ mod app {
             Err(files::Error::Cancelled) => {
                 ui.log("cancelled while unpacking; nothing changed");
                 return exit::CANCELLED;
+            }
+            Err(e @ files::Error::Incomplete { .. }) => {
+                return ui.fail(
+                    exit::INCOMPLETE,
+                    "Framecut couldn't be installed completely",
+                    "A file couldn't be put in place, and not every change could be undone. Close \
+                     programs that may use Framecut's files (or wait for your antivirus software), \
+                     then run the setup again to repair it. Your projects and settings are not affected.",
+                    Some(&e.to_string()),
+                );
             }
             Err(e) => {
                 return ui.fail(
@@ -691,9 +744,21 @@ mod app {
             };
         }
         ui.log(&format!("uninstalling from {}", dir.display()));
-        // What to remove: the manifest, else the cached setup's list, else the fixed names.
-        let manifest = Manifest::read(dir)
-            .ok()
+        // What to remove: the manifest, else (only for the registered installation, whose
+        // manifest was lost) the cached setup's list, else the fixed names.
+        let manifest = Manifest::read(dir).ok();
+        if manifest.is_none() && !is_registered(dir) {
+            return ui.fail(
+                exit::FAILED,
+                "Framecut isn't installed here",
+                &format!(
+                    "{} holds no manifest.txt, so it isn't a Framecut installation. Nothing was changed.",
+                    dir.display()
+                ),
+                None,
+            );
+        }
+        let manifest = manifest
             .or_else(|| {
                 Payload::open(&fixed(SETUP_CACHE).under(dir))
                     .ok()
@@ -825,6 +890,46 @@ mod app {
             assert!(
                 check_folder(Path::new(r"C:\Users\Ünïcødé 测试\Programs\Framecut"), &m).is_ok()
             );
+            // The user's own folders and Windows' program folders themselves: refused, however
+            // they are spelled; a folder inside one is fine.
+            for shared in win::shared_dirs() {
+                assert!(check_folder(&shared, &m).is_err(), "{}", shared.display());
+                let upper = PathBuf::from(shared.to_string_lossy().to_uppercase());
+                assert!(check_folder(&upper, &m).is_err(), "{}", upper.display());
+            }
+            let docs = std::env::var("USERPROFILE").unwrap() + r"\Documents";
+            assert!(check_folder(&Path::new(&docs).join("Framecut"), &m).is_ok());
+            let default = win::default_install_dir().unwrap();
+            assert!(check_folder(&default, &m).is_ok());
+            // Names Windows can't store in the registry as given.
+            use std::os::windows::ffi::OsStringExt;
+            let mut bad = OsString::from(r"C:\Users\x");
+            bad.push(OsString::from_wide(&[0xD800]));
+            assert!(check_folder(Path::new(&bad), &m).is_err());
+        }
+
+        #[test]
+        fn only_installations_are_acted_on() {
+            let dir = std::env::temp_dir().join(format!("fc-setup-dir-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(UNINSTALLER), b"someone's").unwrap();
+            let opts = Options {
+                dir: Some(dir.clone()),
+                ..Options::default()
+            };
+            assert_eq!(
+                installed_dir(&opts),
+                None,
+                "no manifest: not an installation"
+            );
+            let manifest = Manifest {
+                version: "1.0.0".into(),
+                entries: vec![],
+            };
+            fs::write(dir.join(layout::MANIFEST), manifest.to_text()).unwrap();
+            assert_eq!(installed_dir(&opts), Some(dir.clone()));
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 }
