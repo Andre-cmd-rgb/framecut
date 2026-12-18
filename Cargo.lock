@@ -1303,6 +1303,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fc-diag"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "fc-export"
 version = "0.1.0"
 dependencies = [
