@@ -226,16 +226,20 @@ mod app {
             String::new()
         };
         let can_repair = repair_available(root);
-        let content = format!(
-            "{}{more}\n\nAntivirus software sometimes quarantines files like these. {}",
-            shown.join("\n"),
-            if can_repair {
-                "Repair puts the original files back; your projects and settings are not affected."
-            } else {
-                "Run the Framecut setup again (or extract the Framecut download again) to restore them; your \
-                 projects and settings are not affected."
-            }
-        );
+        let restore = if can_repair {
+            "Repair puts the original files back; your projects and settings are not affected."
+        } else {
+            "Run the Framecut setup again (or extract the Framecut download again) to restore them; your \
+             projects and settings are not affected."
+        };
+        let why = if replaced {
+            format!(
+                "If you use your own build of these libraries on purpose, choose Start anyway. Otherwise: {restore}"
+            )
+        } else {
+            format!("Antivirus software sometimes quarantines files like these. {restore}")
+        };
+        let content = format!("{}{more}\n\n{why}", shown.join("\n"));
         let mut buttons = Vec::new();
         if can_repair {
             buttons.push((REPAIR, "Repair"));
