@@ -25,7 +25,7 @@
 #
 # Exit codes: 0 passed, 1 failed, 2 usage, 75 daily budget used up (check locally with
 # scripts/heavy.sh instead). Minutes are billed; the budget is FRAMECUT_REMOTE_BUDGET
-# billed-equivalent minutes per day (default 80; Linux 1x, Windows 2x, each job rounded up
+# billed-equivalent minutes per day (default 100000, i.e. no cap: the repo is public, so standard runners are free; Linux 1x, Windows 2x, each job rounded up
 # to whole minutes), counted in target/.heavy/remote-ledger.
 set -u
 
@@ -40,8 +40,8 @@ WORKFLOW=check.yml
 root="$(git rev-parse --show-toplevel)" || exit 2
 cd "$root" || exit 2
 ledger="$root/target/.heavy/remote-ledger"
-budget="${FRAMECUT_REMOTE_BUDGET:-80}"
-case "$budget" in ''|*[!0-9]*) budget=80 ;; esac
+budget="${FRAMECUT_REMOTE_BUDGET:-100000}"
+case "$budget" in ''|*[!0-9]*) budget=100000 ;; esac
 today="$(date +%F)"
 
 spent_today() {
