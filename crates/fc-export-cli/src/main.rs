@@ -37,8 +37,8 @@ use std::time::{Duration, Instant, SystemTime};
 use fc_color::ProfileRegistry;
 use fc_core::FrameRate;
 use fc_export::{
-    ExportContext, ExportEvent, ExportHandle, ExportJob, ExportThreads, Preset, available_presets,
-    export_threads, suggests_queueing,
+    ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, ExportThreads, Preset,
+    available_presets, export_threads, suggests_queueing,
 };
 use fc_ffmpeg::{DamagedAudio, ENCODER_OPTIONS_ENV, FfmpegProvider, encoder_options_from_env};
 use fc_media::ProviderRegistry;
@@ -209,6 +209,14 @@ fn revision() -> String {
     }
 }
 
+/// The platform adapter's file operations for exports: a held temporary file, renames that
+/// never replace, and files compared by identity.
+const PLATFORM_FILES: ExportFiles = ExportFiles {
+    create_held: fc_platform::create_held,
+    rename_no_replace: fc_platform::rename_no_replace,
+    same_file: |a, b| Ok(fc_platform::FileId::of_path(a)? == fc_platform::FileId::of_path(b)?),
+};
+
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
@@ -332,6 +340,7 @@ fn run() -> Result<(), String> {
     let ctx = ExportContext {
         providers,
         resolver: Arc::new(resolver),
+        files: PLATFORM_FILES,
         profile,
         excluded_encoders: args.exclude.clone(),
         threads,
@@ -350,6 +359,13 @@ fn run() -> Result<(), String> {
         let out = args.out.join(format!("{name}.{}", preset.extension()));
         let mut job = ExportJob::whole(seq.clone(), *preset, &out);
         job.overwrite = true;
+        // Every file the run reads: the sources (whichever clips the script used) and the LUT.
+        job.protected = script
+            .media
+            .iter()
+            .map(|(_, p)| p.clone())
+            .chain(args.lut.clone())
+            .collect();
         println!("\n{} -> {}", preset.label(), out.display());
         let (cpu0, wall0) = (cpu_time(), Instant::now());
         let handle = spawn(job, ctx.clone());

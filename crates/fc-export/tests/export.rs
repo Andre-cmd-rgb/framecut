@@ -10,8 +10,8 @@ use fc_color::ProfileRegistry;
 use fc_core::{FrameRate, MediaId, Time, TrackId};
 use fc_export::d3d11::D3d11FrameRenderer;
 use fc_export::{
-    ExportContext, ExportError, ExportEvent, ExportHandle, ExportJob, FrameRenderer, Preset,
-    REC709_LIMITED, available_presets, is_partial_of,
+    ExportContext, ExportError, ExportEvent, ExportFiles, ExportHandle, ExportJob, FrameRenderer,
+    Preset, REC709_LIMITED, available_presets, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
@@ -121,6 +121,7 @@ fn fixture(layout: impl FnOnce(&mut Project, usize, [TrackId; 2], MediaId)) -> O
         ctx: ExportContext {
             providers,
             resolver: Arc::new(resolver),
+            files: ExportFiles::PORTABLE,
             profile,
             excluded_encoders: Vec::new(),
             threads: None,
@@ -609,6 +610,7 @@ fn never_writes_over_a_source() {
     let ctx = ExportContext {
         providers: providers(),
         resolver: Arc::new(resolver),
+        files: ExportFiles::PORTABLE,
         profile: fc_power::decide(
             &fc_power::PowerObservation::DESKTOP,
             fc_power::UserOverride::Automatic,

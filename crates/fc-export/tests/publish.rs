@@ -8,7 +8,7 @@ use std::sync::Arc;
 use fc_color::ProfileRegistry;
 use fc_core::{FrameRate, Time};
 use fc_export::{
-    CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, FrameRenderer,
+    CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, ExportThreads, FrameRenderer,
     PARTIAL_MARKER, Preset, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
@@ -72,10 +72,28 @@ fn registry(provider: Arc<dyn MediaProvider>) -> ProviderRegistry {
     p
 }
 
+/// The standard library's file operations, with the temporary file held on Windows the way
+/// the platform adapter holds it (no delete sharing). Renaming without replacing links.
+const FILES: ExportFiles = ExportFiles {
+    #[cfg(windows)]
+    create_held: |path| {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(path)
+    },
+    ..ExportFiles::PORTABLE
+};
+
 fn context(providers: ProviderRegistry, resolver: Arc<dyn SourceResolver>) -> ExportContext {
     ExportContext {
         providers,
         resolver,
+        files: FILES,
         profile: fc_power::decide(
             &fc_power::PowerObservation::DESKTOP,
             fc_power::UserOverride::Automatic,
@@ -443,5 +461,229 @@ fn a_panic_while_encoding_leaves_no_file() {
     // The encode thread stopped and closed the file before it was deleted.
     assert!(!out.exists());
     assert!(partials(&out).is_empty(), "{:?}", partials(&out));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn every_file_of_the_project_is_protected() {
+    let dir = scratch("inventory");
+    // Media of the project no sequence uses, and its proxy: not in this export at all.
+    let unused = dir.join("unused.mov");
+    std::fs::write(&unused, b"an original").unwrap();
+    let project_file = dir.join("film.framecut");
+    std::fs::write(&project_file, b"{}").unwrap();
+    // Offline media keeps its name protected too, in any case.
+    let offline = dir.join("Offline.mov");
+    let ctx = ffmpeg_context();
+    for out in [
+        unused.clone(),
+        project_file.clone(),
+        dir.join("OFFLINE.MOV"),
+    ] {
+        let mut job = gap_job(sequence(|_, _, _| {}), &out);
+        job.overwrite = true;
+        job.protected = vec![unused.clone(), project_file.clone(), offline.clone()];
+        let r = run(&job, &ctx, &CancelToken::new());
+        assert!(
+            matches!(r, Err(ExportError::WouldOverwriteSource(_))),
+            "{}: {r:?}",
+            out.display()
+        );
+    }
+    assert_eq!(std::fs::read(&unused).unwrap(), b"an original");
+    assert_eq!(std::fs::read(&project_file).unwrap(), b"{}");
+    assert!(!dir.join("OFFLINE.MOV").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(windows)]
+/// What a writer saw when it tried to move or delete its own file, as another program might.
+type Attempts = Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>;
+
+#[cfg(windows)]
+/// The FFmpeg writer, which once it has closed its file tries to move it away and to replace
+/// it (by name, as anyone could).
+#[derive(Debug)]
+struct Meddling {
+    inner: Box<dyn MediaWriter>,
+    path: PathBuf,
+    attempts: Attempts,
+}
+
+#[cfg(windows)]
+impl MediaWriter for Meddling {
+    fn info(&self) -> &fc_media::WriterInfo {
+        self.inner.info()
+    }
+    fn write_video(
+        &mut self,
+        pts: Time,
+        picture: fc_media::Rgba16Picture<'_>,
+    ) -> Result<(), MediaError> {
+        self.inner.write_video(pts, picture)
+    }
+    fn write_audio(&mut self, samples: &[f32]) -> Result<(), MediaError> {
+        self.inner.write_audio(samples)
+    }
+    fn finish(self: Box<Self>) -> Result<fc_media::WriteSummary, MediaError> {
+        let summary = self.inner.finish();
+        // The codec library has closed the file; validation and publishing are next.
+        meddle(&self.path, "after writing", &self.attempts);
+        summary
+    }
+}
+
+#[cfg(windows)]
+/// Tries, as another program could, to move `path` away and to put another file in its
+/// place (undoing a move that worked, so the export goes on), and records whether each did.
+fn meddle(path: &Path, when: &'static str, attempts: &Attempts) {
+    let moved = path.with_extension("moved");
+    let renamed = std::fs::rename(path, &moved).is_ok();
+    if renamed {
+        std::fs::rename(&moved, path).unwrap();
+    }
+    let other = path.with_extension("other");
+    std::fs::write(&other, b"not the export").unwrap();
+    let replaced = std::fs::rename(&other, path).is_ok();
+    let _ = std::fs::remove_file(&other);
+    let mut a = attempts.lock().unwrap();
+    a.push((when, renamed));
+    a.push((when, replaced));
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct MeddlingProvider {
+    inner: FfmpegProvider,
+    attempts: Attempts,
+}
+
+#[cfg(windows)]
+impl MediaProvider for MeddlingProvider {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn version(&self) -> String {
+        self.inner.version()
+    }
+    fn probe(&self, path: &Path) -> Result<SourceDescription, MediaError> {
+        self.inner.probe(path)
+    }
+    fn open_video(
+        &self,
+        path: &Path,
+        stream: u32,
+        prefs: &DecodePreferences,
+    ) -> Result<Box<dyn VideoSession>, MediaError> {
+        self.inner.open_video(path, stream, prefs)
+    }
+    fn open_audio(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        self.inner.open_audio(path, stream, format)
+    }
+    fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        self.inner.stream_times(path, stream)
+    }
+    fn probe_encoder(&self, video: &VideoEncoding, prefs: &EncodePreferences) -> EncoderProbe {
+        self.inner.probe_encoder(video, prefs)
+    }
+    fn create_writer(
+        &self,
+        path: &Path,
+        spec: &WriterSpec,
+        prefs: &EncodePreferences,
+    ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        // The export has created the file; the codec library is about to open it by name.
+        meddle(path, "before writing", &self.attempts);
+        Ok(Box::new(Meddling {
+            inner: self.inner.create_writer(path, spec, prefs)?,
+            path: path.to_path_buf(),
+            attempts: self.attempts.clone(),
+        }))
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn the_temporary_file_is_held_while_it_is_written() {
+    let dir = scratch("held");
+    let out = dir.join("film.mov");
+    let attempts = Attempts::default();
+    let providers = registry(Arc::new(MeddlingProvider {
+        inner: FfmpegProvider::new(),
+        attempts: attempts.clone(),
+    }));
+    let resolver = ProbeResolver::new(providers.clone(), ProfileRegistry::with_builtins());
+    let ctx = context(providers, Arc::new(resolver));
+    assert_eq!(
+        run(
+            &gap_job(sequence(|_, _, _| {}), &out),
+            &ctx,
+            &CancelToken::new()
+        )
+        .unwrap(),
+        3
+    );
+    let attempts = attempts.lock().unwrap().clone();
+    assert_eq!(attempts.len(), 4, "{attempts:?}");
+    // Nobody could move the file away or put another in its place, before the codec library
+    // opened it by name or after it closed it.
+    assert!(attempts.iter().all(|(_, worked)| !worked), "{attempts:?}");
+    let desc = FfmpegProvider::new().probe(&out).unwrap();
+    assert!(desc.video().is_some());
+    assert!(partials(&out).is_empty(), "{:?}", partials(&out));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_clip_past_the_end_of_its_source_stops_and_says_where() {
+    let dir = scratch("coverage");
+    // A three-frame source.
+    let source = dir.join("short.mov");
+    let made = run(
+        &gap_job(sequence(|_, _, _| {}), &source),
+        &ffmpeg_context(),
+        &CancelToken::new(),
+    );
+    assert_eq!(made.unwrap(), 3);
+
+    // A clip one second in that starts where the source's pictures end: every frame of it
+    // would hold the last picture.
+    let mut project_media = None;
+    let seq = sequence(|p, seq, tracks| {
+        let media = p.add_media(&source);
+        project_media = Some(media);
+        p.apply(
+            seq,
+            Edit::Overwrite {
+                tracks: vec![tracks[0]],
+                at: frames(24),
+                clip: NewClip::new(media, frames(3), frames(2)),
+            },
+        )
+        .unwrap();
+    });
+    let ctx = ffmpeg_context();
+    let mut resolver = ProbeResolver::new(ctx.providers.clone(), ProfileRegistry::with_builtins());
+    resolver.insert(project_media.unwrap(), &source);
+    let ctx = ExportContext {
+        resolver: Arc::new(resolver),
+        ..ctx
+    };
+    let out = dir.join("film.mov");
+    let job = ExportJob::new(seq, frames(24)..frames(26), PRESET, &out);
+    let err = run(&job, &ctx, &CancelToken::new()).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ExportError::Decode { .. }), "{msg}");
+    assert!(
+        msg.contains("short.mov") && msg.contains("1.000 s on the timeline"),
+        "names the clip and when: {msg}"
+    );
+    assert!(msg.contains("end at 0.125 s"), "{msg}");
+    assert!(!out.exists() && partials(&out).is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }

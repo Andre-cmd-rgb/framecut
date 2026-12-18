@@ -7,6 +7,7 @@
 //! spinning. Nothing polls: both sides block on the queue.
 
 use std::collections::{HashSet, VecDeque};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,8 +30,8 @@ use crate::cursor::Sources;
 use crate::job::sample_at;
 use crate::validate::{Validation, validate};
 use crate::{
-    CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, ExportWork, FrameRenderer,
-    Preset, export_threads,
+    CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, ExportThreads, ExportWork,
+    FrameRenderer, Preset, export_threads,
 };
 
 /// Progress, sent while an export runs.
@@ -168,21 +169,21 @@ pub fn is_partial_of(path: &Path, output: &Path) -> bool {
 }
 
 /// Creates a new, empty temporary file for `output` with the first of `tokens` whose name is
-/// free. Creation is exclusive, so the file can't be anyone else's: an existing file with
-/// that name, or another export's temporary file, is skipped and never touched.
+/// free, and keeps it open. Creation is exclusive, so the file can't be anyone else's: an
+/// existing file with that name, or another export's temporary file, is skipped and never
+/// touched. While the returned handle is open nobody can rename, replace or delete the file
+/// (with the platform's [`ExportFiles::create_held`]), so the writer, which opens it again
+/// by name, writes into this file and never into one put in its place.
 fn reserve_temp_with(
     output: &Path,
     tokens: impl IntoIterator<Item = String>,
-) -> Result<PathBuf, ExportError> {
+    files: &ExportFiles,
+) -> Result<(PathBuf, File), ExportError> {
     let mut last = None;
     for token in tokens {
         let path = temp_candidate(output, &token);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return Ok(path),
+        match (files.create_held)(&path) {
+            Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(path),
             Err(source) => return Err(ExportError::Io { path, source }),
         }
@@ -197,13 +198,14 @@ fn reserve_temp_with(
 }
 
 /// Reserves a temporary file for `output`, named after this process and a per-process
-/// counter.
-fn reserve_temp(output: &Path) -> Result<PathBuf, ExportError> {
+/// counter, and holds it (see [`reserve_temp_with`]).
+fn reserve_temp(output: &Path, files: &ExportFiles) -> Result<(PathBuf, File), ExportError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     reserve_temp_with(
         output,
         (0..64).map(|_| format!("{pid:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))),
+        files,
     )
 }
 
@@ -266,14 +268,6 @@ fn remove_temp(path: &Path) -> io::Result<()> {
     })
 }
 
-/// Writes `path`'s data through to the disk, so that once it is published a crash or power
-/// loss can't leave the output's name on a file the system hadn't finished writing (and,
-/// when overwriting, lose the previous file for it).
-fn flush_to_disk(path: &Path) -> io::Result<()> {
-    // Windows flushes only through a handle that may write.
-    retry_busy(|| std::fs::OpenOptions::new().write(true).open(path))?.sync_all()
-}
-
 /// Flushes the directory entry where the platform allows opening a directory as a file
 /// (not Windows, where renaming and linking are recorded by the file system's journal).
 fn sync_parent(path: &Path) {
@@ -285,64 +279,102 @@ fn sync_parent(path: &Path) {
 }
 
 /// Moves the finished temporary file to `output`. Without `overwrite` an existing file at
-/// `output` is never replaced, even one that appeared while the export ran: the file is
-/// linked to its new name, which fails atomically when the name is taken. File systems
-/// without hard links (FAT, exFAT, some network shares), and a temporary file another
-/// program holds, fall back to checking first, then renaming. Renaming waits a while for a
-/// file another program has open ([`BUSY_RETRY`]), checking again before every try.
-///
-/// Returns whether the temporary name still exists (as a second name of the published
-/// file), for the caller to remove.
-fn publish(temp: &Path, output: &Path, overwrite: bool) -> Result<bool, ExportError> {
-    let io = |source| ExportError::Io {
-        path: output.to_path_buf(),
-        source,
+/// `output` is never replaced, even one that appears at the last moment: the rename itself
+/// refuses a taken name, atomically ([`ExportFiles::rename_no_replace`]; a file system that
+/// can't do that fails the export instead of checking first). With `overwrite` the file
+/// replaces what is there, also atomically. Either way it waits a while for a file another
+/// program has open ([`BUSY_RETRY`]).
+fn publish(
+    temp: &Path,
+    output: &Path,
+    overwrite: bool,
+    files: &ExportFiles,
+) -> Result<(), ExportError> {
+    let result = if overwrite {
+        retry_busy(|| std::fs::rename(temp, output))
+    } else {
+        retry_busy(|| (files.rename_no_replace)(temp, output))
     };
-    if overwrite {
-        return retry_busy(|| std::fs::rename(temp, output))
-            .map(|()| false)
-            .map_err(io);
-    }
-    match std::fs::hard_link(temp, output) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            Err(ExportError::OutputExists(output.to_path_buf()))
-        }
-        Err(_) => retry_busy(|| {
-            if std::fs::symlink_metadata(output).is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            std::fs::rename(temp, output)
-        })
-        .map(|()| false)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => ExportError::OutputExists(output.to_path_buf()),
-            _ => io(e),
-        }),
-    }
-}
-
-/// Whether two paths name the same file. Both are made absolute; when both exist they are
-/// compared after resolving links (and, on case-insensitive file systems, case).
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        // One of them doesn't exist, so they can only match by name.
-        _ => match (std::path::absolute(a), std::path::absolute(b)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
+    result.map_err(|source| match source.kind() {
+        io::ErrorKind::AlreadyExists => ExportError::OutputExists(output.to_path_buf()),
+        _ => ExportError::Io {
+            path: output.to_path_buf(),
+            source,
         },
+    })
+}
+
+/// Whether two paths spell the same file name, for files that don't exist (so have no
+/// identity to compare): both made absolute and normalized, and compared without case where
+/// names are case-insensitive.
+fn same_name(a: &Path, b: &Path) -> bool {
+    match (std::path::absolute(a), std::path::absolute(b)) {
+        // Windows and macOS file systems ignore case by default; for a file that doesn't
+        // exist a false match only refuses an export.
+        (Ok(a), Ok(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        _ => false,
     }
 }
 
-/// Deletes the temporary file this job created, unless it was published under the output's
-/// name. Declared before the [`EncodeThread`] writing it, so the thread has stopped and
-/// closed the file by the time this runs, also when the export thread panics.
-struct TempFile(Option<PathBuf>);
+/// Every file an export must never replace: the job's inventory (every file of the project)
+/// and the files the sequence itself uses.
+fn protected_files(job: &ExportJob, ctx: &ExportContext) -> Vec<PathBuf> {
+    let mut files = job.protected.clone();
+    for f in sequence_files(&job.sequence, ctx) {
+        if !files.contains(&f) {
+            files.push(f);
+        }
+    }
+    files
+}
+
+/// The protected file `output` is, if any. An existing output is compared by identity
+/// ([`ExportFiles::same_file`]: volume and file number with the platform's), which sees
+/// through case, short names, links, aliases and other spellings; a missing one by name,
+/// against protected files that are missing too.
+fn protected_at(output: &Path, protected: &[PathBuf], files: &ExportFiles) -> Option<PathBuf> {
+    if !output.exists() {
+        return protected
+            .iter()
+            .find(|p| !p.exists() && same_name(p, output))
+            .cloned();
+    }
+    protected
+        .iter()
+        .find(|p| {
+            p.exists()
+                && match (files.same_file)(p, output) {
+                    Ok(same) => same,
+                    // A file system that can't identify files (some network shares):
+                    // compare where links lead.
+                    Err(_) => same_resolved(p, output),
+                }
+        })
+        .cloned()
+}
+
+/// Whether two existing paths lead to the same place after resolving links.
+fn same_resolved(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// The temporary file this job created: held open while it is written (see
+/// [`reserve_temp_with`]) and deleted unless it was published. Declared before the
+/// [`EncodeThread`] writing it, so the thread has stopped and closed the file by the time
+/// this runs, also when the export thread panics.
+struct TempFile {
+    path: Option<PathBuf>,
+    held: Option<File>,
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
+        // Our own hold would stop the deletion too.
+        self.held = None;
+        if let Some(p) = self.path.take() {
             let _ = remove_temp(&p);
         }
     }
@@ -572,13 +604,11 @@ fn preflight(
             return Err(ExportError::MediaOffline(m));
         }
     }
-    // Publishing replaces the output when overwriting is allowed: it may not be an original,
-    // a proxy or a LUT of any clip in the sequence. (The temporary file is always a new
-    // file.)
-    for file in sequence_files(seq, ctx) {
-        if same_file(&file, &job.output) {
-            return Err(ExportError::WouldOverwriteSource(job.output.clone()));
-        }
+    // Publishing replaces the output when overwriting is allowed: it may not be any file of
+    // the project (checked again right before publishing). The temporary file is always a
+    // new file.
+    if protected_at(&job.output, &protected_files(job, ctx), &ctx.files).is_some() {
+        return Err(ExportError::WouldOverwriteSource(job.output.clone()));
     }
     if job.output.is_dir() {
         return Err(ExportError::Io {
@@ -635,8 +665,11 @@ pub fn export(
             source,
         })?;
     }
-    let temp = reserve_temp(&job.output)?;
-    let mut guard = TempFile(Some(temp.clone()));
+    let (temp, held) = reserve_temp(&job.output, &ctx.files)?;
+    let mut guard = TempFile {
+        path: Some(temp.clone()),
+        held: Some(held),
+    };
     let writer = ctx.providers.create_writer(&temp, &spec, &prefs)?;
     let info = writer.info().clone();
     send(
@@ -695,18 +728,34 @@ pub fn export(
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled);
     }
+    // Write the data through to the disk, so a crash or power loss after publishing can't
+    // leave the output's name on a file the system hadn't finished writing (or, when
+    // overwriting, lose the previous file for it). Then let go of the file: it is renamed.
     let t = Instant::now();
-    flush_to_disk(&temp).map_err(|source| ExportError::Io {
-        path: temp.clone(),
-        source,
-    })?;
+    if let Some(held) = guard.held.take() {
+        held.sync_all().map_err(|source| ExportError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+    }
     times.finish += t.elapsed();
-    let linked = publish(&temp, &job.output, job.overwrite)?;
-    guard.0 = None;
+    // Right before publishing: a cancel still wins, and a file of the project that appeared
+    // at the output since the checks is still never replaced.
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    if job.overwrite && protected_at(&job.output, &protected_files(job, ctx), &ctx.files).is_some()
+    {
+        return Err(ExportError::WouldOverwriteSource(job.output.clone()));
+    }
+    publish(&temp, &job.output, job.overwrite, &ctx.files)?;
+    guard.path = None;
     sync_parent(&job.output);
     let mut warnings = info.warnings;
-    // Linked: the temporary name is a second name of the published file.
-    if linked && let Err(e) = remove_temp(&temp) {
+    // A rename done by linking may leave the temporary name as a second name of the file.
+    if temp.exists()
+        && let Err(e) = remove_temp(&temp)
+    {
         warnings.push(format!(
             "the temporary name {} of the exported file could not be removed: {e}",
             temp.display()
@@ -1012,6 +1061,20 @@ fn render_all(
                     path: src.path.clone(),
                     message: format!("no frame at {at}"),
                 })?;
+        // A picture held over time it doesn't cover would export as a frozen film that
+        // validation can't tell from a real one: stop, and say which clip and when.
+        if let Some(why) = cursor.gap_at(at) {
+            let timeline = rate.time_of_frame(first + i);
+            return Err(ExportError::Decode {
+                path: src.path.clone(),
+                message: format!(
+                    "the clip at {:.3} s on the timeline has no picture for its source time \
+                     {:.3} s: {why}",
+                    timeline.as_secs_f64(),
+                    at.as_secs_f64()
+                ),
+            });
+        }
         sources.note(&src.path);
         times.decode += t.elapsed();
 
@@ -1095,6 +1158,23 @@ impl ExportHandle {
 mod tests {
     use super::*;
 
+    /// The standard library's file operations, with a held temporary file on Windows the way
+    /// the platform adapter holds it: no delete sharing.
+    const FILES: ExportFiles = ExportFiles {
+        #[cfg(windows)]
+        create_held: |path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ_WRITE)
+                .open(path)
+        },
+        ..ExportFiles::PORTABLE
+    };
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "framecut-run-{name}-{}-{:?}",
@@ -1150,18 +1230,38 @@ mod tests {
         std::fs::write(&taken, b"keep me").unwrap();
         let old = dir.join("film.framecut-partial.mp4");
         std::fs::write(&old, b"keep me too").unwrap();
-        let temp = reserve_temp_with(&out, ["a".to_string(), "b".to_string()]).unwrap();
+        let (temp, held) =
+            reserve_temp_with(&out, ["a".to_string(), "b".to_string()], &FILES).unwrap();
         assert_eq!(temp, temp_candidate(&out, "b"));
         assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
         assert_eq!(std::fs::read(&old).unwrap(), b"keep me too");
         // Every name taken: an error, still nothing touched.
-        assert!(reserve_temp_with(&out, ["a".to_string(), "b".to_string()]).is_err());
+        assert!(reserve_temp_with(&out, ["a".to_string(), "b".to_string()], &FILES).is_err());
         assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+        // Held: the writer reaches it by name, nobody can put another file in its place.
+        std::fs::write(&temp, b"frames").unwrap();
+        if cfg!(windows) {
+            assert!(std::fs::remove_file(&temp).is_err());
+            assert!(std::fs::rename(&taken, &temp).is_err());
+            assert_eq!(std::fs::read(&temp).unwrap(), b"frames");
+        }
+        drop(held);
         // The real names differ per call.
-        let (x, y) = (reserve_temp(&out).unwrap(), reserve_temp(&out).unwrap());
+        let (x, y) = (
+            reserve_temp(&out, &FILES).unwrap().0,
+            reserve_temp(&out, &FILES).unwrap().0,
+        );
         assert_ne!(x, y);
         assert!(is_partial_of(&x, &out) && is_partial_of(&y, &out));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A finished temporary file for `out` with `bytes`, no longer held.
+    fn finished(out: &Path, bytes: &[u8]) -> PathBuf {
+        let (temp, held) = reserve_temp(out, &FILES).unwrap();
+        std::fs::write(&temp, bytes).unwrap();
+        drop(held);
+        temp
     }
 
     #[test]
@@ -1169,26 +1269,62 @@ mod tests {
         let dir = scratch("publish");
         let out = dir.join("film.mp4");
         std::fs::write(&out, b"old").unwrap();
-        let temp = reserve_temp(&out).unwrap();
-        std::fs::write(&temp, b"new").unwrap();
-        let err = publish(&temp, &out, false).unwrap_err();
+        let temp = finished(&out, b"new");
+        let err = publish(&temp, &out, false, &FILES).unwrap_err();
         assert!(matches!(err, ExportError::OutputExists(_)), "{err}");
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(std::fs::read(&temp).unwrap(), b"new");
 
-        assert!(!publish(&temp, &out, true).unwrap(), "moved");
+        publish(&temp, &out, true, &FILES).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!temp.exists());
 
-        // A free name: linked, and the caller removes the temporary name.
+        // A free name: moved, no second name left behind.
         let free = dir.join("free.mp4");
-        let temp = reserve_temp(&free).unwrap();
-        std::fs::write(&temp, b"fresh").unwrap();
-        if publish(&temp, &free, false).unwrap() {
-            std::fs::remove_file(&temp).unwrap();
-        }
+        let temp = finished(&free, b"fresh");
+        publish(&temp, &free, false, &FILES).unwrap();
         assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
         assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn racing_publishers_never_replace_each_other() {
+        let dir = scratch("race");
+        let out = dir.join("film.mp4");
+        for round in 0..20 {
+            let temps: Vec<PathBuf> = (0..4)
+                .map(|i| finished(&out, format!("{round}-{i}").as_bytes()))
+                .collect();
+            let wins: Vec<bool> = std::thread::scope(|s| {
+                let racers: Vec<_> = temps
+                    .iter()
+                    .map(|t| s.spawn(|| publish(t, &out, false, &FILES)))
+                    .collect();
+                racers
+                    .into_iter()
+                    .map(|r| match r.join().unwrap() {
+                        Ok(()) => true,
+                        Err(ExportError::OutputExists(_)) => false,
+                        Err(e) => panic!("{e}"),
+                    })
+                    .collect()
+            });
+            // Exactly one name went to the output; every loser still has its own file.
+            assert_eq!(wins.iter().filter(|w| **w).count(), 1, "round {round}");
+            let content = std::fs::read(&out).unwrap();
+            for (i, (t, won)) in temps.iter().zip(&wins).enumerate() {
+                let mine = format!("{round}-{i}").into_bytes();
+                if *won {
+                    assert_eq!(content, mine);
+                    assert!(!t.exists());
+                } else {
+                    assert_eq!(std::fs::read(t).unwrap(), mine);
+                    std::fs::remove_file(t).unwrap();
+                }
+            }
+            std::fs::remove_file(&out).unwrap();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1254,33 +1390,27 @@ mod tests {
         // Replacing an output a program has open.
         let out = dir.join("film.mp4");
         std::fs::write(&out, b"old").unwrap();
-        let temp = reserve_temp(&out).unwrap();
-        std::fs::write(&temp, b"new").unwrap();
+        let temp = finished(&out, b"new");
         let held = hold(&out, Duration::from_millis(400));
         // What the plain rename did before: it fails while the file is held.
         assert!(std::fs::rename(&temp, &out).is_err());
-        assert!(!publish(&temp, &out, true).unwrap());
+        publish(&temp, &out, true, &FILES).unwrap();
         held.join().unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!temp.exists());
 
-        // The temporary name of a linked file, held by a scanner after publishing.
-        let free = dir.join("free.mp4");
-        let temp = reserve_temp(&free).unwrap();
-        std::fs::write(&temp, b"fresh").unwrap();
-        assert!(publish(&temp, &free, false).unwrap(), "linked");
+        // A temporary file held while it is deleted.
+        let temp = finished(&dir.join("free.mp4"), b"stale");
         let held = hold(&temp, Duration::from_millis(400));
         assert!(std::fs::remove_file(&temp).is_err());
         remove_temp(&temp).unwrap();
         held.join().unwrap();
         assert!(!temp.exists());
-        assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
 
         // Held longer than the wait: an error, and both files as they were.
         let out = dir.join("held.mp4");
         std::fs::write(&out, b"old").unwrap();
-        let temp = reserve_temp(&out).unwrap();
-        std::fs::write(&temp, b"new").unwrap();
+        let temp = finished(&out, b"new");
         let held = hold(&out, Duration::from_millis(800));
         let r = retry_within(Duration::from_millis(100), || std::fs::rename(&temp, &out));
         assert!(r.is_err());
@@ -1291,15 +1421,52 @@ mod tests {
     }
 
     #[test]
-    fn same_file_sees_through_spelling() {
-        let dir = std::env::temp_dir().join(format!("framecut-same-file-{}", std::process::id()));
+    fn protected_files_are_found_by_identity_not_spelling() {
+        let dir = scratch("identity");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let file = dir.join("a.mov");
         std::fs::write(&file, b"x").unwrap();
-        assert!(same_file(&file, &dir.join("sub").join("..").join("a.mov")));
-        assert!(!same_file(&file, &dir.join("b.mov")));
-        // A file that doesn't exist yet matches only by name.
-        assert!(same_file(&dir.join("new.mp4"), &dir.join("new.mp4")));
+        let other = dir.join("b.mov");
+        std::fs::write(&other, b"y").unwrap();
+        let alias = dir.join("alias.mov");
+        std::fs::write(&alias, b"x").unwrap();
+        let protected = [file.clone()];
+
+        // The platform decides what is the same file (fc-platform compares volume and file
+        // numbers); here `alias.mov` stands for another name of `a.mov`.
+        let identity = ExportFiles {
+            same_file: |a, b| {
+                let key = |p: &Path| {
+                    let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
+                    if name == "alias.mov" {
+                        "a.mov".to_string()
+                    } else {
+                        name
+                    }
+                };
+                Ok(key(a) == key(b))
+            },
+            ..FILES
+        };
+        let found = |p: &Path| protected_at(p, &protected, &identity).is_some();
+        assert!(found(&file));
+        assert!(found(&alias), "another name of a protected file");
+        assert!(!found(&other));
+
+        // A file system that can't identify files: links resolved and compared.
+        let unknown = ExportFiles {
+            same_file: |_, _| Err(io::ErrorKind::Unsupported.into()),
+            ..FILES
+        };
+        let found = |p: &Path| protected_at(p, &protected, &unknown).is_some();
+        assert!(found(&dir.join("sub").join("..").join("a.mov")));
+        assert!(!found(&other));
+
+        // An output that doesn't exist only matches a missing protected file, by name.
+        assert!(protected_at(&dir.join("new.mp4"), &protected, &identity).is_none());
+        let missing = dir.join("offline.mov");
+        let spelled = dir.join("OFFLINE.MOV");
+        assert!(protected_at(&spelled, std::slice::from_ref(&missing), &identity).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

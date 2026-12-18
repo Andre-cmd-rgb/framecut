@@ -31,7 +31,7 @@ pub mod d3d11;
 
 pub use error::ExportError;
 pub use job::{
-    CancelToken, ExportContext, ExportJob, ExportThreads, ExportWork, export_threads,
+    CancelToken, ExportContext, ExportFiles, ExportJob, ExportThreads, ExportWork, export_threads,
     suggests_queueing,
 };
 pub use preset::{Preset, PresetStatus, REC709_LIMITED, available_presets};

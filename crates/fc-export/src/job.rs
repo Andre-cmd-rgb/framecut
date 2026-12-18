@@ -1,7 +1,9 @@
 //! What to export and with which machine budget.
 
+use std::fs::File;
+use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,8 +25,14 @@ pub struct ExportJob {
     pub range: Range<Time>,
     pub preset: Preset,
     pub output: PathBuf,
-    /// Replace an existing file at `output` (only after the new one validated).
+    /// Replace an existing file at `output` (only after the new one validated, and never a
+    /// file of the project).
     pub overwrite: bool,
+    /// Every file of the project, which the export must never replace: all media (used in
+    /// this sequence or not) and their proxies, LUTs, the project file and its backups. The
+    /// files the sequence uses are protected too without being listed. Compared by identity,
+    /// so any spelling of one of them (another case, a short name, a link) is refused.
+    pub protected: Vec<PathBuf>,
 }
 
 impl ExportJob {
@@ -40,6 +48,7 @@ impl ExportJob {
             preset,
             output: output.into(),
             overwrite: false,
+            protected: Vec::new(),
         }
     }
 
@@ -65,12 +74,54 @@ impl ExportJob {
     }
 }
 
+/// What an export needs from the file system beyond the standard library, from the platform
+/// adapter (wired at startup: `fc_platform`'s `create_held`, `rename_no_replace` and
+/// `FileId`).
+#[derive(Debug, Clone, Copy)]
+pub struct ExportFiles {
+    /// Creates a file that must not exist yet (`AlreadyExists` otherwise) and returns it
+    /// open. While it is open nobody may rename, replace or delete it, though it can still be
+    /// opened by name to read and write: the writer reopens it by name and must reach it.
+    pub create_held: fn(&Path) -> io::Result<File>,
+    /// Moves a file to a name that must be free, atomically: `AlreadyExists` if it is
+    /// taken, even at the last moment, and nothing replaced.
+    pub rename_no_replace: fn(&Path, &Path) -> io::Result<()>,
+    /// Whether two existing paths name one file, by identity rather than spelling (case,
+    /// short names, links). An error when the file system can't tell.
+    pub same_file: fn(&Path, &Path) -> io::Result<bool>,
+}
+
+impl ExportFiles {
+    /// The standard library alone, for tests and tools: the file isn't held, renaming
+    /// without replacing needs hard links (publishing fails where there are none), and
+    /// files are compared by the path links resolve to. The app passes the platform's.
+    pub const PORTABLE: ExportFiles = ExportFiles {
+        create_held: |path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        },
+        // The new name is the file's once linked; the old one is removed when it can be
+        // (an export removes a leftover itself).
+        rename_no_replace: |from, to| {
+            std::fs::hard_link(from, to)?;
+            let _ = std::fs::remove_file(from);
+            Ok(())
+        },
+        same_file: |a, b| Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?),
+    };
+}
+
 /// The engine pieces and budgets an export runs with.
 #[derive(Debug, Clone)]
 pub struct ExportContext {
     pub providers: ProviderRegistry,
     /// Resolves each clip's original file and color setup.
     pub resolver: Arc<dyn SourceResolver>,
+    /// File operations for the temporary file and publishing.
+    pub files: ExportFiles,
     pub profile: PowerProfile,
     /// Encoders the user turned off, by name. Presets that need them fail clearly.
     pub excluded_encoders: Vec<String>,
