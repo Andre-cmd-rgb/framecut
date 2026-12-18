@@ -21,7 +21,7 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 
-use crate::file::{LoadLimits, PROJECT_EXTENSION, starts_like_project};
+use crate::file::{LoadLimits, PROJECT_EXTENSION, starts_like_project, without_bom};
 use crate::identity::{random_u64, stable_hash};
 use crate::model::{FormatVersion, Project};
 use crate::{FileError, NotProject};
@@ -182,7 +182,9 @@ pub struct Saved {
     /// What the file holds now: expect it at the next save of this file
     /// ([`Expect::Unchanged`]).
     pub on_disk: DiskVersion,
-    /// Where the replaced version was kept, if a project was replaced with backups on.
+    /// Where the replaced version was kept, if a project was replaced with backups on. `None`
+    /// also when the replaced version was damaged and a backup already existed: that backup
+    /// is kept instead, as it may be the last good copy.
     pub backup: Option<PathBuf>,
 }
 
@@ -206,7 +208,8 @@ impl Project {
     /// 3. Writes the project to a new temporary file beside `path`, created exclusively, and
     ///    flushes it to disk.
     /// 4. With `options.backup`, writes the version it replaces to [`Project::backup_path`]
-    ///    the same way (refusing to replace a backup that is not a project).
+    ///    the same way (refusing to replace a backup that is not a project, and never
+    ///    replacing a backup with a damaged version).
     /// 5. Checks the target is still what it read, then renames the new file into place:
     ///    atomically, never replacing anything if the target was absent.
     ///
@@ -317,9 +320,12 @@ fn write_project(path: &Path, bytes: &[u8], options: &SaveOptions<'_>) -> Result
     let mut temps = Temps::default();
     let tmp = temps.write(path, bytes)?;
     let backup = match &current {
-        Current::Project { bytes: old, .. } if options.backup => {
-            keep_backup(&backup_path, old, fs_, &mut temps)?;
-            Some(backup_path)
+        Current::Project {
+            bytes: old,
+            complete,
+            ..
+        } if options.backup => {
+            keep_backup(&backup_path, old, *complete, fs_, &mut temps)?.then_some(backup_path)
         }
         _ => None,
     };
@@ -353,14 +359,20 @@ fn appeared(path: &Path, e: io::Error, expect: Expect) -> FileError {
 }
 
 /// Copies `old`, the version being replaced, to `backup` through a temporary file, so the
-/// backup is always a whole version. Replaces only a backup that is a project.
+/// backup is always a whole version. Replaces only a backup that is a project, and only with
+/// a `complete` version: a damaged one (cut off, say) never replaces a backup, which may be
+/// the last good copy of the project. Returns whether `old` was kept.
 fn keep_backup(
     backup: &Path,
     old: &[u8],
+    complete: bool,
     fs_: &dyn SaveFs,
     temps: &mut Temps,
-) -> Result<(), FileError> {
+) -> Result<bool, FileError> {
     let existing = Current::read(backup)?;
+    if !complete && matches!(existing, Current::Project { .. }) {
+        return Ok(false);
+    }
     let tmp = temps.write(backup, old)?;
     if let Current::Absent = existing {
         fs_.rename_no_replace(&tmp, backup)
@@ -370,14 +382,19 @@ fn keep_backup(
         fs::rename(&tmp, backup).map_err(io("replace", backup))?;
     }
     temps.published(&tmp);
-    Ok(())
+    Ok(true)
 }
 
 /// What a save found at a path it may replace.
 enum Current {
     Absent,
     Empty(Stamp),
-    Project { bytes: Vec<u8>, stamp: Stamp },
+    /// A project; `complete` unless damaged (it doesn't parse).
+    Project {
+        bytes: Vec<u8>,
+        complete: bool,
+        stamp: Stamp,
+    },
 }
 
 /// A file's size and modification time, to notice it changing between reading and replacing.
@@ -431,7 +448,11 @@ impl Current {
         let current = match project_kind(&bytes) {
             Err(NotProject::Empty) => Current::Empty(stamp),
             Err(reason) => return Err(would_replace(reason)),
-            Ok(()) => Current::Project { bytes, stamp },
+            Ok(complete) => Current::Project {
+                bytes,
+                complete,
+                stamp,
+            },
         };
         // Someone marked it read-only: never replace it (Windows refuses anyway; Unix would
         // replace it, as only the folder's permissions count there).
@@ -484,29 +505,33 @@ impl Current {
     }
 }
 
-/// Whether `bytes` are a Framecut project: JSON text with a `format_version`. A project file
-/// damaged after its start (cut off, say) still counts, so a good version can replace it: it
-/// must name `format_version` near its start, as Framecut writes it.
-fn project_kind(bytes: &[u8]) -> Result<(), NotProject> {
+/// Whether `bytes` are a Framecut project: JSON text with a `format_version`, and whether it
+/// is complete (parses). A project file damaged after its start (cut off, a byte changed,
+/// even one that is no longer UTF-8) still counts, so a good version can replace it: it must
+/// name `format_version` near its start, as Framecut writes it. Whole JSON whose
+/// `format_version` is not a version is another program's file.
+fn project_kind(bytes: &[u8]) -> Result<bool, NotProject> {
     #[derive(Deserialize)]
     struct Header {
         format_version: Option<FormatVersion>,
     }
     starts_like_project(bytes, true)?;
-    let text = std::str::from_utf8(bytes).map_err(|_| NotProject::Binary)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    match serde_json::from_str::<Header>(text) {
+    let body = without_bom(bytes);
+    match serde_json::from_slice::<Header>(body) {
         Ok(Header {
             format_version: Some(_),
-        }) => Ok(()),
+        }) => Ok(true),
         Ok(Header {
             format_version: None,
         }) => Err(NotProject::NoVersion),
+        Err(e) if e.is_data() => Err(NotProject::NoVersion),
         Err(_) => {
-            let head = &text.as_bytes()[..text.len().min(4096)];
+            let head = &body[..body.len().min(4096)];
             let key = b"\"format_version\"";
             if head.windows(key.len()).any(|w| w == key) {
-                Ok(())
+                Ok(false)
+            } else if std::str::from_utf8(body).is_err() {
+                Err(NotProject::Binary)
             } else {
                 Err(NotProject::Text)
             }
@@ -597,23 +622,42 @@ mod tests {
     fn project_kinds() {
         assert_eq!(
             project_kind(br#"{"format_version":{"major":1,"minor":3}}"#),
-            Ok(())
+            Ok(true)
+        );
+        assert_eq!(
+            project_kind(b"\xEF\xBB\xBF{\"format_version\":{\"major\":1,\"minor\":3}}"),
+            Ok(true),
+            "with a byte order mark"
         );
         assert_eq!(
             project_kind(b"{\n  \"format_version\": {\n    \"major\": 1,\n    \"minor\": 2\n  },\n  \"ids\": {\"ne"),
-            Ok(()),
+            Ok(false),
             "a project cut off"
         );
+        // Cut off inside a character, or with a byte damaged so it is no longer UTF-8.
+        let named = "{\"format_version\":{\"major\":1,\"minor\":3},\"name\":\"Caf\u{e9}\"}";
+        let cut = &named.as_bytes()[..named.len() - 3];
+        assert_eq!(project_kind(cut), Ok(false), "cut inside a character");
+        let mut damaged = named.as_bytes().to_vec();
+        damaged[named.len() - 2] = 0xFF;
+        assert_eq!(project_kind(&damaged), Ok(false), "a damaged byte");
         assert_eq!(
             project_kind(br#"{"format_version":{"major":9,"minor":0},"x":[]}"#),
-            Ok(()),
+            Ok(true),
             "a newer project is still a project"
         );
         assert_eq!(
             project_kind(br#"{"window":{"width":800}}"#),
             Err(NotProject::NoVersion)
         );
+        // Another program's JSON that happens to use the same key.
+        assert_eq!(
+            project_kind(br#"{"format_version": "2.1", "tracks": []}"#),
+            Err(NotProject::NoVersion)
+        );
         assert_eq!(project_kind(b"{ not json"), Err(NotProject::Text));
+        assert_eq!(project_kind(b"{\xFF\xFE\0\x01"), Err(NotProject::Binary));
+        assert_eq!(project_kind(b"\xFF\xFE{\0}\0"), Err(NotProject::Text));
         assert_eq!(project_kind(b"LUT_3D_SIZE 2\n"), Err(NotProject::Text));
         assert_eq!(project_kind(b"\0\0\0\x18ftypmp42"), Err(NotProject::Binary));
         assert_eq!(project_kind(b" \n"), Err(NotProject::Empty));

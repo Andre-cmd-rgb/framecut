@@ -91,7 +91,7 @@ fn saves_never_replace_what_is_not_a_project() {
     let dir = TempDir::new("foreign");
     let fx = sample();
     let movie = movie_bytes();
-    let cases: [(&str, &[u8], NotProject); 4] = [
+    let cases: [(&str, &[u8], NotProject); 6] = [
         ("movie.framecut", &movie, NotProject::Binary),
         ("lut.framecut", LUT.as_bytes(), NotProject::Text),
         (
@@ -99,7 +99,14 @@ fn saves_never_replace_what_is_not_a_project() {
             br#"{"theme":"dark"}"#,
             NotProject::NoVersion,
         ),
+        // Another program's JSON that uses the same key for something else.
+        (
+            "other.framecut",
+            br#"{"format_version": "2.1", "layers": []}"#,
+            NotProject::NoVersion,
+        ),
         ("broken.framecut", b"{ not json at all", NotProject::Text),
+        ("utf16.framecut", b"\xFF\xFE{\0}\0", NotProject::Text),
     ];
     for (name, bytes, reason) in cases {
         let path = dir.path(name);
@@ -137,7 +144,9 @@ fn saves_never_replace_what_is_not_a_project() {
             "folder.framecut",
             "lut.framecut",
             "movie.framecut",
-            "settings.framecut"
+            "other.framecut",
+            "settings.framecut",
+            "utf16.framecut"
         ]
     );
 }
@@ -166,6 +175,59 @@ fn empty_files_and_damaged_projects_may_be_replaced() {
         json[..json.len() / 2],
         "the damaged version is kept"
     );
+
+    // Damage that leaves bytes that are not UTF-8 (cut inside a character, a changed byte)
+    // doesn't make a project binary data that no save may replace.
+    let mut named = fx.p.clone();
+    named.set_id(ProjectId::new());
+    let named_json = named.to_json().unwrap().replace("\"Main\"", "\"Caf\u{e9}\"");
+    let at = named_json.find("Caf\u{e9}").unwrap() + 4;
+    for (name, bytes) in [
+        ("cut-in-char.framecut", named_json.as_bytes()[..at].to_vec()),
+        ("bad-byte.framecut", {
+            let mut b = named_json.as_bytes().to_vec();
+            b[at] = 0xFF;
+            b
+        }),
+    ] {
+        let path = dir.path(name);
+        fs::write(&path, &bytes).unwrap();
+        let saved = fx.p.save(&path);
+        assert!(saved.is_ok(), "{name}: {saved:?}");
+        assert_eq!(Project::load(&path).unwrap().sequences(), fx.p.sequences());
+    }
+}
+
+/// A damaged version never replaces an existing backup, which may be the last good copy:
+/// after the project file was cut off, saving anything over it (even another project the
+/// user chose to put there) keeps the good backup.
+#[test]
+fn a_damaged_version_never_replaces_a_good_backup() {
+    let dir = TempDir::new("damaged-over-backup");
+    let path = dir.path("film.framecut");
+    let mut fx = sample();
+    fx.p.save(&path).unwrap();
+    edited(&mut fx);
+    fx.p.save(&path).unwrap();
+    let backup = Project::backup_path(&path);
+    let good = fs::read(&backup).unwrap();
+    // The project file is cut off by something else (a sync conflict, a failing disk).
+    let current = fs::read(&path).unwrap();
+    let cut = &current[..current.len() / 2];
+    fs::write(&path, cut).unwrap();
+    let other = sample();
+    let saved = other.p.save_with(&path, SaveOptions::new(Expect::AnyProject));
+    let saved = saved.unwrap();
+    assert_eq!(saved.backup, None, "the damaged version was not kept");
+    assert_eq!(fs::read(&backup).unwrap(), good, "the good backup is kept");
+    assert!(Project::load(&backup).is_ok());
+    assert_eq!(Project::load(&path).unwrap().id(), other.p.id());
+    assert_eq!(dir.files(), ["film.framecut", "film.framecut.bak"]);
+    // A complete version replaces the backup as usual.
+    let replaced = fs::read(&path).unwrap();
+    let saved = fx.p.save_with(&path, SaveOptions::new(Expect::AnyProject));
+    assert_eq!(saved.unwrap().backup, Some(backup.clone()));
+    assert_eq!(fs::read(&backup).unwrap(), replaced);
 }
 
 #[test]
@@ -732,12 +794,18 @@ fn times_stay_within_conversion_range() {
             "{field}: {err}"
         );
     }
+    // A media duration is the catalog's: one beyond the limit (a damaged movie's, set through
+    // `media_mut`) is saved, and must not make the project impossible to open again.
     let mut v: Value = serde_json::from_str(&json).unwrap();
     v["media"][2]["duration"] = over.clone();
-    assert!(matches!(
-        Project::from_json(&v.to_string()),
-        Err(FileError::Invalid(EditError::TimeOutOfRange(_)))
-    ));
+    let loaded = Project::from_json(&v.to_string()).unwrap();
+    assert_eq!(loaded.media_ref(long).unwrap().duration, None, "read as unknown");
+    let mut fx = sample();
+    let shot = fx.shot;
+    fx.p.media_mut(shot).unwrap().duration = Some(Time::from_secs_int(1 << 40));
+    let loaded = Project::from_json(&fx.p.to_json().unwrap()).unwrap();
+    assert_eq!(loaded.media_ref(shot).unwrap().duration, None);
+    assert_eq!(loaded.sequences(), fx.p.sequences());
     // A huge speed is refused before its source range is computed.
     let mut v: Value = serde_json::from_str(&json).unwrap();
     first_clip(&mut v)["speed"] = json!([1_i64 << 40, 1]);

@@ -202,12 +202,15 @@ impl Project {
         }
         let mut max = 0;
         let mut seen_media = HashSet::new();
-        for m in &self.media {
+        for m in &mut self.media {
             if !seen_media.insert(m.id) {
                 return Err(EditError::DuplicateId(m.id.to_string()));
             }
-            if let Some(duration) = m.duration {
-                crate::validate::check_range(duration)?;
+            // A duration is the catalog's (set through `media_mut`, so no edit checks it): one
+            // beyond MAX_TIME, from a damaged movie say, is read as unknown rather than make
+            // the project impossible to open. The catalog measures it again.
+            if m.duration.is_some_and(|d| crate::validate::check_range(d).is_err()) {
+                m.duration = None;
             }
             max = max.max(m.id.0);
         }

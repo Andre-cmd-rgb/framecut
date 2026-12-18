@@ -278,11 +278,12 @@ fn hostile_numbers_are_refused_without_panicking() {
         matches!(err, FileError::Invalid(EditError::TimeOutOfRange(_))),
         "{err}"
     );
-    let err = refused(|j| j["media"][0]["duration"] = json!([-(1_i64 << 40), 1]));
-    assert!(
-        matches!(err, FileError::Invalid(EditError::TimeOutOfRange(_))),
-        "{err}"
-    );
+    // A media duration is the catalog's: one out of range reads as unknown, so a project the
+    // app saved with a damaged movie's duration still opens.
+    let mut json: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();
+    json["media"][0]["duration"] = json!([-(1_i64 << 40), 1]);
+    let loaded = Project::from_json(&json.to_string()).unwrap();
+    assert_eq!(loaded.media()[0].duration, None);
 
     // Frame times at this rate overflow after a few frames.
     let err = refused(|j| j["sequences"][0]["frame_rate"] = json!([1, 1_i64 << 40]));

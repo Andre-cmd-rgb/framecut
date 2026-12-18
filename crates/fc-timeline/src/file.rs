@@ -192,13 +192,18 @@ fn read_project_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
 
 /// The text after a UTF-8 byte order mark, if there is one. Framecut writes none, but an
 /// editor may add one.
-fn without_bom(bytes: &[u8]) -> &[u8] {
+pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
 /// Whether `head`, the start of a file (all of it if `complete`), can start a project: JSON
 /// text whose first value is an object. Otherwise says what the file seems to hold.
 pub(crate) fn starts_like_project(head: &[u8], complete: bool) -> Result<(), NotProject> {
+    // UTF-16 text (Notepad's "Unicode"), even a project saved that way: text Framecut can't
+    // read, not binary data.
+    if head.starts_with(b"\xFF\xFE") || head.starts_with(b"\xFE\xFF") {
+        return Err(NotProject::Text);
+    }
     let head = without_bom(head);
     match head.iter().find(|b| !b.is_ascii_whitespace()) {
         Some(b'{') => Ok(()),
@@ -364,6 +369,13 @@ mod tests {
         let lut = b"TITLE \"Film\"\nLUT_3D_SIZE 33\n0.0 0.0 0.0\n";
         assert_eq!(starts_like_project(lut, true), Err(NotProject::Text));
         assert_eq!(starts_like_project(b"[1, 2]", true), Err(NotProject::Text));
+        // UTF-16 text, little and big endian, is text, not binary data.
+        let utf16 = b"\xFF\xFE{\0\"\0f\0";
+        assert_eq!(starts_like_project(utf16, false), Err(NotProject::Text));
+        assert_eq!(
+            starts_like_project(b"\xFE\xFF\0{\0\"", false),
+            Err(NotProject::Text)
+        );
         // A multi-byte character cut off at the end of the head is still text.
         assert_eq!(
             starts_like_project(&"caf\u{e9}".as_bytes()[..4], false),

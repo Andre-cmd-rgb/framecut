@@ -18,7 +18,7 @@ const MAX_RATE_PART: i64 = i32::MAX as i64;
 /// The longest time, either way, a project holds: 2^26 seconds, about 776 days. Every clip
 /// start, end, length, source in and source out in a sequence that loads or that an edit
 /// leaves lies within `-MAX_TIME..=MAX_TIME` (edits that would go beyond are refused with
-/// [`EditError::TimeOutOfRange`]), and so does every known media duration.
+/// [`EditError::TimeOutOfRange`]). A media duration beyond it loads as unknown.
 ///
 /// That leaves room to convert without overflow: a frame index at any sequence rate (whose
 /// parts are at most 2^31) is at most 2^57, a sample index at [`MAX_SAMPLE_RATE`] below
