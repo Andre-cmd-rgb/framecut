@@ -291,9 +291,8 @@ pub fn reference_chroma(
     sum.map(|s| s / f64::from(CHROMA_WEIGHTS))
 }
 
-/// The legal codes of `format`: luma min and max, chroma min and max. Limited range keeps
-/// the nominal range (10 bits: 64–940 and 64–960); full range keeps every code.
-fn legal_codes(format: &YuvFormat) -> [f64; 4] {
+/// The rounded output bounds for in-gamut RGB: luma min and max, chroma min and max.
+fn output_bounds(format: &YuvFormat) -> [f64; 4] {
     let l = format.range.levels(format.depth);
     match format.range {
         fc_color::Range::Limited => [
@@ -304,7 +303,8 @@ fn legal_codes(format: &YuvFormat) -> [f64; 4] {
         ],
         fc_color::Range::Full => {
             let max = format.depth.max_code();
-            [0.0, max, 0.0, max]
+            // Round the exact lower endpoint before any f64 error at the half-code tie.
+            [0.0, max, (l.chroma_zero - l.chroma_span / 2.0).round(), max]
         }
     }
 }
@@ -317,7 +317,7 @@ fn legal_codes(format: &YuvFormat) -> [f64; 4] {
 /// If `rgba` is shorter than the picture.
 pub fn reference_420(rgba: &[u16], width: u32, height: u32, format: &YuvFormat) -> Yuv420 {
     assert!(rgba.len() >= width as usize * height as usize * 4);
-    let [y_min, y_max, c_min, c_max] = legal_codes(format);
+    let [y_min, y_max, c_min, c_max] = output_bounds(format);
     let (pixels, _) = rgba.as_chunks::<4>();
     let y = pixels
         .iter()

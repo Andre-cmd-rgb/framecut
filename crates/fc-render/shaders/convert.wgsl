@@ -31,7 +31,7 @@ struct ConvertParams {
     cr_hi: vec4<i32>,    // Cr, likewise
     cr_lo: vec4<u32>,
     shift: vec4<u32>,    // S - m for Y', Cb, Cr
-    limits: vec4<i32>,   // legal codes: luma min, max; chroma min, max
+    limits: vec4<i32>,   // reachable codes: luma min, max; chroma min, max
     store: vec4<f32>,    // target value per code
 };
 

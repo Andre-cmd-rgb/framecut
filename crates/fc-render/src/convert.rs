@@ -18,7 +18,8 @@
 //!   and halfway between luma rows `2j` and `2j + 1`. Pixels beyond the picture repeat its
 //!   edge, so odd sizes work: the chroma planes are `ceil(width / 2) × ceil(height / 2)`.
 //! - **Rounding:** to nearest, halves up, then clamped to the legal range (10-bit limited:
-//!   Y′ 64–940, Cb/Cr 64–960; full range: every code). No dither: the input is already
+//!   Y′ 64–940, Cb/Cr 64–960). At full range the lowest chroma from in-gamut RGB is
+//!   exactly ½, so the first reachable chroma code is 1. No dither: the input is already
 //!   quantized to 16 bits, and its rounding error (1/65535) is 1/64 of a 10-bit step, so
 //!   there is no banding for dither to hide. No gain correction either: the scale is exact
 //!   (see below), where swscale needed the CPU path's 65280/65535 pre-scale.
@@ -43,11 +44,11 @@
 //! Matching it bit for bit would mean copying those intermediates, so this matches the
 //! exact conversion instead.
 //!
-//! For odd sizes swscale scales `width` luma columns onto `ceil(width / 2)` chroma columns,
-//! so its chroma spacing is slightly less than two pixels and drifts by up to a pixel
-//! across the picture. Here chroma column `i` always sits on luma column `2i`: the 4:2:0
-//! sampling of a picture padded to even size, which is what a decoder assumes. On smooth
-//! pictures the two still agree within one code; on noise most odd-size chroma differs.
+//! For an odd dimension swscale scales `n` luma samples onto `ceil(n / 2)` chroma samples.
+//! Its spacing is slightly less than two pixels and drifts by up to a pixel across the
+//! picture. Here the spacing stays exactly two. To compare odd sizes against swscale,
+//! repeat the last column or row to an even size before converting. Without that padding
+//! the one-code comparison does not hold, especially at saturated edges.
 //!
 //! # Fixed-point arithmetic
 //!
@@ -105,7 +106,7 @@ pub struct ConvertParams {
     pub(crate) cr_lo: [u32; 4],
     /// `S − m` for Y′, Cb and Cr.
     pub(crate) shift: [u32; 4],
-    /// Legal codes: luma min, max; chroma min, max.
+    /// Reachable output codes: luma min, max; chroma min, max.
     pub(crate) limits: [i32; 4],
     /// Target value per code; the target's largest unorm value (not read by the shader).
     pub(crate) store: [f32; 4],
@@ -268,7 +269,10 @@ impl ConvertParams {
                     zero + half,
                 ]
             }
-            Range::Full => [0, max_code, 0, max_code],
+            // Pb/Pr >= -1/2, even after filtering. The minimum chroma code before
+            // rounding is 2^(bits - 1) - (2^bits - 1)/2 = 1/2. Keep that tie rounding
+            // up even if the fixed-point coefficients put yellow or cyan just below it.
+            Range::Full => [0, max_code, 1, max_code],
         };
         let bits = u32::from(format.depth.bits());
         let target_bits = if bits <= 8 { 8 } else { 16 };
@@ -544,6 +548,21 @@ mod tests {
             std::mem::offset_of!(ConvertParams, store),
         ];
         assert_eq!(offsets, std::array::from_fn(|i| i * 16));
+        let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let uniform = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| var.space == naga::AddressSpace::Uniform)
+            .unwrap()
+            .1;
+        let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
+            panic!("expected a uniform struct");
+        };
+        assert_eq!(*span as usize, std::mem::size_of::<ConvertParams>());
+        assert_eq!(members.len(), offsets.len());
+        for (member, offset) in members.iter().zip(offsets) {
+            assert_eq!(member.offset as usize, offset);
+        }
         let p = params(1920, 1080);
         assert_eq!(p.as_bytes().len(), 160);
         assert_eq!(&p.as_bytes()[..8], [128, 7, 0, 0, 56, 4, 0, 0]);
@@ -613,14 +632,39 @@ mod tests {
                 );
             }
 
-            let mut msl = String::new();
-            let msl_options = naga::back::msl::Options {
-                fake_missing_bindings: true,
+            // Missing bindings otherwise produce invalid Metal attributes, or skip
+            // individual entry points while the module translation still succeeds.
+            use naga::back::msl;
+            let mut bindings = msl::EntryPointResources::default();
+            for (_, var) in module.global_variables.iter() {
+                let Some(binding) = var.binding else { continue };
+                assert_eq!(binding.group, 0);
+                let slot = u8::try_from(binding.binding).unwrap();
+                let mut target = msl::BindTarget::default();
+                match module.types[var.ty].inner {
+                    naga::TypeInner::Image { .. } => target.texture = Some(slot),
+                    naga::TypeInner::Sampler { .. } => {
+                        target.sampler = Some(msl::BindSamplerTarget::Resource(slot))
+                    }
+                    _ => target.buffer = Some(slot),
+                }
+                bindings.resources.insert(binding, target);
+            }
+            let msl_options = msl::Options {
+                fake_missing_bindings: false,
+                per_entry_point_map: names
+                    .iter()
+                    .map(|&ep| (ep.to_owned(), bindings.clone()))
+                    .collect(),
                 ..Default::default()
             };
-            naga::back::msl::Writer::new(&mut msl)
-                .write(&module, &info, &msl_options, &Default::default())
-                .unwrap_or_else(|e| panic!("{name} MSL: {e:?}"));
+            let (_, reflection) =
+                msl::write_string(&module, &info, &msl_options, &Default::default())
+                    .unwrap_or_else(|e| panic!("{name} MSL: {e:?}"));
+            assert_eq!(reflection.entry_point_names.len(), names.len());
+            for (ep, result) in names.iter().zip(reflection.entry_point_names) {
+                result.unwrap_or_else(|e| panic!("{name} MSL {ep}: {e:?}"));
+            }
             naga::back::spv::write_vec(&module, &info, &Default::default(), None)
                 .unwrap_or_else(|e| panic!("{name} SPIR-V: {e:?}"));
         }
@@ -1018,6 +1062,25 @@ mod tests {
     }
 
     #[test]
+    fn odd_chroma_matches_explicit_padding_to_even_size() {
+        for (w, h) in [(1u32, 1u32), (17, 10), (16, 11), (17, 11)] {
+            let rgba = noise(w, h, 37);
+            let (pw, ph) = (w.next_multiple_of(2), h.next_multiple_of(2));
+            let mut padded = Vec::new();
+            for y in 0..ph {
+                for x in 0..pw {
+                    let k = 4 * (y.min(h - 1) * w + x.min(w - 1)) as usize;
+                    padded.extend_from_slice(&rgba[k..k + 4]);
+                }
+            }
+            let odd = convert_420(&params(w, h), &rgba);
+            let even = convert_420(&params(pw, ph), &padded);
+            assert_eq!(odd.chroma_size(), even.chroma_size());
+            assert_eq!(odd.cbcr, even.cbcr, "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn letterbox_and_pillarbox_bars_stay_black() {
         // The renderer clears around the fitted picture to black. Bars convert to exactly
         // 64 and 512, except the one chroma row or column whose taps reach the picture.
@@ -1091,6 +1154,23 @@ mod tests {
         // 64 + 876 * 0.2627 = 294.1; Cr is the top of the range for every matrix.
         assert_eq!(convert_luma(&p, &red, 0, 0), 294);
         assert_eq!(convert_chroma(&p, &red, 0, 0)[1], 960);
+    }
+
+    #[test]
+    fn full_range_chroma_rounds_the_lower_endpoint_up() {
+        for format in all_formats().into_iter().filter(|f| f.range == Range::Full) {
+            let p = ConvertParams::new(3, 5, format).unwrap();
+            for (rgb, channel) in [([1.0, 1.0, 0.0], 0), ([0.0, 1.0, 1.0], 1)] {
+                let rgba = picture(3, 5, |_, _| rgb);
+                let exact = reference_chroma(&rgba, 3, 5, &format, 1, 2)[channel];
+                assert!((exact - 0.5).abs() < 1e-9);
+                for pic in [convert_420(&p, &rgba), reference_420(&rgba, 3, 5, &format)] {
+                    for pair in pic.cbcr.as_chunks::<2>().0 {
+                        assert_eq!(pair[channel], 1, "{format:?} {rgb:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
