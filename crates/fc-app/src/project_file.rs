@@ -7,10 +7,20 @@
 //! minutes after the first unsaved change and only then: no timer exists while the project is
 //! clean or already autosaved. It writes a recovery copy in the app's data folder and never
 //! overwrites the user's file behind their back.
+//!
+//! Each recovery copy has a sidecar, `{copy}.json`, naming the file it belongs to, so the next
+//! launch can offer it back ([`list_recoveries`]). A save deletes the copy, and so does
+//! choosing "Don't Save": a copy that exists at startup means Framecut ended without the user
+//! deciding.
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fc_timeline::Project;
+use serde::{Deserialize, Serialize};
 
 /// Project files end in `.framecut`.
 pub const EXTENSION: &str = "framecut";
@@ -56,6 +66,19 @@ impl ProjectFile {
             path: Some(path),
             ..ProjectFile::new("")
         }
+    }
+
+    /// A project restored from its recovery copy: it belongs to `original` (or was never
+    /// saved, then it is called `name`) and has unsaved changes, which the copy already holds.
+    /// The user's file is untouched until they save.
+    pub fn restored(original: Option<PathBuf>, name: &str) -> ProjectFile {
+        let mut file = match original {
+            Some(path) => ProjectFile::opened(path),
+            None => ProjectFile::new(name),
+        };
+        file.changed();
+        file.autosaved(file.generation());
+        file
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -151,6 +174,231 @@ pub fn with_extension(path: PathBuf) -> PathBuf {
         path
     } else {
         path.with_extension(EXTENSION)
+    }
+}
+
+/// What a recovery copy's sidecar says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Sidecar {
+    /// The project file the copy belongs to; `None` if it was never saved.
+    original: Option<PathBuf>,
+    name: String,
+    autosaved_unix: u64,
+}
+
+/// Suffix of copies the user discarded, deleted at the next launch.
+pub const DISCARDED: &str = "discarded";
+
+/// `{copy}.json`: `Trip-1a2b3c4d.framecut.json`.
+pub fn sidecar_path(copy: &Path) -> PathBuf {
+    with_suffix(copy, "json")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn unix_seconds(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Writes `bytes` to `path` through a temporary file and a rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = with_suffix(path, "tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Autosave: writes `project` to the recovery copy `copy` (atomically, creating the folder),
+/// then its sidecar naming `original` (`None` for a never-saved project called `name`).
+pub fn write_recovery(
+    project: &Project,
+    copy: &Path,
+    original: Option<&Path>,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(dir) = copy.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    project.save(copy).map_err(|e| e.to_string())?;
+    // Saving keeps the previous copy as a backup; a recovery copy doesn't need one.
+    let _ = fs::remove_file(Project::backup_path(copy));
+    let sidecar = Sidecar {
+        original: original.map(Path::to_path_buf),
+        name: name.to_string(),
+        autosaved_unix: unix_seconds(SystemTime::now()),
+    };
+    let json = serde_json::to_vec_pretty(&sidecar).map_err(|e| e.to_string())?;
+    write_atomic(&sidecar_path(copy), &json).map_err(|e| e.to_string())
+}
+
+/// Deletes a recovery copy and its sidecar (after a save, or "Don't Save").
+pub fn remove_recovery(copy: &Path) {
+    let _ = fs::remove_file(copy);
+    let _ = fs::remove_file(sidecar_path(copy));
+}
+
+/// Discard: renames the copy and its sidecar with a `.discarded` suffix, so
+/// [`undo_discard`] can bring them back until the next launch deletes them.
+pub fn discard_recovery(copy: &Path) -> std::io::Result<()> {
+    fs::rename(copy, with_suffix(copy, DISCARDED))?;
+    let sidecar = sidecar_path(copy);
+    if sidecar.exists() {
+        fs::rename(&sidecar, with_suffix(&sidecar, DISCARDED))?;
+    }
+    Ok(())
+}
+
+/// Where an offered copy moves when autosave needs its name:
+/// `Trip-1a2b3c4d.recovered-1797516720.framecut`, next to it.
+pub fn aside_path(copy: &Path, now: SystemTime) -> PathBuf {
+    let stem = copy.file_stem().unwrap_or_default().to_string_lossy();
+    copy.with_file_name(format!("{stem}.recovered-{}.{EXTENSION}", unix_seconds(now)))
+}
+
+/// Moves a recovery copy and its sidecar, discarded or not, from `from` to `to`.
+pub fn move_recovery(from: &Path, to: &Path) -> std::io::Result<()> {
+    for (a, b) in [
+        (from.to_path_buf(), to.to_path_buf()),
+        (sidecar_path(from), sidecar_path(to)),
+    ] {
+        for (a, b) in [
+            (a.clone(), b.clone()),
+            (with_suffix(&a, DISCARDED), with_suffix(&b, DISCARDED)),
+        ] {
+            if a.exists() {
+                fs::rename(&a, &b)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn undo_discard(copy: &Path) -> std::io::Result<()> {
+    fs::rename(with_suffix(copy, DISCARDED), copy)?;
+    let sidecar = sidecar_path(copy);
+    let gone = with_suffix(&sidecar, DISCARDED);
+    if gone.exists() {
+        fs::rename(&gone, &sidecar)?;
+    }
+    Ok(())
+}
+
+/// A recovery copy worth offering back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    pub copy: PathBuf,
+    /// The file it belongs to; `None` for a project that was never saved.
+    pub original: Option<PathBuf>,
+    pub name: String,
+    pub autosaved: SystemTime,
+    /// When the original was last saved, if it exists.
+    pub saved: Option<SystemTime>,
+    /// Why the copy can't be opened, if it can't.
+    pub problem: Option<String>,
+}
+
+/// `Trip-1a2b3c4d` (a copy of a saved project, named by its path's hash) is `Trip`.
+fn name_without_hash(stem: &str) -> String {
+    match stem.rsplit_once('-') {
+        Some((name, hash))
+            if hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !name.is_empty() =>
+        {
+            name.to_string()
+        }
+        _ => stem.to_string(),
+    }
+}
+
+/// The recovery copies in `dir`, newest first. Tidies the folder as it reads: copies older
+/// than their saved file are stale and deleted, as are discarded copies and sidecars without
+/// a copy. Reads every copy to check it opens, so call it off the UI thread.
+pub fn list_recoveries(dir: &Path) -> Vec<Recovery> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if file_name.ends_with(&format!(".{DISCARDED}")) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if file_name.ends_with(&format!(".{EXTENSION}.json")) {
+            let copy = path.with_extension("");
+            if !copy.exists() {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != EXTENSION) || !path.is_file() {
+            continue;
+        }
+        out.extend(recovery_for(&path, true));
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r.autosaved));
+    out
+}
+
+/// The recovery copy at `copy`, if there is one worth offering. A stale copy (its original
+/// was saved after it) is deleted. With `check`, the copy is read to see that it opens.
+pub fn recovery_for(copy: &Path, check: bool) -> Option<Recovery> {
+    let modified = fs::metadata(copy).and_then(|m| m.modified()).ok()?;
+    let sidecar: Option<Sidecar> = fs::read(sidecar_path(copy))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let original = sidecar.as_ref().and_then(|s| s.original.clone());
+    let saved = original
+        .as_deref()
+        .and_then(|o| fs::metadata(o).and_then(|m| m.modified()).ok());
+    if saved.is_some_and(|s| s >= modified) {
+        remove_recovery(copy);
+        return None;
+    }
+    let name = sidecar.map_or_else(|| name_without_hash(&name_of(copy)), |s| s.name);
+    let problem = check
+        .then(|| Project::load(copy).err().map(|e| e.to_string()))
+        .flatten();
+    Some(Recovery {
+        copy: copy.to_path_buf(),
+        original,
+        name,
+        autosaved: modified,
+        saved,
+        problem,
+    })
+}
+
+/// When a copy was autosaved, as the recovery bar says it: `today 14:32`, `yesterday 22:10`,
+/// else `12 Dec 09:05`, in the time zone `tz`.
+pub fn autosaved_label(autosaved: SystemTime, now: SystemTime, tz: &jiff::tz::TimeZone) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let zoned = |t: SystemTime| {
+        jiff::Timestamp::try_from(t)
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+            .to_zoned(tz.clone())
+    };
+    let (at, today) = (zoned(autosaved), zoned(now).date());
+    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
+    if at.date() == today {
+        format!("today {clock}")
+    } else if today.yesterday().is_ok_and(|y| y == at.date()) {
+        format!("yesterday {clock}")
+    } else {
+        let month = MONTHS[(at.month() as usize).clamp(1, 12) - 1];
+        format!("{} {month} {clock}", at.day())
     }
 }
 
@@ -272,5 +520,162 @@ mod tests {
         // Saving again keeps the previous version as a backup.
         project.save(&path).unwrap();
         assert!(Project::backup_path(&path).exists());
+    }
+
+    fn set_modified(path: &Path, t: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    /// The listing offers fresh copies (saved and never saved) and unreadable ones with the
+    /// reason, and quietly deletes stale, discarded and orphaned files.
+    #[test]
+    fn recoveries_are_listed_and_the_folder_tidied() {
+        let dir = TempDir::new("recoveries");
+        let autosave = dir.path().join("Autosave");
+        let films = dir.path().join("Films");
+        fs::create_dir_all(&films).unwrap();
+        let project = crate::demo::demo().project;
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+
+        // Trip: saved two hours ago, autosaved an hour ago. Fresh.
+        let trip = films.join("Trip.framecut");
+        project.save(&trip).unwrap();
+        set_modified(&trip, now - 2 * hour);
+        let trip_file = ProjectFile::opened(trip.clone());
+        let trip_copy = trip_file.autosave_path(&autosave);
+        write_recovery(&project, &trip_copy, Some(&trip), "Trip").unwrap();
+        set_modified(&trip_copy, now - hour);
+        assert!(sidecar_path(&trip_copy).exists());
+        assert!(!Project::backup_path(&trip_copy).exists());
+
+        // Wedding: saved after its copy was written. Stale.
+        let wedding = films.join("Wedding.framecut");
+        project.save(&wedding).unwrap();
+        let wedding_copy = ProjectFile::opened(wedding.clone()).autosave_path(&autosave);
+        write_recovery(&project, &wedding_copy, Some(&wedding), "Wedding").unwrap();
+        set_modified(&wedding_copy, now - 3 * hour);
+        set_modified(&wedding, now - hour);
+
+        // Never saved, autosaved half an hour ago.
+        let untitled = ProjectFile::new("Untitled").autosave_path(&autosave);
+        write_recovery(&project, &untitled, None, "Untitled").unwrap();
+        set_modified(&untitled, now - hour / 2);
+
+        // A copy that doesn't open, from an older build without a sidecar.
+        let broken = autosave.join("Broken-0badf00d.framecut");
+        fs::write(&broken, "{ not a project").unwrap();
+        set_modified(&broken, now - 4 * hour);
+
+        // Leftovers: a discarded copy and a sidecar whose copy is gone.
+        let gone = autosave.join("Old.framecut.discarded");
+        fs::write(&gone, "x").unwrap();
+        let orphan = autosave.join("Lost.framecut.json");
+        fs::write(&orphan, "{}").unwrap();
+
+        let list = list_recoveries(&autosave);
+        let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Untitled", "Trip", "Broken"], "newest first");
+        let trip_row = &list[1];
+        assert_eq!(trip_row.original.as_deref(), Some(trip.as_path()));
+        assert_eq!(trip_row.copy, trip_copy);
+        assert!(trip_row.saved.is_some());
+        assert!(trip_row.problem.is_none());
+        assert_eq!(list[0].original, None);
+        assert_eq!(list[0].saved, None);
+        assert!(list[2].problem.is_some(), "the broken copy says why");
+        assert_eq!(list[2].original, None);
+
+        assert!(!wedding_copy.exists() && !sidecar_path(&wedding_copy).exists());
+        assert!(wedding.exists(), "the user's file is never touched");
+        assert!(!gone.exists() && !orphan.exists());
+        assert!(list_recoveries(&dir.path().join("missing")).is_empty());
+    }
+
+    /// Restore opens the copy as the original file with unsaved changes; discard renames the
+    /// copy so undo can bring it back, and the next launch deletes it.
+    #[test]
+    fn restore_points_at_the_original_and_discard_can_be_undone() {
+        let original = PathBuf::from("D:/Films/Trip.framecut");
+        let f = ProjectFile::restored(Some(original.clone()), "Trip");
+        assert_eq!(f.path(), Some(original.as_path()));
+        assert!(f.is_dirty());
+        assert!(!f.needs_autosave(), "the copy already holds it");
+        assert_eq!(f.window_title(), "Trip* \u{2014} Framecut");
+        let dir = Path::new("C:/data");
+        assert_eq!(
+            f.autosave_path(dir),
+            ProjectFile::opened(original).autosave_path(dir),
+            "later autosaves update the same copy, and a save deletes it"
+        );
+        let never = ProjectFile::restored(None, "Untitled 2");
+        assert_eq!(never.path(), None);
+        assert_eq!(never.name(), "Untitled 2");
+        assert!(never.is_dirty());
+
+        let tmp = TempDir::new("discard");
+        let project = crate::demo::demo().project;
+        let copy = tmp.path().join("Trip-1a2b3c4d.framecut");
+        write_recovery(&project, &copy, None, "Trip").unwrap();
+        discard_recovery(&copy).unwrap();
+        assert!(!copy.exists() && !sidecar_path(&copy).exists());
+        assert!(list_recoveries(tmp.path()).is_empty() || !copy.exists());
+        // The listing above purged the discarded files; discard again and undo instead.
+        write_recovery(&project, &copy, None, "Trip").unwrap();
+        discard_recovery(&copy).unwrap();
+        undo_discard(&copy).unwrap();
+        assert!(copy.exists() && sidecar_path(&copy).exists());
+        let list = list_recoveries(tmp.path());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Trip");
+        remove_recovery(&copy);
+        assert!(list_recoveries(tmp.path()).is_empty());
+        assert_eq!(name_without_hash("Trip-1a2b3c4d"), "Trip");
+        assert_eq!(name_without_hash("Trip-2026"), "Trip-2026");
+    }
+
+    /// A copy the bar offers moves aside before autosave writes its name again, and is still
+    /// listed there, with its sidecar, as the same project.
+    #[test]
+    fn offered_copies_move_aside_for_autosave() {
+        let tmp = TempDir::new("aside");
+        let project = crate::demo::demo().project;
+        let copy = tmp.path().join("Untitled.framecut");
+        write_recovery(&project, &copy, None, "Untitled").unwrap();
+        let aside = aside_path(&copy, UNIX_EPOCH + Duration::from_secs(1_797_516_720));
+        assert_eq!(
+            aside.file_name().unwrap().to_string_lossy(),
+            "Untitled.recovered-1797516720.framecut"
+        );
+        move_recovery(&copy, &aside).unwrap();
+        assert!(!copy.exists() && !sidecar_path(&copy).exists());
+        assert!(aside.exists() && sidecar_path(&aside).exists());
+        // The new session's autosave takes the name; both are offered at the next launch.
+        write_recovery(&project, &copy, None, "Untitled").unwrap();
+        let list = list_recoveries(tmp.path());
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|r| r.name == "Untitled" && r.problem.is_none()));
+        // A discarded copy moves with its sidecar too.
+        discard_recovery(&aside).unwrap();
+        let again = aside_path(&aside, UNIX_EPOCH);
+        move_recovery(&aside, &again).unwrap();
+        undo_discard(&again).unwrap();
+        assert!(again.exists() && sidecar_path(&again).exists());
+    }
+
+    #[test]
+    fn autosave_times_read_like_a_clock() {
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(1));
+        // 17 Dec 2026, 15:00 in UTC+1.
+        let now = UNIX_EPOCH + Duration::from_secs(1_797_516_000);
+        let ago = |secs: u64| now - Duration::from_secs(secs);
+        assert_eq!(autosaved_label(ago(28 * 60), now, &tz), "today 14:32");
+        assert_eq!(autosaved_label(ago(16 * 3600 + 50 * 60), now, &tz), "yesterday 22:10");
+        assert_eq!(autosaved_label(ago(5 * 86400 + 6 * 3600), now, &tz), "12 Dec 09:00");
     }
 }

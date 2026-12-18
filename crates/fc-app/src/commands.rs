@@ -113,6 +113,9 @@ commands! {
     OpenProject, "Open project…", ["secondary-o"], WORKSPACE, Workspace::open_project;
     SaveProject, "Save project", ["secondary-s"], WORKSPACE, Workspace::save_project;
     SaveProjectAs, "Save project as…", ["secondary-shift-s"], WORKSPACE, Workspace::save_project_as;
+    RestoreRecovery, "Recovery: restore autosaved copy", [], WORKSPACE, Workspace::restore_recovery;
+    DiscardRecovery, "Recovery: discard autosaved copy", [], WORKSPACE, Workspace::discard_recovery;
+    ShowRecoveries, "Recovery: show autosaved copies", [], WORKSPACE, Workspace::show_recoveries;
     LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
     Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;
 }

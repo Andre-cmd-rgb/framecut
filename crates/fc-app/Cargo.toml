@@ -40,6 +40,8 @@ image = { version = "=0.25.10", default-features = false }
 dirs = "=6.0.0"
 # Already in GPUI's tree; text fields move the caret by grapheme (a letter and its marks).
 unicode-segmentation = "=1.14.0"
+# Already in GPUI's tree (same features); local time for "Autosaved today 14:32".
+jiff = "=0.2.46"
 
 # The Windows presentation adapter, chosen in `src/platform.rs`.
 [target.'cfg(windows)'.dependencies]

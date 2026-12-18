@@ -6,6 +6,7 @@ pub mod media_browser;
 pub mod menu;
 pub mod palette;
 pub mod panel;
+pub mod recovery_bar;
 pub mod shots;
 pub mod text_input;
 pub mod timeline;
@@ -483,7 +484,7 @@ impl Workspace {
             let size = window.viewport_size();
             self.layout = self.layout.clamped(
                 f32::from(size.width),
-                f32::from(size.height) - TOP_BAR - STATUS_BAR,
+                f32::from(size.height) - TOP_BAR - STATUS_BAR - self.recovery_bar_height(),
             );
             cx.notify();
         } else if self.tl.drag.is_some() {
@@ -993,9 +994,10 @@ impl Render for Workspace {
         self.flush_seek();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
+        // The recovery bar, when it shows, pushes the page down.
         let layout = self.layout.clamped(
             f32::from(size.width),
-            f32::from(size.height) - TOP_BAR - STATUS_BAR,
+            f32::from(size.height) - TOP_BAR - STATUS_BAR - self.recovery_bar_height(),
         );
         self.frame_layout = layout;
         // A native video surface would cover the palette and a menu over the viewer; hide it
@@ -1014,6 +1016,7 @@ impl Render for Workspace {
         }
 
         let top_bar = self.render_top_bar(&theme, cx);
+        let recovery_bar = self.render_recovery_bar(&theme, cx);
         let body = self.render_body(layout, &theme, window, cx);
         let status = self.render_status_bar(&theme, cx);
         let palette = self.render_palette(&theme, cx);
@@ -1050,6 +1053,7 @@ impl Render for Workspace {
                 this.import_paths(paths.paths(), cx)
             }))
             .child(top_bar)
+            .children(recovery_bar)
             .child(editor)
             .child(status)
             .children(palette)

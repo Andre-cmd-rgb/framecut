@@ -49,24 +49,31 @@ impl Workspace {
             let job = this
                 .update(cx, |this, _| {
                     let dir = project_file::autosave_dir()?;
-                    this.file.needs_autosave().then(|| {
+                    let path = this.file.autosave_path(&dir);
+                    // Never over a copy the recovery bar still offers.
+                    let free = this.keep_offered_copy(&path);
+                    (free && this.file.needs_autosave()).then(|| {
                         (
                             this.project.clone(),
-                            this.file.autosave_path(&dir),
+                            path,
+                            this.file.path().map(Path::to_path_buf),
+                            this.file.name().to_string(),
                             this.file.generation(),
                         )
                     })
                 })
                 .ok()
                 .flatten();
-            let Some((project, path, generation)) = job else {
+            let Some((project, path, original, name, generation)) = job else {
                 let _ = this.update(cx, |this, _| this.autosave_task = None);
                 return;
             };
             let target = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { write(&project, &target) })
+                .spawn(async move {
+                    project_file::write_recovery(&project, &target, original.as_deref(), &name)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.autosave_task = None;
@@ -131,15 +138,41 @@ impl Workspace {
     }
 
     /// Opens the project at `path`. Its media is probed again through the catalog (cached
-    /// probes make this instant); until then the browser lists the files by name.
+    /// probes make this instant); until then the browser lists the files by name. A recovery
+    /// copy newer than the file is offered in the recovery bar.
     pub fn open_project_at(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let mut project = match Project::load(&path) {
+        let project = match Project::load(&path) {
             Ok(p) => p,
             Err(e) => {
                 self.show_message(format!("Cannot open {}: {e}", path.display()), true, cx);
                 return;
             }
         };
+        let file = ProjectFile::opened(path.clone());
+        let name = file.name().to_string();
+        let (present, total) = self.open_loaded_project(project, file, window, cx);
+        let offline = total - present;
+        if offline > 0 {
+            self.show_message(
+                format!("Opened {name}; {offline} source files are offline"),
+                true,
+                cx,
+            );
+        } else {
+            self.show_message(format!("Opened {name}"), false, cx);
+        }
+        self.offer_newer_copy(&path, cx);
+    }
+
+    /// Makes `project`, loaded from disk, the open project with `file` as its file state, and
+    /// imports its media. Returns how many of its media files are present, and of how many.
+    pub(crate) fn open_loaded_project(
+        &mut self,
+        mut project: Project,
+        file: ProjectFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
         if project.sequences().is_empty() {
             crate::demo::add_default_sequence(&mut project);
         }
@@ -166,20 +199,10 @@ impl Workspace {
             .filter(|m| m.path.is_file())
             .map(|m| m.path.clone())
             .collect();
-        let file = ProjectFile::opened(path);
-        let name = file.name().to_string();
+        let total = media.len();
         self.replace_project(project, file, media, window, cx);
         self.library.import(&present);
-        let offline = self.media.len() - present.len();
-        if offline > 0 {
-            self.show_message(
-                format!("Opened {name}; {offline} source files are offline"),
-                true,
-                cx,
-            );
-        } else {
-            self.show_message(format!("Opened {name}"), false, cx);
-        }
+        (present.len(), total)
     }
 
     /// Saves the project as it is now to `path` on a background thread, then runs `then` if
@@ -252,7 +275,7 @@ impl Workspace {
                     if !self.file.is_dirty() {
                         self.autosave_task = None;
                         if let Some(p) = old_recovery {
-                            let _ = std::fs::remove_file(p);
+                            project_file::remove_recovery(&p);
                         }
                     }
                 }
@@ -291,11 +314,28 @@ impl Workspace {
             let Ok(choice) = answer.await else { return };
             let _ = this.update_in(cx, move |this, window, cx| match choice {
                 0 => this.save_then(window, cx, then),
-                1 => then(this, window, cx),
+                1 => {
+                    this.forget_recovery_copy();
+                    then(this, window, cx)
+                }
                 _ => {}
             });
         })
         .detach();
+    }
+
+    /// "Don't Save": the project's recovery copy goes too, so a copy found at the next launch
+    /// always means Framecut ended without the user deciding. A copy the recovery bar offers
+    /// (from an earlier session) stays until the user decides about it there.
+    fn forget_recovery_copy(&mut self) {
+        self.autosave_task = None;
+        let Some(dir) = project_file::autosave_dir() else {
+            return;
+        };
+        let copy = self.file.autosave_path(&dir);
+        if !self.recovery.offers(&copy) {
+            project_file::remove_recovery(&copy);
+        }
     }
 
     /// Saves (asking where for a new project), then runs `then` once the file is written. If

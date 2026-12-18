@@ -71,10 +71,6 @@ impl Notice {
     }
 
     /// Keeps the notice for at least `time` (an info notice that needs reading).
-    #[allow(
-        dead_code,
-        reason = "recovery and transition notices (chunks 4, 12) use it"
-    )]
     pub fn held(mut self, time: Duration) -> Notice {
         self.hold = Some(time);
         self

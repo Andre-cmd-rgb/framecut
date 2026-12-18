@@ -40,6 +40,7 @@ use crate::playback::{PlaybackHub, Shown};
 use crate::power::PowerWatch;
 use crate::project_commands::SaveQueue;
 use crate::project_file::ProjectFile;
+use crate::recovery::RecoveryBar;
 use crate::resolver::CatalogResolver;
 use crate::selection::TimelineSelection;
 use crate::settings::{Layout, Settings};
@@ -256,6 +257,8 @@ pub struct Workspace {
     pub(crate) resolver: Arc<CatalogResolver>,
     pub(crate) luts: LutCache,
     pub(crate) hub: Option<Rc<PlaybackHub>>,
+    /// Autosaved copies offered back at startup or when a project opens.
+    pub recovery: RecoveryBar,
     pub(crate) autosave_task: Option<Task<()>>,
     pub(crate) save_task: Option<Task<()>>,
     /// Saves asked for while another was writing; each runs when the one before finishes.
@@ -486,6 +489,7 @@ impl Workspace {
             resolver,
             luts: LutCache::default(),
             hub,
+            recovery: RecoveryBar::default(),
             autosave_task: None,
             save_task: None,
             save_queue: SaveQueue::new(),
@@ -508,6 +512,10 @@ impl Workspace {
         ws.sync_viewer();
         if let Some(path) = init.open {
             ws.open_project_at(path, window, cx);
+        }
+        // The scripted UI bench leaves the autosave folder alone.
+        if !crate::ui_bench::requested() {
+            ws.list_recoveries(cx);
         }
         ws
     }

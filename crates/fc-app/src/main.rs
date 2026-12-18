@@ -23,6 +23,7 @@ mod playback;
 mod power;
 mod project_commands;
 mod project_file;
+mod recovery;
 mod resolver;
 mod selection;
 mod settings;

@@ -1235,6 +1235,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "jiff",
  "raw-window-handle",
  "serde",
  "serde_json",
