@@ -75,26 +75,29 @@ impl ExportJob {
 }
 
 /// What an export needs from the file system beyond the standard library, from the platform
-/// adapter (wired at startup: `fc_platform`'s `create_held`, `rename_no_replace` and
-/// `FileId`).
+/// adapter (wired at startup: `fc_platform`'s `create_held`, `rename_checked` and `FileId`).
 #[derive(Debug, Clone, Copy)]
 pub struct ExportFiles {
     /// Creates a file that must not exist yet (`AlreadyExists` otherwise) and returns it
     /// open. While it is open nobody may rename, replace or delete it, though it can still be
     /// opened by name to read and write: the writer reopens it by name and must reach it.
     pub create_held: fn(&Path) -> io::Result<File>,
-    /// Moves a file to a name that must be free, atomically: `AlreadyExists` if it is
-    /// taken, even at the last moment, and nothing replaced.
-    pub rename_no_replace: fn(&Path, &Path) -> io::Result<()>,
+    /// `rename(file, from, to, replace)` moves the file `file` is open on (with every sharing
+    /// mode, so it keeps nobody from renaming it) from `from` to `to`, and only that file: if
+    /// `from` names another file by now, nothing moves (`NotFound`). It replaces a file at
+    /// `to` only with `replace`; otherwise a taken name fails with `AlreadyExists`, even one
+    /// taken at the last moment, and nothing is replaced.
+    pub rename: fn(&File, &Path, &Path, bool) -> io::Result<()>,
     /// Whether two existing paths name one file, by identity rather than spelling (case,
     /// short names, links). An error when the file system can't tell.
     pub same_file: fn(&Path, &Path) -> io::Result<bool>,
 }
 
 impl ExportFiles {
-    /// The standard library alone, for tests and tools: the file isn't held, renaming
-    /// without replacing needs hard links (publishing fails where there are none), and
-    /// files are compared by the path links resolve to. The app passes the platform's.
+    /// The standard library alone, for tests and tools: the file isn't held, renaming doesn't
+    /// check which file it moves, renaming without replacing needs hard links (publishing
+    /// fails where there are none), and files are compared by the path links resolve to. The
+    /// app passes the platform's.
     pub const PORTABLE: ExportFiles = ExportFiles {
         create_held: |path| {
             std::fs::OpenOptions::new()
@@ -103,9 +106,12 @@ impl ExportFiles {
                 .create_new(true)
                 .open(path)
         },
-        // The new name is the file's once linked; the old one is removed when it can be
-        // (an export removes a leftover itself).
-        rename_no_replace: |from, to| {
+        rename: |_, from, to, replace| {
+            if replace {
+                return std::fs::rename(from, to);
+            }
+            // The new name is the file's once linked; the old one is removed when it can be
+            // (an export removes a leftover itself).
             std::fs::hard_link(from, to)?;
             let _ = std::fs::remove_file(from);
             Ok(())

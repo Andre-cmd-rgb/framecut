@@ -210,10 +210,10 @@ fn revision() -> String {
 }
 
 /// The platform adapter's file operations for exports: a held temporary file, renames that
-/// never replace, and files compared by identity.
+/// move only that file and replace only when asked, and files compared by identity.
 const PLATFORM_FILES: ExportFiles = ExportFiles {
     create_held: fc_platform::create_held,
-    rename_no_replace: fc_platform::rename_no_replace,
+    rename: fc_platform::rename_checked,
     same_file: |a, b| Ok(fc_platform::FileId::of_path(a)? == fc_platform::FileId::of_path(b)?),
 };
 

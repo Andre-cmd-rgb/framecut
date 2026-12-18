@@ -651,8 +651,8 @@ fn a_clip_past_the_end_of_its_source_stops_and_says_where() {
     );
     assert_eq!(made.unwrap(), 3);
 
-    // A clip one second in that starts where the source's pictures end: every frame of it
-    // would hold the last picture.
+    // A clip one second in that starts a picture after the source's pictures end (one picture
+    // past is rounding): every frame of it would hold the last picture.
     let mut project_media = None;
     let seq = sequence(|p, seq, tracks| {
         let media = p.add_media(&source);
@@ -662,7 +662,7 @@ fn a_clip_past_the_end_of_its_source_stops_and_says_where() {
             Edit::Overwrite {
                 tracks: vec![tracks[0]],
                 at: frames(24),
-                clip: NewClip::new(media, frames(3), frames(2)),
+                clip: NewClip::new(media, frames(4), frames(2)),
             },
         )
         .unwrap();

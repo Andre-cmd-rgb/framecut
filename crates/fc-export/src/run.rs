@@ -278,23 +278,21 @@ fn sync_parent(path: &Path) {
     }
 }
 
-/// Moves the finished temporary file to `output`. Without `overwrite` an existing file at
-/// `output` is never replaced, even one that appears at the last moment: the rename itself
-/// refuses a taken name, atomically ([`ExportFiles::rename_no_replace`]; a file system that
-/// can't do that fails the export instead of checking first). With `overwrite` the file
-/// replaces what is there, also atomically. Either way it waits a while for a file another
-/// program has open ([`BUSY_RETRY`]).
+/// Moves the finished temporary file, the one `file` is open on, from `temp` to `output`,
+/// and only that file: one put at `temp` in its place after the hold ended is never
+/// published ([`ExportFiles::rename`]). Without `overwrite` an existing file at `output` is
+/// never replaced, even one that appears at the last moment: the rename itself refuses a
+/// taken name, atomically (a file system that can't do that fails the export instead of
+/// checking first). With `overwrite` the file replaces what is there, also atomically.
+/// Either way it waits a while for a file another program has open ([`BUSY_RETRY`]).
 fn publish(
+    file: &File,
     temp: &Path,
     output: &Path,
     overwrite: bool,
     files: &ExportFiles,
 ) -> Result<(), ExportError> {
-    let result = if overwrite {
-        retry_busy(|| std::fs::rename(temp, output))
-    } else {
-        retry_busy(|| (files.rename_no_replace)(temp, output))
-    };
+    let result = retry_busy(|| (files.rename)(file, temp, output, overwrite));
     result.map_err(|source| match source.kind() {
         io::ErrorKind::AlreadyExists => ExportError::OutputExists(output.to_path_buf()),
         _ => ExportError::Io {
@@ -304,14 +302,55 @@ fn publish(
     })
 }
 
-/// Whether two paths spell the same file name, for files that don't exist (so have no
-/// identity to compare): both made absolute and normalized, and compared without case where
-/// names are case-insensitive.
-fn same_name(a: &Path, b: &Path) -> bool {
-    match (std::path::absolute(a), std::path::absolute(b)) {
-        // Windows and macOS file systems ignore case by default; for a file that doesn't
-        // exist a false match only refuses an export.
-        (Ok(a), Ok(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+/// Whether two names are equal without case, as file systems that ignore case may compare
+/// them. Windows compares letter by letter in upper case, where `ſ` and `s`, or `ı` and `i`,
+/// are one letter; Rust's lower case keeps those apart, so either case matching counts.
+/// A false match only refuses an export.
+fn same_text_without_case(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase()
+}
+
+/// `path` made absolute and normalized, without an extended-length prefix (`\\?\`,
+/// `\\?\UNC\`), so both spellings of a Windows path compare equal.
+fn plain_absolute(path: &Path) -> Option<String> {
+    let s = std::path::absolute(path)
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    Some(if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    })
+}
+
+/// Whether two paths name the same place, for files that don't exist (so have no identity
+/// to compare): the same name without case, in the same folder. The folders are compared by
+/// identity when both exist (which sees through short names, links, mapped drives and
+/// extended-length spellings), else by their normalized spelling without case.
+fn same_name(a: &Path, b: &Path, files: &ExportFiles) -> bool {
+    let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    if !same_text_without_case(&name_a.to_string_lossy(), &name_b.to_string_lossy()) {
+        return false;
+    }
+    let folder = |p: &Path| match p.parent() {
+        Some(d) if d.as_os_str().is_empty() => PathBuf::from("."),
+        Some(d) => d.to_path_buf(),
+        None => PathBuf::new(),
+    };
+    let (dir_a, dir_b) = (folder(a), folder(b));
+    if dir_a.is_dir()
+        && dir_b.is_dir()
+        && let Ok(same) = (files.same_file)(&dir_a, &dir_b)
+    {
+        return same;
+    }
+    match (plain_absolute(&dir_a), plain_absolute(&dir_b)) {
+        (Some(a), Some(b)) => same_text_without_case(&a, &b),
         _ => false,
     }
 }
@@ -336,7 +375,7 @@ fn protected_at(output: &Path, protected: &[PathBuf], files: &ExportFiles) -> Op
     if !output.exists() {
         return protected
             .iter()
-            .find(|p| !p.exists() && same_name(p, output))
+            .find(|p| !p.exists() && same_name(p, output, files))
             .cloned();
     }
     protected
@@ -730,13 +769,17 @@ pub fn export(
     }
     // Write the data through to the disk, so a crash or power loss after publishing can't
     // leave the output's name on a file the system hadn't finished writing (or, when
-    // overwriting, lose the previous file for it). Then let go of the file: it is renamed.
+    // overwriting, lose the previous file for it). Then let go of the hold, which would keep
+    // out our rename too, keeping a handle that keeps nobody out: opened while the hold
+    // still makes the name ours, it tells our file from one put in its place since.
     let t = Instant::now();
+    let io_err = |source| ExportError::Io {
+        path: temp.clone(),
+        source,
+    };
+    let ours = retry_busy(|| File::open(&temp)).map_err(io_err)?;
     if let Some(held) = guard.held.take() {
-        held.sync_all().map_err(|source| ExportError::Io {
-            path: temp.clone(),
-            source,
-        })?;
+        held.sync_all().map_err(io_err)?;
     }
     times.finish += t.elapsed();
     // Right before publishing: a cancel still wins, and a file of the project that appeared
@@ -748,8 +791,9 @@ pub fn export(
     {
         return Err(ExportError::WouldOverwriteSource(job.output.clone()));
     }
-    publish(&temp, &job.output, job.overwrite, &ctx.files)?;
+    publish(&ours, &temp, &job.output, job.overwrite, &ctx.files)?;
     guard.path = None;
+    drop(ours);
     sync_parent(&job.output);
     let mut warnings = info.warnings;
     // A rename done by linking may leave the temporary name as a second name of the file.
@@ -1264,25 +1308,30 @@ mod tests {
         temp
     }
 
+    /// The handle publishing moves the file by, as the export opens it.
+    fn opened(temp: &Path) -> File {
+        File::open(temp).unwrap()
+    }
+
     #[test]
     fn publishing_replaces_only_when_asked() {
         let dir = scratch("publish");
         let out = dir.join("film.mp4");
         std::fs::write(&out, b"old").unwrap();
         let temp = finished(&out, b"new");
-        let err = publish(&temp, &out, false, &FILES).unwrap_err();
+        let err = publish(&opened(&temp), &temp, &out, false, &FILES).unwrap_err();
         assert!(matches!(err, ExportError::OutputExists(_)), "{err}");
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(std::fs::read(&temp).unwrap(), b"new");
 
-        publish(&temp, &out, true, &FILES).unwrap();
+        publish(&opened(&temp), &temp, &out, true, &FILES).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!temp.exists());
 
         // A free name: moved, no second name left behind.
         let free = dir.join("free.mp4");
         let temp = finished(&free, b"fresh");
-        publish(&temp, &free, false, &FILES).unwrap();
+        publish(&opened(&temp), &temp, &free, false, &FILES).unwrap();
         assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
         assert!(!temp.exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -1299,7 +1348,7 @@ mod tests {
             let wins: Vec<bool> = std::thread::scope(|s| {
                 let racers: Vec<_> = temps
                     .iter()
-                    .map(|t| s.spawn(|| publish(t, &out, false, &FILES)))
+                    .map(|t| s.spawn(|| publish(&opened(t), t, &out, false, &FILES)))
                     .collect();
                 racers
                     .into_iter()
@@ -1394,7 +1443,7 @@ mod tests {
         let held = hold(&out, Duration::from_millis(400));
         // What the plain rename did before: it fails while the file is held.
         assert!(std::fs::rename(&temp, &out).is_err());
-        publish(&temp, &out, true, &FILES).unwrap();
+        publish(&opened(&temp), &temp, &out, true, &FILES).unwrap();
         held.join().unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!temp.exists());
@@ -1467,6 +1516,35 @@ mod tests {
         let missing = dir.join("offline.mov");
         let spelled = dir.join("OFFLINE.MOV");
         assert!(protected_at(&spelled, std::slice::from_ref(&missing), &identity).is_some());
+        // In a folder spelled another way: folders are compared by identity.
+        let around = dir.join("sub").join("..").join("Offline.mov");
+        assert!(protected_at(&around, std::slice::from_ref(&missing), &FILES).is_some());
+        assert!(
+            protected_at(
+                &dir.join("sub").join("offline.mov"),
+                std::slice::from_ref(&missing),
+                &FILES
+            )
+            .is_none()
+        );
+        if cfg!(windows) {
+            // An extended-length spelling of a folder that doesn't exist either.
+            let gone = dir.join("gone").join("offline.mov");
+            let long = PathBuf::from(format!(
+                r"\\?\{}",
+                dir.join("GONE").join("OFFLINE.MOV").display()
+            ));
+            assert!(protected_at(&long, std::slice::from_ref(&gone), &FILES).is_some());
+        }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_without_case_match_the_way_windows_compares_them() {
+        assert!(same_text_without_case("Clip.MOV", "clip.mov"));
+        // One letter in upper case: the long s and s, the dotless i and i.
+        assert!(same_text_without_case("ſtudio.mov", "studio.mov"));
+        assert!(same_text_without_case("fıle.mov", "file.mov"));
+        assert!(!same_text_without_case("clip.mov", "clap.mov"));
     }
 }

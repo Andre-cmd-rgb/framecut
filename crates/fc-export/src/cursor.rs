@@ -11,9 +11,10 @@ use fc_media::{
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
 
 /// How much longer than its own duration the time until the next picture may be before
-/// pictures count as missing, in halves: variable frame rates and timestamp rounding
-/// stretch an interval a little, a lost picture doubles it.
-const MAX_STRETCH_HALVES: i64 = 3;
+/// pictures count as missing, in quarters: variable frame rates and timestamp rounding
+/// stretch an interval a little, 3:2 pulldown by half (one picture of every two shown for
+/// three fields, rounded either way in the stream's time base), a lost picture doubles it.
+const MAX_STRETCH_QUARTERS: i64 = 7;
 
 fn secs(t: Time) -> String {
     format!("{:.3} s", t.as_secs_f64())
@@ -41,8 +42,8 @@ pub(crate) fn coverage_gap(
     }
     match next {
         Some(next)
-            if (next - pts).seconds() * Rational::from_int(2)
-                <= len.seconds() * Rational::from_int(MAX_STRETCH_HALVES) =>
+            if (next - pts).seconds() * Rational::from_int(4)
+                <= len.seconds() * Rational::from_int(MAX_STRETCH_QUARTERS) =>
         {
             None
         }
@@ -51,6 +52,11 @@ pub(crate) fn coverage_gap(
             secs(end),
             secs(next)
         )),
+        // The last picture may stand for one more picture's time, as the first may before
+        // the start: the stream duration that bounds a clip and the end of the last picture
+        // are rounded apart (time bases, edit lists), so a clip's last frame can start just
+        // past it. Longer is a frozen tail.
+        None if t < end + len => None,
         None => Some(format!("the source's pictures end at {}", secs(end))),
     }
 }
@@ -237,13 +243,22 @@ mod tests {
         let stretched = f(11) + Time::from_seconds(Rational::new(1, 120));
         assert_eq!(coverage_gap(f(10), len, Some(stretched), f(11)), None);
 
+        // 3:2 pulldown: every other picture shown for half as long again, its time rounded
+        // up in a 90 kHz time base (4505 ticks after a 3003-tick picture).
+        let tick = |n: i64| Time::from_seconds(Rational::new(n, 90_000));
+        assert_eq!(
+            coverage_gap(tick(0), Some(tick(3003)), Some(tick(4505)), tick(4000)),
+            None
+        );
         // A lost picture: the one before it would be held in its place.
         let gap = coverage_gap(f(10), len, Some(f(12)), f(11)).unwrap();
         assert!(gap.contains("missing") && gap.contains("0.367 s"), "{gap}");
-        // The source ends before the clip: the last picture would freeze.
-        let end = coverage_gap(f(10), len, None, f(11)).unwrap();
-        assert!(end.contains("end at 0.367 s"), "{end}");
+        // The source ends before the clip: the last picture would freeze. Up to one more
+        // picture's time is rounding between the stream's duration and its last picture.
         assert_eq!(coverage_gap(f(10), len, None, f(10)), None);
+        assert_eq!(coverage_gap(f(10), len, None, f(11)), None);
+        let end = coverage_gap(f(10), len, None, f(12)).unwrap();
+        assert!(end.contains("end at 0.367 s"), "{end}");
         // The source starts after the clip: more than a picture before the first one.
         assert_eq!(coverage_gap(f(10), len, Some(f(11)), f(9)), None);
         let start = coverage_gap(f(10), len, Some(f(11)), f(8)).unwrap();
