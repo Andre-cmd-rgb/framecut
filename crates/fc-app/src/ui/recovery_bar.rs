@@ -6,7 +6,7 @@
 //! 🕓 3 projects have autosaved changes that were never saved.                       [Review ▾] ✕
 //! ```
 
-use gpui::{AnyElement, Context, Div, FontWeight, Stateful, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, div, prelude::*, px};
 
 use crate::commands;
 use crate::icons::Icon;
@@ -37,25 +37,52 @@ impl Workspace {
         BAR_H + 1.0 + rows
     }
 
-    fn restore_button(&self, i: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    // Each button says to a screen reader which copy it acts on: several rows hold the same
+    // three words.
+
+    fn restore_button(
+        &self,
+        i: usize,
+        name: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let mac = self.is_mac(cx);
         accent_button(("recovery-restore", i), Icon::Undo, "Restore", false, theme)
+            .role(Role::Button)
+            .aria_label(format!("Restore the autosaved copy of {name}"))
             .tooltip(crate::ui::action_tooltip::<commands::RestoreRecovery>(mac))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.restore_recovery_at(i, window, cx)
             }))
     }
 
-    fn discard_button(&self, i: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn discard_button(
+        &self,
+        i: usize,
+        name: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let mac = self.is_mac(cx);
         button(("recovery-discard", i), "Discard", theme)
+            .role(Role::Button)
+            .aria_label(format!("Discard the autosaved copy of {name}"))
             .tooltip(crate::ui::action_tooltip::<commands::DiscardRecovery>(mac))
             .on_click(cx.listener(move |this, _, _, cx| this.discard_recovery_at(i, cx)))
     }
 
-    fn undo_discard_button(&self, i: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn undo_discard_button(
+        &self,
+        i: usize,
+        name: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let accent = theme.accent_text;
         button(("recovery-undo", i), "Undo", theme)
+            .role(Role::Button)
+            .aria_label(format!("Bring back the autosaved copy of {name}"))
             .text_color(accent)
             .hover(move |s| s.text_color(accent))
             .on_click(cx.listener(move |this, _, _, cx| this.undo_discard_at(i, cx)))
@@ -65,18 +92,21 @@ impl Workspace {
     /// read; Undo once discarded.
     fn row_actions(&self, i: usize, row: &RecoveryRow, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let actions = div().flex().flex_none().items_center().gap_1();
+        let name = row.recovery.name.as_str();
         if row.discarded {
-            return actions.child(self.undo_discard_button(i, theme, cx));
+            return actions.child(self.undo_discard_button(i, name, theme, cx));
         }
         actions
             .when(row.recovery.problem.is_none(), |d| {
-                d.child(self.restore_button(i, theme, cx))
+                d.child(self.restore_button(i, name, theme, cx))
             })
-            .child(self.discard_button(i, theme, cx))
+            .child(self.discard_button(i, name, theme, cx))
     }
 
     fn close_button(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         icon_button("recovery-close", Icon::Close, theme)
+            .role(Role::Button)
+            .aria_label("Hide the recovery bar")
             .tooltip(tooltip("Hide for now. The copies are kept.", None))
             .on_click(cx.listener(|this, _, _, cx| this.close_recovery_bar(cx)))
     }
@@ -104,30 +134,13 @@ impl Workspace {
                 .child(s)
         };
         let line = if let [row] = rows.as_slice() {
-            let name = &row.recovery.name;
-            let mut line = if row.discarded {
-                line.child(text(format!("Discarded the autosaved copy of {name}.")))
-            } else if let Some(problem) = &row.recovery.problem {
-                line.child(text(format!("Framecut closed with unsaved changes to {name}.")))
-                    .child(
-                        text(format!("Can't be read: {problem}"))
-                            .text_color(theme.error),
-                    )
-            } else if self.recovery.opened {
-                line.child(text(format!(
-                    "{name} has autosaved changes from {} that were never saved.",
-                    row.time
-                )))
-            } else {
-                line.child(text(format!(
-                    "Framecut closed with unsaved changes to {name}. Autosaved {}.",
-                    row.time
-                )))
-            };
-            line = line
+            let problem = row.recovery.problem.as_ref().filter(|_| !row.discarded);
+            line.child(text(row.sentence(self.recovery.opened)))
+                .children(
+                    problem.map(|p| text(format!("Can't be read: {p}")).text_color(theme.error)),
+                )
                 .child(div().flex_1())
-                .child(self.row_actions(0, row, theme, cx));
-            line
+                .child(self.row_actions(0, row, theme, cx))
         } else {
             let live = self.recovery.live();
             let summary = match live {
@@ -142,6 +155,9 @@ impl Workspace {
                     if expanded { "Review \u{25b4}" } else { "Review \u{25be}" },
                     theme,
                 )
+                .role(Role::Button)
+                .aria_label("Review the autosaved copies")
+                .aria_expanded(expanded)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_recovery_rows(cx))),
             )
         }
@@ -186,7 +202,7 @@ impl Workspace {
                         Some(p) => text(format!("Can't be read: {p}"))
                             .max_w(px(260.))
                             .text_color(theme.error),
-                        None => text(row.time.clone())
+                        None => text(row.when())
                             .flex_none()
                             .text_color(theme.text_muted),
                     })

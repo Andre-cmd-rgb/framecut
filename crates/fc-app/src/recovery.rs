@@ -25,6 +25,35 @@ pub struct RecoveryRow {
     pub discarded: bool,
 }
 
+impl RecoveryRow {
+    /// What the bar says about this copy when it is the only one. `opened`: the bar is about
+    /// the project just opened. A copy that can't be read adds its reason after this.
+    pub fn sentence(&self, opened: bool) -> String {
+        let (name, time) = (&self.recovery.name, &self.time);
+        if self.discarded {
+            format!("Discarded the autosaved copy of {name}.")
+        } else if self.recovery.problem.is_some() {
+            format!("Framecut closed with unsaved changes to {name}.")
+        } else if self.recovery.older_than_saved() {
+            // Not "unsaved changes": the file was written since, and may hold more.
+            format!("An autosaved copy of {name} from {time} is older than the saved file.")
+        } else if opened {
+            format!("{name} has autosaved changes from {time} that were never saved.")
+        } else {
+            format!("Framecut closed with unsaved changes to {name}. Autosaved {time}.")
+        }
+    }
+
+    /// When the copy was autosaved, as its row says it when several are listed.
+    pub fn when(&self) -> String {
+        if self.recovery.older_than_saved() {
+            format!("{} \u{b7} older than the file", self.time)
+        } else {
+            self.time.clone()
+        }
+    }
+}
+
 /// The recovery bar's state.
 #[derive(Default)]
 pub struct RecoveryBar {
@@ -51,13 +80,6 @@ impl RecoveryBar {
     /// The first row that can be restored or discarded (what the commands act on).
     pub fn first_live(&self) -> Option<usize> {
         self.rows.iter().position(|r| !r.discarded)
-    }
-
-    /// Whether `copy` is offered in the bar (so "Don't Save" must not delete it).
-    pub fn offers(&self, copy: &Path) -> bool {
-        self.rows
-            .iter()
-            .any(|r| !r.discarded && r.recovery.copy == copy)
     }
 
     /// Adds rows for copies not listed yet.
@@ -112,44 +134,58 @@ pub fn dropped_transitions_text(n: usize) -> String {
 }
 
 impl Workspace {
-    /// Lists recovery copies on a background thread and shows the bar if there are any.
-    pub(crate) fn list_recoveries(&mut self, cx: &mut Context<Self>) {
+    /// Lists recovery copies on a background thread and shows the bar if there are any. With
+    /// `say_none`, says so when there are none (the command that asks for the list).
+    pub(crate) fn list_recoveries(&mut self, say_none: bool, cx: &mut Context<Self>) {
         let Some(dir) = project_file::autosave_dir() else {
             return;
         };
-        let listing = cx
-            .background_executor()
-            .spawn(async move { rows_for(project_file::list_recoveries(&dir)) });
+        let listing = cx.background_executor().spawn({
+            let dir = dir.clone();
+            async move { rows_for(project_file::list_recoveries(&dir)) }
+        });
         self.recovery.listing = Some(cx.spawn(async move |this, cx| {
-            let rows = listing.await;
+            let mut rows = listing.await;
             let _ = this.update(cx, |this, cx| {
                 this.recovery.listing = None;
+                // The open project's own copy is not one Framecut closed on: it is deleted
+                // when the project is saved, and must not be offered or discarded meanwhile.
+                if this.file.has_copy() {
+                    let own = this.file.autosave_path(&dir);
+                    rows.retain(|r| r.recovery.copy != own);
+                }
                 let empty = rows.is_empty();
                 this.recovery.merge(rows);
-                if !empty {
+                if empty && say_none {
+                    this.show_message("No autosaved copies to restore.", false, cx);
+                } else if !empty {
                     cx.notify();
                 }
             });
         }));
     }
 
-    /// Autosave is about to write `copy`: a copy the bar still offers there (an earlier
-    /// session's, of a project with the same name or the one just opened) moves aside first,
-    /// so autosave never overwrites changes the user hasn't decided about. Returns whether
-    /// `copy` is free to write.
+    /// `copy` is about to be written (by autosave) or taken (by a restore) as the open
+    /// project's own, and is not yet: a file already there is an earlier session's copy
+    /// (of a project with the same name, or of the file just opened) and moves aside first,
+    /// with its row if the bar offers it, so changes the user hasn't decided about are never
+    /// overwritten. Returns whether `copy` is free to write.
     pub(crate) fn keep_offered_copy(&mut self, copy: &Path) -> bool {
-        let Some(row) = self
+        let row = self
             .recovery
             .rows
             .iter_mut()
-            .find(|r| r.recovery.copy == copy)
-        else {
+            .find(|r| r.recovery.copy == copy);
+        // A discarded row's files have other names; they move with it, for its Undo.
+        if row.is_none() && !copy.exists() {
             return true;
-        };
+        }
         let aside = project_file::aside_path(copy, SystemTime::now());
         match project_file::move_recovery(copy, &aside) {
             Ok(()) => {
-                row.recovery.copy = aside;
+                if let Some(row) = row {
+                    row.recovery.copy = aside;
+                }
                 true
             }
             Err(e) => {
@@ -162,8 +198,9 @@ impl Workspace {
         }
     }
 
-    /// After opening `path`: a recovery copy newer than the file is offered in the bar.
-    pub(crate) fn offer_newer_copy(&mut self, path: &Path, cx: &mut Context<Self>) {
+    /// After opening `path`: a recovery copy of it (an earlier session ended without the user
+    /// deciding about its changes) is offered in the bar.
+    pub(crate) fn offer_copy_of(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(dir) = project_file::autosave_dir() else {
             return;
         };
@@ -225,20 +262,24 @@ impl Workspace {
                 return;
             }
         };
-        self.recovery
-            .rows
-            .retain(|r| r.recovery.copy != recovery.copy);
-        let file = ProjectFile::restored(recovery.original.clone(), &recovery.name);
         // The copy now belongs to the open project: under its autosave name, saving or "Don't
-        // Save" deletes it as it would the project's own.
-        if let Some(dir) = project_file::autosave_dir() {
-            let own = file.autosave_path(&dir);
-            if own != recovery.copy && self.keep_offered_copy(&own) {
-                let _ = project_file::move_recovery(&recovery.copy, &own);
-            }
+        // Save" deletes it as it would the project's own. If it can't be put there, it stays
+        // in the bar as it is, and the project autosaves a copy of its own.
+        let mut file = ProjectFile::restored(recovery.original.clone(), &recovery.name);
+        let owned = project_file::autosave_dir()
+            .is_some_and(|dir| self.adopt_copy(&recovery.copy, &file.autosave_path(&dir)));
+        if owned {
+            self.recovery
+                .rows
+                .retain(|r| r.recovery.copy != recovery.copy);
+            // It already holds the project as restored.
+            file.autosaved(file.generation());
         }
         let dropped = project.dropped_transitions().len();
         self.open_loaded_project(project, file, window, cx);
+        if !owned {
+            self.schedule_autosave(cx);
+        }
         let mut text = format!(
             "Restored the autosaved copy of {}. Save to keep it.",
             recovery.name
@@ -251,6 +292,21 @@ impl Workspace {
             crate::notice::Notice::info(text).held(crate::notice::LONG_TIME),
             cx,
         );
+    }
+
+    /// Puts the restored `copy` under `own`, the autosave name of the project it becomes.
+    /// Another copy already there moves aside first (see [`Workspace::keep_offered_copy`]).
+    /// Returns whether the copy is at `own` now.
+    fn adopt_copy(&mut self, copy: &Path, own: &Path) -> bool {
+        if copy == own {
+            return true;
+        }
+        if !self.keep_offered_copy(own) {
+            return false;
+        }
+        // Its sidecar may fail to follow; what counts is where the copy is.
+        let _ = project_file::move_recovery(copy, own);
+        own.exists() && !copy.exists()
     }
 
     /// Discard: renames the copy aside; the row offers Undo until the bar closes.
@@ -339,23 +395,7 @@ impl Workspace {
     pub fn show_recoveries(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.recovery.hidden = false;
         if self.recovery.rows.is_empty() {
-            let Some(dir) = project_file::autosave_dir() else {
-                return;
-            };
-            let listing = cx
-                .background_executor()
-                .spawn(async move { rows_for(project_file::list_recoveries(&dir)) });
-            self.recovery.listing = Some(cx.spawn(async move |this, cx| {
-                let rows = listing.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.recovery.listing = None;
-                    if rows.is_empty() {
-                        this.show_message("No autosaved copies to restore.", false, cx);
-                    }
-                    this.recovery.merge(rows);
-                    cx.notify();
-                });
-            }));
+            self.list_recoveries(true, cx);
         }
         cx.notify();
     }
@@ -394,8 +434,6 @@ mod tests {
         assert!(bar.visible());
         assert_eq!(bar.live(), 1);
         assert_eq!(bar.first_live(), Some(0));
-        assert!(bar.offers(Path::new("C:/a/Trip.framecut")));
-        assert!(!bar.offers(Path::new("C:/a/Wedding.framecut")), "discarded");
         // A second listing adds only what is new.
         bar.merge(vec![row("Trip", false), row("Untitled", false)]);
         assert_eq!(bar.rows.len(), 3);
@@ -405,6 +443,44 @@ mod tests {
         assert_eq!(bar.rows.len(), 2);
         bar.hidden = false;
         assert!(bar.visible());
+    }
+
+    /// A copy older than its saved file is offered like any other (nothing is deleted for its
+    /// age), but the bar doesn't call it unsaved changes: the file may hold more.
+    #[test]
+    fn the_bar_says_what_a_copy_is() {
+        use std::time::Duration;
+        let hour = Duration::from_secs(3600);
+        let mut trip = row("Trip", false);
+        assert_eq!(
+            trip.sentence(false),
+            "Framecut closed with unsaved changes to Trip. Autosaved today 14:32."
+        );
+        assert_eq!(
+            trip.sentence(true),
+            "Trip has autosaved changes from today 14:32 that were never saved."
+        );
+        assert_eq!(trip.when(), "today 14:32");
+        // Saved before the copy was written: still unsaved changes.
+        trip.recovery.autosaved = UNIX_EPOCH + 2 * hour;
+        trip.recovery.saved = Some(UNIX_EPOCH + hour);
+        assert!(trip.sentence(false).starts_with("Framecut closed with unsaved changes"));
+        // The file was written after the copy.
+        trip.recovery.saved = Some(UNIX_EPOCH + 3 * hour);
+        for opened in [false, true] {
+            assert_eq!(
+                trip.sentence(opened),
+                "An autosaved copy of Trip from today 14:32 is older than the saved file."
+            );
+        }
+        assert_eq!(trip.when(), "today 14:32 \u{b7} older than the file");
+        trip.recovery.problem = Some("not a project".into());
+        assert_eq!(
+            trip.sentence(false),
+            "Framecut closed with unsaved changes to Trip."
+        );
+        trip.discarded = true;
+        assert_eq!(trip.sentence(true), "Discarded the autosaved copy of Trip.");
     }
 
     #[test]

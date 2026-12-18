@@ -12,6 +12,11 @@
 //! launch can offer it back ([`list_recoveries`]). A save deletes the copy, and so does
 //! choosing "Don't Save": a copy that exists at startup means Framecut ended without the user
 //! deciding.
+//!
+//! Only the user's decision deletes a copy. A project deletes the copy it wrote itself in this
+//! session ([`ProjectFile::has_copy`]), never one that an earlier session left under the same
+//! name, and the listing deletes none for being older than its saved file: a file's time says
+//! when it was written, not what is in it.
 
 use std::fs;
 use std::io::Write;
@@ -38,6 +43,11 @@ pub struct ProjectFile {
     generation: u64,
     saved: u64,
     autosaved: u64,
+    /// The generation this project's own recovery copy holds: the copy this session's
+    /// autosave wrote at [`ProjectFile::autosave_path`], or the one the project was restored
+    /// from. `None` while it has none: a file under that name is then an earlier session's,
+    /// and the user's to decide about.
+    copy: Option<u64>,
 }
 
 impl ProjectFile {
@@ -51,6 +61,7 @@ impl ProjectFile {
             generation: 0,
             saved: 0,
             autosaved: 0,
+            copy: None,
         }
     }
 
@@ -68,16 +79,20 @@ impl ProjectFile {
         }
     }
 
-    /// A project restored from its recovery copy: it belongs to `original` (or was never
-    /// saved, then it is called `name`) and has unsaved changes, which the copy already holds.
-    /// The user's file is untouched until they save.
+    /// A project restored from a recovery copy: it belongs to `original` (or was never saved,
+    /// then it is called `name`) and has unsaved changes. The user's file is untouched until
+    /// they save.
+    ///
+    /// The copy is not the project's own yet. Once it is at the project's
+    /// [`ProjectFile::autosave_path`], [`ProjectFile::autosaved`] makes it so: it already holds
+    /// the changes, and a save or "Don't Save" deletes it. A copy that can't be put there
+    /// stays where it is, still offered, and the project autosaves like any other.
     pub fn restored(original: Option<PathBuf>, name: &str) -> ProjectFile {
         let mut file = match original {
             Some(path) => ProjectFile::opened(path),
             None => ProjectFile::new(name),
         };
         file.changed();
-        file.autosaved(file.generation());
         file
     }
 
@@ -111,9 +126,46 @@ impl ProjectFile {
         self.path = Some(path);
     }
 
-    /// A recovery copy of `generation` was written.
+    /// A recovery copy of `generation` was written at [`ProjectFile::autosave_path`]: the
+    /// file there is this project's own from now on.
     pub fn autosaved(&mut self, generation: u64) {
         self.autosaved = self.autosaved.max(generation);
+        self.copy = Some(generation);
+    }
+
+    /// Whether the file at [`ProjectFile::autosave_path`] is this project's own recovery copy
+    /// (see [`ProjectFile::autosaved`]). If not, a file there belongs to an earlier session
+    /// and must be neither overwritten nor deleted.
+    pub fn has_copy(&self) -> bool {
+        self.copy.is_some()
+    }
+
+    /// After a save: whether the saved file now holds everything the project's own recovery
+    /// copy does. If so the copy is forgotten, for the caller to delete. False while the copy
+    /// is newer than the last save (changes autosaved while the save was written), and when
+    /// the project has no copy of its own.
+    pub fn take_saved_copy(&mut self) -> bool {
+        match self.copy {
+            Some(held) if held <= self.saved => {
+                self.copy = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// "Don't Save": forgets the project's own recovery copy. True if it had one, for the
+    /// caller to delete.
+    pub fn take_copy(&mut self) -> bool {
+        self.copy.take().is_some()
+    }
+
+    /// The project's recovery copy is no longer at its [`ProjectFile::autosave_path`] (the
+    /// project was saved under another name while the copy held newer changes): those
+    /// changes need a copy under the new name.
+    fn disown_copy(&mut self) {
+        self.copy = None;
+        self.autosaved = self.saved;
     }
 
     /// Unsaved changes that no recovery copy holds yet.
@@ -247,6 +299,27 @@ pub fn remove_recovery(copy: &Path) {
     let _ = fs::remove_file(sidecar_path(copy));
 }
 
+/// A save of `file` as it was at `generation` reached `path`: records it, and deletes the
+/// project's own recovery copy in `dir` once the saved file holds everything in it.
+///
+/// Only the copy this session wrote goes ([`ProjectFile::has_copy`]). A copy an earlier
+/// session left under the same name, which the recovery bar offers, is not this project's
+/// and stays until the user decides about it there. Saved under a new name while its copy
+/// holds newer changes, the project leaves that copy under the old name (to be offered if
+/// Framecut ends first) and needs a new one.
+pub fn record_save(file: &mut ProjectFile, generation: u64, path: PathBuf, dir: Option<&Path>) {
+    // Under the name the project had until now.
+    let own = dir.map(|d| file.autosave_path(d));
+    file.saved(generation, path);
+    if file.take_saved_copy() {
+        if let Some(copy) = &own {
+            remove_recovery(copy);
+        }
+    } else if file.has_copy() && dir.map(|d| file.autosave_path(d)) != own {
+        file.disown_copy();
+    }
+}
+
 /// Discard: renames the copy and its sidecar with a `.discarded` suffix, so
 /// [`undo_discard`] can bring them back until the next launch deletes them.
 pub fn discard_recovery(copy: &Path) -> std::io::Result<()> {
@@ -307,6 +380,15 @@ pub struct Recovery {
     pub problem: Option<String>,
 }
 
+impl Recovery {
+    /// The file the copy belongs to was written after the copy. The copy may still hold
+    /// changes the file doesn't (another program or session wrote the file, a sync or a
+    /// checkout gave it a new time), so it is offered like any other, and says so.
+    pub fn older_than_saved(&self) -> bool {
+        self.saved.is_some_and(|saved| saved >= self.autosaved)
+    }
+}
+
 /// `Trip-1a2b3c4d` (a copy of a saved project, named by its path's hash) is `Trip`.
 fn name_without_hash(stem: &str) -> String {
     match stem.rsplit_once('-') {
@@ -319,9 +401,10 @@ fn name_without_hash(stem: &str) -> String {
     }
 }
 
-/// The recovery copies in `dir`, newest first. Tidies the folder as it reads: copies older
-/// than their saved file are stale and deleted, as are discarded copies and sidecars without
-/// a copy. Reads every copy to check it opens, so call it off the UI thread.
+/// The recovery copies in `dir`, newest first. Tidies the folder as it reads: copies the user
+/// discarded and sidecars without a copy are deleted. No copy is: one older than its saved
+/// file is listed too ([`Recovery::older_than_saved`]). Reads every copy to check it opens,
+/// so call it off the UI thread.
 pub fn list_recoveries(dir: &Path) -> Vec<Recovery> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -350,8 +433,8 @@ pub fn list_recoveries(dir: &Path) -> Vec<Recovery> {
     out
 }
 
-/// The recovery copy at `copy`, if there is one worth offering. A stale copy (its original
-/// was saved after it) is deleted. With `check`, the copy is read to see that it opens.
+/// The recovery copy at `copy`, if there is one. Nothing is deleted: whether the copy is
+/// worth keeping is the user's call. With `check`, the copy is read to see that it opens.
 pub fn recovery_for(copy: &Path, check: bool) -> Option<Recovery> {
     let modified = fs::metadata(copy).and_then(|m| m.modified()).ok()?;
     let sidecar: Option<Sidecar> = fs::read(sidecar_path(copy))
@@ -361,10 +444,6 @@ pub fn recovery_for(copy: &Path, check: bool) -> Option<Recovery> {
     let saved = original
         .as_deref()
         .and_then(|o| fs::metadata(o).and_then(|m| m.modified()).ok());
-    if saved.is_some_and(|s| s >= modified) {
-        remove_recovery(copy);
-        return None;
-    }
     let name = sidecar.map_or_else(|| name_without_hash(&name_of(copy)), |s| s.name);
     let problem = check
         .then(|| Project::load(copy).err().map(|e| e.to_string()))
@@ -554,7 +633,8 @@ mod tests {
         assert!(sidecar_path(&trip_copy).exists());
         assert!(!Project::backup_path(&trip_copy).exists());
 
-        // Wedding: saved after its copy was written. Stale.
+        // Wedding: its file was written after its copy. The copy may still hold changes the
+        // file doesn't (who wrote the file is unknown), so it is kept and says it is older.
         let wedding = films.join("Wedding.framecut");
         project.save(&wedding).unwrap();
         let wedding_copy = ProjectFile::opened(wedding.clone()).autosave_path(&autosave);
@@ -580,21 +660,126 @@ mod tests {
 
         let list = list_recoveries(&autosave);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["Untitled", "Trip", "Broken"], "newest first");
+        assert_eq!(names, ["Untitled", "Trip", "Wedding", "Broken"], "newest first");
         let trip_row = &list[1];
         assert_eq!(trip_row.original.as_deref(), Some(trip.as_path()));
         assert_eq!(trip_row.copy, trip_copy);
         assert!(trip_row.saved.is_some());
         assert!(trip_row.problem.is_none());
+        assert!(!trip_row.older_than_saved());
         assert_eq!(list[0].original, None);
         assert_eq!(list[0].saved, None);
-        assert!(list[2].problem.is_some(), "the broken copy says why");
-        assert_eq!(list[2].original, None);
+        assert!(!list[0].older_than_saved(), "never saved: nothing to be older than");
+        assert!(list[3].problem.is_some(), "the broken copy says why");
+        assert_eq!(list[3].original, None);
 
-        assert!(!wedding_copy.exists() && !sidecar_path(&wedding_copy).exists());
+        // No copy is deleted for its age: only the user decides.
+        assert_eq!(list[2].copy, wedding_copy);
+        assert!(list[2].older_than_saved());
+        assert!(wedding_copy.exists() && sidecar_path(&wedding_copy).exists());
         assert!(wedding.exists(), "the user's file is never touched");
         assert!(!gone.exists() && !orphan.exists());
         assert!(list_recoveries(&dir.path().join("missing")).is_empty());
+        // Opening the project asks about its copy the same way, and deletes nothing either.
+        let again = recovery_for(&wedding_copy, false).expect("still there");
+        assert!(again.older_than_saved() && again.problem.is_none());
+        assert!(wedding_copy.exists());
+    }
+
+    /// A save deletes the recovery copy this session wrote, once the file holds what the copy
+    /// does. A copy an earlier session left under the same name is not the project's: the
+    /// recovery bar still offers it, and saving must not take that decision away.
+    #[test]
+    fn a_save_deletes_only_the_copy_this_session_wrote() {
+        let dir = TempDir::new("own-copy");
+        let autosave = dir.path().join("Autosave");
+        let films = dir.path().join("Films");
+        fs::create_dir_all(&films).unwrap();
+        let project = crate::demo::demo().project;
+        let trip = films.join("Trip.framecut");
+        let listed = |autosave: &Path| -> Vec<String> {
+            list_recoveries(autosave)
+                .into_iter()
+                .map(|r| r.name)
+                .collect()
+        };
+        // A save of the project as it is now, as the workspace records one.
+        let save_now = |file: &mut ProjectFile, to: &Path| {
+            let generation = file.generation();
+            record_save(file, generation, to.to_path_buf(), Some(&autosave));
+        };
+
+        // An untitled project's session ended without a decision. The next session's
+        // untitled project is saved before its first autosave: the copy is not its own.
+        let crashed = ProjectFile::new("Untitled").autosave_path(&autosave);
+        write_recovery(&project, &crashed, None, "Untitled").unwrap();
+        let mut file = ProjectFile::new("Untitled");
+        assert_eq!(file.autosave_path(&autosave), crashed, "the same name");
+        file.changed();
+        assert!(!file.has_copy());
+        project.save(&trip).unwrap();
+        save_now(&mut file, &trip);
+        assert!(!file.is_dirty());
+        assert!(crashed.exists() && sidecar_path(&crashed).exists());
+        assert_eq!(listed(&autosave), ["Untitled"]);
+        // "Don't Save" has nothing of this project's to delete either.
+        assert!(!file.take_copy());
+
+        // The same for a file with a copy from an earlier session: saving the open project
+        // leaves it, and the next launch still lists it, as older than the file.
+        let own = file.autosave_path(&autosave);
+        assert_eq!(own, ProjectFile::opened(trip.clone()).autosave_path(&autosave));
+        write_recovery(&project, &own, Some(&trip), "Trip").unwrap();
+        set_modified(&own, SystemTime::now() - Duration::from_secs(3600));
+        file.changed();
+        project.save(&trip).unwrap();
+        save_now(&mut file, &trip);
+        assert!(own.exists() && sidecar_path(&own).exists());
+        let list = list_recoveries(&autosave);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|r| r.copy == own && r.older_than_saved()));
+
+        // Autosave moves that copy aside and writes the project's own, which the save that
+        // holds it deletes, also while newer changes are waiting.
+        let aside = aside_path(&own, UNIX_EPOCH + Duration::from_secs(1_797_516_720));
+        move_recovery(&own, &aside).unwrap();
+        file.changed();
+        write_recovery(&project, &own, Some(&trip), "Trip").unwrap();
+        file.autosaved(file.generation());
+        assert!(file.has_copy() && !file.needs_autosave());
+        let held = file.generation();
+        file.changed();
+        record_save(&mut file, held, trip.clone(), Some(&autosave));
+        assert!(!own.exists() && !sidecar_path(&own).exists());
+        assert!(!file.has_copy());
+        assert!(file.is_dirty() && file.needs_autosave());
+        assert!(aside.exists(), "the earlier session's copy is still the user's");
+
+        // A copy newer than the save (autosaved while the save was written) stays until a
+        // save holds it.
+        write_recovery(&project, &own, Some(&trip), "Trip").unwrap();
+        file.autosaved(file.generation());
+        record_save(&mut file, held, trip.clone(), Some(&autosave));
+        assert!(own.exists() && file.has_copy());
+        save_now(&mut file, &trip);
+        assert!(!own.exists() && !file.has_copy() && !file.is_dirty());
+
+        // Saved under a new name while its copy holds newer changes: the copy stays under
+        // the old name, no longer the project's, and the changes get a new one.
+        file.changed();
+        write_recovery(&project, &own, Some(&trip), "Trip").unwrap();
+        file.autosaved(file.generation());
+        let cut = films.join("Cut.framecut");
+        let before = file.generation() - 1;
+        record_save(&mut file, before, cut.clone(), Some(&autosave));
+        assert!(own.exists(), "it holds changes no file has");
+        assert!(!file.has_copy() && file.needs_autosave());
+        assert_ne!(file.autosave_path(&autosave), own);
+        // "Don't Save" deletes the project's own copy and nothing else.
+        write_recovery(&project, &file.autosave_path(&autosave), Some(&cut), "Cut").unwrap();
+        file.autosaved(file.generation());
+        assert!(file.take_copy());
+        assert!(!file.take_copy());
     }
 
     /// Restore opens the copy as the original file with unsaved changes; discard renames the
@@ -602,10 +787,15 @@ mod tests {
     #[test]
     fn restore_points_at_the_original_and_discard_can_be_undone() {
         let original = PathBuf::from("D:/Films/Trip.framecut");
-        let f = ProjectFile::restored(Some(original.clone()), "Trip");
+        let mut f = ProjectFile::restored(Some(original.clone()), "Trip");
         assert_eq!(f.path(), Some(original.as_path()));
         assert!(f.is_dirty());
+        // Until the copy is under the project's name it stays offered, and the project
+        // would get a copy of its own with the next autosave.
+        assert!(f.needs_autosave() && !f.has_copy());
+        f.autosaved(f.generation());
         assert!(!f.needs_autosave(), "the copy already holds it");
+        assert!(f.has_copy(), "a save or Don't Save deletes it as the project's own");
         assert_eq!(f.window_title(), "Trip* \u{2014} Framecut");
         let dir = Path::new("C:/data");
         assert_eq!(

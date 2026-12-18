@@ -543,7 +543,7 @@ impl Workspace {
         }
         // The scripted UI bench leaves the autosave folder alone.
         if !crate::ui_bench::requested() {
-            ws.list_recoveries(cx);
+            ws.list_recoveries(false, cx);
         }
         ws
     }

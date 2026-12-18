@@ -40,7 +40,7 @@ impl Workspace {
         self.schedule_autosave(cx);
     }
 
-    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
         if self.autosave_task.is_some() || !self.file.needs_autosave() {
             return;
         }
@@ -50,9 +50,13 @@ impl Workspace {
                 .update(cx, |this, _| {
                     let dir = project_file::autosave_dir()?;
                     let path = this.file.autosave_path(&dir);
-                    // Never over a copy the recovery bar still offers.
-                    let free = this.keep_offered_copy(&path);
-                    (free && this.file.needs_autosave()).then(|| {
+                    if !this.file.needs_autosave() {
+                        return None;
+                    }
+                    // Only over the project's own copy. A file an earlier session left under
+                    // this name (the recovery bar offers it) moves aside first.
+                    let free = this.file.has_copy() || this.keep_offered_copy(&path);
+                    free.then(|| {
                         (
                             this.project.clone(),
                             path,
@@ -78,13 +82,28 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.autosave_task = None;
                 match result {
-                    Ok(()) => this.file.autosaved(generation),
+                    Ok(()) => this.autosave_written(&path, generation),
                     Err(e) => eprintln!("framecut: autosave to {} failed: {e}", path.display()),
                 }
                 // Changes made while writing get their own autosave.
                 this.schedule_autosave(cx);
             });
         }));
+    }
+
+    /// Autosave wrote the project as it was at `generation` to `copy`.
+    fn autosave_written(&mut self, copy: &Path, generation: u64) {
+        let own = project_file::autosave_dir().map(|d| self.file.autosave_path(&d));
+        if own.as_deref() != Some(copy) {
+            // Saved under another name while the copy was written: the copy stays under the
+            // old name for the next launch to offer, and this project gets one of its own.
+            return;
+        }
+        self.file.autosaved(generation);
+        // A save that finished meanwhile already holds all of it.
+        if self.file.take_saved_copy() {
+            project_file::remove_recovery(copy);
+        }
     }
 
     pub fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -161,7 +180,7 @@ impl Workspace {
         } else {
             self.show_message(format!("Opened {name}"), false, cx);
         }
-        self.offer_newer_copy(&path, cx);
+        self.offer_copy_of(&path, cx);
     }
 
     /// Makes `project`, loaded from disk, the open project with `file` as its file state, and
@@ -248,8 +267,11 @@ impl Workspace {
                 if let Some(next) = this.save_queue.pop_front() {
                     this.start_save(next, window, cx);
                 }
+                // What the user asked to do next (quit, open or restore another project) leaves
+                // this one behind, and the file holds it only as it was when the save began. A
+                // change made while it was written is asked about again, not lost.
                 if ok && let Some(then) = then {
-                    then(this, window, cx);
+                    this.confirm_discard(window, cx, then);
                 }
             });
         }));
@@ -268,16 +290,20 @@ impl Workspace {
         match result {
             Ok(()) => {
                 if self.file.id() == file {
-                    // The recovery copy of the old name is no longer needed.
-                    let old_recovery =
-                        project_file::autosave_dir().map(|d| self.file.autosave_path(&d));
-                    self.file.saved(generation, path.clone());
+                    // The project's own recovery copy goes once the file holds what it does;
+                    // a copy the recovery bar offers under the same name is not its own.
+                    let dir = project_file::autosave_dir();
+                    project_file::record_save(
+                        &mut self.file,
+                        generation,
+                        path.clone(),
+                        dir.as_deref(),
+                    );
                     if !self.file.is_dirty() {
                         self.autosave_task = None;
-                        if let Some(p) = old_recovery {
-                            project_file::remove_recovery(&p);
-                        }
                     }
+                    // Changes no copy holds any more get their own.
+                    self.schedule_autosave(cx);
                 }
                 let name = project_file::name_of(&path);
                 self.show_message(format!("Saved {name}"), false, cx);
@@ -324,17 +350,16 @@ impl Workspace {
         .detach();
     }
 
-    /// "Don't Save": the project's recovery copy goes too, so a copy found at the next launch
-    /// always means Framecut ended without the user deciding. A copy the recovery bar offers
-    /// (from an earlier session) stays until the user decides about it there.
+    /// "Don't Save": the project's own recovery copy goes too, so a copy found at the next
+    /// launch always means Framecut ended without the user deciding. A copy an earlier
+    /// session left under the same name (the recovery bar offers it) is not this project's
+    /// and stays until the user decides about it there.
     fn forget_recovery_copy(&mut self) {
         self.autosave_task = None;
-        let Some(dir) = project_file::autosave_dir() else {
-            return;
-        };
-        let copy = self.file.autosave_path(&dir);
-        if !self.recovery.offers(&copy) {
-            project_file::remove_recovery(&copy);
+        if self.file.take_copy()
+            && let Some(dir) = project_file::autosave_dir()
+        {
+            project_file::remove_recovery(&self.file.autosave_path(&dir));
         }
     }
 
