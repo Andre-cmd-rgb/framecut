@@ -11,13 +11,15 @@
 //! timeline.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
-    SharedString, Style, Subscription, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, fill, point, prelude::*, px, relative, size,
+    Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
+    KeyBinding, KeyBindingContextPredicate, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, Subscription, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -58,9 +60,15 @@ actions!(
 pub const CONTEXT: &str = "TextInput";
 
 /// The keys a focused field handles itself. Bound in the `TextInput` context, which is deeper
-/// than `Editor`, so these win while a field has focus.
-pub fn key_bindings() -> Vec<KeyBinding> {
+/// than `Editor`, so these win while a field has focus. `secondary-` (Ctrl, or Cmd on macOS)
+/// needs the host OS, which only `KeyBinding::load` resolves; `KeyBinding::new` panics on it.
+pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
     let c = Some(CONTEXT);
+    let predicate = Rc::new(KeyBindingContextPredicate::parse(CONTEXT).expect("valid key context"));
+    let secondary = |key: &str, action: Box<dyn Action>| {
+        KeyBinding::load(key, action, Some(Rc::clone(&predicate)), false, None, cx)
+            .expect("valid key binding")
+    };
     vec![
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("shift-backspace", Backspace, c),
@@ -75,10 +83,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", End, c),
         KeyBinding::new("shift-home", SelectHome, c),
         KeyBinding::new("shift-end", SelectEnd, c),
-        KeyBinding::new("secondary-a", SelectAll, c),
-        KeyBinding::new("secondary-c", Copy, c),
-        KeyBinding::new("secondary-x", Cut, c),
-        KeyBinding::new("secondary-v", Paste, c),
+        secondary("secondary-a", Box::new(SelectAll)),
+        secondary("secondary-c", Box::new(Copy)),
+        secondary("secondary-x", Box::new(Cut)),
+        secondary("secondary-v", Box::new(Paste)),
         KeyBinding::new("enter", Confirm, c),
         KeyBinding::new("shift-enter", Newline, c),
         KeyBinding::new("escape", Cancel, c),

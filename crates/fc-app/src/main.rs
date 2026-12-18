@@ -89,7 +89,7 @@ fn main() {
         .with_assets(icons::Assets)
         .run(move |cx| {
             cx.bind_keys(commands::key_bindings(cx));
-            cx.bind_keys(ui::text_input::key_bindings());
+            cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::value_field::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
