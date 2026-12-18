@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{EncodePreferences, ProviderRegistry};
 use fc_playback::SourceResolver;
-use fc_power::{ExportPolicy, PowerProfile};
+use fc_power::{DECODE_THREADS_MAX, ExportPolicy, PowerProfile};
 use fc_timeline::Sequence;
 
 use crate::Preset;
@@ -130,6 +130,9 @@ impl ExportThreads {
     /// one thread; when they decode in software (C075, 10-bit 4:2:2 HEVC), decoding is the
     /// heavier side and gets five eighths (single runs bracket it: 6/2 and 3/5 both beat
     /// 8 + 8). A software encoder splits the budget evenly, which is not measured yet.
+    ///
+    /// Decoding gets at most [`DECODE_THREADS_MAX`], like any one decode session; on
+    /// machines with that many cores the rest of its share stays unused.
     pub fn split(budget: u16, work: ExportWork) -> ExportThreads {
         let budget = budget.max(1);
         let encode = match work {
@@ -141,18 +144,19 @@ impl ExportThreads {
                 software_encode: true,
                 ..
             } => budget.div_ceil(2),
-            _ => (budget * 3 + 4) / 8,
+            // In u32: three times a large budget doesn't fit in u16.
+            _ => ((u32::from(budget) * 3 + 4) / 8) as u16,
         };
         let encode = encode.clamp(1, budget.saturating_sub(1).max(1));
         ExportThreads {
-            decode: budget.saturating_sub(encode).max(1),
+            decode: budget.saturating_sub(encode).clamp(1, DECODE_THREADS_MAX),
             encode,
         }
     }
 
-    /// Both sides together.
+    /// Both sides together, saturating at `u16::MAX`.
     pub fn total(self) -> u16 {
-        self.decode + self.encode
+        self.decode.saturating_add(self.encode)
     }
 }
 
@@ -249,16 +253,38 @@ mod tests {
 
     #[test]
     fn decoding_and_encoding_share_one_budget() {
-        for budget in 0..=64 {
+        // Every budget a machine could report, and the largest ones a u16 holds.
+        for budget in (0..=256).chain(u16::MAX - 8..=u16::MAX) {
             for work in WORK {
                 let s = ExportThreads::split(budget, work);
                 assert!(s.decode >= 1 && s.encode >= 1, "{budget} {work:?}: {s:?}");
-                assert_eq!(s.total(), budget.max(2), "{budget} {work:?}: {s:?}");
+                assert!(s.decode <= DECODE_THREADS_MAX, "{budget} {work:?}: {s:?}");
+                if s.decode < DECODE_THREADS_MAX {
+                    assert_eq!(s.total(), budget.max(2), "{budget} {work:?}: {s:?}");
+                } else {
+                    assert!(s.total() <= budget, "{budget} {work:?}: {s:?}");
+                }
                 if !work.software_decode {
                     assert_eq!(s.decode, 1, "{budget} {work:?}: {s:?}");
                 }
             }
         }
+        // A 32-core machine: decoding stops at the cap, encoding keeps its share.
+        assert_eq!(
+            ExportThreads::split(32, WORK[1]),
+            ExportThreads {
+                decode: DECODE_THREADS_MAX,
+                encode: 12
+            }
+        );
+        assert_eq!(
+            ExportThreads {
+                decode: u16::MAX,
+                encode: 1
+            }
+            .total(),
+            u16::MAX
+        );
         // The plugged-in budget of an 8-core machine, as measured.
         let split = |d, e| ExportThreads::split(8, WORK[usize::from(d) + 2 * usize::from(e)]);
         assert_eq!(
