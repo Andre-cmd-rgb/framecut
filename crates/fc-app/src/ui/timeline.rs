@@ -67,6 +67,11 @@ const DRAG_START_PX: f32 = 3.0;
 const CULL_MARGIN_PX: f64 = 48.0;
 /// While a scrub is held past the lanes' edge, the timeline scrolls this often.
 const AUTOSCROLL_STEP: Duration = Duration::from_nanos(1_000_000_000 / 30);
+/// Auto-scroll stops with the end of the sequence this far inside the lanes' right edge.
+const AUTOSCROLL_END_PX: f64 = 48.0;
+/// A wheel or a swipe scrolls until the end of the sequence is at this share of the lanes'
+/// width from their left edge: room to see what follows the last clip, never an empty view.
+const SCROLL_END_SHARE: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineDrag {
@@ -321,6 +326,10 @@ struct ClipBox {
     height: f32,
     /// The picture at the clip's head, when there is room for one: width and height.
     thumb: Option<(f32, f32)>,
+    /// The clip starts (ends) off screen: the box was cut at the lanes' edge, and that side
+    /// of it is not the clip's edge.
+    cut_left: bool,
+    cut_right: bool,
 }
 
 /// The box of a clip from `start` lasting `duration` in a lane `lanes_w` pixels wide with rows
@@ -352,7 +361,26 @@ fn clip_box(
         width,
         height,
         thumb,
+        cut_left: x < -4.0,
+        cut_right: x + w > lanes_w + 4.0,
     })
+}
+
+/// Where a press trims a clip drawn in `b`: the grab zones at its head and tail. An edge that
+/// is off screen (`edges`: head, tail on screen) has none, so the lanes' own edge never trims a
+/// clip that only passes through it. A zone stays inside the clip's box: a clip narrower than
+/// a zone is all zone (the tail's, which lies over the head's), and never reaches over the
+/// clips next to it.
+fn edge_zones(
+    b: Bounds<Pixels>,
+    edges: (bool, bool),
+) -> (Option<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
+    let grab = px(EDGE_GRAB).min(b.size.width);
+    let zone = |x| Bounds::new(point(x, b.origin.y), size(grab, b.size.height));
+    (
+        edges.0.then(|| zone(b.origin.x)),
+        edges.1.then(|| zone(b.right() - grab)),
+    )
 }
 
 /// The scroll offset that keeps `0..content` inside a view `view` tall.
@@ -606,8 +634,19 @@ impl Workspace {
             return false;
         }
         let step = (over.abs() * 0.5).clamp(4.0, 80.0) * over.signum();
-        self.tl.scale.scroll_by_px(step);
-        let edge = if over < 0.0 { 0.0 } else { self.lanes_width() };
+        let width = self.lanes_width();
+        // To the right, until the end of the sequence is in view: the playhead stops on the
+        // last frame, and the view must not run on without it.
+        let end = self.sequence().duration();
+        let limit = self.tl.scale.scroll_showing(end, width, AUTOSCROLL_END_PX);
+        let before = self.tl.scale.scroll_frames;
+        self.tl.scale.scroll_by_px_to(step, limit);
+        if self.tl.scale.scroll_frames == before {
+            // At the start, or with the end in view: nothing to scroll to or to redraw. The
+            // pointer has to cross the lanes to scroll the other way, which starts it again.
+            return false;
+        }
+        let edge = if over < 0.0 { 0.0 } else { width };
         let t = self.tl.scale.time_at_x(edge, Rounding::Down);
         self.scrub_to(t, cx);
         cx.notify();
@@ -978,7 +1017,12 @@ impl Workspace {
             } else {
                 (-dx, -dy)
             };
-            self.tl.scale.scroll_by_px(along);
+            let end = self.sequence().duration();
+            let limit = self
+                .tl
+                .scale
+                .scroll_showing(end, width, width * (1.0 - SCROLL_END_SHARE));
+            self.tl.scale.scroll_by_px_to(along, limit);
             if down != 0.0 {
                 let content = self.rows_height();
                 self.tl.scroll_y =
@@ -1158,6 +1202,7 @@ impl Workspace {
             wave: kind == TrackKind::Audio && b.width > 24.0,
             opacity,
             interactive,
+            edges: (!b.cut_left, !b.cut_right),
         })
     }
 
@@ -1670,6 +1715,8 @@ struct ClipPaint {
     opacity: f32,
     /// Takes presses: not on a locked track, not a ghost or a drag's preview.
     interactive: bool,
+    /// Whether its head and its tail are on screen, to be trimmed there.
+    edges: (bool, bool),
 }
 
 /// One lane, top to bottom, in the lanes' coordinates.
@@ -1724,8 +1771,9 @@ struct ClipHits {
     /// Index in [`LanesPaint::clips`].
     index: usize,
     body: Hitbox,
-    head: Hitbox,
-    tail: Hitbox,
+    /// The grab zones of the edges that are on screen (see [`edge_zones`]).
+    head: Option<Hitbox>,
+    tail: Option<Hitbox>,
 }
 
 struct LaneHits {
@@ -1737,10 +1785,11 @@ impl LaneHits {
     /// The clip and zone under the pointer. Edges lie over the body, the tail over the head
     /// (on clips narrower than two grab zones).
     fn target(&self, painted: &LanesPaint, window: &Window) -> Option<(ClipId, Zone)> {
+        let over = |zone: &Option<Hitbox>| zone.as_ref().is_some_and(|z| z.is_hovered(window));
         self.clips.iter().rev().find_map(|h| {
-            let zone = if h.tail.is_hovered(window) {
+            let zone = if over(&h.tail) {
                 Zone::Edge(Edge::Out)
-            } else if h.head.is_hovered(window) {
+            } else if over(&h.head) {
                 Zone::Edge(Edge::In)
             } else if h.body.is_hovered(window) {
                 Zone::Body
@@ -1773,7 +1822,6 @@ fn offset(b: Bounds<Pixels>, by: Point<Pixels>) -> Bounds<Pixels> {
 
 fn prepaint_lanes(painted: &LanesPaint, bounds: Bounds<Pixels>, window: &mut Window) -> LaneHits {
     let area = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-    let grab = px(EDGE_GRAB);
     let clips = painted
         .clips
         .iter()
@@ -1781,12 +1829,12 @@ fn prepaint_lanes(painted: &LanesPaint, bounds: Bounds<Pixels>, window: &mut Win
         .filter(|(_, c)| c.interactive)
         .map(|(index, c)| {
             let b = offset(c.bounds, bounds.origin);
-            let edge = |x| Bounds::new(point(x, b.origin.y), size(grab, b.size.height));
+            let (head, tail) = edge_zones(b, c.edges);
             ClipHits {
                 index,
                 body: window.insert_hitbox(b, HitboxBehavior::Normal),
-                head: window.insert_hitbox(edge(b.origin.x), HitboxBehavior::Normal),
-                tail: window.insert_hitbox(edge(b.right() - grab), HitboxBehavior::Normal),
+                head: head.map(|z| window.insert_hitbox(z, HitboxBehavior::Normal)),
+                tail: tail.map(|z| window.insert_hitbox(z, HitboxBehavior::Normal)),
             }
         })
         .collect();
@@ -1908,8 +1956,9 @@ fn paint_lanes(
 
     for h in &hits.clips {
         window.set_cursor_style(CursorStyle::PointingHand, &h.body);
-        window.set_cursor_style(CursorStyle::ResizeLeftRight, &h.head);
-        window.set_cursor_style(CursorStyle::ResizeLeftRight, &h.tail);
+        for edge in [&h.head, &h.tail].into_iter().flatten() {
+            window.set_cursor_style(CursorStyle::ResizeLeftRight, edge);
+        }
     }
 
     let hits = Rc::new(hits);

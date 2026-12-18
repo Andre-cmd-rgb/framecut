@@ -79,6 +79,24 @@ impl TimeScale {
         self.scroll_frames = (self.scroll_frames + dx / self.px_per_frame).max(0.0);
     }
 
+    /// Scrolls by `dx` pixels like [`TimeScale::scroll_by_px`], but to the right no further
+    /// than the scroll position `limit` (in frames), so a wheel, a swipe's momentum or
+    /// auto-scroll can't run on into empty time. A view already past the limit (the sequence
+    /// got shorter, or a zoom moved it) stays where it is until it is scrolled back.
+    pub fn scroll_by_px_to(&mut self, dx: f64, limit: f64) {
+        let from = self.scroll_frames;
+        self.scroll_by_px(dx);
+        if dx > 0.0 {
+            self.scroll_frames = self.scroll_frames.min(limit.max(from));
+        }
+    }
+
+    /// The scroll position (in frames) that puts `time` `inset` pixels left of the right edge
+    /// of a view `width` pixels wide; zero when it is there without scrolling.
+    pub fn scroll_showing(&self, time: Time, width: f64, inset: f64) -> f64 {
+        (self.frames_f64(time) - (width - inset) / self.px_per_frame).max(0.0)
+    }
+
     /// Fits `duration` (plus a small margin) into `width` pixels and scrolls to the start.
     pub fn fit(&mut self, duration: Time, width: f64) {
         let frames = self.frames_f64(duration).max(self.rate.as_f64() * 5.0);
@@ -236,6 +254,55 @@ mod tests {
         s.fit(secs(60), 1440.0);
         assert!(s.x_of(secs(60)) <= 1440.0);
         assert_eq!(s.scroll_frames, 0.0);
+    }
+
+    /// Scrolling right stops where the end of the sequence is still in view; it never jumps
+    /// a view back that is already further, and scrolling left is never held.
+    #[test]
+    fn scrolling_stops_at_the_end_of_the_sequence() {
+        let mut s = TimeScale::new(FrameRate::FPS_24);
+        s.px_per_frame = 2.0;
+        let (end, width) = (secs(100), 1000.0); // 2400 frames, 500 frames in view
+        // The end in the middle of the view, and 48 px inside its right edge.
+        let middle = s.scroll_showing(end, width, width / 2.0);
+        assert_eq!(middle, 2400.0 - 250.0);
+        let inside = s.scroll_showing(end, width, 48.0);
+        assert_eq!(inside, 2400.0 - 476.0);
+        assert!((s.x_of(end) - 4800.0).abs() < 1e-9);
+        // A sequence shorter than the view never scrolls.
+        assert_eq!(s.scroll_showing(secs(5), width, 48.0), 0.0);
+
+        s.scroll_by_px_to(600.0, middle);
+        assert_eq!(s.scroll_frames, 300.0, "inside the sequence: as asked");
+        s.scroll_by_px_to(1e9, middle);
+        assert_eq!(s.scroll_frames, middle, "held at the limit");
+        assert_eq!(s.x_of(end), width / 2.0);
+        s.scroll_by_px_to(50.0, middle);
+        assert_eq!(s.scroll_frames, middle);
+        s.scroll_by_px_to(-100.0, middle);
+        assert_eq!(s.scroll_frames, middle - 50.0, "back is free");
+        s.scroll_by_px_to(-1e9, middle);
+        assert_eq!(s.scroll_frames, 0.0);
+
+        // Already past the limit: stays, never jumps back, and comes back by scrolling left.
+        s.scroll_frames = 5000.0;
+        s.scroll_by_px_to(40.0, middle);
+        assert_eq!(s.scroll_frames, 5000.0);
+        s.scroll_by_px_to(-40.0, middle);
+        assert_eq!(s.scroll_frames, 4980.0);
+
+        // Hours into a long timeline at 60 fps, a one-pixel scroll still moves by one pixel.
+        let mut long = TimeScale::new(FrameRate::FPS_60);
+        long.px_per_frame = 60.0;
+        long.scroll_frames = 10.0 * 3600.0 * 60.0; // ten hours in
+        let x = long.x_of(secs(10 * 3600) + FrameRate::FPS_60.time_of_frame(7));
+        assert_eq!(x, 420.0);
+        long.scroll_by_px_to(1.0, f64::MAX);
+        assert!((long.x_of(secs(10 * 3600)) + 1.0).abs() < 1e-6);
+        assert_eq!(
+            long.time_at_x(421.0, Rounding::Down),
+            secs(10 * 3600) + FrameRate::FPS_60.time_of_frame(7)
+        );
     }
 
     #[test]
