@@ -115,12 +115,19 @@ impl AudioOutput {
     /// default device changed or was unplugged. The clock keeps its handles and holds at the
     /// current time. The new stream is paused and empty, and its format may differ: check
     /// the returned format, reopen decoders if it changed, refill, then play.
+    ///
+    /// If no stream opens, the old one stays, paused with its queued audio, and the clock
+    /// holds at the same time and follows it again once it plays.
     pub fn reopen(&mut self) -> Result<AudioFormat, AudioError> {
         let at = self.clock.now();
         self.device.feeder.set_playing(false);
         // A dead stream may refuse to pause; it is dropped below either way.
         let _ = self.device.stream.pause();
-        self.device = Device::open(&self.options, &self.clock, at)?;
+        let (options, clock) = (&self.options, &self.clock);
+        self.device = self
+            .device
+            .feeder
+            .reopen_with(|| Device::open(options, clock, at))?;
         Ok(self.format())
     }
 

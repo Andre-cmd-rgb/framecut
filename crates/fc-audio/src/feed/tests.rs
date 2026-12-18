@@ -648,6 +648,70 @@ fn a_new_stream_on_the_same_clock_ignores_the_old_one() {
 }
 
 #[test]
+fn a_failed_reopen_gives_the_clock_back_to_the_old_stream() {
+    // Reopening pauses the old stream, then a new stream at another rate takes the clock over
+    // (a new feeder) before its device fails to start. The old stream must own the clock
+    // again: held where the sound stopped, then moved on by its own periods at its own base
+    // and rate once it plays.
+    let mut rig = Rig::new(RATE as usize);
+    rig.push(Time::ZERO, 24_000, 0.1);
+    rig.feeder.set_playing(true);
+    for p in 0..6u64 {
+        rig.period(p * 10 * MS, PERIOD, 20 * MS);
+    }
+    let at = rig.now(65 * MS);
+    assert_eq!(at, ms(45));
+    rig.feeder.set_playing(false);
+    let other = AudioFormat {
+        sample_rate: 44_100,
+        channels: 1,
+    };
+    let clock = rig.clock.clone();
+    let opened = rig.feeder.reopen_with(|| {
+        // The new stream's feeder exists for a moment, then its device refuses to start.
+        let _new = Feeder::new(other, 4410, clock, ms(3_000));
+        Err::<(), _>(AudioError::Device("refused".into()))
+    });
+    assert!(matches!(opened, Err(AudioError::Device(_))), "{opened:?}");
+    assert_eq!(rig.now(66 * MS), at);
+    assert!(!rig.clock.is_running());
+    assert_eq!(
+        rig.clock.read().0.ticks_per_sec,
+        i64::from(RATE) * SUBFRAMES
+    );
+
+    // While paused the old stream plays silence and leaves its audio queued.
+    let out = rig.period(80 * MS, PERIOD, 20 * MS);
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert_eq!(rig.now(95 * MS), at);
+
+    // The device kept the 15 ms it had queued (45..60 ms) across the pause, so periods after
+    // play are heard 35 ms later, in line with the held position.
+    rig.at(100 * MS);
+    rig.feeder.set_playing(true);
+    for p in 0..3u64 {
+        let out = rig.period((100 + 10 * p) * MS, PERIOD, 35 * MS);
+        assert!(out.iter().all(|&s| s == 0.1), "the old audio plays on");
+    }
+    assert_eq!(rig.now(120 * MS), at);
+    assert_eq!(rig.now(145 * MS), at + ms(25));
+    assert_eq!(rig.feeder.shared().underruns(), (0, 0));
+
+    // A reopen that succeeds hands the clock to the new stream, as before.
+    rig.feeder.set_playing(false);
+    let at = rig.now(150 * MS);
+    let clock = rig.clock.clone();
+    let (mut feeder, _callback) = rig
+        .feeder
+        .reopen_with(|| Ok(Feeder::new(other, 4410, clock, at)))
+        .unwrap();
+    assert_eq!(rig.now(151 * MS), at);
+    assert_eq!(rig.clock.read().0.ticks_per_sec, 44_100 * SUBFRAMES);
+    feeder.flush_to(ms(500));
+    assert_eq!(rig.now(152 * MS), ms(500));
+}
+
+#[test]
 fn flush_while_paused_moves_the_held_clock() {
     let mut rig = Rig::new(RATE as usize);
     rig.at(5 * MS);

@@ -729,6 +729,27 @@ impl Feeder {
     pub(crate) fn finish(&mut self) {
         self.shared.ending.store(true, Ordering::Relaxed);
     }
+
+    /// Opens a new stream on this feeder's clock with `open` (which makes a new [`Feeder`]
+    /// and so takes the clock over in a new generation). If `open` fails, this paused feeder
+    /// takes the clock back as it was: held at the same position against its own base and
+    /// rate, in a generation its callback follows. Without that, the clock would keep the
+    /// abandoned stream's base and rate, and this stream's callback couldn't move it until
+    /// the next play, pause or seek, and would then count from the wrong base.
+    pub(crate) fn reopen_with<D>(
+        &mut self,
+        open: impl FnOnce() -> Result<D, AudioError>,
+    ) -> Result<D, AudioError> {
+        debug_assert!(!self.playing, "pause before reopening");
+        let (line, _) = self.shared.clock.read();
+        open().inspect_err(|_| {
+            self.command.generation = self
+                .shared
+                .clock
+                .control(|_, now| line.hold(line.position_at(now), now, false));
+            self.publish();
+        })
+    }
 }
 
 #[cfg(test)]
