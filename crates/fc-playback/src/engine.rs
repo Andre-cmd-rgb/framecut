@@ -1224,8 +1224,9 @@ fn decode_frame(
         if report.decoder == DecoderUse::None {
             report.decoder = decoder;
         }
-        report.label = Some(Arc::clone(&cursor.label));
         let result = cursor.frame_at_with(t, control);
+        // After decoding: a fallback to software renames the path.
+        report.label = Some(Arc::clone(&cursor.label));
         report.add(cursor.take_stats());
         match result {
             Ok(frame) => {
@@ -2325,6 +2326,9 @@ mod tests {
         stall_ms: AtomicU64,
         /// How long opening a decoder takes, in milliseconds.
         open_ms: AtomicU64,
+        /// Frames from one keyframe to the next: a seek decodes from the keyframe at or before
+        /// its target (1: every frame is one).
+        gop: AtomicI64,
     }
 
     impl Default for Counts {
@@ -2340,6 +2344,7 @@ mod tests {
                 stall_at: AtomicI64::new(-1),
                 stall_ms: AtomicU64::new(0),
                 open_ms: AtomicU64::new(0),
+                gop: AtomicI64::new(1),
             }
         }
     }
@@ -2379,6 +2384,10 @@ mod tests {
         next: i64,
         frames: i64,
         counts: Arc<Counts>,
+        /// The frame a seek asked for, while its preroll is decoded.
+        target: Option<i64>,
+        /// Frames this session decoded.
+        decoded: u64,
     }
 
     impl Drop for Session {
@@ -2391,14 +2400,66 @@ mod tests {
         fn info(&self) -> &VideoSessionInfo {
             &self.info
         }
+        fn counters(&self) -> fc_media::DecodeCounters {
+            fc_media::DecodeCounters {
+                packets: self.decoded,
+                frames: self.decoded,
+            }
+        }
         fn seek(&mut self, time: Time) -> Result<(), MediaError> {
-            self.counts.seeks.fetch_add(1, Ordering::SeqCst);
-            self.next = RATE
-                .frame_at(time, Rounding::Down)
-                .clamp(0, self.frames - 1);
-            Ok(())
+            self.seek_with(time, &DecodeControl::none())
         }
         fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+            self.next_frame_with(&DecodeControl::none())
+        }
+        /// Seeks to the keyframe before the target (every `gop` frames); seeking again to a
+        /// target still being reached goes on with its preroll, like FFmpeg's.
+        fn seek_with(&mut self, time: Time, control: &DecodeControl) -> Result<(), MediaError> {
+            control.check()?;
+            let target = RATE
+                .frame_at(time, Rounding::Down)
+                .clamp(0, self.frames - 1);
+            if self.target == Some(target) {
+                return Ok(());
+            }
+            self.counts.seeks.fetch_add(1, Ordering::SeqCst);
+            let gop = self.counts.gop.load(Ordering::SeqCst).max(1);
+            self.next = target - target % gop;
+            self.target = Some(target);
+            Ok(())
+        }
+        /// Decodes the preroll to a seek target without returning it, stopping between frames
+        /// once cancelled.
+        fn next_frame_with(
+            &mut self,
+            control: &DecodeControl,
+        ) -> Result<Option<VideoFrame>, MediaError> {
+            loop {
+                control.check()?;
+                let frame = self.decode()?;
+                match (&frame, self.target) {
+                    (Some(f), Some(t)) if i64::from(f.visible.x) < t => continue,
+                    _ => {
+                        self.target = None;
+                        return Ok(frame);
+                    }
+                }
+            }
+        }
+        fn switch_source(&mut self, path: &Path, _: u32) -> Result<bool, MediaError> {
+            let alt = path.extension().is_some_and(|e| e == "alt");
+            if alt != self.alt {
+                return Ok(false);
+            }
+            self.counts.switches.fetch_add(1, Ordering::SeqCst);
+            self.id = source_id(path);
+            self.target = None;
+            Ok(true)
+        }
+    }
+
+    impl Session {
+        fn decode(&mut self) -> Result<Option<VideoFrame>, MediaError> {
             if self.next >= self.frames {
                 return Ok(None);
             }
@@ -2418,6 +2479,7 @@ mod tests {
             }
             let n = self.next;
             self.next += 1;
+            self.decoded += 1;
             c.decoded.fetch_add(1, Ordering::SeqCst);
             c.live.fetch_add(1, Ordering::SeqCst);
             Ok(Some(VideoFrame {
@@ -2442,15 +2504,6 @@ mod tests {
                 color: ColorTags::UNKNOWN,
                 data: FrameData::Cpu(Arc::new(Planes(c.live.clone()))),
             }))
-        }
-        fn switch_source(&mut self, path: &Path, _: u32) -> Result<bool, MediaError> {
-            let alt = path.extension().is_some_and(|e| e == "alt");
-            if alt != self.alt {
-                return Ok(false);
-            }
-            self.counts.switches.fetch_add(1, Ordering::SeqCst);
-            self.id = source_id(path);
-            Ok(true)
         }
     }
 
@@ -2488,6 +2541,8 @@ mod tests {
                 next: 0,
                 frames: self.frames,
                 counts: self.counts.clone(),
+                target: None,
+                decoded: 0,
             }))
         }
         fn open_audio(
@@ -2823,6 +2878,56 @@ mod tests {
             "stopped long before the 110th frame: {decoded}"
         );
         assert_eq!(r.screen.shown(), vec![Some((1, 0)), Some((1, 4000))]);
+    }
+
+    /// Four-second groups of pictures: a seek late in one decodes up to 239 hidden frames.
+    fn long_gops() -> Rig {
+        let r = rig_with(Duration::from_millis(3), EngineConfig::default());
+        r.counts.gop.store(240, Ordering::SeqCst);
+        r
+    }
+
+    #[test]
+    fn a_newer_seek_stops_a_long_preroll() {
+        let r = long_gops();
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        let before = r.counts.decoded.load(Ordering::SeqCst);
+        // From the keyframe at 4080: 120 hidden frames, a third of a second or more.
+        r.engine.seek(RATE.time_of_frame(4200));
+        let slow = last_id(&r.engine);
+        wait_started(&r.engine, slow);
+        std::thread::sleep(Duration::from_millis(40));
+        r.engine.seek(RATE.time_of_frame(10));
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.index, i.exact), (10, Some(true)));
+        // Frames 0 to 9 decoded and not returned, then 10 and the one after it.
+        assert_eq!((i.frames, i.hidden), (12, 10), "{i:?}");
+        assert_eq!(r.engine.interaction(slow).unwrap().fate, Fate::Cancelled);
+        let decoded = r.counts.decoded.load(Ordering::SeqCst) - before;
+        assert!(decoded < 100, "the preroll stopped early: {decoded}");
+        assert_eq!(r.screen.shown(), vec![Some((1, 0)), Some((1, 10))]);
+    }
+
+    #[test]
+    fn a_cancelled_preroll_goes_on_when_its_frame_is_wanted_again() {
+        let r = long_gops();
+        let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+        r.engine.set_timeline(seq.clone(), resolver.clone());
+        r.screen.wait(|s| s.len() == 1);
+        let before = r.counts.decoded.load(Ordering::SeqCst);
+        r.engine.seek(RATE.time_of_frame(4200));
+        wait_started(&r.engine, last_id(&r.engine));
+        std::thread::sleep(Duration::from_millis(40));
+        // An edit: the frame under the playhead is decoded again from the start, and the
+        // decoder's seek goes on from where the cancelled one stopped.
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.last() == Some(&Some((1, 4200))));
+        let decoded = r.counts.decoded.load(Ordering::SeqCst) - before;
+        // 120 hidden frames, the frame and the one after it: nothing decoded twice.
+        assert_eq!(decoded, 122);
+        assert_eq!(r.screen.shown(), vec![Some((1, 0)), Some((1, 4200))]);
     }
 
     #[test]

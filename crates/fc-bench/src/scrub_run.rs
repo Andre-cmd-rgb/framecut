@@ -52,8 +52,27 @@ impl Shows {
     }
 }
 
-/// How long the run waits for a picture before calling it missing.
-const PATIENCE: Duration = Duration::from_secs(3);
+/// How long the run waits for a picture before calling it missing: long, so a stall of the
+/// machine shows as latency rather than as a missing picture.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Resolves every preview to the original file (`--originals`): scrubbing the camera files
+/// themselves, with their long decodes and groups of pictures, instead of proxies.
+#[derive(Debug)]
+struct Originals(Arc<dyn SourceResolver>);
+
+impl SourceResolver for Originals {
+    fn preview(
+        &self,
+        media: fc_core::MediaId,
+        _: fc_power::PreviewCeiling,
+    ) -> Option<fc_playback::ResolvedSource> {
+        self.0.original(media)
+    }
+    fn original(&self, media: fc_core::MediaId) -> Option<fc_playback::ResolvedSource> {
+        self.0.original(media)
+    }
+}
 
 fn sleep_until(at: Instant) {
     let now = Instant::now();
@@ -114,7 +133,11 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     for (id, path) in &script.media {
         resolver.insert(*id, path);
     }
-    let resolver: Arc<dyn SourceResolver> = Arc::new(resolver);
+    let resolver: Arc<dyn SourceResolver> = if args.originals {
+        Arc::new(Originals(Arc::new(resolver)))
+    } else {
+        Arc::new(resolver)
+    };
     let config = EngineConfig {
         audio: false,
         ..EngineConfig::default()
@@ -230,7 +253,11 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let assessment = scrub::assess(&records, &cold, &isolated, &gestures);
     let report = ScrubReport {
         label: args.label.clone(),
-        script: script.description.clone(),
+        script: if args.originals {
+            format!("{}, originals", script.description)
+        } else {
+            script.description.clone()
+        },
         fps: args.fps.as_f64(),
         adapter: device.adapter_name().to_string(),
         profile: match profile.kind {

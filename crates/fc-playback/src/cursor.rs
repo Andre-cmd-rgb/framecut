@@ -29,6 +29,8 @@ pub(crate) struct Cursor {
     /// it keeps the label too.
     pub label: Arc<str>,
     session: Box<dyn VideoSession>,
+    /// The decode path `label` names; a session may change it (hardware turned down).
+    path_shown: DecodePath,
     current: Option<VideoFrame>,
     next: Option<VideoFrame>,
     /// `next` hasn't been read yet (a cancelled read): read it before using it.
@@ -63,6 +65,7 @@ impl Cursor {
         Cursor {
             path,
             label,
+            path_shown: session.info().path.clone(),
             session,
             current: None,
             next: None,
@@ -78,8 +81,7 @@ impl Cursor {
         if self.at_end {
             return Ok(None);
         }
-        control.check()?;
-        let f = self.session.next_frame()?;
+        let f = self.session.next_frame_with(control)?;
         if f.is_none() {
             self.at_end = true;
         } else {
@@ -93,7 +95,7 @@ impl Cursor {
         self.current = None;
         self.next = None;
         self.need_next = false;
-        self.session.seek(t)?;
+        self.session.seek_with(t, control)?;
         self.seeks += 1;
         self.at_end = false;
         self.current = self.pull(control)?;
@@ -120,6 +122,11 @@ impl Cursor {
         control: &DecodeControl,
     ) -> Result<Option<VideoFrame>, MediaError> {
         let result = self.advance(t, control);
+        if self.session.info().path != self.path_shown {
+            // The session changed how it decodes (hardware turned the stream down).
+            self.path_shown = self.session.info().path.clone();
+            self.label = label_of(&self.path_shown);
+        }
         if result.as_ref().is_err_and(|e| !e.is_cancelled()) {
             self.current = None;
             self.next = None;

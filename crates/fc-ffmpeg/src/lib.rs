@@ -228,11 +228,34 @@ pub(crate) fn c_path(path: &Path) -> Result<CString, MediaError> {
 
 /// Opens a container without reading any packets.
 fn open_container(path: &Path) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+    open_container_with(path, None)
+}
+
+/// [`open_container`] with an I/O interrupt callback installed before anything is read:
+/// FFmpeg calls it from blocking reads and seeks (on the thread doing them) and gives up
+/// with `AVERROR_EXIT` when it returns non-zero. It stays installed for the input's life, so
+/// its `opaque` must outlive the input. It interrupts cooperating I/O only, never codec or
+/// driver calls.
+fn open_container_with(
+    path: &Path,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<ffmpeg_next::format::context::Input, MediaError> {
     if !path.exists() {
         return Err(MediaError::NotFound(path.to_path_buf()));
     }
     let c_path = c_path(path)?;
     let mut ctx = std::ptr::null_mut();
+    if let Some(cb) = interrupt {
+        // SAFETY: a fresh context, handed to `avformat_open_input` below, which takes it over
+        // (and frees it on failure).
+        unsafe {
+            ctx = ffi::avformat_alloc_context();
+            if ctx.is_null() {
+                return Err(ff_err("open", "out of memory"));
+            }
+            (*ctx).interrupt_callback = cb;
+        }
+    }
     // SAFETY: out-parameter open; on failure FFmpeg frees the context and leaves it null.
     let r = unsafe {
         ffi::avformat_open_input(
@@ -255,7 +278,15 @@ fn open_container(path: &Path) -> Result<ffmpeg_next::format::context::Input, Me
 /// Opens a container and fills in stream parameters by reading (and if needed decoding) the
 /// first packets: what probing for the catalog needs.
 pub(crate) fn open_input(path: &Path) -> Result<ffmpeg_next::format::context::Input, MediaError> {
-    let mut input = open_container(path)?;
+    open_input_with(path, None)
+}
+
+/// [`open_input`] with an I/O interrupt callback (see [`open_container_with`]).
+fn open_input_with(
+    path: &Path,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+    let mut input = open_container_with(path, interrupt)?;
     // SAFETY: an open input context.
     let r = unsafe { ffi::avformat_find_stream_info(input.as_mut_ptr(), std::ptr::null_mut()) };
     if r < 0 {
@@ -274,7 +305,15 @@ pub(crate) fn open_input(path: &Path) -> Result<ffmpeg_next::format::context::In
 pub(crate) fn open_input_for_decoding(
     path: &Path,
 ) -> Result<ffmpeg_next::format::context::Input, MediaError> {
-    let input = open_container(path)?;
+    open_input_for_decoding_with(path, None)
+}
+
+/// [`open_input_for_decoding`] with an I/O interrupt callback (see [`open_container_with`]).
+pub(crate) fn open_input_for_decoding_with(
+    path: &Path,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+    let input = open_container_with(path, interrupt)?;
     // Containers without codec parameters in their headers (raw streams, some MPEG-TS)
     // still need the probe.
     let complete = input.streams().all(|s| {
@@ -291,7 +330,7 @@ pub(crate) fn open_input_for_decoding(
     if complete {
         Ok(input)
     } else {
-        open_input(path)
+        open_input_with(path, interrupt)
     }
 }
 

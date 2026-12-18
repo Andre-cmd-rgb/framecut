@@ -142,6 +142,13 @@ impl DecodeControl {
             Ok(())
         }
     }
+
+    /// The counter and the value it must keep, for a provider that checks from a callback
+    /// (an I/O interrupt callback, for one); `None` for a control that is never cancelled.
+    /// The counter lives as long as this control.
+    pub fn watch(&self) -> Option<(&AtomicU64, u64)> {
+        self.generation.as_deref().map(|g| (g, self.expected))
+    }
 }
 
 /// Work a video session has done since it opened, for traces. Counts only grow.
@@ -166,6 +173,27 @@ pub trait VideoSession: Send + Debug {
     fn seek(&mut self, time: Time) -> Result<(), MediaError>;
     /// The next frame in presentation order, or `None` at the end of the stream.
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError>;
+    /// [`VideoSession::seek`] that gives up with [`MediaError::Cancelled`] once `control` is
+    /// cancelled. A cancelled seek may not have moved: seek again before reading. Seeking
+    /// again to the time of a seek whose frame wasn't returned yet may go on with its
+    /// preroll instead of starting over.
+    fn seek_with(&mut self, time: Time, control: &DecodeControl) -> Result<(), MediaError> {
+        control.check()?;
+        self.seek(time)
+    }
+    /// [`VideoSession::next_frame`] that stops with [`MediaError::Cancelled`] (neither the
+    /// end of the stream nor a failure) once `control` is cancelled. Providers check as
+    /// often as they can, between packets and frames and through the preroll to a seek
+    /// target. Cancelling loses nothing: the next call, or a seek to the same time, goes on
+    /// from where this one stopped and returns exactly what it would have. The default
+    /// checks before decoding only.
+    fn next_frame_with(
+        &mut self,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        control.check()?;
+        self.next_frame()
+    }
     /// Continues with another file of the same format, keeping the decoder (and its
     /// hardware surfaces), which avoids the cost of creating a decoder at a cut. Returns
     /// `Ok(false)` and changes nothing when the formats differ or the provider can't switch.

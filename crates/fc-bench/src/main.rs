@@ -4,7 +4,7 @@
 //! framecut-bench [--script NAME] [--fps 24|25|30|60|23.976|29.97|59.94] [--seconds 90]
 //!                [--label NAME] [--profile auto|battery|plugged] [--size 1280x720] [--silent]
 //!                [--headless] [--edit-every SECONDS] [--idle-seconds 5] [--strict]
-//!                [--control LABEL | --no-control] [--seed N] [--seek-only]
+//!                [--control LABEL | --no-control] [--seed N] [--seek-only] [--originals]
 //!
 //! Scripts: cuts, single:<clip>, dissolves, dissolve-cuts, same-file, dips, titles, opacity,
 //! mixed-rate (24 fps sources; run at --fps 60), handles, film (the release gate's film; run
@@ -12,7 +12,8 @@
 //!
 //! `scrub` seeks and drags over the cuts timeline (always headless; `--seed` picks the
 //! requests, `--seek-only` sends every move as an exact seek, as the app did before scrub
-//! intents) and reports request-to-picture latencies, decoder work per request and CPU in
+//! intents, `--originals` scrubs the camera files instead of proxies) and reports
+//! request-to-picture latencies, decoder work per request and CPU in
 //! `traces/<label>.scrub.json`, with the interaction trace in
 //! `traces/<label>.interactions.jsonl`. It exits with code 2 when a final picture is missing
 //! or wrong; it keeps no baseline (compare labels by hand).
@@ -82,6 +83,8 @@ struct Args {
     seed: u64,
     /// Scrub with exact seeks only, as the app did before scrub intents.
     seek_only: bool,
+    /// Scrub the original files instead of the profile's preview choice (proxies).
+    originals: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -100,6 +103,7 @@ fn parse_args() -> Result<Args, String> {
         control: None,
         seed: 1,
         seek_only: false,
+        originals: false,
     };
     let mut strict = false;
     let mut control: Option<Option<String>> = None;
@@ -135,6 +139,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-control" => control = Some(None),
             "--seed" => a.seed = v()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--seek-only" => a.seek_only = true,
+            "--originals" => a.originals = true,
             "--idle-seconds" => {
                 a.idle_seconds = v()?.parse().map_err(|e| format!("--idle-seconds: {e}"))?;
                 if !(a.idle_seconds >= 0.0 && a.idle_seconds <= 600.0) {
