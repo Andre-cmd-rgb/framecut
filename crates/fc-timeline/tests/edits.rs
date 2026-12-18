@@ -536,6 +536,84 @@ fn ripple_delete_with_offset_sound() {
     assert_eq!(fx.seq().linked(a), [a, a_audio]);
 }
 
+/// A J-cut whose sound is on a track the delete doesn't touch: the next clip's sound starts
+/// inside the deleted clip, and a linked ripple delete moves it with its picture.
+#[test]
+fn linked_ripple_delete_moves_a_j_cut_on_another_track() {
+    let build = |music_secs| {
+        let mut fx = fx();
+        fx.append_av(0, 2);
+        let (a, _) = fx.append_av(10, 4);
+        let music = fx.append_on(fx.a2, NewClip::new(fx.music, secs(0), secs(music_secs)));
+        let ids = fx
+            .edit(Edit::Append {
+                tracks: vec![fx.v1, fx.a2],
+                clip: fx.shot(30, 4),
+            })
+            .clips;
+        let (b, sound) = (ids[0], ids[1]);
+        // B's sound starts a second before its picture, inside A.
+        fx.edit(Edit::Trim {
+            clip: sound,
+            edge: Edge::In,
+            delta: secs(-1),
+            with_linked: false,
+        });
+        let later = fx.append_on(fx.a2, NewClip::new(fx.music, secs(5), secs(2)));
+        (fx, a, b, sound, music, later)
+    };
+    let (mut fx, a, b, sound, _, later) = build(1);
+    assert_eq!(fx.clip(sound).timeline_start, secs(5));
+    // Without its sound, A's picture can't ripple away: B's sound would stay and the
+    // material after it would slide over it.
+    fx.refuse(
+        Edit::RippleDelete {
+            clip: a,
+            with_linked: false,
+        },
+        EditError::Overlap {
+            track: fx.a2,
+            first: sound,
+            second: later,
+        },
+    );
+    let edit = Edit::RippleDelete {
+        clip: a,
+        with_linked: true,
+    };
+    let (preview, created) = fx.p.preview(0, &edit).unwrap();
+    assert_eq!(fx.edit(edit), created);
+    assert_eq!(*fx.seq(), preview);
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(2)), (secs(2), secs(6))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(0), secs(2))]);
+    assert_eq!(
+        fx.spans(fx.a2),
+        [(secs(0), secs(1)), (secs(1), secs(6)), (secs(6), secs(8))]
+    );
+    assert_eq!(fx.clip(later).timeline_start, secs(6));
+    assert_eq!(
+        fx.clip(b).timeline_start - fx.clip(sound).timeline_start,
+        secs(1),
+        "the J-cut keeps its lead"
+    );
+    assert_eq!(fx.clip(sound).source_in, secs(29));
+
+    // Music that stays where the lead would move to: closing the gap would really break
+    // sync (or overlap the music), so the delete is refused.
+    let (mut fx, a, _, sound, music, _) = build(3);
+    let edit = Edit::RippleDelete {
+        clip: a,
+        with_linked: true,
+    };
+    let err = EditError::Overlap {
+        track: fx.a2,
+        first: music,
+        second: sound,
+    };
+    assert_eq!(fx.p.preview(0, &edit), Err(err.clone()));
+    fx.refuse(edit, err);
+}
+
 #[test]
 fn move_shifts_linked_clips_and_changes_track() {
     let mut fx = fx();

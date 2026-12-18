@@ -207,6 +207,9 @@ pub enum Edit {
     },
     /// Removes `clip` and closes the gap. Refused if closing it would move a clip without its
     /// linked partner ([`EditError::BreaksSync`]); include linked clips to move them together.
+    /// With `with_linked`, a partner of moving material that starts inside the removed span on
+    /// a track the delete didn't touch (a split edit's lead) moves with it, along with what
+    /// follows it on that track.
     RippleDelete {
         clip: ClipId,
         with_linked: bool,
@@ -657,12 +660,22 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
                 }
             }
             let seed: Vec<usize> = starts.iter().map(|(t, _)| *t).collect();
+            let mut from = vec![None; cx.seq.tracks.len()];
             for ti in cx.seq.ripple_tracks(&seed, start)? {
-                let from = starts
-                    .iter()
-                    .find(|(t, _)| *t == ti)
-                    .map_or(end, |(_, s)| *s);
-                cx.seq.shift_from(ti, from, -gap, &[])?;
+                from[ti] = Some(
+                    starts
+                        .iter()
+                        .find(|(t, _)| *t == ti)
+                        .map_or(end, |(_, s)| *s),
+                );
+            }
+            if *with_linked {
+                cx.seq.ripple_delete_partners(&mut from, &seed, end);
+            }
+            for (ti, from) in from.into_iter().enumerate() {
+                if let Some(from) = from {
+                    cx.seq.shift_from(ti, from, -gap, &[])?;
+                }
             }
             Ok(Created::default())
         }
@@ -1597,6 +1610,43 @@ impl Sequence {
             i += 1;
         }
         Ok(set)
+    }
+
+    /// For a linked ripple delete: moves each following track's ripple point (`from`, where
+    /// its later material starts moving) back to the start of any clip linked to moving
+    /// material, so a split edit whose sound or picture starts inside the deleted clip on a
+    /// track the delete didn't touch moves as one. Tracks the delete removed clips from
+    /// (`seed`) keep their own point; a partner left before it breaks sync and is refused
+    /// (`check_sync`). A track joining the ripple moves from `end` or its partner's start,
+    /// whichever is earlier.
+    fn ripple_delete_partners(&self, from: &mut [Option<Time>], seed: &[usize], end: Time) {
+        let mut groups = self.link_positions();
+        let mut pending: Vec<usize> = (0..from.len()).filter(|&ti| from[ti].is_some()).collect();
+        // Points only move earlier, so each pass either adds clips or ends; each link group
+        // is followed once, from the first of its clips found moving.
+        while let Some(ti) = pending.pop() {
+            let Some(at) = from[ti] else { continue };
+            for c in self.tracks[ti]
+                .clips
+                .iter()
+                .filter(|c| c.timeline_start >= at)
+            {
+                let Some(partners) = c.link.and_then(|g| groups.remove(&g)) else {
+                    continue;
+                };
+                for (tj, cj) in partners {
+                    if seed.contains(&tj) {
+                        continue;
+                    }
+                    let partner = self.tracks[tj].clips[cj].timeline_start;
+                    let point = from[tj].unwrap_or(end);
+                    if partner < point || from[tj].is_none() {
+                        from[tj] = Some(partner.min(point));
+                        pending.push(tj);
+                    }
+                }
+            }
+        }
     }
 
     /// Moves clips on track `ti` that start at or after `from` by `delta`, except `keep`.
