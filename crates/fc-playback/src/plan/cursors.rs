@@ -150,6 +150,9 @@ pub struct RunCursor {
     cursor: Cursor,
     source: SourceId,
     held: Option<(FrameLease, PictureKey)>,
+    /// Seeks and frames returned since the session opened, from the cursor's stats.
+    seeks: u32,
+    decoded: u32,
 }
 
 impl fmt::Debug for RunCursor {
@@ -167,7 +170,18 @@ impl RunCursor {
             cursor,
             source,
             held: None,
+            seeks: 0,
+            decoded: 0,
         }
+    }
+
+    /// The cursor's answer at `t`, its work added to this run's totals.
+    fn frame_at(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
+        let result = self.cursor.frame_at(t);
+        let stats = self.cursor.take_stats();
+        self.seeks = self.seeks.saturating_add(stats.seeks);
+        self.decoded = self.decoded.saturating_add(stats.returned);
+        result
     }
 
     pub fn source(&self) -> SourceId {
@@ -185,12 +199,12 @@ impl RunCursor {
 
     /// Seeks since the session opened.
     pub fn seeks(&self) -> u32 {
-        self.cursor.seeks
+        self.seeks
     }
 
-    /// Frames decoded since the session opened.
+    /// Frames the session returned since it opened.
     pub fn decoded(&self) -> u32 {
-        self.cursor.decoded
+        self.decoded
     }
 
     /// The picture showing at media time `wanted`, as a lease: the one held when it is still
@@ -200,7 +214,7 @@ impl RunCursor {
         wanted: Time,
         frames: &mut FramePool,
     ) -> Result<Option<(FrameLease, PictureKey)>, MediaError> {
-        let frame = match self.cursor.frame_at(wanted) {
+        let frame = match self.frame_at(wanted) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 self.held = None;
@@ -233,7 +247,7 @@ impl RunCursor {
     /// Positions the session at `wanted` and decodes the frame there and the next one, as the
     /// opener does before a run first shows.
     fn prime(&mut self, wanted: Time) {
-        let _ = self.cursor.frame_at(wanted);
+        let _ = self.frame_at(wanted);
     }
 
     fn switch(&mut self, path: &Path, stream: u32, source: SourceId) -> Result<bool, MediaError> {
