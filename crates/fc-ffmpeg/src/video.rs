@@ -425,8 +425,21 @@ impl FfmpegVideoSession {
                 }
                 let resume = convert::time(best_ts(frame.get()), self.tb)?;
                 self.reopen_software(REJECTED)?;
-                self.seek(self.seek_target.unwrap_or(resume))?;
-                return self.decode_one();
+                // Decode again in software from the same place. Inside a seek, the caller's
+                // loop goes on looking for its target. Otherwise the caller asked for exactly
+                // this frame: make it the target and let `next_frame` find it, which also
+                // clears the target. (Returning the first frame after the seek left the target
+                // set, and the next call went back and returned that frame again.)
+                return match self.seek_target {
+                    Some(target) => {
+                        self.seek(target)?;
+                        self.decode_one()
+                    }
+                    None => {
+                        self.seek(resume)?;
+                        self.next_frame()
+                    }
+                };
             }
         }
         Ok(Some(self.to_video_frame(frame, hw_kind)?))
@@ -785,6 +798,65 @@ mod tests {
         assert!(reason.contains("no native handle"), "{reason}");
         for _ in 0..5 {
             assert!(!s.next_frame().unwrap().unwrap().is_gpu());
+        }
+    }
+
+    fn all_pts(s: &mut FfmpegVideoSession) -> Vec<Time> {
+        let mut pts = Vec::new();
+        while let Some(f) = s.next_frame().unwrap() {
+            pts.push(f.pts);
+        }
+        pts
+    }
+
+    /// C075's original is HEVC 4:2:2, which GPUs without that profile turn down only after
+    /// their decoder opened: the session finds out on the first frame and starts again in
+    /// software. Every path must deliver exactly the software sequence: the cold rejection,
+    /// the remembered one, and both with a seek as the first request.
+    #[test]
+    fn a_hardware_rejection_delivers_every_frame_once() {
+        // The run-time value first, as above.
+        let path = Path::new(
+            &std::env::var_os("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+        )
+        .join("../../media/iphone/A001_06150832_C075.mov");
+        if !path.exists() {
+            return eprintln!("skipping: {} not present", path.display());
+        }
+        crate::init();
+        let open = |hardware| {
+            let prefs = DecodePreferences {
+                hardware,
+                max_threads: 8,
+                keep_on_gpu: false,
+                ..Default::default()
+            };
+            FfmpegVideoSession::open(&path, 0, &prefs).unwrap()
+        };
+        let reference = all_pts(&mut open(HardwarePreference::Avoid));
+        assert_eq!(reference.len(), 166);
+
+        for cold in [true, false] {
+            if cold {
+                hw::forget_own_device_rejections();
+            }
+            let mut s = open(HardwarePreference::Prefer);
+            let pts = all_pts(&mut s);
+            eprintln!("cold {cold}: {:?}, {} frames", s.info(), pts.len());
+            assert_eq!(pts, reference, "cold {cold}");
+        }
+        let target = reference[100];
+        for cold in [true, false] {
+            if cold {
+                hw::forget_own_device_rejections();
+            }
+            let mut s = open(HardwarePreference::Prefer);
+            s.seek(target).unwrap();
+            assert_eq!(all_pts(&mut s), reference[100..], "seek, cold {cold}");
+            // And back to the start on the same session.
+            s.seek(reference[0]).unwrap();
+            assert_eq!(all_pts(&mut s), reference, "seek back, cold {cold}");
         }
     }
 }

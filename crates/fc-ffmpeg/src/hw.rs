@@ -136,6 +136,16 @@ pub(crate) fn was_rejected(device: DeviceKey, format: FormatKey) -> bool {
         .contains(&(device, format))
 }
 
+/// Forgets what FFmpeg's own devices (not a renderer's) turned down, so a test can see a
+/// rejection happen again.
+#[cfg(test)]
+pub(crate) fn forget_own_device_rejections() {
+    rejected()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(device, _)| device.native != 0);
+}
+
 /// A reference to an FFmpeg hardware device context.
 pub(crate) struct HwDevice {
     pub kind: HwDeviceKind,
