@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fc_color::Lut3d;
-use fc_media::{FrameData, GpuApi, VideoFrame};
+use fc_media::{FrameData, GpuApi, NativeTexture, VideoFrame};
 use fc_render::{
     GradeSettings, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams, UvTransform,
     build_params, fit_rect,
@@ -77,7 +77,8 @@ pub struct RgbaImage {
 }
 
 struct SrvEntry {
-    key: (usize, u32),
+    /// Texture, array slice and the plane formats its views read.
+    key: (usize, u32, [PlaneFormat; 2]),
     _texture: ID3D11Texture2D,
     views: [ID3D11ShaderResourceView; 2],
     size: (u32, u32),
@@ -167,6 +168,30 @@ fn dxgi_format(f: PlaneFormat) -> DXGI_FORMAT {
         PlaneFormat::R16 => DXGI_FORMAT_R16_UNORM,
         PlaneFormat::Rg16 => DXGI_FORMAT_R16G16_UNORM,
     }
+}
+
+/// Whether a decoder texture can hold the planes `setup` reads, at array slice `slice`: a
+/// two-plane 4:2:0 texture (NV12 for 8-bit planes, P010 or P016 for 16-bit ones, the formats
+/// D3D11 decoders write) with that slice.
+fn check_decoder_texture(desc: &D3D11_TEXTURE2D_DESC, slice: u32, setup: &PlaneSetup) -> Result<(), RenderError> {
+    let formats_fit = match (setup.formats[0], setup.formats[1]) {
+        (PlaneFormat::R8, PlaneFormat::Rg8) => desc.Format == DXGI_FORMAT_NV12,
+        (PlaneFormat::R16, PlaneFormat::Rg16) => desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_P016,
+        _ => false,
+    };
+    if setup.planes != 2 || setup.chroma_div != (2, 2) || !formats_fit {
+        return Err(RenderError::Unsupported(format!(
+            "decoder texture format {:?} doesn't hold the frame's {}-plane layout",
+            desc.Format, setup.planes
+        )));
+    }
+    if slice >= desc.ArraySize {
+        return Err(RenderError::Unsupported(format!(
+            "decoder texture has {} array slices, the frame names slice {slice}",
+            desc.ArraySize
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `texture` was created by `device`. Compares COM identities, so a texture made
@@ -269,22 +294,28 @@ impl Renderer {
     /// with it the decoder's whole surface pool. Entries not drawn for [`SRV_STALE_DRAWS`]
     /// draws are dropped, so a closed decoder's pool is freed shortly after a cut instead of
     /// staying pinned while newer pools fill the cache.
-    fn gpu_views(&mut self, handle: *mut c_void, slice: u32, setup: &PlaneSetup) -> Result<usize, RenderError> {
+    ///
+    /// Before any view is made, the handle must be a texture of this renderer's device whose
+    /// format holds `setup`'s planes and which has the slice: anything else is refused with
+    /// an error, never handed to the driver. Cached entries passed these checks for the same
+    /// texture, slice and plane formats, and hold their texture, so a cache hit needs none.
+    fn gpu_views(&mut self, native: NativeTexture, setup: &PlaneSetup) -> Result<usize, RenderError> {
         self.tick += 1;
         let tick = self.tick;
         self.srvs.retain(|e| tick - e.last_use <= SRV_STALE_DRAWS);
-        let key = (handle as usize, slice);
+        let key = (native.handle as usize, native.slice, [setup.formats[0], setup.formats[1]]);
         if let Some(i) = self.srvs.iter().position(|e| e.key == key) {
             self.srvs[i].last_use = self.tick;
             return Ok(i);
         }
-        // SAFETY: `handle` is a live ID3D11Texture2D owned by the frame we're drawing.
-        let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&handle) }
-            .ok_or_else(|| RenderError::Unsupported("null texture".into()))?
-            .clone();
+        // SAFETY: `GpuSurface` implementations guarantee a null handle or a live
+        // `ID3D11Texture2D` for a D3D11 surface. QueryInterface checks that it is one.
+        let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&native.handle) }
+            .ok_or_else(|| RenderError::Unsupported("the surface has no Direct3D 11 texture".into()))?
+            .cast::<ID3D11Texture2D>()
+            .map_err(|e| RenderError::Unsupported(format!("the surface's handle is not a 2D texture ({e})")))?;
         // Views of another device's texture are undefined in the driver (the runtime checks
-        // only with the debug layer) and can corrupt memory: refuse them. Cached entries
-        // passed this check and hold their texture, so a cache hit needs none.
+        // only with the debug layer) and can corrupt memory: refuse them.
         if !owned_by(&texture, &self.dev.device) {
             return Err(RenderError::Unsupported(
                 "decoder texture belongs to another Direct3D 11 device; decoders must use the renderer's device \
@@ -293,7 +324,10 @@ impl Renderer {
             ));
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: plain query of a live texture.
         unsafe { texture.GetDesc(&mut desc) };
+        check_decoder_texture(&desc, native.slice, setup)?;
+        let slice = native.slice;
         let mut views = Vec::with_capacity(2);
         for format in [setup.formats[0], setup.formats[1]] {
             let mut srv = None;
@@ -352,13 +386,17 @@ impl Renderer {
             }
             let data = planes.plane(i);
             let stride = planes.stride(i);
-            let needed = stride * size.1 as usize;
-            if data.len() < needed || stride < (size.0 * format.bytes_per_texel()) as usize {
+            let row_bytes = (size.0 as usize).checked_mul(format.bytes_per_texel() as usize);
+            let needed = stride.checked_mul(size.1 as usize);
+            let (Some(row_bytes), Some(needed), Ok(pitch)) = (row_bytes, needed, u32::try_from(stride)) else {
+                return Err(RenderError::Unsupported(format!("plane {i}'s size is out of range")));
+            };
+            if data.len() < needed || stride < row_bytes {
                 return Err(RenderError::Unsupported(format!("plane {i} is smaller than expected")));
             }
-            // SAFETY: `data` holds `size.1` rows of `stride` bytes.
+            // SAFETY: `data` holds `size.1` rows of `pitch` bytes, each at least a texture row.
             unsafe {
-                self.dev.context.UpdateSubresource(&self.uploads[i].texture, 0, None, data.as_ptr() as *const c_void, stride as u32, 0);
+                self.dev.context.UpdateSubresource(&self.uploads[i].texture, 0, None, data.as_ptr() as *const c_void, pitch, 0);
             }
             bytes += needed;
         }
@@ -405,6 +443,14 @@ impl Renderer {
         let start = Instant::now();
         let setup = PlaneSetup::for_layout(&frame.layout)
             .ok_or_else(|| RenderError::Unsupported(format!("pixel format {}", frame.layout.format)))?;
+        let v = frame.visible;
+        let inside = |start: u32, len: u32, total: u32| u64::from(start) + u64::from(len) <= u64::from(total);
+        if !inside(v.x, v.width, frame.width) || !inside(v.y, v.height, frame.height) {
+            return Err(RenderError::Unsupported(format!(
+                "visible region {v:?} outside the {}x{} picture",
+                frame.width, frame.height
+            )));
+        }
         // The whole sequence (upload, state, draw, unbind) runs without another thread's
         // context calls in between, so renderers on other threads can share the device.
         let dev = Arc::clone(&self.dev);
@@ -417,9 +463,14 @@ impl Renderer {
                 if surface.api() != GpuApi::D3D11 {
                     return Err(RenderError::Unsupported(format!("{:?} surface", surface.api())));
                 }
-                let native = surface.native();
-                let i = self.gpu_views(native.handle, native.slice, &setup)?;
+                let i = self.gpu_views(surface.native(), &setup)?;
                 let e = &self.srvs[i];
+                if frame.width > e.size.0 || frame.height > e.size.1 {
+                    return Err(RenderError::Unsupported(format!(
+                        "a {}x{} frame on a {}x{} decoder texture",
+                        frame.width, frame.height, e.size.0, e.size.1
+                    )));
+                }
                 ((e.views[0].clone(), e.views[1].clone(), e.views[1].clone()), e.size, true, 0)
             }
             FrameData::Cpu(_) => {
@@ -733,14 +784,14 @@ fn create_lut_texture(d: &ID3D11Device, n: u32, data: &[[f32; 4]]) -> Result<ID3
     }
 }
 
-/// Device ownership checks on WARP, Direct3D's CPU rasterizer: no GPU needed.
+/// Device and texture checks on WARP, Direct3D's CPU rasterizer: no GPU needed.
 #[cfg(test)]
 mod tests {
     use std::any::Any;
 
     use fc_color::{BitDepth, ProfileRegistry, Range, YuvMatrix};
     use fc_core::Time;
-    use fc_media::{ChromaSubsampling, ColorTags, GpuSurface, NativeTexture, PixelLayout, Rect};
+    use fc_media::{ChromaSubsampling, ColorTags, GpuSurface, PixelLayout, Rect};
     use fc_render::{ColorSetup, OutputEncoding};
 
     use super::*;
@@ -757,14 +808,16 @@ mod tests {
         }
     }
 
+    /// A slice of a texture array, like a decoder's surface.
     #[derive(Debug)]
-    struct Surface(ID3D11Texture2D);
+    struct Surface(ID3D11Texture2D, u32);
 
     // SAFETY: Direct3D 11 resources are free-threaded.
     unsafe impl Send for Surface {}
     unsafe impl Sync for Surface {}
 
-    impl GpuSurface for Surface {
+    // SAFETY: `native` is the texture this surface holds a reference to.
+    unsafe impl GpuSurface for Surface {
         fn api(&self) -> GpuApi {
             GpuApi::D3D11
         }
@@ -772,41 +825,43 @@ mod tests {
             self
         }
         fn native(&self) -> NativeTexture {
-            NativeTexture { handle: self.0.as_raw(), slice: 1 }
+            NativeTexture { handle: self.0.as_raw(), slice: self.1 }
         }
     }
 
-    /// A two-slice texture array like a decoder's pool: NV12 where the device can sample it,
-    /// else R8 (the ownership check comes before any view is made).
-    fn pool(dev: &D3d11Device) -> ID3D11Texture2D {
-        let made = [DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM].into_iter().find_map(|format| {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: SIZE,
-                Height: SIZE,
-                MipLevels: 1,
-                ArraySize: 2,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut tex = None;
-            // SAFETY: valid descriptor, no initial data.
-            unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok().and(tex)
-        });
-        made.expect("an R8 texture array")
+    /// A two-slice texture array like a decoder's pool, when the device has `format`.
+    fn texture(dev: &D3d11Device, format: DXGI_FORMAT) -> Option<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: SIZE,
+            Height: SIZE,
+            MipLevels: 1,
+            ArraySize: 2,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        // SAFETY: valid descriptor, no initial data.
+        unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok().and(tex)
     }
 
-    fn frame(texture: &ID3D11Texture2D) -> VideoFrame {
+    /// NV12 where the device can sample it, else R8 (the device check comes first).
+    fn pool(dev: &D3d11Device) -> ID3D11Texture2D {
+        texture(dev, DXGI_FORMAT_NV12).or_else(|| texture(dev, DXGI_FORMAT_R8_UNORM)).expect("an R8 texture array")
+    }
+
+    /// An 8-bit 4:2:0 frame of `size` on slice `slice` of `texture`.
+    fn frame_on(texture: &ID3D11Texture2D, slice: u32, size: u32) -> VideoFrame {
         VideoFrame {
             stream: 0,
             pts: Time::ZERO,
             duration: None,
-            width: SIZE,
-            height: SIZE,
-            visible: Rect { x: 0, y: 0, width: SIZE, height: SIZE },
+            width: size,
+            height: size,
+            visible: Rect { x: 0, y: 0, width: size, height: size },
             layout: PixelLayout {
                 format: "nv12".into(),
                 bit_depth: 8,
@@ -815,8 +870,12 @@ mod tests {
                 alpha: false,
             },
             color: ColorTags::UNKNOWN,
-            data: FrameData::Gpu(Arc::new(Surface(texture.clone()))),
+            data: FrameData::Gpu(Arc::new(Surface(texture.clone(), slice))),
         }
+    }
+
+    fn frame(texture: &ID3D11Texture2D) -> VideoFrame {
+        frame_on(texture, 1, SIZE)
     }
 
     fn look() -> RenderLook {
@@ -828,6 +887,11 @@ mod tests {
             pixel_aspect: (1, 1),
             output: OutputEncoding::Rec709,
         }
+    }
+
+    fn refused(renderer: &mut Renderer, frame: &VideoFrame, why: &str) {
+        let err = renderer.render_to_image(frame, &look(), SIZE, SIZE).unwrap_err().to_string();
+        assert!(err.contains(why), "expected `{why}`: {err}");
     }
 
     #[test]
@@ -844,11 +908,31 @@ mod tests {
         let mut renderer = Renderer::new(renderer_device).unwrap();
         let foreign = frame(&pool(&decoder_device));
         for _ in 0..2 {
-            let err = renderer.render_to_image(&foreign, &look(), SIZE, SIZE).unwrap_err();
-            assert!(err.to_string().contains("another Direct3D 11 device"), "{err}");
+            refused(&mut renderer, &foreign, "another Direct3D 11 device");
         }
         assert_eq!(renderer.cached_decoder_views(), 0, "nothing of the foreign texture is kept");
         assert!(renderer.begin_rgba16(&foreign, &look(), SIZE, SIZE).is_err());
         assert_eq!(renderer.pictures_in_flight(), 0);
+    }
+
+    #[test]
+    fn textures_that_dont_hold_the_frame_are_refused() {
+        let Some(dev) = warp() else { return };
+        let mut renderer = Renderer::new(dev.clone()).unwrap();
+        // An R8 array passed off as NV12: views of it would read the wrong bytes.
+        let r8 = texture(&dev, DXGI_FORMAT_R8_UNORM).expect("an R8 texture array");
+        refused(&mut renderer, &frame(&r8), "doesn't hold");
+        assert_eq!(renderer.cached_decoder_views(), 0);
+        let Some(nv12) = texture(&dev, DXGI_FORMAT_NV12) else {
+            return eprintln!("skipping the NV12 cases: WARP can't sample NV12 here");
+        };
+        refused(&mut renderer, &frame_on(&nv12, 2, SIZE), "slice 2");
+        refused(&mut renderer, &frame_on(&nv12, 1, SIZE * 2), "128x128 frame on a 64x64");
+        let mut outside = frame(&nv12);
+        outside.visible.x = 8;
+        refused(&mut renderer, &outside, "visible region");
+        // The same texture, slice and size as the decoder made them draws.
+        renderer.render_to_image(&frame(&nv12), &look(), SIZE, SIZE).unwrap();
+        assert_eq!(renderer.cached_decoder_views(), 1);
     }
 }

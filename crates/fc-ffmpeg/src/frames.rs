@@ -87,29 +87,72 @@ impl fmt::Debug for FfmpegCpuFrame {
     }
 }
 
+impl FfmpegCpuFrame {
+    /// Where plane `index` starts and its length, `stride * rows`, when all of it lies inside
+    /// one of the frame's buffers. `None` for planes that don't exist, bottom-up planes
+    /// (negative line sizes) and extents that overflow or leave their buffer.
+    fn extent(&self, index: usize) -> Option<(*const u8, usize)> {
+        let f = self.frame.get();
+        if index >= self.planes {
+            return None;
+        }
+        let data = *f.data.get(index)?;
+        if data.is_null() {
+            return None;
+        }
+        let stride = usize::try_from(f.linesize[index]).ok()?;
+        let len = stride.checked_mul(self.rows[index])?;
+        let start = data as usize;
+        let end = start.checked_add(len)?;
+        let inside = buffers(f).any(|(buffer, size)| {
+            let b = buffer as usize;
+            start >= b && b.checked_add(size).is_some_and(|b_end| end <= b_end)
+        });
+        inside.then_some((data as *const u8, len))
+    }
+}
+
+/// The data ranges of a frame's buffers.
+fn buffers(f: &ffi::AVFrame) -> impl Iterator<Item = (*const u8, usize)> + '_ {
+    let extended: &[*mut ffi::AVBufferRef] = match usize::try_from(f.nb_extended_buf) {
+        Ok(n) if n > 0 && !f.extended_buf.is_null() => {
+            // SAFETY: FFmpeg keeps `nb_extended_buf` buffer references there.
+            unsafe { std::slice::from_raw_parts(f.extended_buf, n) }
+        }
+        _ => &[],
+    };
+    f.buf
+        .iter()
+        .chain(extended)
+        .filter(|b| !b.is_null())
+        // SAFETY: non-null buffer references of a live frame.
+        .map(|&b| unsafe { ((*b).data as *const u8, (*b).size) })
+}
+
 impl CpuPlanes for FfmpegCpuFrame {
     fn plane_count(&self) -> usize {
         self.planes
     }
 
     fn plane(&self, index: usize) -> &[u8] {
-        let f = self.frame.get();
-        if index >= self.planes || f.data[index].is_null() {
-            return &[];
+        match self.extent(index) {
+            // SAFETY: the extent lies inside one of the frame's buffers, which live as long
+            // as the frame and aren't written once it is decoded.
+            Some((data, len)) => unsafe { std::slice::from_raw_parts(data, len) },
+            None => &[],
         }
-        let stride = f.linesize[index].max(0) as usize;
-        // SAFETY: FFmpeg allocates at least `linesize * rows` bytes per plane.
-        unsafe { std::slice::from_raw_parts(f.data[index], stride * self.rows[index]) }
     }
 
     fn stride(&self, index: usize) -> usize {
+        if self.extent(index).is_none() {
+            return 0;
+        }
         self.frame
             .get()
             .linesize
             .get(index)
-            .copied()
+            .and_then(|&l| usize::try_from(l).ok())
             .unwrap_or(0)
-            .max(0) as usize
     }
 }
 
@@ -129,13 +172,18 @@ impl FfmpegHwFrame {
         self.kind
     }
 
-    /// The native handles FFmpeg stores in `data[0]` and `data[1]`:
-    /// D3D11VA: `ID3D11Texture2D*` and the array slice index.
-    /// VideoToolbox: `CVPixelBufferRef` and unused.
-    /// VAAPI: `VASurfaceID` (as a pointer-sized integer) and unused.
+    /// The native handles FFmpeg stores for the frame:
+    /// D3D11VA: `ID3D11Texture2D*` (`data[0]`) and the array slice index (`data[1]`).
+    /// VideoToolbox: `CVPixelBufferRef` (`data[3]`) and 0.
+    /// VAAPI: `VASurfaceID` (`data[3]`, as a pointer-sized integer) and 0.
     pub fn native_handles(&self) -> (*mut std::ffi::c_void, usize) {
         let f = self.frame.get();
-        (f.data[0] as *mut std::ffi::c_void, f.data[1] as usize)
+        match self.kind {
+            HwDeviceKind::D3D11va => (f.data[0] as *mut std::ffi::c_void, f.data[1] as usize),
+            HwDeviceKind::VideoToolbox | HwDeviceKind::Vaapi => {
+                (f.data[3] as *mut std::ffi::c_void, 0)
+            }
+        }
     }
 
     /// The `AVBufferRef` of the frame pool (`hw_frames_ctx`), for adapters that need the
@@ -156,7 +204,11 @@ impl fmt::Debug for FfmpegHwFrame {
     }
 }
 
-impl GpuSurface for FfmpegHwFrame {
+// SAFETY: `native` is the frame's own texture (D3D11: an `ID3D11Texture2D` and one of its
+// array slices; VideoToolbox: a `CVPixelBufferRef`), kept alive by the frame's buffer
+// reference and not written while the frame is shared. VAAPI surfaces are no `VkImage`, so
+// they report a null handle.
+unsafe impl GpuSurface for FfmpegHwFrame {
     fn api(&self) -> GpuApi {
         match self.kind {
             HwDeviceKind::D3D11va => GpuApi::D3D11,
@@ -170,10 +222,69 @@ impl GpuSurface for FfmpegHwFrame {
     }
 
     fn native(&self) -> fc_media::NativeTexture {
-        let (handle, slice) = self.native_handles();
+        let (handle, slice) = match self.kind {
+            HwDeviceKind::D3D11va | HwDeviceKind::VideoToolbox => self.native_handles(),
+            HwDeviceKind::Vaapi => (std::ptr::null_mut(), 0),
+        };
         fc_media::NativeTexture {
             handle,
-            slice: slice as u32,
+            // FFmpeg's slice indices are small; an impossible one stays impossible.
+            slice: u32::try_from(slice).unwrap_or(u32::MAX),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 64x48 YUV 4:2:0 frame with buffers from FFmpeg.
+    fn yuv420() -> OwnedFrame {
+        let f = OwnedFrame::alloc();
+        // SAFETY: a fresh frame described, then given buffers.
+        unsafe {
+            (*f.0).format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+            (*f.0).width = 64;
+            (*f.0).height = 48;
+            assert!(ffi::av_frame_get_buffer(f.0, 0) >= 0);
+        }
+        f
+    }
+
+    #[test]
+    fn planes_span_their_rows_inside_the_frames_buffers() {
+        let f = FfmpegCpuFrame::new(yuv420());
+        assert_eq!(f.plane_count(), 3);
+        for (i, rows) in [(0, 48), (1, 24), (2, 24)] {
+            assert!(f.stride(i) >= if i == 0 { 64 } else { 32 });
+            assert_eq!(f.plane(i).len(), f.stride(i) * rows, "plane {i}");
+        }
+        assert!(f.plane(3).is_empty());
+        assert_eq!(f.stride(3), 0);
+    }
+
+    #[test]
+    fn bottom_up_and_oversized_planes_are_empty() {
+        let raw = yuv420();
+        // SAFETY: pointer and line size changes inside our own frame; its buffers are freed
+        // through `buf`, not `data`.
+        unsafe {
+            // A bottom-up luma plane: data at the last row, a negative line size.
+            let ls = (*raw.0).linesize[0];
+            (*raw.0).data[0] = (*raw.0).data[0].add(ls as usize * 47);
+            (*raw.0).linesize[0] = -ls;
+            // A chroma plane whose rows would run past its buffer.
+            (*raw.0).linesize[1] = i32::MAX;
+        }
+        let f = FfmpegCpuFrame::new(raw);
+        assert!(f.plane(0).is_empty());
+        assert_eq!(f.stride(0), 0);
+        assert!(f.plane(1).is_empty());
+        assert_eq!(f.stride(1), 0);
+        assert_eq!(
+            f.plane(2).len(),
+            f.stride(2) * 24,
+            "untouched planes stay readable"
+        );
     }
 }

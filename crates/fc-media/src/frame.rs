@@ -32,24 +32,37 @@ pub enum GpuApi {
 /// CPU-visible planes, borrowed from a provider-owned buffer.
 pub trait CpuPlanes: Send + Sync + Debug {
     fn plane_count(&self) -> usize;
-    /// Bytes of plane `index`, `stride(index) * rows` long.
+    /// Bytes of plane `index`, `stride(index) * rows` long, or empty when there is no such
+    /// plane or it can't be read top-down (a negative line size). Consumers check the length
+    /// before reading rows.
     fn plane(&self, index: usize) -> &[u8];
-    /// Bytes per row of plane `index`.
+    /// Bytes from one row of plane `index` to the next (0 when [`CpuPlanes::plane`] is empty).
     fn stride(&self, index: usize) -> usize;
 }
 
-/// A decoded picture that lives on the GPU. The platform adapter that imports it downcasts
-/// through [`GpuSurface::as_any`] after checking [`GpuSurface::api`].
-pub trait GpuSurface: Send + Sync + Debug {
+/// A decoded picture that lives on the GPU. The platform adapter that imports it reads
+/// [`GpuSurface::native`] after checking [`GpuSurface::api`], or downcasts through
+/// [`GpuSurface::as_any`].
+///
+/// # Safety
+///
+/// Adapters dereference the handle [`GpuSurface::native`] returns, so an implementation must
+/// return either a null handle (nothing to import) or a live object of the type
+/// [`NativeTexture`] names for [`GpuSurface::api`], with `slice` one of its array slices, and
+/// keep it alive and unchanged for as long as the surface lives. Adapters still check what
+/// they can (device, format, size) before use.
+pub unsafe trait GpuSurface: Send + Sync + Debug {
     fn api(&self) -> GpuApi;
     fn as_any(&self) -> &dyn Any;
-    /// The native texture holding the picture, valid while this surface lives.
+    /// The native texture holding the picture, valid while this surface lives. See the
+    /// trait's safety contract.
     fn native(&self) -> NativeTexture;
 }
 
 /// A native GPU picture. Meaning per [`GpuApi`]:
 /// D3D11: `ID3D11Texture2D*` and its array slice. Metal: a `CVPixelBufferRef` (slice 0).
-/// Vulkan: a `VkImage` handle and its array layer.
+/// Vulkan: a `VkImage` handle and its array layer. A null handle means the surface can't be
+/// imported this way (an adapter may still downcast it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativeTexture {
     pub handle: *mut std::ffi::c_void,

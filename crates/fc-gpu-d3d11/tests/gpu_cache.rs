@@ -37,7 +37,8 @@ struct Surface(ID3D11Texture2D);
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
-impl GpuSurface for Surface {
+// SAFETY: `native` is the texture this surface holds a reference to.
+unsafe impl GpuSurface for Surface {
     fn api(&self) -> GpuApi {
         GpuApi::D3D11
     }
