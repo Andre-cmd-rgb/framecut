@@ -350,39 +350,49 @@ fn preview_timing() {
             1000
         );
         println!(
-            "  {:<16} {:>12} {:>12} {:>16}",
-            "edit", "preview", "worst", "clone + apply"
+            "  {:<22} {:>10} {:>10} {:>16}",
+            "edit", "median", "p99", "clone + apply"
         );
-        for (name, edit) in drag_steps(&fx, mid) {
-            let runs = 2000;
-            let (mut total, mut worst) = (Duration::ZERO, Duration::ZERO);
-            for _ in 0..runs {
-                // Dropping the previous preview is part of the cost of the next.
-                let start = Instant::now();
+        let mut steps = drag_steps(&fx, mid);
+        // A rename of V3 copies only pairs / 10 clips and checks the whole sequence.
+        let name = Some("Colors".to_owned());
+        steps.push(("rename V3 (checks)", Edit::RenameTrack { track: v3, name }));
+        for (name, edit) in steps {
+            // Dropping the previous preview is part of the cost of the next.
+            let (median, p99) = sample(|| {
                 std::hint::black_box(fx.p.preview(0, &edit)).ok();
-                let took = start.elapsed();
-                total += took;
-                worst = worst.max(took);
-            }
-            let clone_runs = 200;
-            let start = Instant::now();
-            for _ in 0..clone_runs {
+            });
+            let (cloned, _) = sample(|| {
                 let mut copy = fx.p.clone();
                 let result = copy
                     .apply(0, edit.clone())
                     .map(|created| (copy.sequence(0).unwrap().clone(), created));
                 std::hint::black_box(result).ok();
-            }
-            let cloned = start.elapsed() / clone_runs;
-            println!(
-                "  {:<16} {:>9.1} µs {:>9.1} µs {:>13.1} µs",
-                name,
-                (total / runs).as_secs_f64() * 1e6,
-                worst.as_secs_f64() * 1e6,
-                cloned.as_secs_f64() * 1e6
-            );
+            });
+            println!("  {name:<22} {median:>7.1} µs {p99:>7.1} µs {cloned:>13.1} µs");
         }
+        // And copying the clips of V1, which an edit on it does once.
+        let v1 = fx.seq().track(fx.v1).unwrap();
+        let (median, p99) = sample(|| drop(std::hint::black_box(v1.clone())));
+        println!("  {:<22} {median:>7.1} µs {p99:>7.1} µs", "copy of V1");
     }
+}
+
+/// Median and nearest-rank 99th percentile of 400 runs of `f`, in microseconds.
+fn sample(mut f: impl FnMut()) -> (f64, f64) {
+    let mut runs: Vec<Duration> = (0..400)
+        .map(|_| {
+            let start = Instant::now();
+            f();
+            start.elapsed()
+        })
+        .collect();
+    runs.sort();
+    let micros = |d: Duration| d.as_secs_f64() * 1e6;
+    let mid = runs.len() / 2;
+    let median = (micros(runs[mid - 1]) + micros(runs[mid])) / 2.0;
+    let rank = (99 * runs.len()).div_ceil(100);
+    (median, micros(runs[rank - 1]))
 }
 
 #[test]

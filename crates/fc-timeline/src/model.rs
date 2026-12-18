@@ -452,7 +452,8 @@ impl Track {
     }
 
     /// The name the user gave the track ("Titles", "Music"), or `None` when it has none and
-    /// the app shows its default label (V1, A2). Never empty. Set with [`crate::Edit::RenameTrack`].
+    /// the app shows its default label (V1, A2). Never empty. Set by
+    /// [`crate::Edit::RenameTrack`].
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
