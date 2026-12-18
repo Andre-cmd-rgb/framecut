@@ -7,6 +7,7 @@
 //! spinning. Nothing polls: both sides block on the queue.
 
 use std::collections::{HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
@@ -78,7 +79,8 @@ pub struct StageTimes {
     /// The writer's breakdown of `encode`: preparing and converting pictures, submitting
     /// them, taking packets from the encoder, muxing, and sound.
     pub writer: WriterTimes,
-    /// Flushing encoders, writing the index and moving it to the front.
+    /// Flushing encoders, writing the index and moving it to the front, and writing the file
+    /// through to the disk.
     pub finish: Duration,
     pub validate: Duration,
     /// From the start until the first picture was encoded: checks, opening the file,
@@ -205,10 +207,89 @@ fn reserve_temp(output: &Path) -> Result<PathBuf, ExportError> {
     )
 }
 
+/// How long renaming, linking or deleting an export's file keeps trying while another
+/// program has the file open. On Windows a file open without delete sharing can't be
+/// renamed, replaced or deleted, and virus scanners, the search indexer and thumbnailers
+/// open new files right after they are written and let go a moment later. A file held for
+/// longer (a player showing the previous export) fails after this.
+const BUSY_RETRY: Duration = Duration::from_secs(5);
+
+/// Whether waiting might fix `e`: anything but errors that say what the file system is or
+/// holds. A sharing violation has no portable kind, so unknown errors count as busy.
+fn may_be_busy(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    !matches!(
+        e.kind(),
+        NotFound
+            | AlreadyExists
+            | InvalidInput
+            | InvalidFilename
+            | Unsupported
+            | CrossesDevices
+            | StorageFull
+            | ReadOnlyFilesystem
+            | QuotaExceeded
+            | FileTooLarge
+            | IsADirectory
+            | NotADirectory
+            | DirectoryNotEmpty
+            | TooManyLinks
+            | OutOfMemory
+    )
+}
+
+/// Runs `op` until it succeeds, fails in a way waiting can't fix, or `budget` has passed,
+/// sleeping between tries (10 ms, doubling up to 250 ms). Only failures wait.
+fn retry_within<T>(budget: Duration, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match op() {
+            Err(e) if may_be_busy(&e) && started.elapsed() + pause <= budget => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(250));
+            }
+            r => return r,
+        }
+    }
+}
+
+fn retry_busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_within(BUSY_RETRY, op)
+}
+
+/// Deletes `path`, a temporary file this job created; gone already is fine.
+fn remove_temp(path: &Path) -> io::Result<()> {
+    retry_busy(|| match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    })
+}
+
+/// Writes `path`'s data through to the disk, so that once it is published a crash or power
+/// loss can't leave the output's name on a file the system hadn't finished writing (and,
+/// when overwriting, lose the previous file for it).
+fn flush_to_disk(path: &Path) -> io::Result<()> {
+    // Windows flushes only through a handle that may write.
+    retry_busy(|| std::fs::OpenOptions::new().write(true).open(path))?.sync_all()
+}
+
+/// Flushes the directory entry where the platform allows opening a directory as a file
+/// (not Windows, where renaming and linking are recorded by the file system's journal).
+fn sync_parent(path: &Path) {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
 /// Moves the finished temporary file to `output`. Without `overwrite` an existing file at
 /// `output` is never replaced, even one that appeared while the export ran: the file is
 /// linked to its new name, which fails atomically when the name is taken. File systems
-/// without hard links fall back to checking first, then renaming.
+/// without hard links (FAT, exFAT, some network shares), and a temporary file another
+/// program holds, fall back to checking first, then renaming. Renaming waits a while for a
+/// file another program has open ([`BUSY_RETRY`]), checking again before every try.
 ///
 /// Returns whether the temporary name still exists (as a second name of the published
 /// file), for the caller to remove.
@@ -218,19 +299,26 @@ fn publish(temp: &Path, output: &Path, overwrite: bool) -> Result<bool, ExportEr
         source,
     };
     if overwrite {
-        return std::fs::rename(temp, output).map(|()| false).map_err(io);
+        return retry_busy(|| std::fs::rename(temp, output))
+            .map(|()| false)
+            .map_err(io);
     }
     match std::fs::hard_link(temp, output) {
         Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             Err(ExportError::OutputExists(output.to_path_buf()))
         }
-        Err(_) => {
+        Err(_) => retry_busy(|| {
             if std::fs::symlink_metadata(output).is_ok() {
-                return Err(ExportError::OutputExists(output.to_path_buf()));
+                return Err(io::ErrorKind::AlreadyExists.into());
             }
-            std::fs::rename(temp, output).map(|()| false).map_err(io)
-        }
+            std::fs::rename(temp, output)
+        })
+        .map(|()| false)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => ExportError::OutputExists(output.to_path_buf()),
+            _ => io(e),
+        }),
     }
 }
 
@@ -248,13 +336,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Deletes the temporary file this job created, unless it was published under the output's
-/// name.
+/// name. Declared before the [`EncodeThread`] writing it, so the thread has stopped and
+/// closed the file by the time this runs, also when the export thread panics.
 struct TempFile(Option<PathBuf>);
 
 impl Drop for TempFile {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+            let _ = remove_temp(&p);
         }
     }
 }
@@ -277,10 +366,43 @@ struct Encoded {
     done: Vec<Instant>,
 }
 
+/// The encode thread. Dropping it without [`EncodeThread::finish`] stops the thread without
+/// finishing the file and waits for it, so no thread outlives the export and the file is
+/// closed before anyone deletes it.
 struct EncodeThread {
-    tx: SyncSender<Msg>,
+    tx: Option<SyncSender<Msg>>,
     back: Receiver<Vec<u16>>,
-    handle: JoinHandle<Encoded>,
+    handle: Option<JoinHandle<Encoded>>,
+}
+
+impl EncodeThread {
+    /// Queues `msg`, waiting while the queue is full. False once the thread has stopped.
+    fn send(&self, msg: Msg) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+    }
+
+    /// Closes the queue: the thread writes what is queued, finishes the file and ends.
+    fn finish(mut self) -> std::thread::Result<Encoded> {
+        self.tx = None;
+        self.handle.take().expect("encode thread").join()
+    }
+
+    /// Stops the thread without finishing the file (pictures already queued are still
+    /// written) and waits for it. `None` if it was already joined.
+    fn stop(&mut self) -> Option<std::thread::Result<Encoded>> {
+        let handle = self.handle.take()?;
+        if let Some(tx) = self.tx.take() {
+            // Fails only if the thread already ended.
+            let _ = tx.send(Msg::Abort);
+        }
+        Some(handle.join())
+    }
+}
+
+impl Drop for EncodeThread {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64) -> EncodeThread {
@@ -329,7 +451,11 @@ fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64
             out
         })
         .expect("spawn encode thread");
-    EncodeThread { tx, back, handle }
+    EncodeThread {
+        tx: Some(tx),
+        back,
+        handle: Some(handle),
+    }
 }
 
 fn send(events: Option<&Sender<ExportEvent>>, e: ExportEvent) {
@@ -344,15 +470,20 @@ fn fill_black(buf: &mut Vec<u16>, w: u32, h: u32) {
 }
 
 /// Files of every clip in `seq`, inside the export range or not: each media's original and
-/// its preview sources (camera or generated proxies). An export must never replace one.
+/// its preview sources (camera or generated proxies), and the LUTs of clip grades. An export
+/// must never replace one.
 fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
-    let media: HashSet<MediaId> = seq
-        .tracks()
-        .flat_map(|t| t.clips())
+    let clips = || seq.tracks().flat_map(|t| t.clips());
+    let media: HashSet<MediaId> = clips()
         .map(|c| c.media)
         .filter(|&m| m != NO_MEDIA)
         .collect();
-    let mut files = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for lut in clips().filter_map(|c| GradeParams::from_operations(&c.operations)?.lut) {
+        if !files.contains(&lut) {
+            files.push(lut);
+        }
+    }
     for m in media {
         let sources = [
             ctx.resolver.original(m),
@@ -369,8 +500,6 @@ fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
     files
 }
 
-/// Checks the job before any file is created: frames to export, every original in the range
-/// online, the output path free (unless overwriting) and not a file the sequence uses.
 /// Whether any of `media` decodes in software. Each source is opened the way the export will
 /// open it (on the renderer's device) and, unless it already says it decodes in software,
 /// decodes its first frame, since a hardware decoder can still give up on the first frame.
@@ -405,6 +534,8 @@ fn decodes_in_software(
     })
 }
 
+/// Checks the job before any file is created: frames to export, every original in the range
+/// online, the output path free (unless overwriting) and not a file the sequence uses.
 /// Returns the first frame, the number of frames, and the media shown in the range.
 fn preflight(
     job: &ExportJob,
@@ -441,8 +572,9 @@ fn preflight(
             return Err(ExportError::MediaOffline(m));
         }
     }
-    // Publishing replaces the output when overwriting is allowed: it may not be an original
-    // or a proxy of any clip in the sequence. (The temporary file is always a new file.)
+    // Publishing replaces the output when overwriting is allowed: it may not be an original,
+    // a proxy or a LUT of any clip in the sequence. (The temporary file is always a new
+    // file.)
     for file in sequence_files(seq, ctx) {
         if same_file(&file, &job.output) {
             return Err(ExportError::WouldOverwriteSource(job.output.clone()));
@@ -517,31 +649,28 @@ pub fn export(
     );
 
     let size = job.preset.size();
-    let enc = spawn_encoder(writer, size, count);
+    // Declared after `guard`, so it is dropped (stopped and joined) first.
+    let mut enc = spawn_encoder(writer, size, count);
     let result = render_frames(
         job, ctx, renderer, events, cancel, &enc, first, count, started, threads,
     );
     let (times, sources) = match result {
         Ok(r) => r,
         Err(e) => {
-            let _ = enc.tx.send(Msg::Abort);
-            drop(enc.tx);
-            let r = enc.handle.join().map(|r| r.summary);
+            let r = enc.stop().map(|r| r.map(|r| r.summary));
             let aborted =
                 |e: &MediaError| matches!(e, MediaError::Unsupported(m) if m == "aborted");
             // An encoder error explains a failed send better than the send does.
             return Err(match (e, r) {
                 (ExportError::Cancelled, _) => ExportError::Cancelled,
-                (_, Ok(Err(we))) if !aborted(&we) => ExportError::Write(we),
+                (_, Some(Ok(Err(we)))) if !aborted(&we) => ExportError::Write(we),
                 (e, _) => e,
             });
         }
     };
     send(events, ExportEvent::Validating);
-    drop(enc.tx);
     let encoded = enc
-        .handle
-        .join()
+        .finish()
         .map_err(|_| ExportError::Render("encode thread panicked".into()))?;
     let summary = encoded.summary?;
     let mut times = StageTimes {
@@ -566,11 +695,23 @@ pub fn export(
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled);
     }
-    if !publish(&temp, &job.output, job.overwrite)? {
-        guard.0 = None;
+    let t = Instant::now();
+    flush_to_disk(&temp).map_err(|source| ExportError::Io {
+        path: temp.clone(),
+        source,
+    })?;
+    times.finish += t.elapsed();
+    let linked = publish(&temp, &job.output, job.overwrite)?;
+    guard.0 = None;
+    sync_parent(&job.output);
+    let mut warnings = info.warnings;
+    // Linked: the temporary name is a second name of the published file.
+    if linked && let Err(e) = remove_temp(&temp) {
+        warnings.push(format!(
+            "the temporary name {} of the exported file could not be removed: {e}",
+            temp.display()
+        ));
     }
-    // Otherwise the guard removes the temporary name; the file stays under the output's.
-    drop(guard);
 
     let wall = started.elapsed();
     let duration = rate.time_of_frame(count as i64);
@@ -585,7 +726,7 @@ pub fn export(
         renderer: renderer.describe(),
         threads,
         encoder_options: info.encoder_options,
-        warnings: info.warnings,
+        warnings,
         bytes: summary.bytes,
         wall,
         speed: duration.as_secs_f64() / wall.as_secs_f64().max(1e-9),
@@ -660,9 +801,9 @@ impl Emitter<'_> {
         let seq = &self.job.sequence;
         let rate = seq.frame_rate();
         let t = Instant::now();
-        let sent = self.enc.tx.send(Msg::Video(rate.time_of_frame(i), picture));
+        let sent = self.enc.send(Msg::Video(rate.time_of_frame(i), picture));
         times.waiting_for_encoder += t.elapsed();
-        if sent.is_err() {
+        if !sent {
             return Err(ExportError::Render("encode thread stopped".into()));
         }
 
@@ -686,7 +827,11 @@ impl Emitter<'_> {
             times.audio += t.elapsed();
             // Sound that couldn't be read would leave a silent gap: stop now, not at the end.
             audio_errors(&self.mixer)?;
-            if self.enc.tx.send(Msg::Audio(self.audio.clone())).is_err() {
+            // Shares the queue with pictures, so it waits for the encoder as often as they do.
+            let t = Instant::now();
+            let sent = self.enc.send(Msg::Audio(self.audio.clone()));
+            times.waiting_for_encoder += t.elapsed();
+            if !sent {
                 return Err(ExportError::Render("encode thread stopped".into()));
             }
         }
@@ -1044,6 +1189,104 @@ mod tests {
         }
         assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
         assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_errors_waiting_can_fix_are_retried() {
+        let budget = Duration::from_secs(5);
+        // Busy twice, then free.
+        let mut tries = 0;
+        let r = retry_within(budget, || {
+            tries += 1;
+            if tries < 3 {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+        // A sharing violation has no portable kind; it counts as busy.
+        assert!(may_be_busy(&io::Error::other("in use")));
+        // Answers about the file system are final at once.
+        for kind in [io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound] {
+            let mut tries = 0;
+            let r: io::Result<()> = retry_within(budget, || {
+                tries += 1;
+                Err(kind.into())
+            });
+            assert_eq!((r.unwrap_err().kind(), tries), (kind, 1));
+        }
+        // Busy for good: gives up once the budget is spent, not before.
+        let t = Instant::now();
+        let r: io::Result<()> = retry_within(Duration::from_millis(100), || {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(r.is_err());
+        let spent = t.elapsed();
+        assert!(
+            spent >= Duration::from_millis(60) && spent < Duration::from_secs(2),
+            "{spent:?}"
+        );
+    }
+
+    /// Opens `path` the way a player or a virus scanner may: reading, without letting
+    /// anyone delete or rename it until the handle closes `after` from now.
+    #[cfg(windows)]
+    fn hold(path: &Path, after: Duration) -> std::thread::JoinHandle<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            drop(file);
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publishing_waits_for_a_program_holding_the_files_for_a_moment() {
+        let dir = scratch("busy");
+        // Replacing an output a program has open.
+        let out = dir.join("film.mp4");
+        std::fs::write(&out, b"old").unwrap();
+        let temp = reserve_temp(&out).unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        let held = hold(&out, Duration::from_millis(400));
+        // What the plain rename did before: it fails while the file is held.
+        assert!(std::fs::rename(&temp, &out).is_err());
+        assert!(!publish(&temp, &out, true).unwrap());
+        held.join().unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        assert!(!temp.exists());
+
+        // The temporary name of a linked file, held by a scanner after publishing.
+        let free = dir.join("free.mp4");
+        let temp = reserve_temp(&free).unwrap();
+        std::fs::write(&temp, b"fresh").unwrap();
+        assert!(publish(&temp, &free, false).unwrap(), "linked");
+        let held = hold(&temp, Duration::from_millis(400));
+        assert!(std::fs::remove_file(&temp).is_err());
+        remove_temp(&temp).unwrap();
+        held.join().unwrap();
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
+
+        // Held longer than the wait: an error, and both files as they were.
+        let out = dir.join("held.mp4");
+        std::fs::write(&out, b"old").unwrap();
+        let temp = reserve_temp(&out).unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        let held = hold(&out, Duration::from_millis(800));
+        let r = retry_within(Duration::from_millis(100), || std::fs::rename(&temp, &out));
+        assert!(r.is_err());
+        held.join().unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(dir);
     }
 

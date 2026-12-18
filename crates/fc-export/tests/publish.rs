@@ -8,8 +8,8 @@ use std::sync::Arc;
 use fc_color::ProfileRegistry;
 use fc_core::{FrameRate, Time};
 use fc_export::{
-    CancelToken, ExportContext, ExportError, ExportJob, FrameRenderer, PARTIAL_MARKER, Preset,
-    is_partial_of,
+    CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, FrameRenderer,
+    PARTIAL_MARKER, Preset, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
@@ -17,6 +17,7 @@ use fc_media::{
     MediaError, MediaProvider, MediaWriter, ProviderRegistry, SourceDescription, StreamTimes,
     VideoEncoding, VideoFrame, VideoSession, WriterSpec,
 };
+use fc_playback::grade::GradeParams;
 use fc_playback::{ProbeResolver, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::RenderLook;
@@ -279,17 +280,34 @@ fn never_replaces_a_file_of_a_clip_outside_the_range() {
     std::fs::copy(&source, &proxy).unwrap();
     let before = std::fs::read(&source).unwrap();
 
+    // And a LUT its grade uses.
+    let lut = dir.join("look.cube");
+    std::fs::write(&lut, b"LUT_3D_SIZE 2\n").unwrap();
+
     // Its clip sits two seconds in; the export covers only the first three frames.
     let mut project_media = None;
     let seq = sequence(|p, seq, tracks| {
         let media = p.add_media(&source);
         project_media = Some(media);
+        let placed = p
+            .apply(
+                seq,
+                Edit::Overwrite {
+                    tracks: vec![tracks[0]],
+                    at: frames(48),
+                    clip: NewClip::new(media, Time::ZERO, frames(3)),
+                },
+            )
+            .unwrap();
+        let grade = GradeParams {
+            lut: Some(lut.clone()),
+            ..Default::default()
+        };
         p.apply(
             seq,
-            Edit::Overwrite {
-                tracks: vec![tracks[0]],
-                at: frames(48),
-                clip: NewClip::new(media, Time::ZERO, frames(3)),
+            Edit::SetOperations {
+                clip: placed.clips[0],
+                operations: vec![grade.to_operation(1)],
             },
         )
         .unwrap();
@@ -304,7 +322,11 @@ fn never_replaces_a_file_of_a_clip_outside_the_range() {
         resolver: Arc::new(resolver),
         ..ctx
     };
-    let mut targets = vec![source.clone(), dir.join(".").join("source.mov")];
+    let mut targets = vec![
+        source.clone(),
+        dir.join(".").join("source.mov"),
+        lut.clone(),
+    ];
     if paired {
         targets.push(proxy.clone());
     } else {
@@ -322,6 +344,104 @@ fn never_replaces_a_file_of_a_clip_outside_the_range() {
     }
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert_eq!(std::fs::read(&proxy).unwrap(), before);
+    assert_eq!(std::fs::read(&lut).unwrap(), b"LUT_3D_SIZE 2\n");
     assert!(partials(&source).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The FFmpeg provider, except that opening a video decoder panics.
+#[derive(Debug)]
+struct PanicOnDecode(FfmpegProvider);
+
+impl MediaProvider for PanicOnDecode {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn version(&self) -> String {
+        self.0.version()
+    }
+    fn probe(&self, path: &Path) -> Result<SourceDescription, MediaError> {
+        self.0.probe(path)
+    }
+    fn open_video(
+        &self,
+        _: &Path,
+        _: u32,
+        _: &DecodePreferences,
+    ) -> Result<Box<dyn VideoSession>, MediaError> {
+        panic!("a decoder bug");
+    }
+    fn open_audio(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        self.0.open_audio(path, stream, format)
+    }
+    fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        self.0.stream_times(path, stream)
+    }
+    fn probe_encoder(&self, video: &VideoEncoding, prefs: &EncodePreferences) -> EncoderProbe {
+        self.0.probe_encoder(video, prefs)
+    }
+    fn create_writer(
+        &self,
+        path: &Path,
+        spec: &WriterSpec,
+        prefs: &EncodePreferences,
+    ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        self.0.create_writer(path, spec, prefs)
+    }
+}
+
+#[test]
+fn a_panic_while_encoding_leaves_no_file() {
+    let dir = scratch("panic");
+    // A real file for the clip.
+    let source = dir.join("source.mov");
+    let made = run(
+        &gap_job(sequence(|_, _, _| {}), &source),
+        &ffmpeg_context(),
+        &CancelToken::new(),
+    );
+    assert_eq!(made.unwrap(), 3);
+
+    // Two black frames go to the encoder, then decoding the clip's first frame panics while
+    // the encode thread still has the file open.
+    let mut project_media = None;
+    let seq = sequence(|p, seq, tracks| {
+        let media = p.add_media(&source);
+        project_media = Some(media);
+        p.apply(
+            seq,
+            Edit::Overwrite {
+                tracks: vec![tracks[0]],
+                at: frames(2),
+                clip: NewClip::new(media, Time::ZERO, frames(1)),
+            },
+        )
+        .unwrap();
+    });
+    let providers = registry(Arc::new(PanicOnDecode(FfmpegProvider::new())));
+    let mut resolver = ProbeResolver::new(providers.clone(), ProfileRegistry::with_builtins());
+    resolver.insert(project_media.unwrap(), &source);
+    let ctx = ExportContext {
+        // Set by hand, so nothing opens a decoder before the export starts writing.
+        threads: Some(ExportThreads {
+            decode: 1,
+            encode: 1,
+        }),
+        ..context(providers, Arc::new(resolver))
+    };
+    let out = dir.join("film.mov");
+    let job = gap_job(seq, &out);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&job, &ctx, &CancelToken::new())
+    }));
+    assert!(r.is_err(), "the decoder panicked: {r:?}");
+    // The encode thread stopped and closed the file before it was deleted.
+    assert!(!out.exists());
+    assert!(partials(&out).is_empty(), "{:?}", partials(&out));
     let _ = std::fs::remove_dir_all(dir);
 }
