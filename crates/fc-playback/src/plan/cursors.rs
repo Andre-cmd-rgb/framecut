@@ -616,6 +616,11 @@ impl CursorPool {
             self.peak = self.peak.max(live);
         }
         self.resize_queue();
+        // Gaps, generators and pure dip colors need no decoder, even while the previous
+        // shot's surfaces drain after a pressure change.
+        if live == 0 {
+            return Ok(self.queue);
+        }
         self.queue_for(live)
             .map(|_| self.queue)
             .ok_or(RunError::Overload { live })

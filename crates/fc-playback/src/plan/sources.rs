@@ -170,10 +170,17 @@ impl Sources {
         }
         requests.truncate(count);
         pictures.truncate(count);
-        if error.is_none()
-            && let Some(r) = requests.iter().find(|r| r.source.is_none())
-        {
-            *error = Some(format!("{} is offline", r.media));
+        if error.is_none() {
+            // Relinking one side can clear its old error while another side is still
+            // failed. Decoding skips sealed pictures, so keep that failure visible.
+            *error = requests
+                .iter()
+                .zip(pictures)
+                .find_map(|(r, state)| match state {
+                    PictureState::Offline => Some(format!("{} is offline", r.media)),
+                    PictureState::Failed(message) => Some(message.to_string()),
+                    _ => None,
+                });
         }
     }
 

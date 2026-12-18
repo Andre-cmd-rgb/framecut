@@ -998,6 +998,15 @@ fn resolving_again_shares_aliases_and_discards_relinked_pictures() {
     decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
     assert_eq!(shown(&slot, &slot.layers[0].a), Some((2, 18)));
     assert_eq!(shown(&slot, &slot.layers[1].a), Some((1, 18)));
+    let mut broken = tl.names.original(b).unwrap();
+    broken.path = "missing.mov".into();
+    sources.insert(b, broken);
+    sources.resolve_slot(&mut slot, &tl.names);
+    decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+    let failure = slot.error.clone().expect("the top picture failed");
+    sources.insert(a, tl.names.original(b).unwrap());
+    sources.resolve_slot(&mut slot, &tl.names);
+    assert_eq!(slot.error.as_ref(), Some(&failure), "the unchanged side is still failed");
     sources.invalidate();
     sources.resolve_slot(&mut slot, &Names::default());
     assert!(slot.error.is_some() && slot.is_sealed());
@@ -1529,6 +1538,7 @@ fn one_held_surface_per_distinct_picture_even_after_close() {
     let file = FakeFile::regular(1, FrameRate::FPS_24, 24, Time::ZERO);
     let a = tl.add_file("a.mov", Time::ZERO, file);
     tl.append(0, a, 0, 60);
+    tl.generator(0, Generator::solid_color([1.0; 3]), 61, 1);
     let program = tl.program();
     let (providers, _) = tl.providers();
     let mut sources = Sources::new(Resolve::Original);
@@ -1588,6 +1598,10 @@ fn one_held_surface_per_distinct_picture_even_after_close() {
     assert_eq!(pool.frames().overflow(), 0);
     pool.clear();
     assert_eq!(pool.held_surfaces(), 7);
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut next, 60, 1);
+    assert!(next.is_empty() && next.error.is_none(), "a gap needs no decoder");
+    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut next, 61, 1);
+    assert!(!next.is_empty() && next.error.is_none(), "a solid needs no decoder");
     queued.drain(..3);
     assert_eq!(pool.held_surfaces(), 6);
     drop(queued);
