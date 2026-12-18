@@ -26,7 +26,9 @@ _Last updated: 2026-12-18._
 - [x] README screenshots redone with synthetic test footage (`fb10190`), repo public (history kept, owner). On the way: the app at HEAD crashed on every launch since `6bc8aac` (text-field Ctrl+A/C/X/V bindings gpui 0.3 rejects), fixed in `73d1952`. Seen: Deliver's output file-name row is hidden behind the Export button at 775 px height; audio clips show no waveforms
 - Owner (2026-12-18): NOTHING compiles on this PC (hot, loud, unusable). Done (`bcb8394`, `179de08`, `bd1bdd1`): `scripts/remote.sh --artifact release|tests|package` builds on GitHub and downloads; `scripts/run-tests.sh` runs nextest archives here; heavy.sh refuses cargo and runs downloaded programs one at a time at Idle priority with 2 threads; scripts parse fully before running. A no-compile guard (target/coord) also stops stray rustc. Repo made PUBLIC (free runners, no daily cap); old screenshots removed (`87a2b48`), new ones with synthetic footage coming. Engine fixes A/B to redo with GitHub-built binaries.
 - Owner (2026-12-18): goal is production ready; CI on Linux and Windows only (no macOS runners; the Linux cross-check for macOS stays); compiles go to GitHub where possible; the PC is free for UI tests through `scripts/screen.sh`
-- Coordinator: landing the engine review's fc-playback fixes after an interleaved A/B of GitHub-built base and fixed benches (24 and 60 fps)
+- [x] Engine review fixes landed (`003405d`): interleaved A/B of GitHub-built benches — fix never worse (24 fps max late 1.1/0.6 ms vs base 1.4/69 ms; 60 fps 9.3/6.7 vs 11.4/8.4 ms), 0 drops/underflows
+- ⏳ Scrubbing engine stages 1–3 (Claude Opus): scrub bench + interaction trace, `Engine::scrub` with intent and cancellation generation, cancellation inside FFmpeg decoding
+- ⏳ Compositing wave 2 (Claude Opus): program, evaluator, pooled cursors, run reservations, title preparation in new fc-playback files
 - ⏳ On-device test runs from GitHub-built archives (Claude Sonnet): fc-gpu-d3d11 GPU tests, fc-ffmpeg hardware + C075 + writer, fc-export footage, fc-catalog footage
 - [x] Compositing 1a (`37a9d67`, reviewed by Claude Fable 5.2 `e204fc0`: LUT output clamped before blending; 8 layers through the half-float accumulator within 2/1023; titles 1:1 kept; open: dithered matte vs undithered direct clear (design call), `Renderer::draw` should use `place()` in 3a, odd-size chroma shift predates; GPU runs pending): composite.wgsl (single/dissolve/dip groups, titles, solids, premultiplied Rec.709 over black, one finish), `passes()` without allocation, CPU mirror, direct path bit-exact on the CPU; 3a contract in fc-render docs. GPU run pending
 - [x] Project safety (`30f362b`, reviewed `abc256f`: a damaged project never overwrites a good `.bak`; damaged UTF-8 projects can be saved over; other JSON never replaced; out-of-range media durations load as unknown; UTF-16 reported as text. Follow-ups: RippleDelete with linked J-cut sound starting inside the deleted clip is refused (safe) — make it move partners like ripple trims; frame-rate parts above i32::MAX in `add_sequence`; app shows `TooComplex` and blocked-target errors): `save_with` (.framecut only, never replaces a non-project, exclusive temps, `.bak`, re-check before rename, `Expect` + typed errors, `SaveFs` for fc-platform), `load_file` with limits (64 MiB, counts, `MAX_TIME` 2^26 s), J-cut `BreaksSync`, format 1.3 `ProjectId` + `revision()`. App wiring listed in the agent report (blockers 1, 2, 6 app halves)
@@ -79,12 +81,12 @@ Should-fix: thumbnail memory and atlas leak · stale-seek cancel and frame histo
 - [x] Decoder reuse across same-format clips; next clip prepared on its own thread
 - [x] Power policy (efficient in both states) with live Windows notifications, battery energy reading
 - [x] Headless 90 s bench: 24 fps clean on both profiles; 60 fps 0 dropped, ~1 hitch; ~3–5% of one core
-- [ ] 🔍 Hidden window: no decode or draw, clock and sound continue; decoders released on timeline change and `Engine::clear()`
-- [ ] 🔍 At-risk health with hysteresis; preview steps down to 2/3 (≤720 lines) on repeated trouble, full quality on pause (pausing background work comes with the shared budget)
-- [ ] 🔍 Edits during playback keep queued frames that look the same; audio re-mixed and swapped in without a lock
-- [ ] 🔍 60 fps present hitches: D3D11 lock contention with decoders → decode-side flush, render lead. Bench now 24 and 60 fps: 0 dropped, 0 underflows, 0 hitches
-- [ ] 🔍 Cut stalls fixed: next clip resolved on the opener once per boundary, compatible idle decoder reused, `resolve_ms` traced
-- [ ] 🔍 Audio: lock-free swap of queued audio, contention counted apart from underruns; last picture held to the sequence end so its sound plays out
+- [x] Hidden window: no decode or draw, clock and sound continue; decoders released on timeline change and `Engine::clear()`
+- [x] At-risk health with hysteresis; preview steps down to 2/3 (≤720 lines) on repeated trouble, full quality on pause (pausing background work comes with the shared budget)
+- [x] Edits during playback keep queued frames that look the same; audio re-mixed and swapped in without a lock
+- [x] 60 fps present hitches: D3D11 lock contention with decoders → decode-side flush, render lead. Bench now 24 and 60 fps: 0 dropped, 0 underflows, 0 hitches
+- [x] Cut stalls fixed: next clip resolved on the opener once per boundary, compatible idle decoder reused, `resolve_ms` traced
+- [x] Audio: lock-free swap of queued audio, contention counted apart from underruns; last picture held to the sequence end so its sound plays out
 - [ ] FFmpeg decoders on a private D3D11 lock (renderer lock wait 0.7 ms vs 3.1 ms)
 - [ ] Occasional 6–8 ms driver `Flush` spikes
 - [ ] A seek into an unprobed clip still resolves on the decode thread
