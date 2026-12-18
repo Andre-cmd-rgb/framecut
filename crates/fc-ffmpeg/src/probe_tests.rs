@@ -11,7 +11,10 @@ use fc_core::Time;
 use fc_media::{MediaError, SourceDescription, StreamDescription, StreamKind};
 use ffmpeg_next::ffi;
 
-use super::{ProbePath, probe, probe_full, probe_with_mode};
+use super::{
+    ProbePath, probe, probe_full, probe_with_mode, read_before, replay_stream_info,
+    sample_microseconds,
+};
 
 /// RAII temporary directory removed when the test exits.
 struct TempDir(PathBuf);
@@ -80,6 +83,11 @@ struct Extras<'a> {
     video_first: bool,
     /// Fill 10-bit 4:2:2 pictures with noise, so intra-only encoders make large frames.
     noise: bool,
+    /// Chapters (title, start and end in milliseconds), which the MOV muxer writes as a
+    /// chapter track.
+    chapters: &'a [(&'a str, i64, i64)],
+    /// A start timecode for the video stream, which the MOV muxer writes as a timecode track.
+    timecode: Option<&'a str>,
 }
 
 /// Generates a tiny synthetic media file in-process via FFmpeg muxers and LGPL software
@@ -196,6 +204,17 @@ fn generate_file(dir: &Path, spec: &SynthFile<'_>, extras: &Extras<'_>) -> Optio
                 }
                 ffi::av_display_rotation_set((*sd).data as *mut i32, f64::from(v.rotation_cw));
             }
+            if let Some(timecode) = extras.timecode {
+                // The muxer counts the timecode in frames of the stream's rate.
+                let timecode = CString::new(timecode).unwrap();
+                ffi::av_dict_set(
+                    &mut (*v_st).metadata,
+                    c"timecode".as_ptr(),
+                    timecode.as_ptr(),
+                    0,
+                );
+                (*v_st).avg_frame_rate = v.framerate;
+            }
         }
 
         if let Some(a) = &spec.audio {
@@ -238,6 +257,36 @@ fn generate_file(dir: &Path, spec: &SynthFile<'_>, extras: &Extras<'_>) -> Optio
             let key = CString::new(key).unwrap();
             let value = CString::new(value).unwrap();
             ffi::av_dict_set(&mut (*oc).metadata, key.as_ptr(), value.as_ptr(), 0);
+        }
+        if !extras.chapters.is_empty() {
+            // The list and its chapters become the context's, freed with it.
+            let list = ffi::av_malloc(extras.chapters.len() * size_of::<*mut ffi::AVChapter>())
+                .cast::<*mut ffi::AVChapter>();
+            if list.is_null() {
+                cleanup(oc, &mut v_enc, &mut a_enc);
+                return None;
+            }
+            (*oc).chapters = list;
+            for (i, &(title, start, end)) in extras.chapters.iter().enumerate() {
+                let chapter = ffi::av_mallocz(size_of::<ffi::AVChapter>()).cast::<ffi::AVChapter>();
+                if chapter.is_null() {
+                    cleanup(oc, &mut v_enc, &mut a_enc);
+                    return None;
+                }
+                (*chapter).id = i as i64;
+                (*chapter).time_base = ffi::AVRational { num: 1, den: 1000 };
+                (*chapter).start = start;
+                (*chapter).end = end;
+                let title = CString::new(title).unwrap();
+                ffi::av_dict_set(
+                    &mut (*chapter).metadata,
+                    c"title".as_ptr(),
+                    title.as_ptr(),
+                    0,
+                );
+                *list.add(i) = chapter;
+                (*oc).nb_chapters = (i + 1) as u32;
+            }
         }
         if ffi::avio_open(&mut (*oc).pb, path_c.as_ptr(), ffi::AVIO_FLAG_WRITE) < 0 {
             cleanup(oc, &mut v_enc, &mut a_enc);
@@ -1118,4 +1167,176 @@ fn metadata_that_is_not_utf8_is_read_lossily() {
         Some("A\u{fffd}\u{fffd}B")
     );
     assert_eq!(full.tags.get("comment").map(String::as_str), Some("fine"));
+}
+
+/// A chapter track is a stream the demuxer discards: it passes over the track's samples
+/// without reading them, where the replay would count them. Such files go to the reference.
+#[test]
+fn fast_probe_falls_back_for_a_chapter_track() {
+    crate::init();
+    let dir = TempDir::new("probe-chapters");
+    let spec = SynthFile {
+        filename: "chapters.mov",
+        format: "mov",
+        video: None,
+        audio: Some(aac_audio(0)),
+    };
+    let extras = Extras {
+        chapters: &[("Opening", 0, 150), ("Ending", 150, 300)],
+        ..Extras::default()
+    };
+    // FFmpeg's own encoder and muxer: always built in.
+    let path = generate_file(dir.path(), &spec, &extras).expect("fixture written");
+    let full = probe_full(&path, "test".into()).expect("full probe");
+    let (fast, mode) = probe_with_mode(&path, "test".into()).expect("fast probe");
+    assert!(
+        full.streams
+            .iter()
+            .any(|s| matches!(s.kind, StreamKind::Data)),
+        "fixture: the chapters should be a data stream: {:?}",
+        full.streams
+    );
+    assert_probes_equal(spec.filename, &fast, &full);
+    assert_eq!(mode, ProbePath::Fallback("stream discarded by the demuxer"));
+}
+
+/// A timecode track is a data stream of one sample, which `avformat_find_stream_info` reads
+/// and counts like any other but never waits for.
+#[test]
+fn fast_probe_matches_full_with_a_timecode_track() {
+    crate::init();
+    let dir = TempDir::new("probe-timecode");
+    let spec = SynthFile {
+        filename: "timecode.mov",
+        format: "mov",
+        video: Some(prores_noise(320, 192, 8)),
+        audio: Some(aac_audio(0)),
+    };
+    let extras = Extras {
+        timecode: Some("01:00:00:00"),
+        ..Extras::default()
+    };
+    // FFmpeg's own encoders and muxer: always built in.
+    let path = generate_file(dir.path(), &spec, &extras).expect("fixture written");
+    let full = probe_full(&path, "test".into()).expect("full probe");
+    let (fast, mode) = probe_with_mode(&path, "test".into()).expect("fast probe");
+    eprintln!("{}: mode={mode:?}", spec.filename);
+    assert!(
+        full.streams
+            .iter()
+            .any(|s| s.codec_tag.as_deref() == Some("tmcd")),
+        "fixture: there should be a timecode track: {:?}",
+        full.streams
+    );
+    assert_probes_equal(spec.filename, &fast, &full);
+    assert_eq!(mode, ProbePath::Fast);
+}
+
+/// Groups that only say one track refers to another (timed metadata describing a video
+/// track) change nothing the replay does; any other group is a layout it doesn't model.
+#[test]
+fn stream_groups_other_than_track_references_fall_back() {
+    use ffi::AVStreamGroupParamsType as G;
+    crate::init();
+    let dir = TempDir::new("probe-groups");
+    let spec = SynthFile {
+        filename: "groups.m4a",
+        format: "mp4",
+        video: None,
+        audio: Some(aac_audio(0)),
+    };
+    // FFmpeg's own encoder and muxer: always built in.
+    let path = generate_file(dir.path(), &spec, &Extras::default()).expect("fixture written");
+    for (kind, expected) in [
+        (G::AV_STREAM_GROUP_PARAMS_TREF, Ok(())),
+        (
+            G::AV_STREAM_GROUP_PARAMS_TILE_GRID,
+            Err("stream group not replayed"),
+        ),
+    ] {
+        let mut input = crate::open_container(&path).expect("open");
+        // SAFETY: an open input context, used on this thread; the (empty) group belongs to
+        // the context and is freed with it.
+        let replayed = unsafe {
+            let ic = input.as_mut_ptr();
+            let group = ffi::avformat_stream_group_create(ic, kind, ptr::null_mut());
+            assert!(!group.is_null(), "group {kind:?} not created");
+            replay_stream_info(ic)
+        };
+        assert_eq!(replayed, expected, "group {kind:?}");
+    }
+}
+
+/// The demuxer's choice of the next sample, and the sample times it compares.
+#[test]
+fn replayed_read_order_follows_the_demuxer() {
+    const SECOND: i64 = 1_000_000;
+    // The first candidate is always taken.
+    assert!(read_before(None, 500, 0));
+    // Within a second of the best one so far (inclusive): the earlier position, whatever
+    // the times.
+    assert!(read_before(Some((500, 0)), 100, SECOND));
+    assert!(read_before(Some((500, SECOND)), 100, 0));
+    assert!(!read_before(Some((100, SECOND)), 500, 0));
+    assert!(!read_before(Some((500, 0)), 500, 0));
+    // More than a second apart: the earlier time, wherever it lies in the file.
+    assert!(read_before(Some((100, SECOND + 1)), 500, 0));
+    assert!(!read_before(Some((500, 0)), 100, SECOND + 1));
+    assert!(read_before(Some((100, 0)), 500, -SECOND - 1));
+
+    assert_eq!(sample_microseconds(48_000, 48_000), Ok(SECOND));
+    assert_eq!(sample_microseconds(-24_000, 48_000), Ok(-SECOND / 2));
+    // Times that don't fit in microseconds (a damaged index) aren't replayed.
+    assert_eq!(
+        sample_microseconds(i64::MAX, 1),
+        Err("sample time not representable")
+    );
+    assert_eq!(
+        sample_microseconds(i64::MIN + 1, 1),
+        Err("sample time not representable")
+    );
+}
+
+/// Compares both paths on every file of the folder named by `FRAMECUT_PROBE_FILES`, for
+/// checking footage outside the test set. Skipped when the variable isn't set.
+#[test]
+fn fast_probe_matches_full_on_extra_files() {
+    crate::init();
+    let Some(dir) = std::env::var_os("FRAMECUT_PROBE_FILES").map(PathBuf::from) else {
+        eprintln!("skipping: FRAMECUT_PROBE_FILES not set");
+        return;
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("read FRAMECUT_PROBE_FILES")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+
+    let mut compared = 0usize;
+    let mut failures = Vec::new();
+    for path in &files {
+        let label = path.file_name().unwrap().to_string_lossy().into_owned();
+        let full = match probe_full(path, "test".into()) {
+            Ok(full) => full,
+            // Not media, or damaged: the public probe must refuse it too.
+            Err(e) => {
+                if probe(path, "test".into()).is_ok() {
+                    failures.push(format!(
+                        "{label}: probed, but the reference refuses it ({e})"
+                    ));
+                } else {
+                    eprintln!("extra     {label:44} refused by both ({e})");
+                }
+                continue;
+            }
+        };
+        let (fast, mode) = probe_with_mode(path, "test".into()).expect("fast probe");
+        eprintln!("extra     {label:44} mode={mode:?}");
+        failures.extend(differences(&label, &fast, &full));
+        compared += 1;
+    }
+    eprintln!("{compared} extra files compared field by field");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

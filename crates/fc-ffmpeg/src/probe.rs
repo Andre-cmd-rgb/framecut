@@ -11,7 +11,9 @@
 //! decoders' parameters are copied back with its rules and the container timing is computed
 //! with its formula. Whatever the replay can't reproduce with certainty falls back to the
 //! reference: other containers, codecs outside a short list, a stream that needs more than one
-//! packet, read orders the file layout and the replay disagree on, anything FFmpeg warns about.
+//! packet, streams the demuxer discards (a chapter track), stream groups other than track
+//! references, read orders the file layout and the replay disagree on, anything FFmpeg warns
+//! about.
 //! Both paths give identical descriptions; the tests compare them field by field. The replay
 //! follows FFmpeg 9.1 (`libavformat/demux.c` and `mov.c`); update it with FFmpeg.
 
@@ -143,6 +145,8 @@ const _: () = assert!(
         && size_of::<ffi::AVChromaLocation>() == 4
         && size_of::<ffi::AVPixelFormat>() == 4
         && size_of::<ffi::AVSampleFormat>() == 4
+        && size_of::<ffi::AVDiscard>() == 4
+        && size_of::<ffi::AVStreamGroupParamsType>() == 4
 );
 
 /// Reads a 4-byte C enum field as its number.
@@ -220,6 +224,17 @@ unsafe fn replay_stream_info(ic: *mut ffi::AVFormatContext) -> Replayed<()> {
         if (*ic).probesize <= 0 {
             return Err("no probe size");
         }
+        // A group that isn't a plain reference between tracks (timed metadata describing a
+        // video track, say) means a layout the replay doesn't model: IAMF audio, whose
+        // packets aren't the samples of the index, image grids, layered video.
+        for i in 0..(*ic).nb_stream_groups as usize {
+            let group = *(*ic).stream_groups.add(i);
+            if read_enum(ptr::addr_of!((*group).type_))
+                != ffi::AVStreamGroupParamsType::AV_STREAM_GROUP_PARAMS_TREF as i32
+            {
+                return Err("stream group not replayed");
+            }
+        }
 
         let tracks = tracks(ic)?;
         let reached = first_packets_read(ic, &tracks)?;
@@ -252,6 +267,13 @@ unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
             let st = *(*ic).streams.add(i);
             let par = (*st).codecpar;
             let tb = (*st).time_base;
+            // The demuxer marks a chapter track, and a data track whose samples all have no
+            // duration, to be discarded: it then skips their samples, which
+            // `avformat_find_stream_info` never reads or counts. The replay counts every
+            // sample it passes.
+            if read_enum(ptr::addr_of!((*st).discard)) != ffi::AVDiscard::AVDISCARD_DEFAULT as i32 {
+                return Err("stream discarded by the demuxer");
+            }
             if tb.num != 1 || tb.den <= 0 {
                 return Err("stream time base not 1/n");
             }
@@ -309,6 +331,36 @@ unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
     }
 }
 
+/// A sample's time in microseconds, as `mov_find_next_sample` computes it to order samples.
+/// `av_rescale` returns `INT64_MIN` for a time that doesn't fit (a damaged or crafted index);
+/// the demuxer then treats the sample as having no time, which isn't replayed.
+fn sample_microseconds(timestamp: i64, time_scale: i64) -> Replayed<i64> {
+    // SAFETY: plain arithmetic.
+    let dts = unsafe { ffi::av_rescale(timestamp, ffi::AV_TIME_BASE as i64, time_scale) };
+    if dts == NOPTS {
+        return Err("sample time not representable");
+    }
+    Ok(dts)
+}
+
+/// `mov_find_next_sample`'s choice on a seekable file with `interleaved_read` (the default)
+/// and every track in this file: whether a stream's next sample, at `pos` and `dts`
+/// microseconds, is read before the best one so far (its position and time). Within a second
+/// of it the earlier position wins, else the earlier time.
+fn read_before(best: Option<(i64, i64)>, pos: i64, dts: i64) -> bool {
+    const SECOND: u64 = ffi::AV_TIME_BASE as u64;
+    let Some((best_pos, best_dts)) = best else {
+        return true;
+    };
+    // C's `best_dts > dts ? best_dts - (uint64_t)dts : (uint64_t)dts - best_dts`.
+    let diff = if best_dts > dts {
+        (best_dts as u64).wrapping_sub(dts as u64)
+    } else {
+        (dts as u64).wrapping_sub(best_dts as u64)
+    };
+    (diff <= SECOND && pos < best_pos) || (diff > SECOND && dts < best_dts)
+}
+
 /// Whether `avformat_find_stream_info` reads each stream's first packet before it stops,
 /// found by replaying its read loop over the sample index without reading anything.
 ///
@@ -344,34 +396,17 @@ unsafe fn first_packets_read(
         if tracks.iter().zip(&reached).all(|(t, &r)| !t.media || r) || read_size >= probesize {
             return Ok(reached);
         }
-        // `mov_find_next_sample` on a seekable file with `interleaved_read` (the default) and
-        // every track in this file: the earliest position among samples within a second of
-        // the best one so far, else the earliest time.
-        let mut pick: Option<(usize, i64)> = None;
-        let mut best_dts = i64::MAX;
+        // `mov_find_next_sample`: the streams' next samples compared in stream order.
+        let mut pick: Option<(usize, (i64, i64))> = None;
         for (i, t) in tracks.iter().enumerate() {
             if next[i] >= t.entries {
                 continue;
             }
             // SAFETY: a stream of the open context.
             let (pos, ts, _) = unsafe { index_entry(t.st, next[i]) }?;
-            // SAFETY: plain arithmetic.
-            let dts = unsafe { ffi::av_rescale(ts, SECOND, t.time_scale) };
-            let diff = if best_dts > dts {
-                (best_dts as u64).wrapping_sub(dts as u64)
-            } else {
-                (dts as u64).wrapping_sub(best_dts as u64)
-            };
-            let better = match pick {
-                None => true,
-                Some((_, best_pos)) => {
-                    (diff <= SECOND as u64 && pos < best_pos)
-                        || (diff > SECOND as u64 && dts < best_dts)
-                }
-            };
-            if better {
-                pick = Some((i, pos));
-                best_dts = dts;
+            let dts = sample_microseconds(ts, t.time_scale)?;
+            if read_before(pick.map(|(_, best)| best), pos, dts) {
+                pick = Some((i, (pos, dts)));
             }
         }
         // End of file before every first packet: can't happen with a sample in each stream.
@@ -385,12 +420,11 @@ unsafe fn first_packets_read(
             first_ts[s] = ts;
             reached[s] = true;
         } else if reads[s] > 1 {
+            let span = sample_microseconds(ts.saturating_sub(first_ts[s]), tracks[s].time_scale)?;
             // SAFETY: a stream of the open context; plain arithmetic.
-            let (span, frames) = unsafe {
-                let span =
-                    ffi::av_rescale(ts.saturating_sub(first_ts[s]), SECOND, tracks[s].time_scale);
+            let frames = unsafe {
                 let rate = (*tracks[s].st).avg_frame_rate;
-                let frames = if rate.num > 0 && rate.den > 0 {
+                if rate.num > 0 && rate.den > 0 {
                     let period = ffi::AVRational {
                         num: rate.den,
                         den: rate.num,
@@ -398,8 +432,7 @@ unsafe fn first_packets_read(
                     ffi::av_rescale_q(reads[s], period, microseconds)
                 } else {
                     0
-                };
-                (span, frames)
+                }
             };
             if span.max(frames) >= limit / 2 {
                 return Err("probe may stop at the analysis duration");
