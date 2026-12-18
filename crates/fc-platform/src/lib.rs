@@ -18,8 +18,8 @@
 //! Elsewhere, or when an adapter fails to start, the monitor is [`fc_power::FixedMonitor`],
 //! which reports a plugged-in machine. That is safe: the plugged-in profile is efficient too.
 //!
-//! Files a job writes and then publishes ([`create_held`], [`rename_no_replace`], [`FileId`])
-//! live here too: holding a file against renames, renaming without replacing and telling
+//! Files a job writes and then publishes ([`create_held`], [`rename_no_replace`],
+//! [`rename_checked`], [`FileId`]) live here too: holding a file against renames, renaming without replacing and telling
 //! files apart all need the OS.
 
 use fc_power::{MachineInfo, PowerMonitor};
@@ -28,7 +28,7 @@ mod energy;
 mod files;
 
 pub use energy::{EnergyChannel, EnergyMeter, EnergyReading, EnergyUse, Rail};
-pub use files::{FileId, create_held, rename_no_replace};
+pub use files::{FileId, create_held, rename_checked, rename_no_replace};
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

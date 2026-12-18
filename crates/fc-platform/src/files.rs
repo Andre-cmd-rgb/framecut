@@ -6,6 +6,9 @@
 //!   and write, so they always reach this file and never one put in its place.
 //! - [`rename_no_replace`] moves a file to a name that must be free, atomically: it never
 //!   replaces anything, even a file that appears at the last moment.
+//! - [`rename_checked`] moves the file a handle is open on, and only that file: if its name
+//!   has been given to another file meanwhile, nothing moves. Publishing a held file means
+//!   letting go of the hold first (it keeps out the rename too); this closes that gap.
 //! - [`FileId`] tells which file a path names, whatever its spelling: case, 8.3 short names,
 //!   hard links, symbolic links and junctions, mapped drives and UNC paths.
 
@@ -107,18 +110,86 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Moves the file `file` is open on from `from` to `to`, and only that file: if `from` names
+/// another file by now (ours was moved away and another put in its place), nothing moves and
+/// it fails with [`io::ErrorKind::NotFound`]. A file at `to` is replaced only with `replace`;
+/// without it a taken `to` fails with [`io::ErrorKind::AlreadyExists`] and nothing moves,
+/// atomically, as with [`rename_no_replace`]. Both must be on one volume.
+///
+/// `file` must not keep others from renaming the file: open it with every sharing mode
+/// (`File::open` does). A [`create_held`] handle can't be it; open this one while the hold
+/// still keeps the name yours, then close the hold.
+///
+/// Windows opens `from` itself (a link there, not where it leads), keeping everyone else from
+/// writing, renaming or deleting it, compares it with `file` and renames through that handle,
+/// so nothing can come between the check and the move. Elsewhere the check and the move are
+/// two steps, as nothing there keeps other programs out, and a move without replacing links
+/// the new name, then removes the old one: if that removal fails, the move still succeeded
+/// and `from` remains a second name of the file. On file systems that report no file numbers
+/// (some network shares) the check is skipped.
+pub fn rename_checked(file: &File, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    let expected = match FileId::of_file(file) {
+        Ok(id) => Some(id),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+        Err(e) => return Err(e),
+    };
+    let swapped = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} is no longer the file to move: another file was put in its place",
+                from.display()
+            ),
+        )
+    };
+    #[cfg(windows)]
+    {
+        let source = windows::open_to_rename(from)?;
+        if let Some(expected) = expected
+            && FileId::of_file(&source)? != expected
+        {
+            return Err(swapped());
+        }
+        windows::rename_handle(&source, to, replace)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(expected) = expected
+            && FileId::of_metadata(&std::fs::symlink_metadata(from)?)? != expected
+        {
+            return Err(swapped());
+        }
+        if replace {
+            return std::fs::rename(from, to);
+        }
+        std::fs::hard_link(from, to)?;
+        // The file is at `to` now: that is the move done, whatever happens to the old name.
+        // If it can't be removed it stays a second name of the file, for the caller to see
+        // (`from` still exists) and remove; failing now would report a move that happened as
+        // one that didn't.
+        let _ = std::fs::remove_file(from);
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        MoveFileExW,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo,
+        FileRenameInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
+        SYNCHRONIZE, SetFileInformationByHandle,
     };
 
     use super::FileId;
@@ -200,6 +271,91 @@ mod windows {
         }
         Ok(())
     }
+
+    /// Opens `path` itself (not where a link there leads) to rename it, letting others only
+    /// read it meanwhile: nobody can write, rename or delete it until the handle closes.
+    /// Handles others have open must share deleting (a sharing violation otherwise, which
+    /// passes when they let go).
+    pub fn open_to_rename(path: &Path) -> io::Result<File> {
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    /// Renames the file `file` is open on (with delete access) to `to`, replacing a file there
+    /// only with `replace`. The same file system request MoveFileExW makes, so it works where
+    /// that does (FAT, exFAT, ReFS and shares included), atomically. Replacing asks for POSIX
+    /// semantics first, as the standard library's rename does, so a file others have open
+    /// with delete sharing (a player, a preview) can still be replaced; file systems without
+    /// it take the classic request.
+    pub fn rename_handle(file: &File, to: &Path, replace: bool) -> io::Result<()> {
+        // FILE_RENAME_FLAG_REPLACE_IF_EXISTS and FILE_RENAME_FLAG_POSIX_SEMANTICS.
+        const REPLACE_IF_EXISTS: u32 = 1;
+        const POSIX_SEMANTICS: u32 = 2;
+        if replace {
+            match set_rename_info(
+                file,
+                to,
+                FileRenameInfoEx,
+                REPLACE_IF_EXISTS | POSIX_SEMANTICS,
+            ) {
+                Err(e)
+                    if [
+                        ERROR_INVALID_PARAMETER,
+                        ERROR_NOT_SUPPORTED,
+                        ERROR_INVALID_FUNCTION,
+                    ]
+                    .iter()
+                    .any(|&code| e.raw_os_error() == Some(code as i32)) => {}
+                r => return r,
+            }
+        }
+        // With FileRenameInfo the union is read as the BOOLEAN ReplaceIfExists: the low byte
+        // of `Flags` (little-endian on every Windows target).
+        set_rename_info(file, to, FileRenameInfo, u32::from(replace))
+    }
+
+    fn set_rename_info(
+        file: &File,
+        to: &Path,
+        class: FILE_INFO_BY_HANDLE_CLASS,
+        flags: u32,
+    ) -> io::Result<()> {
+        let name = wide(to)?;
+        let name_bytes = u32::try_from((name.len() - 1) * 2)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidFilename, "name too long"))?;
+        let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let size = offset + name.len() * 2;
+        // Zeroed and 8-byte aligned: `RootDirectory` stays null, so `FileName` is a full path.
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: `buf` holds `size` bytes, enough for the header and the NUL-terminated name
+        // written after `offset`.
+        unsafe {
+            (&raw mut (*info).Anonymous).write(FILE_RENAME_INFO_0 { Flags: flags });
+            (&raw mut (*info).FileNameLength).write(name_bytes);
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                info.cast::<u8>().add(offset).cast::<u16>(),
+                name.len(),
+            );
+        }
+        // SAFETY: a valid handle and a buffer of the size given.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                class,
+                buf.as_ptr().cast(),
+                size as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +422,62 @@ mod tests {
         let odd = PathBuf::from(format!("{}/./back.mov", dir.display()));
         rename_no_replace(&free, &odd).unwrap();
         assert_eq!(std::fs::read(dir.join("back.mov")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_checked_rename_moves_only_the_file_it_was_given() {
+        let dir = scratch("checked");
+        let from = dir.join("partial.mov");
+        let held = create_held(&from).unwrap();
+        std::fs::write(&from, b"ours").unwrap();
+        // Opened while the hold keeps the name ours; then the hold goes.
+        let ours = File::open(&from).unwrap();
+        drop(held);
+
+        // A taken name: refused without replacing, both files as they were.
+        let taken = dir.join("taken.mov");
+        std::fs::write(&taken, b"someone's").unwrap();
+        let err = rename_checked(&ours, &from, &taken, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone's");
+        assert_eq!(std::fs::read(&from).unwrap(), b"ours");
+
+        // Replacing when asked, also a file someone has open with delete sharing (a player);
+        // the handle follows the file to its new name.
+        let viewer = File::open(&taken).unwrap();
+        rename_checked(&ours, &from, &taken, true).unwrap();
+        drop(viewer);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"ours");
+        assert!(!from.exists());
+        assert_eq!(
+            FileId::of_file(&ours).unwrap(),
+            FileId::of_path(&taken).unwrap()
+        );
+
+        // Moved away and another file put in its place: nothing moves.
+        let out = dir.join("film.mov");
+        std::fs::rename(&taken, &from).unwrap();
+        std::fs::rename(&from, dir.join("elsewhere.mov")).unwrap();
+        std::fs::write(&from, b"impostor").unwrap();
+        let err = rename_checked(&ours, &from, &out, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(err.to_string().contains("another file"), "{err}");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(&from).unwrap(), b"impostor");
+        drop(ours);
+
+        // Names longer than the old 260-character limit.
+        let deep = dir.join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (long_from, long_to) = (deep.join("partial.mov"), deep.join("film.mov"));
+        std::fs::write(&long_from, b"long").unwrap();
+        let file = File::open(&long_from).unwrap();
+        rename_checked(&file, &long_from, &long_to, false).unwrap();
+        assert_eq!(std::fs::read(&long_to).unwrap(), b"long");
+        drop(file);
+        rename_no_replace(&long_to, &long_from).unwrap();
+        assert!(long_from.exists() && !long_to.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
