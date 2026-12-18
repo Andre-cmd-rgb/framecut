@@ -80,7 +80,7 @@ pub struct Group {
 }
 
 /// 0 to 1, NaN as 0.
-fn unit(v: f32) -> f32 {
+pub(crate) fn unit(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
@@ -343,7 +343,8 @@ impl CompositeParams {
 }
 
 /// A file's shader parameters for compositing: [`build_params`] for Rec.709 output without
-/// dither, so the grade yields the display-encoded Rec.709 signal the groups blend in.
+/// dither, so the grade yields the display-encoded Rec.709 signal the groups blend in (the
+/// compositing passes limit it to 0–1, which a creative LUT can leave).
 pub fn source_params(
     planes: &PlaneSetup,
     color: &ColorSetup,
@@ -796,17 +797,26 @@ mod tests {
         [l[0], l[1], l[2]]
     }
 
-    #[test]
-    fn one_opaque_file_through_the_compositing_passes_equals_the_direct_draw_bit_for_bit() {
-        let lut = Arc::new(Lut3d::from_fn(9, |[r, g, b]| [g, b * b, r]).unwrap());
-        let with_lut = |strength, input| GradeSettings {
+    /// A LUT whose output leaves 0–1 at both ends, as creative LUTs may: display white
+    /// becomes (1.4, 1.3, 0.75) and black (−0.2, 0, −0.25).
+    fn wide_lut() -> Arc<Lut3d> {
+        Arc::new(Lut3d::from_fn(9, |[r, g, b]| [1.6 * r - 0.2, 1.3 * g, b - 0.25]).unwrap())
+    }
+
+    fn with_lut(lut: &Arc<Lut3d>, strength: f64, input: LutInput) -> GradeSettings {
+        GradeSettings {
             lut: Some(LutSetup {
                 lut: lut.clone(),
                 strength,
                 input,
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn one_opaque_file_through_the_compositing_passes_equals_the_direct_draw_bit_for_bit() {
+        let lut = Arc::new(Lut3d::from_fn(9, |[r, g, b]| [g, b * b, r]).unwrap());
         let grades = [
             GradeSettings::default(),
             GradeSettings {
@@ -820,9 +830,12 @@ mod tests {
                 },
                 ..Default::default()
             },
-            with_lut(0.6, LutInput::Display),
-            with_lut(1.0, LutInput::SourceLog),
+            with_lut(&lut, 0.6, LutInput::Display),
+            with_lut(&lut, 1.0, LutInput::SourceLog),
+            with_lut(&wide_lut(), 1.0, LutInput::Display),
         ];
+        // Whether a grade's signal left 0–1 somewhere: only the last one's must.
+        let mut left_range = [false; 5];
         let finishes = [
             Finish::DELIVERY,
             VIEWER,
@@ -878,15 +891,20 @@ mod tests {
                         };
                         let l = cpu::group(&p, cpu::side(&p, 0, (30, 18), sample), [0.0; 4]);
                         assert_eq!(l[3], 1.0);
-                        let want = cpu::shade(&direct, codes, lut);
+                        // The direct draw as its UNORM target keeps it: 0 to 1.
+                        let want = cpu::shade(&direct, codes, lut).map(|v| v.clamp(0.0, 1.0));
                         assert_eq!(
                             cpu::finish(&p, rgb(l)).map(f32::to_bits),
                             want.map(f32::to_bits),
                             "{id} grade {gi} {finish:?} {codes:?}"
                         );
+                        left_range[gi] |= cpu::grade(&source, codes, lut)
+                            .iter()
+                            .any(|v| !(0.0..=1.0).contains(v));
                     }
                 }
             }
+            assert!(left_range[4], "the wide LUT stayed within 0-1 for {id}");
             // Every pixel of the fit reads where vs_main's uv puts it; the rest is matte.
             let source = source_params(&planes(), &color, &grades[0], uv, (960, 544)).unwrap();
             let p = CompositeParams::group(&groups[0], [0.25; 3], VIEWER).unwrap();
@@ -1115,6 +1133,147 @@ mod tests {
         // Order matters: the title under the red solid is a different picture.
         let swapped = cpu::over(red, cpu::over(t((3, 2)), cpu::over(f, black_canvas)));
         assert_ne!(swapped, over_title);
+    }
+
+    #[test]
+    fn a_lut_leaving_the_signal_range_blends_as_the_picture_its_clip_shows() {
+        let lut = wide_lut();
+        let fit = PixelRect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 9,
+        };
+        let source = source_params(
+            &planes(),
+            &color("rec709"),
+            &with_lut(&lut, 1.0, LutInput::Display),
+            UvTransform::new(0, (1.0, 1.0)),
+            (8, 5),
+        )
+        .unwrap();
+        let file = Input::File { fit };
+        let grey = Side::opaque(Input::Solid([0.2; 3]));
+        // Display white and black: what the LUT makes of them, and what a UNORM target (the
+        // clip on its own, drawn directly) keeps of that.
+        for (codes, graded, shown) in [
+            ([940.0, 512.0, 512.0], [1.4, 1.3, 0.75], [1.0, 1.0, 0.75]),
+            ([64.0, 512.0, 512.0], [-0.2, 0.0, -0.25], [0.0, 0.0, 0.0]),
+        ] {
+            // The grade itself, the direct draw's arithmetic, is not limited.
+            let direct = cpu::grade(&source, codes, Some(&lut));
+            for i in 0..3 {
+                assert!((direct[i] - graded[i]).abs() < 1e-3, "{direct:?}");
+            }
+            let sample = SideSample::File {
+                source: &source,
+                lut: Some(&lut),
+                codes: &|_: [f32; 2], _: [f32; 2]| codes,
+            };
+            // Half way through a dissolve to grey: half of each picture as shown. Unlimited,
+            // white would give (0.8, 0.75, ...) and black would take light from the grey.
+            let g = Group::dissolve(Side::opaque(file), grey, [0.5, 0.5]);
+            let p = CompositeParams::group(&g, [0.0; 3], Finish::DELIVERY).unwrap();
+            let l = cpu::group(
+                &p,
+                cpu::side(&p, 0, (3, 2), sample),
+                cpu::side(&p, 1, (3, 2), SideSample::Params),
+            );
+            let want = [
+                0.5 * shown[0] + 0.1,
+                0.5 * shown[1] + 0.1,
+                0.5 * shown[2] + 0.1,
+                1.0,
+            ];
+            assert_close(l, want, 1e-3, "dissolve");
+            // Translucent, the file stays premultiplied (no color above its alpha), so the
+            // accumulator stays within 0–1 whatever lies under it.
+            let g = Group::single(Side::new(file, 0.5));
+            let p = CompositeParams::group(&g, [0.0; 3], Finish::DELIVERY).unwrap();
+            let l = cpu::group(&p, cpu::side(&p, 0, (3, 2), sample), [0.0; 4]);
+            assert_eq!(l[3], 0.5);
+            assert!(l.iter().all(|v| (0.0..=0.5).contains(v)), "{l:?}");
+            for under in [[0.0, 0.0, 0.0, 1.0], [1.0; 4]] {
+                let d = cpu::over(l, under);
+                assert!(d.iter().all(|v| (0.0..=1.0).contains(v)), "{d:?}");
+            }
+        }
+        // The shader limits the same value, for every file side, and only in the
+        // compositing passes: fs_main keeps its arithmetic.
+        let composite = &crate::COMPOSITE_WGSL[crate::GRADE_WGSL.len()..];
+        assert_eq!(composite.matches("grade_codes(").count(), 1);
+        assert!(composite.contains(
+            "return clamp(grade_codes(src, lt, vec3<f32>(y, cb, cr)), vec3<f32>(0.0), vec3<f32>(1.0));"
+        ));
+        assert_eq!(composite.matches("grade_source(").count(), 2);
+        assert!(
+            crate::GRADE_WGSL.contains("let signal = grade_codes(p, lut, vec3<f32>(y, cb, cr));")
+        );
+    }
+
+    #[test]
+    fn the_blend_is_linear_in_the_signal_and_the_finish_follows_it() {
+        // Half white over black for an sRGB monitor: the monitor's value for a 0.5 signal,
+        // not half of the monitor's white.
+        let white = Side::opaque(Input::Solid([1.0; 3]));
+        let black = Side::opaque(Input::Solid([0.0; 3]));
+        let g = Group::dissolve(white, black, [0.5, 0.5]);
+        let p = CompositeParams::group(&g, [0.0; 3], VIEWER).unwrap();
+        let side = |s| cpu::side(&p, s, (0, 0), SideSample::Params);
+        let shown = cpu::finish(&p, rgb(cpu::group(&p, side(0), side(1))));
+        let want = fc_color::pipeline::rec709_to_srgb_display([0.5; 3]);
+        for i in 0..3 {
+            assert!((f64::from(shown[i]) - want[i]).abs() < 2e-4, "{shown:?}");
+            assert!((shown[i] - 0.5).abs() > 0.02, "{shown:?}");
+        }
+        // Pictures dissolve with the timeline's linear weights, not the equal-power curve
+        // of sound: a picture dissolving into itself does not change, and half way between
+        // white and black is half (0.707 at equal power).
+        let a = Side::opaque(Input::Solid([0.8, 0.3, 0.1]));
+        let same = [0.8f32, 0.3, 0.1, 1.0].map(f64::from);
+        for w in [0.0f32, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0] {
+            let l = solid_l(Group::dissolve(a, a, [1.0 - w, w]));
+            assert_close(l, same, 2e-7, "a picture into itself");
+        }
+        assert_eq!(
+            solid_l(Group::dissolve(white, black, [0.5, 0.5])),
+            [0.5, 0.5, 0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn the_accumulator_carries_eight_layers_within_two_10_bit_steps() {
+        // Every blend rounds once to binary16: by at most half a step, 2^-12 below one, a
+        // quarter of a 10-bit step. Eight contributing layers therefore stay within the two
+        // steps the pixel tests allow, and alpha stays exactly one.
+        let mut seed = 0x2545_f491u32;
+        let mut next = || {
+            // xorshift32, as a fraction in 0..1.
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        let mut worst = 0.0f64;
+        for _ in 0..4000 {
+            let mut acc = [0.0f32, 0.0, 0.0, 1.0];
+            let mut exact = [0.0f64, 0.0, 0.0, 1.0];
+            for _ in 0..8 {
+                // A premultiplied layer: its coverage, then colors up to it.
+                let a = next();
+                let l = [next() * a, next() * a, next() * a, a];
+                acc = cpu::over(l, acc).map(cpu::half);
+                exact =
+                    std::array::from_fn(|i| f64::from(l[i]) + (1.0 - f64::from(l[3])) * exact[i]);
+                assert_eq!(acc[3], 1.0);
+            }
+            for i in 0..3 {
+                worst = worst.max((f64::from(acc[i]) - exact[i]).abs());
+            }
+        }
+        assert!(worst <= 2.0 / 1023.0, "{worst}");
+        // The rounding is real: coarser than a 16-bit target, which the direct draw fills.
+        assert!(worst > 1.0 / 65535.0, "{worst}");
     }
 
     #[test]

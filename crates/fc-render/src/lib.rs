@@ -23,6 +23,11 @@
 //! equations), and the result is finished once: converted for an sRGB monitor and dithered
 //! for the viewer, unchanged for delivery. Titles and solid colors are never graded.
 //!
+//! Every input is within 0–1 when it is blended. A creative LUT can push a file's signal
+//! outside; the compositing passes limit it first, to what the direct draw's UNORM target
+//! keeps of it, so a clip blends as the picture it shows on its own and the accumulator
+//! stays within 0–1.
+//!
 //! What a backend implements (wave 3a, `fc-gpu-d3d11`):
 //!
 //! 1. **Translate** [`COMPOSITE_WGSL`] as its own module like [`GRADE_WGSL`] (HLSL Shader
@@ -60,8 +65,9 @@
 //! 4. **Targets** are written through UNORM views without sRGB conversion: RGBA8 for the
 //!    viewer ([`Finish`] with [`OutputEncoding::Rec709OnSrgbDisplay`] and 8-bit dither),
 //!    RGBA16 for export and offscreen ([`Finish::DELIVERY`]). Files use [`place`] for their
-//!    fit and uv, and [`matte_for`] turns the viewer's clear color into their matte; export
-//!    and offscreen use black.
+//!    fit and uv, on the direct path too (a picture placed differently there would move
+//!    when a transition or title starts), and [`matte_for`] turns the viewer's clear color
+//!    into their matte; export and offscreen use black.
 //! 5. **P010 export** feeds [`CONVERT_WGSL`] (bindings `b0`: 160-byte [`ConvertParams`],
 //!    `t1`: the picture) with the finished RGBA16 target, or for [`Shape::Layered`] the
 //!    accumulator itself, since [`Finish::is_identity`] holds for delivery.

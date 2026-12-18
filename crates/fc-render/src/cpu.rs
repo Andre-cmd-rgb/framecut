@@ -6,15 +6,15 @@
 //!   halves, which compositing uses separately.
 //! - [`side`], [`group`], [`over`], [`half`] and [`finish`] mirror `composite.wgsl`, with
 //!   [`source_uv`] and [`title_texel`] for its geometry; one opaque file through them gives
-//!   [`shade`]'s values bit for bit. [`dither_noise`] matches the shaders' dither in
-//!   distribution only.
+//!   [`shade`]'s values bit for bit, as far as a UNORM target keeps them (0 to 1).
+//!   [`dither_noise`] matches the shaders' dither in distribution only.
 //! - [`convert_luma`], [`convert_chroma`] and [`convert_420`] mirror the export conversion
 //!   in `convert.wgsl` bit for bit: same integer arithmetic, same codes. [`reference_420`]
 //!   is the exact conversion in `f64` that tests hold both against.
 
 use fc_color::{Interpolation, Lut3d, YuvFormat};
 
-use crate::composite::{FILE, NOTHING, SOLID, TITLE};
+use crate::composite::{FILE, NOTHING, SOLID, TITLE, unit};
 use crate::convert::{CHROMA_WEIGHTS, Fixed, SUM_BITS};
 use crate::params::idx;
 use crate::{CompositeParams, ConvertParams, ShaderParams, Yuv420};
@@ -255,6 +255,11 @@ impl std::fmt::Debug for SideSample<'_> {
 /// `side_a` / `side_b` in `composite.wgsl`: side `side`'s premultiplied color at `pixel`,
 /// before its factor.
 ///
+/// A file's graded signal is limited to 0–1 (`grade_source`), which is what a UNORM target
+/// keeps of [`shade`]'s value on the direct path: a creative LUT may leave that range, and
+/// blending starts from the picture the clip shows on its own. NaN counts as 0 here, as
+/// Direct3D saturates it.
+///
 /// # Panics
 ///
 /// If a file or title side gets no [`SideSample`] of its kind.
@@ -268,7 +273,7 @@ pub fn side(
         (FILE, SideSample::File { source, lut, codes }) => {
             match source_uv(params, side, source, pixel) {
                 Some((luma, chroma)) => {
-                    let [r, g, b] = grade(source, codes(luma, chroma), lut);
+                    let [r, g, b] = grade(source, codes(luma, chroma), lut).map(unit);
                     [r, g, b, 1.0]
                 }
                 None => params.color(side),

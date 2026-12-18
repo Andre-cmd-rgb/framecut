@@ -13,9 +13,10 @@
 //   over       D = L + (1 - L.a)*D
 //
 // fc-render folds weights and opacities into the factors fa, fb and fd (`CompositeParams`).
-// Everything happens in the display-encoded Rec.709 signal: each file is graded on its own
-// first, with Params built for Rec.709 output and no dither; titles and solids are never
-// graded. The finish converts for the monitor and dithers, once per pixel, after blending.
+// Everything happens in the display-encoded Rec.709 signal, 0 to 1: each file is graded on
+// its own first, with Params built for Rec.709 output and no dither, and limited to that
+// range; titles and solids are never graded. The finish converts for the monitor and
+// dithers, once per pixel, after blending.
 //
 //   vs_canvas + fs_group_finish  one group straight into the target: L over black, finished.
 //   vs_canvas + fs_group         one group into the accumulator (RGBA16 float, cleared to
@@ -59,7 +60,10 @@ fn in_rect(r: vec4<f32>, pos: vec2<f32>) -> bool {
 }
 
 // Step 1 at level 0 (this sampling sits in branches), then grade.wgsl's steps 2-5: the
-// output signal of one source at uv.
+// output signal of one source at uv, limited to 0-1. A creative LUT can leave that range.
+// Alone, fs_main writes such a value to a UNORM target, which keeps 0-1 of it; blending
+// starts from that same picture. Unlimited, a highlight above 1 would stay white through
+// most of a dissolve and a value below 0 would darken the other side.
 fn grade_source(
     src: Params,
     py: texture_2d_array<f32>,
@@ -80,7 +84,7 @@ fn grade_source(
         cb = textureSampleLevel(pu, samp, cuv, 0, 0.0).r * src.fmt.y;
         cr = textureSampleLevel(pv, samp, cuv, 0, 0.0).r * src.fmt.y;
     }
-    return grade_codes(src, lt, vec3<f32>(y, cb, cr));
+    return clamp(grade_codes(src, lt, vec3<f32>(y, cb, cr)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // A file fitted into `r`, with the matte around it. q is the uv over the fitted picture
