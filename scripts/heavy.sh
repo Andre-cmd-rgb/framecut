@@ -112,6 +112,13 @@ MSG
     exit 2
 fi
 
+# Already inside a queued command (e.g. `scripts/heavy.sh scripts/run-tests.sh ...`, whose
+# script queues its own run): run in place instead of waiting behind ourselves forever.
+if [ -n "${FRAMECUT_HEAVY_HELD:-}" ]; then
+    "$@"
+    exit $?
+fi
+
 suffix=""
 [ "$exclusive" = 1 ] && suffix="-x"
 # Nanosecond arrival time keeps the order stable; the pid keeps names unique.
@@ -176,6 +183,7 @@ done
 printf -v clock '%(%H:%M:%S)T' -1
 printf 'pid %s  %s  running  %s\n' "$$" "$clock" "$label" > "$ticket"
 ran=1
+export FRAMECUT_HEAVY_HELD=1
 # Gentle on the owner's PC: Idle priority (BelowNormal for --exclusive runs, which keep their
 # timing against background work but still yield to the owner), inherited by every process
 # the command starts, and at most 2 threads where the programs let us say so.
