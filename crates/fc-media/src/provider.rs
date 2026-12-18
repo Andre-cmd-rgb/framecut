@@ -32,6 +32,8 @@ pub struct DecodePreferences {
     pub keep_on_gpu: bool,
     /// Decode on this device so the renderer can sample frames directly. When `None`, a
     /// provider may open its own device, and GPU frames may need a copy before rendering.
+    /// When set, GPU frames come only from this device: a provider that can't decode on it
+    /// delivers CPU frames instead (a renderer must never get another device's textures).
     pub device: Option<Arc<dyn GpuDevice>>,
     /// Extra frames the consumer holds at once (render queue, history). Hardware decoders
     /// with fixed surface pools grow them by this much.
@@ -68,7 +70,9 @@ pub struct VideoSessionInfo {
     pub provider: &'static str,
     pub decoder: String,
     pub path: DecodePath,
-    /// Why a preferred hardware path was not used, if it wasn't.
+    /// Why the preferred path was not used, if it wasn't: decoding in software, or hardware
+    /// frames copied to CPU memory although the consumer asked to keep them on the GPU (a
+    /// renderer device decoders can't use, for one).
     pub fallback_reason: Option<String>,
 }
 

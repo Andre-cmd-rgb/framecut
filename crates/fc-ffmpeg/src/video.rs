@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{
@@ -35,6 +36,8 @@ struct Decoder {
     // Owns the AVCodecContext.
     inner: ffmpeg_next::decoder::Video,
     hw: Option<HwDevice>,
+    /// Hardware frames are handed out as GPU surfaces (else copied to CPU memory).
+    gpu_frames: bool,
     threads: u16,
     /// The stream format, when known, for remembering hardware rejections.
     format: Option<FormatKey>,
@@ -142,6 +145,7 @@ fn open_decoder(
     }
 
     let mut hw = None;
+    let mut gpu_frames = false;
     let mut reason = None;
     let mut format = None;
     if try_hw {
@@ -172,31 +176,19 @@ fn open_decoder(
                 !known_bad
             })
             .collect();
-        // The renderer's own device first, so frames need no copy.
-        let mut shared = prefs
-            .device
-            .as_deref()
-            .filter(|_| !candidates.is_empty())
-            .and_then(HwDevice::from_shared)
-            .filter(|d| candidates.contains(&d.kind));
         for kind in candidates {
-            let dev = match shared.take() {
-                Some(d) if d.kind == kind => Some(d),
-                other => {
-                    shared = other;
-                    HwDevice::open(kind)
-                }
-            };
-            if let Some(dev) = dev {
+            if let Some((dev, gpu)) = decode_device(kind, prefs, format, &mut reason) {
                 // SAFETY: the context is not open yet; we hand it its own device reference.
                 unsafe {
                     (*raw).hw_device_ctx = ffi::av_buffer_ref(dev.buf);
                     (*raw).get_format = Some(hw::get_format);
                     (*raw).opaque = hw::opaque_for(kind);
                     // Fixed-size surface pools must cover the frames the consumer holds.
-                    (*raw).extra_hw_frames = prefs.frames_held as i32;
+                    // Copied frames give their surface back at once.
+                    (*raw).extra_hw_frames = if gpu { prefs.frames_held as i32 } else { 0 };
                 }
                 hw = Some(dev);
+                gpu_frames = gpu;
                 break;
             }
             // The most preferred device's reason explains the most.
@@ -223,11 +215,71 @@ fn open_decoder(
         Decoder {
             inner,
             hw,
+            gpu_frames,
             threads,
             format,
         },
         reason,
     ))
+}
+
+/// Whether a decoder's hardware frames may be handed out as GPU surfaces: only when they live
+/// on the consumer's own device, or the consumer named none. A renderer handed another
+/// device's textures makes views of them, which the driver doesn't support (undefined
+/// behavior: heap corruption in practice).
+fn frames_may_stay_on_gpu(
+    keep_on_gpu: bool,
+    consumer_device: bool,
+    on_consumer_device: bool,
+) -> bool {
+    keep_on_gpu && (!consumer_device || on_consumer_device)
+}
+
+/// The device to decode `kind` on, and whether its frames stay on the GPU.
+///
+/// With a consumer (renderer) device, that device when decoders can use it. When they can't
+/// (it was made without video support, for one), a device of the decoder's own with every
+/// frame copied to CPU memory, and `reason` says why; `None` (software) when there is no such
+/// device or it is known to turn this format down.
+fn decode_device(
+    kind: HwDeviceKind,
+    prefs: &DecodePreferences,
+    format: Option<FormatKey>,
+    reason: &mut Option<String>,
+) -> Option<(HwDevice, bool)> {
+    let Some(consumer) = prefs.device.as_deref() else {
+        return HwDevice::open(kind)
+            .map(|d| (d, frames_may_stay_on_gpu(prefs.keep_on_gpu, false, false)));
+    };
+    let why = match HwDevice::shared(consumer) {
+        Ok(dev) if dev.kind == kind => {
+            return Some((dev, frames_may_stay_on_gpu(prefs.keep_on_gpu, true, true)));
+        }
+        Ok(dev) => format!(
+            "the renderer's device decodes with {}, not {}",
+            dev.kind.name(),
+            kind.name()
+        ),
+        Err(why) => why,
+    };
+    log_unshared_once(&why);
+    let own = HwDevice::open(kind).filter(|d| !format.is_some_and(|f| hw::was_rejected(d.key, f)));
+    *reason = Some(match &own {
+        Some(_) => format!("{why}; decoding on a separate device, frames copied to memory"),
+        None => format!("{why}; decoding in software"),
+    });
+    own.map(|d| (d, frames_may_stay_on_gpu(prefs.keep_on_gpu, true, false)))
+}
+
+/// Says once per process that hardware decoders can't use the renderer's device.
+fn log_unshared_once(why: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "framecut: hardware decoders can't use the renderer's GPU device ({why}); \
+             they decode on a separate device with frames copied to memory, or in software"
+        );
+    }
 }
 
 impl FfmpegVideoSession {
@@ -399,11 +451,11 @@ impl FfmpegVideoSession {
             .then(|| Time::checked_from_ticks(f.duration, self.tb).ok())
             .flatten();
         let (width, height) = (f.width.max(0) as u32, f.height.max(0) as u32);
-        let color =
-            convert::color_tags(f.colorspace, f.color_primaries, f.color_trc, f.color_range);
+        // SAFETY: a live frame; its color fields are read as numbers, not as enums.
+        let color = unsafe { convert::frame_color_tags(frame.0) };
 
         let (layout, data) = match hw_kind {
-            Some(kind) if self.prefs.keep_on_gpu => {
+            Some(kind) if self.decoder.gpu_frames => {
                 if f.hw_frames_ctx.is_null() {
                     return Err(ff_err("hardware frame", "no frames context"));
                 }
@@ -501,21 +553,20 @@ fn session_info(
     let path = match &decoder.hw {
         Some(dev) => DecodePath::Hardware {
             device: dev.kind.name().to_string(),
-            gpu_frames: keep_on_gpu,
+            gpu_frames: decoder.gpu_frames,
         },
         None => DecodePath::Software {
             threads: decoder.threads,
         },
     };
+    // The reason explains a path other than the one asked for: software, or frames copied to
+    // memory although the consumer wanted them on the GPU.
+    let as_asked = decoder.hw.is_some() && decoder.gpu_frames == keep_on_gpu;
     VideoSessionInfo {
         provider: PROVIDER,
         decoder: name,
         path,
-        fallback_reason: if decoder.hw.is_some() {
-            None
-        } else {
-            fallback_reason
-        },
+        fallback_reason: if as_asked { None } else { fallback_reason },
     }
 }
 
@@ -655,5 +706,80 @@ impl VideoSession for FfmpegVideoSession {
             return Ok(Some(f));
         }
         self.decode_one()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+
+    use fc_media::{GpuApi, GpuDevice};
+
+    use super::*;
+
+    #[test]
+    fn frames_stay_on_the_gpu_only_on_the_consumers_device() {
+        // keep_on_gpu, consumer named a device, decoded on that device.
+        assert!(
+            frames_may_stay_on_gpu(true, false, false),
+            "no consumer device: any is fine"
+        );
+        assert!(
+            frames_may_stay_on_gpu(true, true, true),
+            "zero copy on the renderer's device"
+        );
+        assert!(
+            !frames_may_stay_on_gpu(true, true, false),
+            "another device's textures must never reach the renderer"
+        );
+        assert!(!frames_may_stay_on_gpu(false, true, true));
+        assert!(!frames_may_stay_on_gpu(false, false, false));
+    }
+
+    /// A renderer device decoders can't share (as one without video support).
+    #[derive(Debug)]
+    struct Unshareable;
+
+    impl GpuDevice for Unshareable {
+        fn api(&self) -> GpuApi {
+            GpuApi::D3D11
+        }
+        fn native_handle(&self) -> *mut c_void {
+            ptr::null_mut()
+        }
+    }
+
+    #[test]
+    fn a_renderer_device_decoders_cant_use_gets_cpu_frames() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../media/iphone/Proxy/A001_06150832_C075.mov");
+        if !path.exists() {
+            return eprintln!("skipping: {} not present", path.display());
+        }
+        crate::init();
+        let prefs = DecodePreferences {
+            device: Some(Arc::new(Unshareable)),
+            max_threads: 2,
+            ..Default::default()
+        };
+        let mut s = FfmpegVideoSession::open(&path, 0, &prefs).unwrap();
+        let info = s.info().clone();
+        eprintln!("{info:?}");
+        // Hardware with copies on a GPU machine, software elsewhere; never GPU frames.
+        assert!(
+            !matches!(
+                info.path,
+                DecodePath::Hardware {
+                    gpu_frames: true,
+                    ..
+                }
+            ),
+            "{info:?}"
+        );
+        let reason = info.fallback_reason.unwrap_or_default();
+        assert!(reason.contains("no native handle"), "{reason}");
+        for _ in 0..5 {
+            assert!(!s.next_frame().unwrap().unwrap().is_gpu());
+        }
     }
 }

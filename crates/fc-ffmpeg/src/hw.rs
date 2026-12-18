@@ -186,17 +186,18 @@ impl HwDevice {
         })
     }
 
-    /// Decodes on a device the renderer owns, so frames can be sampled without copies.
-    /// Returns `None` for device APIs this build can't share yet.
-    pub fn from_shared(device: &dyn fc_media::GpuDevice) -> Option<HwDevice> {
+    /// Decodes on a device the renderer owns, so frames can be sampled without copies. Fails
+    /// with the reason for a device decoders can't use: one made without video support, one
+    /// FFmpeg can't initialize, or a device API this build can't share yet.
+    pub fn shared(device: &dyn fc_media::GpuDevice) -> Result<HwDevice, String> {
         let native = device.native_handle();
         if native.is_null() {
-            return None;
+            return Err("the renderer's GPU device has no native handle".into());
         }
         match device.api() {
             #[cfg(windows)]
             fc_media::GpuApi::D3D11 => d3d11::shared(native),
-            _ => None,
+            api => Err(format!("decoders can't share a {api:?} device yet")),
         }
     }
 }
@@ -228,12 +229,15 @@ mod d3d11 {
         [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0],
     );
 
+    const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800;
+
     // Vtable slots. IUnknown: QueryInterface 0, AddRef 1, Release 2.
-    // ID3D11Device: GetImmediateContext 40. ID3D11Multithread: Enter 3, Leave 4,
-    // GetMultithreadProtected 6.
+    // ID3D11Device: GetCreationFlags 38, GetImmediateContext 40. ID3D11Multithread: Enter 3,
+    // Leave 4, GetMultithreadProtected 6.
     const QUERY_INTERFACE: usize = 0;
     const ADD_REF: usize = 1;
     const RELEASE: usize = 2;
+    const GET_CREATION_FLAGS: usize = 38;
     const GET_IMMEDIATE_CONTEXT: usize = 40;
     const ENTER: usize = 3;
     const LEAVE: usize = 4;
@@ -327,13 +331,20 @@ mod d3d11 {
         }
     }
 
-    pub(super) fn shared(native: *mut c_void) -> Option<HwDevice> {
+    pub(super) fn shared(native: *mut c_void) -> Result<HwDevice, String> {
         // SAFETY: `native` is a live ID3D11Device. FFmpeg releases `device` and
         // `device_context` when the context is freed, so each gets its own reference.
         unsafe {
+            // Some drivers hand out the video interfaces of a device made without video
+            // support, but decoding on it is unsupported: don't try.
+            let creation_flags: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(method(native, GET_CREATION_FLAGS));
+            if creation_flags(native) & D3D11_CREATE_DEVICE_VIDEO_SUPPORT == 0 {
+                return Err("the renderer's Direct3D 11 device has no video support".into());
+            }
             let mut buf = ffi::av_hwdevice_ctx_alloc(HwDeviceKind::D3D11va.device_type());
             if buf.is_null() {
-                return None;
+                return Err("out of memory for a D3D11VA device context".into());
             }
             let devctx = (*buf).data as *mut ffi::AVHWDeviceContext;
             let d3d = (*devctx).hwctx as *mut ffi::AVD3D11VADeviceContext;
@@ -359,11 +370,16 @@ mod d3d11 {
             }
             // Shader-readable decoder textures: the renderer samples them directly.
             (*d3d).BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
-            if ffi::av_hwdevice_ctx_init(buf) < 0 {
+            let (r, logged) = crate::log::capture(|| ffi::av_hwdevice_ctx_init(buf));
+            if r < 0 {
                 ffi::av_buffer_unref(&mut buf);
-                return None;
+                let why =
+                    crate::log::explain(&logged).map_or_else(|| crate::av_err(r), str::to_string);
+                return Err(format!(
+                    "FFmpeg can't decode on the renderer's Direct3D 11 device ({why})"
+                ));
             }
-            Some(HwDevice {
+            Ok(HwDevice {
                 kind: HwDeviceKind::D3D11va,
                 key: DeviceKey {
                     kind: HwDeviceKind::D3D11va,
