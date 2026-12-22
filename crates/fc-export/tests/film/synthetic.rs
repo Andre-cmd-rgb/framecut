@@ -17,7 +17,7 @@ use fc_media::{
     ProviderRegistry, RateControl, Rgba16Picture, VideoCodec, VideoEncoding, VideoFrame,
     WriterSpec,
 };
-use fc_playback::{ProbeResolver, ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ProbeResolver, ResolvedSource, SourceResolver};
 use fc_power::PreviewCeiling;
 
 pub type Rgb = [f64; 3];
@@ -176,6 +176,28 @@ pub fn sample_at(t: Time) -> i64 {
     (t.seconds() * Rational::from_int(i64::from(SOUND.sample_rate))).round()
 }
 
+/// Writes a file of nothing but sound: a tone of loudness 0.1, 16-bit stereo at `rate`.
+pub fn wav(path: &Path, rate: u32, seconds: u32, tone_hz: f64) {
+    let mut data = Vec::new();
+    for n in 0..rate * seconds {
+        let t = f64::from(n) / f64::from(rate);
+        let v = 0.1 * (t * tone_hz * std::f64::consts::TAU).sin();
+        let v = ((v * 32768.0).round() as i16).to_le_bytes();
+        data.extend([v, v].concat());
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1u16, 2].map(u16::to_le_bytes).concat());
+    out.extend([rate, rate * 4].map(u32::to_le_bytes).concat());
+    out.extend([4u16, 16].map(u16::to_le_bytes).concat());
+    out.extend(b"data");
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    std::fs::write(path, out).unwrap();
+}
+
 /// A small, fast, nearly lossless file with sound.
 pub fn prores(width: u32, height: u32, rate: FrameRate, color: ColorTags) -> WriterSpec {
     WriterSpec {
@@ -282,6 +304,10 @@ impl SourceResolver for Turned {
             source.rotation = *r;
         }
         Some(source)
+    }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        self.inner.audio(media, original)
     }
 
     fn name(&self, media: MediaId) -> Option<String> {

@@ -204,6 +204,14 @@ impl AudioOutput {
         self.device.feeder.flush_to(time);
     }
 
+    /// Renames every instant by `by`: from now on the clock reads that much later (earlier if
+    /// negative), and the queued audio stands for times that much later. Nothing else
+    /// changes: the sound plays on and the clock keeps running. For taking over from another
+    /// clock: start on silence, wait until this clock moves, then shift it onto the other.
+    pub fn shift(&mut self, by: Time) {
+        self.device.feeder.shift(by);
+    }
+
     /// Queues interleaved samples in [`AudioOutput::format`] whose first frame plays at
     /// timeline time `start`, and returns how many frames were consumed.
     ///

@@ -15,12 +15,12 @@ use std::sync::Arc;
 use fc_color::{CubeError, CubeLut};
 use fc_core::{ClipId, MediaId, Rational, Time};
 use fc_media::{
-    EncoderInfo, MediaError, ProResProfile, RateControl, Rect, StreamDescription, StreamKind,
-    VideoCodec, WriterSpec,
+    EncoderInfo, MediaError, ProResProfile, RateControl, Rect, SourceDescription,
+    StreamDescription, StreamKind, VideoCodec, WriterSpec,
 };
 use fc_playback::grade::{GRADE_KIND, GRADE_VERSION, GradeParams, LutCache};
 use fc_playback::plan::{Evaluator, Program, Resolve, Sources};
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_render::{PlaneSetup, place, source_params};
 use fc_timeline::{
     AudioPart, Clip, Gain, Generator, LayerContent, LinkGroup, Opacity, Sequence, TransitionKind,
@@ -394,17 +394,38 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// What checking one original gave.
+/// Why something of an original can't be used.
+type Refused = (ProblemKind, String);
+
+/// What the range uses of one media, and where it is.
+struct Used {
+    media: MediaId,
+    shown: bool,
+    heard: bool,
+    picture: Option<ResolvedSource>,
+    sound: Option<AudioSource>,
+    /// Why its colors would be wrong, if they would.
+    color: Option<String>,
+}
+
+/// What checking one original gave: nothing for what isn't used or can't be.
+#[derive(Default)]
 struct Facts {
+    picture: Option<Picture>,
+    sound: Option<Sound>,
+}
+
+struct Picture {
     source: ResolvedSource,
-    /// How its pictures are laid out, or why they can't be drawn. `None` when none are shown.
-    layout: Option<Result<PlaneSetup, String>>,
+    setup: PlaneSetup,
     /// First and last picture shown and the length of a picture, where known.
-    pictures: Option<(Time, Time, Time)>,
-    /// It has the sound it is used for.
-    has_sound: bool,
-    /// Where its sound starts and ends, in media time, where known.
-    sound: Option<(Time, Time)>,
+    span: Option<(Time, Time, Time)>,
+}
+
+struct Sound {
+    source: AudioSource,
+    /// Where it starts and ends, in media time, where known.
+    span: Option<(Time, Time)>,
 }
 
 /// The walk over the range.
@@ -491,7 +512,7 @@ impl Timeline<'_> {
 
         let facts = self.originals(&seq, &order, &met, &parts, &mut ready)?;
         for (&media, f) in &facts {
-            if let Some((_, _, len)) = f.pictures {
+            if let Some((_, _, len)) = f.picture.as_ref().and_then(|p| p.span) {
                 ready.picture_length.insert(media, len);
             }
         }
@@ -502,7 +523,10 @@ impl Timeline<'_> {
             self.effects(clip, true, at);
             match &clip.generator {
                 Some(g) => self.generator(clip, g, at),
-                None => self.look(clip, facts.get(&clip.media), at, &mut luts, &ready.luts),
+                None => {
+                    let picture = facts.get(&clip.media).and_then(|f| f.picture.as_ref());
+                    self.look(clip, picture, at, &mut luts, &ready.luts);
+                }
             }
         }
 
@@ -516,13 +540,11 @@ impl Timeline<'_> {
                 let Some(clip) = seq.clip(c.clip).filter(|c| c.generator.is_none()) else {
                     continue;
                 };
-                let Some(f) = facts.get(&clip.media) else {
+                let picture = facts.get(&clip.media).and_then(|f| f.picture.as_ref());
+                let Some((p, (start, last, len))) = picture.and_then(|p| Some((p, p.span?))) else {
                     continue;
                 };
-                let Some((start, last, len)) = f.pictures else {
-                    continue;
-                };
-                let wanted = f.source.start + c.source_time;
+                let wanted = p.source.start + c.source_time;
                 // Between the first and last pictures only decoding can tell.
                 let gap = if wanted < start {
                     coverage_gap(start, Some(len), None, wanted)
@@ -547,8 +569,8 @@ impl Timeline<'_> {
                 continue;
             };
             self.effects(clip, false, part.timeline.start);
-            if let Some(f) = facts.get(&part.media) {
-                self.sound(clip, f, part);
+            if let Some(s) = facts.get(&part.media).and_then(|f| f.sound.as_ref()) {
+                self.sound(clip, s, part);
             }
             tracks.insert(part.track);
         }
@@ -610,62 +632,63 @@ impl Timeline<'_> {
     ) -> Result<HashMap<MediaId, Facts>, ExportError> {
         let resolver = &*self.ctx.resolver;
         let (shown, sources) = (&ready.shown, &mut ready.sources);
-        let shown = |media: MediaId| shown.iter().any(|s| s.0 == media);
-        let resolved: Vec<(MediaId, Option<ResolvedSource>)> = order
+        let used: Vec<Used> = order
             .iter()
-            .map(|&m| (m, sources.resolve(m, resolver).map(|e| e.resolved.clone())))
+            .map(|&media| {
+                let shown = shown.iter().any(|s| s.0 == media);
+                let heard = parts.iter().any(|p| p.media == media);
+                Used {
+                    media,
+                    shown,
+                    heard,
+                    picture: sources.resolve(media, resolver).map(|e| e.resolved.clone()),
+                    sound: resolver.audio(media, true),
+                    color: resolver.unsupported_color(media),
+                }
+            })
             .collect();
-        let results = in_parallel(&resolved, self.cancel, |(m, source)| {
-            match source.as_ref().filter(|s| s.path.exists()) {
-                Some(s) => read_facts(self.ctx, s, shown(*m)).map_err(|e| {
-                    (
-                        ProblemKind::Source,
-                        format!("the original can't be read: {e}"),
-                    )
-                }),
-                None => Err((
-                    ProblemKind::Offline,
-                    "the original can't be found; relink it".into(),
-                )),
-            }
-        });
+        let results = in_parallel(&used, self.cancel, |u| read_facts(self.ctx, u));
         if self.cancel.is_cancelled() {
             return Err(ExportError::Cancelled);
         }
         let mut facts = HashMap::new();
-        for ((media, source), result) in resolved.iter().zip(results) {
-            let Some(result) = result else { continue };
-            let users = met
-                .iter()
-                .copied()
-                .chain(parts.iter().map(|p| (p.clip, p.timeline.start)))
-                .filter(|(id, _)| {
-                    seq.clip(*id)
-                        .is_some_and(|c| c.generator.is_none() && c.media == *media)
-                });
-            let problem = |this: &mut Self, kind, message: String| {
-                for (id, at) in users.clone() {
-                    this.meet(seq, id);
-                    this.clip(kind, id, at, message.clone());
+        for (u, result) in used.iter().zip(results) {
+            let Some((picture, sound)) = result else {
+                continue;
+            };
+            let of_media = |id: &ClipId| {
+                seq.clip(*id)
+                    .is_some_and(|c| c.generator.is_none() && c.media == u.media)
+            };
+            let shows: Vec<_> = met.iter().copied().filter(|m| of_media(&m.0)).collect();
+            let sounds = parts.iter().filter(|p| p.media == u.media);
+            let sounds: Vec<_> = sounds.map(|p| (p.clip, p.timeline.start)).collect();
+            let mut problem = |clips: &[(ClipId, Time)], (kind, message): Refused| {
+                for &(id, at) in clips {
+                    self.meet(seq, id);
+                    self.clip(kind, id, at, message.clone());
                 }
             };
-            let color = resolver.unsupported_color(*media);
-            let color = color.filter(|_| shown(*media));
-            if let Some(why) = &color {
-                problem(
-                    self,
-                    ProblemKind::Color,
-                    format!("its colors would be wrong: {why}. Choose an input profile"),
-                );
+            if u.shown
+                && let Some(why) = &u.color
+            {
+                let message = format!("its colors would be wrong: {why}. Choose an input profile");
+                problem(&shows, (ProblemKind::Color, message));
             }
-            match result {
-                Ok(f) => {
-                    facts.insert(*media, f);
-                }
+            let mut f = Facts::default();
+            match picture {
+                Some(Ok(p)) => f.picture = Some(p),
                 // Not offline: a resolver may have no source for colors it can't set up.
-                Err(_) if source.is_none() && color.is_some() => {}
-                Err((kind, message)) => problem(self, kind, message),
+                Some(Err(_)) if u.picture.is_none() && u.color.is_some() => {}
+                Some(Err(refused)) => problem(&shows, refused),
+                None => {}
             }
+            match sound {
+                Some(Ok(s)) => f.sound = Some(s),
+                Some(Err(refused)) => problem(&sounds, refused),
+                None => {}
+            }
+            facts.insert(u.media, f);
         }
         Ok(facts)
     }
@@ -744,19 +767,11 @@ impl Timeline<'_> {
     fn look(
         &mut self,
         clip: &Clip,
-        facts: Option<&Facts>,
+        picture: Option<&Picture>,
         at: Time,
         read: &mut HashMap<PathBuf, Option<String>>,
         pinned: &LutCache,
     ) {
-        let setup = match facts.and_then(|f| f.layout.as_ref()) {
-            Some(Err(why)) => {
-                self.clip(ProblemKind::Source, clip.id, at, why.clone());
-                None
-            }
-            Some(Ok(setup)) => Some(setup),
-            None => None,
-        };
         let grade = GradeParams::from_operations(&clip.operations);
         if let Some(g) = &grade
             && let Some(path) = &g.lut
@@ -785,22 +800,20 @@ impl Timeline<'_> {
                 return;
             }
         }
-        if let Some(f) = facts
-            && let Some(setup) = setup
-        {
+        if let Some(p) = picture {
             // The same parameters the renderer builds: a source curve or a grade it can't
             // draw fails here instead of in the middle of the film.
             let settings = grade.map(|g| pinned.settings(&g)).unwrap_or_default();
-            let picture = (16, 16);
+            let size = (16, 16);
             let whole = Rect {
                 x: 0,
                 y: 0,
-                width: picture.0,
-                height: picture.1,
+                width: size.0,
+                height: size.1,
             };
-            let uv = place(whole, picture, 0, (1, 1), picture).uv;
-            let chroma = setup.plane_size(1, picture.0, picture.1);
-            let drawn = source_params(setup, &f.source.color, &settings, uv, chroma);
+            let uv = place(whole, size, 0, (1, 1), size).uv;
+            let chroma = p.setup.plane_size(1, size.0, size.1);
+            let drawn = source_params(&p.setup, &p.source.color, &settings, uv, chroma);
             if let Err(e) = drawn {
                 self.clip(ProblemKind::Color, clip.id, at, e.to_string());
             }
@@ -808,18 +821,14 @@ impl Timeline<'_> {
     }
 
     /// The clip's original has sound where the clip is heard.
-    fn sound(&mut self, clip: &Clip, facts: &Facts, part: &AudioPart) {
+    fn sound(&mut self, clip: &Clip, sound: &Sound, part: &AudioPart) {
         let at = part.timeline.start;
-        if !facts.has_sound {
-            let message = "its original has no sound; delete the clip or mute its track";
-            self.clip(ProblemKind::Sound, clip.id, at, message);
-        }
-        let Some((start, end)) = facts.sound else {
+        let Some((start, end)) = sound.span else {
             return;
         };
         let slack = sound_slack();
-        let from = facts.source.start + part.source.start;
-        let to = facts.source.start + part.source.end;
+        let from = sound.source.start + part.source.start;
+        let to = sound.source.start + part.source.end;
         let message = if from + slack < start {
             format!("its original has sound only from {}", secs(start))
         } else if to > end + slack {
@@ -839,63 +848,112 @@ fn secs(t: Time) -> String {
     format!("{:.3} s", t.as_secs_f64())
 }
 
-/// Reads the headers of `source`: its sound, and its pictures if they are `shown`.
-fn read_facts(
+type Read<T> = Option<Result<T, Refused>>;
+
+/// Reads the headers of one original, and says of what the range uses of it, picture and
+/// sound, what it is or why it can't be used.
+fn read_facts(ctx: &ExportContext, used: &Used) -> (Read<Picture>, Read<Sound>) {
+    let describe = |path: &Path| {
+        if !path.exists() {
+            return Err(offline());
+        }
+        ctx.providers.probe(path).map_err(unreadable)
+    };
+    let (picture, sound) = (used.picture.as_ref(), used.sound.as_ref());
+    let first = picture.map(|p| describe(&p.path));
+    let second = match (picture, sound) {
+        (Some(p), Some(s)) if p.path == s.path => first.clone(),
+        _ => sound.map(|s| describe(&s.path)),
+    };
+    // A resolver has no source for files without a picture, or without sound, nor for colors
+    // it can't set up. Those are there all the same.
+    let there = matches!(first, Some(Ok(_))) || matches!(second, Some(Ok(_)));
+    let lacks = |refused: Refused| match there || used.color.is_some() {
+        true => refused,
+        false => offline(),
+    };
+    let shown = used.shown.then(|| match picture.zip(first.clone()) {
+        Some((source, desc)) => read_picture(ctx, source, &desc?),
+        None => Err(lacks(no_pictures())),
+    });
+    let heard = used.heard.then(|| match sound.zip(second) {
+        Some((source, desc)) => read_sound(source, &desc?),
+        None => Err(lacks(no_sound())),
+    });
+    (shown, heard)
+}
+
+fn offline() -> Refused {
+    let message = "the original can't be found; relink it";
+    (ProblemKind::Offline, message.into())
+}
+
+fn unreadable(e: MediaError) -> Refused {
+    let message = format!("the original can't be read: {e}");
+    (ProblemKind::Source, message)
+}
+
+fn no_pictures() -> Refused {
+    let message = "its original has no pictures";
+    (ProblemKind::Source, message.into())
+}
+
+fn no_sound() -> Refused {
+    let message = "its original has no sound; delete the clip or mute its track";
+    (ProblemKind::Sound, message.into())
+}
+
+/// Where a stream starts and ends, if the file says how long it is.
+fn span(s: &StreamDescription) -> Option<(Time, Time)> {
+    let start = s.start.unwrap_or(Time::ZERO);
+    s.duration.map(|d| (start, start + d))
+}
+
+fn read_picture(
     ctx: &ExportContext,
     source: &ResolvedSource,
-    shown: bool,
-) -> Result<Facts, MediaError> {
-    let desc = ctx.providers.probe(&source.path)?;
-    let mut facts = Facts {
-        source: source.clone(),
-        layout: None,
-        pictures: None,
-        has_sound: false,
-        sound: None,
+    desc: &SourceDescription,
+) -> Result<Picture, Refused> {
+    let stream = desc.streams.iter().find(|s| s.index == source.stream);
+    let Some((s, StreamKind::Video(video))) = stream.map(|s| (s, &s.kind)) else {
+        return Err(no_pictures());
     };
-    let stream = |index: u32| desc.streams.iter().find(|s| s.index == index);
-    let span = |s: &StreamDescription| {
-        let start = s.start.unwrap_or(Time::ZERO);
-        s.duration.map(|d| (start, start + d))
+    let Some(setup) = PlaneSetup::for_layout(&video.pixel) else {
+        let message = format!("this version can't draw {} pictures", video.pixel.format);
+        return Err((ProblemKind::Source, message));
     };
-    let pictures = stream(source.stream).and_then(|s| match &s.kind {
-        StreamKind::Video(v) => Some((s, v)),
-        _ => None,
-    });
-    match pictures {
-        Some((s, video)) if shown => {
-            let setup = PlaneSetup::for_layout(&video.pixel)
-                .ok_or_else(|| format!("this version can't draw {} pictures", video.pixel.format));
-            let nominal = video
-                .average_rate
-                .or(video.nominal_rate)
-                .map(|r| r.frame_duration());
-            facts.pictures = match ctx.providers.stream_times(&source.path, source.stream) {
-                Ok(t) => {
-                    let len = t.last_duration.filter(|d| *d > Time::ZERO).or(nominal);
-                    len.map(|len| (t.first, t.last, len))
-                }
-                // Not every provider reads packet times: what the file says it holds.
-                Err(MediaError::Unsupported(_)) => match (span(s), nominal) {
-                    (Some((start, end)), Some(len)) if end - len >= start => {
-                        Some((start, end - len, len))
-                    }
-                    _ => None,
-                },
-                Err(e) => return Err(e),
-            };
-            facts.layout = Some(setup);
+    let nominal = video
+        .average_rate
+        .or(video.nominal_rate)
+        .map(|r| r.frame_duration());
+    let span = match ctx.providers.stream_times(&source.path, source.stream) {
+        Ok(t) => {
+            let len = t.last_duration.filter(|d| *d > Time::ZERO).or(nominal);
+            len.map(|len| (t.first, t.last, len))
         }
-        None if shown => facts.layout = Some(Err("its original has no pictures".into())),
-        _ => {}
+        // Not every provider reads packet times: what the file says it holds.
+        Err(MediaError::Unsupported(_)) => match (span(s), nominal) {
+            (Some((start, end)), Some(len)) if end - len >= start => Some((start, end - len, len)),
+            _ => None,
+        },
+        Err(e) => return Err(unreadable(e)),
+    };
+    Ok(Picture {
+        source: source.clone(),
+        setup,
+        span,
+    })
+}
+
+fn read_sound(source: &AudioSource, desc: &SourceDescription) -> Result<Sound, Refused> {
+    let stream = desc.streams.iter().find(|s| s.index == source.stream);
+    match stream {
+        Some(s) if matches!(s.kind, StreamKind::Audio(_)) => Ok(Sound {
+            source: source.clone(),
+            span: span(s),
+        }),
+        _ => Err(no_sound()),
     }
-    let heard = source
-        .audio_stream
-        .and_then(stream)
-        .filter(|s| matches!(s.kind, StreamKind::Audio(_)));
-    facts.has_sound = heard.is_some();
-    facts.sound = heard.and_then(span);
-    Ok(facts)
 }
 
 /// Loads a LUT the renderer can use, or says why not.

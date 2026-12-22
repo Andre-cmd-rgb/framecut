@@ -15,7 +15,7 @@ use fc_core::MediaId;
 use fc_export::{CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob};
 use fc_media::ProviderRegistry;
 use fc_platform::FileId;
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::{PowerProfile, PreviewCeiling};
 
 use crate::export_checks::{CheckCache, Known, MediaFacts, Problem, Request, Snapshot, check};
@@ -87,6 +87,10 @@ impl SourceResolver for Relinked {
 
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.of(media).original(media)
+    }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        self.of(media).audio(media, original)
     }
 
     fn name(&self, media: MediaId) -> Option<String> {

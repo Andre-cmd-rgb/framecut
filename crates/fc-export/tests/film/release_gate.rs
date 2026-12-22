@@ -33,8 +33,6 @@ const FRAMES: i64 = 240;
 const SOLID: Rgb = [0.1, 0.25, 0.5];
 /// Largest difference of a tile's mean from the model: the encoder's loss and 10-bit rounding.
 const TOLERANCE: f64 = 0.012;
-/// Whether the timeline mixer applies gain and fades yet.
-const MIXER_HAS_LEVELS: bool = false;
 
 /// Color mixes a LUT reproduces exactly between its points: linear, and gray stays gray, so the
 /// code blocks stay black and white.
@@ -97,7 +95,7 @@ fn grade_of(resolver: &dyn SourceResolver, media: MediaId, grade: &GradeParams) 
     source_params(&setup, &source.color, &settings, uv, (8, 16)).unwrap()
 }
 
-fn sources() -> [Source; 5] {
+fn sources() -> [Source; 4] {
     let ntsc = FrameRate::new(24000, 1001);
     [
         Source {
@@ -129,11 +127,6 @@ fn sources() -> [Source; 5] {
             tone_hz: 1700.0,
             ..Source::new("d.mov", 3, RATE, 48)
         },
-        Source {
-            tone_hz: 250.0,
-            size: (64, 36),
-            ..Source::new("music.mov", 0, RATE, 250)
-        },
     ]
 }
 
@@ -146,6 +139,9 @@ fn film(dir: &Path) -> Film {
             .collect();
         writers.into_iter().map(|w| w.join().unwrap()).collect()
     });
+    // Music has no picture, and its own sample rate.
+    files.push(dir.join("music.wav"));
+    wav(&files[4], 44_100, 11, 250.0);
     let (warm, swap) = (dir.join("warm.cube"), dir.join("swap.cube"));
     write_lut(&warm, &WARM);
     write_lut(&swap, &SWAP);
@@ -184,10 +180,10 @@ fn film(dir: &Path) -> Film {
     let shot_c = place(&[v1, a1], c, f(6), 72, 36);
     let shot_c2 = place(&[v1, a1], c, f(47), 108, 36);
     let shot_d = place(&[v1, a1], d, f(6), 144, 24);
-    // A half transparent shot over a color, and a shot at double speed that ends between two
-    // frames.
+    // A half transparent shot over a color, and a shot at double speed, sound too, that ends
+    // between two frames.
     let over = place(&[v2], a, f(40), 180, 24);
-    let fast = place(&[v1], a, f(0), 204, 80);
+    let fast = place(&[v1, a1], a, f(0), 204, 80);
     let music = place(&[a2], music, f(0), 0, FRAMES - 1);
 
     let mut spec = TitleSpec::new(Template::LowerThird, ["Mira Okafor", "Mountain guide"]);
@@ -229,13 +225,13 @@ fn film(dir: &Path) -> Film {
         clip: fast[0],
         speed: Rational::from_int(2),
         ripple: false,
-        with_linked: false,
+        with_linked: true,
     });
     edit(Edit::Trim {
         clip: fast[0],
         edge: Edge::Out,
         delta: Time::from_seconds(Rational::new(-9, 2 * 24)),
-        with_linked: false,
+        with_linked: true,
     });
     edit(Edit::SetOpacity {
         clip: over[0],
@@ -287,7 +283,7 @@ fn film(dir: &Path) -> Film {
     let exposed = grade_of(&resolver, b, &exposed);
     let title_image = fc_titles::render(&spec, SIZE.0 as u32, SIZE.1 as u32, PixelFormat::Rgba16);
     let turned = d;
-    let [a, b, c, d, _] = sources;
+    let [a, b, c, d] = sources;
     Film {
         a,
         b,
@@ -520,7 +516,7 @@ fn check_pictures(film: &Film, pictures: &[VideoFrame]) {
     }
     eprintln!("worst tile: {:.4} at {}", worst.0, worst.1);
     assert!(worst.0 < TOLERANCE, "{:.4} at {}", worst.0, worst.1);
-    // Each source's flash, on the frame its click sounds in; the last without sound.
+    // Each source's flash, on the frame its click sounds in.
     assert_eq!(flashes, [16, 55, 82, 156, 214]);
 }
 
@@ -532,18 +528,30 @@ fn check_sound(sound: &[f32]) {
         "{} samples for {expected}",
         sound.len()
     );
-    // Whole cycles of every tone fit in a tenth of a second.
+    // Whole cycles of every tone fit in a tenth of a second, 2.4 frames.
     let tone = |hz: f64, from: i64| {
         let from = sample_at(f(from)) as usize;
         amplitude(&sound[from..from + 4800], hz)
     };
-    let heard = |hz: f64, from: i64| {
+    // `level` is by the timeline's time in frames.
+    let at_level = |hz: f64, from: i64, level: &dyn Fn(f64) -> f64| {
         let a = tone(hz, from);
-        assert!((a - 0.1).abs() < 0.005, "{hz} Hz at frame {from}: {a}");
+        let steps = (0..24).map(|i| level(from as f64 + (f64::from(i) + 0.5) / 10.0));
+        let want = 0.1 * steps.sum::<f64>() / 24.0;
+        assert!(
+            (a - want).abs() < 0.003,
+            "{hz} Hz at frame {from}: {a} for {want}"
+        );
     };
+    let heard = |hz: f64, from: i64| at_level(hz, from, &|_| 1.0);
     let silent = |hz: f64, from: i64| {
         let a = tone(hz, from);
         assert!(a < 0.002, "{hz} Hz at frame {from}: {a}");
+    };
+    // Equal power: a quarter of a sine up from silence at `from` to full at `to`.
+    let ramp = |at: f64, from: f64, to: f64| {
+        let along = ((at - from) / (to - from)).clamp(0.0, 1.0);
+        (along * std::f64::consts::FRAC_PI_2).sin()
     };
     heard(500.0, 5);
     heard(500.0, 27);
@@ -557,21 +565,36 @@ fn check_sound(sound: &[f32]) {
     silent(800.0, 90);
     heard(1200.0, 125);
     heard(1700.0, 160);
-    // The gap, the color and the sped-up shot have only music.
-    for hz in [500.0, 800.0, 1200.0, 1700.0] {
+    // The dissolve joins two parts of C five frames of its time apart, 250 of its waves: they
+    // add up.
+    for from in [102, 105, 107, 111] {
+        at_level(1200.0, from, &|t| {
+            ramp(t, 102.0, 114.0) + ramp(t, 114.0, 102.0)
+        });
+    }
+    // The dip is silent where the picture is black.
+    for from in [138, 141] {
+        at_level(1200.0, from, &|t| ramp(t, 144.0, 138.0));
+        silent(1700.0, from);
+    }
+    for from in [144, 147] {
+        at_level(1700.0, from, &|t| ramp(t, 144.0, 150.0));
+        silent(1200.0, from);
+    }
+    // The gap and the color have only music.
+    for hz in [500.0, 800.0, 1000.0, 1200.0, 1700.0] {
         silent(hz, 170);
         silent(hz, 190);
-        silent(hz, 220);
     }
-    let level = if MIXER_HAS_LEVELS {
-        10f64.powf(-6.0 / 20.0)
-    } else {
-        1.0
-    };
-    let music = tone(250.0, 100);
-    assert!((music - 0.1 * level).abs() < 0.005, "music: {music}");
-    if MIXER_HAS_LEVELS {
-        assert!(tone(250.0, 1) < 0.02 && tone(250.0, 236) < 0.02, "fades");
+    // A at double speed is an octave higher.
+    for from in [205, 220, 236] {
+        heard(1000.0, from);
+        silent(500.0, from);
+    }
+    // Music 6 dB down, with a second's fade at both ends.
+    let music = |t: f64| 10f64.powf(-6.0 / 20.0) * ramp(t, 0.0, 24.0) * ramp(t, 239.0, 215.0);
+    for from in [0, 4, 10, 20, 50, 100, 170, 190, 214, 222, 230, 236] {
+        at_level(250.0, from, &music);
     }
 
     // Clicks start where the sources' flashes start, to a few milliseconds.
@@ -595,6 +618,15 @@ fn check_sound(sound: &[f32]) {
     for (got, want) in starts.iter().zip(clicks) {
         assert!((got - want).abs() < 0.004, "{starts:?} for {clicks:?}");
     }
+    // The last one, at double speed, is as much higher and shorter: half a frame.
+    let from = sample_at(f(214)) as usize;
+    let click = |s: i64| {
+        let from = (from as i64 + s) as usize;
+        amplitude(&sound[from..from + 1000], 2.0 * CLICK_HZ)
+    };
+    let level = click(0);
+    assert!((level - CLICK).abs() < 0.03, "the last click: {level}");
+    assert!(click(-1100) < 0.02 && click(1100) < 0.02, "and only there");
     // And so within a frame of the flashes check_pictures found.
     for (got, flash) in starts.iter().zip([16.0, 55.0, 82.0, 156.0]) {
         assert!(

@@ -670,21 +670,32 @@ impl Emitter<'_> {
     /// Fails when the mixer couldn't open or decode sound of `range` (damage included), naming
     /// the clips heard there.
     fn audio_errors(&self, range: Range<Time>) -> Result<(), ExportError> {
-        if self.mixer.decode_errors == 0 {
+        let Some(failure) = self.mixer.failure() else {
             return Ok(());
-        }
+        };
         let at = timeline_time(range.start);
         let seq = &self.run.job.sequence;
         let resolver = &*self.run.ctx.resolver;
-        let heard: Vec<_> = seq
+        let mut heard: Vec<_> = seq
             .audio_parts(range)
             .iter()
+            .filter(|p| {
+                resolver
+                    .audio(p.media, true)
+                    .is_some_and(|s| s.path == failure.path)
+            })
             .filter_map(|p| seq.clip(p.clip))
             .map(|c| clip_name(c, resolver))
             .collect();
+        heard.dedup();
+        // The path alone, if a resolver changed its mind.
+        let path = match heard.is_empty() {
+            true => failure.path.clone(),
+            false => heard.join(" and ").into(),
+        };
         Err(ExportError::Decode {
-            path: heard.join(" or ").into(),
-            message: format!("the sound at {at} could not be read (damaged or unreadable)"),
+            path,
+            message: format!("the sound at {at} could not be read: {}", failure.message),
         })
     }
 

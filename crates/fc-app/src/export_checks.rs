@@ -195,8 +195,9 @@ impl Problem {
             ),
             Problem::Unreadable(names) => clips(names, "can't be read", "can't be read"),
             Problem::SoundOnly(names) => format!(
-                "{} Exports can't use sound files yet.",
-                clips(names, "has only sound", "have only sound")
+                "{} Remove {} from the video tracks.",
+                clips(names, "has only sound", "have only sound"),
+                if names.len() == 1 { "it" } else { "them" }
             ),
             Problem::Lut { name, why } => {
                 format!("The LUT {name} can't be used: {why}. Choose it again in Color.")
@@ -430,9 +431,10 @@ fn can_write(folder: &Path) -> bool {
 
 // ----- The timeline ------------------------------------------------------------------------
 
-/// The sources and LUTs the frames and sound of a range need, each once, in the order they
-/// come up: what is covered or outside the range doesn't count.
-fn used(sequence: &Sequence, range: &Range<Time>) -> (Vec<MediaId>, Vec<PathBuf>) {
+/// The sources (and whether each is seen, not only heard) and LUTs the frames and sound of a
+/// range need, each once, in the order they come up: what is covered or outside the range
+/// doesn't count.
+fn used(sequence: &Sequence, range: &Range<Time>) -> (Vec<(MediaId, bool)>, Vec<PathBuf>) {
     let rate = sequence.frame_rate();
     let (mut media, mut luts) = (Vec::new(), Vec::new());
     let (mut seen, mut clips) = (HashSet::new(), HashSet::new());
@@ -448,7 +450,7 @@ fn used(sequence: &Sequence, range: &Range<Time>) -> (Vec<MediaId>, Vec<PathBuf>
             if let ClipSource::Media(id) = layer.source
                 && seen.insert(id)
             {
-                media.push(id);
+                media.push((id, true));
             }
             if let Some(clip) = sequence.clip(layer.clip)
                 && crate::grade::is_graded(clip)
@@ -461,7 +463,7 @@ fn used(sequence: &Sequence, range: &Range<Time>) -> (Vec<MediaId>, Vec<PathBuf>
     }
     for part in sequence.audio_parts(range.clone()) {
         if seen.insert(part.media) {
-            media.push(part.media);
+            media.push((part.media, false));
         }
     }
     (media, luts)
@@ -555,7 +557,7 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
     let mut reading = 0;
     let (mut offline, mut unreadable, mut sound_only) = (Vec::new(), Vec::new(), Vec::new());
     let mut colors = Vec::new();
-    for id in media {
+    for (id, seen) in media {
         let Some(facts) = snapshot.media.get(&id) else {
             offline.push(id.to_string());
             continue;
@@ -568,6 +570,8 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
         match &facts.known {
             Known::Reading => reading += 1,
             Known::Nothing => unreadable.push(name()),
+            // Only its sound is used.
+            Known::Colors { .. } if !seen => {}
             Known::Colors { .. } if snapshot.resolver.original(id).is_none() => {
                 sound_only.push(name());
             }
@@ -1059,7 +1063,52 @@ mod tests {
         assert_eq!(checked.assumed, ["c.mov"]);
         assert_eq!(
             texts(&checked),
-            ["1 clip has only sound: b. Exports can't use sound files yet."]
+            ["1 clip has only sound: b. Remove it from the video tracks."]
+        );
+    }
+
+    #[test]
+    fn what_is_only_heard_needs_no_picture_and_no_colors() {
+        let mut fx = Fixture::new("heard", &[&["a.mov"]]);
+        let edit = Edit::AddTrack {
+            kind: TrackKind::Audio,
+            index: None,
+        };
+        let track = fx.project.apply(0, edit).unwrap().track.unwrap();
+        let mut files = Vec::new();
+        for file in ["music.wav", "hdr.mov", "gone.wav"] {
+            let path = fx.dir.path().join(file);
+            fs::write(&path, b"sound").unwrap();
+            let media = fx.project.add_media(&path);
+            fx.ids.insert(file, media);
+            let facts = MediaFacts {
+                name: file.into(),
+                path: path.clone(),
+                known: KNOWN,
+            };
+            fx.facts.insert(media, facts);
+            let clip = NewClip::new(
+                media,
+                Time::ZERO,
+                Time::from_ticks(1, fc_core::TimeBase::new(1, 4)),
+            );
+            let tracks = vec![track];
+            fx.project.apply(0, Edit::Append { tracks, clip }).unwrap();
+            files.push(path);
+        }
+        fx.silent.insert(fx.ids["music.wav"]);
+        fx.know(
+            "hdr.mov",
+            Known::Colors {
+                gate: ExportGate::Block,
+                why: "tagged PQ".into(),
+            },
+        );
+        assert!(run(&fx.request("Trip")).problems.is_empty());
+        fs::remove_file(&files[2]).unwrap();
+        assert_eq!(
+            texts(&run(&fx.request("Trip"))),
+            ["1 clip is offline: gone. Relink it in Media."]
         );
     }
 

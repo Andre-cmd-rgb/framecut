@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
 use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
 use fc_playback::{
-    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource,
-    SinkPresent, SourceResolver, VideoSink,
+    AudioSource, Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality,
+    ResolvedSource, SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
 use fc_render::RenderLook;
@@ -173,6 +173,12 @@ impl SourceResolver for Remap {
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         (media == self.local)
             .then(|| self.inner.original(self.media))
+            .flatten()
+    }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        (media == self.local)
+            .then(|| self.inner.audio(self.media, original))
             .flatten()
     }
 }

@@ -13,7 +13,7 @@ use fc_catalog::{Catalog, CatalogEntry, ExportGate, SourceFile, SourceRole};
 use fc_color::{BitDepth, InputProfile, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{ColorRange, MatrixCoefficients};
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
 
@@ -29,6 +29,10 @@ struct Sources {
     name: String,
     /// Why it can't be exported until the user chooses an input profile.
     unsupported_color: Option<String>,
+    /// The original's sound; also of files without a picture.
+    sound: Option<AudioSource>,
+    /// The proxy's sound, if it has any.
+    proxy_sound: Option<AudioSource>,
 }
 
 /// A snapshot of where every catalogued source is and how to color it.
@@ -85,6 +89,12 @@ impl SourceResolver for CatalogResolver {
     fn unsupported_color(&self, media: MediaId) -> Option<String> {
         self.sources.get(&media)?.unsupported_color.clone()
     }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        let s = self.sources.get(&media)?;
+        let proxy = s.proxy_sound.as_ref().filter(|_| !original);
+        proxy.or(s.sound.as_ref()).cloned()
+    }
 }
 
 fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
@@ -98,17 +108,19 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
         .and_then(|(s, _)| s.start)
         .unwrap_or(Time::ZERO);
     let original = resolve(&entry.original, profile, original_start, false);
+    let sound = AudioSource::of(entry.original.path(), &entry.original.description, None);
     let preview = entry.preview_source();
-    let proxy = match preview.role {
-        // Source time zero is the original's first presentation time; the mapping says where
-        // that is on the proxy's clock.
-        SourceRole::Proxy => resolve(
-            preview.file,
-            profile,
-            preview.mapping.to_proxy(original_start),
-            true,
-        ),
-        SourceRole::Original => None,
+    let (proxy, proxy_sound) = match preview.role {
+        SourceRole::Proxy => {
+            // Source time zero is the original's first presentation time; the mapping says
+            // where that is on the proxy's clock.
+            let start = preview.mapping.to_proxy(original_start);
+            (
+                resolve(preview.file, profile, start, true),
+                AudioSource::of(preview.file.path(), &preview.file.description, Some(start)),
+            )
+        }
+        SourceRole::Original => (None, None),
     };
     let diagnosis = entry.profile_diagnosis(profiles);
     Sources {
@@ -117,6 +129,8 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
         name: entry.file_name(),
         unsupported_color: (diagnosis.export_gate() == ExportGate::Block)
             .then(|| diagnosis.explanation()),
+        sound,
+        proxy_sound,
     }
 }
 
@@ -206,6 +220,10 @@ mod tests {
         let (ostream, _) = entry.original.video().unwrap();
         assert_eq!(preview.start, ostream.start.unwrap_or(Time::ZERO));
         assert!(preview.audio_stream.is_some());
+        let sound = r.audio(id, false).unwrap();
+        assert_eq!((&sound.path, sound.start), (&preview.path, preview.start));
+        assert_eq!(Some(sound.stream), preview.audio_stream);
+        assert_eq!(r.audio(id, true).unwrap().path, entry.path());
         assert_eq!(preview.rotation, 0);
         assert_eq!(preview.pixel_aspect, (1, 1));
         // Apple Log through the selected profile, with the proxy's own 10-bit tags.
@@ -279,5 +297,40 @@ mod tests {
                 .unwrap()
                 .is_proxy
         );
+    }
+
+    #[test]
+    fn files_without_a_picture_have_sound() {
+        let dir = crate::testing::TempDir::new("resolver-sound");
+        let path = dir.path().join("music.wav");
+        // A tenth of a second of 44.1 kHz stereo, 16-bit.
+        let data = vec![0u8; 4410 * 4];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for field in [16u32, 1 | 2 << 16, 44_100, 44_100 * 4, 4 | 16 << 16] {
+            wav.extend_from_slice(&field.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(&path, wav).unwrap();
+
+        let clip = importer().import_clip(&path, None).expect("import music");
+        let mut catalog = Catalog::new();
+        let id = catalog.add(clip, &mut IdAllocator::new());
+        let r = CatalogResolver::build(&catalog, &profiles(), false);
+        assert!(
+            r.original(id).is_none() && r.preview(id, PreviewCeiling::ProxyAtViewerSize).is_none()
+        );
+        for original in [false, true] {
+            let sound = r.audio(id, original).expect("its sound");
+            assert_eq!(sound.path, catalog.get(id).unwrap().path());
+            assert_eq!(sound.start, Time::ZERO);
+            let format = sound.format.unwrap();
+            assert_eq!((format.sample_rate, format.channels), (44_100, 2));
+        }
+        assert!(r.audio(MediaId(9999), false).is_none());
     }
 }

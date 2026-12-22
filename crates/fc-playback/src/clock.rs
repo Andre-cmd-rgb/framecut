@@ -119,9 +119,11 @@ impl Clock for MonotonicClock {
 /// Which clock times video. Shared by the engine (through [`EngineClock`]) and the audio
 /// thread, which answers the engine's starts and seeks and reports a device it lost.
 ///
-/// While the audio device times video, the monotonic clock holds still; when audio can't
-/// play (no device, or the device failed and could not be reopened), the monotonic clock
-/// takes over from the audio clock's position, so video never freezes or jumps.
+/// While the audio device times video, the monotonic clock holds still. The monotonic clock
+/// takes over from the audio clock's position when audio can't play (no device, or the
+/// device failed and could not be reopened) and when an edit removes the timeline's last
+/// sound; the audio device takes over when an edit gives a silent timeline its first sound,
+/// once its clock runs and has been set to the time shown. Video never freezes or jumps.
 #[derive(Default)]
 pub(crate) struct ClockLink {
     state: Mutex<LinkState>,
@@ -140,6 +142,9 @@ struct LinkState {
     /// Audio was asked to start or jump to this time and hasn't confirmed yet: the clock
     /// holds here meanwhile.
     pending: Option<Time>,
+    /// The audio thread is starting the device to take over from the running monotonic
+    /// clock.
+    joining: bool,
 }
 
 impl Debug for ClockLink {
@@ -173,13 +178,42 @@ impl ClockLink {
         st.mono.now()
     }
 
+    /// The time to show now.
+    pub fn now(&self) -> Time {
+        self.now_locked(&self.lock())
+    }
+
+    /// The audio device runs beside the monotonic clock, as [`AudioCmd::Join`] asked for in
+    /// `generation`, and now takes over. `align` gets the time shown and must set the audio
+    /// clock to it (or just past it). Not done, and `false`, if the engine stopped or jumped
+    /// meanwhile.
+    pub fn audio_joins(&self, generation: u64, align: impl FnOnce(Time)) -> bool {
+        let mut st = self.lock();
+        if !st.joining || st.generation != generation {
+            return false;
+        }
+        let shown = self.now_locked(&st);
+        align(shown);
+        st.joining = false;
+        st.audio = true;
+        st.pending = None;
+        st.mono.hold(shown);
+        true
+    }
+
     /// The audio thread's answer to the engine's start or seek `generation`: audio plays
     /// from there (`playing`), or it can't play, and video carries on with the monotonic
     /// clock from where it is. Answers to older generations are ignored; every newer start
     /// or seek gets its own answer.
     pub fn audio_answer(&self, generation: u64, playing: bool) {
         let mut st = self.lock();
-        if !st.audio || st.generation != generation {
+        if st.generation != generation {
+            return;
+        }
+        if !playing {
+            st.joining = false;
+        }
+        if !st.audio {
             return;
         }
         if playing {
@@ -226,10 +260,24 @@ impl EngineClock {
         seq: &std::sync::Arc<fc_timeline::Sequence>,
         resolver: &std::sync::Arc<dyn crate::SourceResolver>,
     ) {
-        let sound = !seq.audible(Time::ZERO..seq.duration()).is_empty();
-        self.has_audio.store(sound, Ordering::SeqCst);
-        if let Some(a) = &self.audio {
-            let _ = a.tx.send(AudioCmd::Timeline(seq.clone(), resolver.clone()));
+        let sound = !seq.audio_parts(Time::ZERO..seq.duration()).is_empty();
+        let mut st = self.link.lock();
+        let had_sound = self.has_audio.swap(sound, Ordering::SeqCst);
+        self.send(AudioCmd::Timeline(seq.clone(), resolver.clone()));
+        if sound && !had_sound && !st.audio && st.mono.started.is_some() {
+            // The first sound, while playing: the device starts beside the clock and takes
+            // over when it runs.
+            st.generation += 1;
+            st.joining = self.send(AudioCmd::Join(st.generation));
+        } else if !sound && (st.audio || st.joining) {
+            // The last sound is gone: the device stops, and the clock runs on from here.
+            let t = self.link.now_locked(&st);
+            st.generation += 1;
+            self.send(AudioCmd::Pause);
+            st.audio = false;
+            st.pending = None;
+            st.joining = false;
+            st.mono.start(t);
         }
     }
 
@@ -258,16 +306,13 @@ impl EngineClock {
     }
 
     pub fn audio_stats(&self) -> Option<AudioStats> {
-        self.audio
-            .as_ref()
-            .map(|a| *a.stats.lock().unwrap_or_else(|e| e.into_inner()))
+        self.audio.as_ref().map(|a| a.stats.get())
     }
 }
 
 impl Clock for EngineClock {
     fn now(&self) -> Time {
-        let st = self.link.lock();
-        self.link.now_locked(&st)
+        self.link.now()
     }
 
     fn start(&self, at: Time) {
@@ -275,6 +320,7 @@ impl Clock for EngineClock {
         st.generation += 1;
         st.mono.hold(at);
         st.pending = None;
+        st.joining = false;
         st.audio =
             self.has_audio.load(Ordering::SeqCst) && self.send(AudioCmd::Play(at, st.generation));
         if st.audio {
@@ -289,11 +335,12 @@ impl Clock for EngineClock {
         let mut st = self.link.lock();
         let t = self.link.now_locked(&st);
         st.generation += 1;
-        if st.audio {
+        if st.audio || st.joining {
             self.send(AudioCmd::Pause);
         }
         st.audio = false;
         st.pending = None;
+        st.joining = false;
         st.mono.hold(t);
         t
     }
@@ -302,15 +349,23 @@ impl Clock for EngineClock {
         let mut st = self.link.lock();
         st.generation += 1;
         st.mono.set(at);
+        let cmd = if st.audio {
+            AudioCmd::Seek(at, st.generation)
+        } else if st.joining {
+            // The device was about to take over: start it there instead.
+            AudioCmd::Play(at, st.generation)
+        } else {
+            return;
+        };
+        st.joining = false;
+        st.audio = self.send(cmd);
         if st.audio {
-            if self.send(AudioCmd::Seek(at, st.generation)) {
-                st.pending = Some(at);
-            } else {
-                // The audio thread is gone: carry on silently.
-                st.audio = false;
-                st.pending = None;
-                st.mono.start(at);
-            }
+            st.pending = Some(at);
+            st.mono.hold(at);
+        } else {
+            // The audio thread is gone: carry on silently.
+            st.pending = None;
+            st.mono.start(at);
         }
     }
 

@@ -230,6 +230,14 @@ fn everything_wrong_with_a_film_is_reported_at_once() {
     let (good, short) = (e.media(&good), e.media(&short));
     let (mute, hdr) = (e.media(&mute), e.media(&hdr));
     let offline = e.media(&dir.join("offline.mov"));
+    // Sound alone is fine where it is heard.
+    let music = dir.join("music.wav");
+    wav(&music, 44_100, 8, 250.0);
+    let (music, lost) = (e.media(&music), e.media(&dir.join("lost.wav")));
+    let a2 = e.track(TrackKind::Audio);
+    e.place(&[a2], music, 0, 0, 150);
+    e.place(&[a2], lost, 0, 150, 10);
+    e.place(&[v1], music, 0, 150, 10);
     let grade = |version, params| Operation::new(2, GRADE_KIND, version, params);
 
     // An effect from a plugin, beside a grade that is fine.
@@ -339,12 +347,14 @@ fn everything_wrong_with_a_film_is_reported_at_once() {
         (K::Effect, "good.mov", 80, 1, "can't be read"),
         (K::Effect, "good.mov", 90, 1, "format 2"),
         (K::Effect, "good.mov", 100, 1, "more than one grade"),
-        (K::Color, "hdr.mov", 110, 1, "PQ"),
         (K::Sound, "mute.mov", 110, 1, "no sound"),
+        (K::Color, "hdr.mov", 110, 1, "PQ"),
         (K::Generator, "The title", 120, 1, "newer version"),
         (K::Sound, "short.mov", 120, 1, "sound ends at 1.0"),
         (K::Generator, "The title", 130, 1, "credits_roll"),
         (K::Generator, "The color", 140, 1, "particles"),
+        (K::Source, "music.wav", 150, 1, "no pictures"),
+        (K::Offline, "lost.wav", 150, 1, "relink"),
     ];
     let named: Vec<_> = expected.iter().map(|e| (e.0, e.1, e.2, e.3)).collect();
     assert_eq!(found, named);
@@ -375,6 +385,11 @@ fn the_output_is_checked_before_anything_is_written() {
     let v1 = e.track(TrackKind::Video);
     let media = e.media(&good);
     e.place(&[v1], media, 0, 0, 24);
+    let music = dir.join("music.mov");
+    wav(&music, 44_100, 1, 250.0);
+    let media = e.media(&music);
+    let a1 = e.track(TrackKind::Audio);
+    e.place(&[a1], media, 0, 0, 24);
     let (seq, ctx) = e.finish();
     let kinds = |job: &ExportJob, ctx: &ExportContext| -> Vec<ProblemKind> {
         let check = preflight(job, ctx, &CancelToken::new()).unwrap();
@@ -450,6 +465,9 @@ fn the_output_is_checked_before_anything_is_written() {
         [ProblemKind::EmptyRange, ProblemKind::OutputExists]
     );
     assert!(matches!(refused(&empty, &ctx), ExportError::EmptyRange));
+
+    over.output = music.clone();
+    assert_eq!(kinds(&over, &ctx), [ProblemKind::OverwritesSource]);
 
     // Somewhere no folder can be made, and where one is in the way.
     let mut inside = fine.clone();

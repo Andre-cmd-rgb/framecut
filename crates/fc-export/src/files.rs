@@ -383,9 +383,12 @@ fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
             ctx.resolver
                 .preview(m, PreviewCeiling::OriginalsAtViewerSize),
         ];
-        for src in sources.into_iter().flatten() {
-            if !files.contains(&src.path) {
-                files.push(src.path);
+        // Music and voice-overs have no picture source.
+        let sounds = [ctx.resolver.audio(m, true), ctx.resolver.audio(m, false)];
+        let paths = sources.into_iter().flatten().map(|s| s.path);
+        for path in paths.chain(sounds.into_iter().flatten().map(|s| s.path)) {
+            if !files.contains(&path) {
+                files.push(path);
             }
         }
     }
