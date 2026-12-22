@@ -1,0 +1,604 @@
+//! What the check before an export refuses: everything at once, by clip and time, and before
+//! any file, writer or decoder exists.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use fc_color::ProfileRegistry;
+use fc_core::{ClipId, FrameRate, MediaId, Time, TrackId};
+use fc_export::{
+    CancelToken, CpuFrameRenderer, ExportContext, ExportError, ExportFiles, ExportJob,
+    FrameRenderer, Preset, ProblemKind, REC709_LIMITED, preflight, sweep_leftovers,
+};
+use fc_ffmpeg::FfmpegProvider;
+use fc_media::{
+    AudioFormat, AudioSession, ColorTags, DecodePreferences, EncodePreferences, GpuDevice,
+    MediaError, MediaProvider, MediaWriter, ProviderRegistry, TransferCharacteristic, VideoSession,
+    WriterSpec,
+};
+use fc_playback::ProbeResolver;
+use fc_playback::grade::{GRADE_KIND, GradeParams};
+use fc_playback::plan::{FramePlan, Input};
+use fc_timeline::{
+    Edit, Generator, NewClip, Opacity, Operation, Placement, Project, Sequence, TrackFlags,
+    TrackKind, TransitionKind, TransitionSpec,
+};
+use fc_titles::{Template, TitleSpec};
+use serde_json::json;
+
+use crate::pass_on;
+use crate::synthetic::*;
+
+const RATE: FrameRate = FrameRate::FPS_24;
+
+fn f(n: i64) -> Time {
+    RATE.time_of_frame(n)
+}
+
+/// Looks at files and never opens a decoder or a writer.
+#[derive(Debug)]
+struct OnlyLooks {
+    inner: FfmpegProvider,
+}
+
+impl MediaProvider for OnlyLooks {
+    pass_on!(about);
+    fn open_video(
+        &self,
+        path: &Path,
+        _: u32,
+        _: &DecodePreferences,
+    ) -> Result<Box<dyn VideoSession>, MediaError> {
+        panic!("decoding {}", path.display());
+    }
+    fn open_audio(
+        &self,
+        path: &Path,
+        _: u32,
+        _: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        panic!("decoding {}", path.display());
+    }
+    fn create_writer(
+        &self,
+        path: &Path,
+        _: &WriterSpec,
+        _: &EncodePreferences,
+    ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        panic!("writing {}", path.display());
+    }
+}
+
+/// A renderer nothing may reach.
+#[derive(Debug)]
+struct Unreached;
+
+impl FrameRenderer for Unreached {
+    fn device(&self) -> Option<Arc<dyn GpuDevice>> {
+        None
+    }
+    fn begin_plan(&mut self, _: &FramePlan<'_>) -> Result<(), String> {
+        panic!("rendering");
+    }
+    fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
+        panic!("rendering");
+    }
+    fn describe(&self) -> String {
+        "none".into()
+    }
+}
+
+/// A timeline under construction.
+struct Edits {
+    project: Project,
+    seq: usize,
+    resolver: ProbeResolver,
+}
+
+impl Edits {
+    fn new() -> Edits {
+        let mut project = Project::new();
+        let seq = project.add_sequence("refused", RATE);
+        Edits {
+            project,
+            seq,
+            resolver: ProbeResolver::new(providers(), ProfileRegistry::with_builtins()),
+        }
+    }
+
+    fn edit(&mut self, edit: Edit) -> fc_timeline::Created {
+        self.project.apply(self.seq, edit).unwrap()
+    }
+
+    fn track(&mut self, kind: TrackKind) -> TrackId {
+        self.edit(Edit::AddTrack { kind, index: None })
+            .track
+            .unwrap()
+    }
+
+    fn media(&mut self, path: &Path) -> MediaId {
+        let m = self.project.add_media(path);
+        self.resolver.insert(m, path);
+        m
+    }
+
+    /// `frames` frames of `media` from frame `from` of its source, at frame `at`.
+    fn place(&mut self, tracks: &[TrackId], media: MediaId, from: i64, at: i64, frames: i64) {
+        self.edit(Edit::Overwrite {
+            tracks: tracks.to_vec(),
+            at: f(at),
+            clip: NewClip::new(media, f(from), f(frames)),
+        });
+    }
+
+    fn generator(&mut self, track: TrackId, generator: Generator, at: i64, frames: i64) {
+        self.edit(Edit::PlaceGenerator {
+            tracks: vec![track],
+            placement: Placement::Overwrite(f(at)),
+            generator,
+            duration: f(frames),
+        });
+    }
+
+    /// The clip on `track` at frame `at`.
+    fn clip(&self, track: TrackId, at: i64) -> ClipId {
+        let seq = self.project.sequence(self.seq).unwrap();
+        let track = seq.tracks().find(|t| t.id() == track).unwrap();
+        track.clip_at(f(at)).unwrap().id
+    }
+
+    fn operations(&mut self, track: TrackId, at: i64, operations: Vec<Operation>) {
+        let clip = self.clip(track, at);
+        self.edit(Edit::SetOperations { clip, operations });
+    }
+
+    fn lut(&mut self, track: TrackId, at: i64, lut: &Path) {
+        let grade = GradeParams {
+            lut: Some(lut.to_path_buf()),
+            ..Default::default()
+        };
+        let params = serde_json::to_value(grade).unwrap();
+        self.operations(track, at, vec![Operation::new(1, GRADE_KIND, 1, params)]);
+    }
+
+    fn finish(self) -> (Arc<Sequence>, ExportContext) {
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(OnlyLooks {
+            inner: FfmpegProvider::new(),
+        }));
+        let seq = Arc::new(self.project.sequence(self.seq).unwrap().clone());
+        let ctx = ExportContext {
+            providers,
+            ..context(Arc::new(self.resolver))
+        };
+        (seq, ctx)
+    }
+}
+
+fn job(seq: &Arc<Sequence>, out: &Path) -> ExportJob {
+    let mut job = ExportJob::whole(seq.clone(), Preset::MasterProRes422Hq, out);
+    job.format = Some(prores(64, 36, RATE, REC709_LIMITED));
+    job
+}
+
+/// A small source with sound, `frames` frames long.
+fn small(name: &'static str, frames: i64) -> Source {
+    Source {
+        size: (64, 36),
+        ..Source::new(name, 0, RATE, frames)
+    }
+}
+
+fn listing(dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn everything_wrong_with_a_film_is_reported_at_once() {
+    let dir = scratch("refusals");
+    let good = small("good.mov", 48).write(&dir);
+    let short = small("short.mov", 24).write(&dir);
+    let mute = Source {
+        tone_hz: 0.0,
+        ..small("mute.mov", 48)
+    }
+    .write(&dir);
+    let hdr = Source {
+        color: ColorTags {
+            transfer: TransferCharacteristic::Pq,
+            ..REC709_LIMITED
+        },
+        ..small("hdr.mov", 48)
+    }
+    .write(&dir);
+    let flat = dir.join("flat.cube");
+    std::fs::write(&flat, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
+    let broken = dir.join("broken.cube");
+    std::fs::write(&broken, "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+    let gone = dir.join("gone.cube");
+
+    let mut e = Edits::new();
+    let (v1, v2) = (e.track(TrackKind::Video), e.track(TrackKind::Video));
+    let hidden = e.track(TrackKind::Video);
+    let a1 = e.track(TrackKind::Audio);
+    let (good, short) = (e.media(&good), e.media(&short));
+    let (mute, hdr) = (e.media(&mute), e.media(&hdr));
+    let offline = e.media(&dir.join("offline.mov"));
+    let grade = |version, params| Operation::new(2, GRADE_KIND, version, params);
+
+    // An effect from a plugin, beside a grade that is fine.
+    e.place(&[v1, a1], good, 0, 0, 10);
+    e.operations(
+        v1,
+        0,
+        vec![
+            Operation::new(1, "framecut.blur", 1, json!({})),
+            grade(1, json!({ "exposure": 0.5, "from_later": 1 })),
+        ],
+    );
+    // A missing original below a picture that lets it through.
+    e.place(&[v1, a1], offline, 0, 10, 10);
+    e.place(&[v2], good, 0, 10, 10);
+    let over = e.clip(v2, 10);
+    e.edit(Edit::SetOpacity {
+        clip: over,
+        opacity: Opacity::new(0.5),
+    });
+    // The incoming side of a dissolve needs a missing LUT, four frames before its cut.
+    e.place(&[v1], good, 10, 20, 10);
+    e.place(&[v1], good, 20, 30, 10);
+    e.lut(v1, 30, &gone);
+    let out = e.clip(v1, 20);
+    e.edit(Edit::AddTransition {
+        clip: out,
+        transition: TransitionSpec::new(TransitionKind::Other("star_wipe".into()), f(8)),
+        with_linked: false,
+    });
+    // Past the end of its source from its fifth frame on. (One picture more is rounding.)
+    e.place(&[v1], short, 20, 40, 10);
+    // Two LUTs that can't be used, the missing one again, a grade that can't be read, one from
+    // a newer version, and two of them.
+    e.place(&[v1], good, 0, 50, 10);
+    e.lut(v1, 50, &flat);
+    e.place(&[v1], good, 0, 60, 10);
+    e.lut(v1, 60, &broken);
+    e.place(&[v1], mute, 0, 70, 10);
+    e.lut(v1, 70, &gone);
+    for (at, operations) in [
+        (80, vec![grade(1, json!({ "exposure": "bright" }))]),
+        (90, vec![grade(2, json!({}))]),
+        (
+            100,
+            vec![
+                grade(1, json!({})),
+                Operation::new(3, GRADE_KIND, 1, json!({})),
+            ],
+        ),
+    ] {
+        e.place(&[v1], good, 0, at, 10);
+        e.operations(v1, at, operations);
+    }
+    // Colors nobody chose a profile for, sound that isn't there, sound that ends too early.
+    e.place(&[v1], hdr, 0, 110, 10);
+    e.place(&[a1], mute, 0, 110, 10);
+    e.place(&[a1], short, 0, 120, 48);
+    // Titles and generators from newer versions.
+    let spec = TitleSpec::new(Template::Unknown("credits_roll".into()), ["The end"]);
+    let title = |version| Generator::title(version, spec.to_value());
+    e.generator(v1, title(fc_titles::FORMAT_VERSION + 1), 120, 10);
+    e.generator(v1, title(fc_titles::FORMAT_VERSION), 130, 10);
+    e.generator(v1, Generator::new("particles", 1, json!({})), 140, 10);
+
+    // None of this is seen: a hidden track, under an opaque clip, after the range.
+    e.place(&[hidden], offline, 0, 0, 200);
+    e.edit(Edit::SetTrackFlags {
+        track: hidden,
+        flags: TrackFlags {
+            muted: true,
+            ..Default::default()
+        },
+    });
+    e.place(&[v2], good, 0, 40, 4);
+    e.place(&[v1], offline, 0, 170, 10);
+
+    let (seq, ctx) = e.finish();
+    let out = dir.join("new folder").join("film.mov");
+    let mut job = job(&seq, &out);
+    job.range = f(0)..f(168);
+    let before = listing(&dir);
+    let check = preflight(&job, &ctx, &CancelToken::new()).unwrap();
+    for p in &check.problems {
+        eprintln!("{p}");
+    }
+    let found: Vec<_> = check
+        .problems
+        .iter()
+        .map(|p| {
+            let at = p.at.unwrap();
+            let frame = RATE.frame_at(at, fc_core::Rounding::Nearest);
+            assert_eq!(at, f(frame), "{p}");
+            (p.kind, p.name.as_str(), frame, p.clips.len())
+        })
+        .collect();
+    let lut = gone.display().to_string();
+    use ProblemKind as K;
+    let expected = [
+        (K::Effect, "good.mov", 0, 1, "framecut.blur"),
+        (K::Offline, "offline.mov", 10, 1, "relink"),
+        (K::Transition, "good.mov", 26, 1, "star_wipe"),
+        (K::Lut, "good.mov", 26, 2, &*lut),
+        (K::Coverage, "short.mov", 45, 1, "end at 1.000 s"),
+        (K::Lut, "good.mov", 50, 1, "one-dimensional"),
+        (K::Lut, "good.mov", 60, 1, "damaged"),
+        (K::Effect, "good.mov", 80, 1, "can't be read"),
+        (K::Effect, "good.mov", 90, 1, "format 2"),
+        (K::Effect, "good.mov", 100, 1, "more than one grade"),
+        (K::Color, "hdr.mov", 110, 1, "PQ"),
+        (K::Sound, "mute.mov", 110, 1, "no sound"),
+        (K::Generator, "The title", 120, 1, "newer version"),
+        (K::Sound, "short.mov", 120, 1, "sound ends at 1.0"),
+        (K::Generator, "The title", 130, 1, "credits_roll"),
+        (K::Generator, "The color", 140, 1, "particles"),
+    ];
+    let named: Vec<_> = expected.iter().map(|e| (e.0, e.1, e.2, e.3)).collect();
+    assert_eq!(found, named);
+    for (p, e) in check.problems.iter().zip(&expected) {
+        assert!(p.message.contains(e.4), "{p} says {}", e.4);
+    }
+    let text = check.problems[3].to_string();
+    assert!(
+        text.starts_with("good.mov and another clip at 1.083 s on the timeline: the LUT "),
+        "{text}"
+    );
+
+    // The export refuses it with the same list, before it creates even the folder.
+    let err = fc_export::export(&job, &ctx, &mut Unreached, None, &CancelToken::new());
+    match err.unwrap_err() {
+        ExportError::Problems(problems) => assert_eq!(problems, check.problems),
+        e => panic!("{e}"),
+    }
+    assert_eq!(listing(&dir), before, "nothing created");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_output_is_checked_before_anything_is_written() {
+    let dir = scratch("output");
+    let good = small("good.mov", 24).write(&dir);
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let media = e.media(&good);
+    e.place(&[v1], media, 0, 0, 24);
+    let (seq, ctx) = e.finish();
+    let kinds = |job: &ExportJob, ctx: &ExportContext| -> Vec<ProblemKind> {
+        let check = preflight(job, ctx, &CancelToken::new()).unwrap();
+        check.problems.iter().map(|p| p.kind).collect()
+    };
+    let refused = |job: &ExportJob, ctx: &ExportContext| {
+        fc_export::export(job, ctx, &mut Unreached, None, &CancelToken::new()).unwrap_err()
+    };
+    let out = dir.join("film.mov");
+    let fine = job(&seq, &out);
+    let check = preflight(&fine, &ctx, &CancelToken::new()).unwrap();
+    assert!(check.problems.is_empty(), "{:?}", check.problems);
+    assert_eq!((check.frames, check.duration), (24, f(24)));
+    assert_eq!(check.encoder.unwrap().name, "prores_ks");
+    assert_eq!(check.free_bytes, None, "unknown stops nothing");
+
+    // A small disk, by the size of a real master: 4K ProRes HQ runs at some 700 Mbit/s.
+    let mut master = fine.clone();
+    master.format = None;
+    let full = ExportContext {
+        files: ExportFiles {
+            free_space: |folder| {
+                assert!(folder.is_dir());
+                Ok(80_000_000)
+            },
+            ..FILES
+        },
+        ..ctx.clone()
+    };
+    master.output = dir.join("not yet").join("there").join("film.mov");
+    let check = preflight(&master, &full, &CancelToken::new()).unwrap();
+    assert!(
+        (85_000_000..100_000_000).contains(&check.estimated_bytes),
+        "{}",
+        check.estimated_bytes
+    );
+    assert_eq!(check.free_bytes, Some(80_000_000));
+    let text = refused(&master, &full).to_string();
+    assert!(
+        text.contains("not enough space") && text.contains("80 MB is free"),
+        "{text}"
+    );
+    assert_eq!(kinds(&master, &full), [ProblemKind::DiskSpace]);
+    assert!(kinds(&fine, &full).is_empty(), "a small one fits");
+
+    // Each with its own error, whatever else is wrong.
+    std::fs::write(&out, b"someone's").unwrap();
+    assert_eq!(kinds(&fine, &ctx), [ProblemKind::OutputExists]);
+    assert!(matches!(refused(&fine, &ctx), ExportError::OutputExists(p) if p == out));
+    let mut over = fine.clone();
+    over.overwrite = true;
+    assert!(kinds(&over, &ctx).is_empty());
+    over.output = good.clone();
+    assert_eq!(kinds(&over, &ctx), [ProblemKind::OverwritesSource]);
+    assert!(matches!(
+        refused(&over, &ctx),
+        ExportError::WouldOverwriteSource(_)
+    ));
+    let mut empty = fine.clone();
+    empty.range = f(3)..f(3);
+    assert_eq!(
+        kinds(&empty, &ctx),
+        [ProblemKind::EmptyRange, ProblemKind::OutputExists]
+    );
+    assert!(matches!(refused(&empty, &ctx), ExportError::EmptyRange));
+
+    // Somewhere no folder can be made, and where one is in the way.
+    let mut inside = fine.clone();
+    inside.output = out.join("film.mov");
+    assert_eq!(kinds(&inside, &ctx), [ProblemKind::OutputFolder]);
+    let text = refused(&inside, &ctx).to_string();
+    assert!(text.contains("is a file, not a folder"), "{text}");
+    let mut folder = over.clone();
+    folder.output = dir.clone();
+    assert_eq!(kinds(&folder, &ctx), [ProblemKind::OutputFolder]);
+
+    // No encoder: named, with the reason.
+    let mut without = ctx.clone();
+    without.excluded_encoders = vec!["prores_ks".into()];
+    assert_eq!(
+        kinds(&fine, &without),
+        [ProblemKind::OutputExists, ProblemKind::Encoder]
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), b"someone's");
+
+    // Cancelled before it started.
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        preflight(&fine, &ctx, &cancel),
+        Err(ExportError::Cancelled)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Draws on the CPU, and spoils the LUT files once the first frame has started.
+struct SpoilsLuts {
+    cpu: CpuFrameRenderer,
+    luts: Vec<PathBuf>,
+    /// Whether each frame had its LUT.
+    seen: Vec<bool>,
+}
+
+impl FrameRenderer for SpoilsLuts {
+    fn device(&self) -> Option<Arc<dyn GpuDevice>> {
+        None
+    }
+    fn begin_plan(&mut self, plan: &FramePlan<'_>) -> Result<(), String> {
+        std::fs::write(&self.luts[0], "nothing").unwrap();
+        let _ = std::fs::remove_file(&self.luts[1]);
+        let Input::File { look, .. } = plan.slot.layers[0].a.input else {
+            panic!("a file");
+        };
+        self.seen
+            .push(plan.appearance(look).unwrap().grade.lut.is_some());
+        self.cpu.begin_plan(plan)
+    }
+    fn finish(&mut self, out: &mut Vec<u16>) -> Result<(), String> {
+        self.cpu.finish(out)
+    }
+    fn describe(&self) -> String {
+        "spoiling".into()
+    }
+}
+
+#[test]
+fn luts_changed_during_an_export_change_nothing() {
+    let dir = scratch("pinned");
+    let good = small("good.mov", 24).write(&dir);
+    let luts = vec![dir.join("one.cube"), dir.join("two.cube")];
+    let identity = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    for lut in &luts {
+        std::fs::write(lut, identity).unwrap();
+    }
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let media = e.media(&good);
+    for (i, lut) in luts.iter().enumerate() {
+        let at = 4 * i as i64;
+        e.place(&[v1], media, at, at, 4);
+        e.lut(v1, at, lut);
+    }
+    let (seq, ctx) = e.finish();
+    let ctx = ExportContext {
+        providers: providers(),
+        ..ctx
+    };
+    let mut renderer = SpoilsLuts {
+        cpu: CpuFrameRenderer::new(1),
+        luts,
+        seen: Vec::new(),
+    };
+    let out = dir.join("film.mov");
+    let cancel = CancelToken::new();
+    fc_export::export(&job(&seq, &out), &ctx, &mut renderer, None, &cancel).unwrap();
+    assert_eq!(renderer.seen, [true; 8]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Remembers the temporary files exports write.
+#[derive(Debug)]
+struct Remembers {
+    inner: FfmpegProvider,
+    paths: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl MediaProvider for Remembers {
+    pass_on!(about, decoding);
+    fn create_writer(
+        &self,
+        path: &Path,
+        spec: &WriterSpec,
+        prefs: &EncodePreferences,
+    ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        self.paths.lock().unwrap().push(path.to_path_buf());
+        self.inner.create_writer(path, spec, prefs)
+    }
+}
+
+#[test]
+fn an_export_removes_what_crashed_ones_left() {
+    let dir = scratch("leftovers");
+    let good = small("good.mov", 24).write(&dir);
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let media = e.media(&good);
+    e.place(&[v1], media, 0, 0, 6);
+    let (seq, ctx) = e.finish();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(Remembers {
+        inner: FfmpegProvider::new(),
+        paths: paths.clone(),
+    }));
+    let ctx = ExportContext { providers, ..ctx };
+    let export = |name: &str| {
+        let job = job(&seq, &dir.join(name));
+        fc_export::export(
+            &job,
+            &ctx,
+            &mut CpuFrameRenderer::new(1),
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    };
+    export("one.mov");
+    export("two.mov");
+    let [crashed, running] = &paths.lock().unwrap().clone()[..] else {
+        panic!()
+    };
+    // As a crash leaves it: the file is there, nobody holds it. The other belongs to an export
+    // still running in another program.
+    std::fs::write(crashed, b"half a film").unwrap();
+    let held = (ctx.files.create_held)(running).unwrap();
+    export("three.mov");
+    assert!(!crashed.exists());
+    assert!(running.exists());
+    drop(held);
+    assert_eq!(sweep_leftovers(&dir, &ctx.files), [running.as_path()]);
+    let names: Vec<_> = listing(&dir)
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["good.mov", "one.mov", "three.mov", "two.mov"]);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,0 +1,258 @@
+//! Sources that break while they are read: the export stops, says which clip and when, and
+//! leaves no file. It never fills in a frozen picture or silence.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use fc_color::ProfileRegistry;
+use fc_core::{FrameRate, Time};
+use fc_export::{
+    CancelToken, CpuFrameRenderer, ExportContext, ExportError, ExportJob, Preset, REC709_LIMITED,
+};
+use fc_ffmpeg::FfmpegProvider;
+use fc_media::{
+    AudioBlock, AudioFormat, AudioSession, DecodePreferences, EncodePreferences, MediaError,
+    MediaProvider, MediaWriter, ProviderRegistry, VideoFrame, VideoSession, VideoSessionInfo,
+    WriterSpec,
+};
+use fc_playback::ProbeResolver;
+use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
+
+use crate::pass_on;
+use crate::synthetic::*;
+
+const RATE: FrameRate = FrameRate::FPS_24;
+
+fn f(n: i64) -> Time {
+    RATE.time_of_frame(n)
+}
+
+/// How `bad.mov` breaks once its reader gets to picture 6.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Break {
+    /// The pictures end, as if the file were shorter than it says.
+    PicturesEnd,
+    /// Two pictures are left out.
+    PicturesMissing,
+    /// Reading a picture fails.
+    PictureFails,
+    /// Reading its sound fails.
+    SoundFails,
+}
+
+const BROKEN: i64 = 6;
+
+#[derive(Debug)]
+struct Breaking {
+    inner: FfmpegProvider,
+    how: Break,
+}
+
+impl Breaking {
+    fn breaks(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|n| n == "bad.mov")
+    }
+}
+
+/// Pictures of one file, breaking if told how. Never switches to another file, so each file
+/// gets a session that knows.
+#[derive(Debug)]
+struct Pictures(Box<dyn VideoSession>, Option<Break>);
+
+impl VideoSession for Pictures {
+    fn info(&self) -> &VideoSessionInfo {
+        self.0.info()
+    }
+    fn seek(&mut self, time: Time) -> Result<(), MediaError> {
+        self.0.seek(time)
+    }
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+        let frame = self.0.next_frame()?;
+        let Some(how) = self.1 else { return Ok(frame) };
+        if frame.as_ref().is_none_or(|v| v.pts < f(BROKEN)) {
+            return Ok(frame);
+        }
+        match how {
+            Break::PicturesEnd => Ok(None),
+            Break::PictureFails => Err(damaged()),
+            Break::PicturesMissing if frame.is_some_and(|v| v.pts == f(BROKEN)) => {
+                self.0.next_frame()?;
+                self.0.next_frame()
+            }
+            _ => unreachable!("sound breaks elsewhere"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BreakingSound(Box<dyn AudioSession>);
+
+impl AudioSession for BreakingSound {
+    fn format(&self) -> AudioFormat {
+        self.0.format()
+    }
+    fn seek(&mut self, time: Time) -> Result<(), MediaError> {
+        self.0.seek(time)
+    }
+    fn next_block(&mut self) -> Result<Option<AudioBlock>, MediaError> {
+        match self.0.next_block()? {
+            Some(b) if b.start >= f(BROKEN) => Err(damaged()),
+            b => Ok(b),
+        }
+    }
+}
+
+fn damaged() -> MediaError {
+    MediaError::Provider {
+        provider: "test",
+        message: "bad data".into(),
+    }
+}
+
+impl MediaProvider for Breaking {
+    pass_on!(about);
+    fn open_video(
+        &self,
+        path: &Path,
+        stream: u32,
+        prefs: &DecodePreferences,
+    ) -> Result<Box<dyn VideoSession>, MediaError> {
+        let session = self.inner.open_video(path, stream, prefs)?;
+        let breaks = self.breaks(path) && self.how != Break::SoundFails;
+        Ok(Box::new(Pictures(session, breaks.then_some(self.how))))
+    }
+    fn open_audio(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        let session = self.inner.open_audio(path, stream, format)?;
+        if self.breaks(path) && self.how == Break::SoundFails {
+            return Ok(Box::new(BreakingSound(session)));
+        }
+        Ok(session)
+    }
+    fn create_writer(
+        &self,
+        path: &Path,
+        spec: &WriterSpec,
+        prefs: &EncodePreferences,
+    ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        self.inner.create_writer(path, spec, prefs)
+    }
+}
+
+/// `first` for a second, then the first second of `second`, each with its sound.
+fn two_shots(dir: &Path, first: &str, second: &str) -> (Arc<Sequence>, ExportContext) {
+    let mut project = Project::new();
+    let seq = project.add_sequence("strict", RATE);
+    let mut resolver = ProbeResolver::new(providers(), ProfileRegistry::with_builtins());
+    let tracks: Vec<_> = [TrackKind::Video, TrackKind::Audio]
+        .into_iter()
+        .map(|kind| {
+            let track = Edit::AddTrack { kind, index: None };
+            project.apply(seq, track).unwrap().track.unwrap()
+        })
+        .collect();
+    for (i, name) in [first, second].into_iter().enumerate() {
+        let path = dir.join(name);
+        let media = project.add_media(&path);
+        resolver.insert(media, &path);
+        let place = Edit::Overwrite {
+            tracks: tracks.clone(),
+            at: f(24 * i as i64),
+            clip: NewClip::new(media, Time::ZERO, f(24)),
+        };
+        project.apply(seq, place).unwrap();
+    }
+    let seq = Arc::new(project.sequence(seq).unwrap().clone());
+    (seq, context(Arc::new(resolver)))
+}
+
+fn export(dir: &Path, seq: Arc<Sequence>, ctx: &ExportContext) -> Result<u64, ExportError> {
+    let mut job = ExportJob::whole(seq, Preset::MasterProRes422Hq, dir.join("film.mov"));
+    job.format = Some(prores(64, 36, RATE, REC709_LIMITED));
+    let mut renderer = CpuFrameRenderer::new(1);
+    fc_export::export(&job, ctx, &mut renderer, None, &CancelToken::new()).map(|r| r.frames)
+}
+
+fn small(name: &'static str) -> Source {
+    Source {
+        size: (64, 36),
+        ..Source::new(name, 0, RATE, 24)
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_source_that_breaks_on_the_way_stops_the_export() {
+    let dir = scratch("strict");
+    small("good.mov").write(&dir);
+    small("bad.mov").write(&dir);
+    let (seq, ctx) = two_shots(&dir, "good.mov", "bad.mov");
+    for (how, at, why) in [
+        // The last picture may stand for one more, never for two.
+        (Break::PicturesEnd, 24 + 7, "pictures end at 0.250 s"),
+        (
+            Break::PicturesMissing,
+            24 + 6,
+            "between 0.250 s and 0.333 s are missing",
+        ),
+        (Break::PictureFails, 24 + 6, "can't be read near"),
+        (Break::SoundFails, 24 + 6, "sound"),
+    ] {
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(Breaking {
+            inner: FfmpegProvider::new(),
+            how,
+        }));
+        let ctx = ExportContext {
+            providers,
+            ..ctx.clone()
+        };
+        let result = export(&dir, seq.clone(), &ctx);
+        let err = result.expect_err(&format!("{how:?}"));
+        assert!(matches!(err, ExportError::Decode { .. }), "{how:?}: {err}");
+        let text = err.to_string();
+        let exact = format!("{:.3} s on the timeline", f(at).as_secs_f64());
+        // Reading goes ahead, one picture or one block of sound.
+        let early = format!("{:.3} s on the timeline", f(at - 1).as_secs_f64());
+        let ahead = matches!(how, Break::PictureFails | Break::SoundFails);
+        let timed = text.contains(&exact) || ahead && text.contains(&early);
+        assert!(
+            text.contains("bad.mov") && !text.contains("good.mov") && timed && text.contains(why),
+            "{how:?}: {text} should be at {exact}"
+        );
+        assert_eq!(names(&dir), ["bad.mov", "good.mov"], "{how:?}");
+    }
+    assert_eq!(export(&dir, seq, &ctx).unwrap(), 48, "it was the break");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_cut_short_stops_the_export() {
+    let dir = scratch("cut");
+    small("good.mov").write(&dir);
+    let bad = small("bad.mov").write(&dir);
+    // Its index is at the front and still lists every picture and sound.
+    let whole = std::fs::read(&bad).unwrap();
+    std::fs::write(&bad, &whole[..whole.len() * 6 / 10]).unwrap();
+    let (seq, ctx) = two_shots(&dir, "good.mov", "bad.mov");
+    let text = export(&dir, seq, &ctx).unwrap_err().to_string();
+    assert!(
+        text.contains("bad.mov") && text.contains("on the timeline"),
+        "{text}"
+    );
+    assert_eq!(names(&dir), ["bad.mov", "good.mov"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
