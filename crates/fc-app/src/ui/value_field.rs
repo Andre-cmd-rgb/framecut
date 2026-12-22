@@ -224,6 +224,15 @@ pub struct ValueEdit {
     pub typing: Option<Typing>,
 }
 
+impl ValueEdit {
+    /// Forgets a scrub: the project changed under it, which ends its preview. A grade's
+    /// preview is its own drag, which goes on.
+    pub fn drop_scrub(&mut self) {
+        self.scrub
+            .take_if(|(key, _)| !matches!(key, ValueKey::Grade(_)));
+    }
+}
+
 impl Workspace {
     /// The value's range and its value now (the live one while it is scrubbed), or `None`
     /// when there is nothing to edit (no clip to grade).
@@ -288,6 +297,18 @@ impl Workspace {
             let text = input.text().to_string();
             self.commit_typing(key, &text, false, window, cx);
         }
+    }
+
+    /// Esc: drops the value being scrubbed. Returns whether there was one.
+    pub(crate) fn cancel_scrub(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((key, scrub)) = self.values.scrub.take() else {
+            return false;
+        };
+        // A grade's picture is regraded only by its preview.
+        self.preview_value(key, scrub.start, cx);
+        self.end_value_preview(key, false, cx);
+        cx.notify();
+        true
     }
 
     /// Starts the live preview of a scrub. Returns false when there is nothing to scrub.
@@ -594,6 +615,25 @@ mod tests {
         }
         assert_eq!(s.value(), 2.0, "clamped at the top");
         assert_eq!(s.finish(), Some(2.0));
+    }
+
+    /// An undo in the middle of a scrub ends it: the next move must not start changing the
+    /// clip again.
+    #[test]
+    fn a_change_to_the_project_ends_a_scrub() {
+        let scrub = |key| ValueEdit {
+            scrub: Some((key, ValueScrub::begin(PERCENT, 1.0, 0.0, false))),
+            ..ValueEdit::default()
+        };
+        for (key, stays) in [
+            (ValueKey::TitleSize(0), false),
+            (ValueKey::Level(LevelField::Gain), false),
+            (ValueKey::Grade(GradeField::Exposure), true),
+        ] {
+            let mut values = scrub(key);
+            values.drop_scrub();
+            assert_eq!(values.scrub.is_some(), stays, "{key:?}");
+        }
     }
 
     #[test]

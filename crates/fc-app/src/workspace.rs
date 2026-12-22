@@ -1016,6 +1016,7 @@ impl Workspace {
         self.prune_head_frames();
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
+        self.values.drop_scrub();
         self.live = LiveEdit::default();
         self.reload_timeline_program();
         self.project_changed(cx);

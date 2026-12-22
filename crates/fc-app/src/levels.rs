@@ -649,15 +649,15 @@ impl Workspace {
         }
     }
 
-    /// Esc: drops the level or the fade being dragged. Returns whether there was one.
+    /// Esc: drops the level, the value or the fade being dragged. Returns whether there was
+    /// one.
     pub fn cancel_level(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.end_fade(false, cx) {
+        if self.end_fade(false, cx) || self.cancel_scrub(cx) {
             return true;
         }
         if self.levels.drag.is_none() {
             return false;
         }
-        self.values.scrub = None;
         self.end_level(false, cx);
         true
     }
