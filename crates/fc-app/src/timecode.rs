@@ -76,6 +76,39 @@ pub fn copy_time(time: Time, rate: FrameRate) -> String {
     copy_frames(if time.is_negative() { -frames } else { frames }, rate)
 }
 
+/// Reads a typed duration in frames: as [`copy_frames`] writes it (`0:12`, `1:00`, up to full
+/// timecode), a number of frames (`12`, `12f`) or of seconds (`1.5s`).
+pub fn parse_frames(text: &str, rate: FrameRate) -> Option<i64> {
+    let t = text.trim().to_lowercase();
+    let digits = |s: &str| -> Option<i64> {
+        (!s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    if t.contains([':', ';']) {
+        let mut parts = t.rsplit([':', ';']);
+        let mut frames = digits(parts.next()?)?;
+        let mut unit = nominal_fps(rate);
+        for (i, part) in parts.enumerate() {
+            if i >= 3 {
+                return None;
+            }
+            // `:12` is twelve frames.
+            let n = if part.is_empty() { 0 } else { digits(part)? };
+            frames = frames.checked_add(n.checked_mul(unit)?)?;
+            unit *= 60;
+        }
+        return Some(frames);
+    }
+    if let Some(seconds) = t.strip_suffix('s') {
+        let seconds: f64 = seconds.trim().replace(',', ".").parse().ok()?;
+        return (0.0..=1e6)
+            .contains(&seconds)
+            .then(|| (seconds * rate.as_f64()).round() as i64);
+    }
+    digits(t.strip_suffix('f').unwrap_or(&t).trim())
+}
+
 /// Compact ruler label: `MM:SS` below an hour, `H:MM:SS` above, plus `:FF` when the label does
 /// not fall on a whole second.
 pub fn ruler_label(index: i64, rate: FrameRate) -> String {
@@ -119,6 +152,41 @@ pub fn rate_label(rate: FrameRate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_durations_read_as_they_are_written() {
+        let rate = FrameRate::FPS_24;
+        for n in [0, 1, 12, 24, 100, 1439, 1440, 90_000] {
+            assert_eq!(parse_frames(&copy_frames(n, rate), rate), Some(n), "{n}");
+        }
+        for (text, frames) in [
+            (" 12 ", 12),
+            ("12f", 12),
+            (":12", 12),
+            ("1:0", 24),
+            ("0:30", 30),
+            ("1.5s", 36),
+            ("0,5 s", 12),
+            ("1:00:00", 1440),
+        ] {
+            assert_eq!(parse_frames(text, rate), Some(frames), "{text:?}");
+        }
+        let ntsc = FrameRate::new(24000, 1001);
+        assert_eq!(parse_frames("1:00", ntsc), Some(24));
+        assert_eq!(parse_frames("00:01:00;00", ntsc), Some(1440));
+        for text in [
+            "",
+            "abc",
+            "-3",
+            "1:",
+            "1:x",
+            "nan s",
+            "1:1:1:1:1",
+            "99999999999",
+        ] {
+            assert_eq!(parse_frames(text, rate), None, "{text:?}");
+        }
+    }
     use fc_core::Rational;
 
     #[test]

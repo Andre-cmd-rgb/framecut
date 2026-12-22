@@ -668,7 +668,10 @@ impl Workspace {
             Blocked::Transition => {
                 "This edge has a transition, which replaces the fade.".to_string()
             }
-            Blocked::Locked(track) => format!("{} is locked.", self.track_label(*track)),
+            Blocked::Locked(track) => format!(
+                "{} is locked.",
+                crate::names::track_label(self.sequence(), *track)
+            ),
             Blocked::Title => {
                 "This title was made by a newer Framecut and can't be edited here.".to_string()
             }

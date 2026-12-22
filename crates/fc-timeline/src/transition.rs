@@ -232,7 +232,7 @@ impl Transition {
     /// turns half a frame early. A dip shorter than two frames may turn on its first frame;
     /// longer ones never do, so their first frame is the outgoing picture alone. Without a
     /// frame start inside the dip, the midpoint. `None` only on overflow.
-    pub(crate) fn turn_at(&self, cut: Time, rate: FrameRate) -> Option<Time> {
+    pub fn turn_at(&self, cut: Time, rate: FrameRate) -> Option<Time> {
         let (before, after) = self.try_around_cut().ok()?;
         let start = math::sub(cut, before).ok()?;
         let end = math::add(cut, after).ok()?;

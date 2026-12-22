@@ -88,6 +88,25 @@ commands! {
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
     AppendToTimeline, "Append to timeline", ["e"], EDITOR, Workspace::append_to_timeline;
     SplitAtPlayhead, "Split at playhead", ["s"], EDITOR, Workspace::split_at_playhead;
+    SelectMode, "Select mode", ["a"], EDITOR, Workspace::select_mode;
+    TrimMode, "Trim mode", ["t"], EDITOR, Workspace::trim_mode;
+    SelectNearestEditPoint, "Select nearest edit point", ["v"], EDITOR, Workspace::select_nearest_edit_point;
+    SwitchEditSide, "Edit point: switch side (out / roll / in)", ["u"], EDITOR, Workspace::switch_edit_side;
+    NudgeLeft, "Nudge one frame left", [","], EDITOR, Workspace::nudge_left;
+    NudgeRight, "Nudge one frame right", ["."], EDITOR, Workspace::nudge_right;
+    NudgeLeftMany, "Nudge five frames left", ["shift-,"], EDITOR, Workspace::nudge_left_many;
+    NudgeRightMany, "Nudge five frames right", ["shift-."], EDITOR, Workspace::nudge_right_many;
+    TrimStartToPlayhead, "Trim start to playhead", ["shift-["], EDITOR, Workspace::trim_start_to_playhead;
+    TrimEndToPlayhead, "Trim end to playhead", ["shift-]"], EDITOR, Workspace::trim_end_to_playhead;
+    RippleStartToPlayhead, "Ripple start to playhead", ["secondary-shift-["], EDITOR, Workspace::ripple_start_to_playhead;
+    RippleEndToPlayhead, "Ripple end to playhead", ["secondary-shift-]"], EDITOR, Workspace::ripple_end_to_playhead;
+    AddCrossDissolve, "Transition: add cross-dissolve", ["secondary-t"], EDITOR, Workspace::add_cross_dissolve;
+    AddDipToBlack, "Transition: add dip to black", [], EDITOR, Workspace::add_dip_to_black;
+    AddDipToWhite, "Transition: add dip to white", [], EDITOR, Workspace::add_dip_to_white;
+    CenterTransition, "Transition: center on cut", [], EDITOR, Workspace::center_transition;
+    EndTransitionAtCut, "Transition: end at cut", [], EDITOR, Workspace::end_transition_at_cut;
+    StartTransitionAtCut, "Transition: start at cut", [], EDITOR, Workspace::start_transition_at_cut;
+    RemoveTransition, "Transition: remove", [], EDITOR, Workspace::remove_transition;
     AddTitle, "Title: add title", [], EDITOR, Workspace::add_title;
     AddLowerThird, "Title: add lower third", [], EDITOR, Workspace::add_lower_third;
     AddPlaceAndDate, "Title: add place and date", [], EDITOR, Workspace::add_place_and_date;
@@ -110,6 +129,16 @@ commands! {
     ZoomIn, "Zoom in", ["=", "secondary-="], EDITOR, Workspace::zoom_in;
     ZoomOut, "Zoom out", ["-", "secondary--"], EDITOR, Workspace::zoom_out;
     ZoomToFit, "Zoom to fit", ["shift-z"], EDITOR, Workspace::zoom_to_fit;
+    FocusTrackAbove, "Focus track above", ["secondary-up"], EDITOR, Workspace::focus_track_above;
+    FocusTrackBelow, "Focus track below", ["secondary-down"], EDITOR, Workspace::focus_track_below;
+    RenameTrack, "Track: rename", ["f2"], EDITOR, Workspace::rename_track;
+    AddVideoTrack, "Track: add video track", [], EDITOR, Workspace::add_video_track;
+    AddAudioTrack, "Track: add audio track", [], EDITOR, Workspace::add_audio_track;
+    DeleteTrack, "Track: delete", [], EDITOR, Workspace::delete_track;
+    DeleteEmptyTracks, "Track: delete empty tracks", [], EDITOR, Workspace::delete_empty_tracks;
+    ToggleTrackLock, "Track: lock / unlock", [], EDITOR, Workspace::toggle_track_lock;
+    ToggleTrackMute, "Track: mute / unmute", [], EDITOR, Workspace::toggle_track_mute;
+    ToggleTrackSolo, "Track: solo", [], EDITOR, Workspace::toggle_track_solo;
     ToggleWaveforms, "Timeline: show waveforms (on / off)", [], EDITOR, Workspace::toggle_waveforms;
     ToggleSnapping, "Toggle snapping", ["n"], EDITOR, Workspace::toggle_snapping;
     ToggleLinkedSelection, "Toggle linked selection", ["secondary-shift-l"], EDITOR, Workspace::toggle_linked_selection;
@@ -144,21 +173,64 @@ pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
     for cmd in COMMANDS {
         let predicate =
             Rc::new(KeyBindingContextPredicate::parse(cmd.context).expect("valid key context"));
+        let mut bind = |key: &str| {
+            let predicate = Some(Rc::clone(&predicate));
+            match KeyBinding::load(key, (cmd.action)(), predicate, false, None, cx) {
+                Ok(b) => {
+                    let shift = |k: &gpui::KeybindingKeystroke| k.inner().modifiers.shift;
+                    let shifted = b.keystrokes().iter().any(shift);
+                    bindings.push(b);
+                    shifted
+                }
+                Err(e) => {
+                    log::error!("cannot bind {key:?} to {}: {e}", cmd.label);
+                    false
+                }
+            }
+        };
         for key in cmd.keys {
-            match KeyBinding::load(
-                key,
-                (cmd.action)(),
-                Some(Rc::clone(&predicate)),
-                false,
-                None,
-                cx,
-            ) {
-                Ok(b) => bindings.push(b),
-                Err(e) => log::error!("cannot bind {key:?} to {}: {e}", cmd.label),
+            // Shift with a digit or a symbol arrives as the character it types, without
+            // Shift. Where the system can tell which that is, the binding has it already.
+            if bind(key)
+                && let Some(typed) = typed_with_shift(key)
+            {
+                bind(&typed);
             }
         }
     }
     bindings
+}
+
+/// `keys` as they arrive when Shift turns the key into another character: `shift-,` is `<`.
+/// By the US layout, which the keys in the table are written in. `None` for keys that stay the
+/// same with Shift.
+fn typed_with_shift(keys: &str) -> Option<String> {
+    const TYPED: [(&str, &str); 21] = [
+        ("1", "!"),
+        ("2", "@"),
+        ("3", "#"),
+        ("4", "$"),
+        ("5", "%"),
+        ("6", "^"),
+        ("7", "&"),
+        ("8", "*"),
+        ("9", "("),
+        ("0", ")"),
+        ("=", "+"),
+        ("[", "{"),
+        ("]", "}"),
+        ("\\", "|"),
+        (";", ":"),
+        ("'", "\""),
+        (",", "<"),
+        (".", ">"),
+        ("/", "?"),
+        ("`", "~"),
+        ("-", "_"),
+    ];
+    let (modifiers, key) = keys.rsplit_once("shift-")?;
+    let (_, typed) = TYPED.iter().find(|(k, _)| *k == key)?;
+    Some(format!("{modifiers}{typed}"))
 }
 
 /// Shortcut text for display: `Ctrl+Shift+P`, or `⌘⇧P` on macOS.
@@ -269,6 +341,27 @@ mod tests {
         assert_eq!(display_keys("left", false), "←");
         assert_eq!(display_keys("alt-x", true), "⌥X");
         assert_eq!(display_keys("shift-2", false), "Shift+2");
+    }
+
+    /// Every key with Shift on a digit or a symbol also works as the character it types.
+    #[test]
+    fn shifted_symbols_are_bound_as_they_arrive() {
+        for (keys, typed) in [
+            ("shift-,", Some("<")),
+            ("shift-2", Some("@")),
+            ("secondary-shift-[", Some("secondary-{")),
+            ("shift-z", None),
+            ("secondary-shift-p", None),
+            ("shift-delete", None),
+            (",", None),
+        ] {
+            assert_eq!(typed_with_shift(keys).as_deref(), typed, "{keys}");
+        }
+        // None of them is a key of another command.
+        let all: Vec<&str> = COMMANDS.iter().flat_map(|c| c.keys).copied().collect();
+        for typed in all.iter().filter_map(|k| typed_with_shift(k)) {
+            assert!(!all.contains(&typed.as_str()), "{typed} is taken");
+        }
     }
 
     #[test]

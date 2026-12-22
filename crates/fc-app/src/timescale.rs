@@ -168,18 +168,23 @@ pub fn snap_to(candidate: Time, targets: &[Time], threshold: Time) -> (Time, boo
 }
 
 /// Snaps a dragged range `start..start + len` so either end meets a target. Returns the new
-/// start. The end that needs the smaller move wins.
-pub fn snap_range(start: Time, len: Time, targets: &[Time], threshold: Time) -> Time {
+/// start and the target it met. The end that needs the smaller move wins.
+pub fn snap_range(
+    start: Time,
+    len: Time,
+    targets: &[Time],
+    threshold: Time,
+) -> (Time, Option<Time>) {
     let (s, s_hit) = snap_to(start, targets, threshold);
     let end = start + len;
     let (e, e_hit) = snap_to(end, targets, threshold);
     let ds = if s > start { s - start } else { start - s };
     let de = if e > end { e - end } else { end - e };
     match (s_hit, e_hit) {
-        (true, true) if de < ds => e - len,
-        (true, _) => s,
-        (false, true) => e - len,
-        (false, false) => start,
+        (true, true) if de < ds => (e - len, Some(e)),
+        (true, _) => (s, Some(s)),
+        (false, true) => (e - len, Some(e)),
+        (false, false) => (start, None),
     }
 }
 
@@ -329,11 +334,17 @@ mod tests {
         // With a 1.5 s threshold, both hit at equal distance and the start wins.
         let th = Time::from_seconds(Rational::new(3, 2));
         let start = Time::from_seconds(Rational::new(35, 4));
-        assert_eq!(snap_range(start, secs(10), &targets, th), secs(10));
+        assert_eq!(
+            snap_range(start, secs(10), &targets, th),
+            (secs(10), Some(secs(10)))
+        );
         let start = Time::from_seconds(Rational::new(95, 10));
         let len = Time::from_seconds(Rational::new(103, 10));
         // Start 9.5 is 0.5 from 10; end 19.8 is 0.2 from 20: the end wins.
-        assert_eq!(snap_range(start, len, &targets, th), secs(20) - len);
+        assert_eq!(
+            snap_range(start, len, &targets, th),
+            (secs(20) - len, Some(secs(20)))
+        );
         assert_eq!(
             snap_to_frame(
                 Time::from_seconds(Rational::new(1, 47)),
