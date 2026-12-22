@@ -76,20 +76,16 @@ fn intact_files_are_never_damaged() {
             for threads in [1, 4] {
                 let what = format!("{name}, {hidden} hidden, {threads} threads");
                 let mut s = open(&f, &strict(threads));
-                let mut tolerant = open(&f, &software(threads));
                 assert_eq!(read(&mut s), (reference.clone(), vec![]), "{what}");
                 // Seeks anywhere, into the pictures before a keyframe too, and reading on
                 // to the end after some of them.
                 for (i, &t) in reference.iter().enumerate() {
                     s.seek(t).unwrap();
                     let got = s.next_frame().unwrap().unwrap().pts;
-                    tolerant.seek(t).unwrap();
-                    let want = tolerant.next_frame().unwrap().unwrap().pts;
-                    assert_eq!(got, want, "{what}: seek to picture {i}");
+                    assert_eq!(got, t, "{what}: seek to picture {i}");
                     if i % 16 == 9 {
                         let (rest, reports) = read(&mut s);
                         assert_eq!(reports, [], "{what}: after picture {i}");
-                        let i = reference.iter().position(|&r| r == got).unwrap();
                         assert_eq!(rest, reference[i + 1..], "{what}: after picture {i}");
                     }
                 }

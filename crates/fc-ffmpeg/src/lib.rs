@@ -383,6 +383,15 @@ pub(crate) fn read_packet(
     packet.read(input)
 }
 
+/// The failure of the disk or the network behind `input` since this was asked last. A read
+/// that fails half way comes back from FFmpeg as a packet cut short or as the end of the file.
+pub(crate) fn io_failure(input: &mut ffmpeg_next::format::context::Input) -> Option<i32> {
+    // SAFETY: an open input; `pb` is null or its I/O context.
+    let pb = unsafe { (*input.as_mut_ptr()).pb.as_mut() }?;
+    let code = std::mem::take(&mut pb.error);
+    (code < 0 && code != ffi::AVERROR_EOF).then_some(code)
+}
+
 /// FFmpeg's message for an error code.
 pub(crate) fn av_err(code: i32) -> String {
     let mut buf = [0 as std::os::raw::c_char; 128];

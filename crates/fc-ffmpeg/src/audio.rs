@@ -14,7 +14,8 @@ use crate::convert::{self, NOPTS};
 use crate::damage::{self, Reading};
 use crate::frames::OwnedFrame;
 use crate::{
-    AVERROR_EAGAIN, av_err, discard_other_streams, ff_err, open_input_for_decoding, read_packet,
+    AVERROR_EAGAIN, av_err, discard_other_streams, ff_err, io_failure, open_input_for_decoding,
+    read_packet,
 };
 
 /// Output frames asked of the resampler per call when emptying it at the end of a stream.
@@ -235,7 +236,11 @@ impl FfmpegAudioSession {
                 continue;
             }
             loop {
-                match read_packet(&mut self.packet, &mut self.input) {
+                let read = read_packet(&mut self.packet, &mut self.input);
+                if let Some(code) = io_failure(&mut self.input) {
+                    return Err(ff_err("read audio packet", av_err(code)));
+                }
+                match read {
                     Ok(()) if self.packet.stream() != self.stream => continue,
                     Ok(()) => {
                         // SAFETY: the packet just read.

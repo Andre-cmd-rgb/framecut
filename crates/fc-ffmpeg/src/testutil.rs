@@ -61,7 +61,19 @@ pub struct Clip {
     /// Timestamps start this many frames before zero, which MP4 and MOV files hide with an
     /// edit list.
     pub hidden: i64,
+    /// Pictures shown at the same time as the one before them.
+    pub same_time: Vec<i64>,
+    pub container: Container,
     pub fast_start: bool,
+}
+
+/// What the clip is written as: a container with a full index at once, one that finds its
+/// index with the first seek, and one without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    Mov,
+    Matroska,
+    MpegTs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +94,8 @@ impl Clip {
             gop: 12,
             color: REC709,
             hidden: 0,
+            same_time: Vec::new(),
+            container: Container::Mov,
             fast_start: true,
         }
     }
@@ -134,15 +148,21 @@ impl Clip {
         }
     }
 
-    /// Writes the clip as a MOV file. `None` (with a note) when this FFmpeg build lacks the
-    /// encoder.
+    /// Writes the clip. `None` (with a note) when this FFmpeg build lacks the encoder.
     pub fn write(&self, name: &str) -> Option<TempFile> {
         crate::init();
-        let file = TempFile::new(&format!("{name}.mov"));
+        let (extension, muxer) = match self.container {
+            Container::Mov => ("mov", c"mov"),
+            Container::Matroska => ("mkv", c"matroska"),
+            Container::MpegTs => ("ts", c"mpegts"),
+        };
+        let file = TempFile::new(&format!("{name}.{extension}"));
+        // Transport streams have no header for the parameter sets.
+        let global = self.container != Container::MpegTs;
         let cand = self.candidate();
         let video = self.encoding();
         let OpenEncoder { ctx, pix, .. } =
-            match encode::open_encoder(&cand, &video, 1, true, &self.options) {
+            match encode::open_encoder(&cand, &video, 1, global, &self.options) {
                 Ok(o) => o,
                 Err(e) if e.contains("not in this FFmpeg build") => {
                     eprintln!("skipping: {} {e}", cand.name);
@@ -158,7 +178,7 @@ impl Clip {
             let r = ffi::avformat_alloc_output_context2(
                 &mut oc,
                 ptr::null(),
-                c"mov".as_ptr(),
+                muxer.as_ptr(),
                 c_path.as_ptr(),
             );
             assert!(r >= 0, "{}", av_err(r));
@@ -167,10 +187,12 @@ impl Clip {
             (*st).time_base = ffi::AVRational { num: 1, den: 2400 };
             (*st).avg_frame_rate = (*ctx.0).framerate;
             assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
-            // Keep negative timestamps, for the edit list.
-            (*oc).avoid_negative_ts = 0;
+            if self.container == Container::Mov {
+                // Keep negative timestamps, for the edit list.
+                (*oc).avoid_negative_ts = 0;
+            }
             let mut opts = encode::Dict::new();
-            if self.fast_start {
+            if self.fast_start && self.container == Container::Mov {
                 opts.set("movflags", "+faststart");
             }
             let r = ffi::avformat_write_header(oc, &mut opts.0);
@@ -179,7 +201,7 @@ impl Clip {
                 let frame = (i < self.frames).then(|| picture(&video, pix, i));
                 let r = ffi::avcodec_send_frame(ctx.0, frame.as_ref().map_or(ptr::null(), |f| f.0));
                 assert!(r >= 0, "{}", av_err(r));
-                drain(&ctx, oc, st, self.hidden);
+                self.drain(&ctx, oc, st);
             }
             let r = ffi::av_write_trailer(oc);
             assert!(r >= 0, "{}", av_err(r));
@@ -188,31 +210,32 @@ impl Clip {
         }
         Some(file)
     }
-}
 
-/// Moves finished packets into the file, `hidden` frames early.
-unsafe fn drain(
-    enc: &CodecCtx,
-    oc: *mut ffi::AVFormatContext,
-    st: *mut ffi::AVStream,
-    hidden: i64,
-) {
-    let pkt = Packet::alloc();
-    loop {
-        // SAFETY: the caller's open encoder and muxer.
-        unsafe {
-            let r = ffi::avcodec_receive_packet(enc.0, pkt.0);
-            if r == AVERROR_EAGAIN || r == ffi::AVERROR_EOF {
-                return;
+    /// Moves finished packets into the file.
+    unsafe fn drain(&self, enc: &CodecCtx, oc: *mut ffi::AVFormatContext, st: *mut ffi::AVStream) {
+        let pkt = Packet::alloc();
+        loop {
+            // SAFETY: the caller's open encoder and muxer.
+            unsafe {
+                let r = ffi::avcodec_receive_packet(enc.0, pkt.0);
+                if r == AVERROR_EAGAIN || r == ffi::AVERROR_EOF {
+                    return;
+                }
+                assert!(r >= 0, "{}", av_err(r));
+                let p = &mut *pkt.0;
+                if !self.same_time.is_empty() {
+                    // Decoded early enough to be shown a picture sooner.
+                    p.dts -= 1;
+                    p.pts -= i64::from(self.same_time.contains(&p.pts));
+                }
+                p.pts -= self.hidden;
+                p.dts -= self.hidden;
+                p.duration = 1;
+                ffi::av_packet_rescale_ts(pkt.0, (*enc.0).time_base, (*st).time_base);
+                (*pkt.0).stream_index = 0;
+                let r = ffi::av_interleaved_write_frame(oc, pkt.0);
+                assert!(r >= 0, "{}", av_err(r));
             }
-            assert!(r >= 0, "{}", av_err(r));
-            (*pkt.0).pts -= hidden;
-            (*pkt.0).dts -= hidden;
-            (*pkt.0).duration = 1;
-            ffi::av_packet_rescale_ts(pkt.0, (*enc.0).time_base, (*st).time_base);
-            (*pkt.0).stream_index = 0;
-            let r = ffi::av_interleaved_write_frame(oc, pkt.0);
-            assert!(r >= 0, "{}", av_err(r));
         }
     }
 }
@@ -286,6 +309,30 @@ pub fn packets(path: &Path, stream: usize) -> Vec<Pkt> {
         }
     }
     out
+}
+
+/// Moves the boxes of a MOV file's sample table, from `name` on, to `at` bytes after the
+/// start of its index, with an empty box before them. The index comes last in the file.
+pub fn push_box(path: &Path, name: &[u8; 4], at: usize) {
+    edit(path, |b| {
+        let find = |b: &[u8], name: &[u8; 4], from: usize| {
+            from + b[from..].windows(4).position(|w| w == name).unwrap() - 4
+        };
+        let mut parents = vec![find(b, b"moov", 0)];
+        for name in [b"trak", b"mdia", b"minf", b"stbl"] {
+            parents.push(find(b, name, parents[parents.len() - 1]));
+        }
+        let place = find(b, name, parents[4]);
+        let free = parents[0] + at - place;
+        for p in parents {
+            let size = u32::from_be_bytes(b[p..p + 4].try_into().unwrap());
+            b[p..p + 4].copy_from_slice(&(size + free as u32).to_be_bytes());
+        }
+        let mut empty = vec![0; free];
+        empty[..4].copy_from_slice(&(free as u32).to_be_bytes());
+        empty[4..8].copy_from_slice(b"free");
+        b.splice(place..place, empty);
+    });
 }
 
 /// Changes a file's bytes.
