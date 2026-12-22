@@ -225,9 +225,12 @@ pub enum Edit {
         track: Option<TrackId>,
         with_linked: bool,
     },
-    /// Plays the same source range at `speed`. The new duration is rounded down to whole
-    /// sequence frames. With `ripple`, later material moves by the change in length, which is
-    /// refused if it would move a clip without its linked partner ([`EditError::BreaksSync`]).
+    /// Plays the same source range at `speed` from the same start. The new duration is rounded
+    /// down to whole sequence frames. With `with_linked`, the clips linked to `clip` play at
+    /// `speed` too, and one that starts earlier or later than `clip` (a J-cut's sound) starts
+    /// earlier or later in proportion, so picture and sound stay in sync. With `ripple`, later
+    /// material moves by the change in length, which is refused if it would move a clip
+    /// without its linked partner ([`EditError::BreaksSync`]).
     SetSpeed {
         clip: ClipId,
         speed: Rational,
@@ -763,7 +766,8 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             let members = cx.seq.with_partners(*clip, *with_linked)?;
             let (pti, pci) = cx.seq.locate(*clip)?;
-            let old_end = cx.seq.tracks[pti].clips[pci].try_end()?;
+            let named = &cx.seq.tracks[pti].clips[pci];
+            let (start, old_end) = (named.timeline_start, named.try_end()?);
             let rate = cx.seq.frame_rate.as_rational();
             let mut touched = Vec::new();
             for id in &members {
@@ -775,6 +779,8 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
                     return Err(EditError::EmptyClip);
                 }
                 c.duration = math::div(Time::from_secs_int(frames), rate)?;
+                let lead = math::mul(math::sub(c.timeline_start, start)?, c.speed)?;
+                c.timeline_start = math::add(start, math::div(lead, *speed)?)?;
                 c.speed = *speed;
                 check_clip_shape(&c)?;
                 cx.seq.track_mut(ti).clips[ci] = c;

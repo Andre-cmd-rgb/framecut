@@ -846,6 +846,36 @@ fn set_speed_changes_linked_sound() {
     assert_eq!(fx.clip(a).speed, Rational::new(1, 2));
 }
 
+/// The sound of a J-cut leads its picture by the same source time at any speed.
+#[test]
+fn set_speed_keeps_a_split_edit_in_sync() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(10, 4);
+    fx.edit(Edit::Move {
+        clip: v,
+        to: secs(6),
+        track: None,
+        with_linked: true,
+    });
+    fx.edit(Edit::Trim {
+        clip: a,
+        edge: Edge::In,
+        delta: secs(-1),
+        with_linked: false,
+    });
+    fx.edit(Edit::SetSpeed {
+        clip: v,
+        speed: Rational::new(1, 2),
+        ripple: false,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(6), secs(14))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(4), secs(14))]);
+    // The same moment of the source plays on both.
+    let (v, a) = (fx.clip(v), fx.clip(a));
+    assert_eq!(a.source_time_at(secs(6)), v.source_time_at(secs(6)));
+}
+
 #[test]
 fn add_and_remove_tracks() {
     let mut fx = fx();
