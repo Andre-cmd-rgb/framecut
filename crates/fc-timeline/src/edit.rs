@@ -1687,7 +1687,8 @@ impl Sequence {
         }
     }
 
-    /// Moves clips on track `ti` that start at or after `from` by `delta`, except `keep`.
+    /// Moves clips on track `ti` that start at or after `from` by `delta`, except `keep`. Keeps
+    /// their order, so the sequence check refuses one that would leap over a clip that stays.
     fn shift_from(
         &mut self,
         ti: usize,
@@ -1704,7 +1705,6 @@ impl Sequence {
             c.timeline_start = math::add(c.timeline_start, delta)?;
             check_time(c.timeline_start)?;
         }
-        track.clips.sort_by_key(|c| c.timeline_start);
         Ok(())
     }
 

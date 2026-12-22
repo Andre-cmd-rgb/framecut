@@ -539,6 +539,43 @@ fn ripple_delete_refuses_to_break_sync() {
     let _ = c;
 }
 
+/// Sound that follows its picture back never jumps over other sound that stays.
+#[test]
+fn ripples_never_leap_over_a_clip_that_stays() {
+    let mut fx = fx();
+    let a = fx.append_on(fx.v1, fx.shot(0, 4));
+    let sting = fx
+        .edit(Edit::Overwrite {
+            tracks: vec![fx.a1],
+            at: secs(3),
+            clip: NewClip::new(fx.music, secs(0), t(1, 2)),
+        })
+        .clips[0];
+    let (_, b_audio) = fx.append_av(10, 1);
+    // B fits before the sting, but would then play ahead of it.
+    let leaps = EditError::Overlap {
+        track: fx.a1,
+        first: sting,
+        second: b_audio,
+    };
+    fx.refuse(
+        Edit::RippleDelete {
+            clip: a,
+            with_linked: true,
+        },
+        leaps.clone(),
+    );
+    fx.refuse(
+        Edit::SetSpeed {
+            clip: a,
+            speed: Rational::from_int(4),
+            ripple: true,
+            with_linked: true,
+        },
+        leaps,
+    );
+}
+
 #[test]
 fn ripple_delete_with_offset_sound() {
     // Sound starts 1 s before its picture (a J-cut).
