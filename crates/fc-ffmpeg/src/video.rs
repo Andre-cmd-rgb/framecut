@@ -30,17 +30,17 @@ use crate::{
 };
 
 /// What FFmpeg's I/O interrupt callback checks during a cancellable call: the generation
-/// counter of that call's control and the value it must keep. Owned by the session at a
-/// stable address (boxed) that outlives its inputs; only atomics are read.
+/// counter of that call's control and the value it must keep. Owned by whoever opens the
+/// inputs, at a stable address (boxed) that outlives them; only atomics are read.
 #[derive(Debug, Default)]
-struct Interrupt {
+pub(crate) struct Interrupt {
     /// Null outside cancellable calls.
     generation: AtomicPtr<AtomicU64>,
     expected: AtomicU64,
 }
 
 impl Interrupt {
-    fn callback(&self) -> ffi::AVIOInterruptCB {
+    pub(crate) fn callback(&self) -> ffi::AVIOInterruptCB {
         ffi::AVIOInterruptCB {
             callback: Some(interrupted),
             opaque: self as *const Interrupt as *mut c_void,
@@ -63,10 +63,10 @@ unsafe extern "C" fn interrupted(opaque: *mut c_void) -> c_int {
 }
 
 /// Lets `control` interrupt FFmpeg's I/O until dropped.
-struct Armed(*const Interrupt);
+pub(crate) struct Armed(*const Interrupt);
 
 impl Armed {
-    fn new(interrupt: &Interrupt, control: &DecodeControl) -> Armed {
+    pub(crate) fn new(interrupt: &Interrupt, control: &DecodeControl) -> Armed {
         if let Some((generation, expected)) = control.watch() {
             interrupt.expected.store(expected, Ordering::Release);
             interrupt.generation.store(

@@ -15,7 +15,7 @@ use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
-use crate::{discard_other_streams, ff_err, open_input_for_decoding, read_packet};
+use crate::{discard_other_streams, ff_err, open_input_for_decoding_with, read_packet};
 
 /// What one pass over packets found.
 #[derive(Debug, Default)]
@@ -75,8 +75,13 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
 }
 
 /// Opens `path` to read packets of video stream `stream`, with the stream's time base.
-pub(crate) fn open_stream(path: &Path, stream: u32) -> Result<(Input, TimeBase), MediaError> {
-    let input = open_input_for_decoding(path)?;
+/// `interrupt` can stop its reads (see [`crate::open_container_with`]).
+pub(crate) fn open_stream(
+    path: &Path,
+    stream: u32,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<(Input, TimeBase), MediaError> {
+    let input = open_input_for_decoding_with(path, interrupt)?;
     let st = input
         .stream(stream as usize)
         .ok_or_else(|| MediaError::NoSuchStream {
@@ -93,8 +98,12 @@ pub(crate) fn open_stream(path: &Path, stream: u32) -> Result<(Input, TimeBase),
     Ok((input, tb))
 }
 
-pub(crate) fn stream_times(path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
-    let (mut input, tb) = open_stream(path, stream)?;
+pub(crate) fn stream_times(
+    path: &Path,
+    stream: u32,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<StreamTimes, MediaError> {
+    let (mut input, tb) = open_stream(path, stream, interrupt)?;
     let index = stream as usize;
     let (start, duration) = input
         .stream(index)

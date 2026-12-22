@@ -14,6 +14,7 @@ use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::NOPTS;
 use crate::times::{open_stream, stream_times};
+use crate::video::{Armed, Interrupt};
 use crate::{discard_other_streams, ff_err, read_packet};
 
 pub(crate) fn frame_times(
@@ -22,9 +23,24 @@ pub(crate) fn frame_times(
     control: &DecodeControl,
 ) -> Result<FrameTimes, MediaError> {
     control.check()?;
-    let span = stream_times(path, stream)?;
+    // Cancelling also ends the reads under way: a slow drive takes its time over opening a
+    // file, too, and whoever cancels wants the drive for another one.
+    let interrupt = Box::new(Interrupt::default());
+    let _armed = Armed::new(&interrupt, control);
+    // Whatever an interrupted read is reported as, being cancelled is why.
+    read(path, stream, control, interrupt.callback())
+        .map_err(|e| control.check().err().unwrap_or(e))
+}
+
+fn read(
+    path: &Path,
+    stream: u32,
+    control: &DecodeControl,
+    interrupt: ffi::AVIOInterruptCB,
+) -> Result<FrameTimes, MediaError> {
+    let span = stream_times(path, stream, Some(interrupt))?;
     control.check()?;
-    let (mut input, base) = open_stream(path, stream)?;
+    let (mut input, base) = open_stream(path, stream, Some(interrupt))?;
     let index = stream as usize;
     let tick = |t: Time| t.to_ticks(base, Rounding::Nearest);
     let intra_only = is_intra_only(&input, index);
@@ -122,6 +138,8 @@ fn from_packets(
             last = Some((pts, p.duration));
         }
     }
+    // An interrupted read can look like the end of the file.
+    control.check()?;
     Ok((ticks, last.map(|(_, d)| d).filter(|d| *d > 0)))
 }
 

@@ -169,3 +169,51 @@ fn reading_times_stops_when_nobody_wants_them() {
         FfmpegProvider::new().frame_times(Path::new("no-such-file.mov"), 0, &DecodeControl::none());
     assert!(missing.is_err());
 }
+
+/// A drive that delivers a few bytes at a time: the read ends when it is cancelled, not when
+/// the picture under way has arrived.
+#[cfg(unix)]
+#[test]
+fn cancelling_ends_a_read_from_a_slow_drive() {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let codec = VideoCodec::ProRes(ProResProfile::Proxy);
+    let file = write("whole.mov", codec, FrameRate::FPS_24, &[0, 1, 2]).unwrap();
+    let bytes = std::fs::read(&file.0).unwrap();
+    let slow = Written(file.0.with_extension("slow.mov"));
+    let made = std::process::Command::new("mkfifo").arg(&slow.0).status();
+    assert!(made.unwrap().success());
+
+    let (tx, trickling) = mpsc::channel();
+    let pipe = slow.0.clone();
+    std::thread::spawn(move || {
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+        // The header at once, then the first picture so slowly that it takes minutes.
+        let header = bytes.windows(4).position(|w| w == b"mdat").unwrap() + 8;
+        let mut sent = pipe.write_all(&bytes[..header]);
+        for byte in &bytes[header..] {
+            if sent.is_err() {
+                break;
+            }
+            let _ = tx.send(());
+            std::thread::sleep(Duration::from_millis(20));
+            sent = pipe.write_all(&[*byte]);
+        }
+    });
+    let generation = Arc::new(AtomicU64::new(0));
+    let control = DecodeControl::current(&generation);
+    let path = slow.0.clone();
+    let (done, answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(FfmpegProvider::new().frame_times(&path, 0, &control));
+    });
+    for _ in 0..10 {
+        trickling.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+    generation.fetch_add(1, Ordering::AcqRel);
+    let answer = answer.recv_timeout(Duration::from_secs(20));
+    let err = answer.expect("it goes on reading").unwrap_err();
+    assert!(err.is_cancelled(), "{err}");
+}

@@ -183,7 +183,7 @@ impl MediaProvider for FfmpegProvider {
 
     fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
         init();
-        times::stream_times(path, stream)
+        times::stream_times(path, stream, None)
     }
 
     fn frame_times(
