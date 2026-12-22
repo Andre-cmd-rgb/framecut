@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{
-    DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences, FrameData,
-    HardwarePreference, MediaError, Rect, VideoFrame, VideoSession, VideoSessionInfo,
+    DamageKind, DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences,
+    DeviceLoss, FrameData, HardwarePreference, MediaError, Rect, VideoFrame, VideoSession,
+    VideoSessionInfo,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
@@ -249,6 +250,7 @@ const FURTHER_BACK: Rational = Rational::from_int(1);
 const GO_ON_AHEAD: Rational = Rational::from_int(2);
 
 const REJECTED: &str = "the GPU decoder rejected this stream (profile or chroma format)";
+const REFUSED: &str = "the GPU decoder failed on a picture";
 
 /// The largest picture decoded: 16384x8192, more than any camera's. A damaged header can ask
 /// for one that fills the memory several times over.
@@ -890,6 +892,11 @@ impl FfmpegVideoSession {
     /// The decoder returned `code` for a packet. Damage is skipped (and noted, where it is to
     /// be reported), unless it goes on and on; everything else is an error.
     fn skip_damage(&mut self, what: &str, code: i32, skipped: &mut u32) -> Result<(), MediaError> {
+        if let Some(loss) = self.lost_device() {
+            // Hardware decoders fail with the codes damaged packets have.
+            self.lose_place();
+            return Err(ff_err(what, loss));
+        }
         if !damage::is_damage(code) {
             self.lose_place();
             return Err(ff_err(what, av_err(code)));
@@ -916,6 +923,12 @@ impl FfmpegVideoSession {
             Some(found) => found.error(self.stream, self.tb),
             None => ff_err(what, av_err(code)),
         })
+    }
+
+    /// Why the consumer's device stopped working, when pictures are decoded in hardware.
+    fn lost_device(&self) -> Option<DeviceLoss> {
+        self.decoder.hw.as_ref()?;
+        self.prefs.device.as_deref()?.lost()
     }
 
     /// Empties the decoder: decoding goes on somewhere else (at `ticks`, if known).
@@ -1113,7 +1126,22 @@ impl FfmpegVideoSession {
     /// Next decoded frame as a `VideoFrame`, checking the decode path on the first frame.
     fn decode_one(&mut self, control: &DecodeControl) -> Result<Option<VideoFrame>, MediaError> {
         loop {
-            let Some(frame) = self.receive(control)? else {
+            let frame = match self.receive(control) {
+                Err(MediaError::Damaged { kind, .. })
+                    if kind != DamageKind::EndsEarly
+                        && self.decoder.hw.is_some()
+                        && self.prefs.hardware == HardwarePreference::Prefer =>
+                {
+                    // Or the device was too busy, or failed: a software decoder says whether
+                    // it is the file.
+                    self.start_over();
+                    self.reopen_software(REFUSED)?;
+                    self.restore(control)?;
+                    continue;
+                }
+                frame => frame?,
+            };
+            let Some(frame) = frame else {
                 return Ok(None);
             };
             let hw_kind = HwDeviceKind::from_pixel_format(frame.get().format);

@@ -492,6 +492,59 @@ fn a_rejection_is_found_once_and_loses_nothing() {
     }
 }
 
+/// A GPU decoder fails on a picture with the codes a damaged one has: when the device is lost
+/// that is why, and otherwise a software decoder says whether it is the file.
+#[test]
+fn a_failing_device_is_not_damage() {
+    #[derive(Debug)]
+    struct Device(Option<DeviceLoss>);
+    // SAFETY: nothing uses the handle.
+    unsafe impl fc_media::GpuDevice for Device {
+        fn api(&self) -> fc_media::GpuApi {
+            fc_media::GpuApi::D3D11
+        }
+        fn native_handle(&self) -> *mut c_void {
+            ptr::null_mut()
+        }
+        fn lost(&self) -> Option<DeviceLoss> {
+            self.0
+        }
+    }
+    let Some(f) = Clip::new(Encoder::H264).write("device") else {
+        return;
+    };
+    let reference = rest(&mut open(&f, 2));
+    let loss = DeviceLoss {
+        kind: fc_media::DeviceLossKind::Hung,
+        code: -1,
+    };
+    for damage in [DamagePolicy::Tolerate, DamagePolicy::Report] {
+        // What a decoder's refusal of an intact packet looks like.
+        let refusing = |loss| {
+            let (mut s, _) = turned_down(&f, HardwarePreference::Prefer);
+            s.prefs.damage = damage;
+            s.prefs.device = Some(Arc::new(Device(loss)));
+            s.strict = (damage == DamagePolicy::Report).then(|| Strict::new(&mut s.decoder));
+            s.verified = true;
+            s.seek(reference[20]).unwrap();
+            assert_eq!(s.next_frame().unwrap().unwrap().pts, reference[20]);
+            s
+        };
+        let mut s = refusing(Some(loss));
+        let e = s.skip_damage("decode", -1, &mut 0).unwrap_err();
+        assert!(
+            !e.is_damage() && e.to_string().contains("stopped responding"),
+            "{e}"
+        );
+        assert_eq!(rest(&mut s), reference[21..], "its place isn't lost");
+        let mut s = refusing(None);
+        s.skip_damage("decode", -1, &mut 0).unwrap();
+        assert_eq!(rest(&mut s), reference[21..]);
+        let software = matches!(s.info().path, DecodePath::Software { .. });
+        assert!(software || damage == DamagePolicy::Tolerate);
+    }
+}
+
 #[test]
 fn a_required_device_that_rejects_never_gives_software_frames() {
     let Some(f) = Clip::new(Encoder::H264).write("required") else {
