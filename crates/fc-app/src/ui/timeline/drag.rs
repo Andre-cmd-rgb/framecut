@@ -76,6 +76,9 @@ pub struct EditUi {
     pub(super) revision: u64,
     /// What the drag snaps to, collected when it starts.
     targets: Vec<Time>,
+    /// Linked clips follow the drag: linked selection as it was when it started, so that it
+    /// ends as it was shown.
+    linked: bool,
     /// Cuts the last command could not use, by the clip before each, marked while its notice
     /// (this number) shows.
     pub(super) refused: Option<(u64, Vec<ClipId>)>,
@@ -187,6 +190,7 @@ impl Workspace {
             self.start_edge(EdgeKind::Slip { clip }, moving, e, cx);
         } else if !toggle {
             self.tl.edit.targets = self.snap_targets(&moving);
+            self.tl.edit.linked = self.tl.linked;
             self.tl.drag = Some(TimelineDrag::Move {
                 clip,
                 start: e.position,
@@ -213,6 +217,7 @@ impl Workspace {
             return;
         };
         self.tl.edit.targets = self.snap_targets(&moving);
+        self.tl.edit.linked = self.tl.linked;
         self.tl.drag = Some(TimelineDrag::Edge(drag));
         cx.notify();
     }
@@ -331,7 +336,7 @@ impl Workspace {
         let (kind, origin) = (drag.kind.clone(), drag.origin);
         let mut limits = std::mem::take(&mut drag.limits);
         let mut preview = std::mem::take(&mut self.tl.edit.preview);
-        let with_linked = self.tl.linked;
+        let with_linked = self.tl.edit.linked;
         let edit = |n| kind.edit(n, origin, rate, with_linked);
         let (frames, why) = limits.reach(
             asked,
@@ -407,7 +412,7 @@ impl Workspace {
 
     /// The edit the drag would apply if it ended now; `None` when that changes nothing.
     pub(super) fn drag_edit(&self) -> Option<Edit> {
-        let with_linked = self.tl.linked;
+        let with_linked = self.tl.edit.linked;
         match self.tl.drag.as_ref()? {
             TimelineDrag::Playhead => None,
             &TimelineDrag::Move {
