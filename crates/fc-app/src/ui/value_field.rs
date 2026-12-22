@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use crate::grade::GradeField;
+use crate::levels::LevelField;
 use crate::theme::{Theme, mono_font};
 use crate::ui::TEXT_XS;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
@@ -22,9 +23,6 @@ pub const VALUE_W: f32 = 52.0;
 pub const VALUE_H: f32 = 20.0;
 /// Pointer travel per step while scrubbing.
 pub const PX_PER_STEP: f32 = 2.0;
-/// Shift scrubs and steps in tenths.
-pub const FINE: f64 = 0.1;
-
 actions!(value_field, [StepUp, StepDown, StepUpFine, StepDownFine]);
 
 pub const CONTEXT: &str = "ValueField";
@@ -48,6 +46,8 @@ pub struct ValueSpec {
     pub min: f64,
     pub max: f64,
     pub step: f64,
+    /// The step with Shift: usually a tenth.
+    pub fine: f64,
 }
 
 impl ValueSpec {
@@ -66,14 +66,14 @@ impl ValueSpec {
         (steps * unit * 1e9).round() / 1e9
     }
 
-    /// `value` moved by `steps` steps (fine: tenths), on the grid and in range.
+    /// `value` moved by `steps` steps (fine: small ones), on the grid and in range.
     pub fn stepped(&self, value: f64, steps: i32, fine: bool) -> f64 {
-        let unit = self.step * if fine { FINE } else { 1.0 };
+        let unit = if fine { self.fine } else { self.step };
         self.clamp(Self::on_grid(value + f64::from(steps) * unit, unit))
     }
 
     pub fn is_default(&self, value: f64) -> bool {
-        (value - self.default).abs() < self.step * FINE * 0.5
+        (value - self.default).abs() < self.fine * 0.5
     }
 }
 
@@ -185,12 +185,22 @@ pub fn value_box(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueKey {
     Grade(GradeField),
+    Level(LevelField),
 }
 
 impl ValueKey {
     fn id(self) -> usize {
         match self {
             ValueKey::Grade(f) => f as usize,
+            ValueKey::Level(f) => 100 + f as usize,
+        }
+    }
+
+    /// The box's width: gains need room for their sign, decimals and unit.
+    pub fn width(self) -> f32 {
+        match self {
+            ValueKey::Level(LevelField::Gain) => 70.0,
+            _ => VALUE_W,
         }
     }
 }
@@ -217,18 +227,33 @@ impl Workspace {
     pub fn value_of(&self, key: ValueKey) -> Option<(ValueSpec, f64)> {
         match key {
             ValueKey::Grade(field) => self.grade_value(field),
+            ValueKey::Level(field) => self
+                .level(field)
+                .filter(|l| l.blocked.is_none())
+                .map(|l| (l.spec, l.value)),
+        }
+    }
+
+    /// Several clips are selected and their values differ: setting any value, also the one
+    /// `value_of` reports, changes something.
+    fn value_mixed(&self, key: ValueKey) -> bool {
+        match key {
+            ValueKey::Grade(_) => false,
+            ValueKey::Level(field) => self.level(field).is_some_and(|l| l.mixed),
         }
     }
 
     fn value_text(&self, key: ValueKey, value: f64) -> String {
         match key {
             ValueKey::Grade(field) => field.display(value),
+            ValueKey::Level(field) => field.text(value, self.rate()),
         }
     }
 
     fn value_from_text(&self, key: ValueKey, text: &str) -> Option<f64> {
         match key {
             ValueKey::Grade(field) => field.parse_display(text),
+            ValueKey::Level(field) => field.parse(text, self.rate()),
         }
     }
 
@@ -236,6 +261,7 @@ impl Workspace {
     pub fn set_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
+            ValueKey::Level(field) => self.set_level_value(field, value, cx),
         }
     }
 
@@ -243,12 +269,14 @@ impl Workspace {
     fn begin_value_preview(&mut self, key: ValueKey, cx: &mut Context<Self>) -> bool {
         match key {
             ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
+            ValueKey::Level(field) => self.begin_level(field, cx),
         }
     }
 
-    fn preview_value(&mut self, key: ValueKey, value: f64) {
+    fn preview_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(_) => self.grade_scrub_to(value),
+            ValueKey::Level(_) => self.level_to(value, cx),
         }
     }
 
@@ -262,6 +290,7 @@ impl Workspace {
                     self.grade.drag = None;
                 }
             }
+            ValueKey::Level(_) => self.end_level(apply, cx),
         }
     }
 
@@ -295,7 +324,7 @@ impl Workspace {
         };
         let key = *key;
         if let Some(v) = scrub.update(f32::from(x), shift) {
-            self.preview_value(key, v);
+            self.preview_value(key, v, cx);
             cx.notify();
         }
     }
@@ -321,7 +350,7 @@ impl Workspace {
             return;
         };
         let next = spec.stepped(value, steps, fine);
-        if next != value {
+        if next != value || self.value_mixed(key) {
             self.set_value(key, next, cx);
         }
     }
@@ -330,7 +359,12 @@ impl Workspace {
         let Some((_, value)) = self.value_of(key) else {
             return;
         };
-        let text = self.value_text(key, value);
+        // Different values have no one text to start from.
+        let text = if self.value_mixed(key) {
+            String::new()
+        } else {
+            self.value_text(key, value)
+        };
         let input =
             cx.new(|cx| TextInput::new(TextModel::new(text, false), window, cx).with_mono());
         let events = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
@@ -365,12 +399,16 @@ impl Workspace {
         // Still focused: Enter or Esc. Not: a click elsewhere took the keyboard.
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         match event {
+            // Nothing typed over differing values: they stay.
+            TextInputEvent::Commit(text) if text.trim().is_empty() && self.value_mixed(key) => {
+                self.close_typing(focused, window, cx);
+            }
             TextInputEvent::Commit(text) => match self.value_from_text(key, text) {
                 Some(v) => {
                     self.close_typing(focused, window, cx);
                     if let Some((spec, old)) = self.value_of(key) {
                         let v = spec.clamp(v);
-                        if v != old {
+                        if v != old || self.value_mixed(key) {
                             self.set_value(key, v, cx);
                         }
                     }
@@ -416,26 +454,34 @@ impl Workspace {
     ) -> AnyElement {
         if let Some(t) = self.values.typing.as_ref().filter(|t| t.key == key) {
             return div()
-                .w(px(VALUE_W + 8.))
+                .w(px(key.width() + 8.))
                 .flex_none()
                 .child(t.input.clone())
                 .into_any_element();
         }
         let Some((spec, value)) = self.value_of(key) else {
             return value_box("\u{2014}", false, false, false, theme)
+                .w(px(key.width()))
                 .opacity(0.6)
                 .into_any_element();
         };
         let has_focus = self.values.focused == Some(key);
         let focused = has_focus && self.value_focus.is_focused(window);
         let active = self.values.scrub.as_ref().is_some_and(|(k, _)| *k == key);
+        let mixed = self.value_mixed(key);
+        let text = if mixed {
+            "Mixed".to_string()
+        } else {
+            self.value_text(key, value)
+        };
         let el = value_box(
-            self.value_text(key, value),
-            !spec.is_default(value),
+            text,
+            mixed || !spec.is_default(value),
             focused,
             active,
             theme,
         )
+        .w(px(key.width()))
         .id(("value-field", key.id()))
         .cursor(CursorStyle::ResizeLeftRight)
         .tooltip(crate::ui::tooltip(
@@ -481,6 +527,7 @@ mod tests {
         min: 0.0,
         max: 2.0,
         step: 0.01,
+        fine: 0.001,
     };
 
     #[test]

@@ -32,7 +32,9 @@ use gpui::{
 use crate::demo;
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
+use crate::levels::LevelEditor;
 use crate::library::{self, HeadKey, Library, LibraryEvent};
+use crate::live_edit::LiveEdit;
 use crate::media::{Marks, MediaItem};
 use crate::names;
 use crate::notice::{Notice, Notices};
@@ -256,6 +258,10 @@ pub struct Workspace {
     pub grade: GradeEditor,
     /// Grade slider tracks from the last layout, in window coordinates.
     pub grade_sliders: Rc<RefCell<HashMap<GradeField, Bounds<Pixels>>>>,
+    /// The inspector's opacity, gain and fade controls.
+    pub levels: LevelEditor,
+    /// The uncommitted change shown on the clips and in the viewer.
+    pub live: LiveEdit,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -550,6 +556,8 @@ impl Workspace {
             library,
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
+            levels: LevelEditor::default(),
+            live: LiveEdit::default(),
             shown: None,
             resolver,
             luts: LutCache::default(),
@@ -921,6 +929,7 @@ impl Workspace {
             .flatten()
             .unwrap_or_else(|| self.sequence().clone());
         self.timeline_transport.load(Program::Timeline(seq));
+        self.live.reloaded();
     }
 
     fn reload_source_program(&mut self) {
@@ -988,6 +997,9 @@ impl Workspace {
             self.notice_task = None;
         }
         self.prune_head_frames();
+        // A change still being dragged was worked out for the project before this one.
+        self.levels.drag = None;
+        self.live = LiveEdit::default();
         self.reload_timeline_program();
         self.project_changed(cx);
         cx.notify();
@@ -1781,6 +1793,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.cancel_level(cx) {
+            return;
+        }
         if self.selection.clear() {
             cx.notify();
         }
@@ -1927,6 +1942,8 @@ impl Workspace {
         self.source_seek = None;
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
+        self.levels.drag = None;
+        self.live = LiveEdit::default();
         self.autosave_task = None;
         // The old project's autosave trouble is not this one's (yet).
         self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);

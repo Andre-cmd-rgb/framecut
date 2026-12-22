@@ -1,0 +1,152 @@
+//! What a clip shows on the timeline besides its name and the picture at its head: a solid
+//! color's swatch, and its opacity or gain when it is not the usual one. The lanes read it
+//! once per change to the project ([`ClipExtras`]) and place it when they are rebuilt
+//! ([`ClipDecor`]).
+
+use fc_timeline::{Clip, TrackKind};
+use gpui::{
+    App, Bounds, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, fill, point, px, rgb, size,
+};
+
+use crate::levels;
+use crate::theme::{Theme, mono_font};
+use crate::titles;
+use crate::ui::TEXT_TINY;
+
+/// The swatch's side, and the space from it to the name.
+const SWATCH: f32 = 9.0;
+const SWATCH_GAP: f32 = 4.0;
+/// Clips narrower than this keep their label strip for the name.
+const BADGE_MIN_CLIP: f32 = 96.0;
+const BADGE_H: f32 = 12.0;
+/// Average width of a [`TEXT_TINY`] character in the monospace font.
+const BADGE_CHAR_W: f32 = 6.1;
+
+/// What of a clip the decorations draw, read from the project.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ClipExtras {
+    /// A solid color's color.
+    pub swatch: Option<fc_titles::Color>,
+    /// `60%` or `+3.0 dB`: the level, when it is not the usual one.
+    pub badge: Option<SharedString>,
+}
+
+impl ClipExtras {
+    pub fn of(clip: &Clip, kind: TrackKind) -> ClipExtras {
+        ClipExtras {
+            swatch: clip.generator.as_ref().and_then(titles::solid_color),
+            badge: levels::badge(clip, kind).map(Into::into),
+        }
+    }
+}
+
+/// A title's color as the UI draws it.
+pub(crate) fn paint_color(c: fc_titles::Color) -> Hsla {
+    rgb(u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)).into()
+}
+
+/// A clip's decorations, placed for one rebuild of the lanes.
+#[derive(Debug, Clone)]
+pub(crate) struct ClipDecor {
+    swatch: Option<Hsla>,
+    badge: Option<(SharedString, f32)>,
+    line: Hsla,
+    text: Hsla,
+    shade: Hsla,
+}
+
+impl ClipDecor {
+    /// For a clip drawn `width` pixels wide.
+    pub fn new(extras: &ClipExtras, width: f32, theme: &Theme) -> ClipDecor {
+        ClipDecor {
+            swatch: extras.swatch.map(paint_color),
+            badge: extras
+                .badge
+                .clone()
+                .filter(|_| width >= BADGE_MIN_CLIP)
+                .map(|text| {
+                    let w = text.chars().count() as f32 * BADGE_CHAR_W + 8.0;
+                    (text, w)
+                }),
+            line: theme.overlay_line,
+            text: theme.clip_text,
+            shade: theme.sunken.opacity(0.5),
+        }
+    }
+
+    /// How far the name moves right to make room.
+    pub fn before_label(&self) -> f32 {
+        if self.swatch.is_some() {
+            SWATCH + SWATCH_GAP
+        } else {
+            0.0
+        }
+    }
+
+    /// The room taken from the name, on both sides.
+    pub fn label_inset(&self) -> f32 {
+        self.before_label() + self.badge.as_ref().map_or(0.0, |(_, w)| w + 2.0)
+    }
+
+    /// Paints into `inner`, the clip inside its border.
+    pub fn paint(&self, inner: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        if let Some(color) = self.swatch {
+            let b = Bounds::new(
+                inner.origin + point(px(6.), px(3.)),
+                size(px(SWATCH), px(SWATCH)),
+            );
+            window.paint_quad(fill(b, color).border_widths(px(1.)).border_color(self.line));
+        }
+        if let Some((text, w)) = &self.badge {
+            let b = Bounds::new(
+                point(inner.right() - px(w + 2.), inner.top() + px(2.)),
+                size(px(*w), px(BADGE_H)),
+            );
+            window.paint_quad(fill(b, self.shade).corner_radii(px(2.)));
+            let run = TextRun {
+                len: text.len(),
+                font: mono_font(),
+                color: self.text,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window
+                .text_system()
+                .shape_line(text.clone(), px(TEXT_TINY), &[run], None);
+            let x = b.left() + (b.size.width - line.width) / 2.;
+            let _ = line.paint(
+                point(x, b.top()),
+                px(BADGE_H),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badges_need_room_and_take_it_from_the_name() {
+        let theme = Theme::dark();
+        let extras = ClipExtras {
+            swatch: None,
+            badge: Some("+3.0 dB".into()),
+        };
+        assert_eq!(ClipDecor::new(&extras, 95.0, &theme).label_inset(), 0.0);
+        let wide = ClipDecor::new(&extras, 96.0, &theme);
+        assert!(wide.label_inset() > 40.0);
+        assert_eq!(wide.before_label(), 0.0);
+        let color = ClipExtras {
+            swatch: Some(fc_titles::Color::WHITE),
+            badge: None,
+        };
+        let color = ClipDecor::new(&color, 30.0, &theme);
+        assert_eq!(color.label_inset(), color.before_label());
+    }
+}

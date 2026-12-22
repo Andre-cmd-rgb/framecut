@@ -38,6 +38,7 @@ use crate::stats;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
+use crate::ui::clip_decor::{ClipDecor, ClipExtras};
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
 use crate::ui::{
@@ -172,6 +173,8 @@ pub(crate) struct LaneClip {
     pub media: MediaId,
     pub source_in: Time,
     pub generator: bool,
+    /// What it shows besides its name and head picture.
+    pub extras: ClipExtras,
     /// The name, then shorter forms for narrow clips (`A001…C075`, `C075`), with their
     /// lengths in characters.
     pub names: [SharedString; 3],
@@ -294,6 +297,7 @@ impl LaneCache {
                         media: c.media,
                         source_in: c.source_in,
                         generator: c.is_generator(),
+                        extras: ClipExtras::of(c, track.kind()),
                         names,
                         name_chars,
                     }
@@ -1196,6 +1200,9 @@ impl Workspace {
             row_h,
         )?;
         let selected = self.selection.contains_clip(clip.id);
+        // A level being dragged shows on its clips too.
+        let live = self.live_clip(clip.id).map(|c| ClipExtras::of(c, kind));
+        let decor = ClipDecor::new(live.as_ref().unwrap_or(&clip.extras), b.width, theme);
         let color = match (kind, clip.generator, selected) {
             (TrackKind::Video, true, false) => theme.clip_title,
             (TrackKind::Video, true, true) => theme.clip_title_selected,
@@ -1224,7 +1231,8 @@ impl Workspace {
             bounds,
             color,
             selected,
-            label: clip.label(f64::from(b.width)),
+            label: clip.label(f64::from(b.width - decor.label_inset())),
+            decor,
             thumb,
             wave: kind == TrackKind::Audio && b.width > 24.0,
             opacity,
@@ -1246,6 +1254,7 @@ impl Workspace {
             .add(&self.selection)
             .add(cx.global::<Theme>().dark)
             .add(self.page as u8)
+            .add(self.live.key())
             // Frames at clips' heads are asked for only while nothing plays.
             .add(self.timeline_rate.is_zero() && self.source_rate.is_zero());
         match &self.tl.drag {
@@ -1736,6 +1745,7 @@ struct ClipPaint {
     color: Hsla,
     selected: bool,
     label: Option<SharedString>,
+    decor: ClipDecor,
     /// Where the frame at its head goes, and what shows there.
     thumb: Option<(Bounds<Pixels>, Head)>,
     /// An audio clip's center line.
@@ -1929,11 +1939,15 @@ fn paint_lanes(
             size(b.size.width - px(2.), b.size.height - px(2.)),
         );
         window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
+            clip.decor.paint(inner, window, cx);
             if let Some(label) = &clip.label {
-                let room = inner.size.width - px(12.);
+                let room = inner.size.width - px(12. + clip.decor.label_inset());
                 paint_label(
                     label,
-                    point(inner.origin.x + px(6.), inner.origin.y),
+                    point(
+                        inner.origin.x + px(6. + clip.decor.before_label()),
+                        inner.origin.y,
+                    ),
                     room,
                     &font,
                     colors.text,

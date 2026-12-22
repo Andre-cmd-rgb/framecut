@@ -117,6 +117,7 @@ impl Workspace {
             min,
             max,
             step: 0.01,
+            fine: 0.001,
         };
         Some((spec, field.get(&self.grade.shown(&clip))))
     }

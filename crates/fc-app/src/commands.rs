@@ -91,6 +91,13 @@ commands! {
     AddLowerThird, "Title: add lower third", [], EDITOR, Workspace::add_lower_third;
     AddPlaceAndDate, "Title: add place and date", [], EDITOR, Workspace::add_place_and_date;
     AddSolidColor, "Clip: add solid color", [], EDITOR, Workspace::add_solid_color;
+    GainUp, "Clip: raise gain 1 dB", ["secondary-alt-="], EDITOR, Workspace::gain_up;
+    GainDown, "Clip: lower gain 1 dB", ["secondary-alt--"], EDITOR, Workspace::gain_down;
+    FadeInToPlayhead, "Clip: fade in to playhead", [], EDITOR, Workspace::fade_in_to_playhead;
+    FadeOutFromPlayhead, "Clip: fade out from playhead", [], EDITOR, Workspace::fade_out_from_playhead;
+    RemoveFades, "Clip: remove fades", [], EDITOR, Workspace::remove_fades;
+    ResetOpacity, "Clip: reset opacity", [], EDITOR, Workspace::reset_opacity;
+    ResetGain, "Clip: reset gain", [], EDITOR, Workspace::reset_gain;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
     Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;
@@ -251,6 +258,8 @@ mod tests {
         assert_eq!(display_keys("space", false), "Space");
         assert_eq!(display_keys("-", false), "-");
         assert_eq!(display_keys("secondary--", false), "Ctrl+-");
+        assert_eq!(display_keys("secondary-alt--", false), "Ctrl+Alt+-");
+        assert_eq!(display_keys("secondary-alt-=", true), "⌘⌥=");
         assert_eq!(display_keys("=", false), "=");
         assert_eq!(display_keys("left", false), "←");
         assert_eq!(display_keys("alt-x", true), "⌥X");

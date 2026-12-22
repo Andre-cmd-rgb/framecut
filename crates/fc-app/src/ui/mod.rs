@@ -1,8 +1,10 @@
 //! Drawing the workspace: top bar, pages, dividers and status bar. Panels live in submodules.
 
 pub mod alert_bar;
+pub(crate) mod clip_decor;
 pub mod deliver;
 pub mod inspector;
+mod level_rows;
 pub mod media_browser;
 pub mod menu;
 pub mod palette;
@@ -459,6 +461,7 @@ impl Workspace {
             || self.tl.drag.is_some()
             || self.scrubbing_source
             || self.grade.drag.is_some()
+            || self.levels.drag.is_some()
             || self.values.scrub.is_some();
         if !dragging {
             return;
@@ -495,6 +498,8 @@ impl Workspace {
             self.source_scrub_to(e.position.x, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_move(e.position.x, cx);
+        } else if self.levels.drag.is_some() {
+            self.level_slider_move(e.position.x, cx);
         }
     }
 
@@ -519,6 +524,8 @@ impl Workspace {
             self.value_scrub_end(window, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_end(cx);
+        } else {
+            self.end_level(true, cx);
         }
     }
 
@@ -798,7 +805,11 @@ impl Workspace {
                     .add(self.grade.bypass)
                     .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
-                    .add(self.values.scrub.as_ref().map(|s| s.0));
+                    .add(self.values.scrub.as_ref().map(|s| s.0))
+                    .add(self.live.key());
+                if let Some(d) = &self.levels.drag {
+                    h.add(d.field).add_f64(d.value);
+                }
                 if let Some(d) = &self.grade.drag {
                     h.add(d.clip).add(d.field).add_f64(d.field.get(&d.live));
                 }
@@ -995,6 +1006,7 @@ impl Render for Workspace {
         crate::stats::begin_frame();
         // A scrub or a held step key asked for a frame since the last one: one seek, the latest.
         self.flush_seek();
+        self.flush_live();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
         self.scale_factor = window.scale_factor();
