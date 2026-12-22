@@ -6,7 +6,7 @@
 //! 16-bit picture is 66 MB) and makes the faster side wait for the slower one instead of
 //! spinning. Nothing polls: both sides block on the queue.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
@@ -32,7 +32,7 @@ use crate::files::{
     TempFile, protected_at, protected_files, publish, remove_temp, reserve_temp, sync_parent,
 };
 use crate::job::sample_at;
-use crate::preflight::{Ready, clip_name, preflight, timeline_time};
+use crate::preflight::{Ready, clip_name, in_parallel, preflight, timeline_time};
 use crate::validate::{Validation, validate};
 use crate::{
     CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, ExportWork, FrameRenderer,
@@ -262,46 +262,70 @@ fn fill_black(buf: &mut Vec<u16>, w: u32, h: u32) {
     buf.extend(std::iter::repeat_n([0u16, 0, 0, 65535], (w * h) as usize).flatten());
 }
 
-/// Whether any original the range shows decodes in software. Each is opened the way the export
-/// will open it (on the renderer's device) and, unless it already says it decodes in software,
-/// decodes its first frame, since a hardware decoder can still give up on the first frame.
-/// Stops at the first software one. One that can't be opened fails the export now instead of
-/// when it gets there. A damaged first frame doesn't: no clip may show it.
-fn decodes_in_software(
+/// Opens every original the range uses, picture and sound, the way the export will (on the
+/// renderer's device), so one this machine can't decode fails the export now and not when it
+/// gets there. Returns whether any shown decodes in software: a hardware decoder can still
+/// give up on the first frame, so that is decoded too. A damaged first frame fails nothing: no
+/// clip may show it.
+fn open_originals(
     job: &ExportJob,
     ctx: &ExportContext,
     renderer: &dyn FrameRenderer,
     ready: &Ready,
+    cancel: &CancelToken,
 ) -> Result<bool, ExportError> {
     let prefs = decode_preferences(renderer, 1);
     let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
-    let mut opened = Vec::new();
+    let mut seen = HashSet::new();
+    let mut shown = Vec::new();
     for &(media, clip, at) in &ready.shown {
-        let Some(Some(source)) = ready.sources.known(media) else {
-            continue;
-        };
-        if opened.contains(&source.id) {
-            continue;
-        }
-        opened.push(source.id);
-        let src = &source.resolved;
-        let mut session = ctx
-            .providers
-            .open_video(&src.path, src.stream, &prefs)
-            .map_err(|e| ExportError::Decode {
-                path: src.path.clone(),
-                message: format!(
-                    "{} at {} can't be opened: {e}",
-                    name_of(job, ctx, clip),
-                    timeline_time(at)
-                ),
-            })?;
-        let failed = !software(session.as_ref()) && session.next_frame().is_err();
-        if failed || software(session.as_ref()) {
-            return Ok(true);
+        if let Some(Some(source)) = ready.sources.known(media)
+            && seen.insert(source.id)
+        {
+            shown.push((&source.resolved, clip, at));
         }
     }
-    Ok(false)
+    let pictures = in_parallel(&shown, cancel, |(source, ..)| {
+        let mut session = ctx
+            .providers
+            .open_video(&source.path, source.stream, &prefs)?;
+        let failed = !software(session.as_ref()) && session.next_frame().is_err();
+        Ok(failed || software(session.as_ref()))
+    });
+    let format = job.writer_spec().audio.map(|a| a.format);
+    let sounds = in_parallel(&ready.heard, cancel, |(source, ..)| match format {
+        Some(format) => {
+            let (path, damage) = (&source.path, DamagePolicy::Report);
+            let opened = ctx
+                .providers
+                .open_audio_with(path, source.stream, format, damage);
+            opened.map(drop)
+        }
+        None => Ok(()),
+    });
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    let refused = |path: &Path, clip: ClipId, at: Time, e: MediaError| ExportError::Decode {
+        path: path.to_path_buf(),
+        message: format!(
+            "{} at {} can't be opened: {e}",
+            name_of(job, ctx, clip),
+            timeline_time(at)
+        ),
+    };
+    let mut any = false;
+    for ((source, clip, at), opened) in shown.into_iter().zip(pictures) {
+        any |= opened
+            .unwrap_or(Ok(false))
+            .map_err(|e| refused(&source.path, clip, at, e))?;
+    }
+    for ((source, clip, at), opened) in ready.heard.iter().zip(sounds) {
+        opened
+            .unwrap_or(Ok(()))
+            .map_err(|e| refused(&source.path, *clip, *at, e))?;
+    }
+    Ok(any)
 }
 
 /// What people call `clip`.
@@ -356,16 +380,13 @@ pub fn export(
     let spec = job.writer_spec();
     let prefs = ctx.encode_preferences();
     // Decoding and encoding share the budget by what each side does on the CPU.
-    let threads = match ctx.threads {
-        Some(threads) => threads,
-        None => {
-            let work = ExportWork {
-                software_decode: decodes_in_software(job, ctx, &*renderer, &ready)?,
-                software_encode: !check.encoder.is_some_and(|e| e.hardware),
-            };
-            ExportThreads::split(export_threads(&ctx.profile), work)
-        }
+    let work = ExportWork {
+        software_decode: open_originals(job, ctx, &*renderer, &ready, cancel)?,
+        software_encode: !check.encoder.is_some_and(|e| e.hardware),
     };
+    let threads = ctx
+        .threads
+        .unwrap_or_else(|| ExportThreads::split(export_threads(&ctx.profile), work));
     let prefs = EncodePreferences {
         max_threads: threads.encode,
         ..prefs

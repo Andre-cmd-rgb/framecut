@@ -39,7 +39,7 @@ fn sound_slack() -> Time {
     Time::from_seconds(Rational::new(1, 2))
 }
 
-/// Threads reading files' headers at once.
+/// Threads opening files at once.
 const PROBES: usize = 4;
 
 /// The most pictures of originals one frame may be drawn from. Each needs a decoder of its own
@@ -154,6 +154,8 @@ pub(crate) struct Ready {
     pub usual_runs: u16,
     /// Media shown in the range, each with its first clip and when that shows.
     pub shown: Vec<(MediaId, ClipId, Time)>,
+    /// Each sound stream heard in the range, with its first clip and when that sounds.
+    pub heard: Vec<(AudioSource, ClipId, Time)>,
     /// How long a picture of each lasts, for streams whose frames don't say.
     pub picture_length: HashMap<MediaId, Time>,
 }
@@ -480,6 +482,7 @@ impl<'a> Timeline<'a> {
             peak_runs: 0,
             usual_runs: 1,
             shown: Vec::new(),
+            heard: Vec::new(),
             picture_length: HashMap::new(),
         };
 
@@ -609,6 +612,7 @@ impl<'a> Timeline<'a> {
         }
 
         let mut tracks = HashSet::new();
+        let mut streams = HashSet::new();
         for part in &parts {
             let Some(clip) = self.meet(part.clip) else {
                 continue;
@@ -618,6 +622,11 @@ impl<'a> Timeline<'a> {
                 && let Some(format) = audio
             {
                 self.sound(clip, s, part, format.sample_rate);
+                let source = &s.source;
+                if streams.insert((&source.path, source.stream)) {
+                    let at = part.timeline.start;
+                    ready.heard.push((source.clone(), part.clip, at));
+                }
             }
             tracks.insert(part.track);
         }
@@ -1039,7 +1048,7 @@ fn load_lut(path: &Path) -> Result<fc_color::Lut3d, String> {
 
 /// `f` of every item, on up to [`PROBES`] threads, in order. Items not reached before a cancel
 /// have no answer.
-fn in_parallel<T: Sync, R: Send>(
+pub(crate) fn in_parallel<T: Sync, R: Send>(
     items: &[T],
     cancel: &CancelToken,
     f: impl Fn(&T) -> R + Sync,

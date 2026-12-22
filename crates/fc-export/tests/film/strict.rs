@@ -38,6 +38,10 @@ enum Break {
     PictureFails,
     /// Reading its sound fails.
     SoundFails,
+    /// This machine has no decoder for its pictures.
+    NoPictureDecoder,
+    /// This machine has no decoder for its sound.
+    NoSoundDecoder,
 }
 
 const BROKEN: i64 = 6;
@@ -118,6 +122,9 @@ impl MediaProvider for Breaking {
         prefs: &DecodePreferences,
     ) -> Result<Box<dyn VideoSession>, MediaError> {
         assert_eq!(prefs.damage, DamagePolicy::Report);
+        if self.breaks(path) && self.how == Break::NoPictureDecoder {
+            return Err(MediaError::Unsupported("no decoder".into()));
+        }
         let session = self.inner.open_video(path, stream, prefs)?;
         let breaks = self.breaks(path) && self.how != Break::SoundFails;
         Ok(Box::new(Pictures(session, breaks.then_some(self.how))))
@@ -138,6 +145,9 @@ impl MediaProvider for Breaking {
         damage: DamagePolicy,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
         assert_eq!(damage, DamagePolicy::Report);
+        if self.breaks(path) && self.how == Break::NoSoundDecoder {
+            return Err(MediaError::Unsupported("no decoder".into()));
+        }
         let session = self.inner.open_audio_with(path, stream, format, damage)?;
         if self.breaks(path) && self.how == Break::SoundFails {
             return Ok(Box::new(BreakingSound(session)));
@@ -150,6 +160,8 @@ impl MediaProvider for Breaking {
         spec: &WriterSpec,
         prefs: &EncodePreferences,
     ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        let late = matches!(self.how, Break::NoPictureDecoder | Break::NoSoundDecoder);
+        assert!(!late, "found out before writing");
         self.inner.create_writer(path, spec, prefs)
     }
 }
@@ -221,6 +233,9 @@ fn a_source_that_breaks_on_the_way_stops_the_export() {
         ),
         (Break::PictureFails, 24 + 6, "can't be read at"),
         (Break::SoundFails, 24 + 6, "sound"),
+        // Before anything is written, however late in the film it is.
+        (Break::NoPictureDecoder, 24, "can't be opened: "),
+        (Break::NoSoundDecoder, 24, "can't be opened: "),
     ] {
         let mut providers = ProviderRegistry::new();
         providers.register(Arc::new(Breaking {
