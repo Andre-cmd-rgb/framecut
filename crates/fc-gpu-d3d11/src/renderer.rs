@@ -11,12 +11,13 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fc_media::{FrameData, GpuApi, NativeTexture, VideoFrame};
+use fc_media::{DeviceLoss, FrameData, GpuApi, NativeTexture, VideoFrame};
 use fc_playback::plan::FrameLease;
 use fc_render::{
     OutputEncoding, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams,
     build_params, place, source_params,
 };
+use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -35,8 +36,10 @@ pub enum RenderError {
     Params(ParamsError),
     Device(windows::core::Error),
     /// The device stopped working (removed, reset, hung): the renderer has released
-    /// everything it held. Make a new device and renderer.
-    DeviceLost(windows::core::Error),
+    /// everything it held and never draws again. The sinks replace their device and renderer
+    /// themselves and say so (see [`crate::Viewer::set_on_target_change`]); whoever owns a
+    /// renderer makes both anew ([`D3d11Device::replacement`]).
+    DeviceLost(DeviceLoss),
     /// The plan was bound for another target (size, surface generation or device) than the
     /// sink has now. Nothing was drawn and the previous picture stays; bind the frame again
     /// with the sink's current target.
@@ -49,7 +52,7 @@ impl std::fmt::Display for RenderError {
             RenderError::Unsupported(s) => write!(f, "unsupported frame: {s}"),
             RenderError::Params(e) => write!(f, "{e}"),
             RenderError::Device(e) => write!(f, "Direct3D 11: {e}"),
-            RenderError::DeviceLost(e) => write!(f, "Direct3D 11 device lost: {e}"),
+            RenderError::DeviceLost(loss) => write!(f, "{loss}"),
             RenderError::TargetChanged => {
                 write!(f, "the frame was bound for a target the sink no longer has")
             }
@@ -254,13 +257,22 @@ pub(crate) struct BoundFile {
     pub upload: Option<(usize, usize)>,
 }
 
-/// A frame kept alive by an export picture in flight: held for its drop, never read.
+/// A frame kept alive while the GPU may read it: held for its drop, never read.
 #[allow(dead_code)]
 pub(crate) enum Held {
     /// The plan's lease, so the frame pool counts it as in use.
     Lease(FrameLease),
     /// A frame given without a lease: its buffer or decoder surface.
     Data(FrameData),
+}
+
+impl Held {
+    pub(crate) fn of(file: FileInput<'_>) -> Held {
+        match file.lease {
+            Some(lease) => Held::Lease(lease.clone()),
+            None => Held::Data(file.frame.data.clone()),
+        }
+    }
 }
 
 impl std::fmt::Debug for Renderer {
@@ -517,6 +529,12 @@ impl Renderer {
         self.srvs.len()
     }
 
+    /// The compositing shaders are compiled and made on this device, so the next composite
+    /// waits for neither ([`Renderer::prepare_plan`] gets there ahead of time).
+    pub fn compositing_ready(&self) -> bool {
+        self.compositor.is_some() || self.assets.has_pipeline()
+    }
+
     /// Releases every GPU resource the renderer holds beyond its shaders and states: decoder
     /// views, upload textures, LUTs, titles, the accumulator and readback targets, and the
     /// export pictures in flight with the frames they hold. For a closed timeline or a lost
@@ -570,12 +588,23 @@ impl Renderer {
         ) {
             return e;
         }
-        match self.dev.lost() {
-            Some(reason) => {
+        match self.dev.classify(e) {
+            RenderError::DeviceLost(loss) => {
                 self.release_all();
-                RenderError::DeviceLost(reason)
+                RenderError::DeviceLost(loss)
             }
-            None => e,
+            e => e,
+        }
+    }
+
+    /// Keeps a decoder's frame until the GPU has read it in the draws recorded so far, so the
+    /// decoder isn't given its surface back while they are in flight. Before the flush or
+    /// present that submits them. Frames in CPU memory were copied when they were drawn.
+    pub(crate) fn hold_until_drawn(&self, frame: &VideoFrame) {
+        if frame.is_gpu() {
+            let context = self.dev.lock_context();
+            let held = Held::Data(frame.data.clone());
+            self.dev.watch().hold(&context, std::iter::once(held));
         }
     }
 
@@ -1052,7 +1081,11 @@ impl Renderer {
             .as_ref()
             .is_some_and(|t| t.size == size && t.format == format);
         if !reuse {
-            self.readback_targets = Some(ReadbackTargets::new(&self.dev.device, size, format)?);
+            // The old size first, so two never exist at once.
+            self.readback_targets = None;
+            let made = ReadbackTargets::new(&self.dev.device, size, format)
+                .map_err(|e| self.on_error(e))?;
+            self.readback_targets = Some(made);
         }
         let t = self.readback_targets.as_ref().unwrap();
         let (target, rtv, staging) = (t.target.clone(), t.rtv.clone(), t.staging.clone());
@@ -1119,7 +1152,10 @@ impl Renderer {
                 .map_err(|e| self.on_error(e))?,
         };
         if let Err(e) = draw(self, &slot.rtv) {
-            self.spare_targets.push(slot);
+            // After a device loss everything was released: the slot goes too.
+            if !matches!(e, RenderError::DeviceLost(_)) {
+                self.spare_targets.push(slot);
+            }
             return Err(e);
         }
         {
@@ -1195,6 +1231,10 @@ unsafe fn read_staging(
     // SAFETY: the caller's contract; rows are read within the mapped pitch.
     unsafe {
         ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        // A device lost during the call can succeed with nothing mapped.
+        if mapped.pData.is_null() {
+            return Err(E_POINTER.into());
+        }
         for (row, dst) in out.chunks_exact_mut(row_bytes).enumerate() {
             let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
             dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
@@ -1231,6 +1271,10 @@ pub(crate) unsafe fn write_constants(
     // SAFETY: the caller's contract; exactly `bytes.len()` bytes are written.
     unsafe {
         ctx.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        // A device lost during the call can succeed with nothing mapped.
+        if mapped.pData.is_null() {
+            return Err(windows::core::Error::from(E_POINTER).into());
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData as *mut u8, bytes.len());
         ctx.Unmap(buffer, 0);
     }
@@ -1308,79 +1352,10 @@ pub struct Rgba16Image {
 /// Device and texture checks on WARP, Direct3D's CPU rasterizer: no GPU needed.
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
-
-    use fc_color::{BitDepth, ProfileRegistry, Range, YuvMatrix};
-    use fc_core::Time;
-    use fc_media::{ChromaSubsampling, ColorTags, GpuSurface, PixelLayout, Rect};
-    use fc_render::{ColorSetup, GradeSettings};
-
     use super::*;
-
-    const SIZE: u32 = 64;
-
-    fn warp() -> Option<Arc<D3d11Device>> {
-        match D3d11Device::warp() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                eprintln!("skipping: no WARP device ({e})");
-                None
-            }
-        }
-    }
-
-    /// A slice of a texture array, like a decoder's surface.
-    #[derive(Debug)]
-    struct Surface(ID3D11Texture2D, u32);
-
-    // SAFETY: Direct3D 11 resources are free-threaded.
-    unsafe impl Send for Surface {}
-    unsafe impl Sync for Surface {}
-
-    // SAFETY: `native` is the texture this surface holds a reference to.
-    unsafe impl GpuSurface for Surface {
-        fn api(&self) -> GpuApi {
-            GpuApi::D3D11
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn native(&self) -> NativeTexture {
-            NativeTexture {
-                handle: self.0.as_raw(),
-                slice: self.1,
-            }
-        }
-    }
-
-    /// A two-slice texture array like a decoder's pool, when the device has `format`.
-    fn texture(dev: &D3d11Device, format: DXGI_FORMAT) -> Option<ID3D11Texture2D> {
-        texture_bound(dev, format, D3D11_BIND_SHADER_RESOURCE.0 as u32)
-    }
-
-    /// [`texture`] with other bind flags.
-    fn texture_bound(dev: &D3d11Device, format: DXGI_FORMAT, bind: u32) -> Option<ID3D11Texture2D> {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: SIZE,
-            Height: SIZE,
-            MipLevels: 1,
-            ArraySize: 2,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: bind,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut tex = None;
-        // SAFETY: valid descriptor, no initial data.
-        unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
-            .ok()
-            .and(tex)
-    }
+    use crate::testing::{
+        SIZE, Surface, cpu_frame, look, nv12_frame, skipped, texture, texture_bound, warp,
+    };
 
     /// NV12 where the device can sample it, else R8 (the device check comes first).
     fn pool(dev: &D3d11Device) -> ID3D11Texture2D {
@@ -1391,51 +1366,14 @@ mod tests {
 
     /// An 8-bit 4:2:0 frame of `size` on slice `slice` of `texture`.
     fn frame_on(texture: &ID3D11Texture2D, slice: u32, size: u32) -> VideoFrame {
-        VideoFrame {
-            stream: 0,
-            pts: Time::ZERO,
-            duration: None,
-            width: size,
-            height: size,
-            visible: Rect {
-                x: 0,
-                y: 0,
-                width: size,
-                height: size,
-            },
-            layout: PixelLayout {
-                format: "nv12".into(),
-                bit_depth: 8,
-                chroma: ChromaSubsampling::Cs420,
-                planar: true,
-                alpha: false,
-            },
-            color: ColorTags::UNKNOWN,
-            data: FrameData::Gpu(Arc::new(Surface(texture.clone(), slice))),
-        }
+        nv12_frame(
+            size,
+            FrameData::Gpu(Arc::new(Surface(texture.clone(), slice))),
+        )
     }
 
     fn frame(texture: &ID3D11Texture2D) -> VideoFrame {
         frame_on(texture, 1, SIZE)
-    }
-
-    fn look() -> RenderLook {
-        let profile = ProfileRegistry::with_builtins()
-            .get("apple-log")
-            .unwrap()
-            .clone();
-        RenderLook {
-            color: ColorSetup::from_profile(
-                &profile,
-                Some(YuvMatrix::Bt709),
-                Some(Range::Limited),
-                BitDepth::EIGHT,
-            ),
-            grade: GradeSettings::default(),
-            rotation: 0,
-            pixel_aspect: (1, 1),
-            output: OutputEncoding::Rec709,
-        }
     }
 
     fn refused(renderer: &mut Renderer, frame: &VideoFrame, why: &str) {
@@ -1444,6 +1382,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains(why), "expected `{why}`: {err}");
+    }
+
+    #[test]
+    fn decoder_frames_are_held_for_the_gpu_and_software_frames_are_not() {
+        let Some(dev) = warp() else { return };
+        let Some(nv12) = texture(&dev, DXGI_FORMAT_NV12) else {
+            return skipped("the whole test: WARP can't sample NV12 here");
+        };
+        let mut renderer = Renderer::new(Arc::clone(&dev)).unwrap();
+        let target = ReadbackTargets::new(&dev.device, (SIZE, SIZE), DXGI_FORMAT_R8G8B8A8_UNORM);
+        let rtv = target.unwrap().rtv;
+        let look = look();
+        let (hardware, software) = (frame(&nv12), cpu_frame(SIZE));
+        let mut draw = |frames: [&VideoFrame; 2]| {
+            let fit = PixelRect {
+                x: 0,
+                y: 0,
+                width: SIZE,
+                height: SIZE,
+            };
+            let side = || fc_render::Side::opaque(fc_render::Input::File { fit });
+            let groups = [fc_render::Group::dissolve(side(), side(), [0.5, 0.5])];
+            let inputs = vec![frames.map(|frame| {
+                crate::SideInput::File(FileInput {
+                    frame,
+                    lease: None,
+                    color: &look.color,
+                    grade: &look.grade,
+                    rotation: 0,
+                    pixel_aspect: (1, 1),
+                })
+            })];
+            let c = crate::Composition {
+                groups: &groups,
+                inputs: &inputs,
+                width: SIZE,
+                height: SIZE,
+                finish: fc_render::Finish::DELIVERY,
+                matte: [0.0; 3],
+            };
+            let before = dev.watch().submissions();
+            renderer.draw_held(&c, &rtv, [0.0; 4]).unwrap();
+            dev.watch().submissions() - before
+        };
+        assert_eq!(draw([&software, &software]), 0, "copied when drawn");
+        if dev.watch().has_fence() {
+            assert_eq!(draw([&hardware, &software]), 1);
+            assert_eq!(draw([&hardware, &hardware]), 1);
+        } else {
+            skipped("holding frames: no fences here");
+        }
+        // SAFETY: submitting recorded work.
+        unsafe { dev.context.Flush() };
+        crate::testing::wait_until("the GPU never finished", || dev.frames_held() == 0);
     }
 
     #[test]
@@ -1491,14 +1483,14 @@ mod tests {
         refused(&mut renderer, &frame(&r8), "doesn't hold");
         assert_eq!(renderer.cached_decoder_views(), 0);
         let Some(nv12) = texture(&dev, DXGI_FORMAT_NV12) else {
-            return eprintln!("skipping the NV12 cases: WARP can't sample NV12 here");
+            return skipped("the NV12 cases: WARP can't sample NV12 here");
         };
         refused(&mut renderer, &frame_on(&nv12, 2, SIZE), "slice 2");
         // A decoder pool made without shader access (as FFmpeg makes them on its own
         // devices): refused by the check, not left to view creation.
         match texture_bound(&dev, DXGI_FORMAT_NV12, 0) {
             Some(unbound) => refused(&mut renderer, &frame(&unbound), "not shader-readable"),
-            None => eprintln!("skipping the unbound case: WARP can't make that NV12 texture"),
+            None => skipped("the unbound case: WARP can't make that NV12 texture"),
         }
         refused(
             &mut renderer,

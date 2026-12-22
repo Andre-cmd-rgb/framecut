@@ -1370,6 +1370,7 @@ dependencies = [
  "fc-render",
  "fc-timeline",
  "fc-titles",
+ "log",
  "naga",
  "windows 0.101.0",
 ]
