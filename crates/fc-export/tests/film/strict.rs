@@ -219,7 +219,7 @@ fn a_source_that_breaks_on_the_way_stops_the_export() {
             24 + 6,
             "between 0.250 s and 0.333 s are missing",
         ),
-        (Break::PictureFails, 24 + 6, "can't be read near"),
+        (Break::PictureFails, 24 + 6, "can't be read at"),
         (Break::SoundFails, 24 + 6, "sound"),
     ] {
         let mut providers = ProviderRegistry::new();
@@ -237,10 +237,9 @@ fn a_source_that_breaks_on_the_way_stops_the_export() {
         let text = err.to_string();
         eprintln!("{how:?}: {text}");
         let exact = format!("{:.3} s on the timeline", f(at).as_secs_f64());
-        // Reading goes ahead, one picture or one block of sound.
+        // Sound is read a block ahead.
         let early = format!("{:.3} s on the timeline", f(at - 1).as_secs_f64());
-        let ahead = matches!(how, Break::PictureFails | Break::SoundFails);
-        let timed = text.contains(&exact) || ahead && text.contains(&early);
+        let timed = text.contains(&exact) || how == Break::SoundFails && text.contains(&early);
         assert!(
             text.contains("bad.mov") && !text.contains("good.mov") && timed && text.contains(why),
             "{how:?}: {text} should be at {exact}"
@@ -248,6 +247,50 @@ fn a_source_that_breaks_on_the_way_stops_the_export() {
         assert_eq!(names(&dir), ["bad.mov", "good.mov"], "{how:?}");
     }
     assert_eq!(export(&dir, seq, &ctx).unwrap(), 48, "it was the break");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn damage_after_the_last_picture_a_clip_shows_does_not_stop_the_export() {
+    let dir = scratch("past");
+    small("bad.mov").write(&dir);
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(Breaking {
+        inner: FfmpegProvider::new(),
+        how: Break::PictureFails,
+    }));
+    // Six pictures, up to the damage; then one more, which is damaged.
+    for (frames, fine) in [(BROKEN, true), (BROKEN + 1, false)] {
+        let mut project = Project::new();
+        let seq = project.add_sequence("strict", RATE);
+        let track = Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: None,
+        };
+        let track = project.apply(seq, track).unwrap().track.unwrap();
+        let path = dir.join("bad.mov");
+        let media = project.add_media(&path);
+        let mut resolver = ProbeResolver::new(self::providers(), ProfileRegistry::with_builtins());
+        resolver.insert(media, &path);
+        let place = Edit::Overwrite {
+            tracks: vec![track],
+            at: Time::ZERO,
+            clip: NewClip::new(media, Time::ZERO, f(frames)),
+        };
+        project.apply(seq, place).unwrap();
+        let seq = Arc::new(project.sequence(seq).unwrap().clone());
+        let ctx = ExportContext {
+            providers: providers.clone(),
+            ..context(Arc::new(resolver))
+        };
+        let result = export(&dir, seq, &ctx);
+        assert_eq!(result.is_ok(), fine, "{frames} pictures: {result:?}");
+        if fine {
+            let film = dir.join("film.mov");
+            assert_eq!(pictures(&film).len(), frames as usize);
+            std::fs::remove_file(film).unwrap();
+        }
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

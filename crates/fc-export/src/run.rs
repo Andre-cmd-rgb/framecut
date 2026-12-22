@@ -783,9 +783,8 @@ impl<'a> Decoders<'a> {
             let path = &source.resolved.path;
             let picture = match self.pool.picture(&request, source, &self.run.ctx.providers) {
                 Ok(picture) => picture,
-                // Reading goes one picture ahead, so the damage may be in the next one.
                 Err(RunError::Failed { error, .. }) => {
-                    return Err(fail(path, "can't be read near", error.to_string()));
+                    return Err(fail(path, "can't be read at", error.to_string()));
                 }
                 Err(RunError::NoFrame) => return Err(missing(path, "it holds no pictures".into())),
                 Err(e) => return Err(missing(path, e.to_string())),

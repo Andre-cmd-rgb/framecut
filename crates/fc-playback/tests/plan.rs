@@ -1463,7 +1463,7 @@ fn opener_cancellation_is_stale_even_without_an_epoch_change() {
 fn a_failed_prime_consumes_only_the_first_attempt() {
     let mut tl = Tl::new(FrameRate::FPS_24, 1);
     let mut bad = FakeFile::regular(1, tl.rate, 10, Time::ZERO);
-    bad.fail_at = Some(1);
+    bad.fail_at = Some(0);
     let m = tl.add_file("bad.mov", Time::ZERO, bad);
     let run = RunId(tl.append(0, m, 0, 8).0);
     let program = tl.program();
@@ -1919,7 +1919,8 @@ fn a_failing_run_is_retried_once_per_epoch() {
     let mut eval = Evaluator::new(&program);
     let mut slot = program.slot();
     pool.begin(program.id(), 1);
-    for n in 0..9 {
+    // Reading ahead already fails at frame 9, which still shows.
+    for n in 0..10 {
         produce(
             &mut eval,
             &mut sources,
@@ -1932,7 +1933,7 @@ fn a_failing_run_is_retried_once_per_epoch() {
         );
         assert!(slot.error.is_none());
     }
-    // Frame 9 needs frame 10 decoded next: the session fails, a fresh one fails too.
+    // At frame 10 the session fails, and a fresh one fails too.
     produce(
         &mut eval,
         &mut sources,
@@ -1940,13 +1941,13 @@ fn a_failing_run_is_retried_once_per_epoch() {
         &tl.names,
         &providers,
         &mut slot,
-        9,
+        10,
         1,
     );
     let error = slot.error.clone().expect("the run failed");
     assert!(error.contains("corrupt frame"), "{error}");
     assert_eq!(file.opens(), 2);
-    for n in 10..20 {
+    for n in 11..20 {
         produce(
             &mut eval,
             &mut sources,
