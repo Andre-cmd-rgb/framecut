@@ -38,6 +38,7 @@ use crate::stats;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
+use crate::transport::Transport;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
 use crate::ui::{

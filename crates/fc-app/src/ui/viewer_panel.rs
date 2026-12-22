@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use fc_core::{Rounding, Time};
+use fc_core::{Time, TimeBase};
 use gpui::{
     Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled, canvas,
     div, prelude::*, px,
@@ -12,7 +12,7 @@ use gpui::{
 use crate::commands;
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
-use crate::timecode::{rate_label, timecode};
+use crate::timecode::{picture_timecode, rate_label, timecode};
 use crate::transport::{rate_chip, sound_off};
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_XS, accent_button, action_tooltip, header_note, header_title, icon,
@@ -35,11 +35,11 @@ impl Workspace {
         if width <= 0.0 {
             return;
         }
-        let rate = self.source_frame_rate();
-        let frames = rate.frame_at(duration, Rounding::Up).max(1);
-        let fraction = (f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0) as f64;
-        let index = ((fraction * frames as f64).floor() as i64).min(frames - 1);
-        self.seek_source(rate.time_of_frame(index), cx);
+        let fraction = f64::from(f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0);
+        // The pointer is only so exact; the seek lands on a picture's own time.
+        let micros = (duration.as_secs_f64() * fraction * 1e6) as i64;
+        let at = Time::from_ticks(micros, TimeBase::new(1, 1_000_000));
+        self.seek_source(at, cx);
     }
 
     fn render_source_scrub(
@@ -264,7 +264,7 @@ impl Workspace {
                     .to_string(),
             ),
             _ => (
-                Some(timecode(time, rate)),
+                Some(picture_timecode(time, rate)),
                 format!(
                     "{} \u{00b7} {} \u{00b7} {}",
                     rate_label(rate),
@@ -335,7 +335,7 @@ impl Workspace {
                     .font(mono_font())
                     .text_size(px(TEXT))
                     .text_color(theme.accent_text)
-                    .child(timecode(time, rate)),
+                    .child(picture_timecode(time, rate)),
             )
             .child(
                 div()

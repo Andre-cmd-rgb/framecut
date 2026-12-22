@@ -42,6 +42,7 @@ mod report;
 mod resolver;
 mod selection;
 mod settings;
+mod source_frames;
 mod stats;
 #[cfg(test)]
 mod testing;

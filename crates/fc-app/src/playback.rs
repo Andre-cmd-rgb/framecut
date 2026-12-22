@@ -121,13 +121,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A source clip as a one-clip sequence, so the engine plays it like a timeline: the whole
-/// clip on V1 (and A1 when it has sound), in whole frames of `rate`. The sequence lives in its
-/// own small project, so the clip's media id is local; [`Remap`] translates it back.
+/// A source clip as a one-clip sequence, so the engine plays it like a timeline: `duration`
+/// of the clip on V1 (and A1 when it has sound), in whole frames of `rate`. The first frame
+/// shows the picture at source time `offset`, the middle of the sound it plays with. The
+/// sequence lives in its own small project, so the clip's media id is local; [`Remap`]
+/// translates it back.
 fn source_sequence(
     rate: FrameRate,
     duration: Time,
     has_audio: bool,
+    offset: Time,
 ) -> Option<(Sequence, MediaId)> {
     let frames = rate.frame_at(duration, Rounding::Down);
     if frames < 1 {
@@ -135,23 +138,23 @@ fn source_sequence(
     }
     let mut project = Project::new();
     let local = project.add_media(Path::new("source"));
-    project.media_mut(local)?.duration = Some(duration);
+    let length = rate.time_of_frame(frames);
+    project.media_mut(local)?.duration = Some(offset + length);
     // The rate comes from the media: one a project could not hold gives no source program.
     let seq = project.try_add_sequence("Source", rate).ok()?;
-    let mut tracks = Vec::new();
-    let kinds: &[TrackKind] = if has_audio {
-        &[TrackKind::Video, TrackKind::Audio]
-    } else {
-        &[TrackKind::Video]
-    };
-    for &kind in kinds {
+    let sound = offset - rate.frame_duration().scale(Rational::new(1, 2));
+    let kinds: &[(TrackKind, Time)] = &[
+        (TrackKind::Video, offset),
+        (TrackKind::Audio, sound.max(Time::ZERO)),
+    ];
+    for &(kind, start) in &kinds[..1 + usize::from(has_audio)] {
         let created = project
             .apply(seq, Edit::AddTrack { kind, index: None })
             .ok()?;
-        tracks.push(created.track?);
+        let tracks = vec![created.track?];
+        let clip = NewClip::new(local, start, length);
+        project.apply(seq, Edit::Append { tracks, clip }).ok()?;
     }
-    let clip = NewClip::new(local, Time::ZERO, rate.time_of_frame(frames));
-    project.apply(seq, Edit::Append { tracks, clip }).ok()?;
     Some((project.sequence(seq)?.clone(), local))
 }
 
@@ -193,8 +196,9 @@ fn build(program: Program, resolver: &Arc<dyn SourceResolver>) -> Option<Loaded>
             frame_rate,
             duration,
             has_audio,
+            offset,
         } => {
-            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio)?;
+            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio, *offset)?;
             let remap: Arc<dyn SourceResolver> = Arc::new(Remap {
                 local,
                 media: *media,
@@ -602,22 +606,23 @@ mod tests {
     #[test]
     fn source_programs_are_whole_frames_with_sound_when_there_is_some() {
         let rate = FrameRate::FPS_24;
+        let half = rate.frame_duration().scale(Rational::new(1, 2));
         // 2.5 frames long: two whole frames.
-        let d = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (seq, local) = source_sequence(rate, d, true).unwrap();
+        let d = rate.time_of_frame(2) + half;
+        let (seq, local) = source_sequence(rate, d, true, half).unwrap();
         assert_eq!(seq.duration(), rate.time_of_frame(2));
         assert_eq!(seq.tracks_of(TrackKind::Video).count(), 1);
         assert_eq!(seq.tracks_of(TrackKind::Audio).count(), 1);
+        // Each frame shows the picture on screen in the middle of its sound.
         let m = seq.at(rate.time_of_frame(1));
         assert_eq!(m.video[0].media, local);
-        assert_eq!(m.video[0].source_time, rate.time_of_frame(1));
+        assert_eq!(m.video[0].source_time, rate.time_of_frame(1) + half);
         assert_eq!(m.audio.len(), 1);
-        let (silent, _) = source_sequence(rate, d, false).unwrap();
+        assert_eq!(m.audio[0].source_time, rate.time_of_frame(1));
+        let (silent, _) = source_sequence(rate, d, false, half).unwrap();
         assert_eq!(silent.tracks_of(TrackKind::Audio).count(), 0);
         // Shorter than a frame: nothing to play.
-        assert!(
-            source_sequence(rate, rate.frame_duration().scale(Rational::new(1, 2)), true).is_none()
-        );
+        assert!(source_sequence(rate, half, true, half).is_none());
     }
 
     #[derive(Debug)]
@@ -668,7 +673,7 @@ mod tests {
     #[test]
     fn still_times_snap_and_clamp() {
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false).unwrap();
+        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false, Time::ZERO).unwrap();
         assert_eq!(
             still_time(&seq, rate.time_of_frame(3) + Time::from_secs_int(0)),
             rate.time_of_frame(3)
@@ -682,7 +687,7 @@ mod tests {
         // A source two and a half frames long plays two: its last picture is frame 1, also
         // for a seek to the half frame the UI's scrub bar still reaches.
         let half = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (short, _) = source_sequence(rate, half, false).unwrap();
+        let (short, _) = source_sequence(rate, half, false, Time::ZERO).unwrap();
         assert_eq!(
             still_time(&short, rate.time_of_frame(2)),
             rate.time_of_frame(1)
@@ -828,13 +833,14 @@ mod tests {
         };
 
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true).unwrap();
+        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true, Time::ZERO).unwrap();
         timeline.load(Program::Timeline(seq.clone()));
         source.load(Program::Source {
             media: MediaId(3),
             frame_rate: rate,
             duration: Time::from_secs_int(4),
             has_audio: false,
+            offset: Time::ZERO,
         });
         assert!(!hub.active_has_program());
 

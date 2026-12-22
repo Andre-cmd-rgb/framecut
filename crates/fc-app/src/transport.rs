@@ -35,6 +35,9 @@ pub enum Program {
         duration: Time,
         /// Play its sound too.
         has_audio: bool,
+        /// The source time of the picture the program's first frame shows; its sound starts
+        /// half a frame before it. The program is `duration` long from there.
+        offset: Time,
     },
 }
 
