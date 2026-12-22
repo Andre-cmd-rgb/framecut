@@ -2,10 +2,13 @@
 //!
 //! Each step keeps the sequence as it was before the edit. Tracks are shared copy-on-write, so
 //! a step only holds copies of the tracks that edit changed. A step that changed media
-//! references ([`Project::update_media`]) keeps those references instead.
+//! references ([`Project::update_media`], [`Project::remove_media`]) keeps those references
+//! instead.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
+
+use fc_core::MediaId;
 
 use crate::edit;
 use crate::model::{MediaRef, Project, Sequence};
@@ -31,8 +34,26 @@ struct Step {
 /// on the redo stack.
 #[derive(Clone)]
 enum Change {
-    Sequence { index: usize, state: Sequence },
+    Sequence {
+        index: usize,
+        state: Sequence,
+    },
     Media(Vec<MediaRef>),
+    /// References that are out of the project, with their places in its list.
+    Removed(Vec<(usize, MediaRef)>),
+    /// References a removal takes out when it is done again.
+    Listed(Vec<MediaId>),
+}
+
+impl Change {
+    fn sources(&self) -> Vec<MediaId> {
+        match self {
+            Change::Sequence { .. } => Vec::new(),
+            Change::Media(refs) => refs.iter().map(|m| m.id).collect(),
+            Change::Removed(refs) => refs.iter().map(|(_, m)| m.id).collect(),
+            Change::Listed(ids) => ids.clone(),
+        }
+    }
 }
 
 impl Default for History {
@@ -118,6 +139,45 @@ impl Project {
         Ok(true)
     }
 
+    /// Takes the sources `media` out of the project as one undo step called `label`; undo puts
+    /// each back in its place, with the ID it had.
+    ///
+    /// Returns whether there was anything to remove. An unknown ID ([`EditError::NoSuchMedia`])
+    /// or a source that clips of any sequence use ([`EditError::MediaInUse`]) is refused and
+    /// nothing changes.
+    pub fn remove_media(
+        &mut self,
+        label: &'static str,
+        media: &[MediaId],
+    ) -> Result<bool, EditError> {
+        for id in media {
+            self.media_ref(*id).ok_or(EditError::NoSuchMedia(*id))?;
+        }
+        let ids: HashSet<MediaId> = media.iter().copied().collect();
+        let used = self
+            .sequences
+            .iter()
+            .flat_map(|s| s.tracks())
+            .flat_map(|t| t.clips())
+            .find(|c| ids.contains(&c.media));
+        if let Some(clip) = used {
+            return Err(EditError::MediaInUse(clip.media));
+        }
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let removed = self.take_media(&ids);
+        self.record(label, Change::Removed(removed));
+        Ok(true)
+    }
+
+    fn take_media(&mut self, ids: &HashSet<MediaId>) -> Vec<(usize, MediaRef)> {
+        let all = std::mem::take(&mut self.media).into_iter().enumerate();
+        let (gone, kept): (Vec<_>, Vec<_>) = all.partition(|(_, m)| ids.contains(&m.id));
+        self.media = kept.into_iter().map(|(_, m)| m).collect();
+        gone
+    }
+
     fn record(&mut self, label: &'static str, change: Change) {
         self.revision += 1;
         let history = &mut self.history;
@@ -128,8 +188,8 @@ impl Project {
         }
     }
 
-    /// Exchanges `media` with the project's references of the same IDs. References are never
-    /// removed, so a step's always exist.
+    /// Exchanges `media` with the project's references of the same IDs. They exist: removing one
+    /// is a step of its own, undone before any step that came earlier.
     fn swap_media(&mut self, media: &mut [MediaRef]) {
         for other in media {
             if let Some(m) = self.media.iter_mut().find(|m| m.id == other.id) {
@@ -144,6 +204,17 @@ impl Project {
                 std::mem::swap(&mut self.sequences[*index], state);
             }
             Change::Media(media) => self.swap_media(media),
+            Change::Removed(refs) => {
+                let ids = refs.iter().map(|(_, m)| m.id).collect();
+                for (at, m) in refs.drain(..) {
+                    self.media.insert(at.min(self.media.len()), m);
+                }
+                *change = Change::Listed(ids);
+            }
+            Change::Listed(ids) => {
+                let ids: HashSet<MediaId> = ids.iter().copied().collect();
+                *change = Change::Removed(self.take_media(&ids));
+            }
         }
     }
 
@@ -194,6 +265,19 @@ impl Project {
     /// Label of the edit [`Project::redo`] would reapply.
     pub fn redo_label(&self) -> Option<&'static str> {
         self.history.redo.last().map(|s| s.label)
+    }
+
+    /// The sources whose references [`Project::undo`] would change, put back or take out; empty
+    /// for an edit on a timeline.
+    pub fn undo_sources(&self) -> Vec<MediaId> {
+        let step = self.history.undo.back();
+        step.map_or_else(Vec::new, |s| s.change.sources())
+    }
+
+    /// The sources whose references [`Project::redo`] would change, put back or take out.
+    pub fn redo_sources(&self) -> Vec<MediaId> {
+        let step = self.history.redo.last();
+        step.map_or_else(Vec::new, |s| s.change.sources())
     }
 
     /// Keeps at most `limit` undo steps, dropping the oldest.

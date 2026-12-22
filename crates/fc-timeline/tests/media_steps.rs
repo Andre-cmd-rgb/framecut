@@ -140,3 +140,48 @@ fn the_rate_is_fixed_once_there_are_clips() {
         Err(EditError::InvalidFrameRate(absurd))
     );
 }
+
+#[test]
+fn removed_sources_come_back_in_their_places() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    fx.append_av(0, 4);
+    let used = fx.shot;
+    let (a, b) = (fx.p.add_media("a.mov"), fx.p.add_media("b.mov"));
+    let last = fx.p.add_media("c.mov");
+    let all = fx.p.media().to_vec();
+    // One the timeline shows stays, and so does everything named with it.
+    let refused = fx.p.remove_media("Remove from project", &[a, used]);
+    assert_eq!(refused, Err(EditError::MediaInUse(used)));
+    assert_eq!(fx.p.media(), all);
+    assert_eq!(fx.p.remove_media("Remove from project", &[]), Ok(false));
+    assert_eq!(fx.p.undo_label(), Some("Append"));
+    assert!(fx.p.undo_sources().is_empty(), "an edit on the timeline");
+
+    let done = fx.p.remove_media("Remove from project", &[b, a]);
+    assert_eq!(done, Ok(true));
+    assert!(fx.p.media_ref(a).is_none() && fx.p.media_ref(last).is_some());
+    let again = fx.p.remove_media("Remove from project", &[a]);
+    assert_eq!(again, Err(EditError::NoSuchMedia(a)));
+    // A clip can't be placed from it meanwhile.
+    let (v1, clip) = (fx.v1, NewClip::new(a, secs(0), secs(1)));
+    let tracks = vec![v1];
+    assert_eq!(
+        fx.p.apply(0, Edit::Append { tracks, clip }),
+        Err(EditError::NoSuchMedia(a))
+    );
+    assert_eq!(fx.p.undo_sources(), [a, b]);
+    assert!(fx.p.undo());
+    assert_eq!(fx.p.media(), all);
+    assert_eq!(fx.p.redo_sources(), [a, b]);
+    // What the catalog measures meanwhile is kept, and imports go behind.
+    fx.p.media_mut(a).unwrap().duration = Some(secs(9));
+    let new = fx.p.add_media("d.mov");
+    assert!(fx.p.redo());
+    assert!(fx.p.media_ref(b).is_none() && fx.p.media_ref(new).is_some());
+    assert!(fx.p.undo());
+    let ids: Vec<MediaId> = fx.p.media().iter().map(MediaRef::id).collect();
+    let mut expected: Vec<MediaId> = all.iter().map(MediaRef::id).collect();
+    expected.push(new);
+    assert_eq!(ids, expected);
+    assert_eq!(fx.p.media_ref(a).unwrap().duration, Some(secs(9)));
+}

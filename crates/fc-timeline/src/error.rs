@@ -18,6 +18,8 @@ pub enum EditError {
     NoSuchClip(ClipId),
     #[error("{0} is not in the project")]
     NoSuchMedia(MediaId),
+    #[error("{0} is used by clips on a timeline")]
+    MediaInUse(MediaId),
     #[error("the edit names no tracks or clips")]
     NoTarget,
     #[error("{0} is named more than once")]
