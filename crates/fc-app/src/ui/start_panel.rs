@@ -9,6 +9,7 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::names::short_folder;
 use crate::theme::Theme;
+use crate::ui::focus::Control;
 use crate::ui::{TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, icon, primary_button, tooltip};
 use crate::workspace::Workspace;
 
@@ -21,6 +22,7 @@ fn dark_button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     let (line, bright) = (theme.viewer_text.opacity(0.22), theme.viewer_text);
     div()
         .id(id)
@@ -37,10 +39,10 @@ fn dark_button(
         .text_color(bright)
         .whitespace_nowrap()
         .cursor_pointer()
-        .role(Role::Button)
+        .control(Role::Button, label.clone(), theme.viewer_text)
         .hover(move |s| s.bg(bright.opacity(0.1)))
         .child(icon(glyph, 14., theme.viewer_text_dim))
-        .child(label.into())
+        .child(label)
 }
 
 impl Workspace {
@@ -68,8 +70,7 @@ impl Workspace {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .whitespace_nowrap()
-                    .role(Role::Button)
-                    .aria_label(format!("Open {name}"))
+                    .control(Role::Button, format!("Open {name}"), theme.viewer_text)
                     .hover(move |s| s.bg(bright.opacity(0.1)))
                     .tooltip(tooltip(path.display().to_string(), None))
                     .child(icon(Icon::Film, 13., theme.viewer_text_dim))

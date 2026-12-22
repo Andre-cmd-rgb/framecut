@@ -753,6 +753,7 @@ impl Workspace {
     /// Points sources at `clips`, files that were just read, as one undo step. Returns whether
     /// it worked.
     fn use_files(&mut self, clips: Vec<(MediaId, ImportedClip)>, cx: &mut Context<Self>) -> bool {
+        self.commit_title_draft(cx);
         let refs: Vec<MediaRef> = clips
             .iter()
             .filter_map(|(id, clip)| Some(relinked(self.project.media_ref(*id)?, clip)))

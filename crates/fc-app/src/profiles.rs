@@ -281,6 +281,7 @@ impl Workspace {
         let Some(option) = dialog.options.get(dialog.selected) else {
             return;
         };
+        self.commit_title_draft(cx);
         let refs: Vec<MediaRef> = dialog
             .media
             .iter()

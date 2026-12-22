@@ -101,14 +101,16 @@ const EVERY_EDIT: [&str; 29] = [
     "Slip",
     "Slide",
     "Rename track",
-    // Labelled "Add generator"; told apart by `kind`.
     "Add generator on a new track",
 ];
 
-/// The edit's label, telling a generator placed on a new track from one placed on a track.
+/// The edit's label, with one name for all generators and another for one placed on a new
+/// track.
 fn kind(edit: &Edit) -> &'static str {
     match edit {
         Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator on a new track",
+        Edit::PlaceGenerator { .. } => "Add generator",
+        Edit::SetGenerator { .. } => "Change generator",
         _ => edit.label(),
     }
 }

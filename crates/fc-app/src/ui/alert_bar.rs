@@ -12,7 +12,9 @@ use crate::alerts::{Alert, AlertKind};
 use crate::commands;
 use crate::icons::Icon;
 use crate::theme::Theme;
-use crate::ui::{TEXT_SMALL, accent_button, button, icon, icon_button, tooltip};
+use crate::ui::{
+    TEXT_SMALL, accent_button, accent_text_button, button, icon, icon_button, tooltip,
+};
 use crate::workspace::Workspace;
 
 /// One alert's line.
@@ -84,6 +86,22 @@ impl Workspace {
                 ))
                 .on_click(cx.listener(|this, _, window, cx| this.replace_missing_lut(window, cx))),
             ),
+            // Without an adapter for this system, trying again can't help.
+            AlertKind::NoVideo if !self.can_retry_video() => actions,
+            AlertKind::NoVideo => actions.child(
+                accent_text_button("alert-video", "Try again", theme)
+                    .role(Role::Button)
+                    .aria_label("Try to show video again")
+                    .tooltip(tooltip("Start the viewer again", None))
+                    .on_click(cx.listener(|this, _, window, cx| this.retry_video(window, cx))),
+            ),
+            AlertKind::NoSound => actions.child(
+                accent_text_button("alert-sound", "Try again", theme)
+                    .role(Role::Button)
+                    .aria_label("Look for a sound output again")
+                    .tooltip(tooltip("Look for speakers or headphones again", None))
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_sound(cx))),
+            ),
             AlertKind::PreviousCrash => actions
                 .child(
                     accent_button(
@@ -126,6 +144,8 @@ impl Workspace {
             ),
             AlertKind::MissingMedia => ("Hide the missing media", "Hide until all media is back"),
             AlertKind::MissingLut => ("Hide the missing LUT", "Hide until the LUT is back"),
+            AlertKind::NoVideo => ("Hide the video warning", "Hide until video works again"),
+            AlertKind::NoSound => ("Hide the sound warning", "Hide until sound works again"),
             // Dismiss says what ✕ would.
             AlertKind::PreviousCrash => return None,
         };

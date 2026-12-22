@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use crate::theme::Theme;
+use crate::ui::focus::Control;
 use crate::ui::{TEXT, TEXT_SMALL};
 use crate::workspace::Workspace;
 
@@ -96,8 +97,7 @@ pub fn choice(
         .py_1p5()
         .rounded(px(4.))
         .cursor_pointer()
-        .role(Role::RadioButton)
-        .aria_label(label.clone())
+        .control(Role::RadioButton, label.clone(), theme.accent_text)
         .aria_toggled(gpui::Toggled::from(chosen))
         .map(|d| {
             if chosen {

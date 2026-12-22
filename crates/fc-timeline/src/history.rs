@@ -93,9 +93,10 @@ impl Project {
         if work == *old {
             return Ok(created);
         }
+        let label = edit.label_on(old);
         let before = std::mem::replace(&mut self.sequences[sequence], work);
         self.record(
-            edit.label(),
+            label,
             Change::Sequence {
                 index: sequence,
                 state: before,

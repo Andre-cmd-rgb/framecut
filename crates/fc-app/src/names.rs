@@ -6,9 +6,14 @@ use fc_core::TrackId;
 use fc_timeline::{Clip, Project, Sequence, TrackKind};
 
 use crate::media::MediaItem;
+use crate::titles;
 
-/// Display name of a clip: its media's name in the browser, else the file name.
+/// Display name of a clip: a title's text or a solid color's value, else its media's name in
+/// the browser, else the file name.
 pub fn clip_name(clip: &Clip, media: &[MediaItem], project: &Project) -> String {
+    if let Some(generator) = &clip.generator {
+        return titles::generator_name(generator);
+    }
     if let Some(item) = media.iter().find(|m| m.id == clip.media) {
         return item.name.clone();
     }
@@ -19,6 +24,15 @@ pub fn clip_name(clip: &Clip, media: &[MediaItem], project: &Project) -> String 
             || clip.media.to_string(),
             |s| s.to_string_lossy().into_owned(),
         )
+}
+
+/// What messages call a track: its label and its name, if it has one (`V2 Titles`).
+pub fn track_title(seq: &Sequence, track: TrackId) -> String {
+    let label = track_label(seq, track);
+    match seq.track(track).and_then(|t| t.name()) {
+        Some(name) if !name.is_empty() => format!("{label} {name}"),
+        _ => label,
+    }
 }
 
 /// `V1`, `V2`, `A1`... counted from the bottom video track and the top audio track. Empty for
@@ -55,6 +69,29 @@ pub fn short_folder(folder: &Path, keep: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fc_core::FrameRate;
+    use fc_timeline::Edit;
+
+    #[test]
+    fn tracks_are_called_by_label_and_name() {
+        let mut p = Project::new();
+        p.add_sequence("S", FrameRate::FPS_24);
+        let kinds = [TrackKind::Video, TrackKind::Video, TrackKind::Audio];
+        let tracks = kinds.map(|kind| {
+            let made = p.apply(0, Edit::AddTrack { kind, index: None }).unwrap();
+            made.track.unwrap()
+        });
+        let name = Some("Titles".to_string());
+        let track = tracks[1];
+        p.apply(0, Edit::RenameTrack { track, name }).unwrap();
+        let seq = p.sequence(0).unwrap();
+        assert_eq!(tracks.map(|t| track_label(seq, t)), ["V1", "V2", "A1"]);
+        assert_eq!(
+            tracks.map(|t| track_title(seq, t)),
+            ["V1", "V2 Titles", "A1"]
+        );
+        assert_eq!(track_title(seq, TrackId(999)), "");
+    }
 
     #[test]
     fn long_folders_keep_their_last_names() {

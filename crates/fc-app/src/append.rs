@@ -12,10 +12,10 @@
 
 use fc_core::{FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
-use gpui::{Context, MouseDownEvent, Window};
+use gpui::{ClickEvent, Context, Window};
 
 use crate::commands;
-use crate::media::{Marks, MediaItem, SourceState};
+use crate::media::{Marks, MediaItem, SourceState, whole_frames};
 use crate::selection::TimelineSelection;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::workspace::{ViewerMode, Workspace, clip_rate, one_step};
@@ -153,7 +153,7 @@ pub fn placed_part(
             "the marked range is empty"
         });
     };
-    let frames = rate.frame_at(end - start, Rounding::Down).max(1);
+    let frames = whole_frames((start, end), item.duration, rate);
     Ok(NewClip::new(item.id, start, rate.time_of_frame(frames)))
 }
 
@@ -352,12 +352,7 @@ impl Workspace {
     }
 
     /// The menu of frame rates, from the status bar.
-    pub fn open_rate_menu(
-        &mut self,
-        e: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_rate_menu(&mut self, e: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mac = self.is_mac(cx);
         let rows = commands::rate_commands()
             .into_iter()
@@ -371,7 +366,7 @@ impl Workspace {
                 })
             })
             .collect();
-        self.open_menu(rows, e.position, window, cx);
+        self.open_menu(rows, e.position(), window, cx);
     }
 }
 

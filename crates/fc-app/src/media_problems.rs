@@ -401,6 +401,7 @@ impl Workspace {
     }
 
     fn use_lut_instead(&mut self, old: &Path, new: &Path, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         let mut changed = 0;
         for (seq, edit) in lut_edits(&self.project, old, new) {
             match self.project.apply(seq, edit) {

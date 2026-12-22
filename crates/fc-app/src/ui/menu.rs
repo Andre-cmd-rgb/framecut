@@ -57,13 +57,11 @@ impl MenuItem {
         }
     }
 
-    #[allow(dead_code, reason = "the cut and track header menus (chunks 5, 6)")]
     pub fn checked(mut self, checked: bool) -> MenuItem {
         self.checked = checked;
         self
     }
 
-    #[allow(dead_code, reason = "the track header menu (chunk 6)")]
     pub fn disabled(mut self, why: impl Into<SharedString>) -> MenuItem {
         self.disabled = Some(why.into());
         self

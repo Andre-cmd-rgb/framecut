@@ -378,25 +378,59 @@ impl Edit {
             Edit::AddTransition { .. } => "Add transition",
             Edit::SetTransition { .. } => "Change transition",
             Edit::RemoveTransition { .. } => "Remove transition",
-            Edit::PlaceGenerator { .. } | Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator",
-            Edit::SetGenerator { .. } => "Change generator",
+            Edit::PlaceGenerator { generator, .. }
+            | Edit::PlaceGeneratorOnNewTrack { generator, .. } => match generator {
+                g if g.is_title() => "Add title",
+                g if g.solid_rgb().is_some() => "Add solid color",
+                _ => "Add generator",
+            },
+            Edit::SetGenerator { generator, .. } => match generator {
+                g if g.is_title() => "Change title",
+                g if g.solid_rgb().is_some() => "Change solid color",
+                _ => "Change generator",
+            },
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
-            Edit::SetFrameRate { .. } => "Change frame rate",
-            // A batch of one kind keeps that kind's label ("Ripple delete", "Split"). The
-            // frame rate a first placement sets is part of that placement.
-            Edit::Batch { edits } => {
-                let mut labels = edits
-                    .iter()
-                    .filter(|e| !matches!(e, Edit::SetFrameRate { .. }))
-                    .map(Edit::label);
-                match labels.next() {
-                    Some(first) if labels.all(|l| l == first) => first,
-                    None if !edits.is_empty() => "Change frame rate",
-                    _ => "Edits",
-                }
-            }
+            Edit::SetFrameRate { .. } => FRAME_RATE_LABEL,
+            // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
+            Edit::Batch { edits } => batch_label(edits, Edit::label),
         }
+    }
+
+    /// [`Edit::label`] of this edit made to `seq`: an opacity or a gain that stays while its
+    /// fades change is a change of the fades.
+    pub(crate) fn label_on(&self, seq: &Sequence) -> &'static str {
+        let same_value = match self {
+            Edit::SetOpacity { clip, opacity } => seq
+                .clip(*clip)
+                .is_some_and(|c| c.opacity().value.to_bits() == opacity.value.to_bits()),
+            Edit::SetGain { clip, gain } => seq
+                .clip(*clip)
+                .is_some_and(|c| c.gain().db.to_bits() == gain.db.to_bits()),
+            Edit::Batch { edits } => return batch_label(edits, |e| e.label_on(seq)),
+            _ => false,
+        };
+        if same_value {
+            "Change fade"
+        } else {
+            self.label()
+        }
+    }
+}
+
+const FRAME_RATE_LABEL: &str = "Change frame rate";
+
+/// The label all of `edits` share. The frame rate a first placement sets is part of that
+/// placement.
+fn batch_label(edits: &[Edit], label: impl Fn(&Edit) -> &'static str) -> &'static str {
+    let mut labels = edits
+        .iter()
+        .filter(|e| !matches!(e, Edit::SetFrameRate { .. }))
+        .map(label);
+    match labels.next() {
+        Some(first) if labels.all(|l| l == first) => first,
+        None if !edits.is_empty() => FRAME_RATE_LABEL,
+        _ => "Edits",
     }
 }
 

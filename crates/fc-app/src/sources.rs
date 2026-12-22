@@ -187,6 +187,7 @@ impl Workspace {
             self.show_message(in_use_text(&used), true, cx);
             return;
         }
+        self.commit_title_draft(cx);
         match self.project.remove_media("Remove from project", &chosen) {
             Ok(false) => {}
             Ok(true) => {

@@ -1,10 +1,10 @@
-//! Small per-user settings: panel sizes, which panels are open, whether crash dumps are
-//! written and the projects opened lately.
+//! Small per-user settings: panel sizes, which panels are open, whether waveforms are shown and
+//! crash dumps written, and the projects opened lately.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
 //! builds can share the file. Written only when the user changes the layout (end of a divider
-//! drag, a panel toggle) or opens or saves a project, never on a timer.
+//! drag, a panel toggle), a setting, or opens or saves a project, never on a timer.
 
 use std::fs;
 use std::io::Write;
@@ -64,7 +64,7 @@ impl Layout {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub layout: Layout,
@@ -73,6 +73,19 @@ pub struct Settings {
     pub crash_dumps: bool,
     /// Projects opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
+    /// The timeline shows the waveforms of its audio clips.
+    pub waveforms: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            layout: Layout::default(),
+            crash_dumps: false,
+            recent: Vec::new(),
+            waveforms: true,
+        }
+    }
 }
 
 impl Settings {
@@ -126,6 +139,7 @@ mod tests {
         s.layout.media_width = 333.0;
         s.layout.inspector_open = false;
         s.recent = vec![PathBuf::from("/films/Trip.framecut")];
+        s.waveforms = false;
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         let _ = fs::remove_dir_all(&dir);
@@ -137,6 +151,7 @@ mod tests {
             serde_json::from_str(r#"{"layout":{"timeline_height":222},"future":1}"#).unwrap();
         assert_eq!(partial.layout.timeline_height, 222.0);
         assert_eq!(partial.layout.media_width, Layout::default().media_width);
+        assert!(partial.waveforms, "on unless the user turned them off");
 
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).unwrap();

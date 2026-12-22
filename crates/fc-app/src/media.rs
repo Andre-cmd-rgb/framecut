@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use fc_catalog::IdentityDifference;
-use fc_core::{MediaId, Time};
+use fc_core::{FrameRate, MediaId, Rounding, Time};
 
 /// Whether a source can be used, and if not, why.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -235,9 +235,23 @@ impl Marks {
     }
 }
 
+/// How many frames of `rate` a marked range fills: the nearest number, at least one. Files
+/// round their timestamps, so four pictures can measure a little less than four frames. Not
+/// past `end_of_clip`.
+pub fn whole_frames((start, end): (Time, Time), end_of_clip: Option<Time>, rate: FrameRate) -> i64 {
+    let count = |rounding| rate.frame_at(end - start, rounding).max(1);
+    let nearest = count(Rounding::Nearest);
+    if end_of_clip.is_some_and(|e| start + rate.time_of_frame(nearest) > e) {
+        count(Rounding::Down)
+    } else {
+        nearest
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fc_core::{Rational, TimeBase};
 
     fn item(day: &str, name: &str) -> MediaItem {
         MediaItem {
@@ -351,5 +365,35 @@ mod tests {
             mark_out: Some(s(2)),
         };
         assert_eq!(backwards.range(Some(s(10))), None);
+    }
+
+    #[test]
+    fn every_picture_marked_becomes_a_frame() {
+        // Pictures of a file whose clock can't say exactly when they start.
+        for (rate, clock) in [
+            (FrameRate::new(24_000, 1001), 90_000),
+            (FrameRate::new(24_000, 1001), 600),
+            (FrameRate::FPS_24, 1000),
+            (FrameRate::new(60_000, 1001), 1000),
+        ] {
+            let base = TimeBase::new(1, clock);
+            let shown = |i| {
+                let ticks = rate.time_of_frame(i).to_ticks(base, Rounding::Nearest);
+                Time::from_ticks(ticks, base)
+            };
+            for first in 0..50 {
+                for n in 1..20 {
+                    let range = (shown(first), shown(first + n));
+                    assert_eq!(whole_frames(range, None, rate), n, "{n} from {first}");
+                }
+            }
+        }
+        // A last part of a frame is left out where the clip ends.
+        let rate = FrameRate::FPS_24;
+        let end = rate.time_of_frame(10) + rate.frame_duration().scale(Rational::new(3, 4));
+        assert_eq!(whole_frames((Time::ZERO, end), Some(end), rate), 10);
+        assert_eq!(whole_frames((Time::ZERO, end), None, rate), 11);
+        let sliver = Time::from_ticks(1, TimeBase::new(1, 1000));
+        assert_eq!(whole_frames((Time::ZERO, sliver), Some(sliver), rate), 1);
     }
 }

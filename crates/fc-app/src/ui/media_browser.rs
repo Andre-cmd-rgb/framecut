@@ -20,7 +20,7 @@ use crate::media::{
     Marks, MediaItem, SOUND_DAY, SourceState, UNKNOWN_DAY, day_label, group_by_day,
 };
 use crate::theme::{Theme, mono_font};
-use crate::timecode::{out_timecode, short_duration, timecode};
+use crate::timecode::{picture_out_timecode, picture_timecode, short_duration};
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, accent_text_button, action_tooltip, button, fit_name,
@@ -174,10 +174,12 @@ fn cell_badge(item: &MediaItem) -> Option<(String, bool)> {
 /// The marked range of a clip as timecode: `00:00:01:00 – end`.
 fn marked_text(marks: Marks, rate: fc_core::FrameRate) -> Option<String> {
     marks.mark_in.or(marks.mark_out)?;
-    let a = marks.mark_in.map_or("start".into(), |t| timecode(t, rate));
+    let a = marks
+        .mark_in
+        .map_or("start".into(), |t| picture_timecode(t, rate));
     let b = marks
         .mark_out
-        .map_or("end".into(), |t| out_timecode(t, rate));
+        .map_or("end".into(), |t| picture_out_timecode(t, rate));
     Some(format!("{a} \u{2013} {b}"))
 }
 

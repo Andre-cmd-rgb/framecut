@@ -20,6 +20,7 @@ use crate::library::{self, Arrival, Footage, LibraryEvent, ON_DEMAND, Reconciled
 use crate::media::{MediaItem, SourceState};
 use crate::profiles::ProfileDialog;
 use crate::relink::RelinkReview;
+use crate::transport::Transport as _;
 use crate::workspace::{ViewerMode, Workspace};
 
 /// A dialog about the project's media.
@@ -353,9 +354,11 @@ impl Workspace {
                         Arrival::New(id) => {
                             added = true;
                             batch.edited = true;
+                            self.waves.file_read(id);
                             batch.changed.insert(id);
                         }
                         Arrival::Known(id) => {
+                            self.waves.file_read(id);
                             batch.changed.insert(id);
                         }
                         Arrival::Changed(id, differences) => {
@@ -491,7 +494,7 @@ impl Workspace {
             self.selected_media = first;
         }
         if moved || self.selected_media.is_some_and(|id| changed.contains(&id)) {
-            self.reload_source_program();
+            self.reload_source_program(cx);
         }
         cx.notify();
     }
@@ -512,7 +515,7 @@ impl Workspace {
     }
 
     /// Takes sources that left the project out of the browser.
-    fn leave_browser(&mut self, gone: &[MediaId]) {
+    fn leave_browser(&mut self, gone: &[MediaId], cx: &mut Context<Self>) {
         self.media.retain(|m| !gone.contains(&m.id));
         self.bin.also.retain(|id| !gone.contains(id));
         if self.selected_media.is_some_and(|id| gone.contains(&id)) {
@@ -525,7 +528,7 @@ impl Workspace {
                 self.bin.chosen = false;
                 self.selected_media = self.media.first().map(|m| m.id);
             }
-            self.reload_source_program();
+            self.reload_source_program(cx);
             self.source_transport.seek(Time::ZERO);
         }
     }
@@ -641,7 +644,7 @@ impl Workspace {
             self.drop_pictures(*id);
         }
         if !done.gone.is_empty() {
-            self.leave_browser(&done.gone);
+            self.leave_browser(&done.gone, cx);
         }
         if done.reread.is_empty() {
             let mut touched = done.changed;

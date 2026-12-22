@@ -68,13 +68,12 @@ impl Workspace {
             .sum();
         let text = format!(
             "cores: {} physical, {} logical\npower profile: {}\nvideo surface: {}\n\
-             project: {} media files, {} sequences, {clips} clips\n",
+             sound output: {}\nproject: {} media files, {} sequences, {clips} clips\n",
             machine.physical_cores,
             machine.logical_cpus,
             self.power_label(),
-            self.surface
-                .adapter_name()
-                .unwrap_or_else(|| "none".to_string()),
+            self.video_label(),
+            self.devices.sound_label(),
             self.project.media().len(),
             self.project.sequences().len(),
         );

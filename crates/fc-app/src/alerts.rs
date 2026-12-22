@@ -1,6 +1,7 @@
 //! Problems that stay on screen until they are solved or the user hides them: autosave
-//! failing (the user's changes are then only in memory), missing source files and LUTs and, at
-//! startup, an earlier session that ended in a crash. Unlike the status bar's notice, which a later message or an edit
+//! failing (the user's changes are then only in memory), missing source files and LUTs, no video
+//! or no sound (`devices.rs`) and, at startup, an earlier session that ended in a crash. Unlike
+//! the status bar's notice, which a later message or an edit
 //! replaces, an alert stays. Each shows as one line under the top bar (`ui/alert_bar.rs`).
 
 /// What an alert is about. At most one alert of each kind shows.
@@ -17,6 +18,10 @@ pub enum AlertKind {
     MissingMedia,
     /// A grade's LUT file is missing or can't be used. Cleared when it was chosen again.
     MissingLut,
+    /// The viewer can't show video. Cleared when it does (`devices.rs`).
+    NoVideo,
+    /// No sound output works. Cleared when one does (`devices.rs`).
+    NoSound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

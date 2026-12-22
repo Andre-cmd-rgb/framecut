@@ -23,6 +23,7 @@ pub mod grade;
 mod health;
 pub mod plan;
 pub mod resolve;
+mod sound;
 #[cfg(test)]
 mod test_support;
 pub mod trace;
@@ -31,4 +32,5 @@ pub use clock::{Clock, MonotonicClock};
 pub use engine::{Engine, EngineConfig, PlaybackState, SinkPresent, VideoSink};
 pub use health::{PlaybackHealth, PreviewQuality};
 pub use resolve::{ProbeResolver, ResolvedAudio, ResolvedSource, SourceResolver};
+pub use sound::SoundOutput;
 pub use trace::{TraceEvent, TraceSummary};
