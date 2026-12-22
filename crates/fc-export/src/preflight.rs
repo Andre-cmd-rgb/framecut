@@ -41,6 +41,12 @@ fn sound_slack() -> Time {
 /// Threads reading files' headers at once.
 const PROBES: usize = 4;
 
+/// The most pictures of originals one frame may be drawn from. Each needs a decoder of its own
+/// with some twenty decoded pictures, about half a gigabyte for a 10-bit 4K original, all of
+/// them open at once: without a limit a tall stack of see-through layers takes a machine's
+/// memory far into the film. Layers under an opaque one don't count.
+pub(crate) const MAX_STACKED: usize = 8;
+
 /// What a [`Problem`] is about, so a UI can offer the fitting fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -75,6 +81,8 @@ pub enum ProblemKind {
     Transition,
     /// A clip's sound is missing.
     Sound,
+    /// More originals show through each other at once than can be decoded.
+    Stacked,
 }
 
 /// One thing that keeps a job from being exported. Displayed as one line for people.
@@ -171,13 +179,15 @@ impl Found {
     }
 
     /// Adds a problem of `clip`. The same one in another clip joins it: a missing file once
-    /// for all its clips, a missing LUT once for every clip that uses it.
+    /// for all its clips, a missing LUT once for every clip that uses it, a stack once for all
+    /// its layers.
     fn clip(&mut self, kind: ProblemKind, clip: &Subject, at: Time, message: impl Into<String>) {
         let message = message.into();
         let known = self.problems.iter().position(|p| {
             p.kind == kind
                 && p.message == message
-                && (p.media == clip.media || kind == ProblemKind::Lut)
+                && (p.media == clip.media
+                    || matches!(kind, ProblemKind::Lut | ProblemKind::Stacked))
         });
         let Some(i) = known else {
             self.links.push(clip.link.into_iter().collect());
@@ -464,7 +474,7 @@ impl Timeline<'_> {
         let mut eval = Evaluator::new(&program);
         let mut slot = program.slot();
         let mut layers = Vec::new();
-        let (mut requests, mut busy) = (0usize, 0usize);
+        let (mut requests, mut busy, mut stacked) = (0usize, 0usize, false);
         for i in range.clone() {
             self.go_on(i)?;
             let t = rate.time_of_frame(i);
@@ -497,6 +507,17 @@ impl Timeline<'_> {
             ready.peak_runs = ready.peak_runs.max(runs.len() as u16);
             requests += runs.len();
             busy += usize::from(!runs.is_empty());
+            // Once for each stretch of such frames, at its first.
+            let before = std::mem::replace(&mut stacked, runs.len() > MAX_STACKED);
+            if stacked && !before {
+                let message = format!(
+                    "more than {MAX_STACKED} videos show through each other at once; export some \
+                     of them as one video first and use that instead"
+                );
+                for r in &slot.requests {
+                    self.clip(ProblemKind::Stacked, r.clip, t, message.clone());
+                }
+            }
         }
         ready.usual_runs = ((requests + busy / 2) / busy.max(1)).clamp(1, 64) as u16;
 

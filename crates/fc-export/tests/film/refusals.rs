@@ -1,6 +1,7 @@
 //! What the check before an export refuses: everything at once, by clip and time, and before
 //! any file, writer or decoder exists.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,7 @@ use fc_media::{
 };
 use fc_playback::ProbeResolver;
 use fc_playback::grade::{GRADE_KIND, GradeParams};
-use fc_playback::plan::{FramePlan, Input};
+use fc_playback::plan::{FramePlan, Input, PictureState};
 use fc_timeline::{
     Edit, Generator, NewClip, Opacity, Operation, Placement, Project, Sequence, TrackFlags,
     TrackKind, TransitionKind, TransitionSpec,
@@ -536,6 +537,109 @@ impl FrameRenderer for SpoilsLuts {
     fn describe(&self) -> String {
         "spoiling".into()
     }
+}
+
+/// Draws on the CPU, and holds each frame's originals until it is read, as a GPU does.
+struct Holding {
+    cpu: CpuFrameRenderer,
+    held: VecDeque<Vec<PictureState>>,
+    /// The most originals a frame was drawn from.
+    most: usize,
+}
+
+impl FrameRenderer for Holding {
+    fn device(&self) -> Option<Arc<dyn GpuDevice>> {
+        None
+    }
+    fn begin_plan(&mut self, plan: &FramePlan<'_>) -> Result<(), String> {
+        let pictures = plan.slot.pictures.clone();
+        self.most = self.most.max(pictures.len());
+        self.held.push_back(pictures);
+        self.cpu.begin_plan(plan)
+    }
+    fn finish(&mut self, out: &mut Vec<u16>) -> Result<(), String> {
+        self.held.pop_front();
+        self.cpu.finish(out)
+    }
+    fn depth(&self) -> usize {
+        2
+    }
+    fn describe(&self) -> String {
+        "holding".into()
+    }
+}
+
+#[test]
+fn a_stack_of_eight_exports_across_a_cut_and_nine_are_refused() {
+    let dir = scratch("stack");
+    // Two sizes, so no decoder of the first shot can go on with the second.
+    let wide = small("wide.mov", 24).write(&dir);
+    let narrow = Source {
+        size: (48, 36),
+        ..small("narrow.mov", 24)
+    }
+    .write(&dir);
+    let mut e = Edits::new();
+    let (wide, narrow) = (e.media(&wide), e.media(&narrow));
+    let tracks: Vec<_> = (0..9).map(|_| e.track(TrackKind::Video)).collect();
+    for (i, &track) in tracks.iter().enumerate() {
+        let from = i as i64;
+        e.place(&[track], wide, from, 0, 4);
+        e.place(&[track], narrow, from, 4, 4);
+        for at in [0, 4] {
+            let clip = e.clip(track, at);
+            let opacity = Opacity::new(0.5);
+            e.edit(Edit::SetOpacity { clip, opacity });
+        }
+    }
+    let top = tracks[8];
+    let hide = |muted| Edit::SetTrackFlags {
+        track: top,
+        flags: TrackFlags {
+            muted,
+            ..Default::default()
+        },
+    };
+    let out = dir.join("film.mov");
+    let resolver = Arc::new(e.resolver);
+    let (project, seq) = (&mut e.project, e.seq);
+    let mut run = |renderer: &mut Holding| {
+        let sequence = Arc::new(project.sequence(seq).unwrap().clone());
+        let result = fc_export::export(
+            &job(&sequence, &out),
+            &context(resolver.clone()),
+            renderer,
+            None,
+            &CancelToken::new(),
+        );
+        project.apply(seq, hide(true)).unwrap();
+        result
+    };
+    let mut renderer = Holding {
+        cpu: CpuFrameRenderer::new(1),
+        held: VecDeque::new(),
+        most: 0,
+    };
+    let problems = match run(&mut renderer).unwrap_err() {
+        ExportError::Problems(problems) => problems,
+        e => panic!("{e}"),
+    };
+    let [p] = &problems[..] else {
+        panic!("{problems:?}");
+    };
+    assert_eq!(
+        (p.kind, p.at, p.clips.len()),
+        (ProblemKind::Stacked, Some(f(0)), 9)
+    );
+    assert!(p.message.contains("more than 8 videos"), "{p}");
+    assert_eq!(renderer.most, 0);
+
+    // The ninth hidden: every layer needs a new decoder at the cut, while the renderer still
+    // draws from the old ones.
+    assert_eq!(run(&mut renderer).unwrap().frames, 8);
+    assert_eq!(renderer.most, 8);
+    assert!(renderer.held.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

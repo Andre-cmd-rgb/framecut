@@ -747,7 +747,13 @@ impl<'a> Decoders<'a> {
             min_queue_frames: 1,
             submissions_in_flight: renderer.depth().max(1) as u16,
         };
-        limits.max_extra_surfaces = limits.held_per_run(1).saturating_mul(sessions);
+        // At a cut that needs new decoders for every layer, the old ones close while the
+        // renderer still draws their pictures.
+        let drawn = ready.peak_runs.saturating_mul(limits.submissions_in_flight);
+        limits.max_extra_surfaces = limits
+            .held_per_run(1)
+            .saturating_mul(sessions)
+            .saturating_add(drawn);
         let threads = (run.threads.decode / ready.usual_runs).max(1);
         let mut pool = CursorPool::new(limits, 1, decode_preferences(renderer, threads));
         pool.begin(ready.program.id(), 0);
