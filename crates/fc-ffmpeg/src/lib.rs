@@ -14,12 +14,17 @@
 
 mod audio;
 mod convert;
+mod damage;
+#[cfg(test)]
+mod damage_tests;
 mod encode;
 mod frames;
 mod gain;
 mod hw;
 mod log;
 mod probe;
+#[cfg(test)]
+mod testutil;
 mod times;
 mod video;
 mod writer;
@@ -29,8 +34,8 @@ use std::path::Path;
 use std::sync::Once;
 
 use fc_media::{
-    AudioFormat, AudioSession, DecodePreferences, MediaError, MediaProvider, SourceDescription,
-    StreamTimes, VideoSession,
+    AudioFormat, AudioSession, DamagePolicy, DecodePreferences, MediaError, MediaProvider,
+    SourceDescription, StreamTimes, VideoSession,
 };
 use ffmpeg_next::ffi;
 
@@ -63,15 +68,16 @@ pub fn init() {
     });
 }
 
-/// What an audio session does with a packet its decoder refuses (damaged data).
+/// What audio sessions opened without a [`DamagePolicy`] of their own
+/// ([`MediaProvider::open_audio`]) do with damaged data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DamagedAudio {
     /// Skip the packet and go on: a moment of silence is better than losing the rest of the
     /// sound. For playback and previews.
     #[default]
     Skip,
-    /// Report the decoder's error from the next block instead. For export, where a dropout
-    /// must not pass unnoticed.
+    /// Report it, as [`DamagePolicy::Report`] describes. For export, where a dropout must not
+    /// pass unnoticed.
     Fail,
 }
 
@@ -112,7 +118,9 @@ impl FfmpegProvider {
         FfmpegProvider::default()
     }
 
-    /// Audio sessions opened by this provider handle damaged packets per `policy`.
+    /// Audio sessions this provider opens handle damage per `policy`, also those opened with
+    /// [`DamagePolicy::Tolerate`]. For callers that can't pass a policy on; prefer
+    /// [`MediaProvider::open_audio_with`].
     pub fn with_damaged_audio(mut self, policy: DamagedAudio) -> FfmpegProvider {
         self.damaged_audio = policy;
         self
@@ -171,12 +179,23 @@ impl MediaProvider for FfmpegProvider {
         stream: u32,
         format: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
+        self.open_audio_with(path, stream, format, DamagePolicy::Tolerate)
+    }
+
+    fn open_audio_with(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+        damage: DamagePolicy,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
         init();
+        let damage = match self.damaged_audio {
+            DamagedAudio::Skip => damage,
+            DamagedAudio::Fail => DamagePolicy::Report,
+        };
         Ok(Box::new(audio::FfmpegAudioSession::open(
-            path,
-            stream,
-            format,
-            self.damaged_audio,
+            path, stream, format, damage,
         )?))
     }
 

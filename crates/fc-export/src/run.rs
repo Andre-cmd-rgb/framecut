@@ -312,6 +312,7 @@ fn decode_preferences(renderer: &dyn FrameRenderer, threads: u16) -> DecodePrefe
         keep_on_gpu: device.is_some(),
         device,
         frames_held: renderer.depth().max(1) as u16 + 1,
+        ..Default::default()
     }
 }
 

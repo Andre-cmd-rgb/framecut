@@ -5,16 +5,16 @@ use std::ptr;
 use std::sync::Arc;
 
 use fc_core::{Rational, Rounding, Time, TimeBase};
-use fc_media::{AudioBlock, AudioFormat, AudioSession, MediaError};
+use fc_media::{AudioBlock, AudioFormat, AudioSession, DamageKind, DamagePolicy, MediaError};
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
+use crate::damage::{self, Reading};
 use crate::frames::OwnedFrame;
 use crate::{
-    AVERROR_EAGAIN, DamagedAudio, av_err, discard_other_streams, ff_err, open_input_for_decoding,
-    read_packet,
+    AVERROR_EAGAIN, av_err, discard_other_streams, ff_err, open_input_for_decoding, read_packet,
 };
 
 /// Output frames asked of the resampler per call when emptying it at the end of a stream.
@@ -24,6 +24,10 @@ const FLUSH_FRAMES: usize = 4096;
 /// frame from its overlap with the one before, so the first frame after a jump is wrong.
 /// Two frames of 1024 samples cover AAC; codecs with a declared pre-roll (Opus) use theirs.
 const MIN_PREROLL_SAMPLES: i64 = 2048;
+
+/// Damaged packets skipped in a row before decoding gives up: a few minutes of sound at the
+/// usual packet sizes. Past that the file is not worth reading to its end.
+const MAX_SKIPPED: u32 = 8192;
 
 /// A resampler for one input layout, format and rate.
 struct Resampler {
@@ -73,7 +77,16 @@ pub struct FfmpegAudioSession {
     /// Where the next block starts if its frame carries no timestamp: the end of the last
     /// block (or the stream start, or where a seek went).
     next_start: Time,
-    damaged: DamagedAudio,
+    /// With [`DamagePolicy::Report`]: how far the stream was read.
+    strict: Option<Reading>,
+    /// The demuxer finds packets by scanning (see [`damage::scans_for_packets`]). What can't
+    /// be decoded may then not be sound at all, so it is kept as `unsure` until sound follows
+    /// it, which is `held` while the damage is told.
+    scanned: bool,
+    unsure: Option<MediaError>,
+    held: Option<OwnedFrame>,
+    /// Sound was decoded since opening or seeking.
+    heard: bool,
 }
 
 /// Start of a block whose first decoded sample has timestamp `ts` (`NOPTS` when the frame
@@ -110,7 +123,7 @@ impl FfmpegAudioSession {
         path: &Path,
         stream: u32,
         format: AudioFormat,
-        damaged: DamagedAudio,
+        damage: DamagePolicy,
     ) -> Result<FfmpegAudioSession, MediaError> {
         if format.channels == 0 || format.sample_rate == 0 {
             return Err(MediaError::Unsupported(format!(
@@ -165,50 +178,87 @@ impl FfmpegAudioSession {
             seek_target: None,
             preroll,
             next_start: start,
-            damaged,
+            strict: (damage == DamagePolicy::Report).then(Reading::default),
+            scanned: false,
+            unsure: None,
+            held: None,
+            heard: false,
         })
     }
 
+    /// The next decoded frame, reading packets as needed. `None` at the end of the stream.
+    ///
+    /// Damaged packets are skipped; with [`DamagePolicy::Report`] they are reported instead.
+    /// Audio decoders finish a packet before they take the next, so an error comes right
+    /// after the sound before it and belongs to the packet just sent.
     fn receive(&mut self) -> Result<Option<OwnedFrame>, MediaError> {
+        if let Some(frame) = self.held.take() {
+            return Ok(Some(frame));
+        }
         let frame = OwnedFrame::alloc();
+        let mut skipped = 0;
         loop {
             // SAFETY: valid decoder and frame.
             let r = unsafe { ffi::avcodec_receive_frame(self.decoder.as_mut_ptr(), frame.0) };
             if r == 0 {
+                let f = frame.get();
+                let flagged =
+                    f.flags & ffi::AV_FRAME_FLAG_CORRUPT != 0 || f.decode_error_flags != 0;
+                if flagged && self.strict.is_some() {
+                    return Err(self.damaged(DamageKind::Corrupt, "marked by the decoder".into()));
+                }
+                // Whatever came before the first sound wasn't sound.
+                let between = self.unsure.take().filter(|_| self.heard);
+                self.heard = true;
+                if let Some(e) = between {
+                    self.held = Some(frame);
+                    return Err(e);
+                }
                 return Ok(Some(frame));
             }
             if r == ffi::AVERROR_EOF || (r == AVERROR_EAGAIN && self.draining) {
-                return Ok(None);
+                let cut = self
+                    .strict
+                    .as_mut()
+                    .and_then(|s| s.cut_short(&self.input, self.stream));
+                if let Some(found) = cut {
+                    return Err(found.error(self.stream, self.tb));
+                }
+                // What follows the last sound isn't damage; a stream without any sound is.
+                return match self.unsure.take() {
+                    Some(e) if !self.heard && self.seek_target.is_none() => Err(e),
+                    _ => Ok(None),
+                };
             }
             if r != AVERROR_EAGAIN {
-                return Err(ff_err("decode audio", av_err(r)));
+                self.skip_damage(r, &mut skipped)?;
+                continue;
             }
             loop {
                 match read_packet(&mut self.packet, &mut self.input) {
                     Ok(()) if self.packet.stream() != self.stream => continue,
                     Ok(()) => {
-                        // SAFETY: valid decoder and packet.
-                        let r = unsafe {
-                            ffi::avcodec_send_packet(
-                                self.decoder.as_mut_ptr(),
-                                self.packet.as_ptr(),
-                            )
-                        };
-                        // A packet the decoder refuses (damaged) is skipped when playing: a
-                        // moment of silence is better than losing the rest of the sound.
-                        if r < 0 && self.damaged == DamagedAudio::Fail {
-                            let at = self
-                                .packet
-                                .pts()
-                                .and_then(|pts| convert::ts(pts, self.tb))
-                                .map_or_else(
-                                    || "a packet".to_string(),
-                                    |t| format!("the packet at {:.3} s", t.as_secs_f64()),
-                                );
-                            return Err(ff_err(
-                                &format!("decode audio: {at} was refused"),
-                                av_err(r),
+                        // SAFETY: the packet just read.
+                        let packet = unsafe { &*self.packet.as_ptr() };
+                        if let Some(s) = &mut self.strict {
+                            s.note(packet);
+                            self.scanned |= damage::scans_for_packets(&self.input, self.stream);
+                        }
+                        if damage::is_empty(packet) {
+                            continue;
+                        }
+                        if packet.flags & ffi::AV_PKT_FLAG_CORRUPT != 0 && self.strict.is_some() {
+                            return Err(self.damaged(
+                                DamageKind::Undecodable,
+                                "the file ends inside the packet".into(),
                             ));
+                        }
+                        // SAFETY: valid decoder and packet.
+                        let r =
+                            unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), packet) };
+                        if r < 0 && r != AVERROR_EAGAIN {
+                            self.skip_damage(r, &mut skipped)?;
+                            continue;
                         }
                         break;
                     }
@@ -218,9 +268,55 @@ impl FfmpegAudioSession {
                         self.draining = true;
                         break;
                     }
-                    Err(e) => return Err(ff_err("read audio packet", e)),
+                    Err(e) => {
+                        if e == ffmpeg_next::Error::InvalidData
+                            && let Some(s) = &mut self.strict
+                        {
+                            // The container itself is damaged from here on.
+                            self.draining = true;
+                            let found = s.unreadable(e.to_string());
+                            return Err(found.error(self.stream, self.tb));
+                        }
+                        return Err(ff_err("read audio packet", e));
+                    }
                 }
             }
+        }
+    }
+
+    /// The decoder returned `code` for the packet just sent. Damage is skipped (a moment of
+    /// silence is better than losing the rest of the sound) or, where it is to be reported,
+    /// returned; everything else is an error.
+    fn skip_damage(&mut self, code: i32, skipped: &mut u32) -> Result<(), MediaError> {
+        if !damage::is_damage(code) {
+            return Err(ff_err("decode audio", av_err(code)));
+        }
+        *skipped += 1;
+        if self.strict.is_some() {
+            let error = self.damaged(DamageKind::Undecodable, av_err(code));
+            if !self.scanned || *skipped > MAX_SKIPPED {
+                return Err(error);
+            }
+            self.unsure.get_or_insert(error);
+        }
+        if *skipped > MAX_SKIPPED {
+            return Err(ff_err("decode audio", av_err(code)));
+        }
+        Ok(())
+    }
+
+    /// Damage in the packet just read.
+    fn damaged(&self, kind: DamageKind, detail: String) -> MediaError {
+        let at = [self.packet.pts(), self.packet.dts()]
+            .into_iter()
+            .flatten()
+            .find_map(|t| convert::ts(t, self.tb));
+        MediaError::Damaged {
+            stream: self.stream as u32,
+            // Without a timestamp: after the sound before it.
+            at: at.unwrap_or(self.next_start),
+            kind,
+            detail,
         }
     }
 
@@ -394,6 +490,10 @@ impl AudioSession for FfmpegAudioSession {
         self.swr = None;
         self.draining = false;
         self.seek_target = Some(time);
+        (self.unsure, self.held, self.heard) = (None, None, false);
+        if let Some(s) = &mut self.strict {
+            s.restart(Some(from.to_ticks(self.tb, Rounding::Down)));
+        }
         // Every packet of an audio stream is a seek point, so decoding resumes at about
         // `from`; the best guess for a first frame without a timestamp.
         self.next_start = from;
@@ -530,8 +630,9 @@ mod tests {
         }
         let path = temp_wav("resample-tail");
         write_wav(&path, 44_100, 2, &samples, 0);
-        let mut s = FfmpegAudioSession::open(&path, 0, AudioFormat::STEREO_48K, DamagedAudio::Fail)
-            .unwrap();
+        let mut s =
+            FfmpegAudioSession::open(&path, 0, AudioFormat::STEREO_48K, DamagePolicy::Report)
+                .unwrap();
         let (out, end) = read_all(&mut s);
         let _ = std::fs::remove_file(&path);
         end.unwrap();
@@ -572,15 +673,24 @@ mod tests {
         write_wav(&path, 48_000, 2, &samples, 1);
         let open =
             |policy| FfmpegAudioSession::open(&path, 0, AudioFormat::STEREO_48K, policy).unwrap();
-        let (skipped, end) = read_all(&mut open(DamagedAudio::Skip));
-        let (failed, err) = read_all(&mut open(DamagedAudio::Fail));
+        let (skipped, end) = read_all(&mut open(DamagePolicy::Tolerate));
+        let (failed, err) = read_all(&mut open(DamagePolicy::Report));
         let _ = std::fs::remove_file(&path);
         // Playback skips it and keeps everything else.
         end.unwrap();
         assert_eq!(skipped, samples);
         // Export hears about it, after every good sample.
-        let err = err.unwrap_err().to_string();
-        assert!(err.contains("refused"), "{err}");
+        let err = err.unwrap_err();
+        let MediaError::Damaged {
+            stream: 0,
+            at,
+            kind: DamageKind::Undecodable,
+            ..
+        } = err
+        else {
+            panic!("{err}")
+        };
+        assert_eq!(at, Time::from_seconds(Rational::new(8192, 48_000)));
         assert_eq!(failed, samples);
     }
 }
