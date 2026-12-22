@@ -338,7 +338,7 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
 
     use super::*;
-    use crate::testing::{cpu_frame, look, skipped, warp};
+    use crate::testing::{cpu_frame, look, skipped, wait_until, warp};
 
     #[test]
     fn a_lost_device_is_replaced_by_the_show_that_finds_it() {
@@ -384,7 +384,13 @@ mod tests {
             Ok(loss) => eprintln!("noticed while idle: {loss}"),
             Err(_) => skipped("the notice while idle: D3D11On12 didn't give one"),
         }
-        let e = sink.show(cpu_frame(32), look()).unwrap_err();
+        // Direct3D 11 may learn of it only from work it submits, some draws later.
+        let mut failed = None;
+        wait_until("a show that finds the device removed", || {
+            failed = sink.show(cpu_frame(32), look()).err();
+            failed.is_some()
+        });
+        let e = failed.unwrap();
         let loss = dev.lost().expect("the reason of the removal");
         assert_eq!(e, loss.to_string());
         assert_ne!(sink.target(OutputEncoding::Rec709).device, dev.id());
