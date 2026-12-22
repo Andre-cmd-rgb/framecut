@@ -459,3 +459,27 @@ fn rounding_matches_the_core_rounding() {
         }
     }
 }
+
+#[test]
+fn the_frames_of_a_range_are_those_the_mix_fills() {
+    // Bounds off the grid, before the block, past it, and an empty range.
+    let start = secs(1001, 30_000);
+    for range in [
+        secs(1, 30)..secs(1, 29),
+        secs(-1, 1)..secs(1, 29),
+        secs(1, 29)..secs(9, 1),
+        secs(5, 1)..secs(9, 1),
+        secs(1, 29)..secs(1, 29),
+    ] {
+        let frames = frames_in(start, 48_000, 200, &range);
+        let ones = pair(200, 1.0, 1.0);
+        let mut out = vec![0.0; 400];
+        let mut mix = Mix::new(&mut out, STEREO, start).unwrap();
+        mix.add_at(0, &ones, Some(&range), Envelope::constant(0.5))
+            .unwrap();
+        mix.finish();
+        for (n, s) in channel(&out, 0).iter().enumerate() {
+            assert_eq!(*s != 0.0, frames.contains(&n), "frame {n} of {range:?}");
+        }
+    }
+}
