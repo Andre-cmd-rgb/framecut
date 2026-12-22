@@ -1726,6 +1726,7 @@ impl Workspace {
         self.open_task = None;
         self.timeline_marks = Marks::default();
         self.selected_media = self.media.first().map(|m| m.id);
+        self.bin.rate_chosen = crate::append::rate_kept(self.sequence());
         self.viewer_mode = ViewerMode::Timeline;
         self.tl.fitted = false;
         self.tl.scale = TimeScale::new(self.rate());

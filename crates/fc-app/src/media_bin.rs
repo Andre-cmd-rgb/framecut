@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_catalog::{ImportEvent, SkipReason, ThumbnailEvent};
-use fc_core::{MediaId, Time};
+use fc_core::{FrameRate, MediaId, Time};
 use gpui::{Context, FocusHandle, Modifiers, RenderImage, ScrollHandle, Task, Window};
 
 use crate::alerts::AlertKind;
@@ -46,8 +46,9 @@ pub struct MediaBin {
     pub scroll: ScrollHandle,
     /// Projects opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
-    /// The user chose the sequence's frame rate, so the first clip doesn't.
-    pub(crate) rate_chosen: bool,
+    /// The frame rate the user chose for the empty timeline, which the first clip then doesn't
+    /// change. Counts while the timeline still has it: undoing the choice takes it back.
+    pub(crate) rate_chosen: Option<FrameRate>,
     /// The first LUT file of the project's grades that can't be used, and the look for it.
     pub(crate) missing_lut: Option<PathBuf>,
     pub(crate) lut_task: Option<Task<()>>,
@@ -65,7 +66,7 @@ impl MediaBin {
             found: HashMap::new(),
             scroll: ScrollHandle::new(),
             recent,
-            rate_chosen: false,
+            rate_chosen: None,
             missing_lut: None,
             lut_task: None,
         }
@@ -80,7 +81,7 @@ impl MediaBin {
         self.dialog_task = None;
         self.found.clear();
         self.scroll.set_offset(Default::default());
-        self.rate_chosen = false;
+        self.rate_chosen = None;
         self.missing_lut = None;
         self.lut_task = None;
     }

@@ -7,7 +7,8 @@
 //! the reason.
 //!
 //! The first clip with a picture on an empty timeline also sets its frame rate, in the same
-//! undo step, unless the user chose one before ([`Workspace::choose_rate`]).
+//! undo step, unless the user chose one before ([`Workspace::choose_rate`]). Music placed first
+//! takes it from the first clip in the browser, since the rate is fixed from then on.
 
 use fc_core::{FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
@@ -66,6 +67,20 @@ pub fn sequence_rate_for(rate: FrameRate) -> FrameRate {
 
 pub fn is_empty(seq: &Sequence) -> bool {
     seq.tracks().all(|t| t.clips().is_empty())
+}
+
+/// The rate an empty timeline keeps when its project is opened: one that isn't the default was
+/// chosen.
+pub fn rate_kept(seq: &Sequence) -> Option<FrameRate> {
+    let rate = seq.frame_rate();
+    (is_empty(seq) && rate != FrameRate::FPS_24).then_some(rate)
+}
+
+/// The clip whose rate an empty timeline takes when `placed` go on it: the first with a picture,
+/// else the first of all in the browser.
+fn sets_rate<'a>(placed: &'a [MediaItem], browser: &'a [MediaItem]) -> Option<&'a MediaItem> {
+    let shows = |m: &&MediaItem| m.has_video && m.state == SourceState::Ready;
+    placed.iter().chain(browser).find(shows)
 }
 
 /// Whether `track` holds only sound of its own (music, voice), not the sound of pictures.
@@ -195,15 +210,16 @@ impl Workspace {
         self.live_time(ViewerMode::Timeline)
     }
 
-    /// The rate the timeline takes from the clip placed first; `None` when it keeps its own.
-    fn rate_from_first(&self, items: &[MediaItem]) -> Option<FrameRate> {
-        if self.bin.rate_chosen || !is_empty(self.sequence()) {
+    /// The rate the timeline takes when `items` are the first on it, and the clip it is from;
+    /// `None` when it keeps its own.
+    fn rate_from_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
+        if self.bin.rate_chosen == Some(self.rate()) || !is_empty(self.sequence()) {
             return None;
         }
-        let first = items.iter().find(|m| m.has_video)?;
+        let first = sets_rate(items, &self.media)?;
         let video = self.library.catalog.get(first.id)?.video()?;
         let rate = sequence_rate_for(clip_rate(video)?);
-        (rate != self.rate()).then_some(rate)
+        (rate != self.rate()).then(|| (rate, first.name.clone()))
     }
 
     fn place_media(&mut self, place: Place, cx: &mut Context<Self>) {
@@ -222,7 +238,7 @@ impl Workspace {
             Place::Overwrite(_) => "place",
         };
         let new_rate = self.rate_from_first(&items);
-        let rate = new_rate.unwrap_or_else(|| self.rate());
+        let rate = new_rate.as_ref().map_or_else(|| self.rate(), |(r, _)| *r);
         // A playhead on the old rate's grid is on the new one's nearest frame.
         let on_grid = |t| crate::timescale::snap_to_frame(t, rate, Rounding::Down);
         let place = match place {
@@ -256,7 +272,7 @@ impl Workspace {
                 return;
             }
         };
-        if let Some(rate) = new_rate {
+        if new_rate.is_some() {
             edits.insert(0, Edit::SetFrameRate { rate });
         }
         for item in &items {
@@ -292,9 +308,13 @@ impl Workspace {
             Place::Overwrite(_) => "Placed",
         };
         let mut text = format!("{done} {what}");
-        if let Some(rate) = new_rate {
+        if let Some((rate, from)) = new_rate {
+            let like = match items.as_slice() {
+                [one] if one.has_video => "the clip".to_string(),
+                _ => from,
+            };
             text.push_str(&format!(
-                " \u{b7} the timeline is {} now, like the clip",
+                " \u{b7} the timeline is {} now, like {like}",
                 crate::timecode::rate_label(rate)
             ));
         }
@@ -318,7 +338,7 @@ impl Workspace {
         if rate != self.rate() && self.apply_edit(Edit::SetFrameRate { rate }, cx).is_none() {
             return;
         }
-        self.bin.rate_chosen = true;
+        self.bin.rate_chosen = Some(rate);
         self.show_message(
             format!("The timeline is {}", crate::timecode::rate_label(rate)),
             false,
@@ -395,6 +415,37 @@ mod tests {
     fn media(p: &mut Project, name: &str) -> NewClip {
         let id = p.add_media(name);
         NewClip::new(id, Time::ZERO, Time::from_secs_int(2))
+    }
+
+    /// Music first: the rate is fixed from then on, so it comes from the clips it is for.
+    #[test]
+    fn an_empty_timeline_takes_a_picture_s_rate() {
+        let item = |id, has_video, state| MediaItem {
+            has_video,
+            state,
+            ..MediaItem::new(MediaId(id), "a.mov")
+        };
+        let music = item(1, false, SourceState::Ready);
+        let gone = item(2, true, SourceState::Missing);
+        let (a, b) = (
+            item(3, true, SourceState::Ready),
+            item(4, true, SourceState::Ready),
+        );
+        let browser = [music.clone(), gone.clone(), a, b.clone()];
+        let from = |placed: &[MediaItem]| sets_rate(placed, &browser).map(|m| m.id.0);
+        assert_eq!(from(&[music.clone(), b]), Some(4));
+        assert_eq!(from(std::slice::from_ref(&music)), Some(3));
+        let alone = [music.clone(), gone];
+        assert!(sets_rate(&[music], &alone).is_none());
+    }
+
+    #[test]
+    fn a_chosen_rate_is_kept_when_the_project_is_opened_again() {
+        let mut p = crate::demo::empty();
+        assert_eq!(rate_kept(p.sequence(0).unwrap()), None);
+        let rate = FrameRate::FPS_25;
+        p.apply(0, Edit::SetFrameRate { rate }).unwrap();
+        assert_eq!(rate_kept(p.sequence(0).unwrap()), Some(rate));
     }
 
     #[test]
