@@ -190,7 +190,6 @@ impl Watch {
     }
 
     /// Tells `listener` when the device is lost, at once if it already is.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the viewer, next"))]
     pub(crate) fn on_loss(&self, listener: impl FnOnce(DeviceLoss) + Send + 'static) {
         self.0.lock().listeners.push(Box::new(listener));
         self.0.register_removal();
@@ -280,7 +279,6 @@ impl Shared {
         buffer.clear();
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the viewer, next"))]
     fn register_removal(&self) {
         if self.removal.get().is_some() {
             return;

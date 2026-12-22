@@ -3,21 +3,44 @@
 //! The app places it over its viewer area. Video presents here at the source cadence while
 //! the UI redraws only when something in it changes, so neither waits on the other. Nothing
 //! presents while paused unless the picture or grade changes.
+//!
+//! # Threads
+//!
+//! Presenting waits for the display, so the UI thread never presents and never waits for a
+//! thread that does. Two locks keep that true:
+//!
+//! - `Wanted` is what the viewer should look like (size, quality, visibility, the device
+//!   generation). The UI thread changes it, held for a few instructions and never across a
+//!   device, DXGI or window call.
+//! - `Presenter` owns the swap chain and the renderer. Whoever draws holds it, also while
+//!   `Present` waits: the engine's present thread, a regrade thread, and the viewer's own
+//!   thread (`framecut-viewer`). It is taken before `Wanted`, never after it.
+//!
+//! The viewer's own thread sleeps until something is asked of it. It redraws the held frame
+//! after a resize or when the viewer is shown, one redraw for however many requests came in
+//! meanwhile, and it repairs what failed: a swap chain that wouldn't resize, a lost device
+//! (see [`Viewer::set_on_target_change`]). Nothing joins it. It ends once the viewer is
+//! dropped, after the draw it may be in; the window is gone by then, which Direct3D reports
+//! as an error, not a crash.
 
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
 use std::time::{Duration, Instant};
 
 use fc_media::VideoFrame;
+use fc_playback::PreviewQuality;
+use fc_playback::plan::{FramePlan, Target};
+use fc_render::{OutputEncoding, RenderLook};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_FRAME_STATISTICS, DXGI_MWA_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISwapChain1,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_FRAME_STATISTICS, DXGI_MWA_FLAGS,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,19 +54,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 
 use crate::D3d11Device;
-use crate::assets::Assets;
-use crate::composite::{prepare, sink_target};
+use crate::composite::sink_target;
 use crate::renderer::{RenderError, RenderStats, Renderer};
-use fc_playback::PreviewQuality;
-use fc_playback::plan::{FramePlan, Target};
-use fc_render::{OutputEncoding, RenderLook};
+use crate::sink::{Gpu, TargetListener};
 
 /// Background around the picture: the app's panel color.
 const BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
 
-/// Called when a sink's target changes (size, quality step) or it needs a redraw (shown
-/// again): bind the retained frame again with the new target and show it.
-type TargetListener = Arc<dyn Fn() + Send + Sync>;
+/// The size of the window and swap chain until the first `set_bounds`.
+const INITIAL_SIZE: (u32, u32) = (8, 8);
+
+/// How long to wait after the first failed repair before the next one; doubles up to
+/// [`REPAIR_PAUSE_MAX`]. A driver update takes some seconds.
+const REPAIR_PAUSE: Duration = Duration::from_millis(500);
+const REPAIR_PAUSE_MAX: Duration = Duration::from_secs(8);
+/// Repairs tried in a row. After that only a new draw asks for another.
+const REPAIR_ATTEMPTS: u32 = 6;
 
 /// What one `show` did, for playback traces.
 #[derive(Debug, Clone, Copy)]
@@ -55,52 +81,314 @@ pub struct PresentInfo {
     pub cpu_time: Duration,
     /// Of `cpu_time`, the `Present` call itself.
     pub submit: Duration,
-    /// DXGI's present counter after this present, when available.
+    /// DXGI's present counter after this present, when available. `None` also when nothing
+    /// was presented because the viewer is hidden.
     pub present_count: Option<u32>,
 }
 
-struct State {
-    swapchain: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
-    /// The swap chain's buffer size.
-    size: (u32, u32),
-    pending_size: Option<(u32, u32)>,
+/// What the viewer should look like now, and what its thread is asked to do.
+struct Wanted {
+    gpu: Gpu,
     /// The window's size. The buffer matches it at full quality and is smaller at reduced
     /// quality; the compositor stretches it to the window.
     window: (u32, u32),
     quality: PreviewQuality,
-    renderer: Renderer,
-    last: Option<(VideoFrame, RenderLook)>,
-    visible: bool,
-    /// The size the next present renders at: the window's at the current quality.
-    wanted: (u32, u32),
-    /// Counts changes of `wanted`: frame plans name the surface generation they were bound
-    /// for ([`Target::surface`]).
+    /// The size frames render at: the window's at the current quality.
+    size: (u32, u32),
+    /// Counts changes of `size` and `gpu`: frame plans name the surface generation they were
+    /// bound for ([`Target::surface`]).
     surface: u64,
+    visible: bool,
+    /// Draw the held frame again.
+    redraw: bool,
+    /// Make a working swap chain, on a new device if this one is lost.
+    repair: bool,
+    /// The viewer was dropped.
+    closing: bool,
+}
+
+impl Wanted {
+    /// Advances the surface generation if the size frames render at changed. Returns whether
+    /// it did.
+    fn update_size(&mut self) -> bool {
+        let size = self.quality.render_size(self.window);
+        let changed = size != self.size;
+        if changed {
+            self.size = size;
+            self.surface += 1;
+        }
+        changed
+    }
+}
+
+/// What the swap chain shows, to draw it again.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per viewer, replaced with every frame shown the old way"
+)]
+enum Shown {
+    /// Nothing yet, or a plan's frame, which the engine retains.
+    Nothing,
+    Frame(VideoFrame, RenderLook),
+    /// The background (a gap).
+    Gap,
+}
+
+/// A swap chain with its back buffer's view.
+struct Chain {
+    swapchain: IDXGISwapChain1,
+    rtv: Option<ID3D11RenderTargetView>,
+    /// The buffers' size.
+    size: (u32, u32),
+    /// Something was presented since the buffers were made or resized.
+    presented: bool,
+    /// A resize or present failed: it needs a repair.
+    failed: bool,
+    /// Resizes to fail, for tests.
+    #[cfg(test)]
+    fail_resizes: u32,
+}
+
+impl Chain {
+    /// A swap chain for the window `hwnd` on `device`. A window has one flip-model swap chain
+    /// at a time: the one before must be released, with every reference to its buffers.
+    fn new(device: &D3d11Device, hwnd: HWND, size: (u32, u32)) -> windows::core::Result<Chain> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.0,
+            Height: size.1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+        // SAFETY: a valid descriptor for our own window; creation may come from any thread.
+        let swapchain = unsafe {
+            let dxgi_device: IDXGIDevice = device.device.cast()?;
+            let factory: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
+            let swapchain =
+                factory.CreateSwapChainForHwnd(&device.device, hwnd, &desc, None, None)?;
+            // A child window never goes fullscreen; keep DXGI out of the UI thread's message
+            // queue (no Alt+Enter handling, no window monitoring).
+            let _ = factory.MakeWindowAssociation(
+                hwnd,
+                DXGI_MWA_FLAGS(DXGI_MWA_NO_ALT_ENTER.0 | DXGI_MWA_NO_WINDOW_CHANGES.0),
+            );
+            swapchain
+        };
+        Ok(Chain {
+            swapchain,
+            rtv: None,
+            size,
+            presented: false,
+            failed: false,
+            #[cfg(test)]
+            fail_resizes: 0,
+        })
+    }
+
+    /// The back buffer at `size`, resizing the buffers if they have another. After a failed
+    /// resize they keep their size, so the next call tries again.
+    fn back_buffer(
+        &mut self,
+        device: &D3d11Device,
+        size: (u32, u32),
+    ) -> windows::core::Result<ID3D11RenderTargetView> {
+        if self.size != size {
+            self.resize(device, size)?;
+            self.size = size;
+            self.presented = false;
+        }
+        if let Some(rtv) = &self.rtv {
+            return Ok(rtv.clone());
+        }
+        let mut rtv = None;
+        // SAFETY: back buffer 0 of a flip-model swap chain; one RTV for it.
+        unsafe {
+            let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+            device
+                .device
+                .CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+        }
+        let rtv = rtv.ok_or_else(windows::core::Error::empty)?;
+        self.rtv = Some(rtv.clone());
+        Ok(rtv)
+    }
+
+    fn resize(&mut self, device: &D3d11Device, size: (u32, u32)) -> windows::core::Result<()> {
+        self.rtv = None;
+        #[cfg(test)]
+        if self.fail_resizes > 0 {
+            self.fail_resizes -= 1;
+            return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL.into());
+        }
+        // SAFETY: the only back buffer reference (the RTV) was released above and draws
+        // unbind it. Flushing runs Direct3D 11's deferred destruction of that view, without
+        // which ResizeBuffers can fail.
+        unsafe {
+            device.context.Flush();
+            self.swapchain.ResizeBuffers(
+                0,
+                size.0,
+                size.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        }
+    }
+}
+
+/// The swap chain and what draws into it. See the module docs.
+struct Presenter {
+    renderer: Renderer,
+    /// Or why there is none.
+    chain: windows::core::Result<Chain>,
+    shown: Shown,
+}
+
+impl Presenter {
+    /// Draws into the back buffer at `size` with `draw` and presents it at the next vertical
+    /// blank.
+    fn present(
+        &mut self,
+        size: (u32, u32),
+        start: Instant,
+        draw: impl FnOnce(&mut Renderer, &ID3D11RenderTargetView) -> Result<RenderStats, RenderError>,
+    ) -> Result<PresentInfo, RenderError> {
+        // Draws on a lost device do nothing and don't say so.
+        if let Some(loss) = self.renderer.device().lost() {
+            self.renderer.release_all();
+            return Err(RenderError::DeviceLost(loss));
+        }
+        let Presenter {
+            renderer, chain, ..
+        } = self;
+        let chain = match chain {
+            Ok(chain) => chain,
+            Err(e) => return Err(RenderError::Device(e.clone())),
+        };
+        let rtv = chain.back_buffer(renderer.device(), size).map_err(|e| {
+            chain.failed = true;
+            renderer.on_error(e.into())
+        })?;
+        let render = draw(renderer, &rtv)?;
+        let submitting = Instant::now();
+        // An occluded window (`DXGI_STATUS_OCCLUDED`, a success) counts as presented: the
+        // compositor shows the newest buffer when it is visible again.
+        // SAFETY: presenting our swap chain with vsync.
+        unsafe { chain.swapchain.Present(1, DXGI_PRESENT(0)) }
+            .ok()
+            .map_err(|e| {
+                chain.failed = true;
+                renderer.on_error(e.into())
+            })?;
+        chain.presented = true;
+        // SAFETY: plain query.
+        let present_count = unsafe { chain.swapchain.GetLastPresentCount() }.ok();
+        Ok(PresentInfo {
+            render,
+            presented_at: Instant::now(),
+            cpu_time: start.elapsed(),
+            submit: submitting.elapsed(),
+            present_count,
+        })
+    }
+
+    /// Whether the picture must wait for a repair.
+    fn broken(&self) -> bool {
+        self.chain.as_ref().map_or(true, |c| c.failed) || self.renderer.device().lost().is_some()
+    }
+
+    /// Whether a hidden viewer's draws can be skipped. The first picture is drawn also while
+    /// hidden, so that the window never appears without one.
+    fn can_skip(&self) -> bool {
+        self.chain.as_ref().is_ok_and(|c| c.presented && !c.failed)
+    }
+}
+
+/// The part of the viewer its own thread shares.
+struct Inner {
+    hwnd: isize,
+    wanted: Mutex<Wanted>,
+    /// Wakes the viewer's thread after a change of `wanted`.
+    wake: Condvar,
+    presenter: Mutex<Presenter>,
+    /// Repairs since the last successful present.
+    repairs: AtomicU32,
+    on_target_change: TargetListener,
+}
+
+/// The viewer's child window. Dropping it closes the window, on any thread.
+struct ViewerWindow(isize);
+
+impl ViewerWindow {
+    /// A hidden, disabled child of `parent`, on the parent's thread.
+    fn new(parent: isize) -> windows::core::Result<ViewerWindow> {
+        register_class();
+        // SAFETY: creating a child window of a live parent on the parent's thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                w!("FramecutViewer"),
+                w!(""),
+                WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
+                0,
+                0,
+                INITIAL_SIZE.0 as i32,
+                INITIAL_SIZE.1 as i32,
+                Some(HWND(parent as *mut _)),
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?
+        };
+        Ok(ViewerWindow(hwnd.0 as isize))
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.0 as *mut _)
+    }
+}
+
+impl Drop for ViewerWindow {
+    fn drop(&mut self) {
+        // The last reference often goes on a playback or regrade thread, where DestroyWindow
+        // fails (only the creating thread may destroy a window) and the child, possibly still
+        // visible with its last picture, would stay over the UI. There, ask the owner thread
+        // to close it: WM_CLOSE's default handling destroys the window. Posting never blocks.
+        // SAFETY: our own window; both calls are allowed from any thread.
+        unsafe {
+            let owner = GetWindowThreadProcessId(self.hwnd(), None);
+            if owner == GetCurrentThreadId() {
+                let _ = DestroyWindow(self.hwnd());
+            } else if owner != 0 {
+                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// A child window that shows video. Create it on the parent window's UI thread and call
-/// `set_bounds` and `set_visible` there; `show`, `show_plan`, `regrade` and `clear` may be
-/// called from any thread. It may be dropped on any thread.
+/// `set_bounds` and `set_visible` there: they return at once, whatever is being drawn, as do
+/// `set_preview_quality`, `target` and `device`. Everything else may wait for the display or for another
+/// thread's draw: call it from any thread but the UI's. It may be dropped on any thread, also
+/// while others draw.
 pub struct Viewer {
-    hwnd: isize,
-    device: Arc<D3d11Device>,
-    /// The renderer's LUT and title textures, for uploads ahead of time without the state lock.
-    assets: Arc<Assets>,
-    state: Mutex<State>,
-    on_target_change: Mutex<Option<TargetListener>>,
+    inner: Arc<Inner>,
+    window: ViewerWindow,
 }
-
-// SAFETY: the HWND is only used with thread-agnostic calls (SetWindowPos, ShowWindow,
-// DestroyWindow from the owner); D3D11 work is serialized by the mutex and the device's
-// multithread protection.
-unsafe impl Send for Viewer {}
-unsafe impl Sync for Viewer {}
 
 impl std::fmt::Debug for Viewer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Viewer")
-            .field("hwnd", &format_args!("{:#x}", self.hwnd))
+            .field("hwnd", &format_args!("{:#x}", self.inner.hwnd))
             .finish()
     }
 }
@@ -145,93 +433,323 @@ fn register_class() {
     });
 }
 
-impl Viewer {
-    /// Creates the viewer as a hidden child of `parent` (an `HWND` as an integer).
-    pub fn new(device: Arc<D3d11Device>, parent: isize) -> Result<Arc<Viewer>, RenderError> {
-        register_class();
-        // SAFETY: creating a child window of a live parent on the parent's thread, then a swap
-        // chain for it on our device.
-        unsafe {
-            let instance = GetModuleHandleW(None)?;
-            let hwnd = CreateWindowExW(
-                WS_EX_NOPARENTNOTIFY,
-                w!("FramecutViewer"),
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
-                0,
-                0,
-                8,
-                8,
-                Some(HWND(parent as *mut _)),
-                None,
-                Some(instance.into()),
-                None,
-            )?;
-            let dxgi_device: IDXGIDevice = device.device.cast()?;
-            let factory: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 8,
-                Height: 8,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
-            };
-            let swapchain =
-                factory.CreateSwapChainForHwnd(&device.device, hwnd, &desc, None, None)?;
-            // A child window never goes fullscreen; keep DXGI out of the UI thread's message
-            // queue (no Alt+Enter handling, no window monitoring).
-            let _ = factory.MakeWindowAssociation(
-                hwnd,
-                DXGI_MWA_FLAGS(DXGI_MWA_NO_ALT_ENTER.0 | DXGI_MWA_NO_WINDOW_CHANGES.0),
-            );
-            let renderer = Renderer::new(device.clone())?;
-            Ok(Arc::new(Viewer {
-                hwnd: hwnd.0 as isize,
-                device,
-                assets: renderer.assets.clone(),
-                state: Mutex::new(State {
-                    swapchain,
-                    rtv: None,
-                    size: (8, 8),
-                    pending_size: None,
-                    window: (8, 8),
-                    quality: PreviewQuality::Full,
-                    renderer,
-                    last: None,
-                    visible: false,
-                    wanted: (8, 8),
-                    surface: 0,
-                }),
-                on_target_change: Mutex::new(None),
-            }))
+impl Inner {
+    fn wanted(&self) -> MutexGuard<'_, Wanted> {
+        self.wanted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for whoever draws. Never on the UI thread.
+    fn presenter(&self) -> MutexGuard<'_, Presenter> {
+        self.presenter.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Changes `wanted` and wakes the viewer's thread if there is something for it to do.
+    fn ask(&self, change: impl FnOnce(&mut Wanted)) {
+        let mut w = self.wanted();
+        change(&mut w);
+        if w.redraw || w.repair || w.closing {
+            self.wake.notify_one();
         }
     }
 
-    fn hwnd(&self) -> HWND {
-        HWND(self.hwnd as *mut _)
+    /// Has the viewer's thread repair the viewer when `device` is lost, also while nothing is
+    /// drawn.
+    fn watch(self: &Arc<Inner>, device: &D3d11Device) {
+        let inner: Weak<Inner> = Arc::downgrade(self);
+        device.watch().on_loss(move |_| {
+            if let Some(inner) = inner.upgrade() {
+                inner.ask(|w| w.repair = true);
+            }
+        });
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// [`Presenter::present`], asking for a repair if the swap chain or device failed.
+    fn present(
+        &self,
+        p: &mut Presenter,
+        size: (u32, u32),
+        start: Instant,
+        draw: impl FnOnce(&mut Renderer, &ID3D11RenderTargetView) -> Result<RenderStats, RenderError>,
+    ) -> Result<PresentInfo, RenderError> {
+        let result = p.present(size, start, draw);
+        match &result {
+            Ok(_) => {
+                self.repairs.store(0, Ordering::Relaxed);
+                let mut w = self.wanted();
+                // This present is as good as the redraw someone asked for meanwhile.
+                w.redraw &= w.size != size;
+            }
+            Err(_) if p.broken() => self.ask(|w| w.repair = true),
+            // This frame's own failure; the next one may well work.
+            Err(_) => {}
+        }
+        result
     }
 
-    /// Places the viewer in physical pixels relative to the parent's client area. Re-presents
-    /// the current picture at the new size. Call only when the bounds change.
+    /// Draws the frame or gap the viewer holds, if it holds one and is on screen.
+    fn draw_shown(&self, p: &mut Presenter) -> Result<Option<PresentInfo>, RenderError> {
+        let start = Instant::now();
+        let (size, visible) = {
+            let w = self.wanted();
+            (w.size, w.visible)
+        };
+        let shown = match &p.shown {
+            Shown::Nothing => return Ok(None),
+            Shown::Frame(frame, look) => Some((frame.clone(), look.clone())),
+            Shown::Gap => None,
+        };
+        if !visible && p.can_skip() {
+            // Drawn when it is shown again (`set_visible`).
+            return Ok(Some(skipped(start)));
+        }
+        self.present(p, size, start, |renderer, rtv| match &shown {
+            Some((frame, look)) => {
+                let stats = renderer.draw(frame, look, rtv, size, Some(8), BACKGROUND)?;
+                renderer.hold_until_drawn(frame);
+                Ok(stats)
+            }
+            None => {
+                // SAFETY: clearing our own back buffer.
+                unsafe {
+                    let context = &renderer.device().context;
+                    context.ClearRenderTargetView(rtv, &BACKGROUND);
+                }
+                Ok(RenderStats::default())
+            }
+        })
+        .map(Some)
+    }
+
+    /// Draws again if that is still asked for once the thread that draws now is done.
+    fn redraw(&self) {
+        let mut p = self.presenter();
+        if !std::mem::take(&mut self.wanted().redraw) {
+            return;
+        }
+        if let Err(e) = self.draw_shown(&mut p) {
+            let mut w = self.wanted();
+            // Repairs that don't help end here, or this redraw would ask for them forever.
+            w.repair &= self.repairs.load(Ordering::Relaxed) < REPAIR_ATTEMPTS;
+            if !w.closing {
+                log::warn!("cannot redraw the viewer: {e}");
+            }
+        }
+    }
+
+    /// Makes the viewer able to present again, then has its picture drawn: by whoever binds
+    /// frame plans, or here for a frame it holds itself.
+    fn repair(self: &Arc<Inner>) {
+        let result = self.rebuild();
+        if matches!(result, Ok(false)) {
+            return;
+        }
+        let attempt = self.repairs.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut wanted = self.wanted();
+        if wanted.closing {
+            return;
+        }
+        if let Err(e) = result {
+            wanted.repair = attempt < REPAIR_ATTEMPTS;
+            drop(wanted);
+            log::warn!("cannot restore the viewer (attempt {attempt}): {e}");
+            return;
+        }
+        // Shows that failed meanwhile asked for what is done now.
+        wanted.repair = false;
+        wanted.redraw = true;
+        drop(wanted);
+        self.on_target_change.notify();
+        self.redraw();
+    }
+
+    /// Replaces what doesn't work. Returns false if nothing was broken.
+    fn rebuild(self: &Arc<Inner>) -> Result<bool, RenderError> {
+        let (old, lost) = {
+            let mut p = self.presenter();
+            let Presenter {
+                renderer,
+                chain,
+                shown,
+            } = &mut *p;
+            let device = Arc::clone(renderer.device());
+            let lost = device.lost().is_some();
+            if !lost && let Ok(chain) = chain {
+                if !chain.failed {
+                    return Ok(false);
+                }
+                let size = self.wanted().size;
+                if chain.size != size && chain.back_buffer(&device, size).is_ok() {
+                    // A resize that failed before works now.
+                    chain.failed = false;
+                    return Ok(true);
+                }
+            }
+            // Nothing of the old swap chain may stay: a window has one at a time.
+            *chain = Err(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.into());
+            if lost {
+                // Decoders and frames of the old device are of no use anymore.
+                renderer.release_all();
+                if matches!(shown, Shown::Frame(frame, _) if frame.is_gpu()) {
+                    *shown = Shown::Gap;
+                }
+            }
+            release_deferred(&device);
+            (device, lost)
+        };
+        // Without the lock: making a device takes a while, and making a swap chain can send
+        // the window's thread a message and wait for it. That thread may be waiting for one
+        // that wants to draw (joining it, on quitting), whose shows fail meanwhile instead.
+        let renderer = if lost {
+            Some(Renderer::new(old.replacement()?)?)
+        } else {
+            None
+        };
+        let device = renderer
+            .as_ref()
+            .map_or(old, |renderer| Arc::clone(renderer.device()));
+        let size = self.wanted().size;
+        let chain = Chain::new(&device, HWND(self.hwnd as *mut _), size);
+
+        let mut p = self.presenter();
+        if let Some(renderer) = renderer {
+            self.watch(&device);
+            {
+                let mut w = self.wanted();
+                w.gpu = Gpu::of(&renderer);
+                w.surface += 1;
+            }
+            p.renderer = renderer;
+            log::info!(
+                "the viewer continues on a new device ({})",
+                device.adapter_name()
+            );
+        }
+        p.chain = chain;
+        if let Err(e) = &p.chain {
+            return Err(device.classify(e.clone().into()));
+        }
+        if matches!(p.shown, Shown::Nothing) {
+            // Until the plan's frame is bound again, the background, not an undefined buffer.
+            p.shown = Shown::Gap;
+        }
+        Ok(true)
+    }
+}
+
+/// Has Direct3D 11 destroy what was released: it defers that to the next flush, and a swap
+/// chain that still exists keeps its window from getting another. (Draws leave nothing bound.)
+fn release_deferred(device: &D3d11Device) {
+    // SAFETY: submitting recorded work on the device's immediate context.
+    unsafe { device.context.Flush() };
+}
+
+/// What a show that drew nothing reports, for a hidden viewer.
+fn skipped(start: Instant) -> PresentInfo {
+    PresentInfo {
+        render: RenderStats::default(),
+        presented_at: Instant::now(),
+        cpu_time: start.elapsed(),
+        submit: Duration::ZERO,
+        present_count: None,
+    }
+}
+
+/// How long the next repair must wait after the last one, given how many there were since the
+/// last successful present.
+fn repair_pause(repairs: u32) -> Duration {
+    let Some(doublings) = repairs.checked_sub(1) else {
+        return Duration::ZERO;
+    };
+    let pause = REPAIR_PAUSE.saturating_mul(1 << doublings.min(16));
+    pause.min(REPAIR_PAUSE_MAX)
+}
+
+/// The viewer's own thread: see the module docs.
+fn work(inner: &Arc<Inner>) {
+    let mut last_repair: Option<Instant> = None;
+    loop {
+        let repair = {
+            let mut w = inner.wanted();
+            loop {
+                if w.closing {
+                    return;
+                }
+                let pause = last_repair.map_or(Duration::ZERO, |last| {
+                    repair_pause(inner.repairs.load(Ordering::Relaxed))
+                        .saturating_sub(last.elapsed())
+                });
+                if w.repair && pause.is_zero() {
+                    w.repair = false;
+                    break true;
+                }
+                if w.redraw {
+                    break false;
+                }
+                w = if w.repair {
+                    let woken = inner.wake.wait_timeout(w, pause);
+                    woken.unwrap_or_else(|e| e.into_inner()).0
+                } else {
+                    inner.wake.wait(w).unwrap_or_else(|e| e.into_inner())
+                };
+            }
+        };
+        if repair {
+            last_repair = Some(Instant::now());
+            inner.repair();
+        } else {
+            inner.redraw();
+        }
+    }
+}
+
+impl Viewer {
+    /// Creates the viewer as a hidden child of `parent` (an `HWND` as an integer).
+    pub fn new(device: Arc<D3d11Device>, parent: isize) -> Result<Arc<Viewer>, RenderError> {
+        let window = ViewerWindow::new(parent)?;
+        let chain = Chain::new(&device, window.hwnd(), INITIAL_SIZE)?;
+        let renderer = Renderer::new(Arc::clone(&device))?;
+        let inner = Arc::new(Inner {
+            hwnd: window.0,
+            wanted: Mutex::new(Wanted {
+                gpu: Gpu::of(&renderer),
+                window: INITIAL_SIZE,
+                quality: PreviewQuality::Full,
+                size: INITIAL_SIZE,
+                surface: 0,
+                visible: false,
+                redraw: false,
+                repair: false,
+                closing: false,
+            }),
+            wake: Condvar::new(),
+            presenter: Mutex::new(Presenter {
+                renderer,
+                chain: Ok(chain),
+                shown: Shown::Nothing,
+            }),
+            repairs: AtomicU32::new(0),
+            on_target_change: TargetListener::default(),
+        });
+        let worker = Arc::clone(&inner);
+        std::thread::Builder::new()
+            .name("framecut-viewer".into())
+            .spawn(move || work(&worker))
+            .map_err(|e| {
+                RenderError::Unsupported(format!("cannot start the viewer's thread: {e}"))
+            })?;
+        inner.watch(&device);
+        Ok(Arc::new(Viewer { inner, window }))
+    }
+
+    /// Places the viewer in physical pixels relative to the parent's client area. The current
+    /// picture is presented again at the new size, soon and off this thread. Call only when
+    /// the bounds change.
     pub fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32) {
         let (w, h) = (width.max(1), height.max(1));
         // SAFETY: moving our own child window.
         unsafe {
             let _ = SetWindowPos(
-                self.hwnd(),
+                self.window.hwnd(),
                 None,
                 x,
                 y,
@@ -240,309 +758,199 @@ impl Viewer {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        let mut s = self.lock();
-        s.window = (w, h);
-        let pending = Self::resize_for(&mut s);
-        let changed = Self::publish_surface(&mut s);
-        if pending && s.visible && s.last.is_some() {
-            let _ = Self::render_last(&mut s);
-        }
-        drop(s);
+        let mut changed = false;
+        self.inner.ask(|wanted| {
+            wanted.window = (w, h);
+            changed = wanted.update_size();
+            wanted.redraw |= changed;
+        });
         if changed {
-            self.notify_target_change();
+            self.inner.on_target_change.notify();
         }
-    }
-
-    /// Asks for the buffer size the window and quality call for. Replaces any size still
-    /// pending, including with "no change" when it went back to the current size before the
-    /// next present. Returns whether a resize is pending.
-    fn resize_for(s: &mut State) -> bool {
-        let want = s.quality.render_size(s.window);
-        s.pending_size = (s.size != want).then_some(want);
-        s.pending_size.is_some()
-    }
-
-    /// Advances the surface generation if the size frames render at changed. Returns whether
-    /// it did.
-    fn publish_surface(s: &mut State) -> bool {
-        let want = s.quality.render_size(s.window);
-        if want == s.wanted {
-            return false;
-        }
-        s.wanted = want;
-        s.surface += 1;
-        true
     }
 
     /// Renders the frames that follow at `quality` (see [`PreviewQuality`]); with `redraw`,
-    /// presents the current picture again at once. Reduced, the swap chain's buffer shrinks
-    /// and the compositor scales it to the window, which costs nothing here.
+    /// the current picture is presented again too, soon and off this thread. Reduced, the swap
+    /// chain's buffer shrinks and the compositor scales it to the window, which costs nothing
+    /// here.
     pub fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) {
-        let mut s = self.lock();
-        s.quality = quality;
-        let pending = Self::resize_for(&mut s);
-        let changed = Self::publish_surface(&mut s);
-        if pending && redraw && s.visible && s.last.is_some() {
-            let _ = Self::render_last(&mut s);
-        }
-        drop(s);
+        let mut changed = false;
+        self.inner.ask(|wanted| {
+            wanted.quality = quality;
+            changed = wanted.update_size();
+            wanted.redraw |= changed && redraw;
+        });
         if changed {
-            self.notify_target_change();
+            self.inner.on_target_change.notify();
         }
     }
 
+    /// Shows or hides the viewer. While hidden, shows draw nothing; shown again, the current
+    /// picture is presented, soon and off this thread.
     pub fn set_visible(&self, visible: bool) {
+        let mut shown = false;
+        self.inner.ask(|wanted| {
+            shown = visible && !wanted.visible;
+            wanted.visible = visible;
+            wanted.redraw |= shown;
+        });
         // SAFETY: showing or hiding our own child window without activating it.
         unsafe {
-            let _ = ShowWindow(self.hwnd(), if visible { SW_SHOWNA } else { SW_HIDE });
+            let show = if visible { SW_SHOWNA } else { SW_HIDE };
+            let _ = ShowWindow(self.window.hwnd(), show);
         }
-        let mut s = self.lock();
-        let shown = visible && !s.visible;
-        s.visible = visible;
-        if visible && s.last.is_some() {
-            let _ = Self::render_last(&mut s);
-        }
-        drop(s);
         if shown {
-            self.notify_target_change();
+            self.inner.on_target_change.notify();
         }
     }
 
-    /// Calls `listener` (outside the viewer's locks, on the thread that made the change) when
-    /// the target frame plans are bound for changes, or the viewer is shown again: the engine
-    /// then binds its retained frame with [`Viewer::target`] and shows it. Replaces any
-    /// listener set before.
+    /// Calls `listener` when the picture must be drawn again by whoever binds frame plans: the
+    /// target changed (size, quality step), the viewer is shown again, a swap chain that
+    /// failed works again, or a lost device was replaced. It then binds its retained frame
+    /// with [`Viewer::target`] and shows it. Replaces any listener set before.
+    ///
+    /// Another [`Target::device`] than before means that the old device is lost: every frame
+    /// and decoder made on it is useless, so open decoders on [`Viewer::device`] again and
+    /// decode the retained frame anew. Until the replacement is there (at once, or some
+    /// seconds into a driver update) shows fail with [`RenderError::DeviceLost`].
+    ///
+    /// The listener runs on the thread that made the change, often the UI's: it must only
+    /// pass the request on, never draw or wait. It may call [`Viewer::target`].
     pub fn set_on_target_change(&self, listener: impl Fn() + Send + Sync + 'static) {
-        *self
-            .on_target_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
-    }
-
-    fn notify_target_change(&self) {
-        let listener = self
-            .on_target_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(listener) = listener {
-            listener();
-        }
+        self.inner.on_target_change.set(listener);
     }
 
     /// What frame plans for this viewer are bound for: the size the next present renders at
     /// (the window's, smaller at reduced quality), `output` with 8-bit dither, the
-    /// background as the matte around fitted files, this device and the surface generation.
+    /// background as the matte around fitted files, the device and the surface generation.
     pub fn target(&self, output: OutputEncoding) -> Target {
-        let s = self.lock();
-        sink_target(&self.device, s.wanted, output, BACKGROUND, s.surface)
+        let w = self.inner.wanted();
+        sink_target(&w.gpu.device, w.size, output, BACKGROUND, w.surface)
     }
 
-    /// Uploads the titles and LUTs `plan` draws, starts compiling the compositing shaders if
-    /// it may need them and hands decoders' queued work to the GPU. For the decode thread,
-    /// well before [`Viewer::show_plan`]; takes no lock `show_plan` holds while drawing.
+    /// Uploads the titles and LUTs `plan` draws, gets the compositing shaders ready if it may
+    /// need them and hands decoders' queued work to the GPU. For the decode thread, well
+    /// before [`Viewer::show_plan`]; takes no lock `show_plan` holds while drawing.
     pub fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), RenderError> {
-        if plan.target.device != self.device.id() {
-            return Err(RenderError::TargetChanged);
-        }
-        prepare(&self.device, &self.assets, plan)
+        let gpu = self.inner.wanted().gpu.clone();
+        gpu.prepare_plan(plan)
     }
 
     /// Draws `plan` and presents it at the next vertical blank. A plan without layers shows
     /// the background (a gap). Fails with [`RenderError::TargetChanged`], presenting nothing
     /// and keeping the current picture, when the plan was bound for another size, surface
-    /// generation or device than [`Viewer::target`] gives now.
+    /// generation or device than [`Viewer::target`] gives now. While the viewer is hidden it
+    /// draws nothing.
     ///
-    /// The viewer keeps no reference to the plan: the engine retains its frame for redraws
-    /// ([`Viewer::set_on_target_change`] says when one is needed).
+    /// The viewer keeps no reference to the plan beyond the GPU's reading of its frames: the
+    /// engine retains its frame for redraws ([`Viewer::set_on_target_change`] says when one is
+    /// needed).
     pub fn show_plan(&self, plan: &FramePlan<'_>) -> Result<PresentInfo, RenderError> {
         let start = Instant::now();
-        let mut s = self.lock();
+        let mut p = self.inner.presenter();
         let t = &plan.target;
-        if (t.width, t.height) != s.wanted || t.surface != s.surface || t.device != self.device.id()
-        {
-            return Err(RenderError::TargetChanged);
-        }
+        let size = (t.width, t.height);
+        let visible = {
+            let w = self.inner.wanted();
+            if size != w.size || t.surface != w.surface || t.device != w.gpu.device.id() {
+                return Err(RenderError::TargetChanged);
+            }
+            w.visible
+        };
         // A frame shown the old way is no longer what the viewer holds.
-        s.last = None;
-        Self::prepare_target(&mut s)?;
-        let rtv = s.rtv.clone().expect("rtv");
-        let render = s.renderer.draw_plan(plan, &rtv, BACKGROUND)?;
-        let submitting = Instant::now();
-        // SAFETY: presenting our swap chain with vsync.
-        if let Err(e) = unsafe { s.swapchain.Present(1, DXGI_PRESENT(0)).ok() } {
-            return Err(s.renderer.on_error(e.into()));
+        p.shown = Shown::Nothing;
+        if !visible && p.can_skip() {
+            // `set_visible` has the engine show it when the viewer is shown again.
+            return Ok(skipped(start));
         }
-        let submit = submitting.elapsed();
-        let present_count = unsafe { s.swapchain.GetLastPresentCount() }.ok();
-        Ok(PresentInfo {
-            render,
-            presented_at: Instant::now(),
-            cpu_time: start.elapsed(),
-            submit,
-            present_count,
+        self.inner.present(&mut p, size, start, |renderer, rtv| {
+            renderer.draw_plan(plan, rtv, BACKGROUND)
         })
     }
 
     /// Releases every GPU resource the viewer's renderer holds (see [`Renderer::release_all`])
     /// and the frame it holds.
     pub fn release_all(&self) {
-        let mut s = self.lock();
-        s.last = None;
-        s.renderer.release_all();
+        let mut p = self.inner.presenter();
+        p.shown = Shown::Nothing;
+        p.renderer.release_all();
     }
 
-    /// Draws `frame` and presents it at the next vertical blank.
+    /// Draws `frame` and presents it at the next vertical blank. While the viewer is hidden,
+    /// only keeps it.
     pub fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<PresentInfo, RenderError> {
-        let mut s = self.lock();
-        s.last = Some((frame, look));
-        Self::render_last(&mut s)
+        let start = Instant::now();
+        let mut p = self.inner.presenter();
+        p.shown = Shown::Frame(frame, look);
+        let info = self.inner.draw_shown(&mut p)?;
+        Ok(info.unwrap_or_else(|| skipped(start)))
     }
 
     /// Re-presents the current frame with a new look, for grading while paused. While playing,
     /// give the look to the engine instead: a regrade presents an extra frame between the
     /// engine's, off the source cadence.
     pub fn regrade(&self, look: RenderLook) -> Result<Option<PresentInfo>, RenderError> {
-        let mut s = self.lock();
-        let Some(last) = s.last.as_mut() else {
+        let mut p = self.inner.presenter();
+        let Shown::Frame(_, shown) = &mut p.shown else {
             return Ok(None);
         };
-        last.1 = look;
-        Self::render_last(&mut s).map(Some)
+        *shown = look;
+        self.inner.draw_shown(&mut p)
     }
 
     /// Shows only the background (a gap in the timeline) and drops the held frame, and the
     /// views that keep decoder surfaces alive.
     pub fn clear(&self) -> Result<PresentInfo, RenderError> {
         let start = Instant::now();
-        let mut s = self.lock();
-        s.last = None;
-        s.renderer.release_decoder_views();
-        Self::prepare_target(&mut s)?;
-        let rtv = s.rtv.clone().expect("rtv");
-        // SAFETY: clearing our back buffer and presenting with vsync.
-        let submitting;
-        unsafe {
-            s.renderer
-                .device()
-                .context
-                .ClearRenderTargetView(&rtv, &BACKGROUND);
-            submitting = Instant::now();
-            s.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
-        }
-        Ok(PresentInfo {
-            render: RenderStats::default(),
-            presented_at: Instant::now(),
-            cpu_time: start.elapsed(),
-            submit: submitting.elapsed(),
-            present_count: None,
-        })
+        let mut p = self.inner.presenter();
+        p.shown = Shown::Gap;
+        p.renderer.release_decoder_views();
+        let info = self.inner.draw_shown(&mut p)?;
+        Ok(info.unwrap_or_else(|| skipped(start)))
     }
 
-    pub fn device(&self) -> &Arc<D3d11Device> {
-        &self.device
+    /// The device the viewer draws on now. Another one after a loss.
+    pub fn device(&self) -> Arc<D3d11Device> {
+        Arc::clone(&self.inner.wanted().gpu.device)
     }
 
     /// Drops the held frame so its decoder surface can be reused, and the cached views that
     /// would keep closed decoders' surfaces alive.
     pub fn release_frame(&self) {
-        let mut s = self.lock();
-        s.last = None;
-        s.renderer.release_decoder_views();
+        let mut p = self.inner.presenter();
+        p.shown = Shown::Nothing;
+        p.renderer.release_decoder_views();
     }
 
     /// Present statistics from DXGI: present count, refresh count and the QPC time of the
     /// last vertical blank. Fails while the window is not on screen.
     pub fn frame_statistics(&self) -> Option<(u32, u32, i64)> {
-        let s = self.lock();
+        let p = self.inner.presenter();
         let mut stats = DXGI_FRAME_STATISTICS::default();
         // SAFETY: plain out-parameter call.
-        unsafe { s.swapchain.GetFrameStatistics(&mut stats) }.ok()?;
+        unsafe {
+            let chain = p.chain.as_ref().ok()?;
+            chain.swapchain.GetFrameStatistics(&mut stats).ok()?;
+        }
         Some((
             stats.PresentCount,
             stats.PresentRefreshCount,
             stats.SyncQPCTime,
         ))
     }
-
-    fn prepare_target(s: &mut State) -> Result<(), RenderError> {
-        if let Some(size) = s.pending_size.take() {
-            s.rtv = None;
-            // SAFETY: the only back buffer reference (the RTV) was released above and draws
-            // unbind it. Flushing runs Direct3D 11's deferred destruction of that view, without
-            // which ResizeBuffers can fail.
-            unsafe {
-                s.renderer.device().context.Flush();
-                s.swapchain.ResizeBuffers(
-                    0,
-                    size.0,
-                    size.1,
-                    DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )?;
-            }
-            s.size = size;
-        }
-        if s.rtv.is_none() {
-            // SAFETY: back buffer 0 of a flip-model swap chain; one RTV for it.
-            unsafe {
-                let back: ID3D11Texture2D = s.swapchain.GetBuffer(0)?;
-                let mut rtv = None;
-                s.renderer
-                    .device()
-                    .device
-                    .CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-                s.rtv = rtv;
-            }
-        }
-        Ok(())
-    }
-
-    fn render_last(s: &mut State) -> Result<PresentInfo, RenderError> {
-        let start = Instant::now();
-        Self::prepare_target(s)?;
-        let rtv = s.rtv.clone().expect("rtv");
-        let (frame, look) = s.last.as_ref().expect("frame to render");
-        let (frame, look) = (frame.clone(), look.clone());
-        let render = s
-            .renderer
-            .draw(&frame, &look, &rtv, s.size, Some(8), BACKGROUND)?;
-        let submitting = Instant::now();
-        // SAFETY: presenting our swap chain with vsync.
-        unsafe { s.swapchain.Present(1, DXGI_PRESENT(0)).ok()? };
-        let submit = submitting.elapsed();
-        let present_count = unsafe { s.swapchain.GetLastPresentCount() }.ok();
-        Ok(PresentInfo {
-            render,
-            presented_at: Instant::now(),
-            cpu_time: start.elapsed(),
-            submit,
-            present_count,
-        })
-    }
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        // The last reference often goes on a playback or regrade thread, where DestroyWindow
-        // fails (only the creating thread may destroy a window) and the child, possibly still
-        // visible with its last picture, would stay over the UI. There, ask the owner thread
-        // to close it: WM_CLOSE's default handling destroys the window. Posting never blocks.
-        // SAFETY: our own window; both calls are allowed from any thread.
-        unsafe {
-            let owner = GetWindowThreadProcessId(self.hwnd(), None);
-            if owner == GetCurrentThreadId() {
-                let _ = DestroyWindow(self.hwnd());
-            } else if owner != 0 {
-                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-        }
+        // Ends the viewer's thread without waiting for it; the window closes next, with
+        // `window`. Whoever still draws finishes that draw first.
+        self.inner.ask(|w| w.closing = true);
     }
 }
 
 impl fc_playback::VideoSink for Viewer {
     fn device(&self) -> Option<Arc<dyn fc_media::GpuDevice>> {
-        Some(self.device.clone())
+        Some(Viewer::device(self))
     }
 
     fn show(
@@ -575,13 +983,311 @@ impl fc_playback::VideoSink for Viewer {
         true
     }
 
-    /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
-    /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
-    /// against its deadline. Software frames left nothing queued.
     fn prepare(&self, frame: &VideoFrame) {
-        if frame.is_gpu() {
-            // SAFETY: submitting recorded work on the device's immediate context.
-            unsafe { self.device.context.Flush() };
+        let gpu = self.inner.wanted().gpu.clone();
+        gpu.prepare_frame(frame);
+    }
+}
+
+/// On WARP, with children of a window that is never shown.
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use fc_media::DeviceLossKind;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    use super::*;
+    use crate::testing::{
+        HiddenWindow, PATIENCE, cpu_frame, look, pump, wait_for, wait_until, warp,
+    };
+
+    /// The parent, declared after the viewer in each test so that it goes last.
+    fn viewer(parent: &HiddenWindow) -> Option<Arc<Viewer>> {
+        Some(Viewer::new(warp()?, parent.id()).expect("a viewer"))
+    }
+
+    /// The size the picture was last presented at, once nothing is left to do.
+    fn presented_size(viewer: &Viewer) -> Option<(u32, u32)> {
+        let p = viewer.inner.presenter();
+        let w = viewer.inner.wanted();
+        let chain = p.chain.as_ref().ok()?;
+        (chain.presented && !w.redraw && !w.repair).then_some(chain.size)
+    }
+
+    fn presents(viewer: &Viewer) -> u32 {
+        let p = viewer.inner.presenter();
+        let chain = p.chain.as_ref().expect("a swap chain");
+        // SAFETY: plain query.
+        unsafe { chain.swapchain.GetLastPresentCount() }.unwrap()
+    }
+
+    #[test]
+    fn the_ui_thread_never_waits_for_a_draw() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        // Another thread presents, and the display makes it wait until the UI is through.
+        let (drawing, started) = mpsc::channel();
+        let (ui_done, wait) = mpsc::channel();
+        let present = std::thread::spawn({
+            let viewer = Arc::clone(&viewer);
+            move || {
+                let _presenter = viewer.inner.presenter();
+                drawing.send(()).unwrap();
+                wait.recv_timeout(PATIENCE).is_ok()
+            }
+        });
+        started.recv().unwrap();
+        for i in 1..=20 {
+            viewer.set_bounds(0, 0, 64 + i, 48);
+            viewer.set_visible(i % 2 == 0);
+            viewer.set_preview_quality(PreviewQuality::Full, true);
+            assert_eq!(viewer.target(OutputEncoding::Rec709).width, 64 + i);
+            let _ = viewer.device();
+        }
+        let _ = ui_done.send(());
+        assert!(present.join().unwrap(), "a UI call waited for the draw");
+    }
+
+    #[test]
+    fn bounds_quality_and_visibility_redraw_the_picture_off_the_ui_thread() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        viewer.set_on_target_change(move || tx.send(()).unwrap());
+        viewer.set_visible(true);
+        viewer.set_bounds(0, 0, 64, 48);
+        assert_eq!(changes.try_iter().count(), 2);
+        assert!(viewer.show(cpu_frame(32), look()).unwrap().render.layers == 1);
+        assert_eq!(presented_size(&viewer), Some((64, 48)));
+
+        // Moved but not resized: nothing to draw, nothing to bind again.
+        let (before, target) = (presents(&viewer), viewer.target(OutputEncoding::Rec709));
+        viewer.set_bounds(5, 5, 64, 48);
+        assert_eq!(viewer.target(OutputEncoding::Rec709), target);
+        assert_eq!(changes.try_iter().count(), 0);
+        assert_eq!(presents(&viewer), before);
+
+        for i in 1..=30 {
+            viewer.set_bounds(0, 0, 64 + i, 48);
+        }
+        assert_eq!(changes.try_iter().count(), 30);
+        wait_until("the picture at the new size", || {
+            presented_size(&viewer) == Some((94, 48))
+        });
+        viewer.set_preview_quality(PreviewQuality::Reduced, true);
+        let reduced = PreviewQuality::Reduced.render_size((94, 48));
+        wait_until("the picture at reduced quality", || {
+            presented_size(&viewer) == Some(reduced)
+        });
+        assert_eq!(viewer.target(OutputEncoding::Rec709).width, reduced.0);
+    }
+
+    #[test]
+    fn a_hidden_viewer_draws_its_first_picture_and_then_nothing() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let first = viewer.show(cpu_frame(32), look()).unwrap();
+        assert_eq!(first.render.layers, 1, "ready before the window appears");
+        let before = presents(&viewer);
+        for _ in 0..3 {
+            let hidden = viewer.show(cpu_frame(32), look()).unwrap();
+            assert_eq!((hidden.render.layers, hidden.present_count), (0, None));
+        }
+        viewer.clear().unwrap();
+        viewer.show(cpu_frame(32), look()).unwrap();
+        assert_eq!(presents(&viewer), before);
+        // Shown again, it catches up by itself, once.
+        viewer.set_visible(true);
+        wait_until("the picture after showing the viewer", || {
+            presents(&viewer) == before + 1
+        });
+        assert!(presented_size(&viewer).is_some());
+    }
+
+    #[test]
+    fn a_failed_resize_is_tried_again() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        viewer.set_visible(true);
+        viewer.show(cpu_frame(32), look()).unwrap();
+        // The first time the resize itself works again, then only a new swap chain does.
+        for (fails, size) in [(1, (80, 60)), (2, (90, 60))] {
+            let (tx, changes) = mpsc::channel();
+            viewer.set_on_target_change(move || {
+                let _ = tx.send(());
+            });
+            viewer
+                .inner
+                .presenter()
+                .chain
+                .as_mut()
+                .unwrap_or_else(|e| panic!("{e}"))
+                .fail_resizes = fails;
+            viewer.set_bounds(0, 0, size.0, size.1);
+            wait_for(&changes, "the change of bounds");
+            wait_for(&changes, "word of the repair, for whoever binds plans");
+            wait_until("the picture after a failed resize", || {
+                presented_size(&viewer) == Some(size)
+            });
+            let p = viewer.inner.presenter();
+            assert!(!p.broken());
+            assert_eq!(viewer.inner.repairs.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn a_lost_device_is_replaced_also_while_idle() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        viewer.set_visible(true);
+        viewer.set_bounds(0, 0, 64, 48);
+        viewer.show(cpu_frame(32), look()).unwrap();
+        viewer.set_on_target_change(move || tx.send(()).unwrap());
+        for _ in 0..2 {
+            let old = viewer.device();
+            let before = viewer.target(OutputEncoding::Rec709);
+            // Paused: nothing draws, only the device's own notice can start the recovery.
+            old.watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
+            wait_for(&changes, "word that plans must be bound again");
+            let after = viewer.target(OutputEncoding::Rec709);
+            assert_ne!(after.device, before.device);
+            assert_ne!(after.surface, before.surface);
+            assert_eq!((after.width, after.height), (64, 48));
+            assert_eq!(viewer.device().id(), after.device);
+            assert_eq!(viewer.device().lost(), None);
+            assert_eq!(old.lost().unwrap().kind, DeviceLossKind::Hung);
+            // The software frame it held draws on the new device without being asked for.
+            wait_until("the picture on the new device", || {
+                presented_size(&viewer) == Some((64, 48))
+            });
+            assert_eq!(viewer.regrade(look()).unwrap().unwrap().render.layers, 1);
+            // Nothing of the viewer keeps the old device alive.
+            let kept = Arc::downgrade(&old);
+            drop(old);
+            wait_until("the viewer kept its old device", || {
+                kept.strong_count() == 0
+            });
+        }
+    }
+
+    #[test]
+    fn a_show_on_a_lost_device_says_so() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        viewer.set_visible(true);
+        let e = {
+            // The repair waits for this lock, as for any draw.
+            let mut p = viewer.inner.presenter();
+            viewer.device().watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
+            p.shown = Shown::Gap;
+            viewer.inner.draw_shown(&mut p).unwrap_err()
+        };
+        assert!(matches!(e, RenderError::DeviceLost(_)), "{e}");
+        assert!(e.to_string().contains("stopped responding"), "{e}");
+        wait_until("a working viewer", || viewer.clear().is_ok());
+    }
+
+    #[test]
+    fn repairs_that_keep_failing_come_ever_more_slowly() {
+        let pauses = [0, 1, 2, 3, 5, 6, u32::MAX].map(|n| repair_pause(n).as_millis());
+        assert_eq!(pauses, [0, 500, 1000, 2000, 8000, 8000, 8000]);
+    }
+
+    /// The UI thread waits for a drawing thread (as when the engine is dropped) without
+    /// handling messages, while the viewer moves to a new device.
+    #[test]
+    fn drawing_threads_can_be_joined_while_the_device_is_replaced() {
+        let parent = HiddenWindow::new();
+        for _ in 0..4 {
+            let Some(viewer) = viewer(&parent) else {
+                return;
+            };
+            viewer.set_visible(true);
+            viewer.device().watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
+            let draws = std::thread::spawn({
+                let viewer = Arc::clone(&viewer);
+                move || (0..5).filter(|_| viewer.clear().is_ok()).count()
+            });
+            let deadline = Instant::now() + PATIENCE;
+            while !draws.is_finished() {
+                assert!(Instant::now() < deadline, "a draw waits for the UI thread");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            draws.join().unwrap();
+            let inner = Arc::downgrade(&viewer.inner);
+            drop(viewer);
+            wait_until("the viewer's thread stayed", || inner.strong_count() == 0);
+        }
+    }
+
+    /// The last reference goes on a thread that draws, while the UI resizes.
+    #[test]
+    fn a_viewer_can_go_while_others_draw_and_resize() {
+        let parent = HiddenWindow::new();
+        for round in 0..6 {
+            let Some(viewer) = viewer(&parent) else {
+                return;
+            };
+            viewer.set_visible(true);
+            let hwnd = viewer.window.hwnd();
+            let inner = Arc::downgrade(&viewer.inner);
+            let stop = Arc::new(AtomicBool::new(false));
+            let draw = |regrade: bool| {
+                let (viewer, stop) = (Arc::clone(&viewer), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut drawn = 0;
+                    while !stop.load(Ordering::Relaxed) || drawn == 0 {
+                        let result = if regrade {
+                            viewer.regrade(look()).map(|_| ())
+                        } else {
+                            viewer.show(cpu_frame(32), look()).map(|_| ())
+                        };
+                        result.expect("a draw while the viewer resizes");
+                        drawn += 1;
+                    }
+                })
+            };
+            let threads = [draw(false), draw(true)];
+            for i in 0..10 {
+                viewer.set_bounds(i, i, 64 + 8 * i as u32, 48);
+                pump();
+            }
+            if round % 2 == 0 {
+                // The UI's reference goes first: the window closes through its message queue.
+                drop(viewer);
+                stop.store(true, Ordering::Relaxed);
+            } else {
+                stop.store(true, Ordering::Relaxed);
+                wait_until("the drawing threads", || {
+                    threads.iter().all(|t| t.is_finished())
+                });
+                drop(viewer);
+            }
+            for t in threads {
+                wait_until("a drawing thread", || t.is_finished());
+                t.join().unwrap();
+            }
+            // SAFETY: plain query.
+            wait_until("the window stayed", || {
+                !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            });
+            wait_until("the viewer's thread stayed", || inner.strong_count() == 0);
         }
     }
 }

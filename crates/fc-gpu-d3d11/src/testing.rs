@@ -1,7 +1,8 @@
-//! What the crate's unit tests share: a WARP device and small frames.
+//! What the crate's unit tests share: a WARP device, small frames and a hidden parent window.
 
 use std::fmt::Display;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use fc_color::{BitDepth, ProfileRegistry, Range, YuvMatrix};
@@ -11,11 +12,16 @@ use fc_media::{
     PixelLayout, Rect, VideoFrame,
 };
 use fc_render::{ColorSetup, GradeSettings, OutputEncoding, RenderLook};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-use windows::core::Interface;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+    TranslateMessage, WINDOW_EX_STYLE, WS_OVERLAPPED,
+};
+use windows::core::{Interface, w};
 
 use crate::D3d11Device;
 
@@ -200,11 +206,75 @@ unsafe impl GpuSurface for Tracked {
     }
 }
 
-/// Waits until `done`; panics with `what` after [`PATIENCE`].
+/// A window that is never shown, for the viewer to be a child of. Belongs to the thread that
+/// made it, which must pump messages while other threads work on the child.
+pub(crate) struct HiddenWindow(pub HWND);
+
+impl HiddenWindow {
+    pub(crate) fn new() -> HiddenWindow {
+        // SAFETY: a plain window of a system class, without WS_VISIBLE.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("framecut test"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        HiddenWindow(hwnd.expect("a hidden window"))
+    }
+
+    pub(crate) fn id(&self) -> isize {
+        self.0.0 as isize
+    }
+}
+
+impl Drop for HiddenWindow {
+    fn drop(&mut self) {
+        // SAFETY: our own window, on its thread.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// Handles this thread's window messages.
+pub(crate) fn pump() {
+    let mut msg = MSG::default();
+    // SAFETY: the standard message loop, without waiting.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Pumps messages until `rx` has a message; panics with `what` after [`PATIENCE`].
+pub(crate) fn wait_for<T>(rx: &Receiver<T>, what: &str) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        pump();
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(v) => return v,
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(e) => panic!("{what}: {e}"),
+        }
+    }
+}
+
+/// Pumps messages until `done`; panics with `what` after [`PATIENCE`].
 pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
+        pump();
         std::thread::sleep(Duration::from_millis(2));
     }
 }

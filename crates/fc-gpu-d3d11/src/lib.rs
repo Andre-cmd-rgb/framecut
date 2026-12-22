@@ -23,6 +23,14 @@
 //! `target`, `prepare_plan` and `set_on_target_change`), and for export
 //! [`Renderer::begin_plan_rgba16`] with [`Renderer::finish_rgba16`].
 //!
+//! # Losing the device
+//!
+//! A driver update, a hung GPU or an unplugged adapter ends a device for good. The device
+//! says so (`fc_media::GpuDevice::lost`), whoever finds out first: a failed draw, or its own
+//! notice while nothing is drawn. The sinks then replace device, renderer and swap chain and
+//! call the target listener; frames, decoders and plans of the old device are the engine's to
+//! make anew ([`Viewer::set_on_target_change`]).
+//!
 //! On other platforms only [`GRADE_HLSL`] and [`COMPOSITE_HLSL`] are built (the shader
 //! translation and its portability checks run everywhere); their adapters live in their own
 //! crates.
