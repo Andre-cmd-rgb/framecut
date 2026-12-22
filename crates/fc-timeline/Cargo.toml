@@ -9,7 +9,8 @@ publish.workspace = true
 [dependencies]
 fc-core.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Numbers in grades and levels come back from a file exactly as they were saved.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 
 [lints]
