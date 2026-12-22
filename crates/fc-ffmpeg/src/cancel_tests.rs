@@ -283,7 +283,10 @@ fn a_seek_into_damage_shows_the_last_picture_before_it() {
 /// A session whose decoder was opened with a device that then doesn't take the stream: its
 /// frames come out in software, as they do when a GPU lacks the profile. (No real device: the
 /// decoder never sees it.)
-fn turned_down(path: &Path, hardware: HardwarePreference) -> (FfmpegVideoSession, DeviceKey) {
+pub(super) fn turned_down(
+    path: &Path,
+    hardware: HardwarePreference,
+) -> (FfmpegVideoSession, DeviceKey) {
     static DEVICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let mut s = open(path, 2);
     let kind = HwDeviceKind::PREFERENCE[0];

@@ -12,7 +12,7 @@ use fc_media::{
     VideoCodec, VideoEncoding,
 };
 use ffmpeg_next::ffi;
-use ffmpeg_next::packet::Ref as _;
+use ffmpeg_next::packet::{Mut as _, Ref as _};
 
 use crate::encode::{self, Candidate, CodecCtx, Family, OpenEncoder, Packet};
 use crate::frames::OwnedFrame;
@@ -58,6 +58,8 @@ pub struct Clip {
     /// Keyframe distance.
     pub gop: u32,
     pub color: ColorTags,
+    /// What the container says instead of `color`, which only the stream carries then.
+    pub container_color: Option<ColorTags>,
     /// Timestamps start this many frames before zero, which MP4 and MOV files hide with an
     /// edit list.
     pub hidden: i64,
@@ -93,6 +95,7 @@ impl Clip {
             height: 96,
             gop: 12,
             color: REC709,
+            container_color: None,
             hidden: 0,
             same_time: Vec::new(),
             container: Container::Mov,
@@ -184,6 +187,13 @@ impl Clip {
             assert!(r >= 0, "{}", av_err(r));
             let st = ffi::avformat_new_stream(oc, ptr::null());
             assert!(ffi::avcodec_parameters_from_context((*st).codecpar, ctx.0) >= 0);
+            if let Some(color) = &self.container_color {
+                let par = &mut *(*st).codecpar;
+                par.color_primaries = encode::primaries(&color.primaries);
+                par.color_trc = encode::transfer(&color.transfer);
+                par.color_space = encode::matrix(&color.matrix);
+                par.color_range = encode::range(color.range);
+            }
             (*st).time_base = ffi::AVRational { num: 1, den: 2400 };
             (*st).avg_frame_rate = (*ctx.0).framerate;
             assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
@@ -282,6 +292,64 @@ fn picture(video: &VideoEncoding, pix: ffi::AVPixelFormat, n: i64) -> OwnedFrame
         }
     }
     frame
+}
+
+/// One MOV file with the pictures of `files`, clips of one codec and size, one after another,
+/// and the parameter sets of each.
+pub fn join(files: &[&Path], name: &str) -> TempFile {
+    let out = TempFile::new(&format!("{name}.mov"));
+    // SAFETY: a muxer of our own, given packets of open inputs; every result is checked.
+    unsafe {
+        let c_path = crate::c_path(&out).unwrap();
+        let mut oc = ptr::null_mut();
+        let r = ffi::avformat_alloc_output_context2(
+            &mut oc,
+            ptr::null(),
+            c"mov".as_ptr(),
+            c_path.as_ptr(),
+        );
+        assert!(r >= 0, "{}", av_err(r));
+        let st = ffi::avformat_new_stream(oc, ptr::null());
+        assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
+        let mut from = 0;
+        for (i, file) in files.iter().enumerate() {
+            let mut input = crate::open_container(file).unwrap();
+            let source = *(*input.as_ptr()).streams;
+            let par = &*(*source).codecpar;
+            if i == 0 {
+                assert!(ffi::avcodec_parameters_copy((*st).codecpar, par) >= 0);
+                (*(*st).codecpar).codec_tag = 0;
+                (*st).time_base = (*source).time_base;
+                assert!(ffi::avformat_write_header(oc, ptr::null_mut()) >= 0);
+            }
+            let mut packet = ffmpeg_next::Packet::empty();
+            let (mut first, mut end) = (i > 0, from);
+            while crate::read_packet(&mut packet, &mut input).is_ok() {
+                let p = packet.as_mut_ptr();
+                if std::mem::take(&mut first) {
+                    let size = par.extradata_size as usize;
+                    let data = ffi::av_packet_new_side_data(
+                        p,
+                        ffi::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
+                        size,
+                    );
+                    assert!(!data.is_null());
+                    ptr::copy_nonoverlapping(par.extradata, data, size);
+                }
+                ffi::av_packet_rescale_ts(p, (*source).time_base, (*st).time_base);
+                (*p).pts += from;
+                (*p).dts += from;
+                end = end.max((*p).pts + (*p).duration);
+                let r = ffi::av_interleaved_write_frame(oc, p);
+                assert!(r >= 0, "{}", av_err(r));
+            }
+            from = end;
+        }
+        assert!(ffi::av_write_trailer(oc) >= 0);
+        ffi::avio_closep(&mut (*oc).pb);
+        ffi::avformat_free_context(oc);
+    }
+    out
 }
 
 /// A packet as the demuxer returns it.

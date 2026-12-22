@@ -27,7 +27,7 @@ use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::{Mut as _, Ref as _};
 
-use crate::convert::{self, NOPTS, cstr};
+use crate::convert::{self, NOPTS, RawColor, cstr};
 use crate::damage::{self, PacketTag, PictureWatch, Reading};
 use crate::frames::{FfmpegCpuFrame, FfmpegHwFrame, OwnedFrame};
 use crate::hw::{self, DeviceKey, FormatKey, HwDevice, HwDeviceKind};
@@ -306,8 +306,14 @@ pub struct FfmpegVideoSession {
     pending: Option<VideoFrame>,
     packet: ffmpeg_next::Packet,
     ahead: Ahead,
-    /// Parameter sets of a newly switched-in source, sent with its first packet.
+    /// The parameter sets (codec extradata) the decoder was given last: when it was opened,
+    /// or with a packet.
+    extradata: Vec<u8>,
+    /// Others the input goes on with (a newly opened one, or where the file changes them),
+    /// to be sent with the next packet.
     new_extradata: Option<Vec<u8>>,
+    /// What the container says about color. Decoders keep it for streams that say nothing.
+    container_color: RawColor,
     /// Packets sent and pictures received so far, for traces.
     counters: DecodeCounters,
     /// Where the demuxer must be moved (stream ticks) before decoding on: a seek asked for,
@@ -572,6 +578,12 @@ impl FfmpegVideoSession {
         }
         let tb = convert::time_base(st.time_base().into())
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
+        let params = st.parameters();
+        // SAFETY: parameters of a stream of an open input.
+        let (sets, container_color) = unsafe {
+            let par = &*params.as_ptr();
+            (extradata(par).to_vec(), convert::codecpar_color(par))
+        };
         discard_other_streams(&mut input, index);
 
         let try_hw = prefs.hardware != HardwarePreference::Avoid;
@@ -598,7 +610,9 @@ impl FfmpegVideoSession {
             pending: None,
             packet: ffmpeg_next::Packet::empty(),
             ahead: Ahead::Nothing,
+            extradata: sets,
             new_extradata: None,
+            container_color,
             counters: DecodeCounters::default(),
             reposition: None,
             broken: false,
@@ -639,6 +653,10 @@ impl FfmpegVideoSession {
                     if let Some(s) = &mut self.strict {
                         s.reading.note(packet);
                     }
+                    if let Some(sets) = packet_extradata(&self.packet) {
+                        // The demuxer says so once, and this packet may never be sent.
+                        self.new_extradata = Some(sets.to_vec());
+                    }
                     if damage::is_empty(packet) {
                         continue;
                     }
@@ -655,11 +673,63 @@ impl FfmpegVideoSession {
         Ok(())
     }
 
+    /// Whether the open decoder would decode a stream of its own codec and format as one
+    /// opened for it does, given what decoders keep: parameter sets, and what the container
+    /// said about color and the order of pictures.
+    fn takes(&self, par: &ffi::AVCodecParameters, color: RawColor) -> bool {
+        use ffi::AVCodecID as Id;
+        // SAFETY: the open decoder's context.
+        let ctx = unsafe { &*self.decoder.inner.as_ptr() };
+        let new = extradata(par);
+        let same_sets = new == self.extradata;
+        // Of the decoders FFmpeg has, these take new parameter sets with a packet. Without
+        // any, the stream's packets may not even be framed like the last one's.
+        let takes_sets = matches!(par.codec_id, Id::AV_CODEC_ID_H264 | Id::AV_CODEC_ID_HEVC);
+        if !same_sets && (!takes_sets || new.is_empty()) {
+            return false;
+        }
+        // H.264 needn't say how many pictures it reorders; the decoder then starts from the
+        // container's word and drops pictures until it knows better.
+        if par.video_delay > ctx.has_b_frames {
+            return false;
+        }
+        // These say what their colors are with every keyframe, even that they are unknown.
+        // Other decoders keep the container's tags, or the last stream's, for a stream that
+        // says nothing, and there is no way to take them back (each decoding thread has its
+        // own). Then both must come out the same: the same containers' tags, with streams
+        // that say the same, or that say what the container does.
+        let says = matches!(
+            par.codec_id,
+            Id::AV_CODEC_ID_HEVC | Id::AV_CODEC_ID_PRORES | Id::AV_CODEC_ID_AV1
+        );
+        // SAFETY: as above.
+        let kept = unsafe { convert::context_color(ctx) };
+        says || color == self.container_color
+            && (same_sets && !new.is_empty() || self.place.is_some() && kept == color)
+    }
+
+    /// The parameter sets in the input's header.
+    fn header_parameter_sets(&self) -> Vec<u8> {
+        self.input.stream(self.stream).map_or(Vec::new(), |st| {
+            let params = st.parameters();
+            // SAFETY: parameters of a stream of an open input.
+            extradata(unsafe { &*params.as_ptr() }).to_vec()
+        })
+    }
+
+    /// After opening an input: sends its parameter sets with the next packet, if the decoder
+    /// was given others last.
+    fn renew_parameter_sets(&mut self) {
+        let sets = self.header_parameter_sets();
+        self.new_extradata = (sets != self.extradata && !sets.is_empty()).then_some(sets);
+    }
+
     /// Sends the packet in `ahead`, which stays there while the decoder takes no more.
     fn send(&mut self, skipped: &mut u32) -> Result<(), MediaError> {
-        if let Some(data) = &self.new_extradata {
-            // SAFETY: side data of exactly `data.len()` bytes, owned by the packet (and
-            // replacing what an earlier try attached).
+        if let Some(data) = &self.new_extradata
+            && packet_extradata(&self.packet).is_none()
+        {
+            // SAFETY: side data of exactly `data.len()` bytes, owned by the packet.
             unsafe {
                 let sd = ffi::av_packet_new_side_data(
                     self.packet.as_mut_ptr(),
@@ -687,7 +757,9 @@ impl FfmpegVideoSession {
         }
         // Any other error is about decoding: the packet was taken.
         self.ahead = Ahead::Nothing;
-        self.new_extradata = None;
+        if let Some(sent) = self.new_extradata.take() {
+            self.extradata = sent;
+        }
         if r < 0 {
             return self.skip_damage("send packet", r, skipped);
         }
@@ -932,6 +1004,7 @@ impl FfmpegVideoSession {
         self.broken = false;
         // The decoder held packets of the closed input.
         self.flush(None);
+        self.renew_parameter_sets();
         Ok(())
     }
 
@@ -1027,6 +1100,12 @@ impl FfmpegVideoSession {
 
     fn reopen_software(&mut self, reason: &str) -> Result<(), MediaError> {
         let (mut decoder, _) = open_decoder(&self.input, self.stream, &self.prefs, false)?;
+        // It starts with the parameter sets in the container's header, the input goes on from
+        // the ones it brought last.
+        let last = std::mem::take(&mut self.extradata);
+        let last = self.new_extradata.take().unwrap_or(last);
+        self.extradata = self.header_parameter_sets();
+        self.new_extradata = (last != self.extradata).then_some(last);
         self.strict = self.strict.is_some().then(|| Strict::new(&mut decoder));
         self.held = None;
         self.ahead = Ahead::Nothing;
@@ -1249,6 +1328,46 @@ pub(crate) fn best_ts(f: &ffi::AVFrame) -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether a stream of this profile and pixel layout can be decoded by `ctx`, as far as is
+/// known. A hardware context reports its surface format; the stream's layout is in
+/// `sw_pix_fmt` then. A different layout would need another surface pool (or isn't decodable
+/// on the GPU at all), so it takes a new decoder.
+fn same_layout(ctx: &ffi::AVCodecContext, profile: i32, layout: i32) -> bool {
+    const NONE: i32 = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
+    let old = if ctx.sw_pix_fmt as i32 != NONE {
+        ctx.sw_pix_fmt
+    } else {
+        ctx.pix_fmt
+    } as i32;
+    let same = |a: i32, b: i32, unknown: i32| a == b || a == unknown || b == unknown;
+    same(profile, ctx.profile, ffi::AV_PROFILE_UNKNOWN) && same(layout, old, NONE)
+}
+
+/// A stream's parameter sets, as its container stores them.
+fn extradata(par: &ffi::AVCodecParameters) -> &[u8] {
+    match usize::try_from(par.extradata_size) {
+        // SAFETY: FFmpeg keeps `extradata_size` bytes there.
+        Ok(n) if n > 0 && !par.extradata.is_null() => unsafe {
+            std::slice::from_raw_parts(par.extradata, n)
+        },
+        _ => &[],
+    }
+}
+
+/// The parameter sets a packet brings for its decoder, if any.
+fn packet_extradata(packet: &ffmpeg_next::Packet) -> Option<&[u8]> {
+    let mut size = 0;
+    // SAFETY: a live packet, which owns its side data; `size` is how much there is.
+    unsafe {
+        let data = ffi::av_packet_get_side_data(
+            packet.as_ptr(),
+            ffi::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
+            &mut size,
+        );
+        (!data.is_null() && size > 0).then(|| std::slice::from_raw_parts(data, size))
+    }
+}
+
 fn session_info(
     decoder: &Decoder,
     keep_on_gpu: bool,
@@ -1295,46 +1414,20 @@ impl VideoSession for FfmpegVideoSession {
         };
         let params = st.parameters();
         // SAFETY: parameters of an open input and the decoder's open context.
-        let (compatible, extradata) = unsafe {
-            let par = &*params.as_ptr();
-            let ctx = &*self.decoder.inner.as_ptr();
-            // The new stream's profile and layout, which MOV headers often leave out.
-            let (profile, format) = if par.codec_id == ctx.codec_id {
-                format_key(&params, ctx.codec)
-                    .map_or((par.profile, par.format), |k| (k.profile, k.format))
-            } else {
-                (par.profile, par.format)
-            };
-            // A hardware context reports its surface format; the stream's layout is in
-            // `sw_pix_fmt` then. A different layout would need another surface pool (or
-            // isn't decodable on the GPU at all), so it takes a new decoder.
-            let layout = if ctx.sw_pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-                ctx.sw_pix_fmt
-            } else {
-                ctx.pix_fmt
-            } as i32;
-            let unknown = |v: i32, none: i32| v == none;
-            let none_fmt = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
-            let same = par.codec_type == ffi::AVMediaType::AVMEDIA_TYPE_VIDEO
-                && par.codec_id == ctx.codec_id
-                && par.width == ctx.width
-                && par.height == ctx.height
-                && (unknown(profile, ffi::AV_PROFILE_UNKNOWN)
-                    || unknown(ctx.profile, ffi::AV_PROFILE_UNKNOWN)
-                    || profile == ctx.profile)
-                && (unknown(format, none_fmt) || unknown(layout, none_fmt) || format == layout);
-            let bytes = |p: *const u8, n: i32| -> &[u8] {
-                if p.is_null() || n <= 0 {
-                    &[]
-                } else {
-                    std::slice::from_raw_parts(p, n as usize)
-                }
-            };
-            let new = bytes(par.extradata, par.extradata_size);
-            let old = bytes(ctx.extradata, ctx.extradata_size);
-            (same, (new != old && !new.is_empty()).then(|| new.to_vec()))
-        };
-        if !compatible {
+        let (par, ctx) = unsafe { (&*params.as_ptr(), &*self.decoder.inner.as_ptr()) };
+        if par.codec_type != ffi::AVMediaType::AVMEDIA_TYPE_VIDEO || par.codec_id != ctx.codec_id {
+            return Ok(false);
+        }
+        // The new stream's profile and layout, which MOV headers often leave out.
+        let format = format_key(&params, ctx.codec);
+        let (profile, layout) = format.map_or((par.profile, par.format), |k| (k.profile, k.format));
+        // SAFETY: as above.
+        let color = unsafe { convert::codecpar_color(par) };
+        if par.width != ctx.width
+            || par.height != ctx.height
+            || !same_layout(ctx, profile, layout)
+            || !self.takes(par, color)
+        {
             return Ok(false);
         }
         discard_other_streams(&mut input, index);
@@ -1342,10 +1435,11 @@ impl VideoSession for FfmpegVideoSession {
         self.stream = index;
         self.tb = tb;
         self.path = path.to_path_buf();
-        self.new_extradata = extradata;
         let (num, den) = (tb.as_rational().num(), tb.as_rational().den());
         // Drops references to the old stream's frames.
         self.flush(None);
+        self.renew_parameter_sets();
+        self.container_color = color;
         // SAFETY: valid open decoder. The time base came from an AVRational, so it fits.
         unsafe {
             (*self.decoder.ptr()).pkt_timebase = ffi::AVRational {
@@ -1357,6 +1451,9 @@ impl VideoSession for FfmpegVideoSession {
         self.reposition = None;
         self.broken = false;
         self.place = None;
+        // The device may turn down this stream although it took the last one.
+        self.decoder.format = format;
+        self.verified = self.decoder.hw.is_none();
         Ok(true)
     }
 
@@ -1398,6 +1495,10 @@ impl VideoSession for FfmpegVideoSession {
 #[cfg(test)]
 #[path = "cancel_tests.rs"]
 mod cancel_tests;
+
+#[cfg(test)]
+#[path = "switch_tests.rs"]
+mod switch_tests;
 
 #[cfg(test)]
 mod tests {

@@ -191,13 +191,54 @@ const RANGES: [ffi::AVColorRange; 3] = [
     ffi::AVColorRange::AVCOL_RANGE_JPEG,
 ];
 
-// Frame fields of these types are read as `i32` by `frame_color_tags`.
+// Fields of these types are read as `i32` by `raw_color`.
 const _: () = assert!(
     size_of::<ffi::AVColorSpace>() == 4
         && size_of::<ffi::AVColorPrimaries>() == 4
         && size_of::<ffi::AVColorTransferCharacteristic>() == 4
         && size_of::<ffi::AVColorRange>() == 4
 );
+
+/// Color tags as FFmpeg stores them: matrix, primaries, transfer and range, as plain numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawColor {
+    pub space: i32,
+    pub primaries: i32,
+    pub transfer: i32,
+    pub range: i32,
+}
+
+/// Reads the color fields behind `$at` (whose matrix field is `$space`) as numbers.
+macro_rules! raw_color {
+    ($at:expr, $space:ident) => {
+        RawColor {
+            space: ptr::addr_of!((*$at).$space).cast::<i32>().read(),
+            primaries: ptr::addr_of!((*$at).color_primaries).cast::<i32>().read(),
+            transfer: ptr::addr_of!((*$at).color_trc).cast::<i32>().read(),
+            range: ptr::addr_of!((*$at).color_range).cast::<i32>().read(),
+        }
+    };
+}
+
+/// The color tags a decoder holds, for pictures that say nothing themselves.
+///
+/// # Safety
+///
+/// `ctx` points to a live codec context.
+pub unsafe fn context_color(ctx: *const ffi::AVCodecContext) -> RawColor {
+    // SAFETY: the fields are 4-byte integers in C (checked above) inside a live context.
+    unsafe { raw_color!(ctx, colorspace) }
+}
+
+/// The color tags a container gives a stream.
+///
+/// # Safety
+///
+/// `par` points to live codec parameters.
+pub unsafe fn codecpar_color(par: *const ffi::AVCodecParameters) -> RawColor {
+    // SAFETY: the fields are 4-byte integers in C (checked above) inside live parameters.
+    unsafe { raw_color!(par, color_space) }
+}
 
 /// The color tags of a decoded frame, read as plain numbers. Decoders store what the
 /// bitstream says (ProRes copies its header bytes, for one), which need not be a variant of
@@ -208,14 +249,8 @@ const _: () = assert!(
 /// `frame` points to a live frame.
 pub unsafe fn frame_color_tags(frame: *const ffi::AVFrame) -> ColorTags {
     // SAFETY: the fields are 4-byte integers in C (checked above) inside a live frame.
-    unsafe {
-        color_tags_raw(
-            ptr::addr_of!((*frame).colorspace).cast::<i32>().read(),
-            ptr::addr_of!((*frame).color_primaries).cast::<i32>().read(),
-            ptr::addr_of!((*frame).color_trc).cast::<i32>().read(),
-            ptr::addr_of!((*frame).color_range).cast::<i32>().read(),
-        )
-    }
+    let c = unsafe { raw_color!(frame, colorspace) };
+    color_tags_raw(c.space, c.primaries, c.transfer, c.range)
 }
 
 pub fn pixel_layout(format: ffi::AVPixelFormat) -> PixelLayout {
@@ -263,15 +298,9 @@ pub fn pixel_layout(format: ffi::AVPixelFormat) -> PixelLayout {
 ///
 /// `par` points to live codec parameters.
 pub unsafe fn codecpar_color_tags(par: *const ffi::AVCodecParameters) -> ColorTags {
-    // SAFETY: the fields are 4-byte integers in C (checked above) inside live parameters.
-    unsafe {
-        color_tags_raw(
-            ptr::addr_of!((*par).color_space).cast::<i32>().read(),
-            ptr::addr_of!((*par).color_primaries).cast::<i32>().read(),
-            ptr::addr_of!((*par).color_trc).cast::<i32>().read(),
-            ptr::addr_of!((*par).color_range).cast::<i32>().read(),
-        )
-    }
+    // SAFETY: the caller's live parameters.
+    let c = unsafe { codecpar_color(par) };
+    color_tags_raw(c.space, c.primaries, c.transfer, c.range)
 }
 
 /// Color tags from their numbers, without trusting them: numbers that are no variant of
