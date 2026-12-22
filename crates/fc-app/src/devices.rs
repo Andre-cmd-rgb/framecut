@@ -47,6 +47,14 @@ pub enum DeviceReport {
     Sound(SoundOutput),
 }
 
+impl DeviceReport {
+    /// Whether this comes from a viewer replaced since: it says that pictures show, while the
+    /// viewer in use doesn't (`works`).
+    fn is_outdated(&self, works: bool) -> bool {
+        !works && *self == DeviceReport::Video(Ok(()))
+    }
+}
+
 /// What the workspace does about a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Next {
@@ -305,6 +313,10 @@ impl Workspace {
 
     /// A device stopped working or works again.
     pub(crate) fn device_report(&mut self, report: DeviceReport, cx: &mut Context<Self>) {
+        let works = self.hub.as_ref().is_some_and(|h| !h.viewer_fails());
+        if report.is_outdated(works) {
+            return;
+        }
         let sound = matches!(report, DeviceReport::Sound(_));
         let next = self.devices.hear(report);
         if next == Next::AwaitRepair {
@@ -479,6 +491,15 @@ mod tests {
         assert_eq!(d.video, None);
         // The next time counts anew.
         assert_eq!(d.hear(failed("reset")), Next::AwaitRepair);
+    }
+
+    #[test]
+    fn only_the_viewer_in_use_says_that_video_works() {
+        let shows = DeviceReport::Video(Ok(()));
+        assert!(!shows.is_outdated(true));
+        assert!(shows.is_outdated(false), "the last word of one replaced");
+        assert!(!failed("reset").is_outdated(false));
+        assert!(!DeviceReport::Sound(SoundOutput::Works).is_outdated(false));
     }
 
     #[test]
