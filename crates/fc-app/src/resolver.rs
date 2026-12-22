@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use fc_catalog::{Catalog, CatalogEntry, SourceFile, SourceRole};
+use fc_catalog::{Catalog, CatalogEntry, ExportGate, SourceFile, SourceRole};
 use fc_color::{BitDepth, InputProfile, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{ColorRange, MatrixCoefficients};
@@ -26,6 +26,9 @@ struct Sources {
     original: Option<ResolvedSource>,
     /// The verified, enabled camera proxy.
     proxy: Option<ResolvedSource>,
+    name: String,
+    /// Why it can't be exported until the user chooses an input profile.
+    unsupported_color: Option<String>,
 }
 
 /// A snapshot of where every catalogued source is and how to color it.
@@ -74,6 +77,14 @@ impl SourceResolver for CatalogResolver {
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.sources.get(&media)?.original.clone()
     }
+
+    fn name(&self, media: MediaId) -> Option<String> {
+        Some(self.sources.get(&media)?.name.clone())
+    }
+
+    fn unsupported_color(&self, media: MediaId) -> Option<String> {
+        self.sources.get(&media)?.unsupported_color.clone()
+    }
 }
 
 fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
@@ -99,7 +110,14 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
         ),
         SourceRole::Original => None,
     };
-    Sources { original, proxy }
+    let diagnosis = entry.profile_diagnosis(profiles);
+    Sources {
+        original,
+        proxy,
+        name: entry.file_name(),
+        unsupported_color: (diagnosis.export_gate() == ExportGate::Block)
+            .then(|| diagnosis.explanation()),
+    }
 }
 
 fn resolve(

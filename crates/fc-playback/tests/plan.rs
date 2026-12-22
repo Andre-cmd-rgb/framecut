@@ -2036,6 +2036,38 @@ fn title_batches_finish_beyond_queue_capacity_and_unpin_old_sizes() {
 }
 
 #[test]
+fn export_takes_the_titles_of_one_frame_at_a_time() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    tl.generator(0, title("One", Time::ZERO, Time::ZERO), 0, 10);
+    tl.generator(0, title("Two", Time::ZERO, Time::ZERO), 10, 10);
+    let program = tl.program();
+    let cache = TitleCache::default();
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    let mut titles = TitleBindings::empty();
+    for n in 0..20 {
+        eval.evaluate_into(n, 0, &mut slot);
+        assert_eq!(titles.cover(&slot), n % 10 != 0, "frame {n}");
+        if !titles.cover(&slot) {
+            titles = TitleBindings::for_slot(&program, &slot, 192, 108, &cache);
+        }
+        let Input::Title(id) = slot.layers[0].a.input else {
+            panic!()
+        };
+        assert!(titles.get(id).is_some(), "ready at once");
+        assert!(!titles.is_complete(), "only what the frame shows");
+    }
+    assert_eq!(cache.renders(), 2);
+    // Bindings of another program cover nothing, whatever the title's number.
+    assert!(!titles.cover(&{
+        let other = tl.program();
+        let mut slot = other.slot();
+        Evaluator::new(&other).evaluate_into(19, 0, &mut slot);
+        slot
+    }));
+}
+
+#[test]
 fn a_transition_replaces_only_the_joined_title_fade() {
     let mut tl = Tl::new(FrameRate::FPS_24, 1);
     let spec = title("Guide", tl.f(8), tl.f(4));

@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_core::{Rational, Time};
-use fc_media::{DecodeControl, DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession};
+use fc_media::{
+    DecodeControl, DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession,
+    VideoSessionInfo,
+};
 
 /// How far ahead a forward jump may be before seeking beats decoding through.
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
@@ -161,6 +164,11 @@ impl Cursor {
             self.need_next = true;
         }
         Ok(self.current.clone())
+    }
+
+    /// How the session decodes.
+    pub fn info(&self) -> &VideoSessionInfo {
+        self.session.info()
     }
 
     /// The presentation time of the frame after the current one: with the current frame's,

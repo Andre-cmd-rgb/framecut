@@ -16,6 +16,7 @@ use std::time::Duration;
 use fc_core::{ClipId, FrameRate, Time};
 use fc_media::{
     DecodeControl, DecodePreferences, FrameData, MediaError, ProviderRegistry, VideoFrame,
+    VideoSessionInfo,
 };
 use fc_power::CompositionLimits;
 
@@ -245,6 +246,18 @@ impl RunCursor {
     /// The decode path for traces, such as `hw:d3d11va`.
     pub fn label(&self) -> &Arc<str> {
         &self.cursor.label
+    }
+
+    /// How the session decodes, for reports.
+    pub fn info(&self) -> &VideoSessionInfo {
+        self.cursor.info()
+    }
+
+    /// The presentation time of the picture after the last one given: `None` when that was the
+    /// last of the stream. Export compares it with the picture's length to find pictures that
+    /// are missing.
+    pub fn next_pts(&self) -> Option<Time> {
+        self.cursor.next_pts()
     }
 
     /// Seeks since the session opened.

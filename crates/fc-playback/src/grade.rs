@@ -61,6 +61,15 @@ impl GradeParams {
         let op = ops.iter().rev().find(|o| o.kind == GRADE_KIND)?;
         serde_json::from_value(op.params.clone()).ok()
     }
+
+    /// Where the LUT reads the picture, or `None` for a `lut_input` this build doesn't know.
+    pub fn lut_input(&self) -> Option<LutInput> {
+        match self.lut_input.as_str() {
+            "log" => Some(LutInput::SourceLog),
+            "display" => Some(LutInput::Display),
+            _ => None,
+        }
+    }
 }
 
 /// Loads LUT files once and shares them.
@@ -70,6 +79,13 @@ pub struct LutCache {
 }
 
 impl LutCache {
+    /// Uses `lut` for `path` from now on, whatever the file holds later: an export loads its
+    /// LUTs once, strictly, and keeps them for the whole job.
+    pub fn insert(&self, path: impl Into<PathBuf>, lut: Arc<Lut3d>) {
+        let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(path.into(), Some(lut));
+    }
+
     pub fn get(&self, path: &Path) -> Option<Arc<Lut3d>> {
         let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(path.to_path_buf())
@@ -97,11 +113,7 @@ impl LutCache {
                 .map(|lut| LutSetup {
                     lut,
                     strength: params.lut_strength,
-                    input: if params.lut_input == "display" {
-                        LutInput::Display
-                    } else {
-                        LutInput::SourceLog
-                    },
+                    input: params.lut_input().unwrap_or(LutInput::SourceLog),
                 }),
         }
     }
@@ -121,6 +133,26 @@ mod tests {
         let op = g.to_operation(7);
         assert_eq!(GradeParams::from_operations(&[op]).unwrap(), g);
         assert!(GradeParams::from_operations(&[]).is_none());
+    }
+
+    #[test]
+    fn an_inserted_lut_replaces_the_file() {
+        let luts = LutCache::default();
+        let path = Path::new("no-such-folder/look.cube");
+        assert!(luts.get(path).is_none(), "nothing there");
+        let lut = Arc::new(Lut3d::identity(2).unwrap());
+        luts.insert(path, lut.clone());
+        assert!(Arc::ptr_eq(&luts.get(path).unwrap(), &lut));
+        let mut g = GradeParams {
+            lut: Some(path.into()),
+            lut_input: "display".into(),
+            ..Default::default()
+        };
+        let setup = luts.settings(&g).lut.unwrap();
+        assert_eq!(setup.input, LutInput::Display);
+        assert!(Arc::ptr_eq(&setup.lut, &lut));
+        g.lut_input = "scene".into();
+        assert_eq!(g.lut_input(), None, "a mode from a newer build");
     }
 
     #[test]
