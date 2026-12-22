@@ -11,7 +11,8 @@ user, without administrator rights, into `%LOCALAPPDATA%\Programs\Framecut`:
 ```text
 Framecut.exe          launcher: checks app\ against manifest.txt, then starts the app
 app\framecut.exe      the app (static C runtime) and the FFmpeg DLLs it imports
-licenses\             our notice, FFmpeg's LGPL and build notes, font licenses, Rust crate notices
+licenses\             our notice; FFmpeg's LGPLv3 and GPLv3, source and libraries; font licenses;
+                      Rust crate and standard library notices
 uninstall.exe         the setup without program files
 setup\                a copy of the full setup, so Repair works offline
 build.txt             version, commit, toolchain, system DLLs each module imports
@@ -120,15 +121,20 @@ outcome there instead of showing dialogs (exit codes in `fc_installer::launcher_
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
-It builds `fc-app` and `fc-installer` with the static C runtime (`target/package`), lays out
-`dist/Framecut/`, checks each executable's DependentLoadFlags (see Launcher), copies only the
-FFmpeg DLLs the app imports (and fails if any module imports, directly or delay-loaded, a DLL
-that is neither packaged nor in System32, or that comes with a Visual C++ redistributable, a
-GPU driver or an old DirectX runtime rather than with every Windows), writes the
-notices (`framecut-pack notices` reads `cargo metadata`) and `build.txt`, writes the manifest,
-zips the folder, appends the folder to `framecut-setup.exe` (`framecut-pack setup`), checks
-the result (`framecut-pack verify`), and copies `framecut-pack.exe` and the bare setup to
-`dist/test-tools` and `dist/test-tools.zip` for the installer test (not for users). It runs
+It builds `fc-app` and `fc-installer` with the static C runtime and exactly `Cargo.lock`'s
+crates (`target/package`), checks that each executable has its application manifest and version
+information, lays out `dist/Framecut/`, checks each executable's DependentLoadFlags (see
+Launcher), and copies the FFmpeg DLLs the app imports. It fails if those aren't exactly the
+five it lists, if they aren't the pinned version or have GPL or nonfree parts, or if any module
+imports, directly or delay-loaded, a DLL that is neither packaged nor in System32, or that
+comes with a Visual C++ redistributable, a GPU driver or an old DirectX runtime rather than with
+every Windows. Then it writes the licenses and notices (FFmpeg's from
+[`third_party/`](../third_party/README.md), the crates' with `framecut-pack notices`, which
+reads `cargo metadata`) and `build.txt`, checks that nothing else got in, writes the manifest,
+zips the folder, appends the folder to `framecut-setup.exe` (`framecut-pack setup`) and checks
+the result (`framecut-pack verify`). Not for users: `dist/Framecut-symbols-windows-x64.zip`
+(debug symbols of these executables, for reading crash reports) and `dist/test-tools`, also
+zipped (`framecut-pack.exe`, the bare setup and a test movie, for the installer test). It runs
 unattended, so it runs on a GitHub Windows runner (`scripts/remote.sh --artifact package`) and
 the tests use the downloaded package. The setup's program files are zlib streams appended
 after the executable's image (`payload.rs`); Authenticode signing covers them.

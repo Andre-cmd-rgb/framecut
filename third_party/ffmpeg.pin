@@ -1,6 +1,7 @@
 # The FFmpeg build Framecut is compiled against and ships: the one place that names it.
-# Read by scripts/fetch-ffmpeg.ps1, scripts/fetch-ffmpeg.sh, scripts/package.ps1 and the
-# workflows (.github/actions/ffmpeg). KEY=value, no quotes, no spaces around "=".
+# Read by scripts/fetch-ffmpeg.ps1, scripts/fetch-ffmpeg.sh, scripts/ffmpeg-notices.sh,
+# scripts/package.ps1 and the workflows (.github/actions/ffmpeg). KEY=value, no quotes, no
+# spaces around "=".
 # How to move it: third_party/README.md, "Moving the pin".
 #
 # FFmpeg-Builds deletes a daily build after 14 days and keeps the last build of each month for

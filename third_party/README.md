@@ -14,7 +14,9 @@ Get it with `powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1` 
 
 The bindings need libclang at build time. On Windows install LLVM (`winget install LLVM.LLVM`); bindgen finds it in `C:\Program Files\LLVM\bin`, or set `LIBCLANG_PATH`.
 
-**This is a stopgap.** It is a large general-purpose build (networking, many external libraries). Before a public release, replace it with our own minimal LGPL build as described in [ARCHITECTURE.md](../ARCHITECTURE.md#ffmpeg-integration-and-packaging), and ship its notices and source.
+**This is a stopgap.** It is a large general-purpose build (networking, many external libraries). Before a public release, replace it with our own minimal LGPL build as described in [ARCHITECTURE.md](../ARCHITECTURE.md#ffmpeg-integration-and-packaging).
+
+**What ships with it.** The package's `licenses\` holds FFmpeg's LGPLv3 and the GPLv3 it builds on, `FFmpeg-SOURCE.txt` (exact version, source, build options; written by `scripts/package.ps1`) and `FFmpeg-LIBRARIES.txt`: [`ffmpeg-libraries.txt`](ffmpeg-libraries.txt), the libraries compiled into the build with their source and license texts, made by `scripts/ffmpeg-notices.sh`.
 
 **Ports.** macOS needs a separate build (for example Homebrew for development, our own build for release). Use the same `include/` + `lib/` layout in `third_party/ffmpeg/`, or point `FFMPEG_DIR` elsewhere.
 
@@ -34,6 +36,6 @@ gh release create ffmpeg-<version> out/* --prerelease --latest=false
 ### Moving the pin
 
 1. Pick a build on [the releases page](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases): the same release branch unless the Rust bindings move too, and preferably the last build of a month. Take `win64-lgpl-shared` and `linux64-lgpl-shared` from the same build; never a `gpl` or `nonfree` one.
-2. Change every value in `ffmpeg.pin`. `FFMPEG_COMMIT` is the full hash of the commit in the version, `FFMPEG_BUILDS_COMMIT` the commit the autobuild tag points to (`git ls-remote --tags https://github.com/FFmpeg-Builds/FFmpeg-Builds`), the checksums are in the release's `checksums.sha256`. Change the table above.
+2. Change every value in `ffmpeg.pin`. `FFMPEG_COMMIT` is the full hash of the commit in the version, `FFMPEG_BUILDS_COMMIT` the commit the autobuild tag points to (`git ls-remote --tags https://github.com/FFmpeg-Builds/FFmpeg-Builds`), the checksums are in the release's `checksums.sha256`. Change the table above, then run `bash scripts/ffmpeg-notices.sh` (needs network access) and commit `ffmpeg-libraries.txt`: `scripts/package.ps1` refuses one made for another build.
 3. Run the fetch script, the whole test suite, the bench and the package job; `scripts/package.ps1` refuses DLLs that aren't the pinned version or have GPL or nonfree parts.
 4. Run **Mirror FFmpeg** if the build isn't a month's last.
