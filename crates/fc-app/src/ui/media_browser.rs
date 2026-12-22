@@ -276,7 +276,8 @@ impl Workspace {
             .role(Role::ListItem)
             .aria_label(item.name.clone())
             .aria_selected(selected)
-            .tooltip(tooltip(tip, None))
+            // Its menu opens beside it, and the tooltip would cover the first rows.
+            .when(self.menu.is_none(), |d| d.tooltip(tooltip(tip, None)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {

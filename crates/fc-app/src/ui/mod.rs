@@ -890,6 +890,7 @@ impl Workspace {
                     .add(self.media.len())
                     .add(self.selected_media)
                     .add(self.bin.also_selected())
+                    .add(self.menu.is_some())
                     .add_f32(self.frame_layout.media_width);
             }
             PanelKind::Inspector => {
