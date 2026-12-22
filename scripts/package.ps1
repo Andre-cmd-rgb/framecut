@@ -4,8 +4,8 @@
 #   dist/Framecut-Setup-windows-x64.exe   the per-user installer: one file, no administrator rights
 #   dist/Framecut-symbols-windows-x64.zip the debug symbols of exactly these executables, to read
 #                                         crash reports with (not for users)
-#   dist/test-tools/, test-tools.zip      framecut-pack.exe, the bare setup and a short movie for
-#                                         scripts/installer-test.ps1 (not for users)
+#   dist/test-tools/, test-tools.zip      framecut-pack.exe, the bare setup and a short movie and
+#                                         project for scripts/installer-test.ps1 (not for users)
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts/package.ps1 [-SkipBuild] [-TargetDir <dir>]
 #
@@ -383,6 +383,7 @@ Copy-Item $Pack, $Stub $TestTools
     -f lavfi -i 'testsrc2=size=640x360:rate=30:duration=3' -f lavfi -i 'sine=frequency=440:duration=3' `
     -c:v libopenh264 -b:v 1M -pix_fmt yuv420p -c:a aac -shortest (Join-Path $TestTools 'smoke.mp4')
 if ($LASTEXITCODE -ne 0) { throw "couldn't make the test movie" }
+Copy-Item (Join-Path $PSScriptRoot 'app-smoke-project.json') $TestTools
 $TestZip = Join-Path $DistRoot 'test-tools.zip'
 if (Test-Path $TestZip) { Remove-Item $TestZip }
 Compress-Archive -Path (Join-Path $TestTools '*') -DestinationPath $TestZip
