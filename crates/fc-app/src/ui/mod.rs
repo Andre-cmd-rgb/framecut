@@ -65,7 +65,8 @@ impl Render for TooltipView {
             .shadow_md()
             .text_size(px(TEXT_SMALL))
             .text_color(theme.text)
-            .child(self.text.clone())
+            // Long ones (why an export failed) wrap.
+            .child(div().max_w(px(420.)).child(self.text.clone()))
             .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)))
     }
 }
@@ -756,8 +757,8 @@ impl Workspace {
                             d.child(
                                 button("notice-action", action.label, theme)
                                     .h(px(20.))
+                                    // Its hover style is the button's own: a second one panics.
                                     .text_color(accent)
-                                    .hover(move |s| s.text_color(accent))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         (action.run)(this, window, cx)
                                     })),
