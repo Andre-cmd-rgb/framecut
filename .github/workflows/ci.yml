@@ -151,6 +151,10 @@ jobs:
     name: Windows (workspace)
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      # Runners have no GPU, but Direct3D's CPU rasterizer (WARP): fc-gpu-d3d11's tests run
+      # on it, and fail rather than skip if there is no Direct3D 11 device at all.
+      FRAMECUT_REQUIRE_D3D11: 1
     steps:
       - uses: actions/checkout@v7
 
@@ -197,7 +201,7 @@ jobs:
           cache-on-failure: true
 
       # No separate build step: nextest builds every test target, and clippy --all-targets
-      # checks the rest. Tests that need footage (media/) or a Direct3D 11 GPU skip themselves.
+      # checks the rest. Tests that need footage (media/) or a hardware decoder skip themselves.
       - name: Test
         run: cargo nextest run --locked --profile ci --workspace
 
@@ -208,14 +212,7 @@ jobs:
       # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: >-
-          cargo clippy --locked --no-deps --workspace --all-targets
-          --exclude fc-gpu-d3d11 -- -D warnings
-
-      # TODO: fc-gpu-d3d11 joins the strict step once its warnings are fixed (engine work).
-      - name: Clippy (warnings allowed, TODO)
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --no-deps --all-targets -p fc-gpu-d3d11
+        run: cargo clippy --locked --no-deps --workspace --all-targets -- -D warnings
 
   # Builds what `scripts/remote.sh --artifact release` builds, so main saves the release cache
   # those runs restore (artifact.yml). Same setup as the Windows job.
