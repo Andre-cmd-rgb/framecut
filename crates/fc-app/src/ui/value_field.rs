@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use fc_core::ClipId;
 use fc_timeline::TransitionId;
 use gpui::{
     AnyElement, App, Context, CursorStyle, Div, Entity, FocusHandle, Focusable, MouseButton,
@@ -20,7 +21,7 @@ use crate::theme::{Theme, mono_font};
 use crate::timecode::{copy_frames, parse_frames};
 use crate::ui::TEXT_XS;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
-use crate::ui::value_keys::ValueKeys;
+use crate::ui::value_keys::{Step, ValueKeys};
 use crate::workspace::Workspace;
 
 /// Width and height of a value box.
@@ -268,6 +269,17 @@ impl Workspace {
         }
     }
 
+    /// The clips whose value `key` is now.
+    pub(super) fn value_clips(&self, key: ValueKey) -> Vec<ClipId> {
+        match key {
+            ValueKey::Grade(_) => self.grade_target().into_iter().collect(),
+            ValueKey::Level(field) => self.level_targets(field.kind()),
+            ValueKey::TitleSize(_) => self.selection.first_clip().into_iter().collect(),
+            // The key names it.
+            ValueKey::TransitionDuration(_) => Vec::new(),
+        }
+    }
+
     /// What `key` is called where no label is drawn next to it, as for screen readers.
     pub(super) fn value_name(&self, key: ValueKey) -> String {
         match key {
@@ -498,18 +510,16 @@ impl Workspace {
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         match event {
             TextInputEvent::Commit(text) => self.commit_typing(key, text, focused, window, cx),
-            TextInputEvent::Cancel => self.close_typing(focused, window, cx),
+            TextInputEvent::Cancel => {
+                self.cancel_key_steps(cx);
+                self.close_typing(focused, window, cx);
+            }
             TextInputEvent::Step(steps) => {
                 // From what is typed, once it is a value.
                 let typed = Some(input.read(cx))
                     .filter(|i| i.model.is_changed())
                     .and_then(|i| self.value_from_text(key, i.text()));
-                if let Some((spec, value)) = self.value_of(key) {
-                    let next = spec.stepped(spec.clamp(typed.unwrap_or(value)), *steps, false);
-                    if next != value || self.value_mixed(key) {
-                        self.set_value(key, next, cx);
-                    }
-                }
+                self.step_from(key, Step::By(*steps), typed, cx);
                 if let Some((_, v)) = self.value_of(key) {
                     let text = self.value_text(key, v);
                     input.update(cx, |i, cx| {
@@ -534,6 +544,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_key_steps(cx);
         // Nothing typed over differing values: they stay.
         if text.trim().is_empty() && self.value_mixed(key) {
             self.close_typing(focused, window, cx);

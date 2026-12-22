@@ -614,6 +614,7 @@ impl Workspace {
         if self.scrubbing_source {
             self.end_source_scrub();
         }
+        let before = self.project.revision();
         // A value field's scrub previews through the grade drag; it ends both.
         if self.values.scrub.is_some() {
             self.value_scrub_end(window, cx);
@@ -622,6 +623,7 @@ impl Workspace {
         } else {
             self.end_level(true, cx);
         }
+        self.slider_released(before);
     }
 
     fn render_top_bar(

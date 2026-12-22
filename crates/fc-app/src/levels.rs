@@ -619,7 +619,7 @@ impl LevelEditor {
 
 impl Workspace {
     /// The clips `field` acts on now.
-    fn level_targets(&self, kind: TrackKind) -> Vec<ClipId> {
+    pub(crate) fn level_targets(&self, kind: TrackKind) -> Vec<ClipId> {
         targets(self.sequence(), self.selection.clips(), kind)
     }
 

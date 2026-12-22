@@ -2,16 +2,18 @@
 //! and `End` go to a slider's ends, `Enter` types a value.
 //!
 //! A held key previews live, as a drag does, and is applied when it is let go. Presses on one
-//! value that follow each other within a second are one undo step: each takes the place of the
-//! change before it. So does the double click that resets a slider, whose first click already
-//! moved it. Nothing runs in between: the time is compared with the next press.
+//! value of the same clips that follow each other within a second are one undo step: each takes
+//! the place of the change before it, as long as that is still the last thing that happened to
+//! the project. So does the double click that resets a slider, whose first click already moved
+//! it. Nothing runs in between: the time is compared with the next press.
 
 use std::time::{Duration, Instant};
 
+use fc_core::ClipId;
 use fc_timeline::Project;
 use gpui::{
-    AccessibleAction, Action, App, Context, Div, KeyBinding, Role, SharedString, Stateful, Window,
-    actions, prelude::*,
+    AccessibleAction, Action, App, Context, Div, KeyBinding, NoAction, Role, SharedString,
+    Stateful, Window, actions, prelude::*,
 };
 
 use crate::theme::Theme;
@@ -63,6 +65,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("home", ToLowest, slider),
         KeyBinding::new("end", ToHighest, slider),
         KeyBinding::new("enter", TypeValue, slider),
+        // Meant for the value, they would delete the clip it is of.
+        KeyBinding::new("delete", NoAction, field),
+        KeyBinding::new("backspace", NoAction, field),
+        KeyBinding::new("delete", NoAction, slider),
+        KeyBinding::new("backspace", NoAction, slider),
     ]
 }
 
@@ -87,30 +94,41 @@ impl Step {
 }
 
 /// A key is down on `key`, whose change shows but isn't made yet.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Held {
     pub key: ValueKey,
+    /// The clips whose value it is, which stay the ones that change.
+    clips: Vec<ClipId>,
     start: f64,
+    /// As it shows now.
+    value: f64,
     /// Several clips had different values, so any value is a change.
     mixed: bool,
+    /// Went down within a second of the change before it.
+    joins: bool,
 }
 
-/// The state of the project when something was done to `key`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A value, and the state of the project when something was done to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Moment {
     key: ValueKey,
+    /// The same control is about other clips once the selection, or for a grade the playhead,
+    /// moved on.
+    clips: Vec<ClipId>,
     file: u64,
-    generation: u64,
+    revision: u64,
 }
 
 /// What the next press or click on the same value may take the place of.
 #[derive(Debug, Default)]
 pub struct ValueKeys {
     held: Option<Held>,
-    /// The last change made with keys, and when.
+    /// The last change made with keys, while it can be the project's last edit, and when.
     last: Option<(Moment, Instant)>,
-    /// The first press of what may become a double click on a slider.
-    pressed: Option<Moment>,
+    /// The slider the mouse is on.
+    pressed: Option<ValueKey>,
+    /// What a click on a slider changed, for the double click it may be the first half of.
+    clicked: Option<Moment>,
 }
 
 impl ValueKeys {
@@ -120,45 +138,70 @@ impl ValueKeys {
         self.held.take_if(|h| !matches!(h.key, ValueKey::Grade(_)));
     }
 
-    /// Whether a change made at `now`, with the project as in `at`, belongs to the last one.
-    fn continues(&self, at: Moment, now: Instant) -> bool {
-        self.last
-            .is_some_and(|(m, t)| m == at && now.saturating_duration_since(t) < BURST)
+    /// The next change is an undo step of its own, whatever it is: the project was saved.
+    pub fn forget_last(&mut self) {
+        (self.last, self.clicked) = (None, None);
     }
 
-    /// Whether the press before this one, on the same slider, made the only change since.
-    fn first_click_moved(&mut self, at: Moment) -> bool {
-        self.pressed.take().is_some_and(|p| {
-            p == Moment {
-                generation: at.generation.wrapping_sub(1),
-                ..at
-            }
-        })
+    /// Whether the last change was made to `at`, and nothing happened to the project since.
+    fn is_last(&self, at: &Moment) -> bool {
+        self.last.as_ref().is_some_and(|(m, _)| m == at)
+    }
+
+    /// Whether a key that goes down on `at` at `now` belongs to the last change.
+    fn continues(&self, at: &Moment, now: Instant) -> bool {
+        self.is_last(at)
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(_, t)| now.saturating_duration_since(*t) < BURST)
+    }
+
+    /// Notes how a change to `at` ended. One that left no edit leaves nothing to replace: the
+    /// project's last edit is then something else the user did.
+    fn ended(&mut self, at: Moment, ended: Ended, now: Instant) {
+        self.last = (ended == Ended::Applied).then_some((at, now));
+    }
+
+    /// Whether the press before this one, on the same slider, made the last change.
+    fn first_click_moved(&mut self, at: &Moment) -> bool {
+        self.clicked.take().is_some_and(|c| c == *at)
     }
 }
 
-/// How a change made in place of the last edit ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Replaced {
+/// How a change to a value ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
     /// It is the last edit now.
     Applied,
     /// It leads back to before the last edit, which is gone.
     TakenBack,
-    /// It could not be made: the last edit stands.
-    Refused,
+    /// Nothing changed: it was no change, or it could not be made. The last edit stands.
+    Unchanged,
 }
 
-/// Settles a change made after undoing the last edit, when the project was at `undone`.
-/// `reached`: the value is what the change asked for.
-fn settle(project: &mut Project, undone: u64, reached: bool) -> Replaced {
-    if project.revision() != undone {
-        Replaced::Applied
-    } else if reached {
-        project.clear_redo();
-        Replaced::TakenBack
+/// Makes `change`, and with `in_place` as if the last edit had never been made. `w` has the
+/// project; `reached` says after the change whether the value is what it asked for.
+fn make<W>(
+    w: &mut W,
+    project: impl Fn(&mut W) -> &mut Project,
+    in_place: bool,
+    change: impl FnOnce(&mut W),
+    reached: impl FnOnce(&W) -> bool,
+) -> Ended {
+    let in_place = in_place && project(w).undo();
+    let before = project(w).revision();
+    change(w);
+    if project(w).revision() != before {
+        Ended::Applied
+    } else if !in_place {
+        Ended::Unchanged
+    } else if reached(w) {
+        project(w).clear_redo();
+        Ended::TakenBack
     } else {
-        project.redo();
-        Replaced::Refused
+        project(w).redo();
+        Ended::Unchanged
     }
 }
 
@@ -166,14 +209,28 @@ impl Workspace {
     fn moment(&self, key: ValueKey) -> Moment {
         Moment {
             key,
+            clips: self.value_clips(key),
             file: self.file.id(),
-            generation: self.file.generation(),
+            revision: self.project.revision(),
         }
     }
 
     /// A key press on `key`: shows the new value, which is applied when the key is let go.
     pub(crate) fn step_by_key(&mut self, key: ValueKey, step: Step, cx: &mut Context<Self>) {
-        if self.values.keys.held.is_some_and(|h| h.key != key) {
+        self.step_from(key, step, None, cx);
+    }
+
+    /// The same from `typed`, what the value's text field says, when there is one.
+    pub(super) fn step_from(
+        &mut self,
+        key: ValueKey,
+        step: Step,
+        typed: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        let clips = self.value_clips(key);
+        let held = self.values.keys.held.as_ref();
+        if held.is_some_and(|h| h.key != key || h.clips != clips) {
             self.end_key_steps(cx);
         }
         let Some((spec, value)) = self.value_of(key) else {
@@ -181,7 +238,7 @@ impl Workspace {
             return;
         };
         let mixed = self.value_mixed(key);
-        let next = step.from(&spec, value);
+        let next = step.from(&spec, typed.map_or(value, |v| spec.clamp(v)));
         if next == value && !mixed {
             return;
         }
@@ -190,16 +247,32 @@ impl Workspace {
             let dragging = self.values.scrub.is_some()
                 || self.levels.drag.is_some()
                 || self.grade.drag.is_some();
-            if dragging || !self.begin_value_preview(key, cx) {
+            if dragging {
                 return;
             }
+            // What is typed in a title is a step of its own, before this one.
+            self.commit_title_draft(cx);
+            if !self.begin_value_preview(key, cx) {
+                return;
+            }
+            let joins = self
+                .values
+                .keys
+                .continues(&self.moment(key), Instant::now());
             self.values.keys.held = Some(Held {
                 key,
+                clips,
                 start: value,
+                value,
                 mixed,
+                joins,
             });
         }
         self.preview_value(key, next, cx);
+        let shown = self.value_of(key).map(|(_, v)| v);
+        if let (Some(held), Some(shown)) = (&mut self.values.keys.held, shown) {
+            held.value = shown;
+        }
         cx.notify();
     }
 
@@ -210,19 +283,21 @@ impl Workspace {
             return;
         };
         let key = held.key;
-        let value = self.value_of(key).map_or(held.start, |(_, v)| v);
-        if value == held.start && !held.mixed {
+        if held.value == held.start && !held.mixed {
             self.end_value_preview(key, false, cx);
             return;
         }
-        let now = Instant::now();
-        let apply = |this: &mut Self, cx: &mut Context<Self>| this.end_value_preview(key, true, cx);
-        if self.values.keys.continues(self.moment(key), now) {
-            self.in_place_of_last(key, value, cx, apply);
-        } else {
-            apply(self, cx);
-        }
-        self.values.keys.last = Some((self.moment(key), now));
+        let at = self.moment(key);
+        // Selected or played on to other clips meanwhile, it can't tell what became of these.
+        let in_place = held.joins && at.clips == held.clips && self.values.keys.is_last(&at);
+        let ended = self.make_change(key, held.value, in_place, cx, |this, cx| {
+            this.end_value_preview(key, true, cx)
+        });
+        let at = Moment {
+            clips: held.clips,
+            ..self.moment(key)
+        };
+        self.values.keys.ended(at, ended, Instant::now());
     }
 
     /// Esc: the value goes back to what it was before the key went down. Returns whether one
@@ -238,52 +313,63 @@ impl Workspace {
         true
     }
 
-    /// Makes `change`, which sets `key` to `value`, as if the last edit had never been made.
-    fn in_place_of_last(
+    /// Makes `change`, which sets `key` to `value`; with `in_place` as if the last edit had
+    /// never been made.
+    fn make_change(
         &mut self,
         key: ValueKey,
         value: f64,
+        in_place: bool,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Self, &mut Context<Self>),
-    ) {
-        if !self.project.undo() {
-            change(self, cx);
-            return;
-        }
-        let undone = self.project.revision();
-        change(self, cx);
-        let reached = self
-            .value_of(key)
-            .is_some_and(|(spec, v)| (v - value).abs() < spec.fine * 0.5);
-        match settle(&mut self.project, undone, reached) {
-            Replaced::Applied => {}
-            Replaced::TakenBack => self.after_project_change(cx),
+    ) -> Ended {
+        let ended = make(
+            self,
+            |this| &mut this.project,
+            in_place,
+            |this| change(this, cx),
+            |this| {
+                this.value_of(key)
+                    .is_some_and(|(spec, v)| (v - value).abs() < spec.fine * 0.5)
+            },
+        );
+        match ended {
+            Ended::TakenBack => self.after_project_change(cx),
             // The viewer may have been given the project without its last edit.
-            Replaced::Refused => {
+            Ended::Unchanged if in_place => {
                 self.reload_timeline_program();
                 cx.notify();
             }
+            _ => {}
         }
+        ended
     }
 
     /// The first press on a slider, before it moves.
     pub(crate) fn slider_pressed(&mut self, key: ValueKey) {
-        self.values.keys.pressed = Some(self.moment(key));
+        let keys = &mut self.values.keys;
+        (keys.pressed, keys.clicked) = (Some(key), None);
+    }
+
+    /// The mouse let go of what it dragged, when the project was at `before`.
+    pub(crate) fn slider_released(&mut self, before: u64) {
+        let Some(key) = self.values.keys.pressed.take() else {
+            return;
+        };
+        if self.project.revision() != before {
+            self.values.keys.clicked = Some(self.moment(key));
+        }
     }
 
     /// A double click on a slider: back to its default, in one undo step with what the first
     /// click did.
     pub(crate) fn reset_slider(&mut self, key: ValueKey, cx: &mut Context<Self>) {
         let at = self.moment(key);
-        let moved = self.values.keys.first_click_moved(at);
-        let Some((spec, _)) = self.value_of(key) else {
-            return;
-        };
-        let reset = |this: &mut Self, cx: &mut Context<Self>| this.reset_value(key, cx);
-        if moved {
-            self.in_place_of_last(key, spec.default, cx, reset);
-        } else {
-            reset(self, cx);
+        let in_place = self.values.keys.first_click_moved(&at);
+        if let Some((spec, _)) = self.value_of(key) {
+            self.make_change(key, spec.default, in_place, cx, |this, cx| {
+                this.reset_value(key, cx)
+            });
         }
     }
 
@@ -371,18 +457,145 @@ fn keyed<A: Action>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::levels::{LevelField, reset_levels, set_level};
+    use crate::levels::{LevelField, level, reset_levels, set_level};
     use crate::ui::focus::keymap::does;
-    use fc_core::{FrameRate, Time};
+    use fc_core::{FrameRate, Time, TrackId};
     use fc_timeline::{Edit, NewClip, TrackKind};
 
     const KEY: ValueKey = ValueKey::Level(LevelField::Opacity);
+    const TAP: Duration = Duration::from_millis(200);
 
-    fn at(generation: u64) -> Moment {
-        Moment {
-            key: KEY,
-            file: 1,
-            generation,
+    /// A project with two shots, and the opacity of the one that is selected.
+    struct Fake {
+        project: Project,
+        track: TrackId,
+        shots: [ClipId; 2],
+        selected: usize,
+        file: u64,
+        keys: ValueKeys,
+        now: Instant,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let mut project = Project::new();
+            let media = project.add_media("a.mov");
+            project.add_sequence("Main", FrameRate::FPS_24);
+            let add = Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: None,
+            };
+            let track = project.apply(0, add).unwrap().track.unwrap();
+            let shots = [0, 1].map(|_| {
+                let append = Edit::Append {
+                    tracks: vec![track],
+                    clip: NewClip::new(media, Time::ZERO, Time::from_secs_int(10)),
+                };
+                project.apply(0, append).unwrap().clips[0]
+            });
+            Fake {
+                project,
+                track,
+                shots,
+                selected: 0,
+                file: 1,
+                keys: ValueKeys::default(),
+                now: Instant::now(),
+            }
+        }
+
+        fn clips(&self) -> Vec<ClipId> {
+            vec![self.shots[self.selected]]
+        }
+
+        fn opacity_of(&self, shot: usize) -> Option<f64> {
+            let seq = self.project.sequence(0).unwrap();
+            level(seq, &[self.shots[shot]], LevelField::Opacity).map(|l| l.value)
+        }
+
+        fn opacity(&self) -> f64 {
+            self.opacity_of(self.selected).unwrap()
+        }
+
+        fn moment(&self) -> Moment {
+            Moment {
+                key: KEY,
+                clips: self.clips(),
+                file: self.file,
+                revision: self.project.revision(),
+            }
+        }
+
+        fn apply(&mut self, edit: Option<Edit>) {
+            if let Some(edit) = edit {
+                let _ = self.project.apply(0, edit);
+            }
+        }
+
+        fn make(&mut self, value: f64, in_place: bool, change: impl FnOnce(&mut Fake)) -> Ended {
+            make(
+                self,
+                |f| &mut f.project,
+                in_place,
+                change,
+                |f| f.opacity_of(f.selected) == Some(value),
+            )
+        }
+
+        /// A key goes down, changes the value to `value` and is let go, a moment after the
+        /// one before.
+        fn press(&mut self, value: f64) -> Ended {
+            self.press_with(value, |f| {
+                let clips = f.clips();
+                let seq = f.project.sequence(0).unwrap();
+                f.apply(set_level(seq, &clips, LevelField::Opacity, value))
+            })
+        }
+
+        fn press_with(&mut self, value: f64, change: impl FnOnce(&mut Fake)) -> Ended {
+            self.now += TAP;
+            let joins = self.keys.continues(&self.moment(), self.now);
+            let ended = self.make(value, joins, change);
+            self.keys.ended(self.moment(), ended, self.now);
+            ended
+        }
+
+        /// One click on the slider, which goes to `value`.
+        fn click(&mut self, value: f64) {
+            self.keys.clicked = None;
+            let clips = self.clips();
+            let seq = self.project.sequence(0).unwrap();
+            let edit = set_level(seq, &clips, LevelField::Opacity, value);
+            let before = self.project.revision();
+            self.apply(edit);
+            if self.project.revision() != before {
+                self.keys.clicked = Some(self.moment());
+            }
+        }
+
+        /// The second click of a double click.
+        fn reset(&mut self) -> Ended {
+            let at = self.moment();
+            let in_place = self.keys.first_click_moved(&at);
+            self.make(100.0, in_place, |f| {
+                let clips = f.clips();
+                let seq = f.project.sequence(0).unwrap();
+                f.apply(reset_levels(seq, &clips, &[LevelField::Opacity]))
+            })
+        }
+
+        fn split(&mut self) {
+            let split = Edit::Split {
+                clip: self.shots[1],
+                at: Time::from_secs_int(15),
+                with_linked: false,
+            };
+            self.project.apply(0, split).unwrap();
+        }
+
+        fn count(&self) -> usize {
+            let seq = self.project.sequence(0).unwrap();
+            seq.track(self.track).unwrap().clips().len()
         }
     }
 
@@ -413,9 +626,11 @@ mod tests {
             // A field leaves these to the timeline, as a button does.
             assert_eq!(does(key, &field), does(key, &["Workspace", "Editor"]));
         }
-        // Play is never one key away from a value.
-        assert_eq!(does("space", &slider), None);
-        assert_eq!(does("space", &field), None);
+        // Playing, and deleting the clip, are never one key away from a value.
+        for key in ["space", "delete", "backspace"] {
+            assert_eq!(does(key, &slider), None, "{key} on a slider");
+            assert_eq!(does(key, &field), None, "{key} on a field");
+        }
     }
 
     #[test]
@@ -436,41 +651,200 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_ends_with_a_pause_another_value_and_any_other_change() {
-        let now = Instant::now();
-        let keys = ValueKeys {
-            last: Some((at(5), now)),
-            ..ValueKeys::default()
-        };
-        assert!(keys.continues(at(5), now + Duration::from_millis(400)));
-        assert!(!keys.continues(at(5), now + BURST));
-        assert!(!keys.continues(at(6), now));
-        let other = ValueKey::Level(LevelField::Gain);
-        assert!(!keys.continues(
-            Moment {
-                key: other,
-                ..at(5)
-            },
-            now
-        ));
-        assert!(!keys.continues(Moment { file: 2, ..at(5) }, now));
-        assert!(!ValueKeys::default().continues(at(5), now));
+    fn presses_right_after_each_other_are_one_step() {
+        let mut f = Fake::new();
+        for value in [99.0, 98.0, 97.0] {
+            assert_eq!(f.press(value), Ended::Applied);
+        }
+        assert_eq!(f.opacity(), 97.0);
+        assert!(f.project.undo());
+        assert_eq!(f.opacity(), 100.0);
+        assert_eq!(f.project.undo_label(), Some("Append"));
+        // And one step forward again.
+        assert!(f.project.redo());
+        assert_eq!(f.opacity(), 97.0);
+        assert!(!f.project.redo());
+    }
+
+    /// A press that leads back to where the burst began leaves no step. What is the last edit
+    /// then was made elsewhere: the next press must not take its place.
+    #[test]
+    fn a_press_after_one_taken_back_leaves_the_edit_before_alone() {
+        let mut f = Fake::new();
+        f.split();
+        assert_eq!(f.press(99.0), Ended::Applied);
+        assert_eq!(f.press(100.0), Ended::TakenBack);
+        assert_eq!((f.opacity(), f.count()), (100.0, 3));
+        assert!(f.project.redo_label().is_none(), "99 % can't come back");
+
+        assert_eq!(f.press(99.0), Ended::Applied);
+        assert_eq!((f.opacity(), f.count()), (99.0, 3), "the split is there");
+        assert!(f.project.undo());
+        assert_eq!((f.opacity(), f.count()), (100.0, 3));
+        assert_eq!(f.project.undo_label(), Some("Split"));
+    }
+
+    /// Nor may one that comes after a press without an edit of its own.
+    #[test]
+    fn a_press_after_one_without_an_edit_leaves_the_edit_before_alone() {
+        let mut f = Fake::new();
+        f.split();
+        assert_eq!(f.press_with(99.0, |_| {}), Ended::Unchanged);
+        assert_eq!(f.press(98.0), Ended::Applied);
+        assert_eq!((f.opacity(), f.count()), (98.0, 3));
+        assert!(f.project.undo());
+        assert_eq!((f.opacity(), f.count()), (100.0, 3));
     }
 
     #[test]
-    fn a_double_click_replaces_only_what_its_first_click_did() {
-        let pressed = |generation| ValueKeys {
-            pressed: Some(at(generation)),
-            ..ValueKeys::default()
-        };
-        assert!(pressed(5).first_click_moved(at(6)));
-        // The first click hit the value it had, or something else changed too.
-        assert!(!pressed(5).first_click_moved(at(5)));
-        assert!(!pressed(5).first_click_moved(at(7)));
+    fn a_change_that_fails_leaves_the_last_one() {
+        let mut f = Fake::new();
+        assert_eq!(f.press(80.0), Ended::Applied);
+        // The edit that would take its place is refused: no such clip.
+        let ended = f.press_with(70.0, |f| {
+            f.apply(Some(Edit::Delete {
+                clips: vec![ClipId(9999)],
+                with_linked: false,
+            }));
+        });
+        assert_eq!(ended, Ended::Unchanged);
+        assert_eq!(f.opacity(), 80.0);
+        assert_eq!(f.press(60.0), Ended::Applied);
+        assert!(f.project.undo());
+        assert_eq!(f.opacity(), 80.0, "a step of its own");
+        assert!(f.project.undo());
+        assert_eq!(f.opacity(), 100.0);
+    }
+
+    /// Each of these between two presses makes them two steps.
+    #[test]
+    fn a_burst_ends_with_anything_else_that_happens() {
+        type Between = fn(&mut Fake);
+        let cases: [(&str, Between); 6] = [
+            ("a pause", |f| f.now += BURST),
+            ("a save", |f| f.keys.forget_last()),
+            ("a clip that came in", |f| {
+                f.project.add_media("b.mov");
+            }),
+            ("a proxy that was checked", |f| {
+                let media = f.project.media()[0].id();
+                f.project.media_mut(media).unwrap().proxy = Some("proxy/a.mov".into());
+            }),
+            ("an input profile chosen in a dialog", |f| {
+                let mut m = f.project.media()[0].clone();
+                m.metadata = "log".into();
+                assert!(f.project.update_media("Input profile", vec![m]).unwrap());
+            }),
+            ("an edit elsewhere", Fake::split),
+        ];
+        for (name, between) in cases {
+            let mut f = Fake::new();
+            assert_eq!(f.press(80.0), Ended::Applied);
+            between(&mut f);
+            let label = f.project.undo_label();
+            assert_eq!(f.press(70.0), Ended::Applied, "{name}");
+            assert_eq!(f.opacity(), 70.0);
+            assert!(f.project.undo());
+            assert_eq!(f.opacity(), 80.0, "{name}");
+            assert_eq!(f.project.undo_label(), label, "{name}");
+        }
+    }
+
+    /// The same slider on another clip, selected or played on to within the second.
+    #[test]
+    fn presses_on_two_clips_are_two_steps() {
+        let mut f = Fake::new();
+        assert_eq!(f.press(80.0), Ended::Applied);
+        f.selected = 1;
+        assert_eq!(f.press(70.0), Ended::Applied);
+        assert_eq!(f.opacity_of(0), Some(80.0), "the first clip keeps its own");
+        assert_eq!(f.opacity_of(1), Some(70.0));
+        assert!(f.project.undo());
+        assert_eq!(
+            (f.opacity_of(0), f.opacity_of(1)),
+            (Some(80.0), Some(100.0))
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_end_a_burst() {
+        let mut f = Fake::new();
+        assert_eq!(f.press(80.0), Ended::Applied);
+        assert!(f.project.undo());
+        assert_eq!(f.press(90.0), Ended::Applied);
+        assert!(f.project.undo());
+        assert_eq!(f.opacity(), 100.0);
+        assert_eq!(f.project.undo_label(), Some("Append"), "nothing else went");
+    }
+
+    #[test]
+    fn other_values_and_other_projects_are_never_the_last_one() {
+        let now = Instant::now();
+        let mut f = Fake::new();
+        f.press(80.0);
+        let at = f.moment();
+        assert!(f.keys.is_last(&at));
+        let other = ValueKey::Level(LevelField::Gain);
+        assert!(!f.keys.is_last(&Moment {
+            key: other,
+            ..at.clone()
+        }));
+        assert!(!f.keys.is_last(&Moment {
+            file: 2,
+            ..at.clone()
+        }));
+        assert!(!ValueKeys::default().continues(&at, now));
+    }
+
+    #[test]
+    fn a_double_click_takes_its_first_click_back() {
+        // From the default: as if nothing had happened.
+        let mut f = Fake::new();
+        f.click(30.0);
+        assert_eq!(f.reset(), Ended::TakenBack);
+        assert_eq!(f.opacity(), 100.0);
+        assert_eq!(f.project.undo_label(), Some("Append"));
+        assert!(
+            f.project.redo_label().is_none(),
+            "the click can't come back"
+        );
         // A third click has nothing more to replace.
-        let mut keys = pressed(5);
-        assert!(keys.first_click_moved(at(6)));
-        assert!(!keys.first_click_moved(at(6)));
+        assert_eq!(f.reset(), Ended::Unchanged);
+        assert_eq!(f.count(), 2);
+
+        // From another value: one step, back to that.
+        f.press(80.0);
+        f.now += BURST;
+        f.click(30.0);
+        assert_eq!(f.reset(), Ended::Applied);
+        assert_eq!(f.opacity(), 100.0);
+        assert!(f.project.undo());
+        assert_eq!(f.opacity(), 80.0);
+    }
+
+    /// The first click hit the value there was, so it made no edit: the last one is older, and
+    /// stays also when a clip comes in between the clicks.
+    #[test]
+    fn a_double_click_replaces_nothing_its_first_click_did_not_do() {
+        for import in [false, true] {
+            let mut f = Fake::new();
+            f.press(80.0);
+            f.split();
+            f.click(80.0);
+            if import {
+                f.project.add_media("b.mov");
+            }
+            assert_eq!(f.reset(), Ended::Applied);
+            assert_eq!((f.opacity(), f.count()), (100.0, 3));
+            assert!(f.project.undo());
+            assert_eq!((f.opacity(), f.count()), (80.0, 3));
+        }
+        // It moved the slider, and then something else changed too.
+        let mut f = Fake::new();
+        f.click(30.0);
+        f.split();
+        assert_eq!(f.reset(), Ended::Applied);
+        assert_eq!((f.opacity(), f.count()), (100.0, 3));
     }
 
     /// A change to the project ends the preview of a held key, except a grade's.
@@ -484,67 +858,16 @@ mod tests {
             let mut keys = ValueKeys {
                 held: Some(Held {
                     key,
+                    clips: Vec::new(),
                     start: 0.0,
+                    value: 0.0,
                     mixed: false,
+                    joins: false,
                 }),
                 ..ValueKeys::default()
             };
             keys.drop_held();
             assert_eq!(keys.held.is_some(), stays, "{key:?}");
         }
-    }
-
-    #[test]
-    fn replacing_the_last_edit_leaves_one_step_or_none() {
-        let mut p = Project::new();
-        let media = p.add_media("a.mov");
-        let seq = p.add_sequence("Main", FrameRate::FPS_24);
-        let add = Edit::AddTrack {
-            kind: TrackKind::Video,
-            index: None,
-        };
-        let track = p.apply(seq, add).unwrap().track.unwrap();
-        let clip = NewClip::new(media, Time::ZERO, Time::from_secs_int(10));
-        let append = Edit::Append {
-            tracks: vec![track],
-            clip,
-        };
-        let clips = p.apply(seq, append).unwrap().clips;
-        let opacity = |p: &Project| p.sequence(seq).unwrap().clip(clips[0]).unwrap().opacity();
-        let set = |p: &mut Project, value: f64| {
-            let edit = set_level(p.sequence(seq).unwrap(), &clips, LevelField::Opacity, value);
-            if let Some(edit) = edit {
-                p.apply(seq, edit).unwrap();
-            }
-        };
-
-        // A step up, and another right after it.
-        set(&mut p, 70.0);
-        assert!(p.undo());
-        let undone = p.revision();
-        set(&mut p, 60.0);
-        assert_eq!(settle(&mut p, undone, true), Replaced::Applied);
-        assert_eq!(opacity(&p).value, 0.6);
-        assert!(p.undo());
-        assert_eq!(opacity(&p).value, 1.0, "both were one step");
-
-        // The first click of a double click moves the slider, the second resets it: as if
-        // nothing had happened.
-        set(&mut p, 30.0);
-        assert!(p.undo());
-        let undone = p.revision();
-        let reset = reset_levels(p.sequence(seq).unwrap(), &clips, &[LevelField::Opacity]);
-        assert!(reset.is_none());
-        assert_eq!(settle(&mut p, undone, true), Replaced::TakenBack);
-        assert_eq!(opacity(&p).value, 1.0);
-        assert!(!p.redo(), "the click can't come back");
-        assert_eq!(p.undo_label(), Some("Append"));
-
-        // Refused: what was there before stays.
-        set(&mut p, 30.0);
-        assert!(p.undo());
-        let undone = p.revision();
-        assert_eq!(settle(&mut p, undone, false), Replaced::Refused);
-        assert_eq!(opacity(&p).value, 0.3);
     }
 }
