@@ -16,6 +16,8 @@ cpal = "0.18.2"
 rtrb = "0.4.1"
 
 [dev-dependencies]
+# Made-up output devices.
+cpal = { version = "0.18.2", features = ["custom"] }
 fc-ffmpeg.workspace = true
 
 [lints]

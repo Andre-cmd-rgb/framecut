@@ -11,6 +11,7 @@ use fc_media::{AudioBlock, AudioFormat};
 
 use crate::clock::{AudioClock, ClockCore, SUBFRAMES};
 use crate::feed::{Callback, Feeder, Shared};
+use crate::ring::MAX_FRAMES;
 use crate::{AudioError, OutputStatus};
 
 /// Called from the audio system's own thread when the stream's status changes. Keep it short
@@ -22,6 +23,7 @@ pub type StatusCallback = Arc<dyn Fn(OutputStatus) + Send + Sync>;
 pub struct OutputOptions {
     /// The most audio the ring holds ahead of the device. The feeder keeps it topped up;
     /// [`AudioOutput::push`] accepts no more than this. At most 2^22 frames (87 s at 48 kHz).
+    /// For a device that takes a lot at once it is raised to four of its periods.
     pub max_buffered: Duration,
     /// Frames per device period, or `None` for the device's default. Smaller periods lower
     /// latency and cost more wakeups.
@@ -66,12 +68,23 @@ pub struct Underruns {
     pub contended: u64,
 }
 
-/// One open device stream.
+/// The queue holds at least this many device periods, so it can be topped up between two of
+/// them whatever their size.
+const MIN_PERIODS: usize = 4;
+
+/// Finds the device to open: the system's default output, or a made-up one in tests.
+type FindDevice = Box<dyn Fn() -> Option<cpal::Device> + Send>;
+
+/// One device stream.
 struct Device {
     name: String,
     sample_format: SampleFormat,
-    stream: cpal::Stream,
+    /// `None` once it was closed: to make room for another that then didn't open, or because
+    /// the device can't pause.
+    stream: Option<cpal::Stream>,
     feeder: Feeder,
+    /// Frames the device takes at a time, if it says.
+    period: Option<usize>,
 }
 
 /// Audio output on the system's default device, and the producer that feeds it.
@@ -81,6 +94,7 @@ struct Device {
 /// is paused whenever playback is, so an idle output costs nothing.
 pub struct AudioOutput {
     options: OutputOptions,
+    find: FindDevice,
     clock: Arc<ClockCore>,
     device: Device,
 }
@@ -101,11 +115,19 @@ impl AudioOutput {
     /// Opens the default output device at its own rate and channel count, paused, with the
     /// clock held at zero. Returns [`AudioError::NoDevice`] if there is no output device.
     pub fn open_default(options: OutputOptions) -> Result<AudioOutput, AudioError> {
+        AudioOutput::open(
+            options,
+            Box::new(|| cpal::default_host().default_output_device()),
+        )
+    }
+
+    fn open(options: OutputOptions, find: FindDevice) -> Result<AudioOutput, AudioError> {
         // Placeholder rate; `Feeder::new` sets the device's.
         let clock = Arc::new(ClockCore::new(Time::ZERO, 48_000 * SUBFRAMES));
-        let device = Device::open(&options, &clock, Time::ZERO)?;
+        let device = Device::open(&find, &options, &clock, Time::ZERO)?;
         Ok(AudioOutput {
             options,
+            find,
             clock,
             device,
         })
@@ -116,18 +138,25 @@ impl AudioOutput {
     /// current time. The new stream is paused and empty, and its format may differ: check
     /// the returned format, reopen decoders if it changed, refill, then play.
     ///
-    /// If no stream opens, the old one stays, paused with its queued audio, and the clock
-    /// holds at the same time and follows it again once it plays.
+    /// If there is no device to open, the old stream stays, paused with its queued audio, and
+    /// the clock holds at the same time and follows it again once it plays. If there is one
+    /// but it doesn't open, the old stream is closed and it is tried again: some devices take
+    /// one stream at a time. Should that fail too, the output needs another reopen.
     pub fn reopen(&mut self) -> Result<AudioFormat, AudioError> {
         let at = self.clock.now();
         self.device.feeder.set_playing(false);
-        // A dead stream may refuse to pause; it is dropped below either way.
-        let _ = self.device.stream.pause();
-        let (options, clock) = (&self.options, &self.clock);
-        self.device = self
-            .device
-            .feeder
-            .reopen_with(|| Device::open(options, clock, at))?;
+        if let Some(stream) = &self.device.stream {
+            // A dead stream may refuse to pause; it is dropped below either way.
+            let _ = stream.pause();
+        }
+        let (options, clock, find) = (&self.options, &self.clock, &self.find);
+        let Device { feeder, stream, .. } = &mut self.device;
+        self.device = feeder.reopen_with(|| match Device::open(find, options, clock, at) {
+            Err(e) if !matches!(e, AudioError::NoDevice) && stream.take().is_some() => {
+                Device::open(find, options, clock, at)
+            }
+            opened => opened,
+        })?;
         Ok(self.format())
     }
 
@@ -155,7 +184,11 @@ impl AudioOutput {
 
     /// The stream's health. If [`OutputStatus::needs_reopen`], call [`AudioOutput::reopen`].
     pub fn status(&self) -> OutputStatus {
-        self.shared().status()
+        let status = self.shared().status();
+        if self.device.stream.is_none() && !status.needs_reopen() {
+            return OutputStatus::Invalidated;
+        }
+        status
     }
 
     fn shared(&self) -> &Shared {
@@ -164,14 +197,20 @@ impl AudioOutput {
 
     /// Starts playback. The clock holds at its current time until the first pushed frame is
     /// heard, then advances with the audio. Push some audio first to avoid an underrun.
+    ///
+    /// A stream that doesn't start counts as failed: reopen it.
     pub fn play(&mut self) -> Result<(), AudioError> {
         let status = self.status();
         if status.needs_reopen() {
             return Err(AudioError::NeedsReopen(status));
         }
+        let Some(stream) = &self.device.stream else {
+            return Err(AudioError::NeedsReopen(status));
+        };
         self.device.feeder.set_playing(true);
-        if let Err(e) = self.device.stream.play() {
+        if let Err(e) = stream.play() {
             self.device.feeder.set_playing(false);
+            self.shared().report(OutputStatus::Failed);
             return Err(AudioError::device(e));
         }
         Ok(())
@@ -179,13 +218,20 @@ impl AudioOutput {
 
     /// Pauses the device stream and freezes the clock. Buffered audio is kept, so `play`
     /// resumes where it stopped.
+    ///
+    /// A stream that can't pause would go on asking for silence many times a second, so it is
+    /// closed instead, and must be reopened to play again.
     pub fn pause(&mut self) -> Result<(), AudioError> {
         self.device.feeder.set_playing(false);
-        match self.device.stream.pause() {
+        let Some(stream) = &self.device.stream else {
+            return Ok(());
+        };
+        match stream.pause() {
             Ok(()) => Ok(()),
-            // The callback already outputs silence without consuming; the device just keeps
-            // running on backends that cannot pause.
-            Err(e) if e.kind() == cpal::ErrorKind::UnsupportedOperation => Ok(()),
+            Err(e) if e.kind() == cpal::ErrorKind::UnsupportedOperation => {
+                self.device.stream = None;
+                Ok(())
+            }
             Err(e) => Err(AudioError::device(e)),
         }
     }
@@ -297,6 +343,12 @@ impl AudioOutput {
         self.shared().latency_ns().map(Duration::from_nanos)
     }
 
+    /// How much the device takes at a time, if it says. The queue must hold more than this
+    /// whenever the device asks.
+    pub fn period(&self) -> Option<Time> {
+        self.device.period.map(|frames| self.frames_to_time(frames))
+    }
+
     /// Device periods rendered since the stream opened. Stops increasing while paused.
     pub fn periods(&self) -> u64 {
         self.shared().callbacks()
@@ -305,12 +357,12 @@ impl AudioOutput {
 
 impl Device {
     fn open(
+        find: &FindDevice,
         options: &OutputOptions,
         clock: &Arc<ClockCore>,
         at: Time,
     ) -> Result<Device, AudioError> {
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
+        let device = find().ok_or(AudioError::NoDevice)?;
         let name = device
             .description()
             .map(|d| d.name().to_owned())
@@ -326,32 +378,29 @@ impl Device {
         if format.sample_rate == 0 || format.channels == 0 {
             return Err(AudioError::Device(format!("device reports {format:?}")));
         }
-        let capacity_frames = (options.max_buffered.as_nanos() * u128::from(format.sample_rate)
+        let mut capacity = (options.max_buffered.as_nanos() * u128::from(format.sample_rate)
             / 1_000_000_000)
             .max(1) as usize;
-        let (feeder, callback) = Feeder::new(format, capacity_frames, Arc::clone(clock), at);
-        let shared = Arc::clone(feeder.shared());
-        let stream = match sample_format {
-            SampleFormat::F32 => build::<f32>(&device, config, callback, shared, options),
-            SampleFormat::F64 => build::<f64>(&device, config, callback, shared, options),
-            SampleFormat::I8 => build::<i8>(&device, config, callback, shared, options),
-            SampleFormat::I16 => build::<i16>(&device, config, callback, shared, options),
-            SampleFormat::I24 => build::<cpal::I24>(&device, config, callback, shared, options),
-            SampleFormat::I32 => build::<i32>(&device, config, callback, shared, options),
-            SampleFormat::I64 => build::<i64>(&device, config, callback, shared, options),
-            SampleFormat::U8 => build::<u8>(&device, config, callback, shared, options),
-            SampleFormat::U16 => build::<u16>(&device, config, callback, shared, options),
-            SampleFormat::U24 => build::<cpal::U24>(&device, config, callback, shared, options),
-            SampleFormat::U32 => build::<u32>(&device, config, callback, shared, options),
-            SampleFormat::U64 => build::<u64>(&device, config, callback, shared, options),
-            other => Err(AudioError::UnsupportedSampleFormat(other.to_string())),
-        }?;
-        Ok(Device {
-            name,
-            sample_format,
-            stream,
-            feeder,
-        })
+        loop {
+            let (feeder, callback) = Feeder::new(format, capacity, Arc::clone(clock), at);
+            let shared = Arc::clone(feeder.shared());
+            let stream = start(&device, config, sample_format, callback, shared, options)?;
+            // Only an open stream says how much it takes at a time.
+            let period = stream.buffer_size().ok().map(|p| p as usize);
+            let period = period.filter(|p| *p > 0);
+            let needed = period.unwrap_or(0).saturating_mul(MIN_PERIODS);
+            if needed <= capacity || needed > MAX_FRAMES {
+                return Ok(Device {
+                    name,
+                    sample_format,
+                    stream: Some(stream),
+                    feeder,
+                    period,
+                });
+            }
+            // Again with a longer queue.
+            capacity = needed;
+        }
     }
 }
 
@@ -375,6 +424,31 @@ fn choose_config(device: &cpal::Device) -> Result<(cpal::StreamConfig, SampleFor
         Some(f32_config) => (f32_config.config(), SampleFormat::F32),
         None => (default.config(), default.sample_format()),
     })
+}
+
+fn start(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    sample_format: SampleFormat,
+    callback: Callback,
+    shared: Arc<Shared>,
+    options: &OutputOptions,
+) -> Result<cpal::Stream, AudioError> {
+    match sample_format {
+        SampleFormat::F32 => build::<f32>(device, config, callback, shared, options),
+        SampleFormat::F64 => build::<f64>(device, config, callback, shared, options),
+        SampleFormat::I8 => build::<i8>(device, config, callback, shared, options),
+        SampleFormat::I16 => build::<i16>(device, config, callback, shared, options),
+        SampleFormat::I24 => build::<cpal::I24>(device, config, callback, shared, options),
+        SampleFormat::I32 => build::<i32>(device, config, callback, shared, options),
+        SampleFormat::I64 => build::<i64>(device, config, callback, shared, options),
+        SampleFormat::U8 => build::<u8>(device, config, callback, shared, options),
+        SampleFormat::U16 => build::<u16>(device, config, callback, shared, options),
+        SampleFormat::U24 => build::<cpal::U24>(device, config, callback, shared, options),
+        SampleFormat::U32 => build::<u32>(device, config, callback, shared, options),
+        SampleFormat::U64 => build::<u64>(device, config, callback, shared, options),
+        other => Err(AudioError::UnsupportedSampleFormat(other.to_string())),
+    }
 }
 
 fn build<T>(
@@ -422,3 +496,6 @@ where
         .map_err(AudioError::device)?;
     Ok(stream)
 }
+
+#[cfg(test)]
+mod tests;
