@@ -67,7 +67,7 @@ pub fn power_monitor() -> Box<dyn PowerMonitor> {
         match windows::WindowsPowerMonitor::new() {
             Ok(m) => return Box::new(m),
             Err(e) => {
-                eprintln!("framecut: power notifications unavailable ({e}); assuming plugged in")
+                log::warn!("power notifications unavailable ({e}); assuming plugged in")
             }
         }
     }
@@ -80,7 +80,7 @@ pub fn power_monitor() -> Box<dyn PowerMonitor> {
         match macos::MacPowerMonitor::new() {
             Ok(m) => return Box::new(m),
             Err(e) => {
-                eprintln!("framecut: power notifications unavailable ({e}); assuming plugged in")
+                log::warn!("power notifications unavailable ({e}); assuming plugged in")
             }
         }
     }

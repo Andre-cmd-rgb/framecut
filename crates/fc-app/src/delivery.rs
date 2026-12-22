@@ -720,6 +720,8 @@ impl Workspace {
         if self.deliver.press.is_some() || self.deliver.quitting {
             return;
         }
+        // A title being typed is in the film as it is on the screen.
+        self.commit_title_draft(cx);
         let rate = self.rate();
         let request = self.export_request();
         let preset = request.preset;

@@ -275,6 +275,7 @@ impl Workspace {
     }
 
     pub fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         match self.file.path().map(Path::to_path_buf) {
             Some(path) => self.write_project(path, SaveTo::Same, None, None, window, cx),
             None => self.save_project_as(window, cx),
@@ -282,6 +283,7 @@ impl Workspace {
     }
 
     pub fn save_project_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         self.save_as_then(None, window, cx);
     }
 
@@ -696,6 +698,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: Then,
     ) {
+        self.commit_title_draft(cx);
         if self.save_task.is_some() {
             // One step waits; a later one takes its place.
             self.after_saves = Some(then);
@@ -758,6 +761,7 @@ impl Workspace {
     /// The window's close button: asks about exports and unsaved changes, then quits. A save
     /// being written is finished first, also when nothing else is unsaved (a Save As).
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.commit_title_draft(cx);
         if !self.file.is_dirty() && self.save_task.is_none() && !self.exports_keep_open() {
             return true;
         }

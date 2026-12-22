@@ -25,12 +25,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{Theme, mono_font};
 use crate::ui::TEXT_SMALL;
+use crate::ui::text_geometry::{LineGeometry, line_origin, reads_right_to_left};
 
 /// Height of one line of text in a field.
 pub const LINE_H: f32 = 22.0;
 /// From the inside top of the field (below its 1 px border) to the top of its 16 px text line,
 /// so 12 px text sits centered in the 22 px field.
 const TEXT_TOP: f32 = 2.0;
+/// From the border to the text, left and right.
+const PAD_X: f32 = 6.0;
 
 actions!(
     text_input,
@@ -130,10 +133,13 @@ impl TextModel {
         }
     }
 
-    #[allow(dead_code, reason = "title text and track names (chunks 6, 11)")]
     pub fn with_max_chars(mut self, max: usize) -> TextModel {
         self.max_chars = Some(max);
         self
+    }
+
+    pub fn set_max_chars(&mut self, max: usize) {
+        self.max_chars = Some(max);
     }
 
     pub fn with_filter(mut self, accepts: fn(char) -> bool) -> TextModel {
@@ -175,7 +181,6 @@ impl TextModel {
     }
 
     /// Whether the text differs from what was last committed.
-    #[allow(dead_code, reason = "the title editor's live preview (chunk 11)")]
     pub fn is_changed(&self) -> bool {
         self.text != self.original
     }
@@ -188,11 +193,13 @@ impl TextModel {
         self.selected = end..end;
         self.reversed = false;
         self.marked = None;
+        self.refused = false;
     }
 
     /// `Enter` or focus lost: the text becomes the new original. Returns it.
     pub fn commit(&mut self) -> String {
         self.marked = None;
+        self.refused = false;
         self.original = self.text.clone();
         self.text.clone()
     }
@@ -228,22 +235,28 @@ impl TextModel {
         self.reversed = false;
     }
 
+    /// One character to the left: back in the text, or on in a line that reads right to left.
     pub fn left(&mut self, extend: bool) {
-        if !extend && !self.selected.is_empty() {
-            self.move_to(self.selected.start);
-        } else {
-            let to = self.previous_boundary(self.cursor());
-            self.go(to, extend);
-        }
+        self.step(self.cursor_line_reads_right_to_left(), extend);
     }
 
     pub fn right(&mut self, extend: bool) {
-        if !extend && !self.selected.is_empty() {
-            self.move_to(self.selected.end);
-        } else {
-            let to = self.next_boundary(self.cursor());
-            self.go(to, extend);
-        }
+        self.step(!self.cursor_line_reads_right_to_left(), extend);
+    }
+
+    fn cursor_line_reads_right_to_left(&self) -> bool {
+        reads_right_to_left(&self.text[self.line_of(self.cursor())])
+    }
+
+    fn step(&mut self, forward: bool, extend: bool) {
+        let to = match (extend || self.selected.is_empty(), forward) {
+            (true, true) => self.next_boundary(self.cursor()),
+            (true, false) => self.previous_boundary(self.cursor()),
+            // A selection collapses to the end it is left by.
+            (false, true) => self.selected.end,
+            (false, false) => self.selected.start,
+        };
+        self.go(to, extend);
     }
 
     /// The start of the caret's line.
@@ -475,9 +488,13 @@ pub struct TextInput {
     mono: bool,
     /// Drawn with an error border (the owner's validation said no).
     invalid: bool,
-    /// Lines shaped at the last paint, and where, for the mouse and the IME.
-    layout: Vec<ShapedLine>,
+    /// Lines placed at the last paint, and where, for the mouse and the IME.
+    layout: Vec<PlacedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// The whole field, with its padding and border.
+    frame: Option<Bounds<Pixels>>,
+    /// Where the caret's line starts, when it is longer than the field.
+    scroll: f32,
     selecting: bool,
     /// Committed or cancelled since the field last took focus, so losing focus adds nothing.
     finished: bool,
@@ -494,7 +511,7 @@ impl Focusable for TextInput {
 
 impl TextInput {
     pub fn new(model: TextModel, window: &mut Window, cx: &mut Context<Self>) -> TextInput {
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         let blur = cx.on_blur(&focus, window, |this, _, cx| {
             if !this.finished {
                 this.finished = true;
@@ -510,20 +527,22 @@ impl TextInput {
             mono: false,
             invalid: false,
             layout: Vec::new(),
+            scroll: 0.0,
             bounds: None,
+            frame: None,
             selecting: false,
             finished: false,
             _blur: blur,
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the title editor's Place and Date fields (chunk 11)"
-    )]
-    pub fn with_placeholder(mut self, text: impl Into<SharedString>) -> TextInput {
-        self.placeholder = text.into();
-        self
+    /// What an empty field says it is for.
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        if self.placeholder != text {
+            self.placeholder = text;
+            cx.notify();
+        }
     }
 
     /// Monospace digits, for timecode.
@@ -532,11 +551,23 @@ impl TextInput {
         self
     }
 
+    /// Draws the border of a value that can't be used. The text is not finished then: the
+    /// owner hears about it once more when the field loses the keyboard.
     pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
         if self.invalid != invalid {
             self.invalid = invalid;
+            self.finished &= !invalid;
             cx.notify();
         }
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    /// Whether `at` (in the window) is over the field as last drawn.
+    pub fn contains(&self, at: Point<Pixels>) -> bool {
+        self.frame.is_some_and(|b| b.contains(&at))
     }
 
     pub fn text(&self) -> &str {
@@ -694,10 +725,8 @@ impl TextInput {
             return self.model.text().len();
         };
         let range = &lines[row];
-        range.start
-            + line
-                .closest_index_for_x(position.x - bounds.left())
-                .min(range.len())
+        let x = f32::from(position.x - bounds.left()) - line.origin;
+        range.start + line.geometry.offset_at(x).min(range.len())
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -738,7 +767,7 @@ impl TextInput {
             .position(|l| l.contains(&offset) || l.end == offset)?;
         let line = self.layout.get(row)?;
         Some(point(
-            line.x_for_index(offset - lines[row].start),
+            px(line.origin + line.geometry.caret(offset - lines[row].start)),
             px(row as f32 * LINE_H),
         ))
     }
@@ -907,7 +936,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(LINE_H * lines))
-            .px(px(6.))
+            .px(px(PAD_X))
             .rounded(px(3.))
             .bg(theme.sunken)
             .border_1()
@@ -924,8 +953,16 @@ struct TextElement {
     input: Entity<TextInput>,
 }
 
+/// Where one line's characters are, and where the line starts in the field.
+struct PlacedLine {
+    geometry: LineGeometry,
+    origin: f32,
+}
+
 struct Painted {
     lines: Vec<ShapedLine>,
+    placed: Vec<PlacedLine>,
+    scroll: f32,
     quads: Vec<gpui::PaintQuad>,
     caret: Option<gpui::PaintQuad>,
 }
@@ -979,11 +1016,20 @@ impl Element for TextElement {
         let empty = model.text().is_empty();
         let focused = input.focus.is_focused(window);
         let top = bounds.top() + px(TEXT_TOP);
+        let field = f32::from(bounds.size.width);
+        let cursor = model.cursor();
+        let rows = model.lines();
+        let caret_row = rows
+            .iter()
+            .position(|l| l.contains(&cursor) || l.end == cursor)
+            .unwrap_or(0);
+        let mut scroll = 0.0;
         let mut lines = Vec::new();
+        let mut placed = Vec::new();
         let mut quads = Vec::new();
         let marked = model.marked_range();
         let selected = model.selected_range();
-        for (row, range) in model.lines().into_iter().enumerate() {
+        for (row, range) in rows.iter().cloned().enumerate() {
             let (text, color): (SharedString, Hsla) = if empty {
                 (input.placeholder.clone(), theme.text_dim)
             } else {
@@ -1016,6 +1062,24 @@ impl Element for TextElement {
             let line = window
                 .text_system()
                 .shape_line(text, font_size, &runs, None);
+            let geometry = LineGeometry::of(&line);
+            let caret_x = (focused && row == caret_row).then(|| {
+                if empty {
+                    0.0
+                } else {
+                    geometry.caret(cursor - range.start)
+                }
+            });
+            let origin = line_origin(
+                input.scroll,
+                geometry.width,
+                field,
+                caret_x,
+                geometry.right_to_left,
+            );
+            if caret_x.is_some() {
+                scroll = origin;
+            }
             let y = top + px(row as f32 * LINE_H);
             if !empty
                 && !selected.is_empty()
@@ -1024,39 +1088,40 @@ impl Element for TextElement {
             {
                 let a = selected.start.max(range.start) - range.start;
                 let b = selected.end.min(range.end) - range.start;
-                let x0 = line.x_for_index(a);
+                let mut spans = geometry.spans(&(a..b));
                 // A selected line break shows as a little extra width.
-                let extra = if selected.end > range.end {
-                    px(4.)
-                } else {
-                    px(0.)
-                };
-                let x1 = line.x_for_index(b) + extra;
-                if x1 > x0 {
+                if selected.end > range.end {
+                    let x = geometry.caret(range.len());
+                    spans.push(if geometry.right_to_left {
+                        (x - 4.0, x)
+                    } else {
+                        (x, x + 4.0)
+                    });
+                }
+                for (x0, x1) in spans {
                     quads.push(fill(
-                        Bounds::new(point(bounds.left() + x0, y), size(x1 - x0, px(16.))),
+                        Bounds::new(
+                            point(bounds.left() + px(origin + x0), y),
+                            size(px(x1 - x0), px(16.)),
+                        ),
                         theme.accent_soft,
                     ));
                 }
             }
             lines.push(line);
+            placed.push(PlacedLine { geometry, origin });
         }
         // A steady caret: drawn while focused, never blinking.
         let caret = (focused && selected.is_empty()).then(|| {
-            let cursor = model.cursor();
-            let all = model.lines();
-            let row = all
-                .iter()
-                .position(|l| l.contains(&cursor) || l.end == cursor)
-                .unwrap_or(0);
             let x = if empty {
-                px(0.)
+                0.0
             } else {
-                lines[row].x_for_index(cursor - all[row].start)
+                let line = &placed[caret_row];
+                line.origin + line.geometry.caret(cursor - rows[caret_row].start)
             };
             fill(
                 Bounds::new(
-                    point(bounds.left() + x, top + px(row as f32 * LINE_H)),
+                    point(bounds.left() + px(x), top + px(caret_row as f32 * LINE_H)),
                     size(px(1.), px(16.)),
                 ),
                 theme.text,
@@ -1064,6 +1129,8 @@ impl Element for TextElement {
         });
         Painted {
             lines,
+            placed,
+            scroll,
             quads,
             caret,
         }
@@ -1091,7 +1158,10 @@ impl Element for TextElement {
         let top = bounds.top() + px(TEXT_TOP);
         for (row, line) in painted.lines.iter().enumerate() {
             let _ = line.paint(
-                point(bounds.left(), top + px(row as f32 * LINE_H)),
+                point(
+                    bounds.left() + px(painted.placed[row].origin),
+                    top + px(row as f32 * LINE_H),
+                ),
                 px(16.),
                 gpui::TextAlign::Left,
                 None,
@@ -1102,10 +1172,18 @@ impl Element for TextElement {
         if let Some(caret) = painted.caret.take() {
             window.paint_quad(caret);
         }
-        let lines = std::mem::take(&mut painted.lines);
+        let placed = std::mem::take(&mut painted.placed);
+        let scroll = painted.scroll;
         self.input.update(cx, |input, _| {
-            input.layout = lines;
+            input.layout = placed;
+            input.scroll = scroll;
             input.bounds = Some(Bounds::new(point(bounds.left(), top), bounds.size));
+            input.frame = Some(bounds.extend(gpui::Edges {
+                top: px(1.),
+                right: px(PAD_X + 1.),
+                bottom: px(1.),
+                left: px(PAD_X + 1.),
+            }));
         });
     }
 }
@@ -1139,23 +1217,35 @@ mod tests {
     #[test]
     fn caret_moves_by_graphemes_and_lines() {
         // An Arabic letter with a mark is one step, and so is an emoji with a modifier.
-        let mut m = TextModel::new("ب\u{64e}a👋🏽", false);
+        let mut m = TextModel::new("aب\u{64e}👋🏽", false);
         m.move_to(0);
         m.right(false);
-        assert_eq!(m.cursor(), "ب\u{64e}".len());
+        assert_eq!(m.cursor(), 1);
         m.right(false);
+        assert_eq!(m.cursor(), "aب\u{64e}".len());
         m.right(false);
         assert_eq!(m.cursor(), m.text().len());
         m.backspace();
-        assert_eq!(m.text(), "ب\u{64e}a");
+        assert_eq!(m.text(), "aب\u{64e}");
         m.left(true);
-        assert_eq!(m.selected_text(), "a");
-        m.left(false);
-        assert_eq!(m.cursor(), "ب\u{64e}".len());
-        m.home(true);
         assert_eq!(m.selected_text(), "ب\u{64e}");
+        m.left(false);
+        assert_eq!(m.cursor(), 1);
+        m.home(true);
+        assert_eq!(m.selected_text(), "a");
         m.delete();
-        assert_eq!(m.text(), "a");
+        assert_eq!(m.text(), "ب\u{64e}");
+
+        // In a line that reads right to left, the left arrow goes on in the text.
+        let mut m = TextModel::new("فاس", false);
+        m.move_to(0);
+        m.left(false);
+        assert_eq!(m.cursor(), "ف".len());
+        m.right(false);
+        assert_eq!(m.cursor(), 0);
+        m.select_all();
+        m.left(false);
+        assert_eq!(m.cursor(), m.text().len());
 
         let mut m = TextModel::new("Name\nRole here", true);
         m.move_to(2);
@@ -1197,6 +1287,14 @@ mod tests {
         short.select_all();
         short.replace(None, "vwxyz");
         assert_eq!(short.text(), "vwxyz");
+        assert!(!short.refused());
+        // The refusal is about the last input: it is over with the commit and with a new text.
+        short.replace(None, "!");
+        assert!(short.refused());
+        short.commit();
+        assert!(!short.refused());
+        short.replace(None, "!");
+        short.set_text("Title");
         assert!(!short.refused());
     }
 

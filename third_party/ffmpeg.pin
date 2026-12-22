@@ -1,0 +1,19 @@
+# The FFmpeg build Framecut is compiled against and ships: the one place that names it.
+# Read by scripts/fetch-ffmpeg.ps1, scripts/fetch-ffmpeg.sh, scripts/ffmpeg-notices.sh,
+# scripts/package.ps1 and the workflows (.github/actions/ffmpeg). KEY=value, no quotes, no
+# spaces around "=".
+# How to move it: third_party/README.md, "Moving the pin".
+#
+# FFmpeg-Builds deletes a daily build after 14 days and keeps the last build of each month for
+# two years. FFMPEG_MIRROR is tried when FFMPEG_URL no longer has the archive; the checksums
+# hold for both.
+FFMPEG_VERSION=n9.1-54-gc04ebf51dc
+FFMPEG_COMMIT=c04ebf51dcbb8beff62a6e8d2d7b309522a4bdf8
+FFMPEG_BUILD=autobuild-2026-12-17-12-44
+FFMPEG_BUILDS_COMMIT=0b392d468c422feddf541738819e53fcc5a857c4
+FFMPEG_URL=https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44
+FFMPEG_MIRROR=https://github.com/Andre-cmd-rgb/framecut/releases/download/ffmpeg-n9.1-54-gc04ebf51dc
+FFMPEG_WIN64_FILE=ffmpeg-n9.1-54-gc04ebf51dc-win64-lgpl-shared-9.1.zip
+FFMPEG_WIN64_SHA256=fa251a7ea45e3055748c08bd35d783633b1b95eaffc27956e8e59b236b3311c5
+FFMPEG_LINUX64_FILE=ffmpeg-n9.1-54-gc04ebf51dc-linux64-lgpl-shared-9.1.tar.xz
+FFMPEG_LINUX64_SHA256=6d5cb02fdf3943d23e0bb16027b94ba0a278786a155fff46f7e9c7a6c97a5228

@@ -253,7 +253,7 @@ mod d3d11 {
     use fc_render::RenderLook;
     use raw_window_handle::RawWindowHandle;
 
-    use crate::viewer::{Latest, StubSurface, VideoSurface};
+    use crate::viewer::{Latest, NoVideo, StubSurface, VideoSurface};
 
     /// Integrated by default in every profile. Playback is not a job that measurably benefits
     /// from a discrete GPU, and switching adapters live is a later optimization.
@@ -269,23 +269,20 @@ mod d3d11 {
     /// drawn without copies, and the viewer's child window over the GPUI window.
     pub(super) fn surface(window: RawWindowHandle, power: &PowerProfile) -> Box<dyn VideoSurface> {
         let RawWindowHandle::Win32(handle) = window else {
-            log::error!("not a Win32 window; video surface disabled");
-            return Box::new(StubSurface);
+            return none("not a Win32 window".to_string());
         };
         let device = match D3d11Device::new(adapter_preference(power.gpu)) {
             Ok(d) => d,
-            Err(e) => {
-                log::error!("no Direct3D 11 device ({e}); video surface disabled");
-                return Box::new(StubSurface);
-            }
+            Err(e) => return none(format!("no Direct3D 11 device: {e}")),
         };
         match Viewer::new(Arc::clone(&device), handle.hwnd.get()) {
             Ok(viewer) => Box::new(D3d11Surface::new(viewer)),
-            Err(e) => {
-                log::error!("cannot create the viewer ({e}); video surface disabled");
-                Box::new(StubSurface)
-            }
+            Err(e) => none(format!("the viewer can't be made: {e}")),
         }
+    }
+
+    fn none(why: String) -> Box<dyn VideoSurface> {
+        Box::new(StubSurface(NoVideo::Failed(why)))
     }
 
     struct D3d11Surface {

@@ -1,7 +1,8 @@
 //! Windows adapter.
 //!
-//! Power source, battery saver and the effective power mode come from OS callbacks; memory
-//! pressure from the memory resource notifications (`windows_memory`). Nothing polls.
+//! Power source, battery saver, the effective power mode, sleep and resume come from OS
+//! callbacks; memory pressure from the memory resource notifications (`windows_memory`).
+//! Nothing polls.
 //!
 //! Thermal pressure is always [`Pressure::None`]: Windows offers no thermal notification to
 //! a normal user process. Checked on Windows 11 (build 26300) with a Ryzen 7840U:
@@ -26,15 +27,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use fc_power::{
-    MachineInfo, OsPowerMode, PowerMonitor, PowerObservation, PowerSource, Pressure, WatchGuard,
+    MachineInfo, OsPowerMode, PowerMonitor, PowerObservation, PowerSource, Pressure, SleepEvent,
+    WatchGuard,
 };
 use windows_sys::Win32::System::Power::{
     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, EFFECTIVE_POWER_MODE, EFFECTIVE_POWER_MODE_V2,
     EffectivePowerModeBalanced, EffectivePowerModeBatterySaver, EffectivePowerModeBetterBattery,
     EffectivePowerModeGameMode, EffectivePowerModeHighPerformance,
     EffectivePowerModeMaxPerformance, GetSystemPowerStatus,
-    PowerRegisterForEffectivePowerModeNotifications, PowerSettingRegisterNotification,
-    PowerSettingUnregisterNotification, PowerUnregisterFromEffectivePowerModeNotifications,
+    PowerRegisterForEffectivePowerModeNotifications, PowerRegisterSuspendResumeNotification,
+    PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
+    PowerUnregisterFromEffectivePowerModeNotifications, PowerUnregisterSuspendResumeNotification,
     SYSTEM_POWER_STATUS,
 };
 use windows_sys::Win32::System::SystemInformation::{
@@ -44,7 +47,9 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::SystemServices::{
     GUID_ACDC_POWER_SOURCE, GUID_POWER_SAVING_STATUS,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+};
 use windows_sys::core::GUID;
 
 use crate::windows_memory::MemoryWatch;
@@ -68,6 +73,7 @@ fn pressure_from_u8(v: u8) -> Pressure {
 }
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
+type SleepListener = Arc<dyn Fn(SleepEvent) + Send + Sync>;
 
 /// How long `new` waits for Windows to report the effective power mode it promises to send
 /// right after registering, so the first `observe` already includes it.
@@ -82,7 +88,17 @@ struct Shared {
     /// Set once the first effective power mode arrived.
     mode_known: (Mutex<bool>, Condvar),
     listeners: Mutex<Vec<(u64, Listener)>>,
+    sleep_listeners: Mutex<Vec<(u64, SleepListener)>>,
+    /// One series of ids for both lists.
     next_listener: AtomicU64,
+}
+
+/// Calls a listener inside a Windows callback, where a panic unwinding out would abort the
+/// app.
+fn call(listener: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(listener)).is_err() {
+        log::error!("a power change listener panicked");
+    }
 }
 
 impl Shared {
@@ -97,23 +113,39 @@ impl Shared {
             .map(|(_, f)| Arc::clone(f))
             .collect();
         for f in listeners {
-            // Runs inside a Windows callback: a panic unwinding out of it would abort the app.
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).is_err() {
-                eprintln!("framecut: a power change listener panicked");
-            }
+            call(|| f());
+        }
+    }
+
+    fn sleep_listeners(&self) -> std::sync::MutexGuard<'_, Vec<(u64, SleepListener)>> {
+        self.sleep_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify_sleep(&self, event: SleepEvent) {
+        let listeners: Vec<SleepListener> = self
+            .sleep_listeners()
+            .iter()
+            .map(|(_, f)| Arc::clone(f))
+            .collect();
+        for f in listeners {
+            call(|| f(event));
         }
     }
 }
 
 /// Reads power state through `GetSystemPowerStatus` and listens for changes with
-/// power-setting and effective-power-mode callbacks, plus memory pressure from one thread
-/// that sleeps on the OS memory resource notifications. Nothing polls. Thermal pressure is
-/// not reported: see the module docs.
+/// power-setting, effective-power-mode and suspend and resume callbacks, plus memory pressure
+/// from one thread that sleeps on the OS memory resource notifications. Nothing polls. Thermal
+/// pressure is not reported: see the module docs.
 pub struct WindowsPowerMonitor {
     shared: Arc<Shared>,
     // Boxed so the address handed to Windows stays valid.
     _subscribe: Box<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
+    _subscribe_sleep: Box<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
     setting_handles: Vec<*mut c_void>,
+    sleep_handle: *mut c_void,
     mode_handle: *mut c_void,
     memory_watch: Option<MemoryWatch>,
 }
@@ -149,6 +181,26 @@ unsafe extern "system" fn on_power_setting(
     0
 }
 
+unsafe extern "system" fn on_suspend_resume(
+    context: *const c_void,
+    kind: u32,
+    _setting: *const c_void,
+) -> u32 {
+    // SAFETY: as above.
+    let shared = unsafe { &*(context as *const Shared) };
+    match kind {
+        PBT_APMSUSPEND => shared.notify_sleep(SleepEvent::Suspending),
+        // Sent on every resume; `PBT_APMRESUMESUSPEND` follows only when a person woke it.
+        PBT_APMRESUMEAUTOMATIC => {
+            // The charger may have come or gone meanwhile.
+            shared.notify();
+            shared.notify_sleep(SleepEvent::Resumed);
+        }
+        _ => {}
+    }
+    0
+}
+
 unsafe extern "system" fn on_effective_mode(mode: EFFECTIVE_POWER_MODE, context: *const c_void) {
     // SAFETY: as above.
     let shared = unsafe { &*(context as *const Shared) };
@@ -170,6 +222,7 @@ impl WindowsPowerMonitor {
             memory: AtomicU8::new(pressure_to_u8(Pressure::None)),
             mode_known: (Mutex::new(false), Condvar::new()),
             listeners: Mutex::new(Vec::new()),
+            sleep_listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(1),
         });
         // The callbacks' own reference, deliberately leaked: see `Drop`.
@@ -178,10 +231,16 @@ impl WindowsPowerMonitor {
             Callback: Some(on_power_setting),
             Context: context,
         });
+        let subscribe_sleep = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(on_suspend_resume),
+            Context: context,
+        });
         let mut monitor = WindowsPowerMonitor {
             shared,
             _subscribe: subscribe,
+            _subscribe_sleep: subscribe_sleep,
             setting_handles: Vec::new(),
+            sleep_handle: std::ptr::null_mut(),
             mode_handle: std::ptr::null_mut(),
             memory_watch: None,
         };
@@ -206,6 +265,20 @@ impl WindowsPowerMonitor {
                 ));
             }
             monitor.setting_handles.push(handle);
+        }
+
+        let mut handle = std::ptr::null_mut();
+        let recipient =
+            &*monitor._subscribe_sleep as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS as *mut c_void;
+        // SAFETY: as for the power settings above.
+        let err = unsafe {
+            PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, recipient, &mut handle)
+        };
+        // Everything else works without it.
+        if err == 0 {
+            monitor.sleep_handle = handle;
+        } else {
+            log::warn!("sleep and resume won't be noticed (error {err})");
         }
 
         let mut handle = std::ptr::null_mut();
@@ -250,6 +323,10 @@ impl Drop for WindowsPowerMonitor {
             // SAFETY: `h` came from a successful registration and is unregistered once.
             unsafe { PowerSettingUnregisterNotification(h as isize) };
         }
+        if !self.sleep_handle.is_null() {
+            // SAFETY: as above.
+            unsafe { PowerUnregisterSuspendResumeNotification(self.sleep_handle as isize) };
+        }
         if !self.mode_handle.is_null() {
             // SAFETY: as above. Waits for running effective-mode callbacks.
             unsafe { PowerUnregisterFromEffectivePowerModeNotifications(self.mode_handle) };
@@ -262,6 +339,8 @@ impl Drop for WindowsPowerMonitor {
         // listeners releases what they captured (outside the lock, which their drop may take
         // again); a late callback finds none.
         let listeners = std::mem::take(&mut *self.shared.listeners());
+        drop(listeners);
+        let listeners = std::mem::take(&mut *self.shared.sleep_listeners());
         drop(listeners);
     }
 }
@@ -342,6 +421,23 @@ impl PowerMonitor for WindowsPowerMonitor {
             shared: Arc::downgrade(&self.shared),
         }))
     }
+
+    fn watch_sleep(
+        &self,
+        on_event: Box<dyn Fn(SleepEvent) + Send + Sync>,
+    ) -> Option<Box<dyn WatchGuard>> {
+        if self.sleep_handle.is_null() {
+            return None;
+        }
+        let id = self.shared.next_listener.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .sleep_listeners()
+            .push((id, Arc::from(on_event)));
+        Some(Box::new(Guard {
+            id,
+            shared: Arc::downgrade(&self.shared),
+        }))
+    }
 }
 
 struct Guard {
@@ -360,15 +456,15 @@ impl WatchGuard for Guard {}
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade() {
-            let removed = {
-                let mut l = shared.listeners();
-                l.iter()
-                    .position(|(id, _)| *id == self.id)
-                    .map(|i| l.remove(i))
-            };
-            // Dropped outside the lock: the listener may hold the last reference to the
-            // monitor, whose `Drop` takes the lock again.
-            drop(removed);
+            fn remove<T>(list: &mut Vec<(u64, T)>, id: u64) -> Option<(u64, T)> {
+                let i = list.iter().position(|(other, _)| *other == id)?;
+                Some(list.remove(i))
+            }
+            let removed = remove(&mut shared.listeners(), self.id);
+            let removed_sleep = remove(&mut shared.sleep_listeners(), self.id);
+            // Dropped outside the locks: the listener may hold the last reference to the
+            // monitor, whose `Drop` takes them again.
+            drop((removed, removed_sleep));
         }
     }
 }
@@ -524,5 +620,39 @@ mod tests {
             .unwrap();
         m.shared.notify();
         assert!(calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn sleep_and_resume_reach_their_listeners() {
+        let m = WindowsPowerMonitor::new().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e = Arc::clone(&events);
+        let guard = m
+            .watch_sleep(Box::new(move |event| e.lock().unwrap().push(event)))
+            .expect("suspend and resume notifications");
+        let rereads = Arc::new(AtomicU64::new(0));
+        let r = Arc::clone(&rereads);
+        let _watch = m
+            .watch(Box::new(move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            }))
+            .unwrap();
+        let send = |kind| {
+            let context = Arc::as_ptr(&m.shared) as *const c_void;
+            // SAFETY: called as Windows does, with the monitor's shared state.
+            unsafe { on_suspend_resume(context, kind, std::ptr::null()) };
+        };
+        send(PBT_APMSUSPEND);
+        let before = rereads.load(Ordering::SeqCst);
+        send(PBT_APMRESUMEAUTOMATIC);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [SleepEvent::Suspending, SleepEvent::Resumed]
+        );
+        // The charger may have changed while nobody listened.
+        assert!(rereads.load(Ordering::SeqCst) > before);
+        drop(guard);
+        send(PBT_APMSUSPEND);
+        assert_eq!(events.lock().unwrap().len(), 2);
     }
 }

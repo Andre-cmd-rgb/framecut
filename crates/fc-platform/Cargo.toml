@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 fc-power.workspace = true
+log.workspace = true
 
 # Already in the tree (GPUI, cpal). `statvfs` has another layout on every Unix, which it knows.
 [target.'cfg(unix)'.dependencies]

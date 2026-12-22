@@ -5,7 +5,7 @@
 use fc_export::{Preset, export_threads};
 use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, KeyBinding, MouseButton, ParentElement,
-    SharedString, Stateful, Styled, Window, actions, div, prelude::*, px,
+    Role, SharedString, Stateful, Styled, Toggled, Window, actions, div, prelude::*, px,
 };
 
 use crate::commands;
@@ -15,6 +15,7 @@ use crate::export_queue::size_label;
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{out_timecode, rate_label, timecode};
+use crate::ui::focus::Control;
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, button, header_note, header_title, icon,
     panel_header, primary_button, segment, segmented, tooltip,
@@ -544,6 +545,8 @@ impl Workspace {
                 d.child(
                     div()
                         .id("replace-file")
+                        .control(Role::CheckBox, "Replace it instead", theme.accent_text)
+                        .aria_toggled(Toggled::from(replace))
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -763,6 +766,7 @@ impl Workspace {
         Some(
             div()
                 .id("export-status")
+                .control(Role::Button, text.clone(), theme.accent_text)
                 .h_full()
                 .flex()
                 .flex_none()

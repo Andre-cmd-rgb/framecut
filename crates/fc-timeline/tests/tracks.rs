@@ -333,7 +333,7 @@ fn a_generator_on_a_new_track_is_one_undo_step() {
         generator: title.clone(),
         duration: secs(4),
     });
-    assert_eq!(fx.p.undo_label(), Some("Add generator"));
+    assert_eq!(fx.p.undo_label(), Some("Add title"));
     let top = created.track.unwrap();
     let [clip] = created.clips[..] else {
         panic!("{created:?}");
