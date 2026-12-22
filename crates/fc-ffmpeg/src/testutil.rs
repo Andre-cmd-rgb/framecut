@@ -70,12 +70,16 @@ pub struct Clip {
 }
 
 /// What the clip is written as: a container with a full index at once, one that finds its
-/// index with the first seek, and one without.
+/// index with the first seek, ones without, one that can't seek to before its first packet
+/// and one without a header; and just the stream, without any times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     Mov,
     Matroska,
     MpegTs,
+    Avi,
+    MpegPs,
+    Raw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,10 +170,17 @@ impl Clip {
             Container::Mov => ("mov", c"mov"),
             Container::Matroska => ("mkv", c"matroska"),
             Container::MpegTs => ("ts", c"mpegts"),
+            Container::Avi => ("avi", c"avi"),
+            Container::MpegPs => ("mpg", c"mpeg"),
+            Container::Raw if self.encoder == Encoder::H264 => ("h264", c"h264"),
+            Container::Raw => ("hevc", c"hevc"),
         };
         let file = TempFile::new(&format!("{name}.{extension}"));
-        // Transport streams have no header for the parameter sets.
-        let global = self.container != Container::MpegTs;
+        // The others have no header for the parameter sets.
+        let global = matches!(
+            self.container,
+            Container::Mov | Container::Matroska | Container::Avi
+        );
         let cand = self.candidate();
         let video = self.encoding();
         let OpenEncoder { ctx, pix, .. } =
@@ -302,10 +313,16 @@ fn picture(video: &VideoEncoding, pix: ffi::AVPixelFormat, n: i64) -> OwnedFrame
     frame
 }
 
-/// One MOV file with the pictures of `files`, clips of one codec and size, one after another,
-/// and the parameter sets of each.
+/// One file like `files` (MOV or MPEG-TS) with their pictures, clips of one codec and size,
+/// one after another, and the parameter sets of each.
 pub fn join(files: &[&Path], name: &str) -> TempFile {
-    let out = TempFile::new(&format!("{name}.mov"));
+    let ts = files[0].extension().is_some_and(|e| e == "ts");
+    let (extension, muxer) = if ts {
+        ("ts", c"mpegts")
+    } else {
+        ("mov", c"mov")
+    };
+    let out = TempFile::new(&format!("{name}.{extension}"));
     // SAFETY: a muxer of our own, given packets of open inputs; every result is checked.
     unsafe {
         let c_path = crate::c_path(&out).unwrap();
@@ -313,7 +330,7 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
         let r = ffi::avformat_alloc_output_context2(
             &mut oc,
             ptr::null(),
-            c"mov".as_ptr(),
+            muxer.as_ptr(),
             c_path.as_ptr(),
         );
         assert!(r >= 0, "{}", av_err(r));

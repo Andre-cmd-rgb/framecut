@@ -191,6 +191,8 @@ struct Seek {
     earliest: Option<i64>,
     tries: u32,
     stuck: u32,
+    /// Decoding starts where a newly opened file does: nothing comes before.
+    from_start: bool,
     /// Frames decoded since the landing, and the last one at or before [`Goal::At`]'s time.
     decoded: bool,
     last: Option<VideoFrame>,
@@ -207,6 +209,7 @@ impl Seek {
             earliest: None,
             tries: 0,
             stuck: 0,
+            from_start: false,
             decoded: false,
             last: None,
             seen: 0,
@@ -230,8 +233,9 @@ enum Ahead {
 /// few corrupt frames shouldn't stop playback or an export; a file that is all damage should.
 const MAX_SKIPPED: u32 = 32;
 
-/// Seeks toward an earlier keyframe that may land no earlier than the one before, before
-/// where it landed is taken for the start of the stream.
+/// Seeks toward an earlier keyframe that may land no earlier than the one before, before the
+/// file is opened again to get to its start. (Seeks in MPEG-TS never land on a first packet
+/// without a decode time.)
 const MAX_STUCK_SEEKS: u32 = 3;
 
 /// How much further back than where the last one landed the second of them goes (the first
@@ -327,6 +331,16 @@ pub struct FfmpegVideoSession {
     reposition: Option<i64>,
     /// A read was interrupted or failed: the input is reopened before decoding on.
     broken: bool,
+    /// The time of the stream's first packet, as in [`Landing::ticks`], once a seek had to
+    /// start there.
+    start: Option<i64>,
+    /// Where a picture without any time belongs: after the one before it.
+    after: Option<i64>,
+    /// There was none before it since the last seek: only decoding from further back tells.
+    untimed: bool,
+    /// Decoding gave up on packets that may only lack the ones before them, which a seek
+    /// passed over.
+    gave_up: bool,
     /// The last frame returned, to go on after it when the place in the stream is lost.
     place: Option<Place>,
     /// With [`DamagePolicy::Report`]: finds damage. A picture that came out after some is
@@ -621,6 +635,10 @@ impl FfmpegVideoSession {
             counters: DecodeCounters::default(),
             reposition: None,
             broken: false,
+            start: None,
+            after: None,
+            untimed: false,
+            gave_up: false,
             place: None,
             strict,
             held: None,
@@ -797,6 +815,12 @@ impl FfmpegVideoSession {
                 self.counters.frames += 1;
                 #[cfg(test)]
                 self.count_down();
+                let ticks = best_ts(frame.get()).or(self.after);
+                self.untimed |= ticks.is_none();
+                let ticks = ticks.unwrap_or(0);
+                self.after = Some(ticks.saturating_add(frame.get().duration.max(1)));
+                // SAFETY: our own frame.
+                unsafe { (*frame.0).pts = ticks };
                 let found = self
                     .strict
                     .as_mut()
@@ -877,12 +901,21 @@ impl FfmpegVideoSession {
         if *skipped <= MAX_SKIPPED {
             return Ok(());
         }
-        Err(
-            match self.strict.as_mut().and_then(|s| s.pictures.give_up()) {
-                Some(found) => found.error(self.stream, self.tb),
-                None => ff_err(what, av_err(code)),
-            },
-        )
+        let pictures = self.strict.as_mut().map(|s| &mut s.pictures);
+        let found = match pictures {
+            Some(p) => p.give_up().or_else(|| {
+                self.gave_up = true;
+                p.doubt()
+            }),
+            None => {
+                self.gave_up = true;
+                None
+            }
+        };
+        Err(match found {
+            Some(found) => found.error(self.stream, self.tb),
+            None => ff_err(what, av_err(code)),
+        })
     }
 
     /// Empties the decoder: decoding goes on somewhere else (at `ticks`, if known).
@@ -892,6 +925,7 @@ impl FfmpegVideoSession {
         self.draining = false;
         self.held = None;
         self.pending = None;
+        (self.after, self.untimed) = (None, false);
         self.ahead = Ahead::Nothing;
         if let Some(s) = &mut self.strict {
             s.pictures.reset();
@@ -930,21 +964,13 @@ impl FfmpegVideoSession {
                 self.reopen(control)?;
             }
             if let Some(ticks) = self.reposition {
-                match self.seek_ticks(ticks, control) {
-                    Ok(()) => self.reposition = None,
-                    Err(e) => {
-                        let Some(s) = self.seek.as_mut().filter(|s| s.tries > 0) else {
-                            return Err(e);
-                        };
-                        if !e.is_cancelled() {
-                            // Some containers can't seek to before their first packet, which
-                            // is where opening them starts.
-                            (s.stuck, self.reposition, self.broken) = (MAX_STUCK_SEEKS, None, true);
-                            continue;
-                        }
-                        return Err(e);
-                    }
+                if !self.seek_ticks(ticks, control)? {
+                    // Some containers can't seek to before their first packet, and some
+                    // files can't be sought in at all.
+                    self.go_to_start();
+                    continue;
                 }
+                self.reposition = None;
             }
             let Some(Seek {
                 goal,
@@ -971,6 +997,9 @@ impl FfmpegVideoSession {
             let late = landing.pts.is_some_and(|t| goal.is_late(t));
             if let Some(s) = &mut self.seek {
                 s.landing = Some(landing);
+                if s.from_start {
+                    self.start = landing.ticks;
+                }
             }
             if !late || !self.go_back() {
                 return Ok(());
@@ -1018,9 +1047,9 @@ impl FfmpegVideoSession {
     /// The seek landed too late for its goal: plans one that lands on an earlier keyframe,
     /// unless this one is the first of the stream.
     fn go_back(&mut self) -> bool {
-        let start = self.first_indexed();
+        let start = self.first_indexed().or(self.start);
         let further = Time::from_seconds(FURTHER_BACK).to_ticks(self.tb, Rounding::Up);
-        let Some(s) = &mut self.seek else {
+        let Some(s) = self.seek.as_mut().filter(|s| !s.from_start) else {
             return false;
         };
         let Some(landing) = s.landing else {
@@ -1040,7 +1069,8 @@ impl FfmpegVideoSession {
             _ => s.stuck + 1,
         };
         if s.stuck >= MAX_STUCK_SEEKS {
-            return false;
+            self.go_to_start();
+            return true;
         }
         let back = match s.tries {
             0 => 1,
@@ -1054,6 +1084,16 @@ impl FfmpegVideoSession {
         self.reposition = Some(s.asked);
         (s.landing, s.decoded, s.last, s.seen) = (None, false, None, 0);
         true
+    }
+
+    /// Makes the seek decode from the very start of the stream, where opening the file goes.
+    fn go_to_start(&mut self) {
+        if let Some(s) = &mut self.seek {
+            s.from_start = true;
+            (s.landing, s.decoded, s.last, s.seen) = (None, false, None, 0);
+        }
+        self.reposition = None;
+        self.broken = true;
     }
 
     /// The decode time of the stream's first packet, if the container lists them all.
@@ -1128,7 +1168,7 @@ impl FfmpegVideoSession {
         hw_kind: Option<HwDeviceKind>,
     ) -> Result<VideoFrame, MediaError> {
         let f = frame.get();
-        let pts = convert::time(best_ts(f), self.tb)?;
+        let pts = convert::time(f.pts, self.tb)?;
         let duration = (f.duration > 0)
             .then(|| Time::checked_from_ticks(f.duration, self.tb).ok())
             .flatten();
@@ -1191,10 +1231,10 @@ impl FfmpegVideoSession {
         })
     }
 
-    /// Moves the demuxer to the keyframe at or before `ticks` and empties the decoder.
-    /// Callers keep the seek in `reposition` until this succeeds, so a cancelled one is made
-    /// by the next call.
-    fn seek_ticks(&mut self, ticks: i64, control: &DecodeControl) -> Result<(), MediaError> {
+    /// Moves the demuxer to the keyframe at or before `ticks` and empties the decoder, or says
+    /// that the container can't go there. Callers keep the seek in `reposition` until this
+    /// succeeds, so a cancelled one is made by the next call.
+    fn seek_ticks(&mut self, ticks: i64, control: &DecodeControl) -> Result<bool, MediaError> {
         control.check()?;
         let (r, fired) = {
             let armed = Armed::new(&self.interrupt, control);
@@ -1214,11 +1254,15 @@ impl FfmpegVideoSession {
             self.broken = true;
             return Err(MediaError::Cancelled);
         }
+        if let Some(code) = io_failure(&mut self.input) {
+            self.broken = true;
+            return Err(ff_err("seek", av_err(code)));
+        }
         if r < 0 {
-            return Err(ff_err("seek", av_err(r)));
+            return Ok(false);
         }
         self.flush(Some(ticks));
-        Ok(())
+        Ok(true)
     }
 
     /// Turns a seek cut short toward `time` instead of starting over, and says whether it did:
@@ -1270,21 +1314,32 @@ impl FfmpegVideoSession {
         loop {
             let frame = match self.pending.take() {
                 Some(f) => Some(f),
-                None => self.decode_one(control)?,
+                None => match self.decode_one(control) {
+                    Err(_) if std::mem::take(&mut self.gave_up) && self.landed_too_late() => {
+                        self.restore(control)?;
+                        continue;
+                    }
+                    frame => frame?,
+                },
             };
             // Looked at only now: decoding may have started the seek over.
             let Some(s) = &mut self.seek else {
-                if let Some(f) = &frame {
-                    self.place = Some(Place::next(self.place, f.pts));
+                match &frame {
+                    Some(f) => self.place = Some(Place::next(self.place, f.pts)),
+                    None => self.nothing_but_damage()?,
                 }
                 return Ok(frame);
             };
             if !s.decoded {
                 // Damage may have taken what came before, or everything there was.
-                let late = frame.as_ref().is_none_or(|f| s.goal.is_late(f.pts));
+                let untimed = std::mem::take(&mut self.untimed);
+                let late = untimed || frame.as_ref().is_none_or(|f| s.goal.is_late(f.pts));
                 if late && self.go_back() {
                     self.restore(control)?;
                     continue;
+                }
+                if frame.is_none() {
+                    self.nothing_but_damage()?;
                 }
             }
             let Some(s) = &mut self.seek else { continue };
@@ -1313,6 +1368,19 @@ impl FfmpegVideoSession {
         }
     }
 
+    /// Nothing was decoded since a seek landed: goes back further, if there is more.
+    fn landed_too_late(&mut self) -> bool {
+        self.seek.as_ref().is_some_and(|s| !s.decoded) && self.go_back()
+    }
+
+    /// At the end of the stream: an error when there was damage and not one picture.
+    fn nothing_but_damage(&mut self) -> Result<(), MediaError> {
+        match self.strict.as_mut().and_then(|s| s.pictures.doubt()) {
+            Some(found) => Err(found.error(self.stream, self.tb)),
+            None => Ok(()),
+        }
+    }
+
     /// Tests: counts a decoded picture toward a planned cancellation.
     #[cfg(test)]
     fn count_down(&mut self) {
@@ -1328,12 +1396,11 @@ impl FfmpegVideoSession {
 
 /// When a frame is shown, in stream ticks: its presentation time, or FFmpeg's guess where the
 /// container has none. (The guess turns to decode times for good once two frames share a
-/// time, so it isn't asked about frames that say.)
-pub(crate) fn best_ts(f: &ffi::AVFrame) -> i64 {
+/// time, so it isn't asked about frames that say.) `None` where neither knows.
+fn best_ts(f: &ffi::AVFrame) -> Option<i64> {
     [f.pts, f.best_effort_timestamp]
         .into_iter()
         .find(|&t| t != NOPTS)
-        .unwrap_or(0)
 }
 
 /// Whether a stream of this profile and pixel layout can be decoded by `ctx`, as far as is
@@ -1463,6 +1530,7 @@ impl VideoSession for FfmpegVideoSession {
         self.seek = None;
         self.reposition = None;
         self.broken = false;
+        self.start = None;
         self.place = None;
         // The device may turn down this stream although it took the last one.
         self.decoder.format = format;
