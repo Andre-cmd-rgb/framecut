@@ -117,6 +117,7 @@ impl RelinkOption {
         let note = match c.quality {
             MatchQuality::Exact => "The same file".to_string(),
             MatchQuality::Renamed => "The same file, renamed".to_string(),
+            MatchQuality::Alike => ALIKE.to_string(),
             MatchQuality::NameOnly => UNCONFIRMED.to_string(),
             MatchQuality::Different => {
                 format!("Another file: {}", differences_text(&c.differences))
@@ -132,6 +133,7 @@ impl RelinkOption {
 
 const UNCONFIRMED: &str =
     "Same name. The project can't tell whether it is the same file: check it.";
+const ALIKE: &str = "Another name, but as long and with the same start and end: listen to it.";
 
 /// One source with a problem.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,7 +350,10 @@ fn look_at(
         SourceCheck::Same(_) if path.file_name() == lost.path.file_name() => {
             option(true, "The same file".to_string())
         }
-        SourceCheck::Same(_) => option(true, "The same file, renamed".to_string()),
+        SourceCheck::Same(_) if identity.is_distinctive() => {
+            option(true, "The same file, renamed".to_string())
+        }
+        SourceCheck::Same(_) => option(false, ALIKE.to_string()),
         SourceCheck::Unverified(_) => option(false, UNCONFIRMED.to_string()),
         SourceCheck::Changed {
             probe_error: Some(e),
