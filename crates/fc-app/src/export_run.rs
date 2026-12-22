@@ -556,6 +556,38 @@ mod tests {
         assert_eq!(files(dir.path()), ["Trip (2).mov", "Trip.mov"]);
     }
 
+    /// Another program saved over the film the user said to replace while the export ran.
+    #[test]
+    fn a_file_that_changed_meanwhile_is_not_replaced() {
+        let dir = TempDir::new("run-changed");
+        let film = dir.path().join("Trip.mov");
+        std::fs::write(&film, b"the last cut").unwrap();
+        let mut again = request(dir.path(), 3);
+        again.replace = there(&again);
+        let (tx, events) = channel();
+        let start_ = Start {
+            request: again,
+            protected: Arc::new([]),
+            new_files: NewFiles::default(),
+            current: None,
+            providers: registry(),
+            profile: profile(),
+            launch: LAUNCH,
+        };
+        let changed = film.clone();
+        let _running = start(start_, move |e| {
+            if matches!(e, RunEvent::Export(ExportEvent::Started { .. })) {
+                std::fs::write(&changed, b"somebody else's film").unwrap();
+            }
+            let _ = tx.send(e);
+        });
+        let ExportEvent::Finished(report) = finish(&events).2 else {
+            panic!("the export is not lost");
+        };
+        assert_eq!(report.output, dir.path().join("Trip (2).mov"));
+        assert_eq!(std::fs::read(&film).unwrap(), b"somebody else's film");
+    }
+
     /// Music on a picture track: only going through the timeline finds that it shows nothing.
     #[test]
     fn a_press_says_what_the_whole_range_would_fail_on() {
@@ -686,6 +718,38 @@ mod tests {
         assert_eq!(files(dir.path()), [""; 0]);
     }
 
+    /// Says where an answer comes from.
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl SourceResolver for Named {
+        fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+            self.original(media)
+        }
+        fn original(&self, _: MediaId) -> Option<ResolvedSource> {
+            let profiles = crate::testing::profiles();
+            let color = fc_render::ColorSetup::from_profile(
+                profiles.get("rec709")?,
+                Some(fc_color::YuvMatrix::Bt709),
+                Some(fc_color::Range::Limited),
+                fc_color::BitDepth::new(8)?,
+            );
+            Some(ResolvedSource {
+                path: self.0.into(),
+                stream: 0,
+                rotation: 0,
+                color,
+                start: Time::ZERO,
+                audio_stream: None,
+                pixel_aspect: (1, 1),
+                is_proxy: false,
+            })
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            Some(self.0.into())
+        }
+    }
+
     /// A clip that was offline when the export was queued and was relinked since exports; one
     /// that was there keeps what the snapshot has.
     #[test]
@@ -712,8 +776,9 @@ mod tests {
             (b, facts(&gone, Allow)),
             (c, facts(&gone, Allow)),
         ]));
+        snapshot.resolver = Arc::new(Named("snapshot"));
         let now = Current {
-            resolver: Arc::new(crate::resolver::CatalogResolver::default()),
+            resolver: Arc::new(Named("open project")),
             media: Arc::new(HashMap::from([
                 (a, facts(&moved, Warn)),
                 (b, facts(&moved, Warn)),
@@ -727,10 +792,11 @@ mod tests {
             snapshot.media[&c].path, gone,
             "still offline: the check says so"
         );
-        let resolver = format!("{:?}", snapshot.resolver);
-        assert!(
-            resolver.contains("Relinked") && resolver.contains("back: {media#2}"),
-            "{resolver}"
-        );
+        for (id, from) in [(a, "snapshot"), (b, "open project"), (c, "snapshot")] {
+            let resolver = &snapshot.resolver;
+            assert_eq!(resolver.name(id).as_deref(), Some(from), "{id:?}");
+            assert_eq!(resolver.unsupported_color(id).as_deref(), Some(from));
+            assert_eq!(resolver.original(id).unwrap().path, Path::new(from));
+        }
     }
 }
