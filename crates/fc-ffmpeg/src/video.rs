@@ -375,8 +375,8 @@ fn decode_device(
 fn log_unshared_once(why: &str) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "framecut: hardware decoders can't use the renderer's GPU device ({why}); \
+        ::log::warn!(
+            "hardware decoders can't use the renderer's GPU device ({why}); \
              they decode on a separate device with frames copied to memory, or in software"
         );
     }

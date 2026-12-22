@@ -179,7 +179,7 @@ impl Feeder {
 
     fn unavailable(&mut self, e: &AudioError) {
         if !self.unavailable {
-            eprintln!("framecut: no audio output ({e}); playing silently");
+            log::warn!("no audio output ({e}); playing silently");
         }
         self.unavailable = true;
     }
