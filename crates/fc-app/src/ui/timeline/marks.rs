@@ -35,10 +35,15 @@ fn gap(x: f64) -> f32 {
 
 /// A bar along a clip's edge at `x`, inside the clip: left of the gap for its out point,
 /// right of it for its in point.
-pub(super) fn edge_bar(x: f64, edge: Edge, (top, height): (f32, f32)) -> Bounds<Pixels> {
+pub(super) fn edge_bar(x: f64, edge: Edge, side: (f32, f32)) -> Bounds<Pixels> {
+    edge_bar_at(gap(x), edge, side)
+}
+
+/// [`edge_bar`] next to the free pixel column `gap`.
+pub(super) fn edge_bar_at(gap: f32, edge: Edge, (top, height): (f32, f32)) -> Bounds<Pixels> {
     let left = match edge {
-        Edge::Out => gap(x) - BAR_W,
-        Edge::In => gap(x) + 1.0,
+        Edge::Out => gap - BAR_W,
+        Edge::In => gap + 1.0,
     };
     Bounds::new(point(px(left), px(top)), size(px(BAR_W), px(height)))
 }
@@ -222,12 +227,26 @@ impl Workspace {
         }
         if let Some(TimelineDrag::Edge(drag)) = &self.tl.drag {
             let stopped = drag.frames != drag.asked;
+            let mut stop = |clip, edge| {
+                if let (true, Some(row), Some(at)) =
+                    (stopped, row(clip), edge_time(seq, clip, edge))
+                {
+                    let bar = edge_bar(scale.x_of(at), edge, row.clips());
+                    marks.bars.push((bar, theme.error));
+                }
+            };
             match &drag.kind {
-                &EdgeKind::Trim { clip, edge, .. } => {
-                    if let (true, Some(row), Some(at)) = (stopped, row(clip), drag.kind.time(seq)) {
-                        let bar = edge_bar(scale.x_of(at), edge, row.clips());
-                        marks.bars.push((bar, theme.error));
+                &EdgeKind::Trim { clip, edge, .. } => stop(clip, edge),
+                &EdgeKind::Roll { clip } => {
+                    stop(clip, Edge::Out);
+                    if let Some(next) = next_clip(seq, clip) {
+                        stop(next.id, Edge::In);
                     }
+                }
+                // The side that ran out of frames: earlier ones come in at the head.
+                &EdgeKind::Slip { clip } => {
+                    let early = drag.asked > 0;
+                    stop(clip, if early { Edge::In } else { Edge::Out });
                 }
                 EdgeKind::Transition { id, end, .. } => {
                     let chip = chips.iter().find(|c| c.id == *id);

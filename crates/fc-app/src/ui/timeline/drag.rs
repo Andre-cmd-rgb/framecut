@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use fc_core::{ClipId, Rounding, Time, TrackId};
-use fc_timeline::{Edge, Edit, Sequence, TransitionId};
+use fc_timeline::{Edit, Sequence, TransitionId};
 use gpui::{Context, Modifiers, MouseDownEvent, Pixels, Point};
 
 use super::DRAG_START_PX;
 use super::edge::{EdgeDrag, EdgeKind};
 use super::headers::Renaming;
 use super::lanes::LaneTrack;
+use super::scrub::Scrub;
+use super::trim_view::TrimView;
+use super::trims::EditMode;
 use crate::edit_preview::PreviewCache;
 use crate::timescale::{snap_range, snap_to, snap_to_frame};
 use crate::workspace::Workspace;
@@ -80,6 +83,13 @@ pub struct EditUi {
     pub(super) focus: Option<TrackId>,
     /// The track whose name is being typed.
     pub(super) renaming: Option<Renaming>,
+    pub(super) mode: EditMode,
+    /// Ctrl (Cmd) is held: an edge ripples in Select mode and only trims in Trim mode.
+    pub(super) swap: bool,
+    /// The playhead or the source viewer's position, while the mouse holds it.
+    pub(super) scrub: Scrub,
+    /// The trim the viewer shows.
+    pub(crate) view: TrimView,
 }
 
 impl EditUi {
@@ -87,6 +97,8 @@ impl EditUi {
     pub fn reset(&mut self) {
         *self = EditUi {
             revision: self.revision + 1,
+            mode: self.mode,
+            swap: self.swap,
             ..EditUi::default()
         };
     }
@@ -105,6 +117,11 @@ impl EditUi {
     /// Counts changes of what is shown, for the panels that show it.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Whether taking hold of an edge now would ripple.
+    pub(super) fn ripples(&self) -> bool {
+        (self.mode == EditMode::Trim) != self.swap
     }
 
     pub(super) fn set_limit(&mut self, limit: Option<String>) {
@@ -166,7 +183,9 @@ impl Workspace {
         let moving = self.group(clip);
         let (orig_start, track_id) = (c.timeline_start, track.id());
         self.select_clip(clip, toggle, cx);
-        if !toggle {
+        if !toggle && self.tl.edit.mode == EditMode::Trim {
+            self.start_edge(EdgeKind::Slip { clip }, moving, e, cx);
+        } else if !toggle {
             self.tl.edit.targets = self.snap_targets(&moving);
             self.tl.drag = Some(TimelineDrag::Move {
                 clip,
@@ -179,23 +198,6 @@ impl Workspace {
                 active: false,
             });
         }
-    }
-
-    /// Takes hold of a clip's edge.
-    pub(super) fn start_trim(
-        &mut self,
-        clip: ClipId,
-        edge: Edge,
-        e: &MouseDownEvent,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_clip(clip, false, cx);
-        let kind = EdgeKind::Trim {
-            clip,
-            edge,
-            ripple: false,
-        };
-        self.start_edge(kind, self.group(clip), e, cx);
     }
 
     /// Takes hold of an edge; `moving` are the clips it changes, whose own edges it does not
@@ -223,7 +225,7 @@ impl Workspace {
     ) {
         match self.tl.drag {
             None => {}
-            Some(TimelineDrag::Playhead) => self.scrub_to_x(pos.x, modifiers, cx),
+            Some(TimelineDrag::Playhead) => self.scrub_move(pos.x, modifiers, cx),
             Some(TimelineDrag::Move { .. }) => self.clip_drag_move(pos, modifiers, cx),
             Some(TimelineDrag::Edge(_)) => self.edge_drag_move(pos.x, modifiers, cx),
         }
@@ -317,7 +319,7 @@ impl Workspace {
         }
         let mut asked = self.tl.scale.frames_for_dx(f64::from(dx));
         let mut snapped = None;
-        if self.tl.snapping != modifiers.alt {
+        if drag.kind.snaps() && self.tl.snapping != modifiers.alt {
             let (to, hit) = snap_to(drag.at(asked, rate), &self.tl.edit.targets, threshold);
             if hit {
                 asked = drag.frames_to(to, rate);
@@ -362,6 +364,7 @@ impl Workspace {
         }
         self.preview_edit(edit(frames).as_ref(), cx);
         self.tl.edit.limit = why;
+        self.show_dragged_edge();
     }
 
     pub fn timeline_drag_end(&mut self, cx: &mut Context<Self>) {
@@ -373,6 +376,7 @@ impl Workspace {
         if let Some(edit) = edit {
             self.apply_edit(edit, cx);
         }
+        self.restore_program();
         cx.notify();
     }
 
@@ -383,6 +387,7 @@ impl Workspace {
         };
         // The playhead stays where it was taken.
         self.release_drag(&drag);
+        self.restore_program();
         cx.notify();
         true
     }
@@ -391,17 +396,14 @@ impl Workspace {
     fn release_drag(&mut self, drag: &TimelineDrag) {
         if drag.edits() {
             self.tl.edit.end();
+            self.end_trim_view();
         } else {
-            self.tl.autoscroll = None;
-            self.tl.autoscroll_over = 0.0;
-            self.tl.scrub_targets = Vec::new();
-            // The exact final frame, at once.
-            self.flush_seek();
+            self.end_scrub();
         }
     }
 
     /// The edit the drag would apply if it ended now; `None` when that changes nothing.
-    fn drag_edit(&self) -> Option<Edit> {
+    pub(super) fn drag_edit(&self) -> Option<Edit> {
         let with_linked = self.tl.linked;
         match self.tl.drag.as_ref()? {
             TimelineDrag::Playhead => None,

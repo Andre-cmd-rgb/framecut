@@ -858,7 +858,8 @@ impl Workspace {
             // While a scrub or a seek is on its way, the playhead already shows where it
             // goes; positions of frames asked for before it are stale.
             let scrubbing = matches!(self.tl.drag, Some(TimelineDrag::Playhead))
-                || self.tl.pending_seek.is_some();
+                || self.tl.pending_seek.is_some()
+                || self.tl.edit.view.is_away();
             // The frame the last seek shows: the transport clamps a seek to its program
             // (after an append the playhead asks for the end, and gets the last frame).
             let awaited = self
@@ -919,6 +920,7 @@ impl Workspace {
             .flatten()
             .unwrap_or_else(|| self.sequence().clone());
         self.timeline_transport.load(Program::Timeline(seq));
+        self.tl.edit.view.reloaded();
     }
 
     fn reload_source_program(&mut self) {
@@ -992,6 +994,8 @@ impl Workspace {
         if self.tl.drag != Some(TimelineDrag::Playhead) {
             self.cancel_drag(cx);
         }
+        // So was the edge a keyboard trim still shows in the viewer.
+        self.end_trim_view();
         // A notice describes the state before this change; its Undo would undo this one.
         if self.notices.clear() {
             self.notice_task = None;
@@ -1130,7 +1134,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+    pub(crate) fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+        if self.trim_held() {
+            return;
+        }
         match self.effective_viewer() {
             ViewerMode::Source => self.seek_source(time, cx),
             ViewerMode::Timeline => {
@@ -1400,7 +1407,9 @@ impl Workspace {
     /// J/K/L. The engine plays forwards at 1× only for now: L plays at 1×, and J steps back
     /// one second per press instead of playing backwards.
     fn shuttle_to(&mut self, forward: Option<bool>, cx: &mut Context<Self>) {
-        self.flush_seek();
+        if !self.ready_transport() {
+            return;
+        }
         let mode = self.effective_viewer();
         let transport = Rc::clone(self.transport(mode));
         match forward {
@@ -1468,7 +1477,9 @@ impl Workspace {
     }
 
     pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.flush_seek();
+        if !self.ready_transport() {
+            return;
+        }
         let mode = self.effective_viewer();
         let transport = Rc::clone(self.transport(mode));
         if transport.status().rate.is_zero() {
@@ -1534,6 +1545,7 @@ impl Workspace {
         if let Some(p) = self.jump_points().into_iter().rev().find(|p| *p < t) {
             self.transport(self.effective_viewer()).pause();
             self.seek_viewer(p, cx);
+            self.follow_edit_point(cx);
         }
     }
 
@@ -1543,6 +1555,7 @@ impl Workspace {
         if let Some(p) = self.jump_points().into_iter().find(|p| *p > t && *p < end) {
             self.transport(self.effective_viewer()).pause();
             self.seek_viewer(p, cx);
+            self.follow_edit_point(cx);
         }
     }
 

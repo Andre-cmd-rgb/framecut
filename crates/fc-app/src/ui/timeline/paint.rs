@@ -15,7 +15,8 @@ use gpui::{
 
 use super::chips::{ChipColors, ChipPaint, paint_chip};
 use super::marks::Marks;
-use super::{EDGE_GRAB, Head, LABEL_H};
+use super::zones::{self, EdgeZone, Zone};
+use super::{Head, LABEL_H};
 use crate::library::HeadKey;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::ruler_label;
@@ -69,23 +70,6 @@ pub(super) fn clip_box(
         cut_left: x < -4.0,
         cut_right: x + w > lanes_w + 4.0,
     })
-}
-
-/// Where a press trims a clip drawn in `b`: the grab zones at its head and tail. An edge that
-/// is off screen (`edges`: head, tail on screen) has none, so the lanes' own edge never trims a
-/// clip that only passes through it. A zone stays inside the clip's box: a clip narrower than
-/// a zone is all zone (the tail's, which lies over the head's), and never reaches over the
-/// clips next to it.
-pub(super) fn edge_zones(
-    b: Bounds<Pixels>,
-    edges: (bool, bool),
-) -> (Option<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
-    let grab = px(EDGE_GRAB).min(b.size.width);
-    let zone = |x| Bounds::new(point(x, b.origin.y), size(grab, b.size.height));
-    (
-        edges.0.then(|| zone(b.origin.x)),
-        edges.1.then(|| zone(b.right() - grab)),
-    )
 }
 
 /// One clip as the lanes paint it, worked out when the lanes are rebuilt.
@@ -152,6 +136,12 @@ impl RowPaint {
 pub(super) struct LanesPaint {
     pub rows: Vec<RowPaint>,
     pub clips: Vec<ClipPaint>,
+    /// Where a press takes hold of a clip's edge.
+    pub zones: Vec<EdgeZone>,
+    /// Trims ripple there: later clips follow.
+    pub ripple: bool,
+    /// Drawn for Ctrl (Cmd) held, which decides `ripple`.
+    pub swap: bool,
     /// Drawn over the clips.
     pub chips: Vec<ChipPaint>,
     pub colors: LaneColors,
@@ -164,13 +154,6 @@ pub(super) struct LanesPaint {
     pub holding: Option<CursorStyle>,
 }
 
-/// What a press lands on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Zone {
-    Body,
-    Edge(Edge),
-}
-
 /// What lies under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
@@ -181,8 +164,7 @@ pub(super) enum Target {
 
 impl LanesPaint {
     /// What lies at `p`, in the lanes' coordinates: a chip before the clips under it, and a
-    /// clip's edges before its body, the tail before the head (on clips narrower than two grab
-    /// zones). Nothing on a locked track.
+    /// clip's edges before its body. Nothing on a locked track.
     pub fn target(&self, p: Point<Pixels>) -> Option<Target> {
         let at = (f32::from(p.x), f32::from(p.y));
         let chip = self
@@ -193,21 +175,26 @@ impl LanesPaint {
         if chip.is_some() {
             return chip;
         }
-        let clip = self
-            .clips
-            .iter()
-            .rev()
-            .find(|c| c.interactive && c.bounds.contains(&p))?;
-        let (head, tail) = edge_zones(clip.bounds, clip.edges);
-        let over = |zone: Option<Bounds<Pixels>>| zone.is_some_and(|z| z.contains(&p));
-        let zone = if over(tail) {
-            Zone::Edge(Edge::Out)
-        } else if over(head) {
-            Zone::Edge(Edge::In)
-        } else {
-            Zone::Body
-        };
-        Some(Target::Clip(clip.id, zone))
+        if let Some(zone) = self.zone(p) {
+            return Some(Target::Clip(zone.clip, zone.zone));
+        }
+        let mut clips = self.clips.iter().rev();
+        let clip = clips.find(|c| c.interactive && c.bounds.contains(&p))?;
+        Some(Target::Clip(clip.id, Zone::Body))
+    }
+
+    /// The edge zone at `p`.
+    fn zone(&self, p: Point<Pixels>) -> Option<&EdgeZone> {
+        self.zones.iter().find(|z| z.area.contains(&p))
+    }
+
+    /// The edge zone the pointer is over, unless a chip or another drag has it: what a tooltip
+    /// is about.
+    pub fn hovered_zone(&self, p: Point<Pixels>) -> Option<&EdgeZone> {
+        match self.target(p) {
+            Some(Target::Clip(..)) if self.hover => self.zone(p),
+            _ => None,
+        }
     }
 }
 
@@ -359,14 +346,23 @@ pub(super) fn paint_lanes(
     for row in painted.rows.iter().filter(|r| r.locked) {
         window.paint_quad(fill(row_bounds(row), colors.veil));
     }
+    // What a press would move lights up: cursors can't tell a ripple from a trim everywhere.
+    if let Some(Target::Clip(id, on)) = hovered
+        && let Some(zone) = painted.zones.iter().find(|z| (z.clip, z.zone) == (id, on))
+    {
+        let ripples = painted.ripple && on != Zone::Roll;
+        let color = if ripples { colors.accent } else { colors.text };
+        for bar in zone.bars() {
+            window.paint_quad(fill(offset(bar, o), color));
+        }
+    }
     painted.marks.paint(bounds, window, cx);
 
     if let Some(target) = hovered {
         let cursor = match target {
-            Target::Clip(_, Zone::Edge(_)) | Target::Chip(_, Some(_)) => {
-                CursorStyle::ResizeLeftRight
-            }
-            Target::Clip(_, Zone::Body) | Target::Chip(_, None) => CursorStyle::PointingHand,
+            Target::Clip(_, zone) => zones::cursor(zone, painted.ripple),
+            Target::Chip(_, Some(_)) => CursorStyle::ResizeLeftRight,
+            Target::Chip(_, None) => CursorStyle::PointingHand,
         };
         window.set_cursor_style(cursor, &hits.area);
     }
@@ -399,11 +395,18 @@ pub(super) fn paint_lanes(
     if painted.hover {
         let view = window.current_view();
         let painted = Rc::clone(painted);
+        let ws = ws.clone();
         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture
-                && e.pressed_button.is_none()
-                && hits.target(&painted, window) != hovered
-            {
+            if phase != DispatchPhase::Capture || e.pressed_button.is_some() {
+                return;
+            }
+            // A key let go while another window had the keyboard was not reported.
+            let swap = e.modifiers.secondary(cx);
+            let turned = swap != painted.swap && hits.area.is_hovered(window);
+            if turned {
+                let _ = ws.update(cx, |this, _| this.tl.edit.swap = swap);
+            }
+            if turned || hits.target(&painted, window) != hovered {
                 cx.notify(view);
             }
         });
@@ -554,10 +557,10 @@ mod tests {
         assert!(clip_box(&scale, s(10), s(1), TrackKind::Video, 2000.0, row).is_none());
     }
 
-    /// A press trims at a clip's edge only where that edge is: not where a clip that starts or
-    /// ends off screen is cut at the lanes' edge, and never outside the clip's own box.
+    /// A clip that starts or ends off screen is cut at the lanes' edge, and its box says so:
+    /// that side is not an edge to trim.
     #[test]
-    fn trim_zones_are_at_real_edges_and_inside_the_clip() {
+    fn boxes_know_which_edges_are_real() {
         let mut scale = TimeScale::new(FrameRate::FPS_24);
         scale.px_per_frame = 10.0; // one second is 240 px
         let s = Time::from_secs_int;
@@ -578,21 +581,5 @@ mod tests {
         let near = clip_box(&scale, s(1), s(1), TrackKind::Video, lanes_w, row).unwrap();
         assert_eq!(near.left, -3.0);
         assert!(!near.cut_left);
-
-        let at =
-            |left: f32, width: f32| Bounds::new(point(px(left), px(3.)), size(px(width), px(38.)));
-        let span = |zone: Option<Bounds<Pixels>>| zone.map(|z| (z.origin.x, z.size.width));
-        let (head, tail) = edge_zones(at(100., 200.), (true, true));
-        assert_eq!(head, Some(at(100., EDGE_GRAB)));
-        assert_eq!(tail, Some(at(294., EDGE_GRAB)));
-        // No zone at an edge that is off screen.
-        let (head, tail) = edge_zones(at(-4., 1007.), (false, false));
-        assert_eq!((head, tail), (None, None));
-        let (head, tail) = edge_zones(at(-4., 500.), (false, true));
-        assert_eq!((head, span(tail)), (None, Some((px(490.), px(EDGE_GRAB)))));
-        // A clip 2 px wide is all zone, and its zones don't reach over the clips beside it.
-        let (head, tail) = edge_zones(at(100., 2.), (true, true));
-        assert_eq!(span(head), Some((px(100.), px(2.))));
-        assert_eq!(head, tail);
     }
 }

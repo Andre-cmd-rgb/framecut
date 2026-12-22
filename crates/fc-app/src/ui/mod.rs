@@ -507,7 +507,7 @@ impl Workspace {
         } else if self.tl.drag.is_some() {
             self.timeline_drag_move(e.position, e.modifiers, cx);
         } else if self.scrubbing_source {
-            self.source_scrub_to(e.position.x, cx);
+            self.source_scrub_move(e.position.x, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_move(e.position.x, cx);
         }
@@ -525,9 +525,8 @@ impl Workspace {
         if self.tl.drag.is_some() {
             self.timeline_drag_end(cx);
         }
-        if std::mem::take(&mut self.scrubbing_source) {
-            // The exact final frame, at once.
-            self.flush_seek();
+        if self.scrubbing_source {
+            self.end_source_scrub();
         }
         // A value field's scrub previews through the grade drag; it ends both.
         if self.values.scrub.is_some() {
@@ -1075,6 +1074,7 @@ impl Render for Workspace {
             .text_color(theme.text)
             .text_size(px(TEXT))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
+            .on_modifiers_changed(cx.listener(Self::trim_modifiers_changed))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.import_paths(paths.paths(), cx)

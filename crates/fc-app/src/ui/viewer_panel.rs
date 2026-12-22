@@ -122,8 +122,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                            this.scrubbing_source = true;
-                            this.source_scrub_to(e.position.x, cx);
+                            this.start_source_scrub(e.position.x, cx);
                         }),
                     ),
             )
@@ -146,6 +145,9 @@ impl Workspace {
         let surface = self.surface.clone();
         let viewer_cell = Rc::clone(&self.viewer_bounds);
         let playing = !play_rate.is_zero();
+        // A trim takes over the bars: what is trimmed, by how much, and the new lengths.
+        let trim = self.trim_readout().cloned();
+        let trimming = self.trim_held();
         let clip_name = self.selected_item().map(|m| m.name.clone());
 
         // The top bar names the project and sequence; the viewer names only what is special
@@ -196,11 +198,17 @@ impl Workspace {
                     .map(|c| self.clip_name(c));
                 header
                     .child(header_title("Timeline"))
-                    .when_some(target, |d, name| d.child(header_note(name, theme)))
+                    .when_some(target.filter(|_| trim.is_none()), |d, name| {
+                        d.child(header_note(name, theme))
+                    })
             }
             Page::Deliver => header.child(header_title("Timeline")),
         };
-        header = header.child(div().flex_1());
+        header = header
+            .when_some(trim.as_ref(), |d, t| {
+                d.child(header_note(t.title.clone(), theme).text_color(theme.text))
+            })
+            .child(div().flex_1());
         if self.page == Page::Color {
             let compare = if self.grade.bypass {
                 accent_button("grade-compare", Icon::Compare, "Ungraded", true, theme)
@@ -335,7 +343,10 @@ impl Workspace {
                     .font(mono_font())
                     .text_size(px(TEXT))
                     .text_color(theme.accent_text)
-                    .child(timecode(time, rate)),
+                    .child(match &trim {
+                        Some(t) => t.delta.clone(),
+                        None => timecode(time, rate).into(),
+                    }),
             )
             .child(
                 div()
@@ -344,6 +355,7 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .gap(px(2.))
+                    .when(trimming, |d| d.opacity(0.6))
                     .when(source, |d| {
                         d.child(
                             transport_button("mark-in", Icon::MarkIn)
@@ -456,7 +468,10 @@ impl Workspace {
                                     .font(mono_font())
                                     .text_size(px(TEXT_SMALL))
                                     .text_color(theme.text_dim)
-                                    .child(timecode(duration, rate)),
+                                    .child(match trim {
+                                        Some(t) => t.lengths,
+                                        None => timecode(duration, rate).into(),
+                                    }),
                             )
                         }
                     }),

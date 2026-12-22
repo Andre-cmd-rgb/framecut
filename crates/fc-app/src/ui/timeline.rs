@@ -22,18 +22,22 @@ mod headers;
 mod lanes;
 mod marks;
 mod paint;
+mod scrub;
 mod transitions;
+mod trim_view;
+mod trims;
+mod zones;
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use fc_core::{ClipId, MediaId, Rounding, Time, TrackId};
+use fc_core::{ClipId, MediaId, Time, TrackId};
 use fc_timeline::TrackKind;
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, Styled, Window, canvas, div, fill, point, prelude::*, px, quad, size,
+    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage, ScrollDelta,
+    ScrollEvent, Styled, Window, canvas, div, fill, point, prelude::*, px, quad, size,
     transparent_black,
 };
 
@@ -43,14 +47,13 @@ use crate::library::{HeadKey, Library};
 use crate::stats;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::timecode;
-use crate::timescale::{snap_to, snap_to_frame};
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
 use crate::ui::{
     HEADER, TEXT_SMALL, action_tooltip, header_note, header_title, icon_button, icon_toggle,
     keycap, panel_header, separator,
 };
-use crate::workspace::{ViewerMode, Workspace};
+use crate::workspace::Workspace;
 
 use chips::{ChipColors, ChipLook, ChipPaint};
 use drag::Placement;
@@ -59,9 +62,10 @@ use headers::{OFF, is_off};
 pub use lanes::LaneCache;
 use lanes::{LaneClip, LaneTrack, visible, visible_transitions};
 use paint::{
-    ClipBox, ClipPaint, LaneColors, LanesPaint, Promote, RowPaint, Target, Zone, clip_box,
-    paint_lanes, paint_ruler, prepaint_lanes,
+    ClipBox, ClipPaint, LaneColors, LanesPaint, Promote, RowPaint, Target, clip_box, paint_lanes,
+    paint_ruler, prepaint_lanes,
 };
+use zones::{Zone, ZoneClip, lane_zones};
 
 pub const RULER_H: f32 = 26.0;
 /// Track heights when the panel is small. Tracks grow together to fill a taller panel, up to
@@ -73,17 +77,12 @@ const ROW_FILL_MAX: f32 = 1.8;
 pub const HEADER_W: f32 = 164.0;
 /// Clip label strip.
 const LABEL_H: f32 = 16.0;
-const EDGE_GRAB: f32 = 6.0;
 /// Snap distance in pixels.
 const SNAP_PX: f64 = 8.0;
 /// A press turns into a move after this many pixels.
 const DRAG_START_PX: f32 = 3.0;
 /// Clips this far beyond the lanes' edges are built too, so a small scroll shows no gap.
 const CULL_MARGIN_PX: f64 = 48.0;
-/// While a scrub is held past the lanes' edge, the timeline scrolls this often.
-const AUTOSCROLL_STEP: Duration = Duration::from_nanos(1_000_000_000 / 30);
-/// Auto-scroll stops with the end of the sequence this far inside the lanes' right edge.
-const AUTOSCROLL_END_PX: f64 = 48.0;
 /// A wheel or a swipe scrolls until the end of the sequence is at this share of the lanes'
 /// width from their left edge: room to see what follows the last clip, never an empty view.
 const SCROLL_END_SHARE: f64 = 0.5;
@@ -265,143 +264,6 @@ impl Workspace {
         rate.time_of_frame(frames)
     }
 
-    /// What the playhead snaps to while scrubbing: clip edges, zero, the end, the timeline's
-    /// marks and transition spans. Collected once when the scrub starts.
-    fn playhead_snap_targets(&self) -> Vec<Time> {
-        let mut v = self.tl.cache.edges.clone();
-        v.extend(self.timeline_marks.mark_in);
-        v.extend(self.timeline_marks.mark_out);
-        let seq = self.sequence();
-        for track in seq.tracks() {
-            for tr in track.transitions() {
-                if let Some(span) = track.transition_span(tr) {
-                    v.extend([span.start, span.end]);
-                }
-            }
-        }
-        v
-    }
-
-    /// The last frame's start: nothing is shown after it.
-    fn last_frame(&self) -> Time {
-        let rate = self.rate();
-        rate.time_of_frame((self.sequence().frames() - 1).max(0))
-    }
-
-    /// Mouse down on the ruler or in empty lane space: the playhead follows the pointer
-    /// until the button is released.
-    fn start_scrub(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.set_viewer_mode(ViewerMode::Timeline, cx);
-        self.tl.drag = Some(TimelineDrag::Playhead);
-        self.tl.scrub_targets = self.playhead_snap_targets();
-        self.scrub_to_x(e.position.x, e.modifiers, cx);
-    }
-
-    /// Moves the playhead to the frame under window x at once (the engine follows at the next
-    /// frame, see [`Workspace::flush_seek`]). Snaps to clip edges, marks and transitions;
-    /// Alt flips snapping for the drag. Past the lanes' edges, the timeline scrolls.
-    fn scrub_to_x(&mut self, x: Pixels, modifiers: Modifiers, cx: &mut Context<Self>) {
-        let width = self.lanes_width();
-        let lx = self.lanes_x(x);
-        let over = if lx < 0.0 {
-            lx
-        } else if width > 0.0 && lx > width {
-            lx - width
-        } else {
-            0.0
-        };
-        self.set_autoscroll(over, cx);
-        let lx = if width > 0.0 {
-            lx.clamp(0.0, width)
-        } else {
-            lx
-        };
-        let mut t = self.tl.scale.time_at_x(lx, Rounding::Down);
-        if self.tl.snapping != modifiers.alt {
-            t = snap_to(t, &self.tl.scrub_targets, self.snap_threshold()).0;
-        }
-        self.scrub_to(t, cx);
-    }
-
-    /// The playhead goes to `t` (snapped down to a frame, inside the sequence) now; one seek
-    /// for the latest such move goes out with the next frame.
-    fn scrub_to(&mut self, t: Time, cx: &mut Context<Self>) {
-        let rate = self.rate();
-        let t = snap_to_frame(t.max(Time::ZERO), rate, Rounding::Down).min(self.last_frame());
-        if t != self.playhead {
-            self.playhead = t;
-            self.tl.pending_seek = Some(t);
-            cx.notify();
-        }
-    }
-
-    /// Sends the latest asked-for seeks (timeline and source viewer) to the engine. Called once
-    /// per drawn frame (from the workspace's render) and when a scrub ends, so scrubbing seeks
-    /// at most once a frame.
-    pub(crate) fn flush_seek(&mut self) {
-        if let Some(t) = self.tl.pending_seek.take() {
-            stats::seek();
-            self.tl.seek_target = Some(t);
-            self.timeline_transport.seek(t);
-        }
-        if let Some(t) = self.source_seek.take() {
-            stats::seek();
-            self.source_seek_target = Some(t);
-            self.source_transport.seek(t);
-        }
-    }
-
-    /// Starts, keeps or stops scrolling for a scrub held `over` pixels past the lanes' edge
-    /// (negative: left). Runs only while the button is held there.
-    fn set_autoscroll(&mut self, over: f64, cx: &mut Context<Self>) {
-        self.tl.autoscroll_over = over;
-        if over == 0.0 {
-            self.tl.autoscroll = None;
-            return;
-        }
-        if self.tl.autoscroll.is_some() {
-            return;
-        }
-        self.tl.autoscroll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AUTOSCROLL_STEP).await;
-                let go = this
-                    .update(cx, |this, cx| this.autoscroll_step(cx))
-                    .unwrap_or(false);
-                if !go {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// One step of auto-scroll: faster the further past the edge, and the playhead stays at
-    /// the edge. Returns whether to keep going.
-    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
-        let over = self.tl.autoscroll_over;
-        if over == 0.0 || self.tl.drag != Some(TimelineDrag::Playhead) {
-            return false;
-        }
-        let step = (over.abs() * 0.5).clamp(4.0, 80.0) * over.signum();
-        let width = self.lanes_width();
-        // To the right, until the end of the sequence is in view: the playhead stops on the
-        // last frame, and the view must not run on without it.
-        let end = self.sequence().duration();
-        let limit = self.tl.scale.scroll_showing(end, width, AUTOSCROLL_END_PX);
-        let before = self.tl.scale.scroll_frames;
-        self.tl.scale.scroll_by_px_to(step, limit);
-        if self.tl.scale.scroll_frames == before {
-            // At the start, or with the end in view: nothing to scroll to or to redraw. The
-            // pointer has to cross the lanes to scroll the other way, which starts it again.
-            return false;
-        }
-        let edge = if over < 0.0 { 0.0 } else { width };
-        let t = self.tl.scale.time_at_x(edge, Rounding::Down);
-        self.scrub_to(t, cx);
-        cx.notify();
-        true
-    }
-
     /// A press in the lanes, on `target` or on empty space. Returns whether it did something.
     fn lane_pressed(
         &mut self,
@@ -411,12 +273,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         match (e.button, target) {
-            (MouseButton::Left, Some(Target::Clip(id, Zone::Edge(edge)))) => {
-                self.start_trim(id, edge, e, cx)
-            }
             (MouseButton::Left, Some(Target::Clip(id, Zone::Body))) => {
                 self.start_clip_drag(id, e, cx)
             }
+            (MouseButton::Left, Some(Target::Clip(id, zone))) => self.edge_pressed(id, zone, e, cx),
             (MouseButton::Right, Some(Target::Clip(id, zone))) => match self.cut_at(id, zone) {
                 Some(cut) => self.cut_menu(cut, e.position, window, cx),
                 None => self.clip_menu(id, e.position, window, cx),
@@ -612,6 +472,7 @@ impl Workspace {
         // An edit in progress counts its changes itself.
         h.add(self.tl.drag.as_ref().is_some_and(TimelineDrag::edits))
             .add(self.tl.edit.revision)
+            .add(self.tl.edit.ripples())
             .add(self.refused_cuts());
         h.add(self.focus_track())
             .add(self.tl.edit.renaming.as_ref().map(|r| r.track))
@@ -643,6 +504,7 @@ impl Workspace {
         let mut headers = Vec::with_capacity(tracks.len());
         let mut rows = Vec::with_capacity(tracks.len());
         let mut clips = Vec::new();
+        let mut zones = Vec::new();
         let mut chips = Vec::new();
         let selected_chip = self.selection.transition();
         let dragging = self.tl.drag.as_ref().is_some_and(TimelineDrag::edits);
@@ -656,7 +518,15 @@ impl Workspace {
             let flags = track.flags;
             let any_solo = tracks.iter().any(|t| t.kind == track.kind && t.flags.solo);
             let dim = if is_off(flags, any_solo) { OFF } else { 1.0 };
-            for c in &track.clips[visible(&track.clips, from, to)] {
+            let mut grips = Vec::new();
+            let shown = visible(&track.clips, from, to);
+            for (i, c) in track
+                .clips
+                .iter()
+                .enumerate()
+                .take(shown.end)
+                .skip(shown.start)
+            {
                 let ghost = placements.contains_key(&c.id);
                 let p = Placement {
                     track: track.id,
@@ -677,7 +547,7 @@ impl Workspace {
                 };
                 let opacity = if ghost { 0.3 } else { dim };
                 let interactive = !ghost && !flags.locked;
-                clips.extend(self.clip_paint(
+                let painted = self.clip_paint(
                     c,
                     p,
                     track.kind,
@@ -688,8 +558,19 @@ impl Workspace {
                     opacity,
                     interactive,
                     &theme,
-                ));
+                );
+                if let Some(clip) = painted.as_ref().filter(|_| interactive && !dragging) {
+                    let next = track.clips.get(i + 1);
+                    grips.push(ZoneClip {
+                        id: c.id,
+                        bounds: clip.bounds,
+                        edges: clip.edges,
+                        meets_next: next.is_some_and(|n| n.start == c.start + c.duration),
+                    });
+                }
+                clips.extend(painted);
             }
+            zones.extend(lane_zones(&grips));
             // Previews of dragged clips that land on this track.
             for (&id, p) in &placements {
                 if p.track != track.id {
@@ -786,10 +667,13 @@ impl Workspace {
             chip_colors: ChipColors::new(&theme),
             marks,
             hover: !dragging,
-            holding: matches!(self.tl.drag, Some(TimelineDrag::Edge(_)))
-                .then_some(CursorStyle::ResizeLeftRight),
+            zones,
+            ripple: self.tl.edit.ripples(),
+            swap: self.tl.edit.swap,
+            holding: self.held_cursor(),
         });
-        let lanes = self.lanes_element(painted, top, cx);
+        let tip = self.zone_tip(&painted, window);
+        let lanes = self.lanes_element(painted, top, cx).children(tip);
         let content = div()
             .absolute()
             .left_0()
@@ -824,7 +708,7 @@ impl Workspace {
         painted: Rc<LanesPaint>,
         height: f32,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Div {
         let ws = cx.entity().downgrade();
         let lanes_cell = Rc::clone(&self.tl.lanes);
         let promote = Promote {
@@ -835,6 +719,7 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .h(px(height))
+            .relative()
             .overflow_hidden()
             .child(
                 canvas(
@@ -1047,6 +932,8 @@ impl Workspace {
             .gap_1()
             .child(header_title("Timeline"))
             .child(div().w(px(6.)))
+            .child(self.mode_switch(theme, mac, cx))
+            .child(separator(theme))
             .child(
                 icon_button("tl-undo", Icon::Undo, theme)
                     .tooltip(action_tooltip::<commands::Undo>(mac))

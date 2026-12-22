@@ -17,6 +17,10 @@ pub enum EdgeKind {
         edge: Edge,
         ripple: bool,
     },
+    /// The cut between `clip` and the clip after it.
+    Roll { clip: ClipId },
+    /// The frames `clip` shows, under its edges. To the right shows earlier ones.
+    Slip { clip: ClipId },
     /// One end of a transition that was `spec` when the drag began.
     Transition {
         id: TransitionId,
@@ -26,10 +30,17 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
-    /// Where the edge is on the timeline.
+    /// Whether it snaps to what lies on the timeline: frames slipped inside a clip don't.
+    pub fn snaps(&self) -> bool {
+        !matches!(self, EdgeKind::Slip { .. })
+    }
+
+    /// Where the edge is on the timeline (for a slip, the clip).
     pub fn time(&self, seq: &Sequence) -> Option<Time> {
         match *self {
             EdgeKind::Trim { clip, edge, .. } => edge_time(seq, clip, edge),
+            EdgeKind::Roll { clip } => edge_time(seq, clip, Edge::Out),
+            EdgeKind::Slip { clip } => edge_time(seq, clip, Edge::In),
             EdgeKind::Transition { id, end, .. } => {
                 let tr = seq.transition(id)?;
                 let span = seq.track_of(tr.from)?.transition_span(tr)?;
@@ -71,6 +82,16 @@ impl EdgeKind {
                     }
                 }
             }
+            &EdgeKind::Roll { clip } => Edit::Roll {
+                clip,
+                delta,
+                with_linked,
+            },
+            &EdgeKind::Slip { clip } => Edit::Slip {
+                clip,
+                delta: -delta,
+                with_linked,
+            },
             EdgeKind::Transition { id, spec, end } => Edit::SetTransition {
                 transition: *id,
                 spec: dragged(spec, *end, frames, rate),
@@ -350,6 +371,44 @@ mod tests {
             drag_end(&p, id, Edge::In, 30),
             (1, Some(EditError::EmptyTransition))
         );
+    }
+
+    /// A drag to the right moves the cut later, and the frames in a clip later, so that it
+    /// shows earlier ones; each stops where its media ends.
+    #[test]
+    fn rolls_and_slips_follow_the_pointer() {
+        let p = crate::demo::demo().project;
+        let seq = p.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let (a, b) = (&v1.clips()[0], &v1.clips()[1]);
+        let after = |kind: EdgeKind, n| {
+            let drag = EdgeDrag::new(kind, Pixels::ZERO, seq).unwrap();
+            let edit = drag.kind.edit(n, drag.origin, RATE, true).unwrap();
+            p.preview(0, &edit).map(|(seq, _)| seq)
+        };
+        let roll = EdgeKind::Roll { clip: a.id };
+        assert_eq!(roll.time(seq), Some(a.timeline_end()));
+        let rolled = after(roll.clone(), 5).unwrap();
+        let (ra, rb) = (rolled.clip(a.id).unwrap(), rolled.clip(b.id).unwrap());
+        assert_eq!(ra.timeline_end(), a.timeline_end() + frames(5));
+        assert_eq!(rb.timeline_start, ra.timeline_end());
+        assert_eq!(rb.timeline_end(), b.timeline_end());
+
+        let slip = EdgeKind::Slip { clip: a.id };
+        assert!(roll.snaps() && !slip.snaps());
+        let slipped = after(slip.clone(), 5).unwrap();
+        let sa = slipped.clip(a.id).unwrap();
+        assert_eq!(sa.source_in, a.source_in - frames(5));
+        assert_eq!(
+            (sa.timeline_start, sa.duration),
+            (a.timeline_start, a.duration)
+        );
+        let before = RATE.frame_at(a.source_in, Rounding::Down);
+        assert!(after(slip.clone(), before).is_ok());
+        assert!(matches!(
+            after(slip, before + 1),
+            Err(EditError::OutsideMedia { .. })
+        ));
     }
 
     #[test]

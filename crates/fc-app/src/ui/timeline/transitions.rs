@@ -6,7 +6,7 @@ use fc_timeline::{Alignment, Edge, Edit, TransitionId, TransitionKind, Transitio
 use gpui::{Context, MouseDownEvent, Pixels, Point, Window};
 
 use super::edge::EdgeKind;
-use super::paint::Zone;
+use super::zones::Zone;
 use crate::commands::{self, Command, command_for};
 use crate::notice::Notice;
 use crate::selection::{EditSide, TimelineSelection, next_clip, previous_clip};
@@ -76,6 +76,7 @@ impl Workspace {
         let seq = self.sequence();
         match zone {
             Zone::Body => None,
+            Zone::Roll => Some(clip),
             Zone::Edge(Edge::Out) => next_clip(seq, clip).map(|_| clip),
             Zone::Edge(Edge::In) => previous_clip(seq, clip).map(|c| c.id),
         }
@@ -110,6 +111,16 @@ impl Workspace {
             ),
             row("Add dip to black", command_for::<commands::AddDipToBlack>()),
             row("Add dip to white", command_for::<commands::AddDipToWhite>()),
+            MenuRow::Separator,
+            // This cut, not the one nearest the playhead.
+            MenuRow::Item(MenuItem {
+                run: Some(Workspace::go_to_edit_point),
+                ..MenuItem::command(
+                    "Select edit point",
+                    command_for::<commands::SelectNearestEditPoint>(),
+                    mac,
+                )
+            }),
         ];
         self.open_menu(rows, at, window, cx);
     }
