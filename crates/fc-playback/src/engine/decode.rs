@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fc_core::{FrameRate, MediaId, Rounding, Time};
-use fc_media::{DecodeControl, DecodePreferences, HardwarePreference};
+use fc_media::{DecodeControl, DecodePreferences, GpuDevice, HardwarePreference};
 use fc_power::{PowerProfile, Pressure, composition_limits};
 
 use super::opener::{Lookup, Reply, Waited, opener_loop};
@@ -100,8 +100,8 @@ enum Work {
     Exit,
     /// Another timeline, or none.
     Timeline(Option<Timeline>),
-    /// Another sink or graphics device.
-    Device(Arc<dyn VideoSink>),
+    /// Another sink or graphics device, and which.
+    Device(Arc<dyn VideoSink>, u64),
     Profile(PowerProfile),
     /// The opener answered.
     Replies,
@@ -149,6 +149,9 @@ struct Decoder<'a> {
     /// Frames skipped and not reported with a frame yet.
     skipped: u32,
     sink: Arc<dyn VideoSink>,
+    /// The device decoders share with `sink`, if it has one, and `State::device` then.
+    gpu: Option<Arc<dyn GpuDevice>>,
+    device: u64,
     target: Option<Target>,
     // What of `State` this thread has taken in.
     timeline_gen: u64,
@@ -162,14 +165,15 @@ struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     fn new(shared: &'a Arc<Shared>, titles: &'a TitlePrep) -> Decoder<'a> {
-        let (sink, profile) = {
+        let (sink, device, profile) = {
             let st = shared.lock();
-            (Arc::clone(&st.sink), st.profile)
+            (Arc::clone(&st.sink), st.device, st.profile)
         };
+        let gpu = sink.device();
         let mut pool = CursorPool::new(
             composition_limits(&profile, Pressure::None),
             0,
-            preferences(&*sink, &profile),
+            preferences(gpu.clone(), &profile),
         );
         pool.set_history(history_budget(&profile));
         Decoder {
@@ -193,6 +197,8 @@ impl<'a> Decoder<'a> {
             },
             skipped: 0,
             sink,
+            gpu,
+            device,
             target: None,
             timeline_gen: 0,
             target_gen: 0,
@@ -259,7 +265,7 @@ impl<'a> Decoder<'a> {
             }
             if self.device_gen != Some(st.device_gen) {
                 self.device_gen = Some(st.device_gen);
-                return Work::Device(Arc::clone(&st.sink));
+                return Work::Device(Arc::clone(&st.sink), st.device);
             }
             if st.profile != self.profile {
                 return Work::Profile(st.profile);
@@ -342,12 +348,15 @@ impl<'a> Decoder<'a> {
 
     fn upkeep(&mut self, work: Work) {
         match work {
-            Work::Device(sink) => {
+            Work::Device(sink, device) => {
                 // Nothing decoded on the old device may be drawn, or matched, again.
                 self.pool.clear();
                 self.sources.invalidate();
                 self.revision += 1;
-                self.pool.set_prefs(preferences(&*sink, &self.profile));
+                self.gpu = sink.device();
+                self.device = device;
+                self.pool
+                    .set_prefs(preferences(self.gpu.clone(), &self.profile));
                 self.sink = sink;
                 self.target = None;
                 self.run = None;
@@ -364,7 +373,7 @@ impl<'a> Decoder<'a> {
                 self.pool.set_history(history_budget(&profile));
                 self.pool
                     .set_limits(composition_limits(&profile, Pressure::None));
-                self.pool.set_prefs(preferences(&*self.sink, &profile));
+                self.pool.set_prefs(preferences(self.gpu.clone(), &profile));
                 self.profile = profile;
             }
             Work::Replies => {
@@ -591,8 +600,12 @@ impl<'a> Decoder<'a> {
             }
             outcome = self.decode(s, &job.control, &mut report);
         }
-        let mut lost = None;
-        if outcome.is_ok() && !job.control.is_cancelled() {
+        // A decoder that failed with its device says nothing about the file.
+        let mut lost = match (&s.error, &self.gpu) {
+            (Some(_), Some(gpu)) => gpu.lost().map(|loss| (self.device, loss.to_string())),
+            _ => None,
+        };
+        if lost.is_none() && outcome.is_ok() && !job.control.is_cancelled() {
             self.prepare_looks(program, s);
             lost = self.prepare_sink(&job, program, s, horizon);
         }
@@ -618,12 +631,16 @@ impl<'a> Decoder<'a> {
             let mut st = self.shared.lock();
             // Under the lock: a control call that cancelled this frame a moment ago (a settle
             // on the frame wanted moves no run) must not see it published after.
-            let cancelled = outcome.is_err() || job.control.is_cancelled() || st.shutdown;
+            let cancelled =
+                outcome.is_err() || lost.is_some() || job.control.is_cancelled() || st.shutdown;
             let inflight = st.inflight.take();
             let now = st.interactions.ms(Instant::now());
             if let Some(r) = job.request.and_then(|id| st.interactions.get_mut(id)) {
                 record(&report, &q, r);
-                if cancelled {
+                if let Some((_, reason)) = &lost {
+                    r.fate = Fate::Failed;
+                    r.error = Some(reason.clone());
+                } else if cancelled {
                     r.fate = Fate::Cancelled;
                     r.cancelled_ms = Some(now);
                 } else {
@@ -657,6 +674,8 @@ impl<'a> Decoder<'a> {
         if let Some((device, reason)) = lost {
             let sink = Arc::clone(&self.sink);
             self.shared.device_failed(&sink, device, &reason);
+            // The sink may not know yet.
+            self.shared.lock().want_device(self.shared);
         }
         if job.playing && published {
             self.prewarm(&job, &timeline.resolver);
@@ -933,12 +952,12 @@ fn history_budget(profile: &PowerProfile) -> u64 {
     profile.frame_cache_bytes / 2
 }
 
-fn preferences(sink: &dyn VideoSink, profile: &PowerProfile) -> DecodePreferences {
+fn preferences(gpu: Option<Arc<dyn GpuDevice>>, profile: &PowerProfile) -> DecodePreferences {
     DecodePreferences {
         hardware: HardwarePreference::Prefer,
         max_threads: profile.decoder_threads,
         keep_on_gpu: true,
-        device: sink.device(),
+        device: gpu,
         // `frames_held` is the pool's to set, for each session.
         ..DecodePreferences::default()
     }

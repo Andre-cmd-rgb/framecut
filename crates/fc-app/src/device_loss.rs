@@ -16,8 +16,8 @@ use crate::workspace::Workspace;
 fn video_stopped_text(reason: &str) -> String {
     format!(
         "The graphics device stopped working, so there is no video for now. Your project is \
-         fine, and sound keeps playing. If video doesn't come back, save and restart Framecut. \
-         ({reason})"
+         fine, and sound keeps playing. Press play or move the playhead to try again. If video \
+         doesn't come back, save and restart Framecut. ({reason})"
     )
 }
 

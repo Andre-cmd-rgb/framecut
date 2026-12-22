@@ -61,6 +61,8 @@ mod composite;
 mod device;
 #[cfg(windows)]
 mod offscreen;
+#[cfg(all(test, windows))]
+mod playback_tests;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]

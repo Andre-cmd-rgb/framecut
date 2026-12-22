@@ -176,7 +176,12 @@ struct State {
     lost: Option<Arc<str>>,
     /// What the device listener was told last.
     lost_reported: Option<Arc<str>>,
+    /// Have the sink draw once although the device is lost: some only notice the loss, or look
+    /// for another device again, when they draw.
+    ask_sink: bool,
     device_listener: Option<DeviceListener>,
+    /// A thread is calling the device listener: it goes on with what changes meanwhile.
+    reporting_device: bool,
     /// Bumped when the sink wants its picture drawn again: another size, shown again.
     target_gen: u64,
     /// The program the queue's frames belong to and their looks, from the decode thread.
@@ -231,6 +236,14 @@ impl State {
     /// Whether video is decoded and drawn: it can be seen, on a device that works.
     fn video_on(&self) -> bool {
         self.visible && self.lost.is_none()
+    }
+
+    /// Someone wants video: without a device, the sink is asked for one.
+    fn want_device(&mut self, shared: &Shared) {
+        if self.lost.is_some() {
+            self.ask_sink = true;
+            shared.present_cv.notify_all();
+        }
     }
 
     /// The timeline's last frame; 0 when it is empty.
@@ -343,28 +356,45 @@ impl Shared {
 
     /// The sink wants its picture drawn again, perhaps on another device than before.
     fn target_changed(&self) {
-        let _order = self.device_check.lock().unwrap_or_else(|e| e.into_inner());
-        let sink = Arc::clone(&self.lock().sink);
-        let device = sink.target(self.config.output).device;
+        {
+            let _order = self.device_check.lock().unwrap_or_else(|e| e.into_inner());
+            let sink = Arc::clone(&self.lock().sink);
+            let device = sink.target(self.config.output).device;
+            let mut st = self.lock();
+            if !Arc::ptr_eq(&st.sink, &sink) {
+                return;
+            }
+            st.target_gen += 1;
+            st.redraw = true;
+            if st.device != device {
+                self.use_device(&mut st, device);
+            }
+        }
+        self.wake_all();
+        self.report_device();
+    }
+
+    /// Tells the device listener what changed, without engine locks held. One thread at a
+    /// time, until nothing is left to tell, so what it hears last is how things are.
+    fn report_device(&self) {
         let mut st = self.lock();
-        if !Arc::ptr_eq(&st.sink, &sink) {
+        if st.reporting_device {
             return;
         }
-        st.target_gen += 1;
-        st.redraw = true;
-        if st.device != device {
-            self.use_device(&mut st, device);
+        while let Some((listener, lost)) = st.device_change() {
+            st.reporting_device = true;
+            drop(st);
+            listener(lost.as_deref());
+            st = self.lock();
+            st.reporting_device = false;
         }
-        let change = st.device_change();
-        drop(st);
-        self.wake_all();
-        report_device(change);
     }
 
     /// Starts over on another device: nothing decoded for the old one can be drawn.
     fn use_device(&self, st: &mut State, device: u64) {
         st.device = device;
         st.lost = None;
+        st.ask_sink = false;
         st.device_gen += 1;
         st.on_air = None;
         if st.seq.is_none() {
@@ -378,9 +408,9 @@ impl Shared {
         }
     }
 
-    /// Drawing or preparing a frame on `device` of `sink` found it lost: lets go of every
-    /// frame and decoder made on it and stops video until there is another one. The clock and
-    /// sound go on.
+    /// Decoding, preparing or drawing a frame on `device` of `sink` found it lost: lets go of
+    /// every frame and decoder made on it and stops video until there is another one. The
+    /// clock and sound go on.
     fn device_failed(&self, sink: &Arc<dyn VideoSink>, device: u64, reason: &str) {
         {
             let mut st = self.lock();
@@ -398,13 +428,6 @@ impl Shared {
         }
         // The sink may have replaced it already, and said so before this.
         self.target_changed();
-    }
-}
-
-/// Calls the device listener without engine locks held.
-fn report_device(change: Option<(DeviceListener, Option<Arc<str>>)>) {
-    if let Some((listener, lost)) = change {
-        listener(lost.as_deref());
     }
 }
 
@@ -476,7 +499,9 @@ impl Engine {
                 device_gen: 0,
                 lost: None,
                 lost_reported: None,
+                ask_sink: false,
                 device_listener: None,
+                reporting_device: false,
                 target_gen: 0,
                 stage: None,
                 on_air: None,
@@ -614,6 +639,7 @@ impl Engine {
             return;
         }
         let shared = &*self.shared;
+        st.want_device(shared);
         if st.playhead >= st.end - 1 {
             restart_from(shared, &mut st, 0);
         }
@@ -707,6 +733,7 @@ impl Engine {
         let mut st = self.shared.lock();
         let Some(seq) = st.seq.clone() else { return };
         let shared = &*self.shared;
+        st.want_device(shared);
         let index = seq
             .frame_rate()
             .frame_at(time, Rounding::Down)
@@ -887,6 +914,9 @@ impl Engine {
             return;
         }
         st.visible = visible;
+        if visible {
+            st.want_device(&self.shared);
+        }
         if st.playing && st.seq.is_some() {
             if visible {
                 restart_at_clock(&self.shared, &mut st);
@@ -948,7 +978,8 @@ impl Engine {
 
     /// Called when the graphics device stops working, with the reason, and with `None` once
     /// there is another one (the sink replaced it, or [`Engine::set_sink`]). In between
-    /// nothing is decoded or drawn; the clock and sound go on. Not called when the sink
+    /// nothing is decoded or drawn; the clock and sound go on. Playing, seeking and showing
+    /// the video again have the sink look for a device once more. Not called when the sink
     /// replaces the device at once.
     pub fn on_device_loss(&self, listener: impl Fn(Option<&str>) + Send + Sync + 'static) {
         self.shared.lock().device_listener = Some(Arc::new(listener));
@@ -1032,6 +1063,10 @@ fn listen(shared: &Arc<Shared>, sink: &dyn VideoSink) {
 }
 
 impl Drop for Engine {
+    /// Waits for the threads. Work in flight is cancelled, so what is left to wait for is the
+    /// draw (at most one refresh of the display) and the call into a decoder they are in. The
+    /// app does this when it quits, on its UI thread, and it has to: a process that ends while
+    /// its threads are inside a graphics driver or a codec library can hang or crash.
     fn drop(&mut self) {
         {
             let mut st = self.shared.lock();

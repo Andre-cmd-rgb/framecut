@@ -23,6 +23,7 @@ use crate::sink::{SinkError, SinkPresent};
 use crate::test_support::source;
 use crate::trace::DecoderUse;
 
+mod devices;
 mod history;
 mod plans;
 
@@ -451,6 +452,9 @@ impl VideoSink for Sink {
         Ok(SinkPresent::default())
     }
     fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+        if self.0.broken.load(Ordering::SeqCst) {
+            return Err(SinkError::DeviceLost("the driver stopped".into()));
+        }
         self.0.cleared.fetch_add(1, Ordering::SeqCst);
         self.0.shown.lock().unwrap().push(None);
         self.0.changed.notify_all();

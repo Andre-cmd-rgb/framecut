@@ -33,6 +33,8 @@ struct View {
     sink: Arc<dyn VideoSink>,
     stage: Stage,
     grades: Arc<Grades>,
+    /// The device the frames of the queue and on screen were decoded for.
+    device: u64,
     target_gen: u64,
     titles_ready: u64,
     luts_loaded: u64,
@@ -44,6 +46,7 @@ impl State {
             sink: Arc::clone(&self.sink),
             stage: self.stage.clone()?,
             grades: Arc::clone(&self.grades),
+            device: self.device,
             target_gen: self.target_gen,
             titles_ready: self.titles_ready,
             luts_loaded: self.luts_loaded,
@@ -141,6 +144,13 @@ impl Screen<'_> {
         for _ in 0..MAX_BINDS {
             let output = self.shared.config.output;
             let target = *self.target.get_or_insert_with(|| view.sink.target(output));
+            if target.device != view.device {
+                // The sink moved to another device a moment ago. The frame can't be drawn
+                // there; it is decoded again.
+                self.invalidate();
+                self.shared.target_changed();
+                return Drawn::NotReady;
+            }
             if !self.bound.update(self.titles, slot, view, target) {
                 return Drawn::NotReady;
             }
@@ -544,6 +554,16 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
             st.blank = false;
             drop(st);
             screen.blank();
+            continue;
+        }
+
+        if std::mem::take(&mut st.ask_sink) && st.lost.is_some() {
+            let sink = Arc::clone(&st.sink);
+            drop(st);
+            // Fails again until there is another device. The sink says when there is; asking
+            // covers one that replaced it without a word.
+            let _ = sink.show_gap();
+            shared.target_changed();
             continue;
         }
 

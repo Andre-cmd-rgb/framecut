@@ -38,7 +38,9 @@ pub trait VideoSink: Send + Sync {
     /// another target than the sink has now; the engine then binds it again.
     fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError>;
     /// The timeline closed: shows the background and lets go of everything the sink holds for
-    /// it (decoder surfaces, titles, LUTs).
+    /// it (decoder surfaces, titles, LUTs). Also called, once, when someone wants video while
+    /// the device is lost: a sink that replaces its device when it draws, or gave up trying,
+    /// tries then.
     fn show_gap(&self) -> Result<SinkPresent, SinkError>;
     /// Renders the frames that follow at `quality` (see [`PreviewQuality`]). The engine asks
     /// for [`PreviewQuality::Reduced`] while frames stay at risk and for full quality again
