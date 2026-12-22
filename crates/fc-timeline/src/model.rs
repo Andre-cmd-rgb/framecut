@@ -265,20 +265,22 @@ impl Project {
                 if stale.is_empty() {
                     continue;
                 }
+                // Both are in cut order, so one pass takes the stale ones out.
+                let mut stale = stale.into_iter().peekable();
                 let track = Arc::make_mut(track);
-                for (id, reason) in stale {
-                    let Some(i) = track.transitions.iter().position(|tr| tr.id == id) else {
-                        continue;
-                    };
-                    dropped.push(DroppedTransition {
-                        sequence: index,
-                        track: track.id,
-                        transition: track.transitions.remove(i),
-                        reason,
-                    });
+                for transition in std::mem::take(&mut track.transitions) {
+                    match stale.next_if(|(id, _)| *id == transition.id) {
+                        Some((_, reason)) => dropped.push(DroppedTransition {
+                            sequence: index,
+                            track: track.id,
+                            transition,
+                            reason,
+                        }),
+                        None => track.transitions.push(transition),
+                    }
                 }
             }
-            crate::validate::check_sequence(seq, &self.media)?;
+            crate::validate::check_sequence(seq, &seen_media)?;
         }
         self.dropped = dropped;
         self.ids.observe(max);

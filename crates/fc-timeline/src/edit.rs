@@ -488,7 +488,7 @@ pub(crate) fn apply_checked(
             .extend(work.reconcile_transitions());
         work.normalize_links();
         check_locks(old, &work)?;
-        check_sequence(&work, media)?;
+        check_sequence(&work, &media.iter().map(|m| m.id).collect())?;
         check_handles(old, &work, media)?;
         if let Some(named) = rippled(old, edit)? {
             check_sync(old, &work, &named)?;

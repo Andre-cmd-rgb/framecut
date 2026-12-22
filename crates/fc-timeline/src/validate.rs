@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use fc_core::{ClipId, FrameRate, Rational, Time};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
 
 use crate::generator::NO_MEDIA;
 use crate::levels::check_levels;
@@ -48,16 +48,18 @@ pub(crate) fn check_frame_rate(rate: FrameRate) -> Result<(), EditError> {
 /// Source ranges are checked against media durations only by the edits that create or extend
 /// them (see [`check_handles`] for transitions), so a project stays loadable when the catalog
 /// later reports a shorter file.
-pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), EditError> {
+pub(crate) fn check_sequence(
+    seq: &Sequence,
+    known_media: &HashSet<MediaId>,
+) -> Result<(), EditError> {
     check_frame_rate(seq.frame_rate)?;
     if seq.audio_sample_rate == 0 || seq.audio_sample_rate > MAX_SAMPLE_RATE {
         return Err(EditError::InvalidSampleRate(seq.audio_sample_rate));
     }
-    let known: HashSet<_> = media.iter().map(|m| m.id).collect();
     for track in &seq.tracks {
         let mut previous: Option<(&Clip, Time)> = None;
         for clip in &track.clips {
-            check_source(track, clip, &known)?;
+            check_source(track, clip, known_media)?;
             check_clip_shape(clip)?;
             check_operations(clip.id, &clip.operations)?;
             let end = clip.try_end()?;
@@ -78,11 +80,7 @@ pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), E
 }
 
 /// A file clip names known media; a generator clip has no media and sits on a video track.
-fn check_source(
-    track: &Track,
-    clip: &Clip,
-    known: &HashSet<fc_core::MediaId>,
-) -> Result<(), EditError> {
+fn check_source(track: &Track, clip: &Clip, known: &HashSet<MediaId>) -> Result<(), EditError> {
     match &clip.generator {
         None if !known.contains(&clip.media) => Err(EditError::NoSuchMedia(clip.media)),
         None => Ok(()),
