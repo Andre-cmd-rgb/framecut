@@ -11,7 +11,14 @@
 //! waits for it. If the device fails while playing (unplugged, or the default device
 //! changed, or it just stops asking for sound), the thread reopens the default device and
 //! carries on from where the sound stopped; if no device works, video continues on the
-//! monotonic clock. A failed device is tried again at the next start.
+//! monotonic clock. A failed device is tried again at the next start: the audio systems tell
+//! nobody without an open stream that a device appeared, and looking for one now and then
+//! would be polling.
+//!
+//! Reading a file can take long (a drive that is asleep, or no longer there). Clips that come
+//! up are opened ahead, and what is queued covers short delays. When the sound runs dry for
+//! longer, video goes on without it ([`ClockLink::now`]), and the thread joins it again once
+//! it has read what it was waiting for.
 //!
 //! An edit while playing compiles the timeline's sound again. If what is queued for the
 //! device would sound different, it is mixed again and swapped in without stopping the clock.
@@ -67,8 +74,9 @@ const JOIN_WAKES: u32 = 200;
 /// A device that asks for no sound for this many wakes in a row (three seconds) has stopped,
 /// whatever it says.
 const STALLED_WAKES: u32 = 30;
-/// A device that fails this many times without playing [`STEADY_WAKES`] (ten seconds) in
-/// between is given up until the next start, so video doesn't stop for it over and over.
+/// Sound that fails this many times without playing [`STEADY_WAKES`] (ten seconds) in between,
+/// by a failed device or because it wasn't ready in time, is given up until the next start, so
+/// video doesn't stop for it over and over.
 const MAX_FAILURES: u32 = 3;
 const STEADY_WAKES: u32 = 100;
 
@@ -398,6 +406,10 @@ impl Feeder {
             }
             let start = self.next;
             self.mix(format, start, frames);
+            if self.link.went_on(self.generation) {
+                // That took too long: video is somewhere else by now.
+                return;
+            }
             let pushed = self
                 .output
                 .as_mut()
@@ -543,8 +555,7 @@ impl Feeder {
                 self.trust_device();
                 self.mixer.jump();
                 if !self.start_joining() {
-                    self.pause();
-                    self.link.audio_answer(generation, false);
+                    self.give_up();
                 }
             }
             AudioCmd::Pause => self.pause(),
@@ -561,32 +572,52 @@ impl Feeder {
         }
     }
 
+    /// Video goes on without sound until the next start.
+    fn give_up(&mut self) {
+        self.pause();
+        self.link.audio_answer(self.generation, false);
+    }
+
     /// Starts the device on silence beside the clock video runs on. Whether it did.
     fn start_joining(&mut self) -> bool {
         let Some((format, period)) = self.output().map(|o| (o.format(), o.period())) else {
             return false;
         };
         let rate = format.sample_rate;
-        // On whole samples, so later times stay simple fractions.
         let grid = TimeBase::new(1, i64::from(rate.max(1)));
+        // Finds the sound to come first, however long that takes: video doesn't wait for it
+        // now, but would once the device times it.
+        let frames = fill_target(period).to_ticks(grid, Rounding::Up).max(1) as usize;
+        self.mix(format, self.link.now(), frames);
+        // On whole samples, so later times stay simple fractions.
         let from = Time::from_ticks(self.link.now().to_ticks(grid, Rounding::Down), grid);
         self.seek(from);
-        let frames = fill_target(period).to_ticks(grid, Rounding::Up).max(1) as usize;
-        self.scratch.clear();
-        self.scratch
-            .resize(frames * usize::from(format.channels), 0.0);
+        self.mode = Mode::Joining { from, wakes: 0 };
+        self.push_silence() && self.output.as_mut().is_some_and(|o| o.play().is_ok())
+    }
+
+    /// Tops up what is queued with silence, for a device that is joining: one with a long way
+    /// to the speaker takes a lot before its clock moves.
+    fn push_silence(&mut self) -> bool {
         let Some(o) = self.output.as_mut() else {
             return false;
         };
-        let Ok(pushed) = o.push(from, &self.scratch) else {
-            return false;
-        };
-        self.next = from + span(pushed, rate);
-        self.mode = Mode::Joining { from, wakes: 0 };
-        o.play().is_ok()
+        let format = o.format();
+        let grid = TimeBase::new(1, i64::from(format.sample_rate.max(1)));
+        let missing = (fill_target(o.period()) - o.buffered()).to_ticks(grid, Rounding::Up);
+        let samples = missing.max(0) as usize * usize::from(format.channels);
+        self.scratch.clear();
+        self.scratch.resize(samples, 0.0);
+        match o.push(self.next, &self.scratch) {
+            Ok(pushed) => {
+                self.next += span(pushed, format.sample_rate);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
-    /// Takes the clock over once the device's runs. Gives up when it doesn't start.
+    /// Takes the clock over once the device's runs. One that doesn't start is replaced once.
     fn join(&mut self, from: Time, wakes: u32) {
         let Some(o) = self.output.as_mut() else {
             return self.pause();
@@ -594,12 +625,18 @@ impl Feeder {
         // Read before the time video shows: a delay in between then moves the clock on a
         // little, never back.
         let device = o.clock().now();
-        if o.broken() || wakes >= JOIN_WAKES {
-            self.pause();
-            self.link.audio_answer(self.generation, false);
+        let broken = o.broken();
+        if broken || wakes >= JOIN_WAKES {
+            self.stalls += u32::from(!broken);
+            self.failures += 1;
+            let again = self.failures <= MAX_FAILURES && self.stalls <= 1;
+            if !(again && self.reopen() && self.start_joining()) {
+                self.give_up();
+            }
             return;
         }
         if device <= from {
+            self.push_silence();
             self.mode = Mode::Joining {
                 from,
                 wakes: wakes + 1,
@@ -633,11 +670,23 @@ impl Feeder {
             let at = self.output.as_ref().map(|o| o.clock().now());
             self.start_at(at.unwrap_or(self.next))
         };
-        if !playing {
-            self.pause();
-            self.link.audio_answer(self.generation, false);
+        if playing {
+            self.set_playing(true);
+        } else {
+            self.give_up();
         }
-        self.set_playing(playing);
+    }
+
+    /// Video went on without the sound, which wasn't ready in time: joins it again.
+    fn rejoin(&mut self) {
+        self.failures += 1;
+        self.steady_wakes = 0;
+        if self.failures > MAX_FAILURES {
+            eprintln!("framecut: the sound isn't ready in time again and again; playing silently");
+            self.give_up();
+        } else if !self.start_joining() {
+            self.give_up();
+        }
     }
 
     /// Work while playing: replace a failed device, then top up. `woke` when the thread woke
@@ -673,6 +722,9 @@ impl Feeder {
             self.follow_edit(None);
         }
         self.fill();
+        if self.link.went_on(self.generation) {
+            self.rejoin();
+        }
     }
 
     /// Whether the device has stopped asking for sound without reporting anything, which would
@@ -992,6 +1044,10 @@ mod tests {
 
     /// [`timeline`] with the clip starting `source_in` into its file.
     fn timeline_from(source_in: Time) -> Arc<Sequence> {
+        timeline_of(source_in, Time::from_secs_int(2))
+    }
+
+    fn timeline_of(source_in: Time, len: Time) -> Arc<Sequence> {
         let mut p = Project::new();
         let media = p.add_media("offline.mov");
         let seq = p.add_sequence("t", FrameRate::FPS_24);
@@ -1017,7 +1073,7 @@ mod tests {
             .unwrap()
             .track
             .unwrap();
-        let clip = NewClip::new(media, source_in, Time::from_secs_int(2));
+        let clip = NewClip::new(media, source_in, len);
         p.apply(
             seq,
             Edit::Append {
@@ -1453,15 +1509,51 @@ mod tests {
         assert_eq!(feeder.mode, Mode::Stopped);
         feeder.tick(true);
 
-        // One that opens but never plays: given up after two seconds of looking.
+        // One that opens but never plays: replaced after two seconds of looking, and given up
+        // when its replacement doesn't play either.
         let device = Device::new();
         let (mut feeder, clock, _, _rx) = joining(Some(device.clone()), Time::ZERO);
-        for _ in 0..=JOIN_WAKES {
-            assert!(device.st().playing);
-            feeder.tick(true);
+        for reopens in [0, 1] {
+            for _ in 0..=JOIN_WAKES {
+                assert!(device.st().playing);
+                assert_eq!(device.st().reopens, reopens);
+                feeder.tick(true);
+            }
         }
         assert!(!device.st().playing && feeder.mode == Mode::Stopped);
         assert!(clock.is_running() && !clock.audio_driven());
+
+        // One that goes away before it joins: the next takes its place.
+        let device = Device::new();
+        let (mut feeder, clock, _, _rx) = joining(Some(device.clone()), Time::ZERO);
+        device.st().broken = true;
+        feeder.tick(true);
+        assert!(device.st().playing && device.st().reopens == 1);
+        device.st().clock += ms(10);
+        feeder.tick(true);
+        assert!(clock.audio_driven());
+    }
+
+    #[test]
+    fn a_device_far_from_its_speaker_gets_silence_until_it_joins() {
+        let device = Device::new();
+        let (mut feeder, clock, _, _rx) = joining(Some(device.clone()), Time::ZERO);
+        let from = device.st().flushes[0];
+        // It takes everything queued before the first of it is heard.
+        for _ in 0..4 {
+            device.drain();
+            feeder.tick(true);
+            assert!(device.st().queued >= 12_000);
+        }
+        let mut expect = from;
+        for &(start, frames) in &device.st().pushes {
+            assert_eq!(start, expect);
+            expect = start + span(frames, 48_000);
+        }
+        assert_eq!(feeder.next, from + ms(1250));
+        device.st().clock = from + ms(10);
+        feeder.tick(true);
+        assert!(clock.audio_driven());
     }
 
     #[test]
@@ -1655,6 +1747,16 @@ mod tests {
     struct LiveDevice(Arc<Mutex<Live>>);
 
     impl LiveDevice {
+        fn new() -> LiveDevice {
+            LiveDevice(Arc::new(Mutex::new(Live {
+                base: Time::ZERO,
+                played: 0,
+                queued: 0,
+                since: None,
+                lost: false,
+                periods: 0,
+            })))
+        }
         fn st(&self) -> std::sync::MutexGuard<'_, Live> {
             self.0.lock().unwrap()
         }
@@ -1746,26 +1848,24 @@ mod tests {
         }
     }
 
+    /// The real thread on `device`, and the engine clock it answers.
+    fn live(
+        device: &LiveDevice,
+        providers: ProviderRegistry,
+    ) -> (EngineClock, std::thread::JoinHandle<()>) {
+        let link = Arc::new(ClockLink::default());
+        let opened = device.clone();
+        let open: OpenOutput = Box::new(move || Ok(Box::new(opened.clone()) as Box<dyn Output>));
+        let (feed, thread) = spawn_with(providers, link.clone(), open);
+        (EngineClock::new(Some(feed), link), thread)
+    }
+
     #[test]
     fn the_clock_never_steps_back_whatever_happens_to_the_sound() {
         // The real threads on a device that runs by itself: sound comes and goes with edits,
         // the device is lost and found, playback seeks and pauses, all at odd moments.
-        let device = LiveDevice(Arc::new(Mutex::new(Live {
-            base: Time::ZERO,
-            played: 0,
-            queued: 0,
-            since: None,
-            lost: false,
-            periods: 0,
-        })));
-        let link = Arc::new(ClockLink::default());
-        let opened = device.clone();
-        let (feed, thread) = spawn_with(
-            ProviderRegistry::new(),
-            link.clone(),
-            Box::new(move || Ok(Box::new(opened.clone()) as Box<dyn Output>)),
-        );
-        let clock = EngineClock::new(Some(feed), link);
+        let device = LiveDevice::new();
+        let (clock, thread) = live(&device, ProviderRegistry::new());
         let (sound, silence) = (timeline(), silent_timeline());
         let mut last = Time::ZERO;
         let mut both = [false, false];
@@ -1815,5 +1915,155 @@ mod tests {
         assert!(t >= last);
         std::thread::sleep(Duration::from_millis(5));
         assert!(clock.now() > t);
+    }
+
+    /// A drive with sound on it that can fall asleep: nothing is read until it wakes up.
+    #[derive(Debug, Clone, Default)]
+    struct Drive(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl Drive {
+        fn sleep(&self, asleep: bool) {
+            *self.0.0.lock().unwrap() = asleep;
+            self.0.1.notify_all();
+        }
+        fn wait(&self) {
+            let awake = self.0.1.wait_while(self.0.0.lock().unwrap(), |a| *a);
+            drop(awake.unwrap());
+        }
+    }
+
+    #[derive(Debug)]
+    struct DriveFile(Drive, i64);
+
+    impl fc_media::AudioSession for DriveFile {
+        fn format(&self) -> AudioFormat {
+            STEREO
+        }
+        fn seek(&mut self, time: Time) -> Result<(), fc_media::MediaError> {
+            self.0.wait();
+            self.1 = time.to_ticks(TimeBase::new(1, 48_000), Rounding::Down);
+            Ok(())
+        }
+        fn next_block(&mut self) -> Result<Option<fc_media::AudioBlock>, fc_media::MediaError> {
+            self.0.wait();
+            let start = Time::from_ticks(self.1, TimeBase::new(1, 48_000));
+            self.1 += 960;
+            Ok(Some(fc_media::AudioBlock {
+                stream: 0,
+                start,
+                format: STEREO,
+                samples: vec![0.1; 1920].into(),
+            }))
+        }
+    }
+
+    impl fc_media::MediaProvider for Drive {
+        fn name(&self) -> &'static str {
+            "drive"
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn probe(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<fc_media::SourceDescription, fc_media::MediaError> {
+            Err(fc_media::MediaError::Unsupported("no probing".into()))
+        }
+        fn open_video(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+            _: &fc_media::DecodePreferences,
+        ) -> Result<Box<dyn fc_media::VideoSession>, fc_media::MediaError> {
+            Err(fc_media::MediaError::Unsupported("no video".into()))
+        }
+        fn open_audio(
+            &self,
+            _: &std::path::Path,
+            _: u32,
+            _: AudioFormat,
+        ) -> Result<Box<dyn fc_media::AudioSession>, fc_media::MediaError> {
+            self.wait();
+            Ok(Box::new(DriveFile(self.clone(), 0)))
+        }
+    }
+
+    #[test]
+    fn a_drive_that_falls_asleep_stops_video_only_briefly_and_its_sound_returns() {
+        let device = LiveDevice::new();
+        let drive = Drive::default();
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(drive.clone()));
+        let (clock, thread) = live(&device, providers);
+        // Looks at the clock as video does, until `done`, and never sees it step back.
+        let mut last = Time::ZERO;
+        let mut watch = |done: &dyn Fn(Time) -> bool| {
+            let started = Instant::now();
+            loop {
+                let t = clock.now();
+                assert!(t >= last, "stepped back from {last:?} to {t:?}");
+                last = t;
+                if done(t) {
+                    return (t, started.elapsed());
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "at {t:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        clock.set_timeline(
+            &timeline_of(Time::ZERO, Time::from_secs_int(600)),
+            &sources(),
+        );
+        clock.start(Time::ZERO);
+        watch(&|t| t >= ms(300));
+        assert!(clock.audio_driven());
+        drive.sleep(true);
+        // What is queued plays out, the clock stands still a second, and video goes on.
+        let (at, waited) = watch(&|_| !clock.audio_driven());
+        assert!(at < ms(5_000), "{at:?}");
+        assert!(waited >= Duration::from_millis(900), "{waited:?}");
+        watch(&|t| t >= at + ms(300));
+        assert!(!clock.audio_driven());
+        drive.sleep(false);
+        let (joined, _) = watch(&|_| clock.audio_driven());
+        assert!(joined >= at + ms(300));
+        // In step with the sound again, and on.
+        watch(&|t| t >= joined + ms(400));
+        assert!(clock.audio_driven());
+        assert!(device.st().queued > 0);
+        clock.stop();
+        clock.shutdown();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_first_sound_that_is_slow_to_come_never_stops_video() {
+        let device = LiveDevice::new();
+        let drive = Drive::default();
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(drive.clone()));
+        let (clock, thread) = live(&device, providers);
+        clock.set_timeline(&silent_timeline(), &sources());
+        clock.start(Time::ZERO);
+        drive.sleep(true);
+        clock.set_timeline(
+            &timeline_of(Time::ZERO, Time::from_secs_int(600)),
+            &sources(),
+        );
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            assert!(!clock.audio_driven(), "the sound isn't there yet");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(clock.now() >= ms(400));
+        drive.sleep(false);
+        while !clock.audio_driven() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        clock.stop();
+        clock.shutdown();
+        thread.join().unwrap();
     }
 }
