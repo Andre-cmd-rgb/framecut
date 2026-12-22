@@ -89,7 +89,58 @@ pub unsafe trait GpuDevice: Send + Sync + Debug {
     /// renderer keeps it alive for as long as this object lives; decoders take their own
     /// reference if they need one. See the trait's safety contract.
     fn native_handle(&self) -> *mut std::ffi::c_void;
+    /// Why the device stopped working, once it has. Cheap: ask whenever something that used it
+    /// failed.
+    ///
+    /// A lost device never works again, and neither do the frames and decoders made on it.
+    /// Whoever shares it recovers like this:
+    ///
+    /// 1. drop every frame, decoder and other resource of this device;
+    /// 2. ask the renderer's sink for its device again: it replaces a lost one, or still
+    ///    answers with this one while no replacement can be made (a driver being installed);
+    /// 3. open decoders on the replacement and decode the current picture again.
+    ///
+    /// The default is for devices that can't tell.
+    fn lost(&self) -> Option<DeviceLoss> {
+        None
+    }
 }
+
+/// Why a [`GpuDevice`] stopped working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceLoss {
+    pub kind: DeviceLossKind,
+    /// The graphics API's own code for the reason, for logs.
+    pub code: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceLossKind {
+    /// The graphics adapter is gone or its driver was updated, restarted or disabled.
+    Removed,
+    /// The GPU stopped answering while it ran this device's work, and the system reset it.
+    Hung,
+    /// The system reset the GPU for another reason, often another program's work.
+    Reset,
+    /// The driver failed.
+    Driver,
+    Other,
+}
+
+impl std::fmt::Display for DeviceLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            DeviceLossKind::Removed => "the graphics adapter was removed or its driver changed",
+            DeviceLossKind::Hung => "the graphics card stopped responding and was reset",
+            DeviceLossKind::Reset => "the graphics card was reset",
+            DeviceLossKind::Driver => "the graphics driver failed",
+            DeviceLossKind::Other => "the graphics device stopped working",
+        };
+        write!(f, "{what} ({:#010x})", self.code)
+    }
+}
+
+impl std::error::Error for DeviceLoss {}
 
 #[derive(Debug, Clone)]
 pub enum FrameData {
@@ -123,5 +174,40 @@ impl VideoFrame {
 
     pub fn is_gpu(&self) -> bool {
         matches!(self.data, FrameData::Gpu(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Device;
+
+    // SAFETY: a null handle: nothing to share.
+    unsafe impl GpuDevice for Device {
+        fn api(&self) -> GpuApi {
+            GpuApi::Vulkan
+        }
+        fn native_handle(&self) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+    }
+
+    #[test]
+    fn a_device_that_cannot_tell_is_not_lost() {
+        assert_eq!(Device.lost(), None);
+    }
+
+    #[test]
+    fn a_loss_reads_as_a_sentence_with_its_code() {
+        let loss = DeviceLoss {
+            kind: DeviceLossKind::Hung,
+            code: 0x887A_0006_u32 as i32,
+        };
+        assert_eq!(
+            loss.to_string(),
+            "the graphics card stopped responding and was reset (0x887a0006)"
+        );
     }
 }

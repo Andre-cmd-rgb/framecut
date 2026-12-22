@@ -19,7 +19,8 @@ pub mod writer;
 pub use audio::{AudioBlock, AudioFormat, AudioSession};
 pub use error::{DamageKind, MediaError};
 pub use frame::{
-    CpuPlanes, FrameData, GpuApi, GpuDevice, GpuSurface, NativeTexture, Rect, VideoFrame,
+    CpuPlanes, DeviceLoss, DeviceLossKind, FrameData, GpuApi, GpuDevice, GpuSurface, NativeTexture,
+    Rect, VideoFrame,
 };
 pub use frame_times::FrameTimes;
 pub use provider::{
