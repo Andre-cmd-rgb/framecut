@@ -398,8 +398,21 @@ impl Feeder {
                 self.playing = false;
             }
             AudioCmd::Try => {
-                if self.output().is_some() {
-                    self.works();
+                let asks = !self.playing;
+                let Some(o) = self.output() else {
+                    return;
+                };
+                let mut answer = Ok(());
+                if asks {
+                    // One that opened may still refuse to play. Emptied, it makes no sound.
+                    let at = o.clock().now();
+                    o.flush_to(at);
+                    answer = o.play();
+                    let _ = o.pause();
+                }
+                match answer {
+                    Ok(()) => self.works(),
+                    Err(e) => self.unavailable(&e),
                 }
             }
             AudioCmd::Shutdown => {}
@@ -850,6 +863,16 @@ mod tests {
         deliver(&mut feeder, &rx);
         assert_eq!(heard(), [missing()]);
         assert!(!clock.audio_driven() && clock.is_running());
+        // Still there, still refusing: trying again doesn't call that working.
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [missing()]);
+        device.st().play_works = true;
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        let s = device.st();
+        assert!(!s.playing && s.queued == 0, "a try makes no sound");
     }
 
     #[test]
