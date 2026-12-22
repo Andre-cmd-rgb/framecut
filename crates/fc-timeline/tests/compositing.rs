@@ -261,6 +261,29 @@ fn transitions_are_opaque_only_between_opaque_clips() {
     assert!(fx.seq().composite_at(secs(1)).layers[0].opaque);
 }
 
+/// Setting the level a clip already has changes nothing: no undo step, and no refusal on a
+/// locked track. A split leaves the left piece an opacity operation without its fade out,
+/// which reads as the default.
+#[test]
+fn setting_the_same_level_is_no_change() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let v1 = fx.v1;
+    let a = append(&mut fx, v1, 10, 4);
+    let opacity = Opacity::default().with_fades(Time::ZERO, secs(1));
+    fx.edit(Edit::SetOpacity { clip: a, opacity });
+    fx.edit(Edit::Split {
+        clip: a,
+        at: secs(1),
+        with_linked: true,
+    });
+    fx.set_locked(v1, true);
+    let (before, revision) = (fx.seq().clone(), fx.p.revision());
+    let opacity = Opacity::default();
+    assert_eq!(fx.clip(a).opacity(), opacity);
+    fx.apply(Edit::SetOpacity { clip: a, opacity }).unwrap();
+    assert_eq!((fx.seq(), fx.p.revision()), (&before, revision));
+}
+
 #[test]
 fn opacity_fades_ramp_linearly() {
     let mut fx = Fx::new(FrameRate::FPS_24);

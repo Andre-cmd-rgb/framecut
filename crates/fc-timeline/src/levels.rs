@@ -274,6 +274,10 @@ impl LevelKind {
     /// Stores `level`, editing the operation in place so its unknown params and fields are
     /// kept. A level at the default removes an operation that holds nothing else.
     pub(crate) fn write(&self, operations: &mut Vec<Operation>, level: &Level) {
+        // The level the clip has already is no change, however the operation spells it.
+        if self.read(operations).is_some_and(|now| now.same(level)) {
+            return;
+        }
         let at = self.position(operations);
         let mut map = at
             .and_then(|i| operations[i].params.as_object().cloned())
