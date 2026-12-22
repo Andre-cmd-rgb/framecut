@@ -40,6 +40,7 @@ use fc_timeline::TransitionId;
 
 mod cursors;
 mod evaluator;
+mod history;
 mod horizon;
 mod looks;
 mod program;

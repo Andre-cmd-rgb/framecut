@@ -20,6 +20,7 @@ use fc_media::{
 };
 use fc_power::CompositionLimits;
 
+use super::history::History;
 use super::{
     Picture, PictureKey, PictureState, ProgramId, Request, RunId, Slot, SourceEntry, SourceId,
     Sources,
@@ -221,12 +222,14 @@ impl RunCursor {
     }
 
     /// The cursor's answer at `t`, with what it took; the work is added to this run's totals.
+    /// `passed` gets the frames gone past on the way.
     fn frame_at(
         &mut self,
         t: Time,
         control: &DecodeControl,
+        passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> (Result<Option<VideoFrame>, MediaError>, CursorStats) {
-        let result = self.cursor.frame_at_with(t, control);
+        let result = self.cursor.frame_at_with(t, control, passed);
         let stats = self.cursor.take_stats();
         self.seeks = self.seeks.saturating_add(stats.seeks);
         self.decoded = self.decoded.saturating_add(stats.returned);
@@ -270,13 +273,14 @@ impl RunCursor {
 
     /// The picture showing at media time `wanted`, as a lease: the one held when it is still
     /// that picture, otherwise the newly decoded frame moved into a pooled cell. Cancelled, it
-    /// keeps what it decoded and goes on from there when asked again.
+    /// keeps what it decoded and goes on from there when asked again. The frames decoded go
+    /// into the history, as far as `share` has room for them.
     fn picture(
         &mut self,
         wanted: Time,
         frames: &mut FramePool,
-        owner: u64,
-        held: u16,
+        history: &mut History,
+        share: Share,
         control: &DecodeControl,
         report: &mut SlotReport,
     ) -> Result<Option<(FrameLease, PictureKey)>, PictureError> {
@@ -289,11 +293,20 @@ impl RunCursor {
             return Ok(Some((lease.clone(), *key)));
         }
         self.forget();
+        share.make_room(0, frames, history);
         frames.sweep();
-        if frames.leased_by(owner) + 2 > usize::from(held) {
+        if frames.leased_by(share.owner) + 2 > usize::from(share.held) {
             return Err(PictureError::Full);
         }
-        let (answer, stats) = self.frame_at(wanted, control);
+        let source = self.source;
+        let (answer, stats) = self.frame_at(wanted, control, &mut |frame, until| {
+            if !frame.is_gpu() {
+                history.keep(source, &frame, Some(until));
+            } else if history.is_on() && share.make_room(1, frames, history) {
+                let (lease, _) = frames.picture(frame, source, share.owner);
+                history.keep_surface(source, lease, share.owner, Some(until));
+            }
+        });
         report.add(stats);
         let frame = match answer {
             Ok(Some(frame)) => frame,
@@ -301,7 +314,15 @@ impl RunCursor {
             Err(e) if e.is_cancelled() => return Err(PictureError::Cancelled),
             Err(e) => return Err(PictureError::Decode(e)),
         };
-        let (lease, key) = frames.picture(frame, self.source, owner);
+        // The decoder knows the frame after it by now, or that there is none.
+        let until = self.cursor.next_pts();
+        if !frame.is_gpu() {
+            history.keep(source, &frame, until);
+        }
+        let (lease, key) = frames.picture(frame, source, share.owner);
+        if lease.frame().is_gpu() && share.make_room(0, frames, history) {
+            history.keep_surface(source, lease.clone(), share.owner, until);
+        }
         self.held = Some((lease.clone(), key));
         Ok(Some((lease, key)))
     }
@@ -318,6 +339,32 @@ impl RunCursor {
     /// Lets go of the picture it holds.
     fn forget(&mut self) {
         self.held = None;
+    }
+}
+
+/// The surfaces a session reserved, for its queue, the cursor and what the GPU still draws
+/// first; the history gets what those leave over.
+#[derive(Clone, Copy)]
+struct Share {
+    owner: u64,
+    held: u16,
+    /// Of `held`, what is needed besides the queue.
+    overhead: u16,
+}
+
+impl Share {
+    /// Lets go of pictures in the history until `more` surfaces fit beside the ones leased.
+    /// Returns whether they do.
+    fn make_room(&self, more: usize, frames: &FramePool, history: &mut History) -> bool {
+        loop {
+            let used = frames.leased_by(self.owner) + more + usize::from(self.overhead);
+            if used <= usize::from(self.held) {
+                return true;
+            }
+            if !history.drop_surface(self.owner) {
+                return false;
+            }
+        }
     }
 }
 
@@ -567,6 +614,7 @@ pub struct CursorPool {
     generation: Arc<AtomicU64>,
     next_owner: u64,
     frames: FramePool,
+    history: History,
     stats: PoolStats,
 }
 
@@ -592,6 +640,7 @@ impl CursorPool {
             generation: Arc::new(AtomicU64::new(0)),
             next_owner: 1,
             frames: FramePool::new(cells),
+            history: History::default(),
             stats: PoolStats::default(),
         }
     }
@@ -610,6 +659,25 @@ impl CursorPool {
         }
         self.trim();
         self.resize_queue();
+    }
+
+    /// Keeps decoded pictures to show again, up to `bytes` of them in memory and, on the GPU,
+    /// as many as the reservations of their decoders leave over. A new pool keeps none; 0 lets
+    /// go of all.
+    pub fn set_history(&mut self, bytes: u64) {
+        self.history.set_budget(bytes);
+        self.frames.sweep();
+    }
+
+    /// The pictures kept to show again.
+    pub fn kept_pictures(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Lets go of the kept pictures of the sources `keep` rejects.
+    pub fn retain_pictures(&mut self, keep: impl Fn(SourceId) -> bool) {
+        self.history.retain(keep);
+        self.frames.sweep();
     }
 
     /// Another queue length ([`wanted_frames`]): another frame rate. Sessions keep the surfaces
@@ -780,6 +848,9 @@ impl CursorPool {
             source: source.id,
         };
         self.tick += 1;
+        if let Some(picture) = self.kept(request, source, first, report) {
+            return Ok(picture);
+        }
         loop {
             if let Some(error) = self.failed(key) {
                 return Err(RunError::Failed {
@@ -804,8 +875,12 @@ impl CursorPool {
                 }
             };
             let tick = self.tick;
+            let overhead = self.limits.held_per_run(0);
             let Self {
-                sessions, frames, ..
+                sessions,
+                frames,
+                history,
+                ..
             } = self;
             let s = &mut sessions[i];
             s.state = State::Active;
@@ -813,8 +888,13 @@ impl CursorPool {
             let Some(cursor) = s.cursor.as_mut() else {
                 return Err(RunError::Opening(key.run));
             };
+            let share = Share {
+                owner: s.owner,
+                held: s.held,
+                overhead,
+            };
             let answer =
-                cursor.picture(request.wanted_pts, frames, s.owner, s.held, control, report);
+                cursor.picture(request.wanted_pts, frames, history, share, control, report);
             if first {
                 // After decoding: a fallback to software renames the path.
                 report.label = Some(Arc::clone(cursor.label()));
@@ -838,7 +918,7 @@ impl CursorPool {
                     });
                 }
                 Err(PictureError::Decode(e)) => {
-                    self.sessions.swap_remove(i);
+                    self.close(i);
                     self.strike(key, &e.to_string(), 1);
                 }
             }
@@ -1000,7 +1080,7 @@ impl CursorPool {
             }
             Err(e) => {
                 let key = self.sessions[i].key;
-                self.sessions.swap_remove(i);
+                self.close(i);
                 if current {
                     let e = e.to_string();
                     self.strike(key, &e, 1);
@@ -1031,6 +1111,7 @@ impl CursorPool {
     pub fn clear(&mut self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.live.clear();
+        self.history.clear();
         self.retain(|_| false);
     }
 
@@ -1050,6 +1131,7 @@ impl CursorPool {
             State::Active | State::Ready | State::Idle => live.contains(&s.key) || keep(s.key),
         });
         self.stats.evictions += (before - self.sessions.len()) as u32;
+        self.forget_closed();
         self.frames.sweep();
     }
 
@@ -1057,6 +1139,7 @@ impl CursorPool {
     /// their runs open here instead.
     pub fn abandon_opens(&mut self) {
         self.sessions.retain(|s| s.state != State::Opening);
+        self.forget_closed();
     }
 
     /// The sources of the sessions in the ledger, one per session (for a session being opened,
@@ -1133,6 +1216,50 @@ impl CursorPool {
     }
 
     // -- internals ---------------------------------------------------------------------
+
+    /// The picture for `request` from the history: nothing is decoded.
+    fn kept(
+        &mut self,
+        request: &Request,
+        source: &SourceEntry,
+        first: bool,
+        report: &mut SlotReport,
+    ) -> Option<Picture> {
+        let found = self.history.find(source.id, request.wanted_pts)?;
+        // A surface has its lease already. A picture in memory counts for a decoder of its
+        // file, like the ones that decoder gives, or as one of a closed decoder.
+        let sessions = self.sessions.iter();
+        let session = sessions
+            .filter(|s| s.key.source == source.id)
+            .max_by_key(|s| s.key.run == request.run);
+        let owner = session.map_or(0, |s| s.owner);
+        if first && let Some(cursor) = session.and_then(|s| s.cursor.as_ref()) {
+            report.label = Some(Arc::clone(cursor.label()));
+        }
+        let until = found.until;
+        let (frame, key) = self.frames.picture(found.frame.clone(), source.id, owner);
+        report.bracket(first, request.wanted_pts, key.pts, until);
+        Some(Picture {
+            key,
+            actual_pts: key.pts,
+            frame,
+            rotation: source.resolved.rotation,
+            pixel_aspect: source.resolved.pixel_aspect,
+        })
+    }
+
+    /// Closes a session; its decoder's surfaces in the history go with it.
+    fn close(&mut self, i: usize) {
+        let session = self.sessions.swap_remove(i);
+        self.history.drop_owner(session.owner);
+    }
+
+    /// Lets go of kept surfaces whose decoder closed.
+    fn forget_closed(&mut self) {
+        let sessions = &self.sessions;
+        self.history
+            .retain_owners(|owner| sessions.iter().any(|s| s.owner == owner));
+    }
 
     /// The session for `key`, and how it was found: its own, an idle one already on the source,
     /// an idle one switched to it, or a new one within the ledger.
@@ -1266,7 +1393,7 @@ impl CursorPool {
     }
 
     fn evict(&mut self, i: usize) {
-        self.sessions.swap_remove(i);
+        self.close(i);
         self.frames.sweep();
         self.stats.evictions += 1;
     }
@@ -1430,7 +1557,7 @@ pub fn open_run(
         };
         check()?;
         cursor.forget();
-        let (answer, _) = cursor.frame_at(at, &control);
+        let (answer, _) = cursor.frame_at(at, &control, &mut |_, _| {});
         if answer?.is_none() {
             return Err(MediaError::Unsupported("no frame to prepare".into()));
         }

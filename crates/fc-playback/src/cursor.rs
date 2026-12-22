@@ -116,12 +116,15 @@ impl Cursor {
     ///
     /// Stops with [`MediaError::Cancelled`] once `control` is cancelled, keeping what it
     /// decoded: the next call goes on from there.
+    ///
+    /// Decoding forward, `passed` gets every frame gone past, with the time of the one after it.
     pub fn frame_at_with(
         &mut self,
         t: Time,
         control: &DecodeControl,
+        passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> Result<Option<VideoFrame>, MediaError> {
-        let result = self.advance(t, control);
+        let result = self.advance(t, control, passed);
         if self.session.info().path != self.path_shown {
             // The session changed how it decodes (hardware turned the stream down).
             self.path_shown = self.session.info().path.clone();
@@ -139,6 +142,7 @@ impl Cursor {
         &mut self,
         t: Time,
         control: &DecodeControl,
+        passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> Result<Option<VideoFrame>, MediaError> {
         let jump = match &self.current {
             None => true,
@@ -152,13 +156,16 @@ impl Cursor {
                 self.next = self.pull(control)?;
                 self.need_next = false;
             }
-            match &self.next {
-                Some(next) if next.pts <= t => {}
+            let next = match &self.next {
+                Some(next) if next.pts <= t => next.pts,
                 _ => break,
-            }
+            };
             // A consistent pair at every point a cancellation can stop this.
-            self.current = self.next.take();
+            let before = std::mem::replace(&mut self.current, self.next.take());
             self.need_next = true;
+            if let Some(before) = before {
+                passed(before, next);
+            }
         }
         Ok(self.current.clone())
     }

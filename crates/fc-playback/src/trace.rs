@@ -261,7 +261,8 @@ pub fn write_jsonl(events: &[TraceEvent], path: &Path) -> std::io::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecoderUse {
-    /// No decoder was needed (a gap, an offline clip) or none was reached.
+    /// No decoder was needed (a gap, an offline clip, a picture decoded before and kept) or
+    /// none was reached.
     #[default]
     None,
     /// The decoder already open on the file.

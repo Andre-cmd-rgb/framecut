@@ -5,6 +5,7 @@
 //! picks the changes up between frames, and a control that makes the frame being decoded
 //! useless cancels it.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -106,6 +107,8 @@ enum Work {
     Replies,
     /// Frames no slot shows any more can be let go.
     Sweep,
+    /// Video can't be seen: the pictures kept to show again go.
+    Forget,
     Frame(Job),
 }
 
@@ -163,14 +166,16 @@ impl<'a> Decoder<'a> {
             let st = shared.lock();
             (Arc::clone(&st.sink), st.profile)
         };
+        let mut pool = CursorPool::new(
+            composition_limits(&profile, Pressure::None),
+            0,
+            preferences(&*sink, &profile),
+        );
+        pool.set_history(history_budget(&profile));
         Decoder {
             shared,
             titles,
-            pool: CursorPool::new(
-                composition_limits(&profile, Pressure::None),
-                0,
-                preferences(&*sink, &profile),
-            ),
+            pool,
             sources: Sources::new(Resolve::Preview(profile.preview)),
             revision: 0,
             resolver: None,
@@ -275,6 +280,9 @@ impl<'a> Decoder<'a> {
             if let Some(job) = self.next_frame(&mut st) {
                 return Work::Frame(job);
             }
+            if !st.video_on() && self.pool.kept_pictures() > 0 {
+                return Work::Forget;
+            }
             if self.unswept || self.slots.iter().any(is_garbage) {
                 return Work::Sweep;
             }
@@ -350,7 +358,10 @@ impl<'a> Decoder<'a> {
                 if resolve != self.sources.mode() {
                     self.sources.set_mode(resolve);
                     self.revision += 1;
+                    // Perhaps of files that don't play any more.
+                    self.pool.retain_pictures(|_| false);
                 }
+                self.pool.set_history(history_budget(&profile));
                 self.pool
                     .set_limits(composition_limits(&profile, Pressure::None));
                 self.pool.set_prefs(preferences(&*self.sink, &profile));
@@ -362,6 +373,7 @@ impl<'a> Decoder<'a> {
                 }
             }
             Work::Sweep => self.sweep(),
+            Work::Forget => self.pool.retain_pictures(|_| false),
             Work::Exit | Work::Timeline(_) | Work::Frame(_) => {}
         }
     }
@@ -410,6 +422,14 @@ impl<'a> Decoder<'a> {
             self.sources.refresh();
             self.revision += 1;
             self.resolver = Some(Arc::clone(&timeline.resolver));
+            // A file may have been replaced by another of the same name.
+            self.pool.retain_pictures(|_| false);
+        } else if self.pool.kept_pictures() > 0 {
+            let runs = program.runs().iter();
+            let used: HashSet<SourceId> = runs
+                .filter_map(|r| Some(self.sources.known(r.media)??.id))
+                .collect();
+            self.pool.retain_pictures(|source| used.contains(&source));
         }
         self.pool.set_wanted(wanted_frames(
             self.shared.config.ahead,
@@ -902,6 +922,12 @@ impl<'a> Decoder<'a> {
 /// Whether nobody but the decode thread holds `slot`, and it still holds pictures.
 fn is_garbage(slot: &Arc<Slot>) -> bool {
     Arc::strong_count(slot) == 1 && !slot.pictures.is_empty()
+}
+
+/// What decoded pictures kept to show again may take: half of the profile's budget for decoded
+/// frames. The rest is for thumbnails.
+fn history_budget(profile: &PowerProfile) -> u64 {
+    profile.frame_cache_bytes / 2
 }
 
 fn preferences(sink: &dyn VideoSink, profile: &PowerProfile) -> DecodePreferences {

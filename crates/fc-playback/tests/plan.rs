@@ -15,8 +15,9 @@ use fc_color::{BitDepth, ProfileRegistry};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 use fc_media::{
     AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
-    DecodePreferences, FrameData, MediaError, MediaProvider, PixelLayout, ProviderRegistry, Rect,
-    SourceDescription, VideoFrame, VideoSession, VideoSessionInfo,
+    DecodePreferences, FrameData, GpuApi, GpuSurface, MediaError, MediaProvider, NativeTexture,
+    PixelLayout, ProviderRegistry, Rect, SourceDescription, VideoFrame, VideoSession,
+    VideoSessionInfo,
 };
 use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::plan::Resolve;
@@ -2349,4 +2350,115 @@ fn warm_planning_scheduling_binding_and_decoding_allocate_nothing() {
     );
     assert_eq!(pool.frames().overflow(), 0);
     assert_eq!(pool.stats().opens, 2);
+}
+
+// ----------------------------------------------------------------------------------------
+// Pictures kept to show again
+// ----------------------------------------------------------------------------------------
+
+/// A surface of a decoder's pool.
+#[derive(Debug)]
+struct Surface;
+
+// SAFETY: returns only a null handle, which nothing dereferences.
+unsafe impl GpuSurface for Surface {
+    fn api(&self) -> GpuApi {
+        GpuApi::Vulkan
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn native(&self) -> NativeTexture {
+        NativeTexture {
+            handle: std::ptr::null_mut(),
+            slice: 0,
+        }
+    }
+}
+
+/// `file` with its frames on the GPU.
+fn on_gpu(mut file: FakeFile) -> FakeFile {
+    for f in &mut file.frames {
+        f.data = FrameData::Gpu(Arc::new(Surface));
+    }
+    file
+}
+
+/// The surfaces of `file` something holds besides the file.
+fn surfaces_held(file: &FakeFile) -> usize {
+    let held = |f: &&VideoFrame| match &f.data {
+        FrameData::Gpu(s) => Arc::strong_count(s) > 1,
+        FrameData::Cpu(_) => false,
+    };
+    file.frames.iter().filter(held).count()
+}
+
+#[test]
+fn surfaces_are_kept_only_in_what_their_decoder_has_to_spare() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 1);
+    let file = on_gpu(FakeFile::regular(1, FrameRate::FPS_60, 600, Time::ZERO));
+    let a = tl.add_file("a.mov", Time::ZERO, file);
+    tl.append(0, a, 0, 600);
+    let file = tl.fake("a.mov");
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.set_history(1);
+    let reserved = CompositionLimits::STARTING.held_per_run(8);
+    let spare = usize::from(reserved - CompositionLimits::STARTING.held_per_run(0));
+    let mut eval = Evaluator::new(&program);
+    pool.begin(program.id(), 1);
+    let mut decode = |pool: &mut CursorPool, slot: &mut Slot, n: i64| {
+        produce(
+            &mut eval,
+            &mut sources,
+            pool,
+            &tl.names,
+            &providers,
+            slot,
+            n,
+            1,
+        );
+        assert!(slot.error.is_none(), "frame {n}: {:?}", slot.error);
+        assert_eq!(shown(slot, &slot.layers[0].a), Some((1, n)));
+        assert_eq!(pool.held_surfaces(), u32::from(reserved), "frame {n}");
+        // What the GPU may still be drawing is never counted on.
+        let most = reserved - CompositionLimits::STARTING.submissions_in_flight;
+        assert!(surfaces_held(&file) <= usize::from(most), "frame {n}");
+    };
+
+    // Paused, one frame at a time: the last few passed are kept.
+    let mut slot = program.slot();
+    decode(&mut pool, &mut slot, 0);
+    decode(&mut pool, &mut slot, 60);
+    assert_eq!(pool.kept_pictures(), spare);
+    let (seeks, returned) = (
+        file.seeks(),
+        pool.cursor(slot.requests[0].run).unwrap().decoded(),
+    );
+    for n in (61 - spare as i64..60).rev() {
+        decode(&mut pool, &mut slot, n);
+    }
+    let cursor = pool.cursor(slot.requests[0].run).unwrap();
+    assert_eq!(
+        (file.seeks(), cursor.decoded()),
+        (seeks, returned),
+        "nothing decoded"
+    );
+
+    // Playing, the queue gets the surfaces it was promised.
+    let mut queue = Vec::new();
+    for n in 100..108 {
+        let mut slot = program.slot();
+        decode(&mut pool, &mut slot, n);
+        queue.push(slot);
+    }
+
+    // A closed decoder leaves only what is on screen.
+    drop(slot);
+    queue.truncate(1);
+    pool.clear();
+    assert_eq!((pool.kept_pictures(), pool.held_surfaces()), (0, 1));
+    assert_eq!(surfaces_held(&file), 1);
 }

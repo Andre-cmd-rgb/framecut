@@ -685,8 +685,8 @@ impl Engine {
     }
 
     /// Moves to the frame at `time` (snapped down to the frame grid), exactly: work for earlier
-    /// requests stops, and the frame is decoded and drawn again even when it is on screen (a
-    /// refresh). The same as [`Engine::scrub`] with [`SeekIntent::Exact`].
+    /// requests stops, and the frame is drawn again even when it is on screen (a refresh). The
+    /// same as [`Engine::scrub`] with [`SeekIntent::Exact`].
     pub fn seek(&self, time: Time) {
         self.scrub(time, SeekIntent::Exact);
     }
