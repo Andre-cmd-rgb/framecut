@@ -1,16 +1,18 @@
-//! Small per-user settings: panel sizes, which panels are open, whether waveforms are shown and
-//! crash dumps written, and the projects opened lately.
+//! Small per-user settings: panel sizes, which panels are open, whether waveforms are shown,
+//! where the last export went, whether crash dumps are written, and the projects opened lately.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
-//! builds can share the file. Written only when the user changes the layout (end of a divider
-//! drag, a panel toggle), a setting, or opens or saves a project, never on a timer.
+//! builds can share the file. Written only when the user changes one (end of a divider drag,
+//! a panel toggle, an export, a project opened or saved), never on a timer.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::delivery::ExportChoices;
 
 /// Panel sizes in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -75,6 +77,7 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// The timeline shows the waveforms of its audio clips.
     pub waveforms: bool,
+    pub export: ExportChoices,
 }
 
 impl Default for Settings {
@@ -84,6 +87,7 @@ impl Default for Settings {
             crash_dumps: false,
             recent: Vec::new(),
             waveforms: true,
+            export: ExportChoices::default(),
         }
     }
 }
@@ -138,6 +142,11 @@ mod tests {
         let mut s = Settings::default();
         s.layout.media_width = 333.0;
         s.layout.inspector_open = false;
+        s.export = crate::delivery::ExportChoices {
+            folder: Some(PathBuf::from("films")),
+            preset: Some("share-1080p".into()),
+            name: Some(("project".into(), "Trip".into())),
+        };
         s.recent = vec![PathBuf::from("/films/Trip.framecut")];
         s.waveforms = false;
         s.save(&path).unwrap();

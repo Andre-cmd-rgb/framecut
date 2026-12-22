@@ -15,7 +15,10 @@ use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
-use crate::{discard_other_streams, ff_err, open_input_for_decoding_with, read_packet};
+use crate::raw;
+use crate::{
+    av_err, discard_other_streams, ff_err, io_failure, open_input_for_decoding_with, read_packet,
+};
 
 /// What one pass over packets found.
 #[derive(Debug, Default)]
@@ -46,7 +49,11 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
             // Nothing shown yet: the group that counts starts at a later keyframe.
             keyframes = 0;
         }
-        match read_packet(&mut packet, input) {
+        let read = read_packet(&mut packet, input);
+        if let Some(code) = io_failure(input) {
+            return Err(ff_err("read packet", av_err(code)));
+        }
+        match read {
             Ok(()) => {}
             Err(ffmpeg_next::Error::Eof) => return Ok(span),
             Err(e) => return Err(ff_err("read packet", e)),
@@ -88,7 +95,9 @@ pub(crate) fn open_stream(
             file: path.into(),
             index: stream,
         })?;
-    if st.parameters().medium() != ffmpeg_next::media::Type::Video {
+    let params = st.parameters();
+    // SAFETY: parameters of a stream of an open input.
+    if unsafe { raw::media_type(params.as_ptr()) } != raw::VIDEO {
         return Err(MediaError::Unsupported(format!(
             "stream {stream} is not video"
         )));

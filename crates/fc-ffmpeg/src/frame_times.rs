@@ -5,6 +5,7 @@
 //! data too, which containers have no way to skip), so that can take a while for a long file.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use fc_core::{Rounding, Time};
 use fc_media::{DecodeControl, FrameTimes, MediaError};
@@ -15,7 +16,7 @@ use ffmpeg_next::packet::Ref as _;
 use crate::convert::NOPTS;
 use crate::times::{open_stream, stream_times};
 use crate::video::{Armed, Interrupt};
-use crate::{discard_other_streams, ff_err, read_packet};
+use crate::{av_err, discard_other_streams, ff_err, io_failure, raw, read_packet};
 
 pub(crate) fn frame_times(
     path: &Path,
@@ -25,10 +26,10 @@ pub(crate) fn frame_times(
     control.check()?;
     // Cancelling also ends the reads under way: a slow drive takes its time over opening a
     // file, too, and whoever cancels wants the drive for another one.
-    let interrupt = Box::new(Interrupt::default());
+    let interrupt = Arc::new(Interrupt::default());
     let _armed = Armed::new(&interrupt, control);
     // Whatever an interrupted read is reported as, being cancelled is why.
-    read(path, stream, control, interrupt.callback())
+    read(path, stream, control, Interrupt::callback(&interrupt))
         .map_err(|e| control.check().err().unwrap_or(e))
 }
 
@@ -79,10 +80,8 @@ fn index_ticks(input: &mut Input, stream: usize) -> Option<Vec<i64>> {
 /// Whether the stream's codec only has intra pictures, which are never reordered.
 fn is_intra_only(input: &Input, stream: usize) -> bool {
     input.stream(stream).is_some_and(|st| {
-        // SAFETY: parameters of a stream of an open input; descriptors are static.
-        let codec =
-            unsafe { ffi::avcodec_descriptor_get((*st.parameters().as_ptr()).codec_id).as_ref() };
-        codec.is_some_and(|c| c.props & ffi::AV_CODEC_PROP_INTRA_ONLY != 0)
+        // SAFETY: parameters of a stream of an open input.
+        raw::is_intra_only(unsafe { raw::codec_id(st.parameters().as_ptr()) })
     })
 }
 
@@ -119,7 +118,11 @@ fn from_packets(
     let mut last: Option<(i64, i64)> = None;
     loop {
         control.check()?;
-        match read_packet(&mut packet, input) {
+        let read = read_packet(&mut packet, input);
+        if let Some(code) = io_failure(input) {
+            return Err(ff_err("read packet", av_err(code)));
+        }
+        match read {
             Ok(()) => {}
             Err(ffmpeg_next::Error::Eof) => break,
             Err(e) => return Err(ff_err("read packet", e)),

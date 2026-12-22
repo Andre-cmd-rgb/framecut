@@ -6,12 +6,19 @@
 //!                 [--preset all|master-4k-hevc10|share-1080p-h264|master-4k-prores-hq]
 //!                 [--profile auto|battery|plugged] [--exclude ENCODER,...] [--lut FILE.cube]
 //!                 [--decode-threads N] [--encode-threads N] [--encoder-options KEY=VALUE,...]
+//!                 [--renderer gpu|cpu]
 //!                 [--out DIR] [--keep] [--list]
 //! ```
 //!
 //! `--list` only prints which presets this machine can export and with which encoder.
 //! Files go to `--out` (default: `framecut-export` in the system temp folder) and are deleted
 //! after the report unless `--keep` is given.
+//!
+//! `--renderer cpu` draws the pictures on the CPU, the way the GPU's shaders do: slow, exact,
+//! and the only choice where Framecut has no GPU renderer yet (it is the default there).
+//!
+//! The test media is read from `media/` of the repository, and summaries go to its `traces/`:
+//! `FRAMECUT_REPO` if set, else the source tree this was built from, else the current folder.
 //!
 //! For measurements: `--decode-threads` and `--encode-threads` replace the split of the
 //! profile's thread budget (with one of them, the other side gets the rest), and
@@ -30,21 +37,37 @@
 
 mod script;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use fc_color::ProfileRegistry;
 use fc_core::FrameRate;
 use fc_export::{
-    ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, ExportThreads, Preset,
-    available_presets, export_threads, suggests_queueing,
+    CpuFrameRenderer, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob,
+    ExportThreads, Preset, available_presets, export_threads, suggests_queueing,
 };
 use fc_ffmpeg::{DamagedAudio, ENCODER_OPTIONS_ENV, FfmpegProvider, encoder_options_from_env};
 use fc_media::ProviderRegistry;
 use fc_playback::ProbeResolver;
 use fc_playback::grade::GradeParams;
 use fc_power::{ProfileKind, UserOverride};
+
+/// What draws the pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renderer {
+    Gpu,
+    Cpu,
+}
+
+impl Renderer {
+    /// The GPU where there is a renderer for it.
+    const DEFAULT: Renderer = if cfg!(windows) {
+        Renderer::Gpu
+    } else {
+        Renderer::Cpu
+    };
+}
 
 #[derive(Debug)]
 struct Args {
@@ -58,6 +81,7 @@ struct Args {
     decode_threads: Option<u16>,
     encode_threads: Option<u16>,
     encoder_options: Option<String>,
+    renderer: Renderer,
     out: PathBuf,
     keep: bool,
     list: bool,
@@ -75,6 +99,7 @@ fn parse_args() -> Result<Args, String> {
         decode_threads: None,
         encode_threads: None,
         encoder_options: None,
+        renderer: Renderer::DEFAULT,
         out: std::env::temp_dir().join("framecut-export"),
         keep: false,
         list: false,
@@ -119,6 +144,13 @@ fn parse_args() -> Result<Args, String> {
             "--decode-threads" => a.decode_threads = threads(&k, v()?)?,
             "--encode-threads" => a.encode_threads = threads(&k, v()?)?,
             "--encoder-options" => a.encoder_options = Some(v()?),
+            "--renderer" => {
+                a.renderer = match v()?.as_str() {
+                    "gpu" => Renderer::Gpu,
+                    "cpu" => Renderer::Cpu,
+                    other => return Err(format!("unknown --renderer {other} (use gpu or cpu)")),
+                }
+            }
             "--out" => a.out = PathBuf::from(v()?),
             "--keep" => a.keep = true,
             "--list" => a.list = true,
@@ -158,8 +190,25 @@ fn cpu_time() -> Duration {
     Duration::ZERO
 }
 
+/// The repository: `FRAMECUT_REPO` if set; else the source tree this was built from, when it
+/// exists here; else the current directory. Builds from GitHub
+/// (`scripts/remote.sh --artifact release`) run from this checkout's root.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    root_from(
+        std::env::var_os("FRAMECUT_REPO").map(PathBuf::from),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        std::env::current_dir().ok(),
+    )
+}
+
+fn root_from(set: Option<PathBuf>, built: &Path, current: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = set {
+        return dir;
+    }
+    if built.join("Cargo.toml").is_file() {
+        return built.to_path_buf();
+    }
+    current.unwrap_or_else(|| built.to_path_buf())
 }
 
 /// UTC date and time of `t` as `YYYYMMDDTHHMMSSZ`.
@@ -210,11 +259,16 @@ fn revision() -> String {
 }
 
 /// The platform adapter's file operations for exports: a held temporary file, renames that
-/// move only that file and replace only when asked, and files compared by identity.
+/// move only that file and replace only when asked, files compared by identity, and leftovers
+/// removed only while nobody uses them.
 const PLATFORM_FILES: ExportFiles = ExportFiles {
     create_held: fc_platform::create_held,
+    release: fc_platform::release_hold,
     rename: fc_platform::rename_checked,
     same_file: |a, b| Ok(fc_platform::FileId::of_path(a)? == fc_platform::FileId::of_path(b)?),
+    remove_unused: fc_platform::remove_unused,
+    maker: fc_platform::user_on_machine,
+    free_space: fc_platform::free_space,
 };
 
 fn secs(d: Duration) -> f64 {
@@ -368,7 +422,7 @@ fn run() -> Result<(), String> {
             .collect();
         println!("\n{} -> {}", preset.label(), out.display());
         let (cpu0, wall0) = (cpu_time(), Instant::now());
-        let handle = spawn(job, ctx.clone());
+        let handle = spawn(job, ctx.clone(), args.renderer);
         let mut next_print = Instant::now();
         for e in handle.events().iter() {
             match e {
@@ -386,9 +440,13 @@ fn run() -> Result<(), String> {
                     if Instant::now() >= next_print || p.frames_done == p.frames_total =>
                 {
                     next_print = Instant::now() + Duration::from_secs(1);
+                    let left = p.remaining.map(|d| format!(", {:.0} s left", secs(d)));
                     eprintln!(
-                        "  {}/{} frames, {:.2}x real time",
-                        p.frames_done, p.frames_total, p.speed
+                        "  {}/{} frames, {:.2}x real time{}",
+                        p.frames_done,
+                        p.frames_total,
+                        p.speed,
+                        left.unwrap_or_default()
                     );
                 }
                 ExportEvent::Validating => eprintln!("  finishing and validating"),
@@ -579,7 +637,8 @@ fn run() -> Result<(), String> {
             }
             Err(e) => {
                 failures += 1;
-                println!("  FAILED: {e}");
+                // One line per problem when the check before the export refused it.
+                println!("  FAILED: {}", e.to_string().replace('\n', "\n          "));
             }
         }
     }
@@ -589,13 +648,36 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn spawn(job: ExportJob, ctx: ExportContext) -> ExportHandle {
-    ExportHandle::spawn(job, ctx, fc_export::d3d11::D3d11FrameRenderer::new)
+/// Exports on another thread with the chosen renderer.
+fn spawn(job: ExportJob, ctx: ExportContext, renderer: Renderer) -> ExportHandle {
+    match renderer {
+        Renderer::Cpu => {
+            let threads = export_threads(&ctx.profile);
+            ExportHandle::spawn(job, ctx, move || Ok(CpuFrameRenderer::new(threads)))
+        }
+        #[cfg(windows)]
+        Renderer::Gpu => ExportHandle::spawn(job, ctx, fc_export::d3d11::D3d11FrameRenderer::new),
+        #[cfg(not(windows))]
+        Renderer::Gpu => ExportHandle::spawn(job, ctx, || {
+            Err::<CpuFrameRenderer, _>("there is no GPU renderer for this system yet".into())
+        }),
+    }
 }
 
-#[cfg(not(windows))]
-fn spawn(_job: ExportJob, _ctx: ExportContext) -> ExportHandle {
-    eprintln!("framecut-export: no GPU renderer for this platform yet");
-    std::process::exit(1);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_repository_is_found_wherever_this_was_built() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let elsewhere = Path::new("/built/on/another/machine");
+        let current = || Some(PathBuf::from("current"));
+        // Built elsewhere (its source folder isn't here): the current folder.
+        assert_eq!(root_from(None, elsewhere, current()), Path::new("current"));
+        assert_eq!(root_from(None, elsewhere, None), elsewhere);
+        assert_eq!(root_from(None, &here, current()), here);
+        let set = Some(PathBuf::from("set"));
+        assert_eq!(root_from(set, &here, current()), Path::new("set"));
+    }
 }
