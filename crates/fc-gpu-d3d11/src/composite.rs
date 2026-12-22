@@ -305,22 +305,31 @@ struct Accumulator {
     last_use: u64,
 }
 
-/// A renderer's compositing shaders, states, constant buffers, dummy views and accumulator.
-pub(crate) struct Compositor {
+/// The compositing shaders, states and dummy views on one device. Never written after they are
+/// made, so any thread can make them ahead of the first composite
+/// ([`Assets::pipeline`](crate::assets::Assets::pipeline)): creating shader objects is where a
+/// driver compiles them for its GPU, too slow for the present thread.
+pub(crate) struct Pipeline {
     vs: ID3D11VertexShader,
     group: ID3D11PixelShader,
     group_finish: ID3D11PixelShader,
     finish: ID3D11PixelShader,
-    /// Bindings 0, 6 and 11.
-    params_a: ID3D11Buffer,
-    params_b: ID3D11Buffer,
-    params_comp: ID3D11Buffer,
     over: ID3D11BlendState,
     scissor: ID3D11RasterizerState,
     /// For plane slots a draw doesn't read (`texture_2d_array`).
     dummy_planes: ID3D11ShaderResourceView,
     /// For title and accumulator slots a draw doesn't read (`texture_2d`).
     dummy_2d: ID3D11ShaderResourceView,
+}
+
+/// What a renderer composites with: the device's [`Pipeline`], its own constant buffers and
+/// its accumulator.
+pub(crate) struct Compositor {
+    pipeline: Arc<Pipeline>,
+    /// Bindings 0, 6 and 11.
+    params_a: ID3D11Buffer,
+    params_b: ID3D11Buffer,
+    params_comp: ID3D11Buffer,
     accumulator: Option<Accumulator>,
 }
 
@@ -354,20 +363,15 @@ impl Scratch {
     }
 }
 
-impl Compositor {
-    fn new(d: &ID3D11Device) -> Result<Compositor, RenderError> {
+impl Pipeline {
+    /// Waits for the shader compiler if [`warm_compositing`] hasn't finished.
+    pub(crate) fn new(d: &ID3D11Device) -> Result<Pipeline, RenderError> {
         let code = bytecode()?;
         let pixel = |bytes: &[u8]| -> Result<ID3D11PixelShader, RenderError> {
             let mut ps = None;
             // SAFETY: bytecode compiled for ps_5_0.
             unsafe { d.CreatePixelShader(bytes, None, Some(&mut ps))? };
             Ok(ps.expect("pixel shader"))
-        };
-        let buffer = |bytes: usize| -> Result<ID3D11Buffer, RenderError> {
-            let mut b = None;
-            // SAFETY: a valid descriptor.
-            unsafe { d.CreateBuffer(&constant_buffer_desc(bytes), None, Some(&mut b))? };
-            Ok(b.expect("constant buffer"))
         };
         let mut vs = None;
         // SAFETY: bytecode compiled for vs_5_0.
@@ -405,18 +409,32 @@ impl Compositor {
             d.CreateBlendState(&blend, Some(&mut over))?;
             d.CreateRasterizerState(&raster, Some(&mut scissor))?;
         }
-        Ok(Compositor {
+        Ok(Pipeline {
             vs: vs.expect("vertex shader"),
             group: pixel(&code.group)?,
             group_finish: pixel(&code.group_finish)?,
             finish: pixel(&code.finish)?,
-            params_a: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
-            params_b: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
-            params_comp: buffer(std::mem::size_of::<fc_render::CompositeParams>())?,
             over: over.expect("blend state"),
             scissor: scissor.expect("rasterizer state"),
             dummy_planes: dummy_plane_array(d)?,
             dummy_2d: create_texture_2d(d, (1, 1), DXGI_FORMAT_R16G16B16A16_UNORM, &[0; 8], 8)?,
+        })
+    }
+}
+
+impl Compositor {
+    fn new(d: &ID3D11Device, pipeline: Arc<Pipeline>) -> Result<Compositor, RenderError> {
+        let buffer = |bytes: usize| -> Result<ID3D11Buffer, RenderError> {
+            let mut b = None;
+            // SAFETY: a valid descriptor.
+            unsafe { d.CreateBuffer(&constant_buffer_desc(bytes), None, Some(&mut b))? };
+            Ok(b.expect("constant buffer"))
+        };
+        Ok(Compositor {
+            pipeline,
+            params_a: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
+            params_b: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
+            params_comp: buffer(std::mem::size_of::<fc_render::CompositeParams>())?,
             accumulator: None,
         })
     }
@@ -509,15 +527,16 @@ impl Compositor {
         sampler: &ID3D11SamplerState,
         dummy_lut: &ID3D11ShaderResourceView,
     ) -> Result<(), RenderError> {
+        let pipeline = &*self.pipeline;
         // Shader resource slots t1..t14 (t5, t6 and t11 are unused).
         let mut views: [Option<ID3D11ShaderResourceView>; 14] = Default::default();
         for (s, buffer) in [&self.params_a, &self.params_b].into_iter().enumerate() {
             let (planes, lut, title) = if s == 0 { (0, 3, 11) } else { (6, 9, 12) };
             for v in &mut views[planes..planes + 3] {
-                *v = Some(self.dummy_planes.clone());
+                *v = Some(pipeline.dummy_planes.clone());
             }
             views[lut] = Some(dummy_lut.clone());
-            views[title] = Some(self.dummy_2d.clone());
+            views[title] = Some(pipeline.dummy_2d.clone());
             match sides.and_then(|sides| sides[s].as_ref()) {
                 Some(BoundSide::File(f)) => {
                     for (v, plane) in views[planes..planes + 3].iter_mut().zip(&f.views) {
@@ -538,12 +557,12 @@ impl Compositor {
                     "a finish without an accumulator".into(),
                 ));
             }
-            _ => self.dummy_2d.clone(),
+            _ => pipeline.dummy_2d.clone(),
         });
         let pixel = match d.entry {
-            Entry::Group => &self.group,
-            Entry::GroupFinish => &self.group_finish,
-            Entry::Finish => &self.finish,
+            Entry::Group => &pipeline.group,
+            Entry::GroupFinish => &pipeline.group_finish,
+            Entry::Finish => &pipeline.finish,
         };
         // SAFETY: the caller's contract. The target is set before the views: a view of the
         // accumulator bound while it is still a target would be forced to null.
@@ -560,19 +579,19 @@ impl Compositor {
             }]));
             match d.scissor {
                 Some(r) => {
-                    ctx.RSSetState(&self.scissor);
+                    ctx.RSSetState(&pipeline.scissor);
                     ctx.RSSetScissorRects(Some(&[scissor_rect(r, canvas)]));
                 }
                 None => ctx.RSSetState(None),
             }
             match d.blend {
                 Blend::Replace => ctx.OMSetBlendState(None, None, u32::MAX),
-                Blend::PremultipliedOver => ctx.OMSetBlendState(&self.over, None, u32::MAX),
+                Blend::PremultipliedOver => ctx.OMSetBlendState(&pipeline.over, None, u32::MAX),
             }
             ctx.OMSetDepthStencilState(None, 0);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
-            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetShader(&pipeline.vs, None);
             ctx.PSSetShader(pixel, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params_a.clone())]));
             ctx.PSSetConstantBuffers(6, Some(&[Some(self.params_b.clone())]));
@@ -674,8 +693,9 @@ pub(crate) fn sink_target(
     }
 }
 
-/// Uploads `plan`'s titles and LUTs, starts the compositing shaders' compilation if the plan
-/// may need them and hands decoders' queued work to the GPU. Off the present thread.
+/// Uploads `plan`'s titles and LUTs, gets the compositing pipeline ready if the plan may need
+/// it (starts the shader compiler; once that is done, makes the shader objects) and hands
+/// decoders' queued work to the GPU. Off the present thread.
 pub(crate) fn prepare(
     device: &D3d11Device,
     assets: &Assets,
@@ -683,6 +703,11 @@ pub(crate) fn prepare(
 ) -> Result<(), RenderError> {
     if may_composite(plan) {
         warm_compositing();
+        // Never waits for the compiler: plans prepared until it is done leave the pipeline to
+        // a later one, or to the first composite.
+        if BYTECODE.get().is_some() {
+            assets.pipeline()?;
+        }
     }
     assets.prepare_plan(plan)?;
     let gpu = plan
@@ -820,7 +845,8 @@ impl Renderer {
         let canvas = (c.width, c.height);
         // Outside the context lock: the pipeline, the accumulator and every input a draw reads.
         if self.compositor.is_none() {
-            self.compositor = Some(Compositor::new(&self.dev.device)?);
+            let pipeline = self.assets.pipeline()?;
+            self.compositor = Some(Compositor::new(&self.dev.device, pipeline)?);
         }
         let now = self.submission;
         let accumulator = if layered {
@@ -844,11 +870,11 @@ impl Renderer {
             else {
                 continue;
             };
-            for s in 0..2 {
-                if !params.reads(s) || bound[g][s].is_some() {
+            for (s, slot) in bound[g].iter_mut().enumerate() {
+                if !params.reads(s) || slot.is_some() {
                     continue;
                 }
-                bound[g][s] = Some(match c.inputs.input(g, s) {
+                *slot = Some(match c.inputs.input(g, s) {
                     SideInput::File(file) => {
                         let b = self.bind_file(&file, canvas, None)?;
                         files += 1;
@@ -867,6 +893,12 @@ impl Renderer {
                     }
                 });
             }
+        }
+
+        if files == 0 {
+            // Titles and solids alone, like a gap: nothing decoded is on screen, and this may
+            // be the last draw for a long time (a paused title).
+            self.release_decoder_views();
         }
 
         // One locked sequence: uploads, then every pass, then unbind.
@@ -977,14 +1009,40 @@ impl Renderer {
     }
 
     /// Draws `plan` into `rtv` (a target of the plan's size): [`Renderer::draw_composition`]
-    /// of the plan's groups and inputs.
+    /// of the plan's groups and inputs. The decoders' frames it draws stay leased until the
+    /// GPU has read them; the caller submits the work next (a flush or present).
     pub(crate) fn draw_plan(
         &mut self,
         plan: &FramePlan<'_>,
         rtv: &ID3D11RenderTargetView,
         background: [f32; 4],
     ) -> Result<RenderStats, RenderError> {
-        self.with_plan(plan, |r, c| r.draw_composition(c, rtv, background))
+        self.with_plan(plan, |r, c| r.draw_held(c, rtv, background))
+    }
+
+    /// [`Renderer::draw_composition`], keeping the decoders' frames it draws until the GPU has
+    /// read them. Frames in CPU memory were copied when they were drawn.
+    pub(crate) fn draw_held(
+        &mut self,
+        c: &Composition<'_>,
+        rtv: &ID3D11RenderTargetView,
+        background: [f32; 4],
+    ) -> Result<RenderStats, RenderError> {
+        let stats = self.draw_composition(c, rtv, background)?;
+        let context = self.dev.lock_context();
+        let frames = self.drawn(c).filter(|f| f.frame.is_gpu()).map(Held::of);
+        self.dev.watch().hold(&context, frames);
+        Ok(stats)
+    }
+
+    /// The files the last submission, of `c`, drew.
+    fn drawn<'c>(&self, c: &Composition<'c>) -> impl Iterator<Item = FileInput<'c>> {
+        let inputs = c.inputs;
+        let drawn = self.scratch.drawn.iter();
+        drawn.filter_map(move |&(g, s)| match inputs.input(g, s) {
+            SideInput::File(f) => Some(f),
+            _ => None,
+        })
     }
 
     /// Runs `f` with `plan` as a composition, its groups in a reused buffer.
@@ -1018,14 +1076,7 @@ impl Renderer {
             r.draw_composition(c, rtv, OPAQUE_BLACK)
         })?;
         let mut held = std::mem::take(&mut self.in_flight.back_mut().expect("queued above").held);
-        for &(g, s) in &self.scratch.drawn {
-            if let SideInput::File(f) = c.inputs.input(g, s) {
-                held.push(match f.lease {
-                    Some(lease) => Held::Lease(lease.clone()),
-                    None => Held::Data(f.frame.data.clone()),
-                });
-            }
-        }
+        held.extend(self.drawn(c).map(Held::of));
         self.in_flight.back_mut().expect("queued above").held = held;
         Ok(())
     }

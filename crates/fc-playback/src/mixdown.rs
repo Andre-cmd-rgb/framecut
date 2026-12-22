@@ -1,134 +1,152 @@
-//! Mixing a timeline's audible clips into interleaved samples, for playback and export.
+//! Mixing a timeline's sound into interleaved samples, for playback and export.
+//!
+//! Two steps per block. [`TimelineAudio::prepare`] finds the parts heard in it, opens and
+//! seeks decoders and decodes what they need: it may block, allocate and fail.
+//! [`TimelineAudio::mix`] then only computes: it takes no lock, allocates nothing and calls
+//! no decoder. Playback runs both on its feeder thread, ahead of the device; export runs them
+//! one after the other for every frame. Both hear the same samples.
+//!
+//! # Placement
+//!
+//! Output sample `n` of a block is the timeline time `start + n / rate`, exactly. Each part
+//! says which sample of its source that is ([`SourceMap`](fc_audio::SourceMap)), and sources
+//! are decoded at their own rate, on their own sample grid. A clip at its own speed whose
+//! source has the output's rate is copied sample by sample (starting on the nearest one);
+//! every other speed or rate goes through one filter ([`Sinc`]), the pitch following the
+//! speed. No sample depends on where blocks start or on what was mixed before, so blocks of
+//! any size, seeks, splits and edits all give the same sound, and nothing drifts.
+//!
+//! # Channels
+//!
+//! The mix is stereo. A mono source plays at its own level on both sides; sources with more
+//! channels are mixed down by their decoder. An output with one channel gets the average of
+//! the two, one with more gets them on its first two (front left and right).
 
-use std::collections::{HashMap, HashSet};
+mod ahead;
+mod program;
+mod reader;
+
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fc_audio::MixInput;
-use fc_core::{MediaId, Rational, Rounding, Time, TimeBase};
-use fc_media::{AudioBlock, AudioFormat, AudioSession, ProviderRegistry};
-use fc_timeline::{Sequence, TrackKind};
+use fc_audio::{Envelope, Mix, MixReport, Sinc, Stride, frames_in};
+use fc_core::{Rational, Rounding, Time, TimeBase};
+use fc_media::{AudioFormat, MediaError, ProviderRegistry};
+use fc_timeline::Sequence;
+
+use ahead::{Ahead, Opened};
+pub(crate) use program::Program;
+use program::{Part, Source};
+use reader::Reader;
 
 use crate::resolve::SourceResolver;
 
-/// Open audio decoders kept for sources that recently played. Enough for cuts, overlaps and
-/// a few tracks; the least recently used beyond this are closed.
-const MAX_SOURCES: usize = 8;
+/// Open decoders kept beside the ones that are playing: of clips that just played and of
+/// clips that come up. The least recently used beyond this are closed.
+const MAX_IDLE: usize = 8;
 
-/// Decoding through a forward jump up to this long beats seeking.
-fn max_decode_through() -> Time {
-    Time::from_secs_int(1)
+/// Of those, the most that wait for clips that come up.
+const MAX_AHEAD: usize = 6;
+
+/// Filters kept for speeds and rates that recently played.
+const MAX_FILTERS: usize = 8;
+
+/// Decoded sound playback keeps behind the mix. An edit mixes what is queued for the device
+/// again, from what is being heard on; with this it needs no seek.
+pub(crate) fn playback_history() -> Time {
+    Time::from_seconds(Rational::new(1, 2))
 }
 
-/// One decoder per source file, positioned by media time.
-struct AudioCursor {
-    session: Box<dyn AudioSession>,
-    /// The media it was opened for.
-    media: MediaId,
-    /// Decoded blocks not yet fully used, in media time order.
-    blocks: Vec<AudioBlock>,
-    /// Media time up to which `blocks` covers.
-    end: Time,
-    /// The stream ended at `end`.
-    eof: bool,
-    /// The render that last used this source.
+/// How long before a clip is heard playback opens a decoder for it, and how much of its sound
+/// that decodes.
+fn ahead() -> Time {
+    Time::from_secs_int(2)
+}
+const FIRST_SAMPLES_PER_SEC: u32 = 10;
+
+/// A source whose sound couldn't be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFailure {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// The block being mixed.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    format: AudioFormat,
+    start: Time,
+    frames: usize,
+}
+
+/// One part's share of a block: how to mix it once its samples are decoded.
+#[derive(Debug, Clone)]
+struct Piece {
+    /// Its place among the block's parts. They are added up in this order, whichever was
+    /// decoded first: the sum of floats depends on it.
+    order: usize,
+    /// Which reader has the samples.
+    reader: usize,
+    /// Frames of the block the part is heard on.
+    frames: Range<usize>,
+    stride: Stride,
+    /// The filter to read the source with, or `None` to copy its samples.
+    filter: Option<usize>,
+    envelope: Envelope,
+}
+
+/// A piece without a reader yet.
+#[derive(Debug)]
+struct Waiting {
+    /// `reader` isn't known yet.
+    piece: Piece,
+    source: Arc<Source>,
+    /// The source samples it needs, and how many before them to keep.
+    needs: Range<i64>,
+    history: i64,
+}
+
+#[derive(Debug)]
+struct Filter {
+    sinc: Sinc,
+    /// Source samples per output sample. Everything up to 1 shares one filter.
+    ratio: f64,
     used: u64,
 }
 
-fn block_end(b: &AudioBlock) -> Time {
-    b.start
-        + Time::from_seconds(Rational::new(
-            b.frames() as i64,
-            b.format.sample_rate as i64,
-        ))
-}
-
-impl AudioCursor {
-    /// Makes sure decoded blocks cover `[from, to)` in media time. Returns whether it seeked.
-    fn cover(&mut self, from: Time, to: Time) -> Result<bool, String> {
-        let seek = if from < self.end {
-            // Behind the decoded end: fine while a held block reaches back to `from`.
-            self.blocks.first().is_none_or(|b| b.start > from)
-        } else {
-            // At or past it: decode through short gaps; past the end of the stream there is
-            // nothing more until a seek back.
-            !self.eof && from - self.end > max_decode_through()
-        };
-        if seek {
-            self.session.seek(from).map_err(|e| e.to_string())?;
-            self.blocks.clear();
-            self.end = from;
-            self.eof = false;
-        }
-        self.blocks.retain(|b| block_end(b) > from);
-        while self.end < to && !self.eof {
-            match self.session.next_block().map_err(|e| e.to_string())? {
-                Some(b) => {
-                    self.end = block_end(&b);
-                    self.blocks.push(b);
-                }
-                None => self.eof = true,
-            }
-        }
-        Ok(seek)
-    }
-}
-
-/// The part of `b` from media time `cut_from` to `cut_to` (either end open when `None`), its
-/// samples shared when nothing is cut.
-fn trim(b: &AudioBlock, cut_from: Option<Time>, cut_to: Option<Time>) -> Option<AudioBlock> {
-    let frames = b.frames() as i64;
-    let sample = TimeBase::new(1, i64::from(b.format.sample_rate.max(1)));
-    let offset = |t: Time| {
-        (t - b.start)
-            .to_ticks(sample, Rounding::Nearest)
-            .clamp(0, frames)
-    };
-    let first = cut_from.map_or(0, offset);
-    let last = cut_to.map_or(frames, offset);
-    if first >= last {
-        return None;
-    }
-    if first == 0 && last == frames {
-        return Some(b.clone());
-    }
-    let channels = b.format.channels.max(1) as usize;
-    Some(AudioBlock {
-        start: b.start + Time::from_ticks(first, sample),
-        samples: Arc::from(&b.samples[first as usize * channels..last as usize * channels]),
-        ..b.clone()
-    })
-}
-
-/// Whether `old` and `new` sound the same over `range`: the same parts of the same media at
-/// the same source times and speeds, from clips with the same operations. Clip and track
-/// identities don't matter (a split keeps the sound).
-pub(crate) fn same_audio(old: &Sequence, new: &Sequence, range: Range<Time>) -> bool {
-    let (a, b) = (old.audible(range.clone()), new.audible(range));
-    a.len() == b.len()
-        && a.iter().zip(&b).all(|(x, y)| {
-            x.media == y.media
-                && x.timeline == y.timeline
-                && x.source == y.source
-                && x.speed == y.speed
-                && old.clip(x.clip).map(|c| &c.operations)
-                    == new.clip(y.clip).map(|c| &c.operations)
-        })
-}
-
-/// Renders timeline audio. Keeps one decoder per source so consecutive ranges decode
-/// sequentially.
+/// Renders timeline audio. Keeps decoders open, so consecutive blocks decode sequentially.
 pub struct TimelineAudio {
     providers: ProviderRegistry,
-    cursors: HashMap<PathBuf, AudioCursor>,
-    /// Sources that failed to open or decode. Not retried until playback jumps (a seek or a
-    /// new start), so a broken file costs one attempt instead of one per chunk.
-    failed: HashSet<PathBuf>,
-    /// Where the last render ended, to notice jumps.
-    last_end: Option<Time>,
-    renders: u64,
     originals: bool,
+    /// Decoded sound to keep behind each block.
+    history: Time,
+    /// Decoders being opened for clips that come up soon (playback only).
+    ahead: Ahead,
+    readers: Vec<Reader>,
+    filters: Vec<Filter>,
+    /// Sources that failed to open or decode. Not retried until playback jumps (a seek or a
+    /// new start), so a broken file costs one attempt instead of one per block.
+    failed: HashSet<Arc<Source>>,
+    failure: Option<AudioFailure>,
+    block: Option<Block>,
+    pieces: Vec<Piece>,
+    /// Parts of the block being prepared that have no reader yet.
+    waiting: Vec<Waiting>,
+    /// Clips that come up without a reader: when, and the first samples they need.
+    missing: Vec<(Time, Arc<Source>, Range<i64>)>,
+    /// Filter coefficients for one sample.
+    row: Vec<f32>,
+    /// One piece's samples.
+    scratch: Vec<f32>,
+    /// The stereo mix, for outputs that aren't stereo.
+    stereo: Vec<f32>,
+    /// Where the last block ended, to notice jumps.
+    last_end: Option<Time>,
+    /// Blocks prepared: when each reader and filter was last used.
+    turn: u64,
     pub seeks: u64,
     pub decode_errors: u64,
 }
@@ -136,9 +154,16 @@ pub struct TimelineAudio {
 impl std::fmt::Debug for TimelineAudio {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TimelineAudio")
-            .field("sources", &self.cursors.len())
+            .field("sources", &self.readers.len())
             .field("originals", &self.originals)
             .finish()
+    }
+}
+
+/// Grows `v` to at least `len` elements.
+fn reserve(v: &mut Vec<f32>, len: usize) {
+    if v.len() < len {
+        v.resize(len, 0.0);
     }
 }
 
@@ -147,53 +172,91 @@ impl TimelineAudio {
     pub fn new(providers: ProviderRegistry, originals: bool) -> TimelineAudio {
         TimelineAudio {
             providers,
-            cursors: HashMap::new(),
-            failed: HashSet::new(),
-            last_end: None,
-            renders: 0,
             originals,
+            history: Time::ZERO,
+            ahead: Ahead::default(),
+            readers: Vec::new(),
+            filters: Vec::new(),
+            failed: HashSet::new(),
+            failure: None,
+            block: None,
+            pieces: Vec::new(),
+            waiting: Vec::new(),
+            missing: Vec::new(),
+            row: Vec::new(),
+            scratch: Vec::new(),
+            stereo: Vec::new(),
+            last_end: None,
+            turn: 0,
             seeks: 0,
             decode_errors: 0,
         }
     }
 
-    /// Closes every decoder, for example because the output format changed.
+    /// A mixer that can mix up to `history` before the last block again without seeking.
+    pub(crate) fn with_history(self, history: Time) -> TimelineAudio {
+        TimelineAudio { history, ..self }
+    }
+
+    /// Closes every decoder.
     pub(crate) fn forget_sources(&mut self) {
-        self.cursors.clear();
+        self.readers.clear();
+        self.pieces.clear();
+        self.jump();
+    }
+
+    /// Playback goes on somewhere else: sources that failed are tried again from the next
+    /// block on, and decoders still being opened are not waited for.
+    pub(crate) fn jump(&mut self) {
+        self.collect_opened();
         self.failed.clear();
         self.last_end = None;
+        self.ahead.cancel();
     }
 
     /// Open decoders.
     pub(crate) fn sources(&self) -> usize {
-        self.cursors.len()
+        self.readers.len()
     }
 
-    /// Closes the decoders `seq` no longer needs: sources of media with no clip on its audio
-    /// tracks, or that now resolve to another file. Resolves at most one media per open
-    /// decoder.
-    pub(crate) fn release_unused(&mut self, seq: &Sequence, resolver: &dyn SourceResolver) {
-        if self.cursors.is_empty() {
+    /// Closes the decoders `seq` no longer needs: of sources with no clip on its audio
+    /// tracks. `rate` is the output's.
+    pub(crate) fn release_unused(
+        &mut self,
+        seq: &Sequence,
+        resolver: &dyn SourceResolver,
+        rate: u32,
+    ) {
+        self.collect_opened();
+        if self.readers.is_empty() {
             return;
         }
-        let used: HashSet<MediaId> = seq
-            .tracks_of(TrackKind::Audio)
-            .flat_map(|t| t.clips())
-            .map(|c| c.media)
-            .collect();
-        let originals = self.originals;
-        self.cursors.retain(|path, c| {
-            used.contains(&c.media)
-                && resolver
-                    .audio(c.media, originals)
-                    .is_some_and(|s| &s.path == path)
-        });
+        let used = program::sources(seq, resolver, self.originals, rate);
+        self.readers.retain(|r| used.contains(&*r.source));
+        self.pieces.clear();
+    }
+
+    /// The latest source that couldn't be opened or decoded.
+    pub fn failure(&self) -> Option<&AudioFailure> {
+        self.failure.as_ref()
+    }
+
+    /// What `seq` sounds like within `range`, for [`TimelineAudio::prepare_program`].
+    pub(crate) fn compile(
+        &self,
+        seq: &Sequence,
+        range: Range<Time>,
+        resolver: &dyn SourceResolver,
+        rate: u32,
+    ) -> Program {
+        Program::compile(seq, range, resolver, self.originals, rate)
     }
 
     /// Mixes `[start, start + len)` of `seq` into `out` (resized to fit) in `format`.
     ///
-    /// Each clip contributes exactly its own range: audio decoded past a clip's in or out
-    /// point never leaks across a cut inside the range.
+    /// A source that can't be opened or decoded is silent and counted in `decode_errors`
+    /// ([`TimelineAudio::failure`] says which); it is tried again when `start` isn't where
+    /// the last block ended.
     pub fn render(
         &mut self,
         seq: &Sequence,
@@ -203,520 +266,419 @@ impl TimelineAudio {
         len: Time,
         out: &mut Vec<f32>,
     ) {
-        let frames = (len.seconds() * Rational::from_int(format.sample_rate as i64))
-            .round()
-            .max(0) as usize;
-        out.clear();
-        out.resize(frames * format.channels as usize, 0.0);
+        let samples = self.prepare(seq, resolver, format, start, len);
+        out.resize(samples, 0.0);
+        self.mix(out);
+    }
+
+    /// Gets everything ready to mix `[start, start + len)` of `seq` in `format`, and returns
+    /// how many samples [`TimelineAudio::mix`] will write.
+    pub fn prepare(
+        &mut self,
+        seq: &Sequence,
+        resolver: &dyn SourceResolver,
+        format: AudioFormat,
+        start: Time,
+        len: Time,
+    ) -> usize {
+        let rate = i64::from(format.sample_rate.max(1));
+        let frames = (len.seconds() * Rational::from_int(rate)).round().max(0);
         if self.last_end != Some(start) {
-            self.failed.clear();
+            self.jump();
         }
         self.last_end = Some(start + len);
-        self.renders += 1;
-        let end = start + len;
-        let mut blocks: Vec<AudioBlock> = Vec::new();
-        for part in seq.audible(start..end) {
-            // Speed changes on audio need resampling; muted until then.
-            if part.speed != Rational::ONE {
+        let end = start + Time::from_ticks(frames, TimeBase::new(1, rate));
+        let program = self.compile(seq, start..end, resolver, format.sample_rate);
+        self.prepare_program(&program, format, start, frames as usize)
+    }
+
+    /// [`TimelineAudio::prepare`] for `frames` frames of a compiled timeline. Sources that
+    /// failed stay silent until [`TimelineAudio::jump`].
+    pub(crate) fn prepare_program(
+        &mut self,
+        program: &Program,
+        format: AudioFormat,
+        start: Time,
+        frames: usize,
+    ) -> usize {
+        self.turn += 1;
+        self.pieces.clear();
+        self.waiting.clear();
+        self.block = Some(Block {
+            format,
+            start,
+            frames,
+        });
+        let rate = format.sample_rate.max(1);
+        let end = start + Time::from_ticks(frames as i64, TimeBase::new(1, i64::from(rate)));
+        for part in program.heard(&(start..end)) {
+            let heard = frames_in(start, rate, frames, &part.timeline);
+            if heard.is_empty() || self.failed.contains(&part.source) {
                 continue;
             }
-            let Some(src) = resolver.audio(part.media, self.originals) else {
-                continue;
-            };
-            if self.failed.contains(&src.path) {
+            let (stride, filter, needs) = self.needs(part, start, rate, &heard);
+            self.waiting.push(Waiting {
+                piece: Piece {
+                    order: self.waiting.len(),
+                    reader: 0,
+                    frames: heard,
+                    stride,
+                    filter,
+                    envelope: part.envelope,
+                },
+                source: Arc::clone(&part.source),
+                needs,
+                history: part.map.span(self.history),
+            });
+        }
+        self.collect_opened();
+        self.assign_readers();
+        self.pieces.sort_unstable_by_key(|p| p.order);
+        self.close_idle();
+        self.reserve();
+        frames * usize::from(format.channels)
+    }
+
+    /// How to read `part` on the frames `heard` of a block that starts at `start`, and the
+    /// source samples that takes.
+    fn needs(
+        &mut self,
+        part: &Part,
+        start: Time,
+        rate: u32,
+        heard: &Range<usize>,
+    ) -> (Stride, Option<usize>, Range<i64>) {
+        let stride = part.map.stride(start, rate);
+        let (first, last) = (heard.start as i64, heard.end as i64);
+        if part.map.is_unit(rate) {
+            let at = stride.nearest(first);
+            return (stride, None, at..at + (last - first));
+        }
+        let f = self.filter(stride.ratio());
+        let needs = self.filters[f].sinc.needs(&stride, first..last);
+        (stride, Some(f), needs)
+    }
+
+    /// Gets decoders ready for the clips of `program` that begin within the next while after
+    /// `from`, where the next block starts, on a thread of their own.
+    pub(crate) fn look_ahead(&mut self, program: &Program, format: AudioFormat, from: Time) {
+        self.collect_opened();
+        let rate = format.sample_rate.max(1);
+        let mut ready = 0;
+        self.missing.clear();
+        for part in program.heard(&(from..from + ahead())) {
+            if part.timeline.start <= from || self.failed.contains(&part.source) {
                 continue;
             }
-            let media_from = src.start + part.source.start;
-            let media_to = src.start + part.source.end;
-            let cursor = match self.cursors.get_mut(&src.path) {
-                Some(c) => c,
+            let until = (part.timeline.start - from)
+                .to_ticks(TimeBase::new(1, i64::from(rate)), Rounding::Up)
+                .max(0) as usize;
+            let first_samples = (rate / FIRST_SAMPLES_PER_SEC).max(1) as usize;
+            let heard = frames_in(from, rate, until + first_samples, &part.timeline);
+            if heard.is_empty() {
+                continue;
+            }
+            let (_, _, needs) = self.needs(part, from, rate, &heard);
+            let at_hand = self
+                .readers
+                .iter_mut()
+                .find(|r| r.source == part.source && r.reach(needs.start).is_some());
+            if let Some(r) = at_hand {
+                // Not to be closed, nor sent elsewhere, before its clip comes.
+                r.used = self.turn;
+                ready += 1;
+            } else if !self.ahead.expects(&part.source, needs.start) {
+                let missing = (part.timeline.start, Arc::clone(&part.source), needs);
+                self.missing.push(missing);
+            }
+        }
+        // The first to be heard first, whatever its track.
+        self.missing
+            .sort_unstable_by_key(|(start, ..)| Reverse(*start));
+        while let Some((_, source, needs)) = self.missing.pop() {
+            if ready + self.ahead.asked() < MAX_AHEAD {
+                let spare = self.idle_reader(&source).map(|i| self.take_reader(i));
+                self.ahead.ask(&self.providers, &source, spare, needs);
+            }
+        }
+    }
+
+    /// Takes in the decoders that were opened ahead.
+    fn collect_opened(&mut self) {
+        while let Some(opened) = self.ahead.next() {
+            self.take_opened(opened);
+        }
+    }
+
+    fn take_opened(&mut self, opened: Opened) {
+        match opened.reader {
+            Ok((mut reader, sought)) => {
+                self.seeks += u64::from(sought);
+                // Newer than any that is idle, and free for this block.
+                reader.used = self.turn.saturating_sub(1);
+                self.readers.push(reader);
+            }
+            Err(e) => self.fail(&opened.source, &e),
+        }
+    }
+
+    /// The index of a filter for `ratio` source samples per output sample.
+    fn filter(&mut self, ratio: f64) -> usize {
+        let ratio = ratio.max(1.0);
+        let i = match self.filters.iter().position(|f| f.ratio == ratio) {
+            Some(i) => i,
+            None => {
+                let new = Filter {
+                    sinc: Sinc::new(ratio),
+                    ratio,
+                    used: 0,
+                };
+                // In place of the least recently used one, if this block doesn't need it.
+                let idle = (0..self.filters.len())
+                    .filter(|&i| self.filters[i].used < self.turn)
+                    .min_by_key(|&i| self.filters[i].used);
+                match idle {
+                    Some(i) if self.filters.len() >= MAX_FILTERS => {
+                        self.filters[i] = new;
+                        i
+                    }
+                    _ => {
+                        self.filters.push(new);
+                        self.filters.len() - 1
+                    }
+                }
+            }
+        };
+        self.filters[i].used = self.turn;
+        i
+    }
+
+    /// Finds or opens a decoder for every waiting part and decodes what the part needs, the
+    /// parts that can carry on without a seek first. Two parts of one file (a crossfade
+    /// between two takes, or a clip doubled on another track) get a decoder each.
+    fn assign_readers(&mut self) {
+        while !self.waiting.is_empty() {
+            let closest = self
+                .waiting
+                .iter()
+                .enumerate()
+                .flat_map(|(w, waiting)| {
+                    self.readers
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.used < self.turn && r.source == waiting.source)
+                        .filter_map(move |(i, r)| Some((r.reach(waiting.needs.start)?, w, i)))
+                })
+                .min();
+            let (w, idle) = match closest {
+                Some((_, w, i)) => (w, Some(i)),
                 None => {
-                    let Ok(session) = self.providers.open_audio(&src.path, src.stream, format)
-                    else {
-                        self.decode_errors += 1;
-                        self.failed.insert(src.path.clone());
+                    let first = &self.waiting[0];
+                    let waited = self.ahead.wait_for(&first.source, first.needs.start);
+                    if let Some(opened) = waited {
+                        self.take_opened(opened);
                         continue;
-                    };
-                    self.cursors.entry(src.path.clone()).or_insert(AudioCursor {
-                        session,
-                        media: part.media,
-                        blocks: Vec::new(),
-                        end: Time::ZERO,
-                        eof: false,
-                        used: 0,
-                    })
+                    }
+                    (0, self.idle_reader(&first.source))
                 }
             };
-            cursor.used = self.renders;
-            match cursor.cover(media_from, media_to) {
-                Ok(seeked) => self.seeks += u64::from(seeked),
-                Err(_) => {
-                    // Reopen and seek next time playback jumps.
-                    self.decode_errors += 1;
-                    self.cursors.remove(&src.path);
-                    self.failed.insert(src.path.clone());
+            let Waiting {
+                piece,
+                source,
+                needs,
+                history,
+            } = self.waiting.remove(w);
+            let reader = match idle {
+                Some(i) => i,
+                None => match Reader::open(&self.providers, Arc::clone(&source)) {
+                    Ok(r) => {
+                        self.readers.push(r);
+                        self.readers.len() - 1
+                    }
+                    Err(e) => {
+                        self.fail(&source, &e);
+                        continue;
+                    }
+                },
+            };
+            let r = &mut self.readers[reader];
+            r.used = self.turn;
+            match r.cover(needs, history) {
+                Ok(sought) => self.seeks += u64::from(sought),
+                Err(e) => {
+                    self.fail(&source, &e);
                     continue;
                 }
             }
-            // Clip edges inside this range cut the blocks there; elsewhere the mix clips them
-            // to the range itself, so they are shared as they are.
-            let cut_from = (part.timeline.start > start).then_some(media_from);
-            let cut_to = (part.timeline.end < end).then_some(media_to);
-            // Re-time blocks from media time to timeline time.
-            let shift = part.timeline.start - media_from;
-            for b in &cursor.blocks {
-                if b.start < media_to
-                    && block_end(b) > media_from
-                    && let Some(mut t) = trim(b, cut_from, cut_to)
-                {
-                    t.start += shift;
-                    blocks.push(t);
-                }
-            }
+            self.pieces.push(Piece { reader, ..piece });
         }
-        self.close_idle();
-        let inputs: Vec<MixInput<'_>> = blocks
-            .iter()
-            .map(|b| MixInput {
-                block: b,
-                gain: 1.0,
-            })
-            .collect();
-        let _ = fc_audio::mix(out, format, start, &inputs);
+        if !self.failed.is_empty() {
+            self.drop_failed();
+        }
     }
 
-    /// Closes the least recently used decoders beyond [`MAX_SOURCES`].
+    /// The least recently used decoder of `source` that nothing in this block uses.
+    fn idle_reader(&self, source: &Source) -> Option<usize> {
+        (0..self.readers.len())
+            .filter(|&i| self.readers[i].used < self.turn && *self.readers[i].source == *source)
+            .min_by_key(|&i| self.readers[i].used)
+    }
+
+    /// Notes that `source` can't be read. Its other parts in this block go silent too.
+    fn fail(&mut self, source: &Arc<Source>, error: &MediaError) {
+        self.decode_errors += 1;
+        self.failure = Some(AudioFailure {
+            path: source.path.clone(),
+            message: error.to_string(),
+        });
+        self.failed.insert(Arc::clone(source));
+        self.waiting.retain(|w| w.source != *source);
+    }
+
+    /// Takes a reader out, with the pieces that read from it.
+    fn take_reader(&mut self, i: usize) -> Reader {
+        self.pieces.retain_mut(|p| {
+            let kept = p.reader != i;
+            p.reader -= usize::from(p.reader > i);
+            kept
+        });
+        self.readers.remove(i)
+    }
+
+    fn drop_failed(&mut self) {
+        for i in (0..self.readers.len()).rev() {
+            if self.failed.contains(&self.readers[i].source) {
+                self.take_reader(i);
+            }
+        }
+    }
+
+    /// Closes the least recently used decoders beyond [`MAX_IDLE`], keeping every one this
+    /// block uses.
     fn close_idle(&mut self) {
-        while self.cursors.len() > MAX_SOURCES {
-            let Some(oldest) = self
-                .cursors
-                .iter()
-                .min_by_key(|(_, c)| c.used)
-                .map(|(p, _)| p.clone())
-            else {
-                break;
+        loop {
+            let idle = || (0..self.readers.len()).filter(|&i| self.readers[i].used < self.turn);
+            if idle().count() <= MAX_IDLE {
+                return;
+            }
+            if let Some(oldest) = idle().min_by_key(|&i| self.readers[i].used) {
+                self.take_reader(oldest);
+            }
+        }
+    }
+
+    /// Room for everything [`TimelineAudio::mix`] writes.
+    fn reserve(&mut self) {
+        let Some(block) = self.block else { return };
+        let longest = self.pieces.iter().map(|p| p.frames.len()).max();
+        reserve(&mut self.scratch, longest.unwrap_or(0) * 2);
+        if block.format.channels != 2 {
+            reserve(&mut self.stereo, block.frames * 2);
+        }
+        let taps = self
+            .pieces
+            .iter()
+            .filter_map(|p| Some(self.filters[p.filter?].sinc.taps()));
+        reserve(&mut self.row, taps.max().unwrap_or(0));
+    }
+
+    /// Mixes the block prepared last into `out`, which has the length
+    /// [`TimelineAudio::prepare`] returned (anything past it is silence). Mixing the same
+    /// block again gives the same samples. Takes no lock, allocates nothing and doesn't
+    /// decode.
+    pub fn mix(&mut self, out: &mut [f32]) -> MixReport {
+        let Some(block) = self.block else {
+            out.fill(0.0);
+            return MixReport::default();
+        };
+        let channels = usize::from(block.format.channels);
+        let (out, rest) = out.split_at_mut(out.len().min(block.frames * channels));
+        rest.fill(0.0);
+        if channels == 2 {
+            return self.mix_stereo(out, block);
+        }
+        let mut stereo = std::mem::take(&mut self.stereo);
+        let mixed = &mut stereo[..block.frames * 2];
+        let report = self.mix_stereo(mixed, block);
+        spread(mixed, out, channels);
+        self.stereo = stereo;
+        report
+    }
+
+    fn mix_stereo(&mut self, out: &mut [f32], block: Block) -> MixReport {
+        let format = AudioFormat {
+            channels: 2,
+            ..block.format
+        };
+        let Ok(mut mix) = Mix::new(out, format, block.start) else {
+            // Only a length that isn't whole frames, which `prepare` never returns.
+            return MixReport::default();
+        };
+        for piece in &self.pieces {
+            let reader = &self.readers[piece.reader];
+            let (first, frames) = (piece.frames.start as i64, piece.frames.len());
+            let channels = reader.channels();
+            let scratch = &mut self.scratch[..frames * 2];
+            let samples: &[f32] = match piece.filter {
+                None => {
+                    let at = piece.stride.nearest(first);
+                    // `prepare` decoded exactly these.
+                    let Some(own) = reader.read(at..at + frames as i64) else {
+                        continue;
+                    };
+                    if channels == 2 {
+                        own
+                    } else {
+                        scratch[..frames].copy_from_slice(own);
+                        fan_out(scratch);
+                        scratch
+                    }
+                }
+                Some(f) => {
+                    let sinc = &self.filters[f].sinc;
+                    let (window, start) = reader.window();
+                    let row = &mut self.row[..sinc.taps()];
+                    let out = &mut scratch[..frames * channels];
+                    sinc.read(window, start, channels, &piece.stride, first, row, out);
+                    if channels == 1 {
+                        fan_out(scratch);
+                    }
+                    scratch
+                }
             };
-            self.cursors.remove(&oldest);
+            // Whole stereo frames, always.
+            let _ = mix.add_at(first, samples, None, piece.envelope);
+        }
+        mix.finish()
+    }
+}
+
+/// Turns the mono samples in the first half of `stereo` into stereo frames, in place.
+fn fan_out(stereo: &mut [f32]) {
+    for i in (0..stereo.len() / 2).rev() {
+        let s = stereo[i];
+        stereo[2 * i] = s;
+        stereo[2 * i + 1] = s;
+    }
+}
+
+/// Puts a stereo mix on an output with `channels` channels (see the module docs).
+fn spread(stereo: &[f32], out: &mut [f32], channels: usize) {
+    if channels == 0 {
+        return;
+    }
+    let (frames, _) = stereo.as_chunks::<2>();
+    for ([left, right], out) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+        match out {
+            [mono] => *mono = (left + right) * 0.5,
+            [l, r, others @ ..] => {
+                (*l, *r) = (*left, *right);
+                others.fill(0.0);
+            }
+            [] => {}
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-    use std::sync::Mutex;
-
-    use fc_core::{FrameRate, MediaId};
-    use fc_media::{DecodePreferences, MediaError, MediaProvider, SourceDescription, VideoSession};
-    use fc_power::PreviewCeiling;
-    use fc_timeline::{Edit, NewClip, Project, TrackKind};
-
-    use super::*;
-    use crate::resolve::{ResolvedAudio, ResolvedSource};
-    use crate::test_support::source;
-
-    const STEREO: AudioFormat = AudioFormat::STEREO_48K;
-    /// AAC-sized blocks.
-    const BLOCK: i64 = 1024;
-
-    #[derive(Debug, Default)]
-    struct Counts {
-        opens: u32,
-        seeks: u32,
-    }
-
-    /// Audio sources whose every sample holds the source's own level, in 1024-frame blocks
-    /// that start `offset` frames into the file and last `length` frames.
-    #[derive(Debug)]
-    struct Tones {
-        counts: Arc<Mutex<Counts>>,
-        offset: i64,
-        length: i64,
-    }
-
-    fn level(path: &Path) -> f32 {
-        match path.file_stem().and_then(|s| s.to_str()) {
-            Some("a") => 0.1,
-            Some("b") => 0.2,
-            Some("c") => 0.4,
-            _ => 0.05,
-        }
-    }
-
-    #[derive(Debug)]
-    struct Tone {
-        level: f32,
-        format: AudioFormat,
-        next: i64,
-        offset: i64,
-        length: i64,
-        counts: Arc<Mutex<Counts>>,
-    }
-
-    impl AudioSession for Tone {
-        fn format(&self) -> AudioFormat {
-            self.format
-        }
-        fn seek(&mut self, time: Time) -> Result<(), MediaError> {
-            self.counts.lock().unwrap().seeks += 1;
-            let frame = time.to_ticks(TimeBase::new(1, 48_000), Rounding::Down) - self.offset;
-            self.next = self.offset + frame.clamp(0, self.length).div_euclid(BLOCK) * BLOCK;
-            Ok(())
-        }
-        fn next_block(&mut self) -> Result<Option<AudioBlock>, MediaError> {
-            if self.next >= self.offset + self.length {
-                return Ok(None);
-            }
-            let frames = BLOCK.min(self.offset + self.length - self.next);
-            let block = AudioBlock {
-                stream: 1,
-                start: Time::from_ticks(self.next, TimeBase::new(1, 48_000)),
-                format: self.format,
-                samples: Arc::from(vec![self.level; frames as usize * 2]),
-            };
-            self.next += frames;
-            Ok(Some(block))
-        }
-    }
-
-    impl MediaProvider for Tones {
-        fn name(&self) -> &'static str {
-            "tones"
-        }
-        fn version(&self) -> String {
-            "1".into()
-        }
-        fn probe(&self, _: &Path) -> Result<SourceDescription, MediaError> {
-            Err(MediaError::Unsupported("no probing".into()))
-        }
-        fn open_video(
-            &self,
-            _: &Path,
-            _: u32,
-            _: &DecodePreferences,
-        ) -> Result<Box<dyn VideoSession>, MediaError> {
-            Err(MediaError::Unsupported("no video".into()))
-        }
-        fn open_audio(
-            &self,
-            path: &Path,
-            _: u32,
-            format: AudioFormat,
-        ) -> Result<Box<dyn AudioSession>, MediaError> {
-            if path.file_stem().is_some_and(|s| s == "broken") {
-                return Err(MediaError::Unsupported("broken".into()));
-            }
-            self.counts.lock().unwrap().opens += 1;
-            Ok(Box::new(Tone {
-                level: level(path),
-                format,
-                next: self.offset,
-                offset: self.offset,
-                length: self.length,
-                counts: self.counts.clone(),
-            }))
-        }
-    }
-
-    /// Resolves media `n` to a file named by `names[n]`.
-    #[derive(Debug)]
-    struct Names(Vec<(MediaId, &'static str)>);
-
-    impl SourceResolver for Names {
-        fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
-            let (_, name) = self.0.iter().find(|(m, _)| *m == media)?;
-            Some(ResolvedSource {
-                audio_stream: Some(1),
-                ..source(Path::new(name))
-            })
-        }
-        fn original(&self, media: MediaId) -> Option<ResolvedSource> {
-            self.preview(media, PreviewCeiling::ProxyAtViewerSize)
-        }
-    }
-
-    fn samples(n: i64) -> Time {
-        Time::from_ticks(n, TimeBase::new(1, 48_000))
-    }
-
-    /// Clips of the given (source, source in, length in samples) on one audio track.
-    fn timeline(clips: &[(&'static str, i64, i64)]) -> (Sequence, Names) {
-        let mut p = Project::new();
-        let seq = p.add_sequence("t", FrameRate::FPS_24);
-        let a = p
-            .apply(
-                seq,
-                Edit::AddTrack {
-                    kind: TrackKind::Audio,
-                    index: None,
-                },
-            )
-            .unwrap()
-            .track
-            .unwrap();
-        let mut names = Vec::new();
-        for &(name, source_in, len) in clips {
-            let media = p.add_media(name);
-            names.push((media, name));
-            let clip = NewClip::new(media, samples(source_in), samples(len));
-            p.apply(
-                seq,
-                Edit::Append {
-                    tracks: vec![a],
-                    clip,
-                },
-            )
-            .unwrap();
-        }
-        (p.sequence(seq).unwrap().clone(), Names(names))
-    }
-
-    fn mixer(offset: i64, length: i64) -> (TimelineAudio, Arc<Mutex<Counts>>) {
-        let counts = Arc::new(Mutex::new(Counts::default()));
-        let mut providers = ProviderRegistry::new();
-        providers.register(Arc::new(Tones {
-            counts: counts.clone(),
-            offset,
-            length,
-        }));
-        (TimelineAudio::new(providers, false), counts)
-    }
-
-    fn left(out: &[f32]) -> Vec<f32> {
-        out.iter().step_by(2).copied().collect()
-    }
-
-    /// Renders `[0, total)` in `chunk`-sample steps, as the audio thread does.
-    fn render_all(
-        m: &mut TimelineAudio,
-        seq: &Sequence,
-        names: &Names,
-        total: i64,
-        chunk: i64,
-    ) -> Vec<f32> {
-        let mut all = Vec::new();
-        let mut out = Vec::new();
-        let mut at = 0;
-        while at < total {
-            m.render(seq, names, STEREO, samples(at), samples(chunk), &mut out);
-            all.extend(left(&out));
-            at += chunk;
-        }
-        all.truncate(total as usize);
-        all
-    }
-
-    #[test]
-    fn clips_never_bleed_across_a_cut_inside_a_chunk() {
-        // A cut at sample 1500, inside a 960-sample chunk and inside a decoded block on both
-        // sides (the second clip starts 700 samples into its file).
-        let (seq, names) = timeline(&[("a.mov", 0, 1500), ("b.mov", 700, 2500)]);
-        let (mut m, _) = mixer(0, 48_000);
-        let all = render_all(&mut m, &seq, &names, 4000, 960);
-        assert!(
-            all[..1500].iter().all(|&s| s == 0.1),
-            "{:?}",
-            &all[1490..1510]
-        );
-        assert!(
-            all[1500..].iter().all(|&s| s == 0.2),
-            "{:?}",
-            &all[1490..1510]
-        );
-    }
-
-    #[test]
-    fn audio_keeps_its_start_offset_in_the_file() {
-        // The stream's first sample is 800 samples after the video's (AAC priming handled by
-        // the decoder); the clip starts at the file's start.
-        let (seq, names) = timeline(&[("a.mov", 0, 3000)]);
-        let (mut m, _) = mixer(800, 48_000);
-        let all = render_all(&mut m, &seq, &names, 3000, 960);
-        assert_eq!(all.iter().position(|&s| s != 0.0), Some(800));
-        assert!(all[800..].iter().all(|&s| s == 0.1));
-    }
-
-    /// Media with nothing to show: a music file, or a clip whose proxy has no sound.
-    #[derive(Debug)]
-    struct SoundOnly(Names);
-
-    impl SourceResolver for SoundOnly {
-        fn preview(&self, _: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
-            None
-        }
-        fn original(&self, _: MediaId) -> Option<ResolvedSource> {
-            None
-        }
-        fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
-            self.0.audio(media, original)
-        }
-    }
-
-    #[test]
-    fn sound_plays_from_where_the_resolver_says_even_without_a_picture() {
-        let (seq, names) = timeline(&[("a.mov", 0, 3000)]);
-        let sources = SoundOnly(names);
-        let (mut m, _) = mixer(0, 48_000);
-        let mut out = Vec::new();
-        m.render(&seq, &sources, STEREO, samples(0), samples(960), &mut out);
-        assert!(left(&out).iter().all(|&s| s == 0.1), "{:?}", &out[..8]);
-        // The decoder stays open for as long as a clip plays it.
-        m.release_unused(&seq, &sources);
-        assert_eq!(m.sources(), 1);
-    }
-
-    #[test]
-    fn past_the_end_of_a_stream_is_silent_without_seeking() {
-        // The clip is longer than its sound.
-        let (seq, names) = timeline(&[("a.mov", 0, 48_000 * 3)]);
-        let (mut m, counts) = mixer(0, 30_000);
-        let all = render_all(&mut m, &seq, &names, 48_000 * 3, 960);
-        assert!(all[..30_000].iter().all(|&s| s == 0.1));
-        assert!(all[30_000..].iter().all(|&s| s == 0.0));
-        assert_eq!(
-            counts.lock().unwrap().seeks,
-            0,
-            "sequential play never seeks"
-        );
-        assert_eq!(m.seeks, 0);
-    }
-
-    #[test]
-    fn jumps_seek_and_sequential_chunks_do_not() {
-        let (seq, names) = timeline(&[("a.mov", 0, 48_000 * 10)]);
-        let (mut m, counts) = mixer(0, 48_000 * 10);
-        let mut out = Vec::new();
-        m.render(
-            &seq,
-            &names,
-            STEREO,
-            samples(48_000 * 5),
-            samples(960),
-            &mut out,
-        );
-        m.render(
-            &seq,
-            &names,
-            STEREO,
-            samples(48_000 * 5 + 960),
-            samples(960),
-            &mut out,
-        );
-        assert_eq!(counts.lock().unwrap().seeks, 1);
-        // Back to the start.
-        m.render(&seq, &names, STEREO, samples(0), samples(960), &mut out);
-        assert_eq!(counts.lock().unwrap().seeks, 2);
-        assert!(left(&out).iter().all(|&s| s == 0.1));
-    }
-
-    #[test]
-    fn broken_sources_are_tried_once_until_playback_jumps() {
-        let (seq, names) = timeline(&[("broken.mov", 0, 48_000)]);
-        let (mut m, _) = mixer(0, 48_000);
-        let all = render_all(&mut m, &seq, &names, 48_000, 960);
-        assert!(all.iter().all(|&s| s == 0.0));
-        assert_eq!(m.decode_errors, 1);
-        let mut out = Vec::new();
-        m.render(&seq, &names, STEREO, samples(0), samples(960), &mut out);
-        assert_eq!(m.decode_errors, 2, "a jump retries");
-    }
-
-    #[test]
-    fn decoders_of_sources_no_longer_playing_are_closed() {
-        const NAMES: [&str; 12] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
-        let clips: Vec<(&'static str, i64, i64)> = NAMES.iter().map(|&n| (n, 0, 960)).collect();
-        let (seq, names) = timeline(&clips);
-        let (mut m, counts) = mixer(0, 48_000);
-        render_all(&mut m, &seq, &names, 960 * 12, 960);
-        assert_eq!(counts.lock().unwrap().opens, 12);
-        assert!(m.cursors.len() <= MAX_SOURCES);
-    }
-
-    #[test]
-    fn decoders_for_media_an_edit_removed_are_released() {
-        // One project, as the app edits it: a, b and c on one track.
-        let mut p = Project::new();
-        let s = p.add_sequence("t", FrameRate::FPS_24);
-        let track = p
-            .apply(
-                s,
-                Edit::AddTrack {
-                    kind: TrackKind::Audio,
-                    index: None,
-                },
-            )
-            .unwrap()
-            .track
-            .unwrap();
-        let mut names = Vec::new();
-        for name in ["a.mov", "b.mov", "c.mov"] {
-            let media = p.add_media(name);
-            names.push((media, name));
-            p.apply(
-                s,
-                Edit::Append {
-                    tracks: vec![track],
-                    clip: NewClip::new(media, Time::ZERO, samples(960)),
-                },
-            )
-            .unwrap();
-        }
-        let names = Names(names);
-        let seq = p.sequence(s).unwrap().clone();
-        let (mut m, _) = mixer(0, 48_000);
-        render_all(&mut m, &seq, &names, 960 * 3, 960);
-        assert_eq!(m.sources(), 3);
-        // The same timeline keeps them all.
-        m.release_unused(&seq, &names);
-        assert_eq!(m.sources(), 3);
-        // a and c deleted: their decoders close.
-        let clips = &seq.tracks_of(TrackKind::Audio).next().unwrap().clips();
-        let (a, c) = (clips[0].id, clips[2].id);
-        p.apply(
-            s,
-            Edit::Delete {
-                clips: vec![a, c],
-                with_linked: false,
-            },
-        )
-        .unwrap();
-        let only_b = p.sequence(s).unwrap().clone();
-        m.release_unused(&only_b, &names);
-        assert_eq!(m.sources(), 1);
-        assert!(m.cursors.contains_key(Path::new("b.mov")));
-        // Media that now resolves to another file closes too.
-        let moved = Names(vec![(names.0[1].0, "b2.mov")]);
-        m.release_unused(&only_b, &moved);
-        assert_eq!(m.sources(), 0);
-    }
-
-    #[test]
-    fn edits_elsewhere_sound_the_same() {
-        let (seq, _) = timeline(&[("a.mov", 0, 4800), ("b.mov", 0, 4800)]);
-        let range = samples(0)..samples(2400);
-        assert!(same_audio(&seq, &seq, range.clone()));
-        // Trimming the second clip doesn't touch the first 2400 samples, but does touch the
-        // second clip's range.
-        let (trimmed, _) = timeline(&[("a.mov", 0, 4800), ("b.mov", 0, 3000)]);
-        assert!(same_audio(&seq, &trimmed, range));
-        assert!(!same_audio(&seq, &trimmed, samples(4800)..samples(9600)));
-        // Another source in or file at the same place sounds different.
-        let (slipped, _) = timeline(&[("a.mov", 100, 4800), ("b.mov", 0, 4800)]);
-        assert!(!same_audio(&seq, &slipped, samples(0)..samples(10)));
-    }
-
-    #[test]
-    fn trim_shares_whole_blocks_and_cuts_partial_ones() {
-        let b = AudioBlock {
-            stream: 1,
-            start: samples(100),
-            format: STEREO,
-            samples: Arc::from(vec![0.5; 200]),
-        };
-        let whole = trim(&b, None, None).unwrap();
-        assert!(Arc::ptr_eq(&whole.samples, &b.samples));
-        let cut = trim(&b, Some(samples(110)), Some(samples(150))).unwrap();
-        assert_eq!((cut.start, cut.frames()), (samples(110), 40));
-        assert!(trim(&b, Some(samples(300)), None).is_none());
-    }
-}
+mod tests;

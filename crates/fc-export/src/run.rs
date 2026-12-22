@@ -842,16 +842,13 @@ pub fn export(
 /// Fails when the mixer couldn't open or decode the sound of a clip. (Its providers decide
 /// what counts: one that skips damaged packets reports none for them.)
 fn audio_errors(mixer: &TimelineAudio) -> Result<(), ExportError> {
-    if mixer.decode_errors == 0 {
-        return Ok(());
+    match mixer.failure() {
+        None => Ok(()),
+        Some(f) => Err(ExportError::Decode {
+            path: f.path.clone(),
+            message: format!("its sound could not be read: {}", f.message),
+        }),
     }
-    Err(ExportError::Decode {
-        path: PathBuf::new(),
-        message: format!(
-            "the sound of a clip could not be read ({} audio decode errors)",
-            mixer.decode_errors
-        ),
-    })
 }
 
 /// Sends finished pictures and their sound to the encode thread, in output order.

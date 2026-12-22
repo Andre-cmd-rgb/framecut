@@ -6,12 +6,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use fc_color::profile::hint_keys;
 use fc_color::{BitDepth, ProfileRegistry, Range, SourceHints, YuvMatrix};
 use fc_core::{MediaId, Time};
-use fc_media::{ColorRange, MatrixCoefficients, ProviderRegistry, SourceDescription};
+use fc_media::{AudioFormat, ColorRange, MatrixCoefficients, ProviderRegistry, SourceDescription};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
 
@@ -33,26 +33,39 @@ pub struct ResolvedSource {
     pub is_proxy: bool,
 }
 
-impl ResolvedSource {
-    /// This file's own sound, if it has any.
-    pub fn audio(&self) -> Option<ResolvedAudio> {
-        Some(ResolvedAudio {
-            path: self.path.clone(),
-            stream: self.audio_stream?,
-            start: self.start,
-        })
-    }
-}
-
-/// Where to read a source's sound. Music has no picture to resolve, and a proxy may have been
-/// made without the original's sound, so sound is asked for on its own.
+/// Where the sound of a timeline media reference is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedAudio {
+pub struct AudioSource {
     pub path: PathBuf,
     pub stream: u32,
-    /// Media time of source time zero: the first presentation time of the file's picture, or
-    /// of its sound when it has no picture.
+    /// Media time of source time zero, as in [`ResolvedSource::start`]. For a file without
+    /// video, its first sample.
     pub start: Time,
+    /// The stream's own rate and channel count. When known, the decoder is asked for its
+    /// samples as they are and the mixer converts them exactly; otherwise the decoder
+    /// converts them.
+    pub format: Option<AudioFormat>,
+}
+
+impl AudioSource {
+    /// The sound of the file `desc` describes, if it has any. `start` is the media time of
+    /// source time zero, or `None` for a file whose own first moment that is.
+    pub fn of(path: &Path, desc: &SourceDescription, start: Option<Time>) -> Option<AudioSource> {
+        let (stream, audio) = desc.audio()?;
+        let first = match desc.video() {
+            Some((video, _)) => video.start,
+            None => stream.start,
+        };
+        Some(AudioSource {
+            path: path.to_path_buf(),
+            stream: stream.index,
+            start: start.or(first).unwrap_or(Time::ZERO),
+            format: Some(AudioFormat {
+                sample_rate: audio.sample_rate,
+                channels: audio.channels,
+            }),
+        })
+    }
 }
 
 pub trait SourceResolver: Send + Sync + std::fmt::Debug {
@@ -60,16 +73,28 @@ pub trait SourceResolver: Send + Sync + std::fmt::Debug {
     fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource>;
     /// The original, for export and full-quality inspection.
     fn original(&self, media: MediaId) -> Option<ResolvedSource>;
-    /// Where to read the sound of `media`: from the original (for export) or from what
-    /// previews it. `None` when it has no sound or is offline. The default finds only the
-    /// sound of sources with a picture, in the file that shows it.
-    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
-        let source = if original {
-            self.original(media)
+    /// The sound of `media`: the original's if `original` (export), else the preview
+    /// source's, or the original's when the proxy has none.
+    ///
+    /// Resolvers that know more than the picture sources say (files without a picture, the
+    /// sound's own format) should answer it themselves.
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        let sound = |s: ResolvedSource| {
+            Some(AudioSource {
+                stream: s.audio_stream?,
+                path: s.path,
+                start: s.start,
+                format: None,
+            })
+        };
+        let preview = if original {
+            None
         } else {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
         };
-        source?.audio()
+        preview
+            .and_then(sound)
+            .or_else(|| self.original(media).and_then(sound))
     }
 }
 
@@ -80,9 +105,9 @@ pub struct ProbeResolver {
     providers: ProviderRegistry,
     profiles: ProfileRegistry,
     paths: HashMap<MediaId, PathBuf>,
+    /// Every file probed, `None` if that failed.
+    files: Mutex<HashMap<PathBuf, Option<Arc<SourceDescription>>>>,
     cache: Mutex<HashMap<(MediaId, bool), Option<ResolvedSource>>>,
-    /// The sound of files without a picture.
-    sounds: Mutex<HashMap<MediaId, Option<ResolvedAudio>>>,
 }
 
 fn color_hints(desc: &SourceDescription) -> SourceHints {
@@ -134,8 +159,8 @@ impl ProbeResolver {
             providers,
             profiles,
             paths: HashMap::new(),
+            files: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
-            sounds: Mutex::new(HashMap::new()),
         }
     }
 
@@ -143,8 +168,16 @@ impl ProbeResolver {
         self.paths.insert(media, original.into());
     }
 
-    fn probe(&self, path: &Path) -> Option<SourceDescription> {
-        self.providers.probe(path).ok()
+    /// Probes a file once. Failures are remembered too: an offline or unreadable file is
+    /// tried once, not every time something asks for it.
+    fn probe(&self, path: &Path) -> Option<Arc<SourceDescription>> {
+        let files = || self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = files().get(path) {
+            return known.clone();
+        }
+        let desc = self.providers.probe(path).ok().map(Arc::new);
+        files().insert(path.to_path_buf(), desc.clone());
+        desc
     }
 
     fn resolve(
@@ -206,8 +239,7 @@ impl ProbeResolver {
             && same_aspect
     }
 
-    /// Resolves once per media and kind. Failures are remembered too: an offline or
-    /// unreadable file is probed once, not on every frame that asks for it.
+    /// Resolves once per media and kind, failures too.
     fn lookup(&self, media: MediaId, want_proxy: bool) -> Option<ResolvedSource> {
         let key = (media, want_proxy);
         if let Some(hit) = self
@@ -250,45 +282,28 @@ impl SourceResolver for ProbeResolver {
         self.lookup(media, false)
     }
 
-    /// The previewed file's sound, else the original's (a proxy made without sound), else a
-    /// music file's.
-    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
-        let shown = self.lookup(media, !original);
-        if let Some(source) = shown {
-            return source
-                .audio()
-                .or_else(|| self.lookup(media, false)?.audio());
-        }
-        let mut sounds = self.sounds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = sounds.get(&media) {
-            return hit.clone();
-        }
-        let path = self.paths.get(&media)?;
-        let sound = self.probe(path).and_then(|desc| {
-            let (stream, _) = desc.audio().filter(|_| desc.video().is_none())?;
-            Some(ResolvedAudio {
-                path: path.clone(),
-                stream: stream.index,
-                start: stream.start.unwrap_or(Time::ZERO),
-            })
-        });
-        sounds.insert(media, sound.clone());
-        sound
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        let proxy = (!original)
+            .then(|| self.lookup(media, true))
+            .flatten()
+            .filter(|p| p.is_proxy)
+            .and_then(|p| AudioSource::of(&p.path, &*self.probe(&p.path)?, Some(p.start)));
+        proxy.or_else(|| {
+            let path = self.paths.get(&media)?;
+            AudioSource::of(path, &*self.probe(path)?, None)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use fc_core::FrameRate;
-    use fc_media::{
-        AudioFormat, AudioSession, DecodePreferences, MediaError, MediaProvider, VideoSession,
-    };
+    use fc_media::{AudioSession, DecodePreferences, MediaError, MediaProvider, VideoSession};
 
     use super::*;
-    use crate::test_support::{video_desc, video_info_mut};
+    use crate::test_support::{add_audio, video_desc, video_info_mut};
 
     #[test]
     fn proxies_need_the_same_known_frames_rate_orientation_and_shape() {
@@ -370,5 +385,129 @@ mod tests {
             );
         }
         assert_eq!(offline.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// Describes files by path.
+    #[derive(Debug, Default)]
+    struct Described(HashMap<PathBuf, SourceDescription>);
+
+    impl MediaProvider for Described {
+        fn name(&self) -> &'static str {
+            "described"
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn probe(&self, path: &Path) -> Result<SourceDescription, MediaError> {
+            let known = self.0.get(path).cloned();
+            known.ok_or_else(|| MediaError::NotFound(path.into()))
+        }
+        fn open_video(
+            &self,
+            _: &Path,
+            _: u32,
+            _: &DecodePreferences,
+        ) -> Result<Box<dyn VideoSession>, MediaError> {
+            Err(MediaError::Unsupported("only described".into()))
+        }
+        fn open_audio(
+            &self,
+            _: &Path,
+            _: u32,
+            _: AudioFormat,
+        ) -> Result<Box<dyn AudioSession>, MediaError> {
+            Err(MediaError::Unsupported("only described".into()))
+        }
+    }
+
+    #[test]
+    fn sound_is_found_without_a_picture_and_past_a_silent_proxy() {
+        let folder = std::env::temp_dir().join(format!("framecut-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Proxy")).unwrap();
+        let clip = |name: &str| {
+            // The resolver looks whether the camera's proxy exists.
+            std::fs::write(folder.join("Proxy").join(name), b"").unwrap();
+            (folder.join(name), folder.join("Proxy").join(name))
+        };
+        let (silent_proxy, other) = clip("a.mov");
+        let (sounding_proxy, proxy) = clip("b.mov");
+        let music = folder.join("music.mp3");
+        let ms = |n| Time::from_seconds(fc_core::Rational::new(n, 1000));
+        let video = || video_desc(1920, 1080, Some(240), FrameRate::FPS_24);
+        let with_sound = |start, rate, channels| {
+            let mut d = video();
+            add_audio(&mut d, start, rate, channels);
+            d
+        };
+        let mut only_sound = with_sound(ms(25), 44_100, 2);
+        only_sound.streams.remove(0);
+        let mut late = with_sound(ms(2025), 48_000, 4);
+        late.streams[0].start = Some(ms(2000));
+
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(Described(HashMap::from([
+            (silent_proxy.clone(), late),
+            (other, video()),
+            (sounding_proxy.clone(), with_sound(Time::ZERO, 48_000, 2)),
+            (proxy.clone(), with_sound(Time::ZERO, 48_000, 1)),
+            (music.clone(), only_sound),
+        ]))));
+        let mut resolver = ProbeResolver::new(providers, ProfileRegistry::with_builtins());
+        let mut project = fc_timeline::Project::new();
+        let [a, b, c] = [&silent_proxy, &sounding_proxy, &music].map(|path| {
+            let media = project.add_media(path);
+            resolver.insert(media, path);
+            media
+        });
+        let sound = |media, original| {
+            let s = resolver.audio(media, original).unwrap();
+            let f = s.format.unwrap();
+            (s.path, s.stream, s.start, f.sample_rate, f.channels)
+        };
+        // The proxy has no sound: preview hears the original's, on the original's clock
+        // (source time zero is the picture's first moment, not the sound's).
+        let original = (silent_proxy, 1, ms(2000), 48_000, 4);
+        assert_eq!(sound(a, false), original);
+        assert_eq!(sound(a, true), original);
+        // A proxy with sound plays its own in preview only.
+        assert_eq!(sound(b, false), (proxy, 1, Time::ZERO, 48_000, 1));
+        assert_eq!(sound(b, true).0, sounding_proxy);
+        // Without a picture, time zero is the first sample; there is no picture to resolve.
+        assert_eq!(sound(c, false), (music.clone(), 1, ms(25), 44_100, 2));
+        assert_eq!(sound(c, true).0, music);
+        assert!(resolver.original(c).is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn resolvers_that_know_pictures_only_still_find_the_sound() {
+        // The default: from the picture sources, the original's when the proxy has none.
+        #[derive(Debug)]
+        struct Pictures;
+        impl SourceResolver for Pictures {
+            fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+                Some(ResolvedSource {
+                    audio_stream: (media.0 == 1).then_some(3),
+                    is_proxy: true,
+                    ..crate::test_support::source(Path::new("proxy"))
+                })
+            }
+            fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+                Some(ResolvedSource {
+                    audio_stream: (media.0 != 9).then_some(2),
+                    ..crate::test_support::source(Path::new("original"))
+                })
+            }
+        }
+        let sound = |media, original| {
+            Pictures
+                .audio(MediaId(media), original)
+                .map(|s| (s.path, s.stream, s.format))
+        };
+        let found = |path: &str, stream| Some((PathBuf::from(path), stream, None));
+        assert_eq!(sound(1, false), found("proxy", 3));
+        assert_eq!(sound(1, true), found("original", 2));
+        assert_eq!(sound(2, false), found("original", 2));
+        assert_eq!(sound(9, false), None);
     }
 }

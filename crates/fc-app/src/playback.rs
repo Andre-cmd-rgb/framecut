@@ -25,7 +25,7 @@ use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
 use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
 use fc_playback::trace::SeekIntent;
 use fc_playback::{
-    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedAudio,
+    AudioSource, Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality,
     ResolvedSource, SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
@@ -206,7 +206,7 @@ impl SourceResolver for Remap {
             .flatten()
     }
 
-    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
         (media == self.local)
             .then(|| self.inner.audio(self.media, original))
             .flatten()
@@ -724,11 +724,12 @@ mod tests {
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
         }
-        fn audio(&self, media: MediaId, _: bool) -> Option<ResolvedAudio> {
-            (media == self.0).then(|| ResolvedAudio {
+        fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
+            (media == self.0).then(|| AudioSource {
                 path: "x.wav".into(),
                 stream: 0,
                 start: Time::ZERO,
+                format: None,
             })
         }
     }

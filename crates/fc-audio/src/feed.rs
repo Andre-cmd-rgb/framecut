@@ -647,6 +647,16 @@ impl Feeder {
         self.publish();
     }
 
+    /// Renames every instant by `by`: the clock and the queued audio keep running as they
+    /// are, only the timeline times they stand for change. Positions count from the base, so
+    /// the callback doesn't notice.
+    pub(crate) fn shift(&mut self, by: Time) {
+        if let Ok(base) = self.base.checked_add(by) {
+            self.base = base;
+            self.shared.clock.shift(by);
+        }
+    }
+
     /// Replaces the audio queued ahead of the device with `samples` (interleaved, first frame
     /// at timeline time `start`), without touching the clock or waiting for the callback:
     /// frames the device already has play out, and its next period continues with the new

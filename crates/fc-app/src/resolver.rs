@@ -15,7 +15,7 @@ use fc_catalog::{Catalog, CatalogEntry, SourceFile, SourceRole};
 use fc_color::{BitDepth, InputProfile, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{ColorRange, MatrixCoefficients};
-use fc_playback::{ResolvedAudio, ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
 
@@ -24,8 +24,10 @@ struct Sources {
     original: Option<ResolvedSource>,
     /// The verified, enabled camera proxy.
     proxy: Option<ResolvedSource>,
-    /// The original's sound, also when it has no picture.
-    sound: Option<ResolvedAudio>,
+    /// The original's sound; also of files without a picture.
+    sound: Option<AudioSource>,
+    /// The proxy's sound, if it has any.
+    proxy_sound: Option<AudioSource>,
 }
 
 /// A snapshot of where every catalogued source is and how to color it.
@@ -75,15 +77,12 @@ impl SourceResolver for CatalogResolver {
         self.sources.get(&media)?.original.clone()
     }
 
-    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
         let s = self.sources.get(&media)?;
-        let own = s.sound.clone();
-        if original {
-            return own;
-        }
+        let proxy = s.proxy_sound.as_ref().filter(|_| !original);
         // The mixer doesn't know the power profile. The proxy's sound is the original's on the
         // same clock, so which of the two files plays is not heard.
-        s.proxy.as_ref().and_then(ResolvedSource::audio).or(own)
+        proxy.or(s.sound.as_ref()).cloned()
     }
 }
 
@@ -98,36 +97,25 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
         .and_then(|(s, _)| s.start)
         .unwrap_or(Time::ZERO);
     let original = resolve(&entry.original, profile, original_start, false);
+    let sound = AudioSource::of(entry.original.path(), &entry.original.description, None);
     let preview = entry.preview_source();
-    let proxy = match preview.role {
-        // Source time zero is the original's first presentation time; the mapping says where
-        // that is on the proxy's clock.
-        SourceRole::Proxy => resolve(
-            preview.file,
-            profile,
-            preview.mapping.to_proxy(original_start),
-            true,
-        ),
-        SourceRole::Original => None,
+    let (proxy, proxy_sound) = match preview.role {
+        SourceRole::Proxy => {
+            // Source time zero is the original's first presentation time; the mapping says
+            // where that is on the proxy's clock.
+            let start = preview.mapping.to_proxy(original_start);
+            (
+                resolve(preview.file, profile, start, true),
+                AudioSource::of(preview.file.path(), &preview.file.description, Some(start)),
+            )
+        }
+        SourceRole::Original => (None, None),
     };
-    // Sound on its own starts where its stream does; under a picture it shares the picture's
-    // clock.
-    let sound = entry
-        .original
-        .description
-        .audio()
-        .map(|(stream, _)| ResolvedAudio {
-            path: entry.path().to_path_buf(),
-            stream: stream.index,
-            start: match entry.original.video() {
-                Some(_) => original_start,
-                None => stream.start.unwrap_or(Time::ZERO),
-            },
-        });
     Sources {
         original,
         proxy,
         sound,
+        proxy_sound,
     }
 }
 
@@ -219,6 +207,10 @@ mod tests {
         let (ostream, _) = entry.original.video().unwrap();
         assert_eq!(preview.start, ostream.start.unwrap_or(Time::ZERO));
         assert!(preview.audio_stream.is_some());
+        let sound = r.audio(id, false).unwrap();
+        assert_eq!((&sound.path, sound.start), (&preview.path, preview.start));
+        assert_eq!(Some(sound.stream), preview.audio_stream);
+        assert_eq!(r.audio(id, true).unwrap().path, entry.path());
         assert_eq!(preview.rotation, 0);
         assert_eq!(preview.pixel_aspect, (1, 1));
         // Apple Log through the selected profile, with the proxy's own 10-bit tags.
@@ -333,7 +325,10 @@ mod tests {
             let sound = r.audio(id, original).expect("its sound");
             assert_eq!(sound.path, catalog.get(id).unwrap().path());
             assert_eq!(sound.start, Time::ZERO);
+            let format = sound.format.expect("its own format");
+            assert_eq!((format.sample_rate, format.channels), (48_000, 2));
         }
+        assert!(r.audio(MediaId(9999), false).is_none());
     }
 
     #[test]
