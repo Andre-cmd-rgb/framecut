@@ -23,6 +23,7 @@ struct Package {
     version: String,
     license: String,
     source: String,
+    authors: Vec<String>,
     dir: String,
     license_file: Option<String>,
 }
@@ -86,6 +87,12 @@ pub fn rust_crates(metadata: &str, roots: &[&str]) -> Result<String, Error> {
                 version: str_of(p, "version").unwrap_or_default(),
                 license: str_of(p, "license").unwrap_or_else(|| "(see license file)".into()),
                 source: str_of(p, "repository").unwrap_or_else(|| "https://crates.io".into()),
+                authors: p["authors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(str::to_string))
+                    .collect(),
                 dir: Path::new(&manifest)
                     .parent()
                     .map(|d| d.display().to_string())
@@ -128,6 +135,16 @@ pub fn rust_crates(metadata: &str, roots: &[&str]) -> Result<String, Error> {
             out.push_str(
                 "(The package ships no license file; the license named above applies.)\r\n",
             );
+            let authors = if p.authors.is_empty() {
+                format!("the {} authors", p.name)
+            } else {
+                p.authors.join(", ")
+            };
+            let _ = write!(out, "Copyright (c) {authors}\r\n");
+            // MIT asks for its text with every copy. Apache-2.0's is in this file many times.
+            if p.license.split([' ', '/', '(', ')']).any(|id| id == "MIT") {
+                let _ = write!(out, "\r\n{}", MIT_TEXT.replace('\n', "\r\n"));
+            }
         }
         for (name, text) in texts {
             let _ = write!(out, "\r\n[{name}]\r\n\r\n");
@@ -140,7 +157,26 @@ pub fn rust_crates(metadata: &str, roots: &[&str]) -> Result<String, Error> {
     Ok(out)
 }
 
-/// The package's license and notice files, by name.
+/// The MIT license after its copyright line, for packages that name it but ship no file.
+const MIT_TEXT: &str = "\
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+and associated documentation files (the \"Software\"), to deal in the Software without
+restriction, including without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+";
+
+/// The package's license and notice files, by name. One that can't be copied is still named,
+/// with the reason in place of its text.
 fn license_texts(p: &Package) -> Vec<(String, String)> {
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(items) = fs::read_dir(&p.dir) {
@@ -170,11 +206,19 @@ fn license_texts(p: &Package) -> Vec<(String, String)> {
     files.sort();
     files
         .into_iter()
-        .filter(|f| fs::metadata(f).is_ok_and(|m| m.len() <= MAX_TEXT))
-        .filter_map(|f| {
-            let text = fs::read(&f).ok()?;
-            let name = f.file_name()?.to_string_lossy().into_owned();
-            Some((name, String::from_utf8_lossy(&text).into_owned()))
+        .map(|f| {
+            let name = f.file_name().unwrap_or(f.as_os_str()).to_string_lossy();
+            let text = match fs::metadata(&f) {
+                Ok(m) if m.len() > MAX_TEXT => {
+                    format!("({} bytes, not copied; see the source above)", m.len())
+                }
+                Ok(_) => match fs::read(&f) {
+                    Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+                    Err(e) => format!("(can't be read: {e}; see the source above)"),
+                },
+                Err(e) => format!("(can't be read: {e}; see the source above)"),
+            };
+            (name.into_owned(), text)
         })
         .collect()
 }
@@ -201,6 +245,7 @@ mod tests {
             "Copyright lib authors\nMIT text",
         )
         .unwrap();
+        fs::write(dir.join("lib").join("NOTICE-BIG"), vec![b'x'; 300_000]).unwrap();
         let meta = format!(
             r#"{{
             "packages": [
@@ -208,7 +253,7 @@ mod tests {
               {{"id": "lib", "name": "lib", "version": "1.0.0", "license": "MIT", "manifest_path": "{lib}"}},
               {{"id": "build", "name": "build", "version": "1.0.0", "license": "MIT", "manifest_path": "{build}"}},
               {{"id": "test", "name": "test", "version": "1.0.0", "license": "MIT", "manifest_path": "{test}"}},
-              {{"id": "inner", "name": "inner", "version": "2.0.0", "license": "Apache-2.0", "manifest_path": "{inner}"}}
+              {{"id": "inner", "name": "inner", "version": "2.0.0", "license": "MIT/Apache-2.0", "authors": ["A. Writer <a@example.org>", "B"], "manifest_path": "{inner}"}}
             ],
             "workspace_members": ["app"],
             "resolve": {{"nodes": [
@@ -228,9 +273,16 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("lib 1.0.0\r\nLicense: MIT"));
-        assert!(text.contains("inner 2.0.0\r\nLicense: Apache-2.0"));
+        assert!(text.contains("inner 2.0.0\r\nLicense: MIT/Apache-2.0"));
         assert!(text.contains("[LICENSE-MIT]\r\n\r\nCopyright lib authors\r\nMIT text\r\n"));
+        // No license file: who wrote it and the text MIT asks for.
         assert!(text.contains("ships no license file"));
+        assert!(text.contains(
+            "Copyright (c) A. Writer <a@example.org>, B\r\n\r\nPermission is hereby granted"
+        ));
+        assert_eq!(text.matches("Permission is hereby granted").count(), 1);
+        // Too large to copy: named, with the reason.
+        assert!(text.contains("[NOTICE-BIG]\r\n\r\n(300000 bytes, not copied"));
         assert!(!text.contains("build 1.0.0") && !text.contains("test 1.0.0"));
         assert!(rust_crates(&meta, &["missing"]).is_err());
         fs::remove_dir_all(dir).unwrap();
