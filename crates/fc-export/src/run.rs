@@ -1190,6 +1190,12 @@ impl ExportHandle {
         self.cancel.cancel();
     }
 
+    /// Cancels like [`ExportHandle::cancel`] from anywhere, for callers that hand this to a
+    /// thread waiting for its events.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
     /// Waits for the job to end.
     pub fn wait(self) -> Result<ExportReport, ExportError> {
         self.thread
