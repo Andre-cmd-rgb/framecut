@@ -293,6 +293,24 @@ impl ClockCore {
         generation
     }
 
+    /// Moves the clock's base by `by`: every instant reads that much later (or earlier), and
+    /// nothing else about the line changes. The generation stays, so the audio callback goes
+    /// on updating the line. For control threads only.
+    pub(crate) fn shift(&self, by: Time) {
+        let mut spins = 0;
+        while !self.try_lock_writer() {
+            backoff(&mut spins);
+        }
+        self.publish_locked(|line, _| {
+            let base = line.base().checked_add(by).unwrap_or(line.base()).seconds();
+            Line {
+                base_num: base.num(),
+                base_den: base.den(),
+                ..*line
+            }
+        });
+    }
+
     /// Replaces the line with `f(current, now_ns)` if `generation` is still current. Gives
     /// up instead of waiting for the writer lock. For the audio callback: a write that
     /// raced a control write is stale, and the next period publishes again.

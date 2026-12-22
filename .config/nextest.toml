@@ -13,3 +13,9 @@ failure-output = "final"
 success-output = "never"
 status-level = "fail"
 final-status-level = "slow"
+
+# GPU tests say which adapter they ran on and what they skipped (footage, formats WARP
+# lacks): shown when they pass too, so a run that tested little doesn't look like a full one.
+[[profile.ci.overrides]]
+filter = 'package(fc-gpu-d3d11)'
+success-output = "immediate"
