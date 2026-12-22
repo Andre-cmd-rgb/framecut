@@ -3,6 +3,7 @@
 pub mod alert_bar;
 pub(crate) mod clip_decor;
 pub mod deliver;
+pub(crate) mod fades;
 pub mod inspector;
 mod level_rows;
 pub mod media_browser;
@@ -498,6 +499,7 @@ impl Workspace {
             || self.scrubbing_source
             || self.grade.drag.is_some()
             || self.levels.drag.is_some()
+            || self.levels.handles.drag.is_some()
             || self.values.scrub.is_some();
         if !dragging {
             return;
@@ -536,6 +538,8 @@ impl Workspace {
             self.grade_drag_move(e.position.x, cx);
         } else if self.levels.drag.is_some() {
             self.level_slider_move(e.position.x, cx);
+        } else {
+            self.drag_fade(e.position.x, e.modifiers.alt, cx);
         }
     }
 
@@ -551,6 +555,7 @@ impl Workspace {
         if self.tl.drag.is_some() {
             self.timeline_drag_end(cx);
         }
+        self.end_fade(true, cx);
         if std::mem::take(&mut self.scrubbing_source) {
             // The exact final frame, at once.
             self.flush_seek();

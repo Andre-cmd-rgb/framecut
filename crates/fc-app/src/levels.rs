@@ -15,6 +15,7 @@ use gpui::{Bounds, Context, Pixels, Window};
 
 use crate::timecode::{copy_time, nominal_fps};
 use crate::titles::{self, editable_title, title_generator};
+use crate::ui::fades::FadeHandles;
 use crate::ui::value_field::{ValueSpec, parse_number};
 use crate::workspace::{ViewerMode, Workspace, one_step};
 
@@ -582,6 +583,16 @@ pub struct LevelEditor {
     pub drag: Option<LevelDrag>,
     /// Slider tracks from the last layout, in window coordinates.
     pub sliders: Rc<RefCell<HashMap<LevelField, Bounds<Pixels>>>>,
+    /// The fade handles on the timeline's clips.
+    pub handles: FadeHandles,
+}
+
+impl LevelEditor {
+    /// Forgets what is being dragged, without a trace.
+    pub fn drop_drags(&mut self) {
+        self.drag = None;
+        self.handles.drag = None;
+    }
 }
 
 impl Workspace {
@@ -592,7 +603,9 @@ impl Workspace {
 
     /// `field` of the selection as it is shown: the live value while it is dragged.
     pub fn level(&self, field: LevelField) -> Option<Level> {
-        let mut level = level(self.sequence(), &self.level_targets(field.kind()), field)?;
+        // A fade dragged by its handle shows here too.
+        let seq = self.live_sequence().unwrap_or_else(|| self.sequence());
+        let mut level = level(seq, &self.level_targets(field.kind()), field)?;
         if let Some(d) = self
             .levels
             .drag
@@ -614,8 +627,11 @@ impl Workspace {
         }
     }
 
-    /// Esc: drops the level being dragged. Returns whether there was one.
+    /// Esc: drops the level or the fade being dragged. Returns whether there was one.
     pub fn cancel_level(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.end_fade(false, cx) {
+            return true;
+        }
         if self.levels.drag.is_none() {
             return false;
         }

@@ -390,16 +390,16 @@ Shown on a clip that is hovered or selected, at least 48 px wide, on an unlocked
 ```
  hover or selected, clip ≥ 48 px wide
 ┌──■───────────────────────────────■──┐   ■ 7×7 handle in the top 16 px (the label strip)
-│ ╱ A001_06150832_C075              ╲ │   ╱ ramp line from the bottom corner to the handle
-│╱                                   ╲│     the wedge outside the ramp is darkened
-│  ▁▂▃▅▆▇▆▅▃▂▁▂▃▅▇▆▅▃▂▁▁▂▃▅▆▇▅▃▂▁    │
+│    A001_06150832_C075               │
+│ ╱                                 ╲ │   ╱ ramp line from the bottom corner to below the handle
+│╱ ▁▂▃▅▆▇▆▅▃▂▁▂▃▅▇▆▅▃▂▁▁▂▃▅▆▇▅▃▂▁    ╲│     the wedge outside the ramp is shaded
 └─────────────────────────────────────┘
  ◄► fade in                    fade out ◄►
 ```
 
 - Handle: 7 × 7 px, radius 2, `clip_text`; its center sits at `x_of(clip start + fade_in)`, kept at least 4 px inside the clip, vertically centered in the label strip. Hit box 11 × 16 px.
 - **Hit priority at an edge:** in the top 16 px the fade handle wins; below it the trim zone (section 4). So on clips with handles, edges trim from the body, not from the label strip. Clips narrower than 48 px have no handles and trim at full height.
-- Ramp: a 1 px `overlay_line` from the clip's bottom corner to the handle; the wedge between the ramp and the clip's top corner filled `theme.sunken` at 0.5. Painted in a `canvas` with a path. Drawn whenever the fade is longer than zero, hovered or not. Audio clips draw the equal-power curve as three line segments (at 0, 50 % → 0.707, 100 %).
+- Ramp: a 1 px `overlay_line` from the clip's bottom corner to the bottom of the label strip under the handle, so the name stays clear; the wedge between the ramp and the strip filled `theme.sunken` at 0.5. Painted as paths with the clips. Drawn whenever the fade is longer than zero, hovered or not. Audio clips draw the mixer's equal-power curve (a quarter sine).
 - Drag horizontally: snapped to frames, and to the playhead when snapping is on (Alt turns snapping off). Clamped so `fade_in + fade_out ≤ duration`. A readout chip (`0:12`, as in 1.3) follows the handle. Release applies one `SetOpacity` (video file or color clip, keeping `value`), `SetGain` (audio, keeping `db`) or `SetGenerator` (title).
 - Double-click a handle: removes that fade.
 - Tooltip: `Fade in 0:12 · drag to change, double-click to remove`.

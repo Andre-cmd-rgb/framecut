@@ -128,9 +128,14 @@ impl Workspace {
         self.live.sent = Some(now);
     }
 
+    /// The timeline with the live change, while one is shown.
+    pub(crate) fn live_sequence(&self) -> Option<&Sequence> {
+        self.live.result.as_ref()
+    }
+
     /// The clip and its track as the live change leaves them, while one is shown.
     pub(crate) fn live_clip(&self, id: ClipId) -> Option<(&Clip, &Track)> {
-        let seq = self.live.result.as_ref()?;
+        let seq = self.live_sequence()?;
         Some((seq.clip(id)?, seq.track_of(id)?))
     }
 }

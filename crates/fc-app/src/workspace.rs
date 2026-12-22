@@ -1015,7 +1015,7 @@ impl Workspace {
         }
         self.prune_head_frames();
         // A change still being dragged was worked out for the project before this one.
-        self.levels.drag = None;
+        self.levels.drop_drags();
         self.live = LiveEdit::default();
         self.reload_timeline_program();
         self.project_changed(cx);
@@ -1965,7 +1965,7 @@ impl Workspace {
         self.source_seek = None;
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
-        self.levels.drag = None;
+        self.levels.drop_drags();
         self.live = LiveEdit::default();
         self.drop_title_fields(window);
         self.autosave_task = None;

@@ -39,6 +39,7 @@ use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
 use crate::ui::clip_decor::{ClipDecor, ClipExtras};
+use crate::ui::fades::FadePaint;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
 use crate::ui::wave_tiles::{WavePaint, failure_tip};
@@ -519,7 +520,7 @@ impl Workspace {
         f64::from(f32::from(self.tl.lanes.get().size.width))
     }
 
-    fn snap_threshold(&self) -> Time {
+    pub(crate) fn snap_threshold(&self) -> Time {
         let rate = self.rate();
         let frames = (SNAP_PX / self.tl.scale.px_per_frame).ceil().max(1.0) as i64;
         rate.time_of_frame(frames)
@@ -1215,7 +1216,22 @@ impl Workspace {
         // A level being dragged shows on its clips too.
         let live = self.live_clip(clip.id).map(|(c, t)| ClipExtras::of(c, t));
         let extras = live.as_ref().unwrap_or(&clip.extras);
-        let decor = ClipDecor::new(extras, b.width, theme);
+        let span = (placement.start, placement.duration);
+        let fades = |extras: &ClipExtras| {
+            let fades = extras.fades.as_ref()?;
+            Some(FadePaint::new(
+                clip.id,
+                fades,
+                kind,
+                span,
+                &self.tl.scale,
+                theme,
+            ))
+        };
+        // The name keeps its place while a fade is dragged.
+        let handle = fades(&clip.extras).and_then(|f| f.first_handle());
+        let decor = ClipDecor::new(extras, b.width, theme).clear_of(handle.map(|x| x - b.left));
+        let fades = fades(extras);
         let (left, right) = (b.left + 1.0, b.left + b.width - 1.0);
         let wave = extras.sound.and_then(|sound| {
             let height = b.height - 2.0 - LABEL_H;
@@ -1259,6 +1275,7 @@ impl Workspace {
             decor,
             thumb,
             wave,
+            fades,
             opacity,
             interactive,
             edges: (!b.cut_left, !b.cut_right),
@@ -1280,6 +1297,7 @@ impl Workspace {
             .add(self.page as u8)
             .add(self.live.key())
             .add(self.waves.key())
+            .add(self.levels.handles.key())
             // Frames at clips' heads are asked for only while nothing plays.
             .add(self.timeline_rate.is_zero() && self.source_rate.is_zero());
         match &self.tl.drag {
@@ -1372,15 +1390,13 @@ impl Workspace {
                 let Some(mut c) = self.lane_clip_in(&tracks, id) else {
                     continue;
                 };
-                if let Some(sound) = c.extras.sound.as_mut().filter(|_| !moving) {
-                    sound.trim(
-                        if head_trim {
-                            p.start - c.start
-                        } else {
-                            Time::ZERO
-                        },
-                        p.duration,
-                    );
+                if !moving {
+                    let by = if head_trim {
+                        p.start - c.start
+                    } else {
+                        Time::ZERO
+                    };
+                    c.extras.trim(by, p.duration);
                 }
                 // A moved clip keeps its frame (looked up by its in point, which a move does
                 // not change); requests wait for the drop.
@@ -1448,7 +1464,7 @@ impl Workspace {
                 Some(TimelineDrag::Move { .. } | TimelineDrag::Trim { .. })
             ),
         });
-        let lanes = self.lanes_element(painted, top, cx);
+        let lanes = self.lanes_element(painted, top, window, cx);
         let content = div()
             .absolute()
             .left_0()
@@ -1482,6 +1498,7 @@ impl Workspace {
         &self,
         painted: Rc<LanesPaint>,
         height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let ws = cx.entity().downgrade();
@@ -1496,6 +1513,9 @@ impl Workspace {
             Some(failure_tip(c.id, c.bounds, why))
         });
         let silent: Vec<_> = silent.collect();
+        let fades = painted.clips.iter().filter(|c| c.interactive);
+        let fades = fades.filter_map(|c| Some((c.bounds, c.fades.clone()?)));
+        let handles = self.fade_handles(fades.collect(), window, cx);
         div()
             .flex_1()
             .min_w_0()
@@ -1514,6 +1534,7 @@ impl Workspace {
                 .size_full(),
             )
             .children(silent)
+            .child(handles)
     }
 
     /// The ruler panel's key: its zoom, scroll and the timeline's marks.
@@ -1798,6 +1819,7 @@ struct ClipPaint {
     thumb: Option<(Bounds<Pixels>, Head)>,
     /// An audio clip's sound.
     wave: Option<WavePaint>,
+    fades: Option<FadePaint>,
     /// Below 1 for a muted track or a moved clip's ghost.
     opacity: f32,
     /// Takes presses: not on a locked track, not a ghost or a drag's preview.
@@ -2017,6 +2039,9 @@ fn paint_lanes(
             }
             if let Some(wave) = &clip.wave {
                 wave.paint(inner, o.x, window);
+            }
+            if let Some(fades) = &clip.fades {
+                fades.paint(inner, o.x, window);
             }
         });
         if clip.opacity < 1.0 {
