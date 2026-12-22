@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
+use fc_playback::trace::SeekIntent;
 use fc_timeline::Sequence;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -78,6 +79,12 @@ pub trait Transport {
     fn pause(&self);
     /// Shows the frame at `time` (clamped to the program).
     fn seek(&self, time: Time);
+    /// [`Transport::seek`] for a drag of the playhead: `intent` says whether the pointer still
+    /// moves, so that pictures keep coming while it does, or came to rest. Pause once when the
+    /// drag starts, and settle once when it ends.
+    fn scrub(&self, time: Time, _intent: SeekIntent) {
+        self.seek(time);
+    }
     /// The time of the frame a seek to `time` shows: on the program's frame grid and inside
     /// the program. The position reported once that frame is on screen carries this time, so
     /// a caller that waits for its seek waits for this, not for `time`.
