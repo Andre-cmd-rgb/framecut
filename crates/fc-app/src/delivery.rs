@@ -294,6 +294,11 @@ impl Deliver {
         }
     }
 
+    /// A press of an export button is being checked: a second one would add it twice.
+    pub fn is_checking_press(&self) -> bool {
+        self.press.is_some()
+    }
+
     /// The preset the page has chosen.
     pub fn preset(&self) -> Preset {
         Preset::ALL[self.preset.min(Preset::ALL.len() - 1)]
@@ -683,36 +688,40 @@ impl Workspace {
         let rate = self.rate();
         let request = self.export_request();
         let preset = request.preset;
-        let known = self.deliver.presets.status(preset, rate).cloned();
-        let probe = known.is_none().then(|| self.probe_presets(rate, cx));
+        let unavailable = self.deliver.presets.status(preset, rate);
+        if let Some(status) = unavailable.filter(|s| !s.is_available()) {
+            let why = status.reason();
+            self.show_export_notice(Notice::error(why), cx);
+            return;
+        }
         let cache = Arc::clone(&self.deliver.cache);
         let on_battery = when.on_battery(self.exports_on_battery());
+        let (providers, profile) = (self.deliver.providers.clone(), self.power);
         let checking = cx.background_executor().spawn(async move {
-            let checked = {
+            let mut checked = {
                 let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 export_checks::check(&request, &mut cache, true)
             };
+            if let (true, Some(output)) = (checked.problems.is_empty(), &checked.output) {
+                checked.problems =
+                    export_run::refusals(&request, output.clone(), providers, profile);
+            }
             (request, checked)
         });
         self.deliver.press = Some(cx.spawn(async move |this, cx| {
             let (request, checked) = checking.await;
-            let status = match probe {
-                Some(probe) => probe.await.into_iter().find(|s| s.preset == preset),
-                None => known,
-            };
             let _ = this.update(cx, |this, cx| {
                 this.deliver.press = None;
-                let unavailable = status.filter(|s| !s.is_available()).map(|s| s.reason());
-                let problem = checked.problems.first().map(Problem::text).or(unavailable);
-                match (problem, checked.output.clone()) {
+                match (checked.problems.first(), checked.output.clone()) {
                     (None, Some(output)) => this.add_export(request, output, on_battery, cx),
                     (problem, _) => {
-                        let text = problem.unwrap_or_else(|| Problem::Folder.text());
+                        let text = problem.unwrap_or(&Problem::Folder).text();
                         this.export_refused(checked, &text, cx);
                     }
                 }
             });
         }));
+        cx.notify();
     }
 
     /// The press found a problem: the page shows it. On another page, a notice does.

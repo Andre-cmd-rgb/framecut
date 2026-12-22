@@ -4,7 +4,8 @@
 //! the folder and its free space, the originals, LUTs and colors the range needs) and returns
 //! all problems at once, in the words the page shows. The same function answers for the page
 //! as the user types, again when they press Export, and once more when a queued export's
-//! turn comes. It opens files and folders, so it runs on a background thread, always.
+//! turn comes. A press also has `fc-export` go through the whole range
+//! ([`refusals`](crate::export_run::refusals)), which costs more: it opens every original. It opens files and folders, so it runs on a background thread, always.
 //!
 //! An export never lands on another file by itself: a taken name moves to `name (2)`
 //! ([`free_name`]) unless the user ticked "Replace it instead", and a file of the project is
@@ -20,9 +21,8 @@ use std::{fs, io};
 
 use fc_catalog::ExportGate;
 use fc_color::CubeLut;
-use fc_core::{FrameRate, MediaId, Time};
-use fc_export::Preset;
-use fc_media::{ProResProfile, RateControl, VideoCodec};
+use fc_core::{MediaId, Time};
+use fc_export::{Preset, estimated_bytes};
 use fc_platform::FileId;
 use fc_playback::SourceResolver;
 use fc_timeline::{ClipSource, Sequence};
@@ -126,6 +126,8 @@ pub enum Problem {
         name: String,
         why: String,
     },
+    /// What `fc-export` found when it went through the whole range, in its words.
+    Refused(String),
 }
 
 /// `A001…C075` for `A001_06150832_C075.mov`: both ends of a long name, where camera files
@@ -208,6 +210,8 @@ impl Problem {
                     short(name)
                 )
             }
+            Problem::Refused(why) if why.ends_with(['.', '!', '?']) => why.clone(),
+            Problem::Refused(why) => format!("{why}."),
         }
     }
 
@@ -379,29 +383,6 @@ fn is_protected(path: &Path, protected: &[PathBuf]) -> bool {
 
 // ----- Folder and space ------------------------------------------------------------------
 
-/// About how many bytes a file of `frames` gets: the encoder's average rate, or what ProRes
-/// spends on a picture.
-pub fn estimated_size(preset: Preset, rate: FrameRate, frames: i64) -> u64 {
-    let spec = preset.writer_spec(rate);
-    let v = &spec.video;
-    let frames = frames.max(0) as f64;
-    let secs = rate.time_of_frame(1).as_secs_f64() * frames;
-    let audio = spec.audio.as_ref().map_or(0, |a| a.bitrate) as f64 * secs;
-    let video = match v.rate {
-        RateControl::Vbr { average_bps, .. } => average_bps as f64 * secs,
-        RateControl::CodecDefined => {
-            // Apple's target rates at 3840 x 2160: 707 Mbit/s for HQ at 24 fps, two thirds of
-            // that for the others.
-            let per_pixel = match v.codec {
-                VideoCodec::ProRes(ProResProfile::Hq) => 3.55,
-                _ => 2.37,
-            };
-            per_pixel * f64::from(v.width) * f64::from(v.height) * frames
-        }
-    };
-    ((video + audio) / 8.0) as u64
-}
-
 /// Whether files can be created in `folder`: asks the file system by creating one (nothing
 /// else tells on every system, network shares included) and removes it again.
 fn can_write(folder: &Path) -> bool {
@@ -522,7 +503,8 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
     let mut problems = Vec::new();
     let rate = snapshot.sequence.frame_rate();
     let frames = snapshot.sequence.frame_range(snapshot.range.clone());
-    let size = estimated_size(request.preset, rate, frames.end - frames.start);
+    let length = rate.time_of_frame((frames.end - frames.start).max(0));
+    let size = estimated_bytes(&request.preset.writer_spec(rate), length);
 
     let (mut output, mut taken) = (None, None);
     let name = typed_name(&request.name, request.preset.extension());
@@ -660,6 +642,7 @@ mod tests {
     use super::*;
     use crate::testing::{TempDir, profiles};
     use fc_color::{BitDepth, Range as SignalRange, YuvMatrix};
+    use fc_core::FrameRate;
     use fc_playback::ResolvedSource;
     use fc_playback::grade::GradeParams;
     use fc_power::PreviewCeiling;
@@ -982,19 +965,6 @@ mod tests {
             text,
             "Not enough space there: the export needs about 1.2 GB, and 345 MB is free."
         );
-    }
-
-    #[test]
-    fn sizes_are_about_what_the_presets_write() {
-        let mb = |preset, rate: FrameRate| {
-            let frames = rate.as_rational().round() * 10;
-            estimated_size(preset, rate, frames) / 1_000_000
-        };
-        // Ten seconds at 60, 12 and about 707 Mbit/s, with a little sound.
-        assert_eq!(mb(Preset::Master4kHevc10, FrameRate::FPS_24), 75);
-        assert_eq!(mb(Preset::Share1080pH264, FrameRate::FPS_24), 15);
-        assert_eq!(mb(Preset::MasterProRes422Hq, FrameRate::FPS_24), 883);
-        assert_eq!(estimated_size(PRESET, FrameRate::FPS_24, 0), 0);
     }
 
     #[test]

@@ -205,7 +205,12 @@ impl Workspace {
             self.deliver.replace,
             unavailable,
         );
-        let why = lines.iter().find(|l| l.blocks).cloned();
+        let pressed = self.deliver.is_checking_press();
+        let why = if pressed {
+            Some(Line::wait("Checking the timeline\u{2026}"))
+        } else {
+            lines.iter().find(|l| l.blocks).cloned()
+        };
         let (_, marked) = self.export_range();
 
         div()
