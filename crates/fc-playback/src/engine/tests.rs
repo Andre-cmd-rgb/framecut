@@ -296,12 +296,15 @@ struct Screen {
     quality: Mutex<Vec<(PreviewQuality, bool)>>,
     /// The sink renders at reduced quality.
     scales: bool,
+    /// How long each draw takes, like a stalled GPU.
+    draw_time: Mutex<Duration>,
 }
 
 struct Sink(Arc<Screen>);
 
 impl VideoSink for Sink {
     fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+        std::thread::sleep(*self.0.draw_time.lock().unwrap());
         *self.0.output.lock().unwrap() = Some(look.output);
         self.0
             .shown
@@ -508,6 +511,15 @@ fn paused_seeks_show_exactly_the_requested_frame() {
     );
     // Stills are not playback: the trace stays empty.
     assert_eq!(r.engine.trace_summary().frames, 0);
+}
+
+/// Waits for the first still to be on screen and recorded.
+fn shown_first(r: &Rig) {
+    r.screen.wait(|s| s.len() == 1);
+    wait_until("the first still recorded", || {
+        let st = r.engine.shared.lock();
+        !st.still_pending && !st.drawing
+    });
 }
 
 /// Waits for request `id` to reach the screen and returns it.
@@ -730,7 +742,8 @@ fn asking_again_for_the_frame_wanted_decodes_nothing_more() {
     r.engine.set_timeline(seq, resolver);
     r.screen.wait(|s| s.len() == 1);
     r.engine.scrub(RATE.time_of_frame(50), SeekIntent::Dragging);
-    r.screen.wait(|s| s.len() == 2);
+    // Not only drawn: recorded as on screen, which follows the draw.
+    shown_request(&r.engine, last_id(&r.engine));
     let decoded = r.counts.decoded.load(Ordering::SeqCst);
     for _ in 0..5 {
         r.engine.scrub(RATE.time_of_frame(50), SeekIntent::Dragging);
@@ -798,6 +811,131 @@ fn a_settle_during_the_draw_completes_with_it() {
     let drawn = engine.interaction(moved).unwrap().shown_ms.unwrap();
     assert_eq!((i.exact, i.shown_ms), (Some(true), Some(drawn)));
     assert!(i.latency_ms().unwrap() > 50.0, "{i:?}");
+}
+
+/// A settle on the frame a drag already asked for leaves no still of an earlier move to be
+/// shown after it: not one waiting for the screen, nor one decoded at that very moment.
+#[test]
+fn settling_drops_earlier_moves_waiting_or_just_decoded() {
+    let r = rig();
+    let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+    r.engine.set_timeline(seq, resolver);
+    shown_first(&r);
+    // While frame 100 is drawn, frame 200 is decoded and waits; the drag moves on to 3000,
+    // which takes longer to decode than the draw.
+    r.counts.stall_ms.store(300, Ordering::SeqCst);
+    r.counts.stall_at.store(3000, Ordering::SeqCst);
+    *r.screen.draw_time.lock().unwrap() = Duration::from_millis(150);
+    r.engine
+        .scrub(RATE.time_of_frame(100), SeekIntent::Dragging);
+    let first = last_id(&r.engine);
+    let decoded = |id| {
+        wait_until("decoding", || {
+            r.engine
+                .interaction(id)
+                .is_some_and(|i| i.decoded_ms.is_some())
+        })
+    };
+    decoded(first);
+    std::thread::sleep(Duration::from_millis(20));
+    r.engine
+        .scrub(RATE.time_of_frame(200), SeekIntent::Dragging);
+    decoded(first + 1);
+    r.engine
+        .scrub(RATE.time_of_frame(3000), SeekIntent::Dragging);
+    r.engine.scrub(RATE.time_of_frame(3000), SeekIntent::Settle);
+    shown_request(&r.engine, last_id(&r.engine));
+    assert_eq!(
+        r.screen.shown(),
+        vec![Some((1, 0)), Some((1, 100)), Some((1, 3000))]
+    );
+
+    // The release arrives between the end of the decode and its publication.
+    *r.screen.draw_time.lock().unwrap() = Duration::ZERO;
+    let (reached, at_publish) = std::sync::mpsc::channel();
+    let (go_on, released) = std::sync::mpsc::channel::<()>();
+    *r.engine.shared.publish_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = reached.send(());
+        // Later frames pass: the other end is gone.
+        let _ = released.recv();
+    }));
+    r.engine
+        .scrub(RATE.time_of_frame(3010), SeekIntent::Dragging);
+    at_publish.recv_timeout(Duration::from_secs(5)).unwrap();
+    r.engine
+        .scrub(RATE.time_of_frame(3020), SeekIntent::Dragging);
+    r.engine.scrub(RATE.time_of_frame(3020), SeekIntent::Settle);
+    drop(go_on);
+    shown_request(&r.engine, last_id(&r.engine));
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(r.screen.shown()[3..], [Some((1, 3020))]);
+}
+
+/// A seek or pause during a slow draw: the frame drawn meanwhile doesn't report its position
+/// after theirs.
+#[test]
+fn a_frame_drawn_across_a_seek_or_pause_reports_no_position() {
+    let r = rig();
+    let (seq, resolver) = timeline(&[("a.mov", 6000)]);
+    r.engine.set_timeline(seq, resolver);
+    shown_first(&r);
+    r.engine.play();
+    r.screen.wait(|s| s.len() >= 5);
+    *r.screen.draw_time.lock().unwrap() = Duration::from_millis(100);
+    std::thread::sleep(Duration::from_millis(50));
+    let reported = positions(&r.engine);
+    r.engine.seek(RATE.time_of_frame(3000));
+    std::thread::sleep(Duration::from_millis(250));
+    let after: Vec<Time> = std::mem::take(&mut *reported.lock().unwrap());
+    assert!(!after.is_empty());
+    assert!(
+        after.iter().all(|&t| t >= RATE.time_of_frame(3000)),
+        "{after:?}"
+    );
+    r.engine.pause();
+    let at_pause = reported.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(reported.lock().unwrap().len(), at_pause, "nothing after it");
+}
+
+/// Dropping the engine stops the decoder being prepared for the next cut between steps,
+/// instead of positioning it first.
+#[test]
+fn shutting_down_stops_the_opener() {
+    let r = rig_with(
+        Duration::from_millis(3),
+        EngineConfig {
+            prewarm: Duration::from_millis(400),
+            ..EngineConfig::default()
+        },
+    );
+    let mut p = Project::new();
+    let (a, b) = (p.add_media("a.mov"), p.add_media("b.alt"));
+    let seq = p.add_sequence("t", RATE);
+    let kind = TrackKind::Video;
+    let v = p.apply(seq, Edit::AddTrack { kind, index: None }).unwrap();
+    // b starts 900 frames into a long group of pictures: 2.7 s to position.
+    for (media, from, frames) in [(a, 0, 60), (b, 900, 60)] {
+        let clip = NewClip::new(media, RATE.time_of_frame(from), RATE.time_of_frame(frames));
+        let tracks = v.track.into_iter().collect();
+        p.apply(seq, Edit::Append { tracks, clip }).unwrap();
+    }
+    r.counts.gop.store(1000, Ordering::SeqCst);
+    let seq = Arc::new(p.sequence(seq).unwrap().clone());
+    r.engine
+        .set_timeline(seq, Arc::new(Names(vec![(a, "a.mov"), (b, "b.alt")])));
+    shown_first(&r);
+    r.engine.play();
+    wait_until("the opener to open b", || {
+        r.counts.sessions.load(Ordering::SeqCst) == 2
+    });
+    let start = Instant::now();
+    drop(r.engine);
+    assert!(
+        start.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

@@ -267,9 +267,19 @@ struct Shared {
     run_generation: Arc<AtomicU64>,
     /// Decoders the opener thread prepares, shared with the decode thread.
     opener: Opener,
+    /// Runs on the decode thread between decoding a frame and publishing it.
+    #[cfg(test)]
+    publish_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Shared {
+    #[cfg(test)]
+    fn before_publish(&self) {
+        if let Some(hook) = &*self.publish_hook.lock().unwrap() {
+            hook();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -393,6 +403,8 @@ impl Engine {
             cancel_generation: Arc::new(AtomicU64::new(0)),
             run_generation: Arc::new(AtomicU64::new(0)),
             opener: Opener::default(),
+            #[cfg(test)]
+            publish_hook: Mutex::new(None),
         });
         let d = Arc::clone(&shared);
         let p = Arc::clone(&shared);
@@ -598,9 +610,13 @@ impl Engine {
             let id = st.interactions.begin(index, false, intent);
             if st.still_pending || st.drawing {
                 st.settles.push(id);
-                if intent == SeekIntent::Settle && preview_in_flight {
-                    // The drag is over: an earlier move's still is useless now.
-                    shared.cancel();
+                if intent == SeekIntent::Settle {
+                    // The drag is over: earlier moves' stills are useless now, the one being
+                    // decoded and the ones waiting to be shown.
+                    if preview_in_flight {
+                        shared.cancel();
+                    }
+                    st.queue.retain(|q| !q.preview);
                 }
             } else {
                 let exact = st
@@ -822,7 +838,12 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.shared.lock().shutdown = true;
+        {
+            let mut st = self.shared.lock();
+            st.shutdown = true;
+            // The opener stops too: opening is a long call to wait for.
+            st.new_run(&self.shared);
+        }
         self.shared.cancel();
         self.shared.wake_all();
         self.shared.clock.shutdown();
@@ -1785,10 +1806,13 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
             &control,
         );
         q.skipped_before = skipped;
-        // Anything cancelled now is useless, finished or not.
-        let cancelled = detail.cancelled || control.is_cancelled();
-        let discarded = {
+        #[cfg(test)]
+        shared.before_publish();
+        let (cancelled, discarded) = {
             let mut st = shared.lock();
+            // Under the lock: a control call that cancelled this frame a moment ago (a settle
+            // on the frame wanted moves no epoch) must not see it published after.
+            let cancelled = detail.cancelled || control.is_cancelled();
             let inflight = st.inflight.take();
             let now = st.interactions.ms(Instant::now());
             if let Some(id) = request {
@@ -1808,7 +1832,7 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                 && st.still_pending
                 && inflight.is_some_and(|f| f.preview)
                 && q.content.is_some();
-            if cancelled || st.shutdown {
+            let discarded = if cancelled || st.shutdown {
                 Some(q)
             } else if st.epoch == epoch {
                 st.queue.push_back(q);
@@ -1823,7 +1847,8 @@ fn decode_until_shutdown(shared: &Arc<Shared>, mut cursors: Cursors<'_>) {
                 None
             } else {
                 Some(q)
-            }
+            };
+            (cancelled, discarded)
         };
         // Frames nobody will see are released outside the lock.
         drop(discarded);
@@ -1858,8 +1883,7 @@ fn report_health(listener: Option<HealthListener>, health: Option<PlaybackHealth
 enum Shown {
     /// A frame of playback: traced, and reported.
     Playback,
-    /// The still wanted while paused: reported, unless a newer request came while it was
-    /// drawn (the draw can't be recalled, but the stale position isn't reported).
+    /// The still wanted while paused: reported.
     Still,
     /// A drag's earlier move, on the way to the still wanted: not reported, since the
     /// playhead is elsewhere.
@@ -1877,7 +1901,7 @@ fn show(
     kind: Shown,
 ) -> Duration {
     let clock_at = shared.clock.now();
-    let (request, epoch) = (q.request, q.epoch);
+    let (request, epoch, run) = (q.request, q.epoch, q.run);
     let result = match q.content {
         Some((frame, look)) => shared.sink.show(frame, look),
         None => shared.sink.show_gap(),
@@ -1888,7 +1912,13 @@ fn show(
     };
     let mut st = shared.lock();
     let now = st.interactions.ms(Instant::now());
-    let stale = kind == Shown::Still && epoch != st.epoch;
+    // A seek, pause or play came while it was drawn: the draw can't be recalled, but its
+    // position isn't reported after theirs.
+    let stale = match kind {
+        Shown::Still => epoch != st.epoch,
+        Shown::Playback => run != st.run || !st.playing,
+        Shown::Preview => false,
+    };
     if kind == Shown::Still {
         st.drawing = false;
     }
