@@ -262,3 +262,38 @@ fn snapshots_can_go_to_other_threads() {
     assert_eq!(playback.join().unwrap(), secs(2));
     assert_eq!(fx.seq().duration(), secs(4));
 }
+
+#[test]
+fn a_frame_exists_when_it_starts_before_the_last_clip_ends() {
+    for rate in [
+        FrameRate::FPS_24,
+        FrameRate::FPS_60,
+        FrameRate::new(24000, 1001),
+    ] {
+        let mut fx = Fx::new(rate);
+        assert_eq!(fx.seq().frames(), 0, "an empty sequence");
+        let grid = rate.time_of_frame(10);
+        let sliver = t(1, 1_000_000);
+        for (end, frames) in [(grid - sliver, 10), (grid, 10), (grid + sliver, 11)] {
+            let created = fx.edit(Edit::Append {
+                tracks: vec![fx.v1],
+                clip: NewClip::new(fx.shot, Time::ZERO, end),
+            });
+            assert_eq!(fx.seq().frames(), frames, "{rate:?} ending at {end:?}");
+            // Every one of those frames has a picture, and the next one doesn't.
+            assert_eq!(fx.seq().at_frame(frames - 1).video.len(), 1);
+            assert!(fx.seq().at_frame(frames).video.is_empty());
+            fx.edit(Edit::Delete {
+                clips: created.clips,
+                with_linked: true,
+            });
+        }
+        // Ranges that meet between two frame starts share no frame and skip none.
+        let cut = rate.time_of_frame(4) + rate.frame_duration().scale(Rational::new(1, 3));
+        let seq = fx.seq();
+        assert_eq!(seq.frame_range(Time::ZERO..cut), 0..5);
+        assert_eq!(seq.frame_range(cut..grid), 5..10);
+        assert_eq!(seq.frame_range(cut..cut), 5..5);
+        assert!(seq.frame_range(grid..cut).is_empty());
+    }
+}

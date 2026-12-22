@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 use fc_timeline::{Clip, ClipSource, Generator, Sequence, Track, TrackKind};
 use fc_titles::TitleSpec;
 
@@ -93,7 +93,7 @@ impl Program {
     /// Compiles `seq`. Parsed grades and titles of clips unchanged since `previous` carry over.
     pub fn compile(seq: Arc<Sequence>, previous: Option<&Program>) -> Program {
         let rate = seq.frame_rate();
-        let frames = rate.frame_at(seq.duration(), Rounding::Up);
+        let frames = seq.frames();
         let mut p = Program {
             id: ProgramId::next(),
             seq: Arc::clone(&seq),

@@ -47,6 +47,22 @@ impl Sequence {
         self.tracks().map(Track::end).max().unwrap_or(Time::ZERO)
     }
 
+    /// How many frames the sequence shows: the one rule for where a timeline ends. Frame `i`
+    /// exists when it starts before the last clip ends, so valid indices are `0..frames()`
+    /// and a clip ending between two frame starts keeps its last picture. Playback, export
+    /// and the UI all use this.
+    pub fn frames(&self) -> i64 {
+        self.frame_range(Time::ZERO..self.duration()).end
+    }
+
+    /// Indices of the frames that start inside the half-open `range` (which may be empty).
+    /// Adjacent ranges never share or skip a frame.
+    pub fn frame_range(&self, range: Range<Time>) -> Range<i64> {
+        let start = self.frame_rate.frame_at(range.start, Rounding::Up);
+        let end = self.frame_rate.frame_at(range.end, Rounding::Up);
+        start..end.max(start)
+    }
+
     /// `time` moved onto the sequence's frame grid.
     pub fn snap(&self, time: Time, rounding: Rounding) -> Time {
         self.frame_rate

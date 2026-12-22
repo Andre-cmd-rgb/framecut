@@ -225,7 +225,7 @@ fn uses_any(program: &Program, media: &HashSet<MediaId>) -> bool {
 /// the frame grid and clamp to the last frame).
 fn still_time(seq: &Sequence, t: Time) -> Time {
     let rate = seq.frame_rate();
-    let end = rate.frame_at(seq.duration(), Rounding::Up);
+    let end = seq.frames();
     let index = rate
         .frame_at(t.max(Time::ZERO), Rounding::Down)
         .clamp(0, (end - 1).max(0));

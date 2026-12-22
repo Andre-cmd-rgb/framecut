@@ -58,12 +58,12 @@ impl ExportJob {
         ExportJob::new(sequence, Time::ZERO..end, preset, output)
     }
 
-    /// Index of the first timeline frame and the number of output frames.
+    /// Index of the first timeline frame and the number of output frames: the frames that
+    /// start inside the range, exactly those playback shows
+    /// ([`Sequence::frame_range`](fc_timeline::Sequence::frame_range)).
     pub fn frames(&self) -> (i64, u64) {
-        let rate = self.sequence.frame_rate();
-        let first = rate.frame_at(self.range.start, Rounding::Nearest);
-        let end = rate.frame_at(self.range.end, Rounding::Nearest);
-        (first, (end - first).max(0) as u64)
+        let frames = self.sequence.frame_range(self.range.clone());
+        (frames.start, (frames.end - frames.start) as u64)
     }
 
     /// Length of the output.

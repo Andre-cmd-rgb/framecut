@@ -426,7 +426,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|r| Arc::ptr_eq(r, &resolver))
         });
-        st.end = rate.frame_at(seq.duration(), Rounding::Up);
+        st.end = seq.frames();
         st.frames_ahead =
             ((self.shared.config.ahead.as_secs_f64() * rate.as_f64()).ceil() as usize).max(3);
         if st.seq.as_ref().is_none_or(|s| s.frame_rate() != rate) {

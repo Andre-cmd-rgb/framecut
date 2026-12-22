@@ -542,8 +542,7 @@ impl Workspace {
     /// The last frame's start: nothing is shown after it.
     fn last_frame(&self) -> Time {
         let rate = self.rate();
-        let end = self.sequence().duration();
-        rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0))
+        rate.time_of_frame((self.sequence().frames() - 1).max(0))
     }
 
     /// Mouse down on the ruler or in empty lane space: the playhead follows the pointer
