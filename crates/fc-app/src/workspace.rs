@@ -60,7 +60,7 @@ use crate::transport::{
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
 use crate::ui::timecode_entry::TimecodeEntry;
-use crate::ui::timeline::{LaneCache, TimelineDrag};
+use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
 use crate::waveforms::Waveforms;
@@ -169,6 +169,7 @@ pub struct TimelineUi {
     /// Scrolls while a scrub is held past the lanes' edge, by how far past.
     pub autoscroll: Option<Task<()>>,
     pub autoscroll_over: f64,
+    pub edit: EditUi,
 }
 
 pub struct PaletteState {
@@ -482,8 +483,12 @@ impl Workspace {
         let keys = cx.observe_keystrokes(Self::key_pressed);
         let activation = cx.observe_window_activation(window, |this, _, _| this.forget_held_keys());
 
-        // A value field that loses the keyboard stops drawing as focused.
-        let value_blur = cx.on_blur(&value_focus, window, |this, _, cx| {
+        // A value field that loses the keyboard stops drawing as focused. When it is gone with
+        // what it edited, nothing took the keyboard: it goes back to the editor.
+        let value_blur = cx.on_blur(&value_focus, window, |this, window, cx| {
+            if this.value_focus.is_focused(window) {
+                window.focus(&this.editor_focus, cx);
+            }
             if this.values.focused.take().is_some() {
                 cx.notify();
             }
@@ -549,6 +554,7 @@ impl Workspace {
                 scrub_targets: Vec::new(),
                 autoscroll: None,
                 autoscroll_over: 0.0,
+                edit: EditUi::default(),
             },
             layout: init.settings.layout,
             divider_drag: None,
@@ -789,8 +795,8 @@ impl Workspace {
     }
 
     /// `V1`, `V2`, `A1`...
-    pub fn track_label(&self, track: TrackId) -> String {
-        names::track_label(self.sequence(), track)
+    pub fn track_title(&self, track: TrackId) -> String {
+        names::track_title(self.sequence(), track)
     }
 
     fn first_track(&self, kind: TrackKind) -> Option<TrackId> {
@@ -906,7 +912,8 @@ impl Workspace {
             // While a scrub or a seek is on its way, the playhead already shows where it
             // goes; positions of frames asked for before it are stale.
             let scrubbing = matches!(self.tl.drag, Some(TimelineDrag::Playhead))
-                || self.tl.pending_seek.is_some();
+                || self.tl.pending_seek.is_some()
+                || self.tl.edit.view.is_away();
             // The frame the last seek shows: the transport clamps a seek to its program
             // (after an append the playhead asks for the end, and gets the last frame).
             let awaited = self
@@ -967,6 +974,7 @@ impl Workspace {
             .flatten()
             .unwrap_or_else(|| self.sequence().clone());
         self.timeline_transport.load(Program::Timeline(seq));
+        self.tl.edit.view.reloaded();
         self.live.reloaded();
     }
 
@@ -1005,6 +1013,9 @@ impl Workspace {
         match self.project.apply(self.seq, edit.clone()) {
             Ok(created) => {
                 self.after_project_change(cx);
+                if let Some(text) = crate::transitions::removed_notice(&edit, &created) {
+                    self.show_notice(Notice::info(text).with_action("Undo", Workspace::undo), cx);
+                }
                 Some(created)
             }
             Err(e) => {
@@ -1017,16 +1028,20 @@ impl Workspace {
 
     /// Plain words for a refused edit, naming clips and tracks as the timeline does.
     pub fn edit_error_text(&self, edit: &Edit, e: &EditError, cx: &App) -> String {
+        self.with_names(cx, |names| edit_error_text(edit, e, names))
+    }
+
+    /// Runs `f` with the names messages use for clips and tracks.
+    pub fn with_names<R>(&self, cx: &App, f: impl FnOnce(&ErrorNames) -> R) -> R {
         let keys = commands::command_for::<commands::ToggleLinkedSelection>()
             .and_then(|c| commands::shortcut(c, self.is_mac(cx)))
             .unwrap_or_default();
-        let names = ErrorNames {
+        f(&ErrorNames {
             project: &self.project,
             seq: self.seq,
             media: &self.media,
             linked_keys: &keys,
-        };
-        edit_error_text(edit, e, &names)
+        })
     }
 
     fn after_project_change(&mut self, cx: &mut Context<Self>) {
@@ -1035,6 +1050,13 @@ impl Workspace {
             .sequence(self.seq)
             .expect("the open sequence exists");
         self.selection.retain_existing(seq);
+        // What a drag in progress, of a clip or of a value, would do was worked out for the
+        // project before this.
+        if self.tl.drag != Some(TimelineDrag::Playhead) && !self.cancel_drag(cx) {
+            self.end_preview(cx);
+        }
+        // So was the edge a keyboard trim still shows in the viewer.
+        self.end_trim_view();
         // A notice describes the state before this change; its Undo would undo this one.
         if self.notices.clear() {
             self.notice_task = None;
@@ -1196,7 +1218,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+    pub(crate) fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+        if self.trim_held() {
+            return;
+        }
         match self.effective_viewer() {
             ViewerMode::Source => self.seek_source(time, cx),
             ViewerMode::Timeline => {
@@ -1284,6 +1309,7 @@ impl Workspace {
         } else if !self.selection.contains_clip(id) {
             self.selection = TimelineSelection::clips_from(group);
         }
+        self.focus_track_of(id, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         cx.notify();
     }
@@ -1505,10 +1531,9 @@ impl Workspace {
             self.step_frames(if f { 1 } else { -1 }, cx);
             return;
         }
-        if !self.can_play(cx) {
+        if !self.can_play(cx) || !self.ready_transport() {
             return;
         }
-        self.flush_seek();
         let mode = self.effective_viewer();
         let transport = self.transport(mode);
         match forward {
@@ -1585,10 +1610,12 @@ impl Workspace {
     }
 
     pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.held_keys.holds::<commands::PlayPause>() || !self.can_play(cx) {
+        if self.held_keys.holds::<commands::PlayPause>()
+            || !self.can_play(cx)
+            || !self.ready_transport()
+        {
             return;
         }
-        self.flush_seek();
         let mode = self.effective_viewer();
         let transport = self.transport(mode);
         if transport.status().rate.is_zero() {
@@ -1652,6 +1679,7 @@ impl Workspace {
         if let Some(p) = self.jump_points().into_iter().rev().find(|p| *p < t) {
             self.transport(self.effective_viewer()).pause();
             self.seek_viewer(p, cx);
+            self.follow_edit_point(cx);
         }
     }
 
@@ -1661,6 +1689,7 @@ impl Workspace {
         if let Some(p) = self.jump_points().into_iter().find(|p| *p > t && *p < end) {
             self.transport(self.effective_viewer()).pause();
             self.seek_viewer(p, cx);
+            self.follow_edit_point(cx);
         }
     }
 
@@ -1914,11 +1943,7 @@ impl Workspace {
 
     /// Esc: cancels a drag without applying it, else clears the selection.
     pub fn deselect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tl.drag.take().is_some() {
-            cx.notify();
-            return;
-        }
-        if self.cancel_level(cx) {
+        if self.cancel_drag(cx) || self.cancel_level(cx) {
             return;
         }
         if self.selection.clear() {
@@ -2065,6 +2090,8 @@ impl Workspace {
         self.marks_rev += 1;
         self.menu = None;
         self.tl.scroll_y = 0.0;
+        self.tl.drag = None;
+        self.tl.edit.reset();
         self.tl.pending_seek = None;
         self.tl.seek_target = None;
         self.source_seek = None;

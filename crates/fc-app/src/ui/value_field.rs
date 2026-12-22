@@ -5,6 +5,7 @@
 //! [`ValueScrub`] holds the drag arithmetic, which tests drive; the workspace owns which field
 //! is scrubbed, typed into or focused, and what a value means (see `grading.rs`).
 
+use fc_timeline::TransitionId;
 use gpui::{
     AnyElement, Context, CursorStyle, Div, Entity, Focusable, KeyBinding, MouseButton,
     MouseDownEvent, Pixels, Point, SharedString, Styled, Subscription, Window, actions, div,
@@ -14,6 +15,7 @@ use gpui::{
 use crate::grade::GradeField;
 use crate::levels::LevelField;
 use crate::theme::{Theme, mono_font};
+use crate::timecode::{copy_frames, parse_frames};
 use crate::ui::TEXT_XS;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::workspace::Workspace;
@@ -188,6 +190,9 @@ pub enum ValueKey {
     Level(LevelField),
     /// The text size of a title's row.
     TitleSize(usize),
+    /// A transition's duration, in frames. It names the transition: a typed value is applied
+    /// when a click elsewhere takes the keyboard, and that click may select another one.
+    TransitionDuration(TransitionId),
 }
 
 impl ValueKey {
@@ -196,6 +201,7 @@ impl ValueKey {
             ValueKey::Grade(f) => f as usize,
             ValueKey::Level(f) => 100 + f as usize,
             ValueKey::TitleSize(row) => 200 + row,
+            ValueKey::TransitionDuration(_) => 300,
         }
     }
 
@@ -244,6 +250,7 @@ impl Workspace {
                 .filter(|l| l.blocked.is_none())
                 .map(|l| (l.spec, l.value)),
             ValueKey::TitleSize(row) => self.title_size(row),
+            ValueKey::TransitionDuration(id) => self.transition_duration(id),
         }
     }
 
@@ -251,7 +258,7 @@ impl Workspace {
     /// `value_of` reports, changes something.
     fn value_mixed(&self, key: ValueKey) -> bool {
         match key {
-            ValueKey::Grade(_) | ValueKey::TitleSize(_) => false,
+            ValueKey::Grade(_) | ValueKey::TitleSize(_) | ValueKey::TransitionDuration(_) => false,
             ValueKey::Level(field) => self.level(field).is_some_and(|l| l.mixed),
         }
     }
@@ -261,6 +268,7 @@ impl Workspace {
             ValueKey::Grade(field) => field.display(value),
             ValueKey::Level(field) => field.text(value, self.rate()),
             ValueKey::TitleSize(_) => format!("{value:.1}%"),
+            ValueKey::TransitionDuration(_) => copy_frames(value as i64, self.rate()),
         }
     }
 
@@ -269,6 +277,7 @@ impl Workspace {
             ValueKey::Grade(field) => field.parse_display(text),
             ValueKey::Level(field) => field.parse(text, self.rate()),
             ValueKey::TitleSize(_) => parse_number(text),
+            ValueKey::TransitionDuration(_) => parse_frames(text, self.rate()).map(|n| n as f64),
         }
     }
 
@@ -278,6 +287,7 @@ impl Workspace {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
             ValueKey::Level(field) => self.set_level_value(field, value, cx),
             ValueKey::TitleSize(row) => self.set_title_size(row, value, cx),
+            ValueKey::TransitionDuration(id) => self.set_transition_duration(id, value, cx),
         }
     }
 
@@ -317,6 +327,7 @@ impl Workspace {
             ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
             ValueKey::Level(field) => self.begin_level(field, cx),
             ValueKey::TitleSize(_) => true,
+            ValueKey::TransitionDuration(id) => self.sequence().transition(id).is_some(),
         }
     }
 
@@ -325,6 +336,7 @@ impl Workspace {
             ValueKey::Grade(_) => self.grade_scrub_to(value),
             ValueKey::Level(_) => self.level_to(value, cx),
             ValueKey::TitleSize(row) => self.preview_title_size(row, value, cx),
+            ValueKey::TransitionDuration(id) => self.preview_transition_duration(id, value, cx),
         }
     }
 
@@ -341,6 +353,7 @@ impl Workspace {
             ValueKey::Level(_) => self.end_level(apply, cx),
             ValueKey::TitleSize(_) if apply => self.commit_title_draft(cx),
             ValueKey::TitleSize(_) => self.drop_title_draft(cx),
+            ValueKey::TransitionDuration(id) => self.end_transition_duration(id, apply, cx),
         }
     }
 
@@ -405,7 +418,12 @@ impl Workspace {
         }
     }
 
-    fn start_typing(&mut self, key: ValueKey, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_typing(
+        &mut self,
+        key: ValueKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, value)) = self.value_of(key) else {
             return;
         };
@@ -628,6 +646,7 @@ mod tests {
         for (key, stays) in [
             (ValueKey::TitleSize(0), false),
             (ValueKey::Level(LevelField::Gain), false),
+            (ValueKey::TransitionDuration(TransitionId(7)), false),
             (ValueKey::Grade(GradeField::Exposure), true),
         ] {
             let mut values = scrub(key);

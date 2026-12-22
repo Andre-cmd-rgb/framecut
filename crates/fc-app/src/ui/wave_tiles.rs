@@ -70,19 +70,6 @@ impl ClipSound {
         }
     }
 
-    /// Previews a trim: the clip starts `by` later and lasts `duration`.
-    pub fn trim(&mut self, by: Time, duration: Time) {
-        if let Ok(to) = by
-            .checked_scale(self.speed)
-            .and_then(|by| self.source_in.checked_add(by))
-        {
-            self.source_in = to;
-        }
-        self.duration = duration;
-        self.fade_in = self.fade_in.min(duration);
-        self.fade_out = self.fade_out.min(duration);
-    }
-
     fn has_fades(&self) -> bool {
         self.fade_in > Time::ZERO || self.fade_out > Time::ZERO
     }
@@ -867,18 +854,5 @@ mod tests {
         let (a, b) = (of(&project, a), of(&project, b));
         assert_eq!((a.fade_in, a.fade_out), (secs(1), Time::ZERO));
         assert_eq!((b.fade_in, b.fade_out), (Time::ZERO, secs(1)));
-
-        let mut trimmed = ClipSound {
-            speed: Rational::from_int(2),
-            fade_out: secs(3),
-            ..before
-        };
-        trimmed.trim(secs(1), secs(2));
-        assert_eq!(
-            trimmed.source_in,
-            secs(4),
-            "2 s, and one second at double speed"
-        );
-        assert_eq!((trimmed.duration, trimmed.fade_out), (secs(2), secs(2)));
     }
 }
