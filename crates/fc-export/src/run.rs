@@ -588,6 +588,7 @@ fn decodes_in_software(
         keep_on_gpu: device.is_some(),
         device,
         frames_held: renderer.depth().max(1) as u16 + 1,
+        ..Default::default()
     };
     let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
     let mut seen = HashSet::new();
@@ -1036,6 +1037,7 @@ fn render_all(
         device,
         // Pictures in flight on the renderer, plus the cursor's look-ahead.
         frames_held: depth as u16 + 1,
+        ..Default::default()
     };
     let mut sources = Sources::new(2);
     let luts = LutCache::default();

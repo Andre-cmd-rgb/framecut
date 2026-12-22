@@ -7,11 +7,12 @@
 //! device go straight to software instead of creating a hardware decoder just to fail.
 
 use std::collections::HashSet;
-use std::os::raw::c_void;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 use ffmpeg_next::ffi;
+
+use crate::damage::PacketTag;
 
 /// Hardware device kinds Framecut knows how to consume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,7 +106,8 @@ pub(crate) struct FormatKey {
 impl FormatKey {
     pub fn of(par: &ffi::AVCodecParameters) -> FormatKey {
         FormatKey {
-            codec: par.codec_id as i32,
+            // SAFETY: live parameters.
+            codec: unsafe { crate::raw::codec_id(par) },
             profile: par.profile,
             format: par.format,
             width: par.width,
@@ -419,7 +421,9 @@ pub(crate) fn codec_supports(codec: *const ffi::AVCodec, kind: HwDeviceKind) -> 
         }
         // SAFETY: non-null config from FFmpeg's static table.
         let cfg = unsafe { &*cfg };
-        if cfg.device_type == kind.device_type()
+        // SAFETY: a field of it.
+        let device = unsafe { crate::raw::read_enum(ptr::addr_of!(cfg.device_type)) };
+        if device == kind.device_type() as i32
             && cfg.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
         {
             return true;
@@ -438,35 +442,41 @@ pub fn available_device_kinds() -> Vec<HwDeviceKind> {
         .collect()
 }
 
-/// `get_format` callback: picks the hardware format stored in `opaque`, or falls back to the
-/// first software format when the decoder doesn't offer it (for example HEVC 4:2:2 on GPUs
-/// without that profile).
+/// `get_format` callback: picks the hardware format in the context's [`PacketTag`], or falls
+/// back to the first software format when the decoder doesn't offer it (for example HEVC
+/// 4:2:2 on GPUs without that profile).
 pub(crate) unsafe extern "C" fn get_format(
     ctx: *mut ffi::AVCodecContext,
     formats: *const ffi::AVPixelFormat,
 ) -> ffi::AVPixelFormat {
+    const NONE: i32 = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
     // SAFETY: FFmpeg passes a valid context and a list terminated by AV_PIX_FMT_NONE.
     unsafe {
-        let wanted = (*ctx).opaque as isize as i32;
+        let tag = (*ctx).opaque as *const PacketTag;
+        let wanted = if tag.is_null() {
+            NONE
+        } else {
+            (*tag).hw_format
+        };
         let mut first_sw = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
         let mut p = formats;
-        while *p != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-            if *p as i32 == wanted {
-                return *p;
+        loop {
+            let number = crate::raw::read_enum(p);
+            if number == NONE {
+                return first_sw;
             }
-            let desc = ffi::av_pix_fmt_desc_get(*p);
-            let is_hw = !desc.is_null() && (*desc).flags & ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 != 0;
-            if !is_hw && first_sw == ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-                first_sw = *p;
+            let format = crate::convert::pix_fmt(number);
+            if number == wanted {
+                return format;
+            }
+            let desc = ffi::av_pix_fmt_desc_get(format);
+            let is_hw = desc.is_null() || (*desc).flags & ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 != 0;
+            if !is_hw && first_sw as i32 == NONE {
+                first_sw = format;
             }
             p = p.add(1);
         }
-        first_sw
     }
-}
-
-pub(crate) fn opaque_for(kind: HwDeviceKind) -> *mut c_void {
-    kind.pixel_format() as i32 as isize as *mut c_void
 }
 
 #[cfg(test)]

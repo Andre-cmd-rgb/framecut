@@ -25,6 +25,46 @@ pub enum HardwarePreference {
     Avoid,
 }
 
+/// What a session does when the file turns out to be damaged.
+///
+/// [`DamagePolicy::Report`] is a promise: a provider that can't keep it for a stream refuses
+/// to open the session with [`MediaError::Unsupported`]. A session that reports damage
+/// returns [`MediaError::Damaged`] for
+///
+/// - a packet the decoder refuses, or whose data the file cuts short;
+/// - a picture or block of sound the decoder marks as decoded with errors, and samples that
+///   are no numbers;
+/// - a picture whose packet was read but that never came out of the decoder;
+/// - data that ends before the last packet the container lists. Only containers that list
+///   every packet up front can tell (MOV and MP4 do). Elsewhere a file cut short looks like
+///   a shorter one, so a consumer that knows how long its source must be checks that too.
+///
+/// Damage is reported in presentation order, in place of what it spoiled: everything shown
+/// before it is returned first. Damage found on the way to a seek target counts, since the
+/// target may be built from the damaged picture. After the error the session is usable:
+/// reading on returns what follows (perhaps with more errors), and a seek goes anywhere.
+///
+/// Not damage, and never reported: pictures and samples the container hides (edit lists,
+/// audio priming and padding), pictures that can't be decoded because the stream or a seek
+/// starts between them and their references (leading B-frames of an open group of pictures),
+/// packets without data, tags and padding around the frames of a file that is nothing but
+/// frames (MP3), and the real end of the stream.
+///
+/// What a decoder can't see is not reported either: flipped bits that still decode to a
+/// (wrong) picture, and damage inside pictures a GPU decodes, which drivers don't tell. Use
+/// [`HardwarePreference::Avoid`] where that matters more than speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DamagePolicy {
+    /// Skip what can't be decoded and go on, up to a run of damage long enough that the file
+    /// is useless. For playback, thumbnails and waveforms: a missing frame or a moment of
+    /// silence is better than losing the rest.
+    #[default]
+    Tolerate,
+    /// Return [`MediaError::Damaged`]. For export and verification, where a frozen picture
+    /// or a dropout must not pass unnoticed.
+    Report,
+}
+
 /// Build with `..Default::default()` so new fields don't break callers.
 #[derive(Debug, Clone)]
 pub struct DecodePreferences {
@@ -41,6 +81,8 @@ pub struct DecodePreferences {
     /// Extra frames the consumer holds at once (render queue, history). Hardware decoders
     /// with fixed surface pools grow them by this much.
     pub frames_held: u16,
+    /// Whether damaged pictures are skipped or reported.
+    pub damage: DamagePolicy,
 }
 
 impl Default for DecodePreferences {
@@ -51,6 +93,7 @@ impl Default for DecodePreferences {
             keep_on_gpu: true,
             device: None,
             frames_held: 4,
+            damage: DamagePolicy::Tolerate,
         }
     }
 }
@@ -96,7 +139,7 @@ pub struct StreamTimes {
 impl StreamTimes {
     /// End of the last picture, if its duration is known.
     pub fn end(&self) -> Option<Time> {
-        self.last_duration.map(|d| self.last + d)
+        self.last.checked_add(self.last_duration?).ok()
     }
 }
 
@@ -225,6 +268,24 @@ pub trait MediaProvider: Send + Sync + Debug {
         stream: u32,
         format: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError>;
+    /// [`MediaProvider::open_audio`] with a choice of what to do about damage. The default
+    /// refuses to report it rather than promise what `open_audio` may not do; a provider
+    /// that wraps another forwards this method like the rest.
+    fn open_audio_with(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+        damage: DamagePolicy,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        match damage {
+            DamagePolicy::Tolerate => self.open_audio(path, stream, format),
+            DamagePolicy::Report => Err(MediaError::Unsupported(format!(
+                "{} does not report damaged sound",
+                self.name()
+            ))),
+        }
+    }
     /// First and last presentation times of video stream `stream`, from packet timestamps
     /// (the first group of pictures, then the last one), without decoding. Cheaper and more
     /// exact than the container's declared duration. Providers that can't do this report
@@ -320,6 +381,17 @@ impl ProviderRegistry {
         format: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
         self.first_ok(|p| p.open_audio(path, stream, format))
+    }
+
+    /// See [`MediaProvider::open_audio_with`].
+    pub fn open_audio_with(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+        damage: DamagePolicy,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        self.first_ok(|p| p.open_audio_with(path, stream, format, damage))
     }
 
     /// See [`MediaProvider::stream_times`]. Providers that don't support it are skipped.
@@ -545,6 +617,113 @@ mod tests {
             .stream_times(Path::new("missing-file.mov"), 0)
             .unwrap_err();
         assert!(matches!(err, MediaError::NotFound(_)), "{err}");
+    }
+
+    /// Opens silent audio, and with `reports` keeps the promise to report damage.
+    #[derive(Debug)]
+    struct Sound {
+        reports: bool,
+    }
+
+    #[derive(Debug)]
+    struct Silence;
+
+    impl AudioSession for Silence {
+        fn format(&self) -> AudioFormat {
+            AudioFormat::STEREO_48K
+        }
+        fn seek(&mut self, _: Time) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn next_block(&mut self) -> Result<Option<crate::AudioBlock>, MediaError> {
+            Ok(None)
+        }
+    }
+
+    impl MediaProvider for Sound {
+        fn name(&self) -> &'static str {
+            "sound"
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn probe(&self, _: &Path) -> Result<SourceDescription, MediaError> {
+            Err(MediaError::Unsupported("no probe".into()))
+        }
+        fn open_video(
+            &self,
+            _: &Path,
+            _: u32,
+            _: &DecodePreferences,
+        ) -> Result<Box<dyn VideoSession>, MediaError> {
+            Err(MediaError::Unsupported("no video".into()))
+        }
+        fn open_audio(
+            &self,
+            _: &Path,
+            _: u32,
+            _: AudioFormat,
+        ) -> Result<Box<dyn AudioSession>, MediaError> {
+            Ok(Box::new(Silence))
+        }
+        fn open_audio_with(
+            &self,
+            path: &Path,
+            stream: u32,
+            format: AudioFormat,
+            damage: DamagePolicy,
+        ) -> Result<Box<dyn AudioSession>, MediaError> {
+            if damage == DamagePolicy::Report && !self.reports {
+                return Err(MediaError::Unsupported("tolerates damage only".into()));
+            }
+            self.open_audio(path, stream, format)
+        }
+    }
+
+    #[test]
+    fn a_provider_that_cant_report_damage_is_never_used_as_if_it_did() {
+        assert_eq!(DecodePreferences::default().damage, DamagePolicy::Tolerate);
+        let mut reg = ProviderRegistry::new();
+        reg.register(Arc::new(Sound { reports: false }));
+        let open = |reg: &ProviderRegistry, damage| {
+            reg.open_audio_with(Path::new("x"), 0, AudioFormat::STEREO_48K, damage)
+        };
+        assert!(open(&reg, DamagePolicy::Tolerate).is_ok());
+        let err = open(&reg, DamagePolicy::Report).unwrap_err();
+        assert!(matches!(err, MediaError::Unsupported(_)), "{err}");
+        // The registry goes on to one that can.
+        reg.register(Arc::new(Sound { reports: true }));
+        assert!(open(&reg, DamagePolicy::Report).is_ok());
+        // The default opens like `open_audio` and refuses the rest.
+        let fake = Fake {
+            name: "a",
+            accepts: "mov",
+        };
+        let err = fake
+            .open_audio_with(
+                Path::new("x"),
+                0,
+                AudioFormat::STEREO_48K,
+                DamagePolicy::Report,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not report damaged sound"), "{err}");
+    }
+
+    #[test]
+    fn damage_names_the_stream_and_the_time() {
+        let e = MediaError::Damaged {
+            stream: 1,
+            at: Time::from_secs_int(2),
+            kind: crate::DamageKind::Undecodable,
+            detail: "invalid data".into(),
+        };
+        assert!(e.is_damage() && !e.is_cancelled());
+        assert_eq!(
+            e.to_string(),
+            "stream 1 is damaged at 2.000000s: a packet can't be decoded (invalid data)"
+        );
     }
 
     #[test]

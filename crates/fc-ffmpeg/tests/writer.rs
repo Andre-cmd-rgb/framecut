@@ -4,13 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
-use fc_core::{FrameRate, Time};
+use fc_core::{FrameRate, Rational, Time};
 use fc_ffmpeg::FfmpegProvider;
 use fc_media::{
     AudioCodec, AudioEncoding, AudioFormat, ChromaSubsampling, ColorPrimaries, ColorRange,
-    ColorTags, Container, DecodePreferences, EncodePreferences, FrameData, HardwarePreference,
-    MatrixCoefficients, MediaError, MediaProvider, ProResProfile, ProviderRegistry, RateControl,
-    Rgba16Picture, TransferCharacteristic, VideoCodec, VideoEncoding, WriterSpec,
+    ColorTags, Container, DamagePolicy, DecodePreferences, EncodePreferences, FrameData,
+    HardwarePreference, MatrixCoefficients, MediaError, MediaProvider, ProResProfile,
+    ProviderRegistry, RateControl, Rgba16Picture, TransferCharacteristic, VideoCodec,
+    VideoEncoding, WriterSpec,
 };
 
 const REC709: ColorTags = ColorTags {
@@ -481,4 +482,175 @@ fn bad_paths_and_junk_files_fail_cleanly() {
     );
     assert!(FfmpegProvider::new().stream_times(&junk, 0).is_err());
     let _ = std::fs::remove_file(junk);
+}
+
+/// Times of every picture of `path`, and the end of the last.
+fn picture_times(path: &Path) -> (Vec<Time>, Option<Time>) {
+    let prefs = DecodePreferences {
+        hardware: HardwarePreference::Avoid,
+        damage: DamagePolicy::Report,
+        ..Default::default()
+    };
+    let mut s = FfmpegProvider::new().open_video(path, 0, &prefs).unwrap();
+    let (mut times, mut end) = (Vec::new(), None);
+    while let Some(f) = s.next_frame().unwrap() {
+        times.push(f.pts);
+        end = f.end();
+    }
+    (times, end)
+}
+
+/// All samples of the first channel of `path`'s sound, and when they start.
+fn sound(path: &Path, format: AudioFormat) -> (Time, Vec<f32>) {
+    let mut s = FfmpegProvider::new()
+        .open_audio_with(path, 1, format, DamagePolicy::Report)
+        .unwrap();
+    let (mut start, mut samples) = (None, Vec::new());
+    while let Some(b) = s.next_block().unwrap() {
+        let from = *start.get_or_insert(b.start);
+        let rate = Rational::from_int(i64::from(format.sample_rate));
+        let at = from + Time::from_seconds(Rational::from_int(samples.len() as i64) / rate);
+        assert_eq!(b.start, at, "sound has no gaps");
+        samples.extend(b.samples.iter().step_by(format.channels as usize));
+    }
+    (start.expect("some sound"), samples)
+}
+
+#[test]
+fn pictures_and_sound_keep_exact_times() {
+    let rates = [
+        (24_000, 1001),
+        (25, 1),
+        (30_000, 1001),
+        (60_000, 1001),
+        (120, 1),
+    ];
+    let codecs = [
+        (VideoCodec::H264, 8, ChromaSubsampling::Cs420),
+        (VideoCodec::Hevc, 8, ChromaSubsampling::Cs420),
+        (
+            VideoCodec::ProRes(ProResProfile::Proxy),
+            10,
+            ChromaSubsampling::Cs422,
+        ),
+    ];
+    for (i, (num, den)) in rates.into_iter().enumerate() {
+        for (j, (codec, depth, chroma)) in codecs.into_iter().enumerate() {
+            for sample_rate in [48_000, 44_100] {
+                let what = format!("{codec:?} at {num}/{den}, {sample_rate} Hz");
+                let mut s = spec(codec, 64, 64, depth, chroma);
+                let rate = FrameRate::new(num, den);
+                s.video.frame_rate = rate;
+                let format = AudioFormat {
+                    sample_rate,
+                    ..AudioFormat::STEREO_48K
+                };
+                s.audio.as_mut().unwrap().format = format;
+                let path = out_dir().join(format!("times-{i}-{j}-{sample_rate}.mov"));
+                let prefs = EncodePreferences {
+                    hardware: HardwarePreference::Avoid,
+                    ..Default::default()
+                };
+                let mut w = match registry().create_writer(&path, &s, &prefs) {
+                    Ok(w) => w,
+                    Err(MediaError::PathUnavailable { reason, .. }) => {
+                        eprintln!("skipping {what}: {reason}");
+                        continue;
+                    }
+                    Err(e) => panic!("{what}: {e}"),
+                };
+                // Pictures one after another, then some hours later.
+                let hours = 3 * 3600 * num / den;
+                let frames: Vec<i64> = (0..30).chain(hours..hours + 30).collect();
+                let pixels = solid(64, 64, [0.5; 3]);
+                for &n in &frames {
+                    let picture = Rgba16Picture {
+                        width: 64,
+                        height: 64,
+                        pixels: &pixels,
+                    };
+                    w.write_video(rate.time_of_frame(n), picture).unwrap();
+                }
+                // A click every 10,000 samples, and a length no packet has.
+                let n = 50_123;
+                let tone: Vec<f32> = (0..n)
+                    .flat_map(|i| [if i % 10_000 == 5_000 { 0.9 } else { 0.0 }; 2])
+                    .collect();
+                for part in tone.chunks(2 * 777) {
+                    w.write_audio(part).unwrap();
+                }
+                w.finish().unwrap();
+
+                let (times, end) = picture_times(&path);
+                let want: Vec<Time> = frames.iter().map(|&n| rate.time_of_frame(n)).collect();
+                assert_eq!(times, want, "{what}");
+                assert_eq!(end, Some(rate.time_of_frame(hours + 30)), "{what}");
+                let (start, samples) = sound(&path, format);
+                assert_eq!((start, samples.len()), (Time::ZERO, n), "{what}");
+                let clicks: Vec<usize> = (0..n).filter(|&i| samples[i] > 0.4).collect();
+                assert_eq!(clicks, [5_000, 15_000, 25_000, 35_000, 45_000], "{what}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_no_file_can_hold_is_refused() {
+    let reg = registry();
+    let prefs = EncodePreferences {
+        hardware: HardwarePreference::Avoid,
+        ..Default::default()
+    };
+    let prores = VideoCodec::ProRes(ProResProfile::Proxy);
+    let good = spec(prores, 64, 64, 10, ChromaSubsampling::Cs422);
+    type Change = fn(&mut WriterSpec);
+    let changes: [(&str, Change); 6] = [
+        ("full-range ProRes", |s| {
+            s.video.color.range = ColorRange::Full
+        }),
+        ("ProRes in MP4", |s| s.container = Container::Mp4),
+        ("constant luminance", |s| {
+            s.video.color.matrix = MatrixCoefficients::Bt2020Cl
+        }),
+        ("RGB", |s| s.video.color.matrix = MatrixCoefficients::Rgb),
+        ("a matrix nobody knows", |s| {
+            s.video.color.matrix = MatrixCoefficients::Other("ycgco".into())
+        }),
+        ("a rate no encoder takes", |s| {
+            s.video.frame_rate = FrameRate::new((24 << 32) + 1, 1 << 32)
+        }),
+    ];
+    for (i, (what, change)) in changes.into_iter().enumerate() {
+        let mut s = good.clone();
+        change(&mut s);
+        let path = out_dir().join(format!("refused-{i}.mov"));
+        let e = reg.create_writer(&path, &s, &prefs).expect_err(what);
+        assert!(
+            matches!(
+                e,
+                MediaError::Unsupported(_) | MediaError::PathUnavailable { .. }
+            ),
+            "{what}: {e}"
+        );
+        assert!(!path.exists(), "{what}: a file was made");
+    }
+
+    // Times before the file's start, and beyond what it can count.
+    let path = out_dir().join("times-refused.mov");
+    let mut w = reg.create_writer(&path, &good, &prefs).unwrap();
+    let pixels = solid(64, 64, [0.5; 3]);
+    let picture = Rgba16Picture {
+        width: 64,
+        height: 64,
+        pixels: &pixels,
+    };
+    let before = FrameRate::FPS_24.time_of_frame(-1);
+    for time in [before, Time::from_seconds(Rational::from_int(i64::MAX))] {
+        assert!(w.write_video(time, picture).is_err(), "{time:?}");
+    }
+    // A picture that was refused isn't missing: the file goes on.
+    w.write_video(Time::ZERO, picture).unwrap();
+    assert_eq!(w.finish().unwrap().video_frames, 1);
+    let _ = std::fs::remove_file(path);
 }
