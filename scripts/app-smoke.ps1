@@ -253,9 +253,9 @@ function Test-Run([string]$name, [string]$shot, [string]$document = '', [switch]
         Assert ($shipped.Count -gt 0 -and $absent.Count -eq 0) "shipped but not loaded: $($absent -join ', ')"
 
         # An empty window shows its background, a border and a title; Framecut's shows over 60
-        # colors. The movie is a test pattern of strong colors that fills the viewer; without
-        # its picture only thumbnails have some (under 1 %). Without a graphics card the first
-        # picture may take a while.
+        # colors. The movie is a test pattern of strong colors that fills the viewer (about 30 %);
+        # without its picture only thumbnails and a button have some (about 1 %). Without a
+        # graphics card the first picture may take a while.
         $deadline = (Get-Date).AddSeconds(30)
         while ($true) {
             $seen = Save-Shot $shot $app.MainWindowHandle
