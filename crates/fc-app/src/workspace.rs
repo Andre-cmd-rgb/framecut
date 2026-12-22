@@ -781,14 +781,29 @@ impl Workspace {
 
     pub fn quality_label(&self) -> &'static str {
         match self.effective_quality() {
-            Quality::Proxy => "Camera proxy",
-            Quality::Original => "Original media",
+            Quality::Proxy if proxy() != Some(false) => "Camera proxy",
+            _ => "Original media",
+        }
+    }
+
+    /// The source of the picture under the viewer's playhead.
+    fn viewed_media(&self) -> Option<MediaId> {
+        let (time, _) = self.viewer_time();
+        match self.effective_viewer() {
+            ViewerMode::Source => self.selected_media,
+            ViewerMode::Timeline => self.sequence().at(time).video.first().map(|l| l.media),
         }
     }
 
     /// While playback runs with the preview stepped down (see `PlaybackHealth`): the size
     /// the viewer renders at, in pixels. `None` at full quality, and while paused: a paused
+    /// What the viewer shows clips from: camera proxies are preferred, but a clip without a
+    /// usable one shows its original.
     /// frame is always shown at full quality.
+        let proxy = || {
+            self.viewed_media()
+                .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
+        };
     pub fn reduced_preview(&self) -> Option<(u32, u32)> {
         let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
         if !playing || self.health.quality == PreviewQuality::Full {
@@ -817,12 +832,7 @@ impl Workspace {
             Shown::Gap => return None,
             Shown::Frame { gpu, width, height } => (gpu, width, height),
         };
-        let (time, _) = self.viewer_time();
-        let media = match self.effective_viewer() {
-            ViewerMode::Source => self.selected_media,
-            ViewerMode::Timeline => self.sequence().at(time).video.first().map(|l| l.media),
-        };
-        let source = media.and_then(|m| {
+        let source = self.viewed_media().and_then(|m| {
             let proxy = self.resolver.previews_proxy(m, self.power.preview)?;
             Some(match (proxy, self.original_note(m)) {
                 (true, _) => "Proxy".to_string(),
