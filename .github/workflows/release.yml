@@ -1,0 +1,138 @@
+# Prepares a release: builds the Windows package, tests it on a fresh machine (package.yml), and
+# puts exactly the tested files on a DRAFT GitHub release with checksums and notes. It never
+# publishes: a person reads the draft, tries the setup, edits the notes and presses Publish.
+#
+# Started by hand (Actions > Release > Run workflow) or by pushing a tag v<version>. The version
+# is Cargo.toml's; a tag must match it. Started by hand it creates no tag: GitHub creates
+# v<version>, at the commit that was built, when the draft is published.
+
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Everything that would stop the draft, before an hour of building.
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # drafts are visible only to those who may write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error file=Cargo.toml::no usable version ('$version')"; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error file=Cargo.toml::the tag is $GITHUB_REF_NAME, but the version is $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: No such release yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')"
+          if grep -qxF "$TAG" <<< "$releases"; then
+            echo "::error::there is a release or draft $TAG already: delete the draft, or raise the version in Cargo.toml"; exit 1
+          fi
+
+      # The package's FFmpeg-SOURCE.txt says where FFmpeg's source and a copy of the build are.
+      # Handing out the DLLs obliges us to keep that true.
+      - name: FFmpeg's source is where the package says
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pinned() { sed -n "s/^$1=//p" third_party/ffmpeg.pin | tr -d '\r'; }
+          mirror="$(pinned FFMPEG_MIRROR)" version="$(pinned FFMPEG_VERSION)"
+          assets="$(gh release view "${mirror##*/}" --json assets --jq '.assets[].name' || true)"
+          for file in "$(pinned FFMPEG_WIN64_FILE)" "ffmpeg-$version-source.tar.gz"; do
+            if ! grep -qxF "$file" <<< "$assets"; then
+              echo "::error file=third_party/ffmpeg.pin::$file isn't on the release ${mirror##*/}: run the workflow Mirror FFmpeg first"; exit 1
+            fi
+          done
+
+  package:
+    name: Windows package
+    needs: check
+    uses: ./.github/workflows/package.yml
+
+  draft:
+    name: Draft the release
+    needs: [check, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: framecut-package
+          path: package
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: framecut-symbols
+          path: symbols
+
+      - name: Files and checksums
+        run: |
+          set -euo pipefail
+          (cd package && sha256sum --check --strict SHA256SUMS)
+          mkdir release
+          mv package/Framecut-Setup-windows-x64.exe package/Framecut-windows-x64.zip symbols/Framecut-symbols-windows-x64.zip release/
+          (cd release && sha256sum -- * > ../SHA256SUMS.txt)
+          mv SHA256SUMS.txt release/
+          cat release/SHA256SUMS.txt
+
+      - name: Notes
+        run: |
+          set -euo pipefail
+          unzip -p release/Framecut-windows-x64.zip Framecut/build.txt | tr -d '\r' > build.txt
+          grep -qF "Framecut $VERSION build record" build.txt || { echo "::error::the package isn't version $VERSION"; cat build.txt; exit 1; }
+          {
+            echo "**Framecut-Setup-windows-x64.exe** installs Framecut for the current user, without administrator rights. **Framecut-windows-x64.zip** is the same program as a folder. Windows 10 or 11, 64-bit."
+            echo
+            if grep -qE '^Signed +no' build.txt; then
+              echo "This build isn't signed: Windows may say it protected your PC. *More info*, then *Run anyway*, starts the setup. Compare the download with \`SHA256SUMS.txt\` first."
+              echo
+            fi
+            echo "Framecut includes FFmpeg under the LGPL version 3; \`licenses\\FFmpeg-SOURCE.txt\` in the program folder says where its source is. \`Framecut-symbols-windows-x64.zip\` is only for reading crash reports."
+          } > notes.md
+          cat notes.md
+
+      # --draft: nobody but the repository's writers sees it, and nothing here publishes it.
+      - name: Draft
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" \
+            --title "Framecut $VERSION" --notes-file notes.md --generate-notes | tee url.txt
+          {
+            echo "### Draft of Framecut $VERSION"
+            echo
+            echo "Not published. Read the notes, try the setup, then press Publish: $(cat url.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"

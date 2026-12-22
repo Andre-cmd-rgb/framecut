@@ -214,3 +214,14 @@ scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/sandbox-test.
 
 Still manual: the dialogs themselves (install, update, repair, the launcher's messages), an
 unsupported GPU, no audio device, mixed DPI, and a second physical machine.
+
+## Releasing
+
+The workflow **Release** (`.github/workflows/release.yml`; Actions > Release > Run workflow, or
+push a tag `v<version>` matching `Cargo.toml`) builds the package, runs the tests above on a
+fresh machine and puts the tested setup and zip, the debug symbols, `SHA256SUMS.txt` and
+generated notes on a **draft** GitHub release. It never publishes: read the notes, try the setup,
+then press Publish. It stops before building if that version already has a release or draft, or if
+FFmpeg's source and build aren't where the package's `FFmpeg-SOURCE.txt` says (run **Mirror
+FFmpeg** once per pin, see [`third_party/README.md`](../third_party/README.md)). Its packages
+aren't signed: the runner has no certificate.
