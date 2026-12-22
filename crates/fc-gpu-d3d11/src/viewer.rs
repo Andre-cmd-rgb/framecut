@@ -353,6 +353,9 @@ struct Inner {
     /// Repairs in a row (see [`RECOVERED_AFTER`]). Changed by the viewer's thread alone.
     repairs: AtomicU32,
     on_target_change: TargetListener,
+    /// Replacement swap chains to fail, for tests.
+    #[cfg(test)]
+    fail_chains: AtomicU32,
 }
 
 /// The viewer's child window. Dropping it closes the window, on any thread.
@@ -578,6 +581,7 @@ impl Inner {
     /// frame plans, or here for a frame it holds itself.
     fn repair(self: &Arc<Inner>) {
         let attempt = self.repairs.load(Ordering::Relaxed).saturating_add(1);
+        let device = self.wanted().gpu.device.id();
         let result = self.rebuild();
         if matches!(result, Ok(false)) {
             return;
@@ -585,13 +589,21 @@ impl Inner {
         self.repairs.store(attempt, Ordering::Relaxed);
         if let Err(e) = result {
             let again = self.presenter().keeps_trying(attempt);
-            let closing = {
+            let (closing, moved) = {
                 let mut w = self.wanted();
                 w.repair |= again;
-                w.closing
+                (w.closing, w.gpu.device.id() != device)
             };
-            if !closing && attempt <= REPAIR_ATTEMPTS {
+            if closing {
+                return;
+            }
+            if attempt <= REPAIR_ATTEMPTS {
                 log::warn!("cannot restore the viewer (attempt {attempt}): {e}");
+            }
+            if moved {
+                // On a new device, only its swap chain is missing: what others still hold of
+                // the old one may be in the way.
+                self.on_target_change.notify();
             }
             return;
         }
@@ -650,6 +662,14 @@ impl Inner {
             .map_or(old, |renderer| Arc::clone(renderer.device()));
         let size = self.wanted().size;
         let chain = Chain::new(&device, HWND(self.hwnd as *mut _), size);
+        #[cfg(test)]
+        let chain = match self.fail_chains.load(Ordering::Relaxed) {
+            0 => chain,
+            n => {
+                self.fail_chains.store(n - 1, Ordering::Relaxed);
+                Err(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.into())
+            }
+        };
 
         let mut p = self.presenter();
         if let Some(renderer) = renderer {
@@ -803,6 +823,8 @@ impl Viewer {
             }),
             repairs: AtomicU32::new(0),
             on_target_change: TargetListener::default(),
+            #[cfg(test)]
+            fail_chains: AtomicU32::new(0),
         });
         let worker = Arc::clone(&inner);
         std::thread::Builder::new()
@@ -1256,6 +1278,32 @@ mod tests {
                 kept.strong_count() == 0
             });
         }
+    }
+
+    /// Paused, whoever binds plans hasn't noticed the loss, and what it holds of the old device
+    /// may be what keeps the window from getting a swap chain on the new one.
+    #[test]
+    fn a_new_device_is_announced_before_its_swap_chain_works() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        let inner = Arc::downgrade(&viewer.inner);
+        viewer.set_on_target_change(move || {
+            let inner = inner.upgrade().expect("the viewer");
+            let device = inner.wanted().gpu.device.id();
+            let _ = tx.send((device, inner.repairs.load(Ordering::Relaxed)));
+        });
+        viewer.inner.fail_chains.store(3, Ordering::Relaxed);
+        let old = viewer.device();
+        old.watch().pretend_lost(DXGI_ERROR_DEVICE_REMOVED);
+        let (device, repairs) = wait_for(&changes, "word of the new device");
+        assert_ne!(device, old.id());
+        assert_eq!(repairs, 1);
+        let drawable = wait_for(&changes, "word that it can be drawn on");
+        assert_eq!(drawable, (device, 4));
+        assert!(viewer.clear().is_ok());
     }
 
     /// Playing, the next frame's resize often works before the repair gets its turn.
