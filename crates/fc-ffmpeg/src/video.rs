@@ -1147,6 +1147,12 @@ impl FfmpegVideoSession {
             let hw_kind = HwDeviceKind::from_pixel_format(frame.get().format);
             if !self.verified {
                 if let (Some(dev), None) = (&self.decoder.hw, hw_kind) {
+                    if let Some(loss) = self.lost_device() {
+                        // It turns everything down; the next one may be at its address.
+                        drop(frame);
+                        self.start_over();
+                        return Err(ff_err("hardware decode", loss));
+                    }
                     // The device opened but this stream decoded in software (for example HEVC
                     // 4:2:2 on a GPU without that profile). Remember that for this device,
                     // then decode again in software from the same place, with proper threads.

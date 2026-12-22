@@ -518,6 +518,14 @@ fn a_failing_device_is_not_damage() {
         kind: fc_media::DeviceLossKind::Hung,
         code: -1,
     };
+    // A lost device turns down streams it could decode; its replacement isn't to know.
+    let (mut s, key) = turned_down(&f, HardwarePreference::Prefer);
+    s.prefs.device = Some(Arc::new(Device(Some(loss))));
+    for _ in 0..2 {
+        let e = s.next_frame().unwrap_err();
+        assert!(e.to_string().contains("stopped responding"), "{e}");
+    }
+    assert!(!hw::was_rejected(key, s.decoder.format.unwrap()));
     for damage in [DamagePolicy::Tolerate, DamagePolicy::Report] {
         // What a decoder's refusal of an intact packet looks like.
         let refusing = |loss| {
