@@ -370,8 +370,17 @@ impl Edit {
             Edit::AddTransition { .. } => "Add transition",
             Edit::SetTransition { .. } => "Change transition",
             Edit::RemoveTransition { .. } => "Remove transition",
-            Edit::PlaceGenerator { .. } | Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator",
-            Edit::SetGenerator { .. } => "Change generator",
+            Edit::PlaceGenerator { generator, .. }
+            | Edit::PlaceGeneratorOnNewTrack { generator, .. } => match generator {
+                g if g.is_title() => "Add title",
+                g if g.solid_rgb().is_some() => "Add solid color",
+                _ => "Add generator",
+            },
+            Edit::SetGenerator { generator, .. } => match generator {
+                g if g.is_title() => "Change title",
+                g if g.solid_rgb().is_some() => "Change solid color",
+                _ => "Change generator",
+            },
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
             // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
