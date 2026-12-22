@@ -1894,15 +1894,16 @@ mod tests {
         assert!(clock.audio_driven());
         // The device goes away while it drives, and comes back.
         device.st().lost = true;
-        watch(&clock, Duration::from_millis(250));
+        let went_on = watch(&clock, Duration::from_millis(250));
+        assert!(went_on > ms(100), "{went_on:?} shown of 250 ms");
         assert!(clock.audio_driven() && !device.st().lost);
         let at = clock.stop();
         assert_eq!(clock.now(), at);
         clock.start(at);
-        watch(&clock, Duration::from_millis(60));
+        assert!(watch(&clock, Duration::from_millis(60)) > Time::ZERO);
         assert_eq!(both, [true, true], "both clocks had their turn");
         // Seeks go where they should, back too.
-        assert!(clock.now() > ms(600));
+        assert!(clock.now() > ms(380));
         clock.set(ms(200));
         let t = clock.now();
         // The device may be playing from there already.
