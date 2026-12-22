@@ -24,14 +24,18 @@ FFmpeg (app\av*.dll, app\sw*.dll)
 ---------------------------------
 
 Framecut uses the FFmpeg libraries (https://ffmpeg.org), which are licensed under the GNU
-Lesser General Public License, version 3 (licenses\FFmpeg-LICENSE.txt). The DLLs are an
-unmodified LGPL build without GPL components; licenses\THIRD-PARTY.md names the exact FFmpeg
-version, where its source code and build scripts are, and the checksum of the download.
+Lesser General Public License, version 3 (licenses\FFmpeg-LICENSE.txt), a set of additions to
+the GNU General Public License, version 3 (licenses\GPL-3.0.txt). The DLLs are an unmodified
+LGPL build without GPL components. licenses\FFmpeg-SOURCE.txt names the exact version, where to
+download its source code and build scripts, the build options and the checksum of the build.
+licenses\FFmpeg-LIBRARIES.txt lists the libraries built into FFmpeg with their source and
+licenses.
 
 Framecut links these libraries dynamically and uses them only through their public
 interface. You may replace them with your own build of the same FFmpeg version: the launcher
 then reports that the files differ from the installed ones and offers "Start anyway", and
-app\framecut.exe can also be started directly.
+app\framecut.exe can also be started directly. You may modify the libraries for your own use,
+and reverse engineer Framecut as far as debugging such modifications needs.
 
 
 Fonts (built into the program)
@@ -41,8 +45,9 @@ Inter, Noto Sans Arabic and Noto Sans Tifinagh, under the SIL Open Font License 
 licenses\Inter-LICENSE.txt and licenses\Noto*-LICENSE.txt.
 
 
-Rust crates (built into the program)
-------------------------------------
+Rust crates and standard library (built into the program)
+---------------------------------------------------------
 
 licenses\RUST-CRATES.txt lists every open-source Rust crate compiled into Framecut's
 executables, with its license and the license and notice files it ships.
+licenses\RUST-STANDARD-LIBRARY.html does the same for the Rust standard library.

@@ -88,7 +88,10 @@ impl Payload {
         }
         let index_at = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
         let index_len = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
-        if index_len > 16 << 20 || base + index_at + index_len > len {
+        let index_end = base
+            .checked_add(index_at)
+            .and_then(|at| at.checked_add(index_len));
+        if index_len > 16 << 20 || index_end.is_none_or(|end| end > len) {
             return Err(Error::Damaged("index out of range".into()));
         }
         let mut index = vec![0u8; index_len as usize];
@@ -402,11 +405,24 @@ mod tests {
         assert!(Payload::open(&bare).unwrap().is_none());
         drop(payload);
 
+        // An index said to be anywhere, even where adding it up overflows, is damage.
+        let bytes = fs::read(&setup).unwrap();
+        let broken = dir.join("broken.exe");
+        for index_at in [u64::MAX, u64::MAX - 40, bytes.len() as u64] {
+            let mut bytes = bytes.clone();
+            let field = tiny_image().len() + 8;
+            bytes[field..field + 8].copy_from_slice(&index_at.to_le_bytes());
+            fs::write(&broken, &bytes).unwrap();
+            assert!(
+                matches!(Payload::open(&broken), Err(Error::Damaged(_))),
+                "{index_at}"
+            );
+        }
+
         // A flipped byte inside a stream is caught.
         let mut bytes = fs::read(&setup).unwrap();
         let at = tiny_image().len() + HEADER_LEN as usize + 100;
         bytes[at] ^= 0xff;
-        let broken = dir.join("broken.exe");
         fs::write(&broken, &bytes).unwrap();
         let payload = Payload::open(&broken).unwrap().unwrap();
         assert!(matches!(payload.verify(), Err(Error::Damaged(_))));
