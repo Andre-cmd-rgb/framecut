@@ -355,7 +355,10 @@ impl Shared {
                 self.progress(job_id, done, duration);
             }
         })?;
-        let _ = self.cache.store(&key, &waveform);
+        // Another file may have taken the path's place while this one was read.
+        if FileStamp::read(&path).is_ok_and(|now| now == stamp) {
+            let _ = self.cache.store(&key, &waveform);
+        }
         Ok((key, Arc::new(waveform), false))
     }
 
