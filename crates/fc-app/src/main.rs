@@ -11,12 +11,15 @@
 //! reaches a clean quit, or the end of the user's Windows session, is reported at the next
 //! start.
 //!
-//! Usage: `framecut [--demo] [project.framecut]`. The demo project also opens on first launch.
+//! Usage: `framecut [--demo] [project.framecut | files and folders to import]`. Without a
+//! project it starts with an empty one; `--demo` fills it with made-up clips, for trying the
+//! editor and for screenshots.
 //!
 //! Release builds are Windows GUI programs: no console window opens, and the log replaces
 //! stderr. Debug builds keep the console.
 
 mod alerts;
+mod append;
 mod commands;
 mod delivery;
 mod demo;
@@ -31,25 +34,33 @@ mod grade;
 mod grading;
 mod held_keys;
 mod icons;
+mod images;
+mod imports;
 mod levels;
 mod library;
 mod live_edit;
 mod media;
+mod media_bin;
+mod media_problems;
 mod names;
 mod notice;
 mod paths;
 mod platform;
 mod playback;
 mod power;
+mod profiles;
 mod project_commands;
 mod project_file;
 mod project_save;
 mod recovery;
+mod relink;
 mod report;
 mod resolver;
 mod selection;
 mod settings;
 mod source_frames;
+mod sources;
+mod start;
 mod stats;
 #[cfg(test)]
 mod testing;
@@ -139,23 +150,17 @@ fn main() {
     // Not args(): a project path that isn't valid Unicode (Windows allows lone surrogates)
     // would make it panic.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let force_demo = args.iter().any(|a| a == "--demo");
-    let open = args
+    let demo = args.iter().any(|a| a == "--demo");
+    let open: Vec<PathBuf> = args
         .iter()
-        .find(|a| !a.as_encoded_bytes().starts_with(b"--"))
-        .map(PathBuf::from);
+        .filter(|a| !a.as_encoded_bytes().starts_with(b"--"))
+        .map(PathBuf::from)
+        .collect();
     let settings_path = Settings::default_path();
-    let (settings, existed) = settings_path
+    let settings = settings_path
         .as_deref()
         .map(Settings::load)
         .unwrap_or_default();
-    if !existed && let Some(path) = &settings_path {
-        // Remember that Framecut has run, so the demo opens only the first time.
-        if let Err(e) = settings.save(path) {
-            log::warn!("cannot save settings to {}: {e}", path.display());
-        }
-    }
-    let demo = force_demo || (!existed && open.is_none());
     if let Err(e) = diagnostics::apply_crash_dumps(diag.as_ref(), settings.crash_dumps) {
         log::warn!("crash dumps: {e}");
     }

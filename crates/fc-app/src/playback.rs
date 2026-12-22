@@ -148,13 +148,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A source clip as a one-clip sequence, so the engine plays it like a timeline: `duration`
-/// of the clip on V1 (and A1 when it has sound), in whole frames of `rate`. The first frame
-/// shows the picture at source time `offset`, the middle of the sound it plays with. The
-/// sequence lives in its own small project, so the clip's media id is local; [`Remap`]
-/// translates it back.
+/// of the clip on V1 and A1, or only on one of them when it has only a picture or only sound,
+/// in whole frames of `rate`. The first frame shows the picture at source time `offset`, the
+/// middle of the sound it plays with. The sequence lives in its own small project, so the
+/// clip's media id is local; [`Remap`] translates it back.
 fn source_sequence(
     rate: FrameRate,
     duration: Time,
+    has_video: bool,
     has_audio: bool,
     offset: Time,
 ) -> Option<(Sequence, MediaId)> {
@@ -169,11 +170,11 @@ fn source_sequence(
     // The rate comes from the media: one a project could not hold gives no source program.
     let seq = project.try_add_sequence("Source", rate).ok()?;
     let sound = offset - rate.frame_duration().scale(Rational::new(1, 2));
-    let kinds: &[(TrackKind, Time)] = &[
-        (TrackKind::Video, offset),
-        (TrackKind::Audio, sound.max(Time::ZERO)),
+    let kinds = [
+        has_video.then_some((TrackKind::Video, offset)),
+        has_audio.then_some((TrackKind::Audio, sound.max(Time::ZERO))),
     ];
-    for &(kind, start) in &kinds[..1 + usize::from(has_audio)] {
+    for (kind, start) in kinds.into_iter().flatten() {
         let created = project
             .apply(seq, Edit::AddTrack { kind, index: None })
             .ok()?;
@@ -227,10 +228,12 @@ fn build(program: Program, resolver: &Arc<dyn SourceResolver>) -> Option<Loaded>
             media,
             frame_rate,
             duration,
+            has_video,
             has_audio,
             offset,
         } => {
-            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio, *offset)?;
+            let (seq, local) =
+                source_sequence(*frame_rate, *duration, *has_video, *has_audio, *offset)?;
             let remap: Arc<dyn SourceResolver> = Arc::new(Remap {
                 local,
                 media: *media,
@@ -675,7 +678,7 @@ mod tests {
         let half = rate.frame_duration().scale(Rational::new(1, 2));
         // 2.5 frames long: two whole frames.
         let d = rate.time_of_frame(2) + half;
-        let (seq, local) = source_sequence(rate, d, true, half).unwrap();
+        let (seq, local) = source_sequence(rate, d, true, true, half).unwrap();
         assert_eq!(seq.duration(), rate.time_of_frame(2));
         assert_eq!(seq.tracks_of(TrackKind::Video).count(), 1);
         assert_eq!(seq.tracks_of(TrackKind::Audio).count(), 1);
@@ -685,10 +688,15 @@ mod tests {
         assert_eq!(m.video[0].source_time, rate.time_of_frame(1) + half);
         assert_eq!(m.audio.len(), 1);
         assert_eq!(m.audio[0].source_time, rate.time_of_frame(1));
-        let (silent, _) = source_sequence(rate, d, false, half).unwrap();
+        let (silent, _) = source_sequence(rate, d, true, false, half).unwrap();
         assert_eq!(silent.tracks_of(TrackKind::Audio).count(), 0);
+        // Music: no picture track, so the viewer shows nothing rather than a missing clip.
+        let (music, local) = source_sequence(rate, d, false, true, half).unwrap();
+        assert_eq!(music.tracks_of(TrackKind::Video).count(), 0);
+        assert_eq!(music.duration(), rate.time_of_frame(2));
+        assert_eq!(music.at(Time::ZERO).audio[0].media, local);
         // Shorter than a frame: nothing to play.
-        assert!(source_sequence(rate, half, true, half).is_none());
+        assert!(source_sequence(rate, half, true, true, half).is_none());
     }
 
     #[derive(Debug)]
@@ -716,6 +724,14 @@ mod tests {
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
         }
+        fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
+            (media == self.0).then(|| AudioSource {
+                path: "x.wav".into(),
+                stream: 0,
+                start: Time::ZERO,
+                format: None,
+            })
+        }
     }
 
     #[test]
@@ -730,6 +746,9 @@ mod tests {
                 .is_some()
         );
         assert!(r.original(MediaId(1)).is_some());
+        // Its sound comes from where the catalog says, not from the picture's file.
+        assert_eq!(r.audio(MediaId(1), false).unwrap().path, Path::new("x.wav"));
+        assert!(r.audio(MediaId(7), false).is_none());
         assert!(
             r.preview(MediaId(7), PreviewCeiling::ProxyAtViewerSize)
                 .is_none()
@@ -739,7 +758,8 @@ mod tests {
     #[test]
     fn still_times_snap_and_clamp() {
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false, Time::ZERO).unwrap();
+        let (seq, _) =
+            source_sequence(rate, rate.time_of_frame(10), true, false, Time::ZERO).unwrap();
         assert_eq!(
             still_time(&seq, rate.time_of_frame(3) + Time::from_secs_int(0)),
             rate.time_of_frame(3)
@@ -753,7 +773,7 @@ mod tests {
         // A source two and a half frames long plays two: its last picture is frame 1, also
         // for a seek to the half frame the UI's scrub bar still reaches.
         let half = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (short, _) = source_sequence(rate, half, false, Time::ZERO).unwrap();
+        let (short, _) = source_sequence(rate, half, true, false, Time::ZERO).unwrap();
         assert_eq!(
             still_time(&short, rate.time_of_frame(2)),
             rate.time_of_frame(1)
@@ -903,7 +923,8 @@ mod tests {
             }
         };
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), false, Time::ZERO).unwrap();
+        let (seq, _) =
+            source_sequence(rate, Time::from_secs_int(10), true, false, Time::ZERO).unwrap();
         let timeline = hub.transport(Slot::Timeline);
         timeline.load(Program::Timeline(seq));
         timeline.activate();
@@ -977,12 +998,14 @@ mod tests {
         };
 
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true, Time::ZERO).unwrap();
+        let (seq, _) =
+            source_sequence(rate, Time::from_secs_int(10), true, true, Time::ZERO).unwrap();
         timeline.load(Program::Timeline(seq.clone()));
         source.load(Program::Source {
             media: MediaId(3),
             frame_rate: rate,
             duration: Time::from_secs_int(4),
+            has_video: true,
             has_audio: false,
             offset: Time::ZERO,
         });

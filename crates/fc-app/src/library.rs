@@ -3,16 +3,20 @@
 //! Folders and files are imported by `fc-catalog`'s [`Importer`]: each clip is reported the
 //! moment it is probed, with its recording day, input profile and proxy pairing. Thumbnails
 //! come from its [`Thumbnailer`]. Both report on their own threads; small forwarding threads
-//! block on those channels and pass events to the UI's channel, so nothing polls.
+//! block on those channels and pass events to the UI's channel, so nothing polls. Nothing here
+//! looks at a file on the caller's thread: a disk or a network share may take seconds.
 //!
 //! Thumbnails are requested at background priority and promoted to visible priority when
 //! their slot is on screen (see [`ThumbnailQueue::on_screen`]). On battery only visible ones
 //! run; plugged in, the rest follow.
 //!
 //! Catalog entries use the project's [`MediaId`]s: a new original is registered with
-//! `Project::add_media` and the catalog entry takes the same id.
+//! `Project::add_media` and the catalog entry takes the same id. The project's media
+//! references decide what a source is: its path, the user's choices for it and the identity of
+//! its content. A file that is not that source never becomes its catalog entry
+//! ([`Arrival::Changed`]), and [`Library::reconcile`] follows an undo.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -23,9 +27,9 @@ use std::sync::mpsc::Receiver;
 
 use fc_catalog::import::verification_preferences;
 use fc_catalog::{
-    Catalog, CatalogEntry, ImportEvent, ImportJob, ImportOptions, ImportedClip, Importer,
-    PairingStatus, ProbeCache, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket,
-    Thumbnailer, UserOverrides,
+    Catalog, CatalogEntry, IdentityCheck, IdentityDifference, ImportControl, ImportEvent,
+    ImportJob, ImportOptions, ImportedClip, Importer, PairingStatus, ProbeCache, SavedSource,
+    SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket, Thumbnailer,
 };
 use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
@@ -33,9 +37,9 @@ use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
 use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
-use serde_json::Value;
 
-use crate::media::{MediaItem, Thumbnail};
+use crate::media::MediaItem;
+use crate::profiles::color_note;
 
 /// What the catalog's workers report, forwarded to the UI.
 #[derive(Debug)]
@@ -44,11 +48,76 @@ pub enum LibraryEvent {
         /// The catalog generation the import started in; events from before the last
         /// [`Library::clear`] belong to another project and are dropped.
         generation: u64,
-        /// The folder or files the import started from, for messages.
-        source: String,
+        /// The job it comes from; [`ON_DEMAND`] for a check of one clip's proxy.
+        job: u64,
         event: ImportEvent,
     },
     Thumbnail(ThumbnailEvent),
+}
+
+/// The job number of proxy checks on demand, which belong to no import.
+pub const ON_DEMAND: u64 = 0;
+
+/// What a file that was read turned out to be for the project.
+#[derive(Debug, PartialEq)]
+pub enum Arrival {
+    /// A new source: it was added to the project.
+    New(MediaId),
+    /// A source the project has.
+    Known(MediaId),
+    /// Another file, where a source of the project was. Nothing was taken from it.
+    Changed(MediaId, Vec<IdentityDifference>),
+    /// The footage of a source the project has, under another path. Nothing was added.
+    Copy { of: MediaId, path: PathBuf },
+}
+
+/// The project's sources by path and by content, to recognize footage it already has. Read
+/// from the project once per batch of files, not once per file.
+#[derive(Debug, Default)]
+pub struct Footage {
+    by_path: HashMap<PathBuf, Vec<MediaId>>,
+    by_content: HashMap<(u32, u64, String), MediaId>,
+}
+
+impl Footage {
+    pub fn of(project: &Project) -> Footage {
+        let mut footage = Footage::default();
+        for m in project.media() {
+            footage.add(
+                m.id(),
+                &m.path,
+                SavedSource::from_metadata(&m.metadata).identity.as_ref(),
+            );
+        }
+        footage
+    }
+
+    fn add(&mut self, id: MediaId, path: &Path, identity: Option<&SourceIdentity>) {
+        self.by_path.entry(path.to_path_buf()).or_default().push(id);
+        if let Some(i) = identity {
+            self.by_content
+                .entry((i.format, i.size, i.slices.clone()))
+                .or_insert(id);
+        }
+    }
+
+    fn find(&self, identity: Option<&SourceIdentity>) -> Option<MediaId> {
+        let i = identity?;
+        let content = (i.format, i.size, i.slices.clone());
+        self.by_content.get(&content).copied()
+    }
+}
+
+/// What an edit, an undo or a redo changed about the project's sources
+/// ([`Library::reconcile`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct Reconciled {
+    /// Sources read another way now (another input profile).
+    pub changed: HashSet<MediaId>,
+    /// Sources that are another file now, or are back: their files have to be read.
+    pub reread: Vec<MediaId>,
+    /// Sources that left the project.
+    pub gone: Vec<MediaId>,
 }
 
 /// Pending thumbnails, shared with the slots that show them so a slot that scrolls into view
@@ -121,6 +190,22 @@ impl<K: Copy + Eq + Hash> ThumbnailQueue<K> {
         Some(key)
     }
 
+    fn cancel(&self, key: K) {
+        if let Some((t, _)) = self.0.borrow_mut().remove(&key) {
+            t.cancel();
+        }
+    }
+
+    fn cancel_where(&self, which: impl Fn(&K) -> bool) {
+        self.0.borrow_mut().retain(|k, (t, _)| {
+            let goes = which(k);
+            if goes {
+                t.cancel();
+            }
+            !goes
+        });
+    }
+
     fn cancel_all(&self) {
         for (_, (t, _)) in self.0.borrow_mut().drain() {
             t.cancel();
@@ -161,8 +246,9 @@ pub struct Library {
     events: UnboundedSender<LibraryEvent>,
     power: PowerProfile,
     verifying: HashSet<MediaId>,
-    /// Imports of the current project that have not reported `Finished`.
-    imports: Cell<usize>,
+    /// Jobs of the current project that have not reported `Finished`.
+    jobs: HashMap<u64, ImportControl>,
+    last_job: u64,
     /// Bumped by [`Library::clear`]; running imports of an older generation stop.
     generation: Arc<AtomicU64>,
 }
@@ -206,7 +292,8 @@ impl Library {
             events,
             power: *power,
             verifying: HashSet::new(),
-            imports: Cell::new(0),
+            jobs: HashMap::new(),
+            last_job: ON_DEMAND,
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -228,51 +315,55 @@ impl Library {
         self.verifying.contains(&media)
     }
 
-    /// Imports folders (with subfolders) and files in the background. Each folder is one job;
-    /// loose files share one.
-    pub fn import(&self, paths: &[PathBuf]) {
-        let mut files = Vec::new();
-        for p in paths {
-            if p.is_dir() {
-                let job = self
-                    .importer
-                    .import_folder(p, &self.power, ImportOptions::default());
-                self.forward_job(display_name(p), job);
-            } else if p.is_file() {
-                files.push(p.clone());
-            }
-        }
-        self.import_files(files);
+    /// For looking files up off this thread: relinking, checks before an export.
+    pub fn importer(&self) -> &Importer {
+        &self.importer
     }
 
-    /// Imports `files` in the background as one job. The caller knows they are files (a
-    /// project being opened looked off the UI thread): none is looked at again here.
-    pub fn import_files(&self, files: Vec<PathBuf>) {
-        if files.is_empty() {
-            return;
-        }
-        let source = match files.as_slice() {
-            [one] => display_name(one),
-            many => format!("{} files", many.len()),
-        };
+    /// Imports folders (with subfolders) and files in the background, as one job. Returns its
+    /// number.
+    pub fn import(&mut self, paths: Vec<PathBuf>) -> u64 {
         let job = self
             .importer
-            .import_files(files, &self.power, ImportOptions::default());
-        self.forward_job(source, job);
+            .import_paths(paths, &self.power, ImportOptions::default());
+        self.follow(job)
     }
 
-    /// Whether an import of this project is still running (its proxies are being checked).
+    /// Reads the project's own source `files` in the background as one job, looking at their
+    /// content again so that another file at a source's path is noticed.
+    pub fn read_sources(&mut self, files: Vec<PathBuf>) -> Option<u64> {
+        if files.is_empty() {
+            return None;
+        }
+        let options = ImportOptions {
+            recheck_content: true,
+            ..ImportOptions::default()
+        };
+        let job = self.importer.import_files(files, &self.power, options);
+        Some(self.follow(job))
+    }
+
+    /// Whether sources of this project are being read or their proxies checked.
     pub fn is_importing(&self) -> bool {
-        self.imports.get() > 0
+        !self.jobs.is_empty()
     }
 
-    /// An import of the current project reported `Finished`.
-    pub fn import_finished(&self) {
-        self.imports.set(self.imports.get().saturating_sub(1));
+    /// Stops `job`: what it read already stays. It still reports `Finished`.
+    pub fn cancel(&self, job: u64) {
+        if let Some(control) = self.jobs.get(&job) {
+            control.cancel();
+        }
     }
 
-    fn forward_job(&self, source: String, job: ImportJob) {
-        self.imports.set(self.imports.get() + 1);
+    /// `job` reported `Finished`.
+    pub fn job_finished(&mut self, job: u64) {
+        self.jobs.remove(&job);
+    }
+
+    fn follow(&mut self, job: ImportJob) -> u64 {
+        self.last_job += 1;
+        let id = self.last_job;
+        self.jobs.insert(id, job.control());
         let tx = self.events.clone();
         let current = Arc::clone(&self.generation);
         let generation = current.load(Ordering::Acquire);
@@ -288,7 +379,7 @@ impl Library {
                     }
                     let e = LibraryEvent::Import {
                         generation,
-                        source: source.clone(),
+                        job: id,
                         event,
                     };
                     if tx.unbounded_send(e).is_err() {
@@ -298,44 +389,164 @@ impl Library {
             });
         if let Err(e) = spawned {
             log::error!("cannot follow the import: {e}");
-            self.import_finished();
+            // Nothing will report for it: say so as the job would have.
+            let failed = |event| {
+                let _ = self.events.unbounded_send(LibraryEvent::Import {
+                    generation,
+                    job: id,
+                    event,
+                });
+            };
+            failed(ImportEvent::Failed {
+                path: PathBuf::new(),
+                kind: fc_catalog::FailureKind::Internal,
+                error: e.to_string(),
+            });
+            failed(ImportEvent::Finished(Default::default()));
         }
+        id
     }
 
-    /// Adds or refreshes a probed clip under the project's id for its file, registering new
-    /// files with the project. Returns the id and whether the project gained a source.
-    pub fn add_clip(&mut self, project: &mut Project, clip: ImportedClip) -> (MediaId, bool) {
+    /// Takes a clip that was read: refreshes the project's sources at its path, or registers
+    /// it as a new one. A file that is not the source the project knows changes nothing, and
+    /// neither does a copy of footage it has (`footage`, which learns the new ones). Without
+    /// `adding`, a file that is none of the project's sources (any more) is ignored.
+    pub fn add_clip(
+        &mut self,
+        project: &mut Project,
+        footage: &mut Footage,
+        clip: ImportedClip,
+        adding: bool,
+    ) -> Vec<Arrival> {
         let path = clip.path().to_path_buf();
-        if let Some(id) = self.catalog.find_by_path(&path) {
-            let _ = self.catalog.relink(id, clip);
-            return (id, false);
+        let there = footage.by_path.get(&path);
+        let known: Vec<(MediaId, SavedSource)> = there
+            .into_iter()
+            .flatten()
+            .filter_map(|id| project.media_ref(*id))
+            .map(|m| (m.id(), SavedSource::from_metadata(&m.metadata)))
+            .collect();
+        if known.is_empty() {
+            if !adding {
+                return Vec::new();
+            }
+            if let Some(of) = footage.find(clip.original.identity())
+                && self.is_copy(project, of, &clip)
+            {
+                return vec![Arrival::Copy { of, path }];
+            }
+            let id = project.add_media(&path);
+            footage.add(id, &path, clip.original.identity());
+            self.place(id, clip, SavedSource::default());
+            return vec![Arrival::New(id)];
         }
-        let existing = project
-            .media()
-            .iter()
-            .find(|m| m.path == path && self.catalog.get(m.id()).is_none())
-            .map(|m| (m.id(), saved_overrides(&m.metadata)));
-        let (id, added) = match existing {
-            Some((id, overrides)) => {
-                let _ = self.catalog.insert(id, clip);
-                if let (Some(o), Some(slot)) = (overrides, self.catalog.overrides_mut(id)) {
-                    *slot = o;
-                }
-                (id, false)
+        let mut out = Vec::with_capacity(known.len());
+        for (id, saved) in known {
+            let found = clip.original.identity();
+            if let Some(IdentityCheck::Changed(differences)) =
+                saved.identity.as_ref().map(|i| i.check(found))
+            {
+                self.forget(id);
+                out.push(Arrival::Changed(id, differences));
+                continue;
             }
-            None => {
-                let id = project.add_media(&path);
-                let _ = self.catalog.insert(id, clip);
-                (id, true)
-            }
-        };
-        (id, added)
+            self.place(id, clip.clone(), saved);
+            out.push(Arrival::Known(id));
+        }
+        out
     }
 
-    /// Asks for `media`'s thumbnail unless one is already on its way.
-    pub fn request_thumbnail(&self, media: MediaId) {
-        if self.thumbnails.is_pending(media) {
+    /// Whether `clip`, whose identity is that of the source `of`, is its footage. Files of
+    /// sound can look like each other without being the same (the stems of one mix), so one is
+    /// only taken for a source the project is missing, of the same name.
+    fn is_copy(&self, project: &Project, of: MediaId, clip: &ImportedClip) -> bool {
+        let distinctive = clip
+            .original
+            .identity()
+            .is_some_and(SourceIdentity::is_distinctive);
+        distinctive
+            || self.catalog.get(of).is_none()
+                && project
+                    .media_ref(of)
+                    .is_some_and(|m| m.path.file_name() == clip.path().file_name())
+    }
+
+    /// Makes `clip` the catalog's entry for the project's source `id`, read as `saved` says.
+    pub fn place(&mut self, id: MediaId, clip: ImportedClip, saved: SavedSource) {
+        // A proxy check still running is about the file before.
+        self.verifying.remove(&id);
+        let placed = if self.catalog.get(id).is_some() {
+            self.catalog.relink(id, clip).map(|_| ())
+        } else {
+            self.catalog.insert(id, clip)
+        };
+        if let Err(e) = placed {
+            log::error!("the catalog refused {id}: {e}");
             return;
+        }
+        if let Some(o) = self.catalog.overrides_mut(id) {
+            *o = saved.overrides;
+        }
+    }
+
+    /// The source `id` has no usable file: whatever is shown or played for it stops.
+    pub fn forget(&mut self, id: MediaId) {
+        self.catalog.remove(id);
+        self.verifying.remove(&id);
+        self.cancel_pictures(id);
+    }
+
+    /// Withdraws the thumbnails asked for `id`: they would show what it was before.
+    pub fn cancel_pictures(&self, id: MediaId) {
+        self.thumbnails.cancel(id);
+        self.heads.cancel_where(|k| k.0 == id);
+    }
+
+    /// Follows an edit, an undo or a redo that touched the sources `ids`: whether they are in
+    /// the project, which file each one is, and the user's choices for it. A source that is
+    /// another file now is forgotten until it is read again.
+    pub fn reconcile(&mut self, project: &mut Project, ids: &[MediaId]) -> Reconciled {
+        let mut out = Reconciled::default();
+        for &id in ids {
+            let Some(m) = project.media_ref(id) else {
+                self.forget(id);
+                out.gone.push(id);
+                continue;
+            };
+            let saved = SavedSource::from_metadata(&m.metadata);
+            // Without an entry its file could not be used, or was another one than the project
+            // knew: that may be different now.
+            let entry = self.catalog.get(id).filter(|e| {
+                let other = saved
+                    .identity
+                    .as_ref()
+                    .is_some_and(|i| matches!(i.check(e.identity()), IdentityCheck::Changed(_)));
+                e.path() == m.path && !other
+            });
+            let Some(entry) = entry else {
+                self.forget(id);
+                out.reread.push(id);
+                continue;
+            };
+            if entry.overrides != saved.overrides {
+                out.changed.insert(id);
+                if let Some(o) = self.catalog.overrides_mut(id) {
+                    *o = saved.overrides;
+                }
+            }
+            // What the catalog measured since the step was made went back too.
+            if let Some(entry) = self.catalog.get(id) {
+                sync_media_ref(project, entry);
+            }
+        }
+        out
+    }
+
+    /// Asks for `media`'s thumbnail unless one is already on its way. It waits at background
+    /// priority until [`ThumbnailQueue::on_screen`] promotes it. Returns whether one can come.
+    pub fn request_thumbnail(&self, media: MediaId) -> bool {
+        if self.thumbnails.is_pending(media) {
+            return true;
         }
         match self
             .catalog
@@ -346,8 +557,12 @@ impl Library {
                     .thumbnailer
                     .request(spec, ThumbnailPriority::Background);
                 self.thumbnails.insert(media, ticket);
+                true
             }
-            Err(e) => log::warn!("no thumbnail for {media}: {e}"),
+            Err(e) => {
+                log::warn!("no thumbnail for {media}: {e}");
+                false
+            }
         }
     }
 
@@ -404,7 +619,6 @@ impl Library {
             return;
         }
         let original = entry.original.clone();
-        let source = entry.file_name();
         let importer = self.importer.clone();
         let prefs = verification_preferences(&self.power);
         let tx = self.events.clone();
@@ -415,7 +629,7 @@ impl Library {
                 let (original, pairing) = importer.verify_pairing(&original, &pairing, &prefs);
                 let _ = tx.unbounded_send(LibraryEvent::Import {
                     generation,
-                    source,
+                    job: ON_DEMAND,
                     event: ImportEvent::Verified {
                         original: Box::new(original),
                         pairing: Box::new(pairing),
@@ -431,9 +645,13 @@ impl Library {
         self.verifying.remove(&media);
     }
 
+    /// Thumbnails and running imports follow the new profile.
     pub fn set_power_profile(&mut self, power: &PowerProfile) {
         self.power = *power;
         self.thumbnailer.set_power_profile(power);
+        for control in self.jobs.values() {
+            control.set_power_profile(power);
+        }
     }
 
     /// Forgets every entry (another project was opened).
@@ -443,8 +661,11 @@ impl Library {
         self.thumbnailer.cancel_background();
         self.catalog = Catalog::new();
         self.verifying.clear();
-        self.imports.set(0);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        // Their threads would notice at the next clip, which may be far off on a slow disk.
+        for (_, control) in self.jobs.drain() {
+            control.cancel();
+        }
     }
 }
 
@@ -466,13 +687,6 @@ fn forward<T: Send + 'static>(
     if let Err(e) = spawned {
         log::error!("cannot start {name}: {e}");
     }
-}
-
-fn display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 /// What the media browser says about a clip's proxy.
@@ -524,21 +738,23 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
     }
 }
 
-/// The browser's view of a catalog entry. The thumbnail is filled in when it arrives.
-pub fn media_item(entry: &CatalogEntry) -> MediaItem {
-    let path = entry.path().to_path_buf();
+/// The browser's view of a catalog entry.
+pub fn media_item(entry: &CatalogEntry, profiles: &ProfileRegistry) -> MediaItem {
+    let has_video = entry.video().is_some();
+    let day = if has_video {
+        entry.recording_date().map(|d| d.to_string())
+    } else {
+        // Music and voice recordings rarely carry a date, and their files' dates say little.
+        Some(crate::media::SOUND_DAY.to_string())
+    };
     MediaItem {
-        id: entry.id,
-        name: path
-            .file_stem()
-            .map_or_else(|| entry.file_name(), |s| s.to_string_lossy().into_owned()),
-        path,
         duration: entry.duration(),
-        day: entry
-            .recording_date()
-            .map_or_else(|| "Unknown".to_string(), |d| d.to_string()),
+        day: day.unwrap_or_else(|| crate::media::UNKNOWN_DAY.to_string()),
         proxy_status: proxy_status(entry),
-        thumbnail: None,
+        has_video,
+        has_audio: entry.original.description.audio().is_some(),
+        color: color_note(&entry.profile_diagnosis(profiles), profiles),
+        ..MediaItem::new(entry.id, entry.path())
     }
 }
 
@@ -551,59 +767,48 @@ pub fn recording_order(entry: Option<&CatalogEntry>, name: &str) -> (u32, String
     (seconds, name.to_string())
 }
 
-pub fn thumbnail(t: &fc_catalog::Thumbnail) -> Thumbnail {
-    Thumbnail {
-        width: t.width,
-        height: t.height,
-        rgba: Arc::from(t.rgba.as_slice()),
-    }
-}
-
-/// Where the catalog keeps its part of a project's media reference.
-const METADATA_KEY: &str = "framecut.catalog";
-
-fn saved_overrides(metadata: &Value) -> Option<UserOverrides> {
-    serde_json::from_value(metadata.get(METADATA_KEY)?.get("overrides")?.clone()).ok()
-}
-
 /// Copies what the project should remember about a source from the catalog into its media
-/// reference: length, the paired proxy and the user's overrides. Returns whether the
-/// overrides changed (the project then has unsaved changes). The rest is read from the files
-/// again whenever the project is opened: filling it in is no change of the user's, and must
-/// not make a project ask to be saved that was only opened.
+/// reference: length, the paired proxy, the user's choices and the identity of its content.
+/// Returns whether the user's choices changed (the project then has unsaved changes). The rest
+/// is read from the files again whenever the project is opened: filling it in is no change of
+/// the user's, and must not make a project ask to be saved that was only opened. An identity
+/// that could not be compared with the saved one never replaces it: whoever accepts another
+/// file writes its identity.
 pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
-    let Some(m) = project.media_mut(entry.id) else {
+    let Some(old) = project.media_ref(entry.id) else {
         return false;
     };
+    let mut m = old.clone();
     m.duration = entry.duration();
     m.proxy = entry
         .proxy
         .as_ref()
         .filter(|p| p.issues.is_empty())
         .map(|p| p.path.clone());
-    let overrides = (entry.overrides != UserOverrides::default())
-        .then(|| serde_json::to_value(&entry.overrides).ok())
-        .flatten();
-    let before = saved_overrides(&m.metadata);
-    match (&mut m.metadata, overrides) {
-        (Value::Object(map), None) => {
-            map.remove(METADATA_KEY);
-        }
-        (Value::Object(map), Some(o)) => {
-            map.insert(METADATA_KEY.into(), serde_json::json!({ "overrides": o }));
-        }
-        (other, Some(o)) => {
-            *other = serde_json::json!({ METADATA_KEY: { "overrides": o } });
-        }
-        (_, None) => {}
+    let measured = m != *old;
+    let before = SavedSource::from_metadata(&old.metadata);
+    let chosen = before.overrides != entry.overrides;
+    let mut saved = entry.saved();
+    if before
+        .identity
+        .is_some_and(|known| known.check(entry.identity()) != IdentityCheck::Same)
+    {
+        saved.identity = None;
     }
-    before.unwrap_or_default() != entry.overrides
+    let remembered = saved.write_metadata(&mut m.metadata);
+    if (measured || remembered)
+        && let Some(slot) = project.media_mut(entry.id)
+    {
+        *slot = m;
+    }
+    chosen
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{footage, importer};
+    use crate::testing::{SampleClip, TempDir, footage, importer, profiles, write_clip};
+    use fc_catalog::UserOverrides;
     use fc_core::{IdAllocator, Time};
 
     fn entry(name: &str) -> Option<CatalogEntry> {
@@ -621,7 +826,7 @@ mod tests {
         let Some(e) = entry("A001_06150832_C075.mov") else {
             return;
         };
-        let item = media_item(&e);
+        let item = media_item(&e, &profiles());
         assert_eq!(item.name, "A001_06150832_C075");
         assert_eq!(item.duration, e.duration());
         assert!(item.duration.unwrap() > Time::from_secs_int(6));
@@ -671,6 +876,290 @@ mod tests {
         assert_eq!(proxy_status_help("Audio"), None);
     }
 
+    /// One clip that was read, taken into the project as an import does.
+    fn added(
+        library: &mut Library,
+        project: &mut Project,
+        footage: &mut Footage,
+        clip: ImportedClip,
+    ) -> Arrival {
+        let mut arrivals = library.add_clip(project, footage, clip, true);
+        assert_eq!(arrivals.len(), 1);
+        let arrival = arrivals.remove(0);
+        if let Arrival::New(id) | Arrival::Known(id) = &arrival {
+            sync_media_ref(project, library.catalog.get(*id).unwrap());
+        }
+        arrival
+    }
+
+    fn library() -> Library {
+        let (tx, _) = futures::channel::mpsc::unbounded();
+        let power = fc_power::decide(
+            &fc_power::PowerObservation::DESKTOP,
+            fc_power::UserOverride::Automatic,
+            fc_power::MachineInfo::detect(),
+        );
+        Library::new(crate::testing::registry(), &power, tx, None)
+    }
+
+    fn read(path: &Path) -> ImportedClip {
+        importer().relink_clip(path).unwrap()
+    }
+
+    fn identity(p: &Project, id: MediaId) -> SourceIdentity {
+        let m = p.media_ref(id).unwrap();
+        SavedSource::from_metadata(&m.metadata).identity.unwrap()
+    }
+
+    /// A file at a source's path is only that source while its content is: another one takes
+    /// nothing over, neither in the catalog nor in the project.
+    #[test]
+    fn sources_are_known_by_content() {
+        let dir = TempDir::new("identity");
+        let (a, b, copy) = (
+            dir.path().join("a.mov"),
+            dir.path().join("b.mov"),
+            dir.path().join("copy of a.mov"),
+        );
+        let one = SampleClip {
+            frames: 3,
+            ..SampleClip::default()
+        };
+        let two = SampleClip {
+            frames: 5,
+            rgb: [0.9, 0.2, 0.1],
+            ..one
+        };
+        write_clip(&a, &one);
+        write_clip(&b, &two);
+        std::fs::copy(&a, &copy).unwrap();
+
+        let mut library = library();
+        let mut p = Project::new();
+        let mut footage = Footage::of(&p);
+        let Arrival::New(id) = added(&mut library, &mut p, &mut footage, read(&a)) else {
+            panic!("a new clip");
+        };
+        let known = identity(&p, id);
+        // The same file again, and the same footage under another name.
+        let again = added(&mut library, &mut p, &mut footage, read(&a));
+        assert_eq!(again, Arrival::Known(id));
+        let other = added(&mut library, &mut p, &mut footage, read(&copy));
+        assert_eq!(other, Arrival::Copy { of: id, path: copy });
+        assert!(matches!(
+            added(&mut library, &mut p, &mut footage, read(&b)),
+            Arrival::New(_)
+        ));
+        assert_eq!(p.media().len(), 2);
+
+        // Opened again, with other footage at the clip's path.
+        let mut p = Project::from_json(&p.to_json().unwrap()).unwrap();
+        write_clip(&a, &two);
+        let mut library = self::library();
+        let mut footage = Footage::of(&p);
+        let changed = added(&mut library, &mut p, &mut footage, read(&a));
+        let Arrival::Changed(which, differences) = changed else {
+            panic!("{changed:?}");
+        };
+        assert_eq!(which, id);
+        assert!(!differences.is_empty());
+        assert!(library.catalog.get(id).is_none(), "nothing plays from it");
+        assert_eq!(identity(&p, id), known, "and it is not saved as the source");
+        assert_eq!(
+            p.media_ref(id).unwrap().duration,
+            Some(one.rate.time_of_frame(3))
+        );
+
+        // Even when the catalog has it (the user looks at it), saving never takes it over.
+        library.place(id, read(&a), SavedSource::default());
+        sync_media_ref(&mut p, library.catalog.get(id).unwrap());
+        assert_eq!(identity(&p, id), known);
+
+        // The right file is back.
+        write_clip(&a, &one);
+        let back = read(&a);
+        if back.original.identity() == Some(&known) {
+            assert_eq!(
+                added(&mut library, &mut p, &mut footage, back),
+                Arrival::Known(id)
+            );
+        }
+    }
+
+    /// Reading the project's own sources adds nothing to it.
+    #[test]
+    fn a_source_that_left_the_project_does_not_come_back() {
+        let dir = TempDir::new("gone");
+        let a = dir.path().join("a.mov");
+        write_clip(
+            &a,
+            &SampleClip {
+                frames: 2,
+                ..SampleClip::default()
+            },
+        );
+        let (mut library, mut p) = (library(), Project::new());
+        let mut footage = Footage::of(&p);
+        let arrivals = library.add_clip(&mut p, &mut footage, read(&a), false);
+        assert_eq!(arrivals, vec![]);
+        assert!(p.media().is_empty() && library.catalog.is_empty());
+    }
+
+    /// Undoing a relink or a profile choice changes what is read, not only what is saved.
+    #[test]
+    fn an_undo_is_followed_by_the_catalog() {
+        let dir = TempDir::new("undo");
+        let (a, b) = (dir.path().join("a.mov"), dir.path().join("b.mov"));
+        let one = SampleClip {
+            frames: 3,
+            ..SampleClip::default()
+        };
+        write_clip(&a, &one);
+        std::fs::copy(&a, &b).unwrap();
+        let (mut library, mut p) = (library(), Project::new());
+        let mut footage = Footage::of(&p);
+        let Arrival::New(id) = added(&mut library, &mut p, &mut footage, read(&a)) else {
+            panic!("a new clip");
+        };
+        assert_eq!(
+            library.reconcile(&mut p, &[id]),
+            Reconciled::default(),
+            "nothing to follow"
+        );
+
+        let profile = |p: &mut Project, choice| {
+            let m = crate::profiles::with_profile(p.media_ref(id).unwrap(), choice);
+            assert!(p.update_media("Choose input profile", vec![m]).unwrap());
+        };
+        profile(&mut p, Some("apple-log"));
+        let done = library.reconcile(&mut p, &[id]);
+        assert_eq!(done.changed, HashSet::from([id]));
+        let chosen = |l: &Library| l.catalog.get(id).unwrap().overrides.input_profile.clone();
+        assert_eq!(chosen(&library).as_deref(), Some("apple-log"));
+        assert!(p.undo());
+        library.reconcile(&mut p, &[id]);
+        assert_eq!(chosen(&library), None);
+        assert!(p.redo());
+        library.reconcile(&mut p, &[id]);
+        assert_eq!(chosen(&library).as_deref(), Some("apple-log"));
+
+        // Relinked to b, then undone: a has to be read again.
+        let clip = read(&b);
+        let m = crate::relink::relinked(p.media_ref(id).unwrap(), &clip);
+        assert!(p.update_media("Relink media", vec![m]).unwrap());
+        let saved = SavedSource::from_metadata(&p.media_ref(id).unwrap().metadata);
+        library.place(id, clip, saved);
+        assert_eq!(library.reconcile(&mut p, &[id]), Reconciled::default());
+        assert_eq!(chosen(&library).as_deref(), Some("apple-log"), "kept");
+        assert!(p.undo());
+        let done = library.reconcile(&mut p, &[id]);
+        assert_eq!(done.reread, vec![id]);
+        assert!(library.catalog.get(id).is_none());
+        // And so has b when that is done again, although the file at a couldn't be used.
+        assert!(p.redo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, vec![id]);
+
+        // Taken out of the project, then put back.
+        library.place(id, read(&b), SavedSource::default());
+        assert!(p.remove_media("Remove from project", &[id]).unwrap());
+        assert_eq!(library.reconcile(&mut p, &[id]).gone, vec![id]);
+        assert!(library.catalog.is_empty());
+        assert!(p.undo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, vec![id]);
+    }
+
+    /// The user accepts another file at a source's path, undoes that and does it again: the
+    /// path never changes, only which content is the source's.
+    #[test]
+    fn accepting_another_file_can_be_undone_and_done_again() {
+        let dir = TempDir::new("accept");
+        let a = dir.path().join("a.mov");
+        let one = SampleClip {
+            frames: 3,
+            ..SampleClip::default()
+        };
+        write_clip(&a, &one);
+        let (mut library, mut p) = (library(), Project::new());
+        let mut footage = Footage::of(&p);
+        let Arrival::New(id) = added(&mut library, &mut p, &mut footage, read(&a)) else {
+            panic!("a new clip");
+        };
+        write_clip(&a, &SampleClip { frames: 5, ..one });
+        let read_a = |library: &mut Library, p: &mut Project| {
+            let mut footage = Footage::of(p);
+            library.add_clip(p, &mut footage, read(&a), false).remove(0)
+        };
+        assert!(matches!(read_a(&mut library, &mut p), Arrival::Changed(..)));
+        let m = crate::relink::relinked(p.media_ref(id).unwrap(), &read(&a));
+        assert!(p.update_media("Relink media", vec![m]).unwrap());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, [id]);
+        assert_eq!(read_a(&mut library, &mut p), Arrival::Known(id));
+        assert!(p.undo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, [id]);
+        assert!(matches!(read_a(&mut library, &mut p), Arrival::Changed(..)));
+        assert!(p.redo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, [id], "read again");
+        assert_eq!(read_a(&mut library, &mut p), Arrival::Known(id));
+    }
+
+    /// The stems of one mix are equally long and begin and end in silence, so their sizes and
+    /// ends are the same. Each is a file of its own; only a missing one is recognized, by its
+    /// name.
+    #[test]
+    fn stems_of_a_mix_are_not_copies_of_each_other() {
+        let dir = TempDir::new("stems");
+        let (drums, bass) = (dir.path().join("Drums.wav"), dir.path().join("Bass.wav"));
+        let elsewhere = dir.path().join("Backup").join("Drums.wav");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        crate::testing::write_stem(&drums, 1);
+        crate::testing::write_stem(&bass, 3);
+        std::fs::copy(&drums, &elsewhere).unwrap();
+        let (one, two) = (read(&drums), read(&bass));
+        assert_eq!(
+            one.original.identity(),
+            two.original.identity(),
+            "as far as the ends tell"
+        );
+
+        let (mut library, mut p) = (library(), Project::new());
+        let mut footage = Footage::of(&p);
+        let Arrival::New(id) = added(&mut library, &mut p, &mut footage, one) else {
+            panic!("a new clip");
+        };
+        let other = added(&mut library, &mut p, &mut footage, two);
+        assert!(matches!(other, Arrival::New(_)), "{other:?}");
+        // Missing: the file of its name is offered, not added.
+        library.forget(id);
+        let back = added(&mut library, &mut p, &mut footage, read(&elsewhere));
+        assert_eq!(
+            back,
+            Arrival::Copy {
+                of: id,
+                path: elsewhere
+            }
+        );
+        assert_eq!(p.media().len(), 2);
+    }
+
+    /// Another project is opened: what the old one was still reading stops at once.
+    #[test]
+    fn a_closed_project_stops_its_imports() {
+        let dir = TempDir::new("closing");
+        write_clip(
+            &dir.path().join("a.mov"),
+            &SampleClip {
+                frames: 2,
+                ..SampleClip::default()
+            },
+        );
+        let mut library = library();
+        let job = library.import(vec![dir.path().to_path_buf()]);
+        let control = library.jobs[&job].clone();
+        library.clear();
+        assert!(control.is_cancelled());
+        assert!(!library.is_importing());
+    }
+
     fn on_battery() -> PowerProfile {
         fc_power::decide(
             &fc_power::PowerObservation {
@@ -695,20 +1184,26 @@ mod tests {
         };
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let mut library = Library::new(crate::testing::registry(), &on_battery(), tx, None);
-        library.import(std::slice::from_ref(&dir));
+        let job = library.import(vec![dir.clone()]);
 
         let mut project = Project::new();
+        let mut footage = Footage::default();
         let mut clips = Vec::new();
         let summary = crate::testing::block_on(async {
             loop {
                 match rx.next().await.expect("import events") {
                     LibraryEvent::Import {
-                        generation, event, ..
+                        generation,
+                        job: from,
+                        event,
                     } => {
-                        assert!(library.is_current(generation));
+                        assert!(library.is_current(generation) && from == job);
                         match event {
                             ImportEvent::Clip { clip, .. } => {
-                                clips.push(library.add_clip(&mut project, *clip).0)
+                                match added(&mut library, &mut project, &mut footage, *clip) {
+                                    Arrival::New(id) => clips.push(id),
+                                    other => panic!("{other:?}"),
+                                }
                             }
                             ImportEvent::Finished(s) => break s,
                             _ => {}
@@ -737,7 +1232,7 @@ mod tests {
 
         // Background thumbnails wait on battery; on screen, one renders.
         let first = clips[0];
-        library.request_thumbnail(first);
+        assert!(library.request_thumbnail(first));
         library.thumbnails().on_screen(first);
         let thumb = crate::testing::block_on(async {
             loop {
@@ -760,10 +1255,7 @@ mod tests {
             }
         });
         assert!(thumb.width <= 320 && thumb.height <= 180 && thumb.width > 0);
-        assert_eq!(
-            thumbnail(&thumb).rgba.len(),
-            (thumb.width * thumb.height * 4) as usize
-        );
+        assert_eq!(thumb.rgba.len(), (thumb.width * thumb.height * 4) as usize);
 
         // A frame at a clip's in point has its own ticket and does not end the poster's.
         let key = (first, Time::from_secs_int(1));
@@ -845,10 +1337,10 @@ mod tests {
         );
 
         e.overrides.input_profile = Some("rec709".into());
-        assert!(sync_media_ref(&mut p, &e));
+        assert!(sync_media_ref(&mut p, &e), "the user chose a profile");
         let saved = Project::from_json(&p.to_json().unwrap()).unwrap();
-        let restored = saved_overrides(&saved.media_ref(id).unwrap().metadata).unwrap();
-        assert_eq!(restored, e.overrides);
+        let restored = SavedSource::from_metadata(&saved.media_ref(id).unwrap().metadata);
+        assert_eq!(restored.overrides, e.overrides);
 
         // Reopening: the clip lands under the project's id with its overrides.
         let dir = footage().unwrap();
@@ -856,26 +1348,18 @@ mod tests {
         let clip = importer()
             .import_clip(&dir.join(name), Some(&dir.join("Proxy").join(name)))
             .unwrap();
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let power = fc_power::decide(
-            &fc_power::PowerObservation::DESKTOP,
-            fc_power::UserOverride::Automatic,
-            fc_power::MachineInfo::detect(),
-        );
-        let mut library = Library::new(crate::testing::registry(), &power, tx, None);
+        let mut library = library();
         let mut reopened = saved.clone();
-        let (got, added) = library.add_clip(&mut reopened, clip.clone());
-        assert_eq!((got, added), (id, false));
-        assert_eq!(
-            library.catalog.get(id).unwrap().input_profile(),
-            Some("rec709")
-        );
-        // The same file again refreshes the entry instead of adding one.
-        assert_eq!(library.add_clip(&mut reopened, clip), (id, false));
+        let mut footage = Footage::of(&reopened);
+        for _ in 0..2 {
+            // The same file again refreshes the entry instead of adding one.
+            let got = added(&mut library, &mut reopened, &mut footage, clip.clone());
+            assert_eq!(got, Arrival::Known(id));
+            assert_eq!(
+                library.catalog.get(id).unwrap().input_profile(),
+                Some("rec709")
+            );
+        }
         assert_eq!(reopened.media().len(), 1);
-
-        e.overrides = UserOverrides::default();
-        assert!(sync_media_ref(&mut p, &e));
-        assert!(saved_overrides(&p.media_ref(id).unwrap().metadata).is_none());
     }
 }

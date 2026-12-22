@@ -1,9 +1,10 @@
-//! A small demo project so the editor can be exercised without footage.
+//! A small demo project so the editor can be exercised without footage (`--demo` only), and the
+//! empty project everyone else starts with.
 
 use fc_core::{FrameRate, MediaId, Rational, Time, TrackId};
 use fc_timeline::{DEFAULT_UNDO_LIMIT, Edit, NewClip, Project, TrackKind};
 
-use crate::media::MediaItem;
+use crate::media::{MediaItem, SOUND_DAY};
 
 pub struct Demo {
     pub project: Project,
@@ -42,7 +43,7 @@ pub fn demo() -> Demo {
         ("Sea arch", "2026-08-05", 22),
         ("Sunset", "2026-08-05", 19),
         ("Lagoon", "2026-08-06", 16),
-        ("Music", "2026-08-06", 95),
+        ("Music", SOUND_DAY, 95),
     ];
     let mut media = Vec::new();
     let mut ids: Vec<MediaId> = Vec::new();
@@ -53,18 +54,14 @@ pub fn demo() -> Demo {
             m.duration = Some(secs(len));
         }
         ids.push(id);
+        let music = name == "Music";
         media.push(MediaItem {
-            id,
-            path: path.into(),
-            name: name.to_string(),
             duration: Some(secs(len)),
             day: day.to_string(),
-            proxy_status: if name == "Music" {
-                "Audio".into()
-            } else {
-                "Camera proxy".into()
-            },
-            thumbnail: None,
+            // Said on every clip: nothing here is footage.
+            proxy_status: "Demo clip".into(),
+            has_video: !music,
+            ..MediaItem::new(id, path)
         });
     }
 

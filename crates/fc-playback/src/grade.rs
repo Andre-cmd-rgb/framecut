@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use fc_color::{CubeLut, Look, Lut3d};
 use fc_render::{GradeSettings, LutInput, LutSetup};
@@ -72,10 +73,26 @@ impl GradeParams {
     }
 }
 
-/// Loads LUT files once and shares them.
+/// Loads LUT files once and shares them. One that can't be used is tried again once its file
+/// is there or has changed.
 #[derive(Debug, Default)]
 pub struct LutCache {
-    luts: Mutex<HashMap<PathBuf, Option<Arc<Lut3d>>>>,
+    luts: Mutex<HashMap<PathBuf, Loaded>>,
+}
+
+#[derive(Debug)]
+enum Loaded {
+    Lut(Arc<Lut3d>),
+    /// What was there when it could not be used.
+    Failed(FileState),
+}
+
+/// A file's size and modified time; `None` without a file.
+type FileState = Option<(u64, Option<SystemTime>)>;
+
+fn file_state(path: &Path) -> FileState {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 impl LutCache {
@@ -83,17 +100,27 @@ impl LutCache {
     /// LUTs once, strictly, and keeps them for the whole job.
     pub fn insert(&self, path: impl Into<PathBuf>, lut: Arc<Lut3d>) {
         let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(path.into(), Some(lut));
+        map.insert(path.into(), Loaded::Lut(lut));
     }
 
     pub fn get(&self, path: &Path) -> Option<Arc<Lut3d>> {
         let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(path.to_path_buf())
-            .or_insert_with(|| match CubeLut::load(path) {
-                Ok(CubeLut::ThreeD(l)) => Some(Arc::new(l)),
-                _ => None,
-            })
-            .clone()
+        match map.get(path) {
+            Some(Loaded::Lut(l)) => return Some(Arc::clone(l)),
+            Some(Loaded::Failed(then)) if *then == file_state(path) => return None,
+            Some(Loaded::Failed(_)) | None => {}
+        }
+        // Looked at before the file is read: one replaced meanwhile is tried again.
+        let state = file_state(path);
+        let (loaded, lut) = match CubeLut::load(path) {
+            Ok(CubeLut::ThreeD(l)) => {
+                let lut = Arc::new(l);
+                (Loaded::Lut(Arc::clone(&lut)), Some(lut))
+            }
+            _ => (Loaded::Failed(state), None),
+        };
+        map.insert(path.to_path_buf(), loaded);
+        lut
     }
 
     pub fn settings(&self, params: &GradeParams) -> GradeSettings {
@@ -153,6 +180,21 @@ mod tests {
         assert!(Arc::ptr_eq(&setup.lut, &lut));
         g.lut_input = "scene".into();
         assert_eq!(g.lut_input(), None, "a mode from a newer build");
+    }
+
+    #[test]
+    fn a_lut_that_comes_back_is_used() {
+        let path = std::env::temp_dir().join(format!("framecut-lut-{}.cube", std::process::id()));
+        let cache = LutCache::default();
+        assert!(cache.get(&path).is_none(), "missing");
+        std::fs::write(&path, "not a LUT").unwrap();
+        assert!(cache.get(&path).is_none() && cache.get(&path).is_none());
+        let corners = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        std::fs::write(&path, format!("LUT_3D_SIZE 2\n{corners}")).unwrap();
+        let lut = cache.get(&path).expect("read again");
+        std::fs::remove_file(&path).unwrap();
+        let again = cache.get(&path).expect("kept");
+        assert!(Arc::ptr_eq(&lut, &again), "loaded once");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::export_queue::{Job, JobState, RowAction, detail, percent};
 use crate::icons::Icon;
 use crate::theme::Theme;
 use crate::ui::deliver::{QUEUE, RowDown, RowRemove, RowRun, RowUp, section, section_title};
-use crate::ui::{TEXT_SMALL, TEXT_XS, button, colored_button, icon, tooltip};
+use crate::ui::{TEXT_SMALL, TEXT_XS, accent_text_button, button, icon, tooltip};
 use crate::workspace::Workspace;
 
 const ROW_H: f32 = 48.0;
@@ -133,7 +133,7 @@ impl Workspace {
         let buttons = job.state.actions().iter().map(|&action| {
             let (name, label) = ((action.label(), key), action.label());
             let button = if action == RowAction::ShowInFolder {
-                colored_button(name, label, theme.accent_text, theme)
+                accent_text_button(name, label, theme)
             } else {
                 button(name, label, theme)
             };

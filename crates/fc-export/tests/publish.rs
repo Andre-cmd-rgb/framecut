@@ -562,6 +562,109 @@ fn a_panic_while_encoding_leaves_no_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A 48 kHz stereo WAV of a constant level.
+fn write_wav(path: &Path, frames: u32, level: i16) {
+    let data = frames * 4;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + data).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend((48_000u32 * 4).to_le_bytes());
+    wav.extend(4u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(data.to_le_bytes());
+    for _ in 0..frames * 2 {
+        wav.extend(level.to_le_bytes());
+    }
+    std::fs::write(path, wav).unwrap();
+}
+
+/// Music has no picture: it exports on its own under black, and is a source file like any
+/// other, never the export's target.
+#[test]
+fn music_without_a_picture_exports_and_is_protected() {
+    let dir = scratch("music");
+    let ctx = ffmpeg_context();
+    let music = dir.join("music.wav");
+    write_wav(&music, 48_000, 8_000);
+    let before = std::fs::read(&music).unwrap();
+    let mut id = None;
+    let seq = sequence(|p, seq, tracks| {
+        let media = p.add_media(&music);
+        id = Some(media);
+        p.apply(
+            seq,
+            Edit::Append {
+                tracks: vec![tracks[1]],
+                clip: NewClip::new(media, Time::ZERO, frames(3)),
+            },
+        )
+        .unwrap();
+    });
+    let mut resolver = ProbeResolver::new(ctx.providers.clone(), ProfileRegistry::with_builtins());
+    resolver.insert(id.unwrap(), &music);
+    let ctx = ExportContext {
+        resolver: Arc::new(resolver),
+        ..ctx
+    };
+    let out = dir.join("film.mov");
+    assert_eq!(
+        run(&gap_job(seq.clone(), &out), &ctx, &CancelToken::new()).unwrap(),
+        3
+    );
+    let probe = ctx.providers.probe(&out).unwrap();
+    let (stream, _) = probe.audio().unwrap();
+    let mut sound = ctx
+        .providers
+        .open_audio(&out, stream.index, fc_media::AudioFormat::STEREO_48K)
+        .unwrap();
+    let mut peak = 0f32;
+    while let Some(block) = sound.next_block().unwrap() {
+        peak = block.samples.iter().fold(peak, |p, s| p.max(s.abs()));
+    }
+    assert!((peak - 8_000.0 / 32_768.0).abs() < 0.05, "peak {peak}");
+
+    let mut over = gap_job(seq, &music);
+    over.overwrite = true;
+    let r = run(&over, &ctx, &CancelToken::new());
+    assert!(
+        matches!(r, Err(ExportError::WouldOverwriteSource(_))),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read(&music).unwrap(), before);
+
+    std::fs::remove_file(&music).unwrap();
+    let r = run(
+        &gap_job(
+            // The same timeline with its music gone.
+            sequence(|p, seq, tracks| {
+                let media = p.add_media(&music);
+                p.apply(
+                    seq,
+                    Edit::Append {
+                        tracks: vec![tracks[1]],
+                        clip: NewClip::new(media, Time::ZERO, frames(3)),
+                    },
+                )
+                .unwrap();
+            }),
+            &dir.join("silent.mov"),
+        ),
+        &ctx,
+        &CancelToken::new(),
+    );
+    let Err(ExportError::Problems(problems)) = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(problems[0].kind, ProblemKind::Offline);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn every_file_of_the_project_is_protected() {
     let dir = scratch("inventory");

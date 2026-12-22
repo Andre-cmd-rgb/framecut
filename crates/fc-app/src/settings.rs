@@ -1,10 +1,10 @@
 //! Small per-user settings: panel sizes, which panels are open, whether waveforms are shown,
-//! where the last export went, and whether crash dumps are written.
+//! where the last export went, whether crash dumps are written, and the projects opened lately.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
 //! builds can share the file. Written only when the user changes one (end of a divider drag,
-//! a panel toggle, an export), never on a timer.
+//! a panel toggle, an export, a project opened or saved), never on a timer.
 
 use std::fs;
 use std::io::Write;
@@ -73,6 +73,8 @@ pub struct Settings {
     /// Have the operating system write a crash dump when Framecut crashes (off by default:
     /// dumps hold parts of memory, which may include names of the user's files).
     pub crash_dumps: bool,
+    /// Projects opened or saved lately, latest first.
+    pub recent: Vec<PathBuf>,
     /// The timeline shows the waveforms of its audio clips.
     pub waveforms: bool,
     pub export: ExportChoices,
@@ -83,6 +85,7 @@ impl Default for Settings {
         Settings {
             layout: Layout::default(),
             crash_dumps: false,
+            recent: Vec::new(),
             waveforms: true,
             export: ExportChoices::default(),
         }
@@ -95,13 +98,12 @@ impl Settings {
         crate::paths::config_dir().map(|d| d.join("settings.json"))
     }
 
-    /// Reads settings; returns defaults when the file is missing or invalid. The flag tells
-    /// whether a settings file existed (false on first launch).
-    pub fn load(path: &Path) -> (Settings, bool) {
-        match fs::read_to_string(path) {
-            Ok(text) => (serde_json::from_str(&text).unwrap_or_default(), true),
-            Err(_) => (Settings::default(), false),
-        }
+    /// Reads settings; defaults when the file is missing (on first launch) or invalid.
+    pub fn load(path: &Path) -> Settings {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
     }
 
     /// Writes atomically: a temporary file next to the target, then a rename.
@@ -135,9 +137,7 @@ mod tests {
     fn round_trip_and_first_launch() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("Framecut").join("settings.json");
-        let (s, existed) = Settings::load(&path);
-        assert!(!existed);
-        assert_eq!(s, Settings::default());
+        assert_eq!(Settings::load(&path), Settings::default());
 
         let mut s = Settings::default();
         s.layout.media_width = 333.0;
@@ -147,11 +147,10 @@ mod tests {
             preset: Some("share-1080p".into()),
             name: Some(("project".into(), "Trip".into())),
         };
+        s.recent = vec![PathBuf::from("/films/Trip.framecut")];
         s.waveforms = false;
         s.save(&path).unwrap();
-        let (loaded, existed) = Settings::load(&path);
-        assert!(existed);
-        assert_eq!(loaded, s);
+        assert_eq!(Settings::load(&path), s);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -167,9 +166,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         fs::write(&path, "{not json").unwrap();
-        let (s, existed) = Settings::load(&path);
-        assert!(existed);
-        assert_eq!(s, Settings::default());
+        assert_eq!(Settings::load(&path), Settings::default());
         let _ = fs::remove_dir_all(&dir);
     }
 

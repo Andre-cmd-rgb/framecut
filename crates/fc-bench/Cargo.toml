@@ -13,7 +13,6 @@ path = "src/main.rs"
 [dependencies]
 fc-color.workspace = true
 fc-core.workspace = true
-fc-ffmpeg.workspace = true
 fc-media.workspace = true
 fc-platform.workspace = true
 fc-playback.workspace = true
@@ -23,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+fc-ffmpeg.workspace = true
 fc-gpu-d3d11.workspace = true
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",

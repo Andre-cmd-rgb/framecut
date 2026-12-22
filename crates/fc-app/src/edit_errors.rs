@@ -186,6 +186,9 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             "The fades of {} can't be longer than the clip.",
             clip_or(*clip, "the clip")
         ),
+        EditError::SequenceNotEmpty => {
+            "The frame rate is fixed once there are clips on the timeline.".to_string()
+        }
         EditError::EmptyClip => "A clip must keep at least one frame.".to_string(),
         EditError::EmptyTransition => "A transition must last at least one frame.".to_string(),
         EditError::NegativeTime(_) => "Nothing can start before the timeline does.".to_string(),
