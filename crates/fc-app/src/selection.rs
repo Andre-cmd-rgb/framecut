@@ -47,10 +47,12 @@ pub enum TimelineSelection {
     None,
     /// Never empty: an empty list is `None`.
     Clips(Vec<ClipId>),
-    #[allow(dead_code, reason = "selected by clicking a transition chip (chunk 4)")]
     Transition(TransitionId),
     #[allow(dead_code, reason = "selected by the trim tools (chunks 9, 10)")]
-    EditPoint { clip: ClipId, side: EditSide },
+    EditPoint {
+        clip: ClipId,
+        side: EditSide,
+    },
 }
 
 impl TimelineSelection {
@@ -83,7 +85,6 @@ impl TimelineSelection {
         self.clips().first().copied()
     }
 
-    #[allow(dead_code, reason = "the transition inspector (chunk 5)")]
     pub fn transition(&self) -> Option<TransitionId> {
         match self {
             TimelineSelection::Transition(t) => Some(*t),

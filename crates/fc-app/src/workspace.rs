@@ -52,7 +52,7 @@ use crate::transport::{
 };
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
-use crate::ui::timeline::{LaneCache, TimelineDrag};
+use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
 
@@ -160,6 +160,7 @@ pub struct TimelineUi {
     /// Scrolls while a scrub is held past the lanes' edge, by how far past.
     pub autoscroll: Option<Task<()>>,
     pub autoscroll_over: f64,
+    pub edit: EditUi,
 }
 
 pub struct PaletteState {
@@ -519,6 +520,7 @@ impl Workspace {
                 scrub_targets: Vec::new(),
                 autoscroll: None,
                 autoscroll_over: 0.0,
+                edit: EditUi::default(),
             },
             layout: init.settings.layout,
             divider_drag: None,
@@ -949,6 +951,9 @@ impl Workspace {
         match self.project.apply(self.seq, edit.clone()) {
             Ok(created) => {
                 self.after_project_change(cx);
+                if let Some(text) = crate::transitions::removed_notice(&edit, &created) {
+                    self.show_notice(Notice::info(text).with_action("Undo", Workspace::undo), cx);
+                }
                 Some(created)
             }
             Err(e) => {
@@ -979,6 +984,10 @@ impl Workspace {
             .sequence(self.seq)
             .expect("the open sequence exists");
         self.selection.retain_existing(seq);
+        // What a clip drag in progress would do was worked out for the project before this.
+        if self.tl.drag != Some(TimelineDrag::Playhead) {
+            self.cancel_drag(cx);
+        }
         // A notice describes the state before this change; its Undo would undo this one.
         if self.notices.clear() {
             self.notice_task = None;
@@ -1773,8 +1782,7 @@ impl Workspace {
 
     /// Esc: cancels a drag without applying it, else clears the selection.
     pub fn deselect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tl.drag.take().is_some() {
-            cx.notify();
+        if self.cancel_drag(cx) {
             return;
         }
         if self.selection.clear() {

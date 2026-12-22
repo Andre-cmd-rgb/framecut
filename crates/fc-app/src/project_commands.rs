@@ -18,11 +18,14 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use fc_timeline::{Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions, Saved};
+use fc_timeline::{
+    DiskVersion, Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions, Saved,
+};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::alerts::{self, AlertKind};
 use crate::media::MediaItem;
+use crate::notice::Notice;
 use crate::project_file::{self, Copies, ProjectFile, Recovery, Sidecar, Snapshot};
 use crate::project_save::{self, AfterSave, PlatformFs, Problem, SaveTo};
 use crate::workspace::Workspace;
@@ -391,19 +394,14 @@ impl Workspace {
             copy,
         } = opened;
         log::info!("opened {} ({} bytes)", path.display(), on_disk.size());
-        let file = ProjectFile::loaded(path.clone(), on_disk);
+        let file = opened_file(path.clone(), on_disk, &project);
         let name = file.name().to_string();
         let (present, total) = self.open_loaded_project(project, file, &present, window, cx);
         let offline = total - present;
-        if offline > 0 {
-            self.show_message(
-                format!("Opened {name}; {offline} source files are offline"),
-                true,
-                cx,
-            );
-        } else {
-            self.show_message(format!("Opened {name}"), false, cx);
-        }
+        let dropped = self.project.dropped_transitions().len();
+        self.show_notice(opened_notice(&name, offline, dropped), cx);
+        // A project that lost transitions to loading has unsaved changes from the start.
+        self.schedule_autosave(cx);
         if let Some(copy) = copy {
             self.offer_copy_of_open_project(copy, cx);
         }
@@ -580,6 +578,8 @@ impl Workspace {
                 if current {
                     // A Save As copy: the open project is the copy now.
                     self.project.set_id(id);
+                    // Nor does its file hold transitions that no longer fit any more.
+                    self.project.clear_dropped_transitions();
                     // The project's own recovery copy goes once the file holds what it does;
                     // a copy the recovery bar offers under the same name is not its own.
                     let dir = project_file::autosave_dir();
@@ -836,6 +836,37 @@ pub(crate) fn read_project(path: &Path, find_copy: bool) -> Result<Opened, FileE
     })
 }
 
+/// The file state of `project`, just read from `path`: unsaved changes if loading left
+/// something out ([`Project::dropped_transitions`]), as the file still holds it.
+fn opened_file(path: PathBuf, on_disk: DiskVersion, project: &Project) -> ProjectFile {
+    let mut file = ProjectFile::loaded(path, on_disk);
+    if !project.dropped_transitions().is_empty() {
+        file.changed();
+    }
+    file
+}
+
+/// What the status bar says about the project `name`, just opened: how many of its source
+/// files are offline and how many transitions no longer fitted.
+fn opened_notice(name: &str, offline: usize, dropped: usize) -> Notice {
+    let dropped = crate::recovery::dropped_transitions_text(dropped);
+    match (offline, dropped.is_empty()) {
+        (0, true) => Notice::info(format!("Opened {name}")),
+        (0, false) => Notice::info(dropped).held(crate::notice::LONG_TIME),
+        (n, no_loss) => {
+            let mut text = match n {
+                1 => format!("Opened {name}; 1 source file is offline"),
+                n => format!("Opened {name}; {n} source files are offline"),
+            };
+            if !no_loss {
+                text.push_str(". ");
+                text.push_str(&dropped);
+            }
+            Notice::error(text)
+        }
+    }
+}
+
 /// What a finished save was, for [`Workspace::saved`].
 struct SaveDone {
     path: PathBuf,
@@ -901,5 +932,62 @@ mod tests {
             read_project(&here, false),
             Err(FileError::NotAProject(_))
         ));
+    }
+
+    /// A file with a transition that no longer fits opens without it, with unsaved changes,
+    /// and says so; one that loads whole opens as saved.
+    #[test]
+    fn transitions_lost_on_open_are_reported_and_leave_unsaved_changes() {
+        use fc_core::Time;
+        use fc_timeline::{Edit, TrackKind, TransitionSpec};
+        let mut project = crate::demo::demo().project;
+        let v1 = project.sequence(0).unwrap();
+        let clip = v1.tracks_of(TrackKind::Video).next().unwrap().clips()[0].id;
+        project
+            .apply(
+                0,
+                Edit::AddTransition {
+                    clip,
+                    transition: TransitionSpec::cross_dissolve(Time::from_secs_int(1)),
+                    with_linked: true,
+                },
+            )
+            .unwrap();
+        let dir = TempDir::new("dropped-transitions");
+        let path = dir.path().join("Trip.framecut");
+        project.save(&path).unwrap();
+        let whole = read_project(&path, false).unwrap().loaded;
+        assert!(!opened_file(path.clone(), whole.on_disk, &whole.project).is_dirty());
+
+        // The clips no longer meet, as after an edit by a build that knows no transitions.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for track in json["sequences"][0]["tracks"].as_array_mut().unwrap() {
+            let transitions = track.get_mut("transitions").and_then(|t| t.as_array_mut());
+            for tr in transitions.into_iter().flatten() {
+                tr["to"] = tr["from"].clone();
+            }
+        }
+        std::fs::write(&path, json.to_string()).unwrap();
+        let mut lost = read_project(&path, false).unwrap().loaded;
+        assert_eq!(lost.project.dropped_transitions().len(), 2);
+        assert!(opened_file(path.clone(), lost.on_disk, &lost.project).is_dirty());
+        // Saved, the file no longer holds them: nothing left to report.
+        lost.project.clear_dropped_transitions();
+        assert!(lost.project.dropped_transitions().is_empty());
+
+        assert_eq!(opened_notice("Trip", 0, 0).text, "Opened Trip");
+        let text = "2 transitions no longer fit their clips and were left out. Save to keep the \
+                    project this way.";
+        let notice = opened_notice("Trip", 0, 2);
+        assert_eq!(notice.text, text);
+        assert!(!notice.is_error());
+        assert_eq!(notice.lifetime(), crate::notice::LONG_TIME);
+        let notice = opened_notice("Trip", 3, 2);
+        assert_eq!(
+            notice.text,
+            format!("Opened Trip; 3 source files are offline. {text}")
+        );
+        assert!(notice.is_error());
     }
 }

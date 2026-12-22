@@ -3,10 +3,15 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
-use fc_core::{ClipId, MediaId, Time, TrackId};
-use fc_timeline::{Sequence, TrackFlags, TrackKind};
+use fc_core::{ClipId, FrameRate, MediaId, Time, TrackId};
+use fc_timeline::{
+    Alignment, Clip, Sequence, Track, TrackFlags, TrackKind, Transition, TransitionId,
+};
 use gpui::SharedString;
+
+use super::chips::ChipKind;
 
 /// Average glyph width of the clip label font, for choosing a label that fits.
 const LABEL_CHAR_W: f64 = 6.2;
@@ -29,6 +34,24 @@ pub(crate) struct LaneClip {
     pub name_chars: [usize; 3],
 }
 
+/// One transition as the lanes draw it: a chip over its span (see `chips.rs`).
+#[derive(Debug, Clone)]
+pub(crate) struct LaneTransition {
+    pub id: TransitionId,
+    pub kind: ChipKind,
+    pub alignment: Alignment,
+    pub start: Time,
+    pub end: Time,
+    pub cut: Time,
+    /// Where a dip shows only its color; the cut for the others.
+    pub turn: Time,
+    /// Start and end in (fractional) frames, for finding the visible transitions.
+    pub start_f: f64,
+    pub end_f: f64,
+    /// `1:00`.
+    pub length: SharedString,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LaneTrack {
     pub id: TrackId,
@@ -40,6 +63,7 @@ pub(crate) struct LaneTrack {
     pub name: Option<SharedString>,
     /// Sorted by start, never overlapping.
     pub clips: Vec<LaneClip>,
+    pub transitions: Vec<LaneTransition>,
 }
 
 /// The sequence as the lanes draw it, rebuilt only when the project or the media names
@@ -48,7 +72,7 @@ pub(crate) struct LaneTrack {
 pub struct LaneCache {
     pub(super) key: Option<(u64, u64, usize, u64)>,
     /// Top to bottom: the highest video track first, then A1, A2...
-    pub(crate) tracks: Vec<LaneTrack>,
+    pub(crate) tracks: Vec<Rc<LaneTrack>>,
     /// Where each clip is: track and index.
     pub(super) index: HashMap<ClipId, (usize, usize)>,
     pub clips: usize,
@@ -59,8 +83,11 @@ pub struct LaneCache {
     pub edges: Vec<Time>,
 }
 
+/// A clip's label forms and their lengths (see [`LaneClip::names`]).
+type NameForms = ([SharedString; 3], [usize; 3]);
+
 /// `name` and the shorter forms [`crate::ui::fit_name`] would pick for narrow clips.
-fn name_forms(name: &str) -> ([SharedString; 3], [usize; 3]) {
+fn name_forms(name: &str) -> NameForms {
     let full: SharedString = name.to_string().into();
     let mut forms = [full.clone(), full.clone(), full];
     if let (Some((first, _)), Some((_, last))) = (name.split_once('_'), name.rsplit_once('_'))
@@ -95,65 +122,114 @@ impl LaneClip {
     }
 }
 
+/// The items of `sorted` (by start, not overlapping; `span` gives start and end) that reach
+/// into `from..to`.
+fn reaching<T>(sorted: &[T], span: impl Fn(&T) -> (f64, f64), from: f64, to: f64) -> Range<usize> {
+    let first = sorted.partition_point(|x| span(x).1 < from);
+    let end = sorted.partition_point(|x| span(x).0 <= to);
+    first..end.max(first)
+}
+
 /// The clips of `clips` (sorted, not overlapping) that reach into frames `from..to`.
 pub(crate) fn visible(clips: &[LaneClip], from: f64, to: f64) -> Range<usize> {
-    let first = clips.partition_point(|c| c.end_f < from);
-    let end = clips.partition_point(|c| c.start_f <= to);
-    first..end.max(first)
+    reaching(clips, |c| (c.start_f, c.end_f), from, to)
+}
+
+/// The transitions of one track that reach into frames `from..to`.
+pub(super) fn visible_transitions(all: &[LaneTransition], from: f64, to: f64) -> &[LaneTransition] {
+    &all[reaching(all, |t| (t.start_f, t.end_f), from, to)]
+}
+
+/// `track` of `seq` as its lane draws it, naming clips with `names`.
+fn lane_track(seq: &Sequence, track: &Track, names: impl Fn(&Clip) -> NameForms) -> LaneTrack {
+    let rate = seq.frame_rate();
+    let clips = track
+        .clips()
+        .iter()
+        .map(|c| {
+            let (names, name_chars) = names(c);
+            LaneClip {
+                id: c.id,
+                start: c.timeline_start,
+                duration: c.duration,
+                start_f: frames_f64(c.timeline_start, rate),
+                end_f: frames_f64(c.timeline_end(), rate),
+                media: c.media,
+                source_in: c.source_in,
+                generator: c.is_generator(),
+                names,
+                name_chars,
+            }
+        })
+        .collect();
+    // In clip order, so in time order.
+    let by_clip: HashMap<ClipId, &Transition> =
+        track.transitions().iter().map(|tr| (tr.from, tr)).collect();
+    let mut transitions = Vec::with_capacity(by_clip.len());
+    if !by_clip.is_empty() {
+        transitions.extend(track.clips().iter().filter_map(|c| {
+            let tr = by_clip.get(&c.id)?;
+            let cut = c.timeline_end();
+            let span = tr.span(cut);
+            Some(LaneTransition {
+                id: tr.id,
+                kind: ChipKind::of(&tr.kind),
+                alignment: tr.alignment,
+                start_f: frames_f64(span.start, rate),
+                end_f: frames_f64(span.end, rate),
+                start: span.start,
+                end: span.end,
+                cut,
+                turn: tr.turn_at(cut, rate).unwrap_or(cut),
+                length: crate::timecode::copy_time(tr.duration, rate).into(),
+            })
+        }));
+    }
+    LaneTrack {
+        id: track.id(),
+        kind: track.kind(),
+        flags: track.flags(),
+        label: crate::names::track_label(seq, track.id()).into(),
+        name: track
+            .name()
+            .filter(|n| !n.is_empty())
+            .map(|n| SharedString::from(n.to_string())),
+        clips,
+        transitions,
+    }
+}
+
+/// `time` in (fractional) frames. Display only.
+fn frames_f64(time: Time, rate: FrameRate) -> f64 {
+    (time.seconds() * rate.as_rational()).to_f64()
+}
+
+/// The tracks of `seq` top to bottom: the highest video track first, then A1, A2...
+fn top_to_bottom(seq: &Sequence) -> impl Iterator<Item = &Track> {
+    let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
+    video
+        .into_iter()
+        .rev()
+        .chain(seq.tracks_of(TrackKind::Audio))
 }
 
 impl LaneCache {
     /// Builds the cache for `seq`, naming clips with `name`.
-    pub(crate) fn build(seq: &Sequence, name: impl Fn(&fc_timeline::Clip) -> String) -> LaneCache {
-        let rate = seq.frame_rate().as_rational();
-        let frames = |t: Time| (t.seconds() * rate).to_f64();
-        let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
-        let order = video
-            .into_iter()
-            .rev()
-            .chain(seq.tracks_of(TrackKind::Audio));
+    pub(crate) fn build(seq: &Sequence, name: impl Fn(&Clip) -> String) -> LaneCache {
         let mut cache = LaneCache {
             duration: seq.duration(),
             ..LaneCache::default()
         };
         let mut edges = vec![Time::ZERO, seq.duration()];
-        for track in order {
-            let clips: Vec<LaneClip> = track
-                .clips()
-                .iter()
-                .map(|c| {
-                    let (names, name_chars) = name_forms(&name(c));
-                    edges.extend([c.timeline_start, c.timeline_end()]);
-                    LaneClip {
-                        id: c.id,
-                        start: c.timeline_start,
-                        duration: c.duration,
-                        start_f: frames(c.timeline_start),
-                        end_f: frames(c.timeline_end()),
-                        media: c.media,
-                        source_in: c.source_in,
-                        generator: c.is_generator(),
-                        names,
-                        name_chars,
-                    }
-                })
-                .collect();
+        for track in top_to_bottom(seq) {
+            let lane = lane_track(seq, track, |c| name_forms(&name(c)));
             let t = cache.tracks.len();
-            for (i, c) in clips.iter().enumerate() {
+            for (i, c) in lane.clips.iter().enumerate() {
                 cache.index.insert(c.id, (t, i));
+                edges.extend([c.start, c.start + c.duration]);
             }
-            cache.clips += clips.len();
-            cache.tracks.push(LaneTrack {
-                id: track.id(),
-                kind: track.kind(),
-                flags: track.flags(),
-                label: crate::names::track_label(seq, track.id()).into(),
-                name: track
-                    .name()
-                    .filter(|n| !n.is_empty())
-                    .map(|n| SharedString::from(n.to_string())),
-                clips,
-            });
+            cache.clips += lane.clips.len();
+            cache.tracks.push(Rc::new(lane));
         }
         cache.shots = seq
             .tracks_of(TrackKind::Video)

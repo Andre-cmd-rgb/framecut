@@ -6,14 +6,14 @@
 use std::rc::Rc;
 
 use fc_core::{ClipId, Time};
-use fc_timeline::{Edge, TrackKind};
+use fc_timeline::{Edge, TrackKind, TransitionId};
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, CursorStyle, DispatchPhase, FontWeight, Hitbox,
-    HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString,
-    TextAlign, TextRun, TruncateFrom, WeakEntity, Window, fill, point, px, quad, size,
-    transparent_black,
+    HitboxBehavior, Hsla, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, TextAlign,
+    TextRun, TruncateFrom, WeakEntity, Window, fill, point, px, quad, size, transparent_black,
 };
 
+use super::chips::{ChipColors, ChipPaint, paint_chip};
 use super::{EDGE_GRAB, Head, LABEL_H};
 use crate::library::HeadKey;
 use crate::theme::{Theme, mono_font};
@@ -143,58 +143,72 @@ impl LaneColors {
 pub(super) struct LanesPaint {
     pub rows: Vec<RowPaint>,
     pub clips: Vec<ClipPaint>,
+    /// Drawn over the clips.
+    pub chips: Vec<ChipPaint>,
     pub colors: LaneColors,
-    /// Clips outline under the pointer (not during a drag).
+    pub chip_colors: ChipColors,
+    /// Things light up under the pointer (not during a drag).
     pub hover: bool,
 }
 
 /// What a press lands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Zone {
+pub(super) enum Zone {
     Body,
     Edge(Edge),
 }
 
-struct ClipHits {
-    /// Index in [`LanesPaint::clips`].
-    index: usize,
-    body: Hitbox,
-    /// The grab zones of the edges that are on screen (see [`edge_zones`]).
-    head: Option<Hitbox>,
-    tail: Option<Hitbox>,
+/// What lies under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Clip(ClipId, Zone),
+    Chip(TransitionId),
 }
 
+impl LanesPaint {
+    /// What lies at `p`, in the lanes' coordinates: a chip before the clips under it, and a
+    /// clip's edges before its body, the tail before the head (on clips narrower than two grab
+    /// zones). Nothing on a locked track.
+    pub fn target(&self, p: Point<Pixels>) -> Option<Target> {
+        let at = (f32::from(p.x), f32::from(p.y));
+        let chip = self
+            .chips
+            .iter()
+            .filter(|c| c.interactive)
+            .find(|c| c.at.hit(at, c.grabs).is_some());
+        if let Some(c) = chip {
+            return Some(Target::Chip(c.id));
+        }
+        let clip = self
+            .clips
+            .iter()
+            .rev()
+            .find(|c| c.interactive && c.bounds.contains(&p))?;
+        let (head, tail) = edge_zones(clip.bounds, clip.edges);
+        let over = |zone: Option<Bounds<Pixels>>| zone.is_some_and(|z| z.contains(&p));
+        let zone = if over(tail) {
+            Zone::Edge(Edge::Out)
+        } else if over(head) {
+            Zone::Edge(Edge::In)
+        } else {
+            Zone::Body
+        };
+        Some(Target::Clip(clip.id, zone))
+    }
+}
+
+/// The lanes' hitbox: presses and hover count only where nothing (a menu, a dialog) covers
+/// them. What is under the pointer inside it comes from [`LanesPaint::target`].
 pub(super) struct LaneHits {
     area: Hitbox,
-    clips: Vec<ClipHits>,
 }
 
 impl LaneHits {
-    /// The clip and zone under the pointer. Edges lie over the body, the tail over the head
-    /// (on clips narrower than two grab zones).
-    fn target(&self, painted: &LanesPaint, window: &Window) -> Option<(ClipId, Zone)> {
-        let over = |zone: &Option<Hitbox>| zone.as_ref().is_some_and(|z| z.is_hovered(window));
-        self.clips.iter().rev().find_map(|h| {
-            let zone = if over(&h.tail) {
-                Zone::Edge(Edge::Out)
-            } else if over(&h.head) {
-                Zone::Edge(Edge::In)
-            } else if h.body.is_hovered(window) {
-                Zone::Body
-            } else {
-                return None;
-            };
-            Some((painted.clips[h.index].id, zone))
-        })
-    }
-
-    /// The clip whose body is under the pointer, by index.
-    fn hovered(&self, window: &Window) -> Option<usize> {
-        self.clips
-            .iter()
-            .rev()
-            .find(|h| h.body.is_hovered(window))
-            .map(|h| h.index)
+    fn target(&self, painted: &LanesPaint, window: &Window) -> Option<Target> {
+        self.area
+            .is_hovered(window)
+            .then(|| painted.target(window.mouse_position() - self.area.bounds.origin))
+            .flatten()
     }
 }
 
@@ -204,33 +218,14 @@ pub(super) struct Promote {
     pub posters: crate::library::ThumbnailQueue,
 }
 
-fn offset(b: Bounds<Pixels>, by: Point<Pixels>) -> Bounds<Pixels> {
+pub(super) fn offset(b: Bounds<Pixels>, by: Point<Pixels>) -> Bounds<Pixels> {
     Bounds::new(b.origin + by, b.size)
 }
 
-pub(super) fn prepaint_lanes(
-    painted: &LanesPaint,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-) -> LaneHits {
-    let area = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-    let clips = painted
-        .clips
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.interactive)
-        .map(|(index, c)| {
-            let b = offset(c.bounds, bounds.origin);
-            let (head, tail) = edge_zones(b, c.edges);
-            ClipHits {
-                index,
-                body: window.insert_hitbox(b, HitboxBehavior::Normal),
-                head: head.map(|z| window.insert_hitbox(z, HitboxBehavior::Normal)),
-                tail: tail.map(|z| window.insert_hitbox(z, HitboxBehavior::Normal)),
-            }
-        })
-        .collect();
-    LaneHits { area, clips }
+pub(super) fn prepaint_lanes(bounds: Bounds<Pixels>, window: &mut Window) -> LaneHits {
+    LaneHits {
+        area: window.insert_hitbox(bounds, HitboxBehavior::Normal),
+    }
 }
 
 pub(super) fn paint_lanes(
@@ -263,18 +258,18 @@ pub(super) fn paint_lanes(
     }
 
     let hovered = if painted.hover {
-        hits.hovered(window)
+        hits.target(painted, window)
     } else {
         None
     };
     let mut font = window.text_style().font();
     font.weight = FontWeight::MEDIUM;
     let visible = window.content_mask().bounds;
-    for (i, clip) in painted.clips.iter().enumerate() {
+    for clip in &painted.clips {
         let b = offset(clip.bounds, o);
         let border = if clip.selected {
             colors.accent
-        } else if hovered == Some(i) {
+        } else if matches!(hovered, Some(Target::Clip(id, _)) if id == clip.id) {
             colors.hover
         } else {
             clip.color
@@ -294,10 +289,11 @@ pub(super) fn paint_lanes(
         window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
             if let Some(label) = &clip.label {
                 let room = inner.size.width - px(12.);
-                paint_label(
+                paint_text(
                     label,
                     point(inner.origin.x + px(6.), inner.origin.y),
                     room,
+                    (px(TEXT_XS), px(LABEL_H)),
                     &font,
                     colors.text,
                     window,
@@ -342,20 +338,25 @@ pub(super) fn paint_lanes(
             ));
         }
     }
+    for chip in &painted.chips {
+        let hovered = hovered == Some(Target::Chip(chip.id));
+        paint_chip(chip, hovered, &painted.chip_colors, o, window, cx);
+    }
     for row in painted.rows.iter().filter(|r| r.locked) {
         window.paint_quad(fill(row_bounds(row), colors.veil));
     }
 
-    for h in &hits.clips {
-        window.set_cursor_style(CursorStyle::PointingHand, &h.body);
-        for edge in [&h.head, &h.tail].into_iter().flatten() {
-            window.set_cursor_style(CursorStyle::ResizeLeftRight, edge);
-        }
+    if let Some(target) = hovered {
+        let cursor = match target {
+            Target::Clip(_, Zone::Edge(_)) => CursorStyle::ResizeLeftRight,
+            Target::Clip(_, Zone::Body) | Target::Chip(_) => CursorStyle::PointingHand,
+        };
+        window.set_cursor_style(cursor, &hits.area);
     }
 
     let hits = Rc::new(hits);
-    // One handler for every press: an edge trims, a clip moves (Right: its menu), empty lane
-    // space scrubs like the ruler.
+    // One handler for every press: a chip is selected, an edge trims, a clip moves (Right: its
+    // menu), empty lane space scrubs like the ruler.
     {
         let hits = Rc::clone(&hits);
         let painted = Rc::clone(painted);
@@ -364,41 +365,23 @@ pub(super) fn paint_lanes(
             if phase != DispatchPhase::Bubble || !hits.area.is_hovered(window) {
                 return;
             }
-            let target = hits.target(&painted, window);
+            let target = painted.target(e.position - hits.area.bounds.origin);
             let handled = ws
-                .update(cx, |this, cx| match (e.button, target) {
-                    (MouseButton::Left, Some((id, Zone::Edge(edge)))) => {
-                        this.start_trim(id, edge, e, cx);
-                        true
-                    }
-                    (MouseButton::Left, Some((id, Zone::Body))) => {
-                        this.start_clip_drag(id, e, cx);
-                        true
-                    }
-                    (MouseButton::Right, Some((id, _))) => {
-                        this.clip_menu(id, e.position, window, cx);
-                        true
-                    }
-                    (MouseButton::Left, None) => {
-                        this.selection.clear();
-                        this.start_scrub(e, cx);
-                        true
-                    }
-                    _ => false,
-                })
+                .update(cx, |this, cx| this.lane_pressed(target, e, window, cx))
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
             }
         });
     }
-    // The outline follows the pointer: redraw the lanes when it moves onto another clip.
+    // The outline follows the pointer: redraw the lanes when it moves onto something else.
     if painted.hover {
         let view = window.current_view();
+        let painted = Rc::clone(painted);
         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && e.pressed_button.is_none()
-                && hits.hovered(window) != hovered
+                && hits.target(&painted, window) != hovered
             {
                 cx.notify(view);
             }
@@ -406,11 +389,13 @@ pub(super) fn paint_lanes(
     }
 }
 
-/// A clip's label at `origin`, cut with an ellipsis to `room`.
-fn paint_label(
+/// `text` at `origin` in a line (font size, line height), cut with an ellipsis to `room`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_text(
     text: &SharedString,
     origin: Point<Pixels>,
     room: Pixels,
+    (size, line_h): (Pixels, Pixels),
     font: &gpui::Font,
     color: Hsla,
     window: &mut Window,
@@ -427,7 +412,6 @@ fn paint_label(
         underline: None,
         strikethrough: None,
     };
-    let size = px(TEXT_XS);
     let mut line = window
         .text_system()
         .shape_line(text.clone(), size, &[run(text.len())], None);
@@ -445,7 +429,7 @@ fn paint_label(
             .text_system()
             .shape_line(cut, size, &[run(len)], None);
     }
-    let _ = line.paint(origin, px(LABEL_H), TextAlign::Left, None, window, cx);
+    let _ = line.paint(origin, line_h, TextAlign::Left, None, window, cx);
 }
 
 pub(super) fn paint_ruler(
