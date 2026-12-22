@@ -6,6 +6,7 @@ mod common;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::Time;
@@ -171,7 +172,7 @@ fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
     use fc_playback::VideoSink;
     let Some(dev) = device() else { return };
     let Some(texture) = pool(&dev) else { return };
-    let sink = OffscreenSink::new(dev, (SIZE, SIZE)).unwrap();
+    let sink = OffscreenSink::new(dev.clone(), (SIZE, SIZE)).unwrap();
     let before = refs(&texture);
     sink.show(frame(&texture), look(GradeSettings::default()))
         .unwrap();
@@ -180,11 +181,16 @@ fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
         refs(&texture) > before,
         "the cache holds the texture it views"
     );
-    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool,
-    // with no further draws needed.
+    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool once
+    // the GPU is done with the draw, with no further draws needed.
     sink.show_gap().unwrap();
     assert_eq!(sink.cached_decoder_views(), 0);
-    assert_eq!(refs(&texture), before, "the pool is no longer pinned");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refs(&texture) != before {
+        assert!(Instant::now() < deadline, "the pool is still pinned");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(dev.frames_held(), 0);
 }
 
 #[test]

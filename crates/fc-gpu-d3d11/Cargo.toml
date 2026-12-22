@@ -25,6 +25,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
@@ -37,6 +38,14 @@ naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-
 fc-ffmpeg.workspace = true
 fc-power.workspace = true
 fc-timeline.workspace = true
+
+# A Direct3D 12 device can be removed on purpose, and with it a Direct3D 11 device on top:
+# how the tests lose a device for real.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Graphics_Direct3D11on12",
+    "Win32_Graphics_Direct3D12",
+] }
 
 [lints]
 workspace = true

@@ -56,7 +56,13 @@ mod offscreen;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
+mod sink;
+#[cfg(all(test, windows))]
+mod testing;
+#[cfg(windows)]
 mod viewer;
+#[cfg(windows)]
+mod watch;
 
 #[cfg(windows)]
 pub use composite::{Composition, FileInput, SideInput, SideInputs, warm_compositing};

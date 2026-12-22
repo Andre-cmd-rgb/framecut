@@ -43,7 +43,7 @@ const BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
 
 /// Called when a sink's target changes (size, quality step) or it needs a redraw (shown
 /// again): bind the retained frame again with the new target and show it.
-pub(crate) type TargetListener = Arc<dyn Fn() + Send + Sync>;
+type TargetListener = Arc<dyn Fn() + Send + Sync>;
 
 /// What one `show` did, for playback traces.
 #[derive(Debug, Clone, Copy)]

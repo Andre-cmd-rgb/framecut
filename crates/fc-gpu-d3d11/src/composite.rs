@@ -1009,14 +1009,40 @@ impl Renderer {
     }
 
     /// Draws `plan` into `rtv` (a target of the plan's size): [`Renderer::draw_composition`]
-    /// of the plan's groups and inputs.
+    /// of the plan's groups and inputs. The decoders' frames it draws stay leased until the
+    /// GPU has read them; the caller submits the work next (a flush or present).
     pub(crate) fn draw_plan(
         &mut self,
         plan: &FramePlan<'_>,
         rtv: &ID3D11RenderTargetView,
         background: [f32; 4],
     ) -> Result<RenderStats, RenderError> {
-        self.with_plan(plan, |r, c| r.draw_composition(c, rtv, background))
+        self.with_plan(plan, |r, c| r.draw_held(c, rtv, background))
+    }
+
+    /// [`Renderer::draw_composition`], keeping the decoders' frames it draws until the GPU has
+    /// read them. Frames in CPU memory were copied when they were drawn.
+    pub(crate) fn draw_held(
+        &mut self,
+        c: &Composition<'_>,
+        rtv: &ID3D11RenderTargetView,
+        background: [f32; 4],
+    ) -> Result<RenderStats, RenderError> {
+        let stats = self.draw_composition(c, rtv, background)?;
+        let context = self.dev.lock_context();
+        let frames = self.drawn(c).filter(|f| f.frame.is_gpu()).map(Held::of);
+        self.dev.watch().hold(&context, frames);
+        Ok(stats)
+    }
+
+    /// The files the last submission, of `c`, drew.
+    fn drawn<'c>(&self, c: &Composition<'c>) -> impl Iterator<Item = FileInput<'c>> {
+        let inputs = c.inputs;
+        let drawn = self.scratch.drawn.iter();
+        drawn.filter_map(move |&(g, s)| match inputs.input(g, s) {
+            SideInput::File(f) => Some(f),
+            _ => None,
+        })
     }
 
     /// Runs `f` with `plan` as a composition, its groups in a reused buffer.
@@ -1050,14 +1076,7 @@ impl Renderer {
             r.draw_composition(c, rtv, OPAQUE_BLACK)
         })?;
         let mut held = std::mem::take(&mut self.in_flight.back_mut().expect("queued above").held);
-        for &(g, s) in &self.scratch.drawn {
-            if let SideInput::File(f) = c.inputs.input(g, s) {
-                held.push(match f.lease {
-                    Some(lease) => Held::Lease(lease.clone()),
-                    None => Held::Data(f.frame.data.clone()),
-                });
-            }
-        }
+        held.extend(self.drawn(c).map(Held::of));
         self.in_flight.back_mut().expect("queued above").held = held;
         Ok(())
     }
