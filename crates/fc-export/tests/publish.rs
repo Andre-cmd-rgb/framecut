@@ -9,7 +9,7 @@ use fc_color::ProfileRegistry;
 use fc_core::{FrameRate, Time};
 use fc_export::{
     CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, ExportThreads, FrameRenderer,
-    PARTIAL_MARKER, Preset, ProblemKind, is_partial_of,
+    MayReplace, PARTIAL_MARKER, Preset, ProblemKind, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
@@ -126,6 +126,15 @@ fn gap_job(seq: Arc<Sequence>, out: &Path) -> ExportJob {
     ExportJob::new(seq, Time::ZERO..frames(3), PRESET, out)
 }
 
+/// The same as a small picture, for tests that export often.
+fn small_job(out: &Path) -> ExportJob {
+    let mut job = gap_job(sequence(|_, _, _| {}), out);
+    let mut spec = job.writer_spec();
+    (spec.video.width, spec.video.height) = (320, 180);
+    job.format = Some(spec);
+    job
+}
+
 fn ffmpeg_context() -> ExportContext {
     let providers = registry(Arc::new(
         FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
@@ -207,14 +216,29 @@ fn concurrent_exports_to_one_folder() {
 }
 
 /// The FFmpeg provider, except that probing an export's temporary file (which only
-/// validation does) cancels the export first.
-#[derive(Debug)]
-struct CancelOnValidation {
+/// validation does) calls `act` first: what happens to the folder during an export.
+struct OnValidation<F> {
     inner: FfmpegProvider,
-    cancel: CancelToken,
+    act: F,
 }
 
-impl MediaProvider for CancelOnValidation {
+impl<F> std::fmt::Debug for OnValidation<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnValidation")
+    }
+}
+
+/// A context whose exports call `act` when they validate their file.
+fn context_with(act: impl Fn() + Send + Sync + 'static) -> ExportContext {
+    let providers = registry(Arc::new(OnValidation {
+        inner: FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
+        act,
+    }));
+    let resolver = ProbeResolver::new(providers.clone(), ProfileRegistry::with_builtins());
+    context(providers, Arc::new(resolver))
+}
+
+impl<F: Fn() + Send + Sync + 'static> MediaProvider for OnValidation<F> {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -223,7 +247,7 @@ impl MediaProvider for CancelOnValidation {
     }
     fn probe(&self, path: &Path) -> Result<SourceDescription, MediaError> {
         if path.to_string_lossy().contains(PARTIAL_MARKER) {
-            self.cancel.cancel();
+            (self.act)();
         }
         self.inner.probe(path)
     }
@@ -265,12 +289,10 @@ fn cancelling_during_validation_keeps_the_existing_file() {
     let out = dir.join("delivery.mov");
     std::fs::write(&out, b"the previous delivery").unwrap();
     let cancel = CancelToken::new();
-    let providers = registry(Arc::new(CancelOnValidation {
-        inner: FfmpegProvider::new(),
-        cancel: cancel.clone(),
-    }));
-    let resolver = ProbeResolver::new(providers.clone(), ProfileRegistry::with_builtins());
-    let ctx = context(providers, Arc::new(resolver));
+    let ctx = context_with({
+        let cancel = cancel.clone();
+        move || cancel.cancel()
+    });
     let mut job = gap_job(sequence(|_, _, _| {}), &out);
     job.overwrite = true;
     let r = run(&job, &ctx, &cancel);
@@ -278,6 +300,72 @@ fn cancelling_during_validation_keeps_the_existing_file() {
     assert!(cancel.is_cancelled(), "validation ran");
     assert_eq!(std::fs::read(&out).unwrap(), b"the previous delivery");
     assert!(partials(&out).is_empty(), "{:?}", partials(&out));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Another program takes the name while the film renders. The work isn't lost, and neither is
+/// the other file.
+#[test]
+fn a_name_taken_during_the_export_moves_it_to_the_next_one() {
+    let dir = scratch("taken");
+    let out = dir.join("film.mov");
+    let next = dir.join("film (2).mov");
+    std::fs::write(&next, b"an older one").unwrap();
+    let ctx = context_with({
+        let out = out.clone();
+        move || std::fs::write(&out, b"someone else's").unwrap()
+    });
+    let mut job = small_job(&out);
+    let export =
+        |job: &ExportJob| fc_export::export(job, &ctx, &mut NoRenderer, None, &CancelToken::new());
+    // Unless the job says so, nothing is written elsewhere.
+    let r = export(&job);
+    assert!(matches!(r, Err(ExportError::OutputExists(_))), "{r:?}");
+    std::fs::remove_file(&out).unwrap();
+
+    job.or_next_name = true;
+    let report = export(&job).unwrap();
+    assert_eq!(report.output, dir.join("film (3).mov"));
+    let said = report.warnings.last().expect("it says so");
+    assert!(
+        said.contains("film.mov") && said.contains("film (3).mov"),
+        "{said}"
+    );
+    let desc = FfmpegProvider::new().probe(&report.output).unwrap();
+    assert!(desc.video().is_some());
+    // Taken before it starts: the same.
+    assert_eq!(export(&job).unwrap().output, dir.join("film (4).mov"));
+    assert_eq!(std::fs::read(&out).unwrap(), b"someone else's");
+    assert_eq!(std::fs::read(&next).unwrap(), b"an older one");
+    assert!(partials(&out).is_empty(), "{:?}", partials(&out));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The file an export was told to replace is asked about again when the film is finished.
+#[test]
+fn only_a_file_that_may_still_be_replaced_is() {
+    let dir = scratch("may-replace");
+    let out = dir.join("film.mov");
+    std::fs::write(&out, b"the previous one").unwrap();
+    let ctx = ffmpeg_context();
+    let mut job = small_job(&out);
+    job.overwrite = true;
+    job.or_next_name = true;
+    let export = |job: &ExportJob| {
+        fc_export::export(job, &ctx, &mut NoRenderer, None, &CancelToken::new()).unwrap()
+    };
+    let asked = out.clone();
+    job.may_replace = Some(MayReplace::new(move |path| {
+        assert_eq!(path, asked);
+        false
+    }));
+    assert_eq!(export(&job).output, dir.join("film (2).mov"));
+    assert_eq!(std::fs::read(&out).unwrap(), b"the previous one");
+    job.may_replace = Some(MayReplace::new(|_| true));
+    let report = export(&job);
+    assert_eq!(report.output, out);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_ne!(std::fs::read(&out).unwrap(), b"the previous one");
     let _ = std::fs::remove_dir_all(dir);
 }
 

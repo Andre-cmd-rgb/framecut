@@ -241,6 +241,71 @@ pub(crate) fn publish(
     })
 }
 
+/// Publishes the finished file of `job` ([`publish`]) and returns where it is: at the job's
+/// output, or under the next free name after it if the output can't be had and the job allows
+/// that ([`ExportJob::or_next_name`]). A file of the project is never replaced, one that became
+/// the output during the export included, nor one [`ExportJob::may_replace`] says no to.
+pub(crate) fn publish_job(
+    file: &File,
+    temp: &Path,
+    job: &ExportJob,
+    ctx: &ExportContext,
+) -> Result<PathBuf, ExportError> {
+    let output = &job.output;
+    let protected = protected_files(job, ctx);
+    let refused = if job.overwrite && protected_at(output, &protected, &ctx.files).is_some() {
+        ExportError::WouldOverwriteSource(output.clone())
+    } else {
+        let replace = job.overwrite && job.may_replace.as_ref().is_none_or(|m| m.ask(output));
+        match publish(file, temp, output, replace, &ctx.files) {
+            Ok(()) => return Ok(output.clone()),
+            // Also one that a player keeps open, so it can't be replaced.
+            Err(e) => e,
+        }
+    };
+    if !job.or_next_name {
+        return Err(refused);
+    }
+    for candidate in next_names(output) {
+        if protected_at(&candidate, &protected, &ctx.files).is_some() {
+            continue;
+        }
+        match publish(file, temp, &candidate, false, &ctx.files) {
+            Ok(()) => return Ok(candidate),
+            Err(ExportError::OutputExists(_)) => {}
+            // The folder is gone or full: no other name helps, and the first error says more.
+            Err(_) => break,
+        }
+    }
+    Err(refused)
+}
+
+/// The names after `output`: `film (2).mp4`, `film (3).mp4`... for `film.mp4`, and
+/// `film (3).mp4`... for `film (2).mp4`.
+fn next_names(output: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let stem = temp_stem(output).to_string_lossy().into_owned();
+    let counted = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
+    let counted = counted.and_then(|(name, n)| Some((name.to_string(), n.parse::<u32>().ok()?)));
+    let (name, from) = match counted {
+        Some((name, n)) if (2..=9999).contains(&n) => (name, n + 1),
+        _ => (stem, 2),
+    };
+    (from..from + 9999).map(move |n| {
+        let mut file = OsString::from(format!("{name} ({n})"));
+        if let Some(ext) = output.extension() {
+            file.push(".");
+            file.push(ext);
+        }
+        output.with_file_name(file)
+    })
+}
+
+/// The name of the file at `path`, for messages.
+pub(crate) fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 /// Whether two names are equal without case, as file systems that ignore case may compare
 /// them. Windows compares letter by letter in upper case, where `ſ` and `s`, or `ı` and `i`,
 /// are one letter; Rust's lower case keeps those apart, so either case matching counts.
@@ -443,6 +508,25 @@ mod tests {
             temp_candidate(Path::new("film"), "2"),
             Path::new("film.framecut-partial-2")
         );
+    }
+
+    #[test]
+    fn the_next_names_count_on() {
+        let names =
+            |output: &str| -> Vec<PathBuf> { next_names(Path::new(output)).take(2).collect() };
+        let paths = |a: &str, b: &str| [PathBuf::from(a), PathBuf::from(b)];
+        assert_eq!(
+            names("out/film.mp4"),
+            paths("out/film (2).mp4", "out/film (3).mp4")
+        );
+        assert_eq!(names("film (2).mp4"), paths("film (3).mp4", "film (4).mp4"));
+        // Not a count: part of the name.
+        assert_eq!(
+            names("Rome (2026b)"),
+            paths("Rome (2026b) (2)", "Rome (2026b) (3)")
+        );
+        assert_eq!(names("a (0).mov"), paths("a (0) (2).mov", "a (0) (3).mov"));
+        assert_eq!(names("(2).mov"), paths("(2) (2).mov", "(2) (3).mov"));
     }
 
     #[test]

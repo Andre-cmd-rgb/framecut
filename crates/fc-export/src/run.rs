@@ -28,9 +28,7 @@ use fc_power::CompositionLimits;
 use fc_titles::TitleCache;
 
 use crate::coverage::coverage_gap;
-use crate::files::{
-    TempFile, protected_at, protected_files, publish, remove_temp, reserve_temp, sync_parent,
-};
+use crate::files::{TempFile, file_name, publish_job, remove_temp, reserve_temp, sync_parent};
 use crate::job::sample_at;
 use crate::preflight::{Ready, clip_name, preflight, timeline_time};
 use crate::validate::{Validation, validate};
@@ -100,6 +98,8 @@ pub struct StageTimes {
 /// A finished export.
 #[derive(Debug, Clone)]
 pub struct ExportReport {
+    /// Where the file is: [`ExportJob::output`], or the next free name after it
+    /// ([`ExportJob::or_next_name`]).
     pub output: PathBuf,
     pub preset: Preset,
     pub frames: u64,
@@ -327,8 +327,9 @@ fn decode_preferences(renderer: &dyn FrameRenderer, threads: u16) -> DecodePrefe
 }
 
 /// Runs `job` on this thread: checks it ([`preflight`]), renders every frame from the
-/// originals with `renderer`, encodes, validates the file and moves it to `job.output`. On any
-/// failure or cancellation the partial file is deleted and nothing appears at the output path.
+/// originals with `renderer`, encodes, validates the file and moves it to `job.output` (or next
+/// to it, see [`ExportJob::or_next_name`]). On any failure or cancellation the partial file is
+/// deleted and nothing appears at the output path.
 pub fn export(
     job: &ExportJob,
     ctx: &ExportContext,
@@ -468,15 +469,18 @@ pub fn export(
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled);
     }
-    if job.overwrite && protected_at(&job.output, &protected_files(job, ctx), &ctx.files).is_some()
-    {
-        return Err(ExportError::WouldOverwriteSource(job.output.clone()));
-    }
-    publish(&ours, &temp, &job.output, job.overwrite, &ctx.files)?;
+    let output = publish_job(&ours, &temp, job, ctx)?;
     guard.path = None;
     drop(ours);
-    sync_parent(&job.output);
+    sync_parent(&output);
     let mut warnings = info.warnings;
+    if output != job.output {
+        warnings.push(format!(
+            "The name {} was taken or in use when the export finished, so it was saved as {}.",
+            file_name(&job.output),
+            file_name(&output)
+        ));
+    }
     // A rename done by linking may leave the temporary name as a second name of the file.
     if temp.exists()
         && let Err(e) = remove_temp(&temp)
@@ -490,7 +494,7 @@ pub fn export(
     let wall = started.elapsed();
     let duration = rate.time_of_frame(count as i64);
     Ok(ExportReport {
-        output: job.output.clone(),
+        output,
         preset: job.preset,
         frames: count,
         duration,

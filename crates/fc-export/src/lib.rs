@@ -43,8 +43,8 @@ pub use cpu::CpuFrameRenderer;
 pub use error::ExportError;
 pub use files::{PARTIAL_MARKER, is_partial_of, sweep_leftovers};
 pub use job::{
-    CancelToken, ExportContext, ExportFiles, ExportJob, ExportThreads, ExportWork, export_threads,
-    suggests_queueing,
+    CancelToken, ExportContext, ExportFiles, ExportJob, ExportThreads, ExportWork, MayReplace,
+    export_threads, suggests_queueing,
 };
 pub use preflight::{Preflight, Problem, ProblemKind, estimated_bytes, preflight};
 pub use preset::{Preset, PresetStatus, REC709_LIMITED, available_presets};
