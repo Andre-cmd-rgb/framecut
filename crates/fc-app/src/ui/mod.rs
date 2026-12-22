@@ -3,6 +3,7 @@
 pub mod alert_bar;
 pub(crate) mod clip_decor;
 pub mod deliver;
+pub mod export_queue;
 pub(crate) mod fades;
 pub mod focus;
 pub mod inspector;
@@ -78,7 +79,8 @@ impl Render for TooltipView {
             .shadow_md()
             .text_size(px(TEXT_SMALL))
             .text_color(theme.text)
-            .child(self.text.clone())
+            // Long ones (why an export failed) wrap.
+            .child(div().max_w(px(420.)).child(self.text.clone()))
             .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)))
     }
 }
@@ -463,7 +465,21 @@ pub fn fit_name(name: &str, width: f64, char_w: f64) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Width of the Deliver page's panel.
+fn deliver_panel_width(layout: Layout) -> f32 {
+    layout.inspector_width.max(DELIVER_PANEL_MIN)
+}
+
 impl Workspace {
+    /// Width of the timeline: the window's, less the panel next to it on the Deliver page.
+    pub(crate) fn timeline_width(&self, window: &Window) -> f32 {
+        let panel = match self.page {
+            Page::Deliver => deliver_panel_width(self.frame_layout) + 1.0,
+            _ => 0.0,
+        };
+        f32::from(window.viewport_size().width) - panel
+    }
+
     fn divider(
         &self,
         kind: DividerKind,
@@ -850,6 +866,7 @@ impl Workspace {
                         })
                     }),
             )
+            .children(self.render_export_status(theme, cx))
             // Snapping and linked selection are switched in the timeline's header.
             .child(div().px_1p5().whitespace_nowrap().child(rate))
             .child(div().px_1p5().whitespace_nowrap().child(khz))
@@ -967,17 +984,58 @@ impl Workspace {
                     )
                     .into_any_element()
             }
-            Page::Edit | Page::Color | Page::Deliver => {
+            Page::Deliver => {
+                let panel_w = deliver_panel_width(layout);
+                let window_w = f32::from(window.viewport_size().width);
+                let timeline_h = self.timeline_shown_height(layout.timeline_height);
+                // The panel is as tall as the window allows: its settings, the queue and the
+                // buttons need the height more than the timeline needs the width.
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.render_viewer(theme, window_w - panel_w - 1.0, cx)),
+                            )
+                            .child(self.divider(DividerKind::Timeline, theme, cx))
+                            .child(
+                                div()
+                                    .h(px(timeline_h))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.render_timeline(theme, timeline_h, window, cx)),
+                            ),
+                    )
+                    .child(self.divider(DividerKind::Inspector, theme, cx))
+                    .child(
+                        div()
+                            .w(px(panel_w))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_deliver_panel(panel_w, theme, window, cx)),
+                    )
+                    .into_any_element()
+            }
+            Page::Edit | Page::Color => {
                 let page = self.page;
                 // What the side panels leave the viewer (each with a 1 px divider).
                 let media_w =
                     (page == Page::Edit && layout.media_open).then_some(layout.media_width + 1.0);
-                let side_w = if page == Page::Deliver {
-                    Some(layout.inspector_width.max(DELIVER_PANEL_MIN) + 1.0)
-                } else {
-                    (layout.inspector_open || page == Page::Color)
-                        .then_some(layout.inspector_width + 1.0)
-                };
+                let side_w = (layout.inspector_open || page == Page::Color)
+                    .then_some(layout.inspector_width + 1.0);
                 let viewer_w = f32::from(window.viewport_size().width)
                     - media_w.unwrap_or(0.0)
                     - side_w.unwrap_or(0.0);
@@ -1002,18 +1060,7 @@ impl Workspace {
                         .flex_col()
                         .child(self.render_viewer(theme, viewer_w, cx)),
                 );
-                if page == Page::Deliver {
-                    top = top
-                        .child(self.divider(DividerKind::Inspector, theme, cx))
-                        .child(
-                            div()
-                                .w(px(layout.inspector_width.max(DELIVER_PANEL_MIN)))
-                                .flex_none()
-                                .flex()
-                                .flex_col()
-                                .child(self.render_deliver_panel(theme, cx)),
-                        );
-                } else if layout.inspector_open || page == Page::Color {
+                if layout.inspector_open || page == Page::Color {
                     top = top
                         .child(self.divider(DividerKind::Inspector, theme, cx))
                         .child(
@@ -1219,5 +1266,21 @@ mod tests {
             fit_name("Long sunset", 20.0, w).as_deref(),
             Some("Long sunset")
         );
+    }
+
+    /// Making them is enough to panic when one sets two hover styles.
+    #[test]
+    fn every_kind_of_button_can_be_made() {
+        let theme = &Theme::dark();
+        let _ = icon_button("a", Icon::Export, theme);
+        let _ = button("b", "B", theme);
+        let _ = colored_button("c", "C", theme.accent, theme);
+        let _ = labeled_button("d", Icon::Export, "D", theme);
+        let _ = primary_button("e", Some(Icon::Export), "E", theme);
+        for on in [false, true] {
+            let _ = accent_button("f", Icon::Export, "F", on, theme);
+            let _ = toggle("g", "G", on, theme);
+            let _ = segment("h", "H", on, theme);
+        }
     }
 }

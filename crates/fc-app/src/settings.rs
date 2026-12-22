@@ -1,16 +1,18 @@
-//! Small per-user settings: panel sizes, which panels are open, and whether waveforms are
-//! shown and crash dumps written.
+//! Small per-user settings: panel sizes, which panels are open, where the last export went,
+//! and whether waveforms are shown and crash dumps written.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
-//! builds can share the file. Written only when the user changes the layout (end of a divider
-//! drag, a panel toggle) or a setting, never on a timer.
+//! builds can share the file. Written only when the user changes one (end of a divider drag,
+//! a panel toggle, a setting, an export), never on a timer.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::delivery::ExportChoices;
 
 /// Panel sizes in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -71,6 +73,7 @@ pub struct Settings {
     /// Have the operating system write a crash dump when Framecut crashes (off by default:
     /// dumps hold parts of memory, which may include names of the user's files).
     pub crash_dumps: bool,
+    pub export: ExportChoices,
     /// The timeline shows the waveforms of its audio clips.
     pub waveforms: bool,
 }
@@ -80,6 +83,7 @@ impl Default for Settings {
         Settings {
             layout: Layout::default(),
             crash_dumps: false,
+            export: ExportChoices::default(),
             waveforms: true,
         }
     }
@@ -138,6 +142,11 @@ mod tests {
         let mut s = Settings::default();
         s.layout.media_width = 333.0;
         s.layout.inspector_open = false;
+        s.export = crate::delivery::ExportChoices {
+            folder: Some(PathBuf::from("films")),
+            preset: Some("share-1080p".into()),
+            name: Some(("project".into(), "Trip".into())),
+        };
         s.waveforms = false;
         s.save(&path).unwrap();
         let (loaded, existed) = Settings::load(&path);

@@ -688,7 +688,7 @@ API: `fc_export::{Preset, PresetStatus, available_presets, ExportJob, ExportCont
 
 ### 7.1 Panel
 
-The right panel (min 380 px) keeps its header and preset list. Changes: a Range control, a real Destination, the Power checkbox goes away, and the queue lives under the settings in the same scroll.
+The right panel (min 380 px) keeps its header and preset list. On this page it is as tall as the window's content, beside the viewer and the timeline, so the preset, range and destination show without scrolling from a window height of 600 px. Changes: a Range control, a real Destination, the Power checkbox goes away, and the queue lives under the settings in the same scroll.
 
 ```
 ┌ Export  Entire timeline ───────────────────────┐  header 32
@@ -728,7 +728,7 @@ The right panel (min 380 px) keeps its header and preset list. Changes: a Range 
 | File exists | (info, `text_dim`) `A file with this name exists. This export will be saved as “{Trip — Test cut (2).mp4}”.` with a checkbox `Replace it instead` (sets `ExportJob::overwrite`). |
 | Folder missing or read-only | (error) `Can't write to this folder. Choose another.` |
 | Output would be a project source | (error) `That file is one of this project's sources. Choose another name.` (fc-export refuses this too; say it before the click.) |
-| Preset unavailable | (error) `PresetStatus::reason()` verbatim. |
+| Preset unavailable | (error) `This computer can't write this preset.`, with `PresetStatus::reason()` verbatim below it (two lines at most, all of it in the tooltip). |
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
 | Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them in Media.` |
@@ -751,6 +751,7 @@ The right panel (min 380 px) keeps its header and preset list. Changes: a Range 
 ```
 
 - `Ctrl+E` (`Deliver: export`) does the primary action for the current power state, from any page. `Deliver: export now` and `Deliver: export when plugged in` are in the palette.
+- While something stops the export, the buttons are disabled and the caption under them is the first error line: in a low window the line under the name is scrolled out of sight.
 - The thread count in the copy is `ExportThreads::from_profile(&profile).total()`.
 - There is no dialog, no reminder and no badge asking the user to plug in. The choice is made once per job, on the button. `Workspace::wait_for_power` and the `ToggleWaitForPower` command are removed.
 - A job is added to the queue either way; with nothing running it starts at once. The panel does not change page or steal focus.

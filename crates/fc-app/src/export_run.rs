@@ -1,0 +1,648 @@
+//! Runs one export: the only module that starts `fc-export` jobs.
+//!
+//! [`start`] takes an export whose turn has come and does the rest on a thread of its own:
+//! checks it once more (the disk, the originals and the name may have changed while it
+//! waited), starts the job and passes on what it reports, the end included, whatever
+//! happened to the job's thread. The workspace keeps the [`Running`] to cancel it, and to
+//! wait a moment for it when Framecut has to end.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use fc_core::MediaId;
+use fc_export::{CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob};
+use fc_media::ProviderRegistry;
+use fc_platform::FileId;
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
+use fc_power::{PowerProfile, PreviewCeiling};
+
+use crate::export_checks::{CheckCache, Known, MediaFacts, Problem, Request, Snapshot, check};
+
+/// Creating, naming, comparing and removing files the way this platform does it safely.
+const PLATFORM_FILES: ExportFiles = ExportFiles {
+    create_held: fc_platform::create_held,
+    release: fc_platform::release_hold,
+    rename: fc_platform::rename_checked,
+    same_file: |a, b| Ok(FileId::of_path(a)? == FileId::of_path(b)?),
+    remove_unused: fc_platform::remove_unused,
+    maker: fc_platform::user_on_machine,
+    free_space: fc_platform::free_space,
+};
+
+/// Starts a job with the renderer of this platform (`platform.rs`), or of a test.
+pub type Launch = fn(ExportJob, ExportContext) -> ExportHandle;
+
+/// The snapshot's project as it is now, if it is still open.
+#[derive(Debug, Clone)]
+pub struct Current {
+    pub resolver: Arc<dyn SourceResolver>,
+    pub media: Arc<HashMap<MediaId, MediaFacts>>,
+}
+
+/// An export whose turn has come.
+#[derive(Debug, Clone)]
+pub struct Start {
+    pub request: Request,
+    /// The files of the project that is open now, whichever it is: never written either.
+    pub protected: Arc<[PathBuf]>,
+    pub current: Option<Current>,
+    pub providers: ProviderRegistry,
+    pub profile: PowerProfile,
+    pub launch: Launch,
+}
+
+/// What a started export reports. The last one is an `Export` event that ends it.
+#[derive(Debug)]
+pub enum RunEvent {
+    /// The file it writes, decided now that it starts.
+    Output(PathBuf),
+    Export(ExportEvent),
+}
+
+/// Sources that were offline when the snapshot was taken and are back (relinked, or their
+/// drive is connected again) come from the open project; everything else is the snapshot's,
+/// colors included.
+#[derive(Debug)]
+struct Relinked {
+    taken: Arc<dyn SourceResolver>,
+    now: Arc<dyn SourceResolver>,
+    back: HashSet<MediaId>,
+}
+
+impl Relinked {
+    fn of(&self, media: MediaId) -> &dyn SourceResolver {
+        if self.back.contains(&media) {
+            &*self.now
+        } else {
+            &*self.taken
+        }
+    }
+}
+
+impl SourceResolver for Relinked {
+    fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource> {
+        self.of(media).preview(media, ceiling)
+    }
+
+    fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+        self.of(media).original(media)
+    }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        self.of(media).audio(media, original)
+    }
+
+    fn name(&self, media: MediaId) -> Option<String> {
+        self.of(media).name(media)
+    }
+
+    fn unsupported_color(&self, media: MediaId) -> Option<String> {
+        self.of(media).unsupported_color(media)
+    }
+}
+
+/// `snapshot` with the sources it couldn't use replaced by the ones the open project has for
+/// them by now.
+fn with_relinked(snapshot: &mut Snapshot, now: &Current) {
+    let usable = |f: &MediaFacts| matches!(f.known, Known::Colors { .. }) && f.path.is_file();
+    let mut media = (*snapshot.media).clone();
+    let mut back = HashSet::new();
+    for (id, facts) in &mut media {
+        if !usable(facts)
+            && let Some(found) = now.media.get(id)
+            && usable(found)
+        {
+            *facts = found.clone();
+            back.insert(*id);
+        }
+    }
+    if !back.is_empty() {
+        snapshot.media = Arc::new(media);
+        snapshot.resolver = Arc::new(Relinked {
+            taken: Arc::clone(&snapshot.resolver),
+            now: Arc::clone(&now.resolver),
+            back,
+        });
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    /// Cancelled, maybe before there was a job to tell.
+    cancelled: bool,
+    job: Option<CancelToken>,
+    /// Its threads ended and its temporary file is gone.
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    control: Mutex<Control>,
+    stopped: Condvar,
+}
+
+impl Shared {
+    fn control(&self) -> MutexGuard<'_, Control> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// An export that was started.
+pub struct Running(Arc<Shared>);
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stopped = self.0.control().stopped;
+        f.debug_struct("Running")
+            .field("stopped", &stopped)
+            .finish()
+    }
+}
+
+impl Running {
+    /// Stops at the next frame and deletes the unfinished file. Returns at once; the export
+    /// reports when it stopped.
+    pub fn cancel(&self) {
+        let mut control = self.0.control();
+        control.cancelled = true;
+        if let Some(job) = &control.job {
+            job.cancel();
+        }
+    }
+
+    /// Waits until its threads ended and its unfinished file is gone, `limit` at most.
+    /// Returns whether they did. For when Framecut has to end right now.
+    pub fn wait(&self, limit: Duration) -> bool {
+        let (control, _) = self
+            .0
+            .stopped
+            .wait_timeout_while(self.0.control(), limit, |c| !c.stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        control.stopped
+    }
+}
+
+/// Says that the export stopped, however its thread ends.
+struct Stopped(Arc<Shared>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.control().stopped = true;
+        self.0.stopped.notify_all();
+    }
+}
+
+/// Starts the export on its own thread, which calls `report` with everything it reports.
+pub fn start(start: Start, report: impl Fn(RunEvent) + Send + 'static) -> Running {
+    let shared = Arc::new(Shared::default());
+    let running = Running(Arc::clone(&shared));
+    let report = Arc::new(Mutex::new(report));
+    let tell = {
+        let report = Arc::clone(&report);
+        move |e: RunEvent| (report.lock().unwrap_or_else(|e| e.into_inner()))(e)
+    };
+    let spawned = std::thread::Builder::new()
+        .name("framecut-export-start".into())
+        .spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let _stopped = Stopped(Arc::clone(&shared));
+                let end = run(start, &shared, &tell);
+                tell(RunEvent::Export(end));
+            }
+        });
+    if let Err(e) = spawned {
+        shared.control().stopped = true;
+        let report = report.lock().unwrap_or_else(|e| e.into_inner());
+        report(RunEvent::Export(ExportEvent::Failed(format!(
+            "the export could not start: {e}"
+        ))));
+    }
+    running
+}
+
+/// `request` for `fc-export`, writing `output`.
+fn job(
+    request: &Request,
+    output: PathBuf,
+    providers: ProviderRegistry,
+    profile: PowerProfile,
+) -> (ExportJob, ExportContext) {
+    let snapshot = &request.snapshot;
+    let mut job = ExportJob::new(
+        Arc::clone(&snapshot.sequence),
+        snapshot.range.clone(),
+        request.preset,
+        output,
+    );
+    job.overwrite = request.replace;
+    job.protected = snapshot.protected.to_vec();
+    let context = ExportContext {
+        providers,
+        resolver: Arc::clone(&snapshot.resolver),
+        files: PLATFORM_FILES,
+        profile,
+        excluded_encoders: Vec::new(),
+        threads: None,
+    };
+    (job, context)
+}
+
+/// What else would stop `request` when [`check`] found nothing: `fc-export` goes through the
+/// whole range the way the export will and finds clips longer than their file, effects this
+/// version can't apply, or that no encoder works. It opens every original the range uses, so
+/// this is for a press of the button, off the UI thread.
+pub fn refusals(
+    request: &Request,
+    output: PathBuf,
+    providers: ProviderRegistry,
+    profile: PowerProfile,
+) -> Vec<Problem> {
+    let (job, context) = job(request, output, providers, profile);
+    match fc_export::preflight(&job, &context, &CancelToken::new()) {
+        Ok(found) => {
+            let text = |p: &fc_export::Problem| Problem::Refused(p.to_string());
+            found.problems.iter().map(text).collect()
+        }
+        // Only a cancel ends it early, and nobody has this token.
+        Err(e) => vec![Problem::Refused(e.to_string())],
+    }
+}
+
+/// Checks and runs the export; returns how it ended.
+fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
+    let Start {
+        mut request,
+        protected,
+        current,
+        providers,
+        profile,
+        launch,
+    } = start;
+    let mut files: Vec<PathBuf> = request.snapshot.protected.to_vec();
+    files.extend(protected.iter().cloned());
+    files.sort();
+    files.dedup();
+    request.snapshot.protected = files.into();
+    if let Some(now) = &current {
+        with_relinked(&mut request.snapshot, now);
+    }
+
+    let checked = check(&request, &mut CheckCache::default(), true);
+    let output = match (checked.problems.first(), checked.output) {
+        (None, Some(output)) => output,
+        (problem, _) => {
+            let texts: Vec<String> = checked.problems.iter().map(Problem::text).collect();
+            log::warn!("the export did not start: {}", texts.join(" "));
+            return ExportEvent::Failed(problem.unwrap_or(&Problem::Folder).text());
+        }
+    };
+    tell(RunEvent::Output(output.clone()));
+
+    let (job, context) = job(&request, output, providers, profile);
+    let handle = {
+        // Held while the job starts, so a cancel comes either before it or reaches it.
+        let mut control = shared.control();
+        if control.cancelled {
+            return ExportEvent::Cancelled;
+        }
+        let handle = launch(job, context);
+        control.job = Some(handle.cancel_token());
+        handle
+    };
+    let mut end = None;
+    for event in handle.events().iter() {
+        match event {
+            ExportEvent::Finished(_) | ExportEvent::Failed(_) | ExportEvent::Cancelled => {
+                end = Some(event);
+            }
+            event => tell(RunEvent::Export(event)),
+        }
+    }
+    // The end is passed on only once the job's thread is gone too.
+    let result = handle.wait();
+    end.unwrap_or_else(|| {
+        log::error!(
+            "the export's thread ended without a word: {:?}",
+            result.err()
+        );
+        ExportEvent::Failed("The export stopped unexpectedly.".into())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{TempDir, registry};
+    use fc_core::{FrameRate, Time};
+    use fc_export::{FrameRenderer, PARTIAL_MARKER, Preset};
+    use fc_power::{MachineInfo, PowerObservation, UserOverride, decide};
+    use fc_timeline::Project;
+    use std::path::Path;
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// Frames without a clip are black and never reach the renderer: an empty timeline is
+    /// enough to run a whole export, encoder, checks and publishing included.
+    const LAUNCH: Launch = |job, context| ExportHandle::spawn(job, context, || Ok(Black));
+    /// Draws nothing, as nothing has to be drawn.
+    struct Black;
+
+    impl FrameRenderer for Black {
+        fn device(&self) -> Option<Arc<dyn fc_media::GpuDevice>> {
+            None
+        }
+        fn begin_plan(&mut self, _: &fc_playback::plan::FramePlan<'_>) -> Result<(), String> {
+            Err("nothing should be drawn".into())
+        }
+        fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
+            Err("nothing was drawn".into())
+        }
+        fn describe(&self) -> String {
+            "black".into()
+        }
+    }
+
+    const NEVER: Launch = |_, _| panic!("nothing should start");
+
+    fn request(folder: &Path, frames: i64) -> Request {
+        let mut project = Project::new();
+        project.add_sequence("Cut", FrameRate::FPS_24);
+        Request {
+            snapshot: Snapshot {
+                file: 1,
+                generation: 1,
+                taken: "14:32".into(),
+                sequence: Arc::new(project.sequence(0).unwrap().clone()),
+                range: Time::ZERO..FrameRate::FPS_24.time_of_frame(frames),
+                marked: true,
+                resolver: Arc::new(crate::resolver::CatalogResolver::default()),
+                media: Arc::default(),
+                protected: Arc::new([]),
+            },
+            preset: Preset::MasterProRes422Hq,
+            folder: folder.to_path_buf(),
+            name: "Trip".into(),
+            replace: false,
+            reserved: Vec::new(),
+        }
+    }
+
+    fn profile() -> PowerProfile {
+        let machine = MachineInfo::detect();
+        decide(&PowerObservation::DESKTOP, UserOverride::Automatic, machine)
+    }
+
+    fn begin(request: Request, launch: Launch) -> (Running, Receiver<RunEvent>) {
+        let (tx, rx) = channel();
+        let start_ = Start {
+            request,
+            protected: Arc::new([]),
+            current: None,
+            providers: registry(),
+            profile: profile(),
+            launch,
+        };
+        let running = start(start_, move |e| {
+            let _ = tx.send(e);
+        });
+        (running, rx)
+    }
+
+    /// Everything reported until the thread is gone: the output, how many events came before
+    /// the end, and the end.
+    fn finish(events: &Receiver<RunEvent>) -> (Option<PathBuf>, usize, ExportEvent) {
+        let (mut output, mut n) = (None, 0);
+        let mut end = None;
+        for e in events {
+            assert!(end.is_none(), "nothing comes after the end");
+            match e {
+                RunEvent::Output(path) => output = Some(path),
+                RunEvent::Export(
+                    e
+                    @ (ExportEvent::Finished(_) | ExportEvent::Failed(_) | ExportEvent::Cancelled),
+                ) => end = Some(e),
+                RunEvent::Export(_) => n += 1,
+            }
+        }
+        (output, n, end.expect("the end is always reported"))
+    }
+
+    fn files(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_export_writes_its_file_and_a_second_one_goes_next_to_it() {
+        let dir = TempDir::new("run-export");
+        for name in ["Trip.mov", "Trip (2).mov"] {
+            let (running, events) = begin(request(dir.path(), 1), LAUNCH);
+            let (output, before, end) = finish(&events);
+            assert_eq!(output, Some(dir.path().join(name)));
+            assert!(before >= 2, "started and checked the file");
+            let ExportEvent::Finished(report) = end else {
+                panic!("{end:?}");
+            };
+            assert_eq!(report.output, dir.path().join(name));
+            assert_eq!(report.validation.frames, 1);
+            assert!(running.wait(Duration::from_secs(10)));
+        }
+        // Replacing on purpose.
+        let mut again = request(dir.path(), 2);
+        again.replace = true;
+        let (_, events) = begin(again, LAUNCH);
+        assert!(matches!(finish(&events).2, ExportEvent::Finished(r) if r.frames == 2));
+        assert_eq!(files(dir.path()), ["Trip (2).mov", "Trip.mov"]);
+    }
+
+    /// Music on a picture track: only going through the timeline finds that it shows nothing.
+    #[test]
+    fn a_press_says_what_the_whole_range_would_fail_on() {
+        use fc_color::ProfileRegistry;
+        use fc_timeline::{Edit, NewClip, TrackKind};
+        let dir = TempDir::new("run-refusals");
+        let mut request = request(dir.path(), 2);
+        let output = dir.path().join("Trip.mov");
+        let ask = |request: &Request| {
+            let found = refusals(request, output.clone(), registry(), profile());
+            found.iter().map(Problem::text).collect::<Vec<_>>()
+        };
+        assert_eq!(ask(&request), [""; 0]);
+        assert_eq!(files(dir.path()), [""; 0], "it only looks");
+
+        let music = dir.path().join("theme.wav");
+        let data = 48_000u32 * 4;
+        let mut wav = Vec::from(*b"RIFF");
+        wav.extend((36 + data).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend((48_000u32 * 4).to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend(data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        std::fs::write(&music, wav).unwrap();
+        let mut project = Project::new();
+        let media = project.add_media(&music);
+        let seq = crate::demo::add_default_sequence(&mut project);
+        let sequence = |p: &Project| p.sequence(seq).unwrap().clone();
+        let track = sequence(&project)
+            .tracks_of(TrackKind::Video)
+            .next()
+            .unwrap()
+            .id();
+        let clip = NewClip::new(media, Time::ZERO, Time::from_secs_int(1));
+        let tracks = vec![track];
+        project.apply(seq, Edit::Append { tracks, clip }).unwrap();
+        let mut resolver =
+            fc_playback::ProbeResolver::new(registry(), ProfileRegistry::with_builtins());
+        resolver.insert(media, &music);
+        request.snapshot.sequence = Arc::new(sequence(&project));
+        request.snapshot.resolver = Arc::new(resolver);
+        let found = ask(&request);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("theme.wav") && found[0].ends_with('.'),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_export_leaves_nothing() {
+        let dir = TempDir::new("run-cancel");
+        // Long enough to be cancelled well before its end.
+        let (running, events) = begin(request(dir.path(), 240), LAUNCH);
+        for e in &events {
+            if matches!(e, RunEvent::Export(ExportEvent::Progress(_))) {
+                break;
+            }
+        }
+        assert!(files(dir.path())[0].contains(PARTIAL_MARKER), "it writes");
+        assert!(!running.wait(Duration::ZERO));
+        running.cancel();
+        assert!(running.wait(Duration::from_secs(30)));
+        // What Framecut relies on when it has to end: stopped means nothing is left.
+        assert_eq!(files(dir.path()), [""; 0]);
+        assert!(matches!(finish(&events).2, ExportEvent::Cancelled));
+    }
+
+    #[test]
+    fn cancelling_before_the_job_runs_starts_nothing() {
+        let dir = TempDir::new("run-early-cancel");
+        let shared = Shared::default();
+        shared.control().cancelled = true;
+        let start = Start {
+            request: request(dir.path(), 1),
+            protected: Arc::new([]),
+            current: None,
+            providers: ProviderRegistry::new(),
+            profile: profile(),
+            launch: NEVER,
+        };
+        assert!(matches!(
+            run(start, &shared, &|_| {}),
+            ExportEvent::Cancelled
+        ));
+        assert_eq!(files(dir.path()), [""; 0]);
+    }
+
+    #[test]
+    fn what_changed_while_it_waited_fails_it_with_a_reason() {
+        let dir = TempDir::new("run-gone");
+        let gone = request(&dir.path().join("usb"), 1);
+        let (_, events) = begin(gone, NEVER);
+        let (output, _, end) = finish(&events);
+        assert_eq!(output, None);
+        assert!(
+            matches!(&end, ExportEvent::Failed(why) if *why == Problem::Folder.text()),
+            "{end:?}"
+        );
+        // A file of the project that is open now, though not of the snapshot's.
+        let film = dir.path().join("Trip.mov");
+        std::fs::write(&film, b"footage").unwrap();
+        let mut over = request(dir.path(), 1);
+        over.replace = true;
+        let start = Start {
+            request: over,
+            protected: [film.clone()].into(),
+            current: None,
+            providers: ProviderRegistry::new(),
+            profile: profile(),
+            launch: NEVER,
+        };
+        let end = run(start, &Shared::default(), &|_| {});
+        assert!(matches!(&end, ExportEvent::Failed(why) if *why == Problem::Source.text()));
+        assert_eq!(std::fs::read(&film).unwrap(), b"footage");
+    }
+
+    #[test]
+    fn a_thread_that_breaks_still_ends_the_export() {
+        const BREAKS: Launch = |job, context| {
+            ExportHandle::spawn(job, context, || -> Result<Black, _> {
+                panic!("a driver bug")
+            })
+        };
+        let dir = TempDir::new("run-panic");
+        let (running, events) = begin(request(dir.path(), 1), BREAKS);
+        let end = finish(&events).2;
+        assert!(
+            matches!(&end, ExportEvent::Failed(why) if why.contains("unexpectedly")),
+            "{end:?}"
+        );
+        assert!(running.wait(Duration::from_secs(10)));
+        assert_eq!(files(dir.path()), [""; 0]);
+    }
+
+    /// A clip that was offline when the export was queued and was relinked since exports; one
+    /// that was there keeps what the snapshot has.
+    #[test]
+    fn relinked_sources_come_from_the_open_project() {
+        let dir = TempDir::new("run-relinked");
+        let (there, moved) = (dir.path().join("a.mov"), dir.path().join("b.mov"));
+        for file in [&there, &moved] {
+            std::fs::write(file, b"footage").unwrap();
+        }
+        let facts = |path: &Path, gate| MediaFacts {
+            name: "clip".into(),
+            path: path.to_path_buf(),
+            known: Known::Colors {
+                gate,
+                why: String::new(),
+            },
+        };
+        use fc_catalog::ExportGate::{Allow, Warn};
+        let (a, b, c) = (MediaId(1), MediaId(2), MediaId(3));
+        let gone = dir.path().join("old").join("b.mov");
+        let mut snapshot = request(dir.path(), 1).snapshot;
+        snapshot.media = Arc::new(HashMap::from([
+            (a, facts(&there, Allow)),
+            (b, facts(&gone, Allow)),
+            (c, facts(&gone, Allow)),
+        ]));
+        let now = Current {
+            resolver: Arc::new(crate::resolver::CatalogResolver::default()),
+            media: Arc::new(HashMap::from([
+                (a, facts(&moved, Warn)),
+                (b, facts(&moved, Warn)),
+                (c, facts(&gone, Warn)),
+            ])),
+        };
+        with_relinked(&mut snapshot, &now);
+        assert_eq!(snapshot.media[&a].path, there);
+        assert_eq!(snapshot.media[&b].path, moved);
+        assert_eq!(
+            snapshot.media[&c].path, gone,
+            "still offline: the check says so"
+        );
+        let resolver = format!("{:?}", snapshot.resolver);
+        assert!(
+            resolver.contains("Relinked") && resolver.contains("back: {media#2}"),
+            "{resolver}"
+        );
+    }
+}

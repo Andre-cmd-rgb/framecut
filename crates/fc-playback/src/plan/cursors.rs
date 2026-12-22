@@ -16,6 +16,7 @@ use std::time::Duration;
 use fc_core::{ClipId, FrameRate, Time};
 use fc_media::{
     DecodeControl, DecodePreferences, FrameData, MediaError, ProviderRegistry, VideoFrame,
+    VideoSessionInfo,
 };
 use fc_power::CompositionLimits;
 
@@ -247,6 +248,18 @@ impl RunCursor {
         &self.cursor.label
     }
 
+    /// How the session decodes, for reports.
+    pub fn info(&self) -> &VideoSessionInfo {
+        self.cursor.info()
+    }
+
+    /// The presentation time of the picture after the last one given: `None` when that was the
+    /// last of the stream, or the next can't be read. Export compares it with the picture's
+    /// length to find pictures that are missing.
+    pub fn next_pts(&self) -> Option<Time> {
+        self.cursor.next_pts()
+    }
+
     /// Seeks since the session opened.
     pub fn seeks(&self) -> u32 {
         self.seeks
@@ -270,7 +283,7 @@ impl RunCursor {
         // reference before counting the surfaces that would survive advancing it.
         if let Some((lease, key)) = &self.held
             && key.pts <= wanted
-            && self.cursor.next_pts().is_none_or(|next| wanted < next)
+            && self.cursor.still_shows(wanted)
         {
             return Ok(Some((lease.clone(), *key)));
         }

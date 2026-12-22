@@ -8,19 +8,19 @@ use std::sync::Arc;
 use fc_color::ProfileRegistry;
 use fc_core::{FrameRate, Time};
 use fc_export::{
-    CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, ExportThreads, FrameRenderer,
-    PARTIAL_MARKER, Preset, is_partial_of,
+    CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, FrameRenderer, PARTIAL_MARKER,
+    Preset, ProblemKind, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
     AudioFormat, AudioSession, DecodePreferences, EncodePreferences, EncoderProbe, GpuDevice,
     MediaError, MediaProvider, MediaWriter, ProviderRegistry, SourceDescription, StreamTimes,
-    VideoEncoding, VideoFrame, VideoSession, WriterSpec,
+    VideoEncoding, VideoFrame, VideoSession, VideoSessionInfo, WriterSpec,
 };
 use fc_playback::grade::GradeParams;
+use fc_playback::plan::FramePlan;
 use fc_playback::{ProbeResolver, SourceResolver};
 use fc_power::PreviewCeiling;
-use fc_render::RenderLook;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
 const PRESET: Preset = Preset::MasterProRes422Hq;
@@ -55,7 +55,7 @@ impl FrameRenderer for NoRenderer {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         None
     }
-    fn begin(&mut self, _: &VideoFrame, _: &RenderLook, _: u32, _: u32) -> Result<(), String> {
+    fn begin_plan(&mut self, _: &FramePlan<'_>) -> Result<(), String> {
         panic!("nothing should render");
     }
     fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
@@ -367,7 +367,23 @@ fn never_replaces_a_file_of_a_clip_outside_the_range() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The FFmpeg provider, except that opening a video decoder panics.
+/// Panics once an export asks for a clip's first picture.
+#[derive(Debug)]
+struct PanicOnSeek(Box<dyn VideoSession>);
+
+impl VideoSession for PanicOnSeek {
+    fn info(&self) -> &VideoSessionInfo {
+        self.0.info()
+    }
+    fn seek(&mut self, _: Time) -> Result<(), MediaError> {
+        panic!("a decoder bug");
+    }
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+        self.0.next_frame()
+    }
+}
+
+/// The FFmpeg provider, except that its video decoders panic.
 #[derive(Debug)]
 struct PanicOnDecode(FfmpegProvider);
 
@@ -383,11 +399,12 @@ impl MediaProvider for PanicOnDecode {
     }
     fn open_video(
         &self,
-        _: &Path,
-        _: u32,
-        _: &DecodePreferences,
+        path: &Path,
+        stream: u32,
+        prefs: &DecodePreferences,
     ) -> Result<Box<dyn VideoSession>, MediaError> {
-        panic!("a decoder bug");
+        let session = self.0.open_video(path, stream, prefs)?;
+        Ok(Box::new(PanicOnSeek(session)))
     }
     fn open_audio(
         &self,
@@ -444,14 +461,7 @@ fn a_panic_while_encoding_leaves_no_file() {
     let providers = registry(Arc::new(PanicOnDecode(FfmpegProvider::new())));
     let mut resolver = ProbeResolver::new(providers.clone(), ProfileRegistry::with_builtins());
     resolver.insert(project_media.unwrap(), &source);
-    let ctx = ExportContext {
-        // Set by hand, so nothing opens a decoder before the export starts writing.
-        threads: Some(ExportThreads {
-            decode: 1,
-            encode: 1,
-        }),
-        ..context(providers, Arc::new(resolver))
-    };
+    let ctx = context(providers, Arc::new(resolver));
     let out = dir.join("film.mov");
     let job = gap_job(seq, &out);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -678,7 +688,13 @@ fn a_clip_past_the_end_of_its_source_stops_and_says_where() {
     let job = ExportJob::new(seq, frames(24)..frames(26), PRESET, &out);
     let err = run(&job, &ctx, &CancelToken::new()).unwrap_err();
     let msg = err.to_string();
-    assert!(matches!(err, ExportError::Decode { .. }), "{msg}");
+    // Found before anything is written, so nothing rendered or decoded either.
+    let ExportError::Problems(problems) = &err else {
+        panic!("{msg}");
+    };
+    assert_eq!(problems.len(), 1, "{msg}");
+    assert_eq!(problems[0].kind, ProblemKind::Coverage);
+    assert_eq!(problems[0].at, Some(frames(24)));
     assert!(
         msg.contains("short.mov") && msg.contains("1.000 s on the timeline"),
         "names the clip and when: {msg}"
