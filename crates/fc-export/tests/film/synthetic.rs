@@ -300,7 +300,7 @@ pub const FILES: ExportFiles = ExportFiles {
     rename: fc_platform::rename_checked,
     same_file: |a, b| Ok(fc_platform::FileId::of_path(a)? == fc_platform::FileId::of_path(b)?),
     remove_unused: fc_platform::remove_unused,
-    ..ExportFiles::PORTABLE
+    free_space: fc_platform::free_space,
 };
 
 pub fn context(resolver: Arc<dyn SourceResolver>) -> ExportContext {

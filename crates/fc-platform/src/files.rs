@@ -13,6 +13,8 @@
 //!   letting go of the hold first (it keeps out the rename too); this closes that gap.
 //! - [`FileId`] tells which file a path names, whatever its spelling: case, 8.3 short names,
 //!   hard links, symbolic links and junctions, mapped drives and UNC paths.
+//! - [`free_space`] says how much a folder's volume still takes, to refuse a job that can't fit
+//!   before it starts.
 
 use std::fs::File;
 use std::io;
@@ -242,6 +244,52 @@ pub fn rename_checked(file: &File, from: &Path, to: &Path, replace: bool) -> io:
     }
 }
 
+/// Bytes this user can still write on the volume that holds `folder`, which must exist (quotas
+/// and space reserved for the system count as taken).
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        windows::free_space(folder)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
+        // `statfs` counts blocks in 64 bits on macOS, where `statvfs` has only 32.
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: a NUL-terminated path and room for the result.
+            if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: filled in by the call, which succeeded.
+            let info = unsafe { info.assume_init() };
+            Ok(info.f_bavail.saturating_mul(u64::from(info.f_bsize)))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        #[allow(
+            clippy::useless_conversion,
+            reason = "the fields' widths differ per system"
+        )]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: a NUL-terminated path and room for the result.
+            if unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: filled in by the call, which succeeded.
+            let info = unsafe { info.assume_init() };
+            Ok(u64::from(info.f_bavail).saturating_mul(u64::from(info.f_frsize)))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = folder;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::fs::File;
@@ -260,8 +308,8 @@ mod windows {
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
         FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, SYNCHRONIZE,
-        SetFileInformationByHandle,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
+        SYNCHRONIZE, SetFileInformationByHandle,
     };
 
     use super::FileId;
@@ -332,6 +380,30 @@ mod windows {
             };
         out.push(0);
         Ok(out)
+    }
+
+    pub fn free_space(folder: &Path) -> io::Result<u64> {
+        let mut path = wide(folder)?;
+        // A share's root needs its trailing backslash here; other folders may have one.
+        let slash = u16::from(b'\\');
+        let end = path.len() - 1;
+        if end > 0 && path[end - 1] != slash {
+            path.insert(end, slash);
+        }
+        let mut free = 0u64;
+        // SAFETY: a NUL-terminated path and one output; the others may be null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(free)
     }
 
     pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
@@ -634,6 +706,22 @@ mod tests {
             assert_eq!(id, FileId::of_path(&dir.join("CLIP.MOV")).unwrap());
         }
         assert!(FileId::of_path(&dir.join("missing.mov")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn free_space_is_told_for_folders_that_exist() {
+        let dir = scratch("space");
+        let free = free_space(&dir).unwrap();
+        assert!(free > 0);
+        // The same volume by another spelling: other programs may write meanwhile, so the two
+        // are only close.
+        let again = free_space(&dir.join(".")).unwrap();
+        assert!(
+            free.abs_diff(again) < free / 2 + (1 << 30),
+            "{free} {again}"
+        );
+        assert!(free_space(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

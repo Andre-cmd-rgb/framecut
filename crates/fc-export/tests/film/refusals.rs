@@ -389,7 +389,17 @@ fn the_output_is_checked_before_anything_is_written() {
     assert!(check.problems.is_empty(), "{:?}", check.problems);
     assert_eq!((check.frames, check.duration), (24, f(24)));
     assert_eq!(check.encoder.unwrap().name, "prores_ks");
-    assert_eq!(check.free_bytes, None, "unknown stops nothing");
+    assert!(check.free_bytes.is_some());
+    let unknown = ExportContext {
+        files: ExportFiles {
+            free_space: ExportFiles::PORTABLE.free_space,
+            ..FILES
+        },
+        ..ctx.clone()
+    };
+    let check = preflight(&fine, &unknown, &CancelToken::new()).unwrap();
+    assert_eq!(check.free_bytes, None);
+    assert!(check.problems.is_empty(), "unknown stops nothing");
 
     // A small disk, by the size of a real master: 4K ProRes HQ runs at some 700 Mbit/s.
     let mut master = fine.clone();

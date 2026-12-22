@@ -136,7 +136,6 @@ impl TextModel {
         self
     }
 
-    #[allow(dead_code, reason = "the export file name (chunk 13)")]
     pub fn with_filter(mut self, accepts: fn(char) -> bool) -> TextModel {
         self.accepts = Some(accepts);
         self
@@ -540,7 +539,6 @@ impl TextInput {
         }
     }
 
-    #[allow(dead_code, reason = "fields read on each keystroke (chunks 11, 13)")]
     pub fn text(&self) -> &str {
         self.model.text()
     }

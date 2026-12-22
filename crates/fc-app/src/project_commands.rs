@@ -755,13 +755,13 @@ impl Workspace {
         }
     }
 
-    /// The window's close button: asks about unsaved changes, then quits. A save being
-    /// written is finished first, also when nothing else is unsaved (a Save As).
+    /// The window's close button: asks about exports and unsaved changes, then quits. A save
+    /// being written is finished first, also when nothing else is unsaved (a Save As).
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.file.is_dirty() && self.save_task.is_none() {
+        if !self.file.is_dirty() && self.save_task.is_none() && !self.exports_keep_open() {
             return true;
         }
-        self.confirm_discard(window, cx, Box::new(|_, _, cx| cx.quit()));
+        self.quit(window, cx);
         false
     }
 

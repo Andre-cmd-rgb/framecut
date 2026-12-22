@@ -1257,7 +1257,7 @@ impl Workspace {
         let theme = cx.global::<Theme>().clone();
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
-        let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
+        let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let placements = self.drag_placements();
         let moving = matches!(self.tl.drag, Some(TimelineDrag::Move { .. }));
@@ -1460,7 +1460,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
-        let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
+        let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let ruler_colors = (theme.text_dim, theme.text_muted, theme.border);
         let ticks = canvas(
@@ -1524,8 +1524,9 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let build_start = stats::enabled().then(Instant::now);
         let mac = self.is_mac(cx);
-        // The timeline spans the window, so its track area width is known before layout.
-        let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
+        // The timeline spans the window, or a known part of it, so its track area width is
+        // known before layout.
+        let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
         if !self.tl.fitted && width > 0.0 {
             let d = self.sequence().duration();
             self.tl.scale.fit(d, width);

@@ -23,6 +23,9 @@ mod demo;
 mod diagnostics;
 mod edit_errors;
 mod edit_preview;
+mod export_checks;
+mod export_queue;
+mod export_run;
 mod grade;
 mod grading;
 mod icons;
@@ -58,6 +61,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use fc_ffmpeg::DamagedAudio;
 use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
 use futures::channel::mpsc;
@@ -78,6 +82,15 @@ const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 fn media_providers() -> ProviderRegistry {
     let mut r = ProviderRegistry::new();
     r.register(Arc::new(fc_ffmpeg::FfmpegProvider::new()));
+    r
+}
+
+/// The providers exports use: a file with damaged sound fails the export instead of leaving a
+/// silent gap in it, which playback bridges.
+fn export_providers() -> ProviderRegistry {
+    let provider = fc_ffmpeg::FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail);
+    let mut r = ProviderRegistry::new();
+    r.register(Arc::new(provider));
     r
 }
 
@@ -156,6 +169,7 @@ fn main() {
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::value_field::key_bindings());
+            cx.bind_keys(ui::deliver::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -193,6 +207,7 @@ fn main() {
                     power,
                     power_changes,
                     providers: media_providers(),
+                    export_providers: export_providers(),
                     diag: app_diag,
                 };
                 cx.new(|cx| Workspace::new(window, cx, init))

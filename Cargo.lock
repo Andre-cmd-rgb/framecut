@@ -1403,6 +1403,7 @@ name = "fc-platform"
 version = "0.1.0"
 dependencies = [
  "fc-power",
+ "libc",
  "windows-sys 0.101.0",
 ]
 

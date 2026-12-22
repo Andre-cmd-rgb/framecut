@@ -29,6 +29,7 @@ use gpui::{
     SharedString, Subscription, Task, Window,
 };
 
+use crate::delivery::Deliver;
 use crate::demo;
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
@@ -178,6 +179,8 @@ pub struct WorkspaceInit {
     pub power_changes: UnboundedReceiver<PowerProfile>,
     /// The media providers registered at startup; the engine and catalog see only the registry.
     pub providers: ProviderRegistry,
+    /// The same for exports, which are stricter about damaged files.
+    pub export_providers: ProviderRegistry,
     /// This session's diagnostics, if its log folder could be opened.
     pub diag: Option<fc_diag::Diagnostics>,
 }
@@ -220,14 +223,8 @@ pub struct Workspace {
     pub inspector_tab: InspectorTab,
     pub power: PowerProfile,
     pub quality: Quality,
-    pub wait_for_power: bool,
-    /// Index into `fc_export::Preset::ALL`.
-    pub export_preset: usize,
-    /// Which presets this machine can export, checked when the Deliver page opens.
-    pub presets: crate::delivery::PresetCheck,
-    pub(crate) preset_task: Option<Task<()>>,
-    /// The media providers registered at startup, for checking export presets.
-    pub(crate) providers: ProviderRegistry,
+    /// The Deliver page and the exports (see `delivery.rs`).
+    pub deliver: Deliver,
     pub surface: SurfaceLink,
     /// The viewer's video area from the last layout, in window coordinates: popups over it
     /// hide the native surface.
@@ -452,6 +449,12 @@ impl Workspace {
         });
         // Minimized or covered, the window is not drawn (GPUI asks for no frames) and the
         // viewer neither presents nor regrades.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.exports_window_activated(cx);
+            }
+        })
+        .detach();
         let visibility = cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.set_on_screen(visibility.is_visible(), cx);
         });
@@ -469,6 +472,7 @@ impl Workspace {
         // GPUI calls this before it closes the window, and nothing may run after it.
         let quit = cx.on_app_quit(|this, _| {
             this.write_recovery_at_quit();
+            this.stop_exports_at_quit();
             async {}
         });
 
@@ -482,6 +486,7 @@ impl Workspace {
         let rate = project
             .sequence(0)
             .map_or(FrameRate::FPS_24, Sequence::frame_rate);
+        let deliver = Deliver::new(&init.settings.export, init.export_providers, cx);
         let mut ws = Workspace {
             editor_focus,
             palette_focus,
@@ -530,11 +535,7 @@ impl Workspace {
             inspector_tab: InspectorTab::Cut,
             power,
             quality: Quality::Proxy,
-            wait_for_power: true,
-            export_preset: 0,
-            presets: Default::default(),
-            preset_task: None,
-            providers: providers.clone(),
+            deliver,
             surface,
             viewer_bounds: Rc::new(Cell::new(Bounds::default())),
             scale_factor: 1.0,
@@ -1049,6 +1050,7 @@ impl Workspace {
             let settings = Settings {
                 layout: self.layout,
                 crash_dumps: self.crash_dumps,
+                export: self.deliver.choices(),
             };
             if let Err(e) = settings.save(path) {
                 log::warn!("cannot save settings to {}: {e}", path.display());
@@ -1072,6 +1074,7 @@ impl Workspace {
             return;
         }
         let quality = self.effective_quality();
+        let was_on_battery = self.exports_on_battery();
         self.power = profile;
         if let Some(h) = &self.hub {
             h.set_profile(profile);
@@ -1082,6 +1085,7 @@ impl Workspace {
         if self.effective_quality() != quality && paused {
             self.refresh_resolver(None);
         }
+        self.exports_follow_power(was_on_battery, cx);
         cx.notify();
     }
 
@@ -1945,10 +1949,6 @@ impl Workspace {
         self.set_page(Page::Edit, window, cx);
         self.sync_viewer();
         cx.notify();
-    }
-
-    pub fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_discard(window, cx, Box::new(|_, _, cx| cx.quit()));
     }
 }
 
