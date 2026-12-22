@@ -123,9 +123,10 @@ impl Project {
         media: Vec<MediaRef>,
     ) -> Result<bool, EditError> {
         let mut changed: Vec<MediaRef> = Vec::new();
+        let mut named = HashSet::new();
         for m in media {
             let old = self.media_ref(m.id).ok_or(EditError::NoSuchMedia(m.id))?;
-            if changed.iter().any(|c| c.id == m.id) {
+            if !named.insert(m.id) {
                 return Err(EditError::DuplicateId(m.id.to_string()));
             }
             if *old != m {
