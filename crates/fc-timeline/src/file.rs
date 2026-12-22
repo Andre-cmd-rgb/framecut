@@ -149,6 +149,12 @@ impl Project {
     pub fn dropped_transitions(&self) -> &[DroppedTransition] {
         &self.dropped
     }
+
+    /// Forgets the transitions loading removed: the project was saved, so its file no longer
+    /// holds them.
+    pub fn clear_dropped_transitions(&mut self) {
+        self.dropped.clear();
+    }
 }
 
 /// How much of a file is read first to tell a project from something else.

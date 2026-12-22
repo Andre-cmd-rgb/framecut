@@ -80,7 +80,7 @@ impl Workspace {
         };
         let track = self.sequence().track_of(clip.id);
         if let Some(track) = track.filter(|t| t.flags().locked) {
-            let label = self.track_label(track.id());
+            let label = crate::names::track_label(self.sequence(), track.id());
             return note(
                 &format!("{label} is locked. Unlock it to change this title."),
                 theme,

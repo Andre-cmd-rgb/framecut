@@ -3,7 +3,6 @@
 //! read it once per change to the project ([`ClipExtras`]) and place it when they are rebuilt
 //! ([`ClipDecor`], [`crate::ui::wave_tiles`], [`crate::ui::fades`]).
 
-use fc_core::Time;
 use fc_timeline::{Clip, Track, TrackKind};
 use gpui::{
     App, Bounds, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, fill, point, px, rgb, size,
@@ -53,16 +52,6 @@ impl ClipExtras {
             badge: levels::badge(clip, kind).map(Into::into),
             sound: sounds.then(|| ClipSound::of(clip, track)),
             fades: ClipFades::of(clip, track),
-        }
-    }
-
-    /// Previews a trim: the clip starts `by` later and lasts `duration`.
-    pub fn trim(&mut self, by: Time, duration: Time) {
-        if let Some(sound) = &mut self.sound {
-            sound.trim(by, duration);
-        }
-        if let Some(fades) = &mut self.fades {
-            fades.trim(duration);
         }
     }
 }
