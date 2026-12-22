@@ -4,6 +4,8 @@
 # Windows tests and lints the whole workspace. No macOS runners (owner's decision: 10x
 # minutes, and the Linux cross-check keeps the crates portable). Agents' remote checks are
 # check.yml, which shares this file's setup and restores its caches (keep them in step).
+# The `package` job builds the Windows package and tests it, installed, on a fresh machine
+# (package.yml).
 #
 # Caches (Rust, FFmpeg, apt packages) are written only by runs on `main`; pull requests and
 # check branches restore them.
@@ -26,6 +28,7 @@ on:
       - '.github/workflows/check.yml'
       - '.github/workflows/artifact.yml'
       - '.github/workflows/mirror-ffmpeg.yml'
+      - '.github/workflows/release.yml'
       - 'scripts/run-tests.sh'
   pull_request:
     paths-ignore: *not-built
@@ -231,3 +234,7 @@ jobs:
 
       - name: Build
         run: cargo build --locked --release --workspace --bins --examples
+
+  package:
+    name: Windows package
+    uses: ./.github/workflows/package.yml

@@ -164,9 +164,18 @@ stub and the result needs a fresh one.
 
 ## Testing
 
+**On GitHub, for every pull request and `main`** (`.github/workflows/package.yml`): one job
+builds the package, a second one on a fresh machine without Rust, LLVM or FFmpeg downloads only
+that package and runs the two scripts below, first headless in a Unicode folder, then as a user
+installs it (default folder, the app started, its real settings and data folders). The run's
+artifacts hold the package (`framecut-package`), its debug symbols and the test's logs and
+screenshots (`package-test`). That machine is Windows Server with an administrator account, the
+Visual C++ runtime in System32 and no graphics card or sound; what needs a real Windows 10 or 11
+is under *Still manual*.
+
 `scripts/installer-test.ps1` runs the whole cycle against `dist/` and writes PASS/FAIL lines:
-install to a Unicode folder, the registrations, the launcher's check, a missing DLL, a wrong
-DLL, an unloadable app (the loader's error, explained), repair from `uninstall.exe` and from
+install to a Unicode folder, the registrations, the files, versions and licenses installed, the
+launcher's check, a missing DLL, a wrong DLL, an unloadable app (the loader's error, explained), repair from `uninstall.exe` and from
 the setup, a running Framecut blocking setup, an update that changes, removes and adds files
 while keeping a user's file, downgrade refusal and `--allow-downgrade`, uninstall (user data
 folders unchanged), and the 259/260-character path limit; and what setup must never touch: a
@@ -177,19 +186,26 @@ in the current folder (the app must still refuse to load). It removes everything
 registered, also on failure, and refuses to run if Framecut is installed for the user.
 
 ```text
-scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/installer-test.ps1 -Work <scratch> [-Dist <dist>] [-LaunchApp]
+scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/installer-test.ps1 -Work <scratch> [-Dist <dist>] [-LaunchApp [-Shots <folder>]]
 ```
 
 `-Dist` defaults to the repository's `dist`; point it at a downloaded package instead
 (`scripts/remote.sh --artifact package`, which holds the setup and the zips: the test unpacks
 them). Nothing is compiled.
 
-`-LaunchApp` also starts the app through the launcher, checks its FFmpeg DLLs load from the
-installation and that no `ffmpeg.exe`/`ffprobe.exe` starts, and closes it.
+`-LaunchApp` also runs `scripts/app-smoke.ps1` on the installation. It starts the app through
+the launcher, opens a project that uses a short movie by double click (accented and Chinese
+names, then a path of 250 characters) and one with a path beyond 260 characters from the command
+line. Each time it checks that the log names the viewer's graphics adapter, the window shows the
+interface and the movie's picture (screenshots are saved), exactly the installation's FFmpeg DLLs
+are loaded, no `ffmpeg.exe` or `ffprobe.exe` starts, and closing the window ends with exit code 0,
+a log without Framecut errors and no crash marker. It needs nothing from the app but its log.
+Settings and logs go to the scratch folder (`FRAMECUT_DATA_DIR`), except with `-DefaultDir`, which
+is for machines that are thrown away.
 
 **Clean machine.** `scripts/sandbox-test.ps1` runs the same test in Windows Sandbox (a clean,
-offline Windows; default install folder; the app launched) and copies the log to
-`target\sandbox\out`. Windows Sandbox must be enabled once by an administrator, then reboot:
+offline Windows; default install folder; the app launched) and copies the log and the
+screenshots to `target\sandbox\out`. Windows Sandbox must be enabled once by an administrator, then reboot:
 
 ```text
 Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
