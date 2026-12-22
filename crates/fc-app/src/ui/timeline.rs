@@ -60,7 +60,7 @@ use drag::Placement;
 pub use drag::{EditUi, TimelineDrag};
 use headers::{OFF, is_off};
 pub use lanes::LaneCache;
-use lanes::{LaneClip, LaneTrack, visible, visible_transitions};
+use lanes::{LaneClip, LaneTrack, drawn_transitions, visible};
 use paint::{
     ClipBox, ClipPaint, LaneColors, LanesPaint, Promote, RowPaint, Target, clip_box, paint_lanes,
     paint_ruler, prepaint_lanes,
@@ -588,11 +588,12 @@ impl Workspace {
                     self.clip_paint(&c, *p, track.kind, top, h, width, head, dim, false, &theme),
                 );
             }
+            let before = known.iter().find(|t| t.id == track.id);
+            let removing = &self.tl.edit.removing;
             chips.extend(
-                visible_transitions(&track.transitions, from, to)
-                    .iter()
-                    .filter_map(|tr| {
-                        let look = if self.tl.edit.removing.contains(&tr.id) {
+                drawn_transitions(track, before.map(Rc::as_ref), removing, from, to).filter_map(
+                    |(tr, removed)| {
+                        let look = if removed {
                             ChipLook::Removed
                         } else if selected_chip == Some(tr.id) {
                             ChipLook::Selected
@@ -611,7 +612,8 @@ impl Workspace {
                             dim,
                             interactive,
                         )
-                    }),
+                    },
+                ),
             );
             rows.push(RowPaint {
                 track: track.id,
@@ -666,7 +668,7 @@ impl Workspace {
             colors: LaneColors::new(&theme),
             chip_colors: ChipColors::new(&theme),
             marks,
-            hover: !dragging,
+            hover: !dragging && self.menu.is_none(),
             zones,
             ripple: self.tl.edit.ripples(),
             swap: self.tl.edit.swap,

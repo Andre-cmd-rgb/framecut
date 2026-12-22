@@ -136,8 +136,28 @@ pub(crate) fn visible(clips: &[LaneClip], from: f64, to: f64) -> Range<usize> {
 }
 
 /// The transitions of one track that reach into frames `from..to`.
-pub(super) fn visible_transitions(all: &[LaneTransition], from: f64, to: f64) -> &[LaneTransition] {
+fn visible_transitions(all: &[LaneTransition], from: f64, to: f64) -> &[LaneTransition] {
     &all[reaching(all, |t| (t.start_f, t.end_f), from, to)]
+}
+
+/// The transitions to draw on `track` in frames `from..to`, and whether the edit under way
+/// removes them. An edge being dragged shows the track as it would leave it, without those it
+/// removes: they come from `before`, the track as it is.
+pub(super) fn drawn_transitions<'a>(
+    track: &'a LaneTrack,
+    before: Option<&'a LaneTrack>,
+    removing: &'a [TransitionId],
+    from: f64,
+    to: f64,
+) -> impl Iterator<Item = (&'a LaneTransition, bool)> {
+    let here = visible_transitions(&track.transitions, from, to);
+    let gone = before
+        .map_or(&[][..], |t| visible_transitions(&t.transitions, from, to))
+        .iter()
+        .filter(|t| removing.contains(&t.id) && track.transitions.iter().all(|h| h.id != t.id));
+    here.iter()
+        .map(|t| (t, removing.contains(&t.id)))
+        .chain(gone.map(|t| (t, true)))
 }
 
 /// `track` of `seq` as its lane draws it, naming clips with `names`.
@@ -349,5 +369,74 @@ mod tests {
         for (a, b) in new.clips.iter().zip(&old.clips) {
             assert_eq!((a.id, &a.names), (b.id, &b.names));
         }
+    }
+
+    /// Dragging an edge off its cut keeps the chip of the transition it would remove in
+    /// sight, marked; nothing is drawn twice, and nothing out of view is drawn.
+    #[test]
+    fn a_transition_an_edit_would_remove_stays_in_sight() {
+        let mut p = crate::demo::demo().project;
+        let clip = p
+            .sequence(0)
+            .unwrap()
+            .tracks_of(TrackKind::Video)
+            .next()
+            .unwrap()
+            .clips()[0]
+            .id;
+        let created = p
+            .apply(
+                0,
+                fc_timeline::Edit::AddTransition {
+                    clip,
+                    transition: fc_timeline::TransitionSpec::new(
+                        fc_timeline::TransitionKind::CrossDissolve,
+                        Time::from_secs_int(1),
+                    ),
+                    with_linked: false,
+                },
+            )
+            .unwrap();
+        let id = created.transitions[0];
+        let seq = p.sequence(0).unwrap();
+        let cache = LaneCache::build(seq, |_| String::new());
+        let edit = fc_timeline::Edit::Trim {
+            clip,
+            edge: fc_timeline::Edge::Out,
+            delta: -Time::from_secs_int(1),
+            with_linked: false,
+        };
+        let (edited, created) = p.preview(0, &edit).unwrap();
+        let removing = created.removed_transitions;
+        assert_eq!(removing, [id]);
+        let after = cache.preview(seq, &edited);
+        let i = cache
+            .tracks
+            .iter()
+            .position(|t| !t.transitions.is_empty())
+            .unwrap();
+        let (track, before) = (&after[i], &cache.tracks[i]);
+        assert!(track.transitions.is_empty());
+        let drawn = |track, before, removing, from, to| -> Vec<(TransitionId, bool)> {
+            drawn_transitions(track, before, removing, from, to)
+                .map(|(t, removed)| (t.id, removed))
+                .collect()
+        };
+        let all = (0.0, 1e9);
+        assert_eq!(
+            drawn(track, Some(before), &removing, all.0, all.1),
+            [(id, true)]
+        );
+        // Nothing dragged: the track is both.
+        assert_eq!(
+            drawn(before, Some(before), &[], all.0, all.1),
+            [(id, false)]
+        );
+        assert_eq!(
+            drawn(before, Some(before), &removing, all.0, all.1),
+            [(id, true)]
+        );
+        // Out of view.
+        assert!(drawn(track, Some(before), &removing, 1e8, 1e9).is_empty());
     }
 }

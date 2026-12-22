@@ -4,7 +4,7 @@
 //! Like everything in the lanes, positions are whole pixels of the lanes' coordinates.
 
 use fc_core::ClipId;
-use fc_timeline::Edge;
+use fc_timeline::{Edge, Sequence};
 use gpui::{
     App, BorderStyle, Bounds, Hsla, PathBuilder, Pixels, Point, SharedString, TextAlign, TextRun,
     Window, fill, point, px, quad, size,
@@ -14,7 +14,7 @@ use super::TimelineDrag;
 use super::chips::ChipPaint;
 use super::edge::{EdgeKind, edge_time};
 use super::paint::{RowPaint, offset};
-use crate::selection::{EditSide, next_clip};
+use crate::selection::{EditSide, next_clip, previous_clip};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::copy_time;
 use crate::ui::TEXT_TINY;
@@ -63,6 +63,15 @@ pub(super) fn bracket(x: f64, edge: Edge, side: (f32, f32)) -> [Bounds<Pixels>; 
 /// A bar over the cut at `x`.
 pub(super) fn cut_bar(x: f64, (top, height): (f32, f32)) -> Bounds<Pixels> {
     Bounds::new(point(px(gap(x)), px(top)), size(px(BAR_W), px(height)))
+}
+
+/// Whether the edit point is at a cut of `refused` (cuts are named by the clip before them).
+fn on_refused_cut(seq: &Sequence, (clip, side): (ClipId, EditSide), refused: &[ClipId]) -> bool {
+    let before = match side {
+        EditSide::Out | EditSide::Both => Some(clip),
+        EditSide::In => previous_clip(seq, clip).map(|c| c.id),
+    };
+    before.is_some_and(|c| refused.contains(&c))
 }
 
 /// A bar over one end of a chip.
@@ -205,7 +214,14 @@ impl Workspace {
             let track = seq.track_of(clip)?.id();
             rows.iter().find(|r| r.track == track)
         };
+        let refused = self.refused_cuts();
         if let Some((clip, side)) = self.selection.edit_point() {
+            // The brackets would hide the bar of a refused cut, so they say it themselves.
+            let color = if on_refused_cut(seq, (clip, side), refused) {
+                theme.error
+            } else {
+                theme.accent
+            };
             let next = next_clip(seq, clip).map(|c| c.id);
             let sides = match side {
                 EditSide::Out => [Some((clip, Edge::Out)), None],
@@ -215,11 +231,11 @@ impl Workspace {
             for (clip, edge) in sides.into_iter().flatten() {
                 if let (Some(row), Some(at)) = (row(clip), edge_time(seq, clip, edge)) {
                     let lines = bracket(scale.x_of(at), edge, row.clips());
-                    marks.bars.extend(lines.map(|b| (b, theme.accent)));
+                    marks.bars.extend(lines.map(|b| (b, color)));
                 }
             }
         }
-        for &clip in self.refused_cuts() {
+        for &clip in refused {
             if let (Some(row), Some(c)) = (row(clip), seq.clip(clip)) {
                 let bar = cut_bar(scale.x_of(c.timeline_end()), row.clips());
                 marks.bars.push((bar, theme.error));
@@ -329,5 +345,26 @@ mod tests {
         let chip = Bounds::new(point(px(20.), px(5.)), size(px(30.), px(14.)));
         assert_eq!(chip_cap(chip, Edge::In).origin.x, px(20.));
         assert_eq!(chip_cap(chip, Edge::Out).right(), px(50.));
+    }
+
+    /// Whichever side of a refused cut is selected, its bracket shows it; other cuts' don't.
+    #[test]
+    fn brackets_know_a_refused_cut() {
+        let p = crate::demo::demo().project;
+        let seq = p.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let v: Vec<ClipId> = v1.clips().iter().map(|c| c.id).collect();
+        let refused = [v[1]];
+        for (point, there) in [
+            ((v[1], EditSide::Both), true),
+            ((v[1], EditSide::Out), true),
+            ((v[2], EditSide::In), true),
+            ((v[1], EditSide::In), false),
+            ((v[2], EditSide::Out), false),
+            ((v[0], EditSide::In), false),
+        ] {
+            assert_eq!(on_refused_cut(seq, point, &refused), there, "{point:?}");
+            assert!(!on_refused_cut(seq, point, &[]));
+        }
     }
 }
