@@ -178,8 +178,10 @@ impl Watch {
             s.submitted = value;
             value
         };
-        if fence.arm(value, &shared.event).is_err() || !self.start() {
-            // Nothing will say when these are done (the device is likely gone).
+        let armed = fence.arm(value, &shared.event).is_ok() && self.start();
+        // Looked at after adding them: a thread that saw the loss before that won't look again.
+        if !armed || shared.loss.get().is_some() {
+            // Nothing will say when these are done.
             shared.release(value, &mut Vec::new());
         }
     }
@@ -412,6 +414,10 @@ mod tests {
         let loss = dev.watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
         assert_eq!(told.recv_timeout(PATIENCE), Ok(loss));
         frame.recv_timeout(PATIENCE).expect("the held frame");
+        // Drawn by a thread that hadn't heard yet: nothing else would let these go.
+        for _ in 0..3 {
+            assert_eq!(hold(&dev).try_recv(), Ok(()), "held on a lost device");
+        }
         assert_eq!(loss.kind, DeviceLossKind::Hung);
         assert_eq!(dev.lost(), Some(loss));
 
