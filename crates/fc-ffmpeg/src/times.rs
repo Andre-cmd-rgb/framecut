@@ -74,11 +74,11 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
     }
 }
 
-pub(crate) fn stream_times(path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
-    let mut input = open_input_for_decoding(path)?;
-    let index = stream as usize;
+/// Opens `path` to read packets of video stream `stream`, with the stream's time base.
+pub(crate) fn open_stream(path: &Path, stream: u32) -> Result<(Input, TimeBase), MediaError> {
+    let input = open_input_for_decoding(path)?;
     let st = input
-        .stream(index)
+        .stream(stream as usize)
         .ok_or_else(|| MediaError::NoSuchStream {
             file: path.into(),
             index: stream,
@@ -90,7 +90,15 @@ pub(crate) fn stream_times(path: &Path, stream: u32) -> Result<StreamTimes, Medi
     }
     let tb: TimeBase = convert::time_base(st.time_base().into())
         .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
-    let (start, duration) = (st.start_time(), st.duration());
+    Ok((input, tb))
+}
+
+pub(crate) fn stream_times(path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+    let (mut input, tb) = open_stream(path, stream)?;
+    let index = stream as usize;
+    let (start, duration) = input
+        .stream(index)
+        .map_or((NOPTS, 0), |st| (st.start_time(), st.duration()));
     discard_other_streams(&mut input, index);
 
     let head = scan(&mut input, index, true)?;

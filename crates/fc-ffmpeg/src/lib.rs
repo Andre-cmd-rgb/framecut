@@ -15,6 +15,7 @@
 mod audio;
 mod convert;
 mod encode;
+mod frame_times;
 mod frames;
 mod gain;
 mod hw;
@@ -29,8 +30,8 @@ use std::path::Path;
 use std::sync::Once;
 
 use fc_media::{
-    AudioFormat, AudioSession, DecodePreferences, MediaError, MediaProvider, SourceDescription,
-    StreamTimes, VideoSession,
+    AudioFormat, AudioSession, DecodeControl, DecodePreferences, FrameTimes, MediaError,
+    MediaProvider, SourceDescription, StreamTimes, VideoSession,
 };
 use ffmpeg_next::ffi;
 
@@ -183,6 +184,16 @@ impl MediaProvider for FfmpegProvider {
     fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
         init();
         times::stream_times(path, stream)
+    }
+
+    fn frame_times(
+        &self,
+        path: &Path,
+        stream: u32,
+        control: &DecodeControl,
+    ) -> Result<FrameTimes, MediaError> {
+        init();
+        frame_times::frame_times(path, stream, control)
     }
 
     fn probe_encoder(
