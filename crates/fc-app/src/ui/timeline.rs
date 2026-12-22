@@ -45,10 +45,14 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::library::{HeadKey, Library};
 use crate::stats;
-use crate::theme::{Theme, mono_font};
+use crate::theme::Theme;
 use crate::timecode::timecode;
+use crate::ui::clip_decor::{ClipDecor, ClipExtras};
+use crate::ui::fades::FadePaint;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
+use crate::ui::timecode_entry::TimecodeBox;
+use crate::ui::wave_tiles::failure_tip;
 use crate::ui::{
     HEADER, TEXT_SMALL, action_tooltip, header_note, header_title, icon_button, icon_toggle,
     keycap, panel_header, separator,
@@ -76,7 +80,7 @@ const ROW_FILL_MAX: f32 = 1.8;
 /// Track header width: ID, name and the track's buttons.
 pub const HEADER_W: f32 = 164.0;
 /// Clip label strip.
-const LABEL_H: f32 = 16.0;
+pub(crate) const LABEL_H: f32 = 16.0;
 /// Snap distance in pixels.
 const SNAP_PX: f64 = 8.0;
 /// A press turns into a move after this many pixels.
@@ -258,7 +262,7 @@ impl Workspace {
         f64::from(f32::from(self.tl.lanes.get().size.width))
     }
 
-    fn snap_threshold(&self) -> Time {
+    pub(crate) fn snap_threshold(&self) -> Time {
         let rate = self.rate();
         let frames = (SNAP_PX / self.tl.scale.px_per_frame).ceil().max(1.0) as i64;
         rate.time_of_frame(frames)
@@ -274,7 +278,7 @@ impl Workspace {
     ) -> bool {
         match (e.button, target) {
             (MouseButton::Left, Some(Target::Clip(id, Zone::Body))) => {
-                self.start_clip_drag(id, e, cx)
+                self.start_clip_drag(id, e, window, cx)
             }
             (MouseButton::Left, Some(Target::Clip(id, zone))) => self.edge_pressed(id, zone, e, cx),
             (MouseButton::Right, Some(Target::Clip(id, zone))) => match self.cut_at(id, zone) {
@@ -417,6 +421,36 @@ impl Workspace {
             row_h,
         )?;
         let selected = self.selection.contains_clip(clip.id);
+        // A level being dragged shows on its clips too.
+        let live = self.live_clip(clip.id).map(|(c, t)| ClipExtras::of(c, t));
+        let extras = live.as_ref().unwrap_or(&clip.extras);
+        let span = (placement.start, placement.duration);
+        let fades = |extras: &ClipExtras| {
+            let fades = extras.fades.as_ref()?;
+            Some(FadePaint::new(
+                clip.id,
+                fades,
+                kind,
+                span,
+                &self.tl.scale,
+                theme,
+            ))
+        };
+        // The name keeps its place while a fade is dragged.
+        let handle = fades(&clip.extras).and_then(|f| f.first_handle());
+        let decor = ClipDecor::new(extras, b.width, theme).clear_of(handle.map(|x| x - b.left));
+        let fades = fades(extras);
+        let (left, right) = (b.left + 1.0, b.left + b.width - 1.0);
+        let wave = extras.sound.and_then(|sound| {
+            let height = b.height - 2.0 - LABEL_H;
+            self.clip_wave(
+                clip.media,
+                &sound,
+                placement.start,
+                (left, right, height),
+                theme,
+            )
+        });
         let color = match (kind, clip.generator, selected) {
             (TrackKind::Video, true, false) => theme.clip_title,
             (TrackKind::Video, true, true) => theme.clip_title_selected,
@@ -445,9 +479,11 @@ impl Workspace {
             bounds,
             color,
             selected,
-            label: clip.label(f64::from(b.width)),
+            label: clip.label(f64::from(b.width - decor.label_inset())),
+            decor,
             thumb,
-            wave: kind == TrackKind::Audio && b.width > 24.0,
+            wave,
+            fades,
             opacity,
             interactive,
             edges: (!b.cut_left, !b.cut_right),
@@ -467,6 +503,9 @@ impl Workspace {
             .add(&self.selection)
             .add(cx.global::<Theme>().dark)
             .add(self.page as u8)
+            .add(self.live.key())
+            .add(self.waves.key())
+            .add(self.levels.handles.key())
             // Frames at clips' heads are asked for only while nothing plays.
             .add(self.timeline_rate.is_zero() && self.source_rate.is_zero());
         // An edit in progress counts its changes itself.
@@ -490,6 +529,7 @@ impl Workspace {
         let theme = cx.global::<Theme>().clone();
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
+        self.begin_waves();
         let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let placements = self.drag_placements();
@@ -625,6 +665,7 @@ impl Workspace {
         }
         let empty = tracks.iter().all(|t| t.clips.is_empty());
         self.tl.cache.tracks = known;
+        self.finish_waves(window, cx);
         let marks = self.lane_marks(&rows, &chips, width, &theme);
         // Its time counts with the timeline's prepaint (`stats::timed`), where GPUI builds it.
         stats::lanes_built((clips.len() + chips.len() + headers.len()) as u32);
@@ -668,14 +709,14 @@ impl Workspace {
             colors: LaneColors::new(&theme),
             chip_colors: ChipColors::new(&theme),
             marks,
-            hover: !dragging && self.menu.is_none(),
+            hover: !dragging && !self.levels.handles.is_held() && self.menu.is_none(),
             zones,
             ripple: self.tl.edit.ripples(),
             swap: self.tl.edit.swap,
             holding: self.held_cursor(),
         });
         let tip = self.zone_tip(&painted, window);
-        let lanes = self.lanes_element(painted, top, cx).children(tip);
+        let lanes = self.lanes_element(painted, top, window, cx).children(tip);
         let content = div()
             .absolute()
             .left_0()
@@ -709,6 +750,7 @@ impl Workspace {
         &self,
         painted: Rc<LanesPaint>,
         height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let ws = cx.entity().downgrade();
@@ -717,6 +759,14 @@ impl Workspace {
             heads: self.library.head_frames().clone(),
             posters: self.library.thumbnails().clone(),
         };
+        let silent = painted.clips.iter().filter_map(|c| {
+            let why = c.wave.as_ref()?.failure()?.clone();
+            Some(failure_tip(c.id, c.bounds, why))
+        });
+        let silent: Vec<_> = silent.collect();
+        let fades = painted.clips.iter().filter(|c| c.interactive);
+        let fades = fades.filter_map(|c| Some((c.bounds, c.fades.clone()?)));
+        let handles = self.fade_handles(fades.collect(), window, cx);
         div()
             .flex_1()
             .min_w_0()
@@ -735,6 +785,8 @@ impl Workspace {
                 )
                 .size_full(),
             )
+            .children(silent)
+            .child(handles)
     }
 
     /// The ruler panel's key: its zoom, scroll and the timeline's marks.
@@ -835,7 +887,6 @@ impl Workspace {
         self.refresh_lane_cache();
         let scale = self.tl.scale;
         let rate = self.rate();
-        let playhead_tc = timecode(self.playhead, rate);
 
         // The ruler is a cached panel; only the playhead is drawn over it every frame.
         let x = scale.x_of(self.playhead);
@@ -867,6 +918,8 @@ impl Workspace {
                 },
             )
             .absolute()
+            .top_0()
+            .left_0()
             .size_full()
         });
         let ruler = div()
@@ -890,10 +943,7 @@ impl Workspace {
                     .items_center()
                     .px_3()
                     .bg(theme.bar)
-                    .font(mono_font())
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.accent_text)
-                    .child(playhead_tc),
+                    .child(self.render_timecode(TimecodeBox::Ruler, TEXT_SMALL, theme, cx)),
             )
             .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
             .child(ruler);

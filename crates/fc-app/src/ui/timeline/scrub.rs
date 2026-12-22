@@ -12,6 +12,7 @@ use gpui::{Context, Modifiers, MouseDownEvent, Pixels};
 use super::{DRAG_START_PX, TimelineDrag};
 use crate::stats;
 use crate::timescale::{snap_to, snap_to_frame};
+use crate::transport::Transport;
 use crate::workspace::{ViewerMode, Workspace};
 
 /// While a scrub is held past the lanes' edge, the timeline scrolls this often.

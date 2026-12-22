@@ -89,6 +89,23 @@ pub struct PowerProfile {
     pub constrained: bool,
 }
 
+impl PowerProfile {
+    /// This profile without the work nobody waits for: while playback is at risk of dropping
+    /// frames, only thumbnails on screen are still made.
+    pub fn without_background(self) -> PowerProfile {
+        PowerProfile {
+            background: BackgroundJobs {
+                thumbnails_on_screen: self.background.thumbnails_on_screen,
+                thumbnails_offscreen: false,
+                waveforms: false,
+                proxies: false,
+                render_cache: false,
+            },
+            ..self
+        }
+    }
+}
+
 const MIB: u64 = 1024 * 1024;
 
 /// Decoder threads per session on battery and under severe pressure. [`crate::WorkBudget`]'s
@@ -183,6 +200,31 @@ mod tests {
             source,
             ..PowerObservation::DESKTOP
         }
+    }
+
+    #[test]
+    fn at_risk_playback_leaves_only_thumbnails_on_screen() {
+        let full = decide(&obs(PowerSource::Ac), UserOverride::Automatic, LAPTOP);
+        assert!(full.background.waveforms && full.background.thumbnails_offscreen);
+        let lean = full.without_background();
+        assert_eq!(
+            lean.background,
+            BackgroundJobs {
+                thumbnails_on_screen: true,
+                thumbnails_offscreen: false,
+                waveforms: false,
+                proxies: false,
+                render_cache: false,
+            }
+        );
+        // Nothing else changes: playback keeps its decoders.
+        assert_eq!(
+            PowerProfile {
+                background: full.background,
+                ..lean
+            },
+            full
+        );
     }
 
     #[test]

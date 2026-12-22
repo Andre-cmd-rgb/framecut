@@ -320,6 +320,7 @@ impl Workspace {
             min: 1.0,
             max: (MAX_SECONDS * second) as f64,
             step: 1.0,
+            fine: 1.0,
         };
         Some((
             spec,

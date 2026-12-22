@@ -21,6 +21,9 @@ use crate::library::HeadKey;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::ruler_label;
 use crate::timescale::TimeScale;
+use crate::ui::clip_decor::ClipDecor;
+use crate::ui::fades::FadePaint;
+use crate::ui::wave_tiles::WavePaint;
 use crate::ui::{TEXT_TINY, TEXT_XS};
 use crate::workspace::Workspace;
 
@@ -80,10 +83,12 @@ pub(super) struct ClipPaint {
     pub color: Hsla,
     pub selected: bool,
     pub label: Option<SharedString>,
+    pub decor: ClipDecor,
     /// Where the frame at its head goes, and what shows there.
     pub thumb: Option<(Bounds<Pixels>, Head)>,
-    /// An audio clip's center line.
-    pub wave: bool,
+    /// An audio clip's sound.
+    pub wave: Option<WavePaint>,
+    pub fades: Option<FadePaint>,
     /// Below 1 for a muted track or a moved clip's ghost.
     pub opacity: f32,
     /// Takes presses: not on a locked track, not a ghost or a drag's preview.
@@ -108,7 +113,6 @@ pub(super) struct LaneColors {
     accent: Hsla,
     hover: Hsla,
     text: Hsla,
-    wave: Hsla,
 }
 
 impl LaneColors {
@@ -120,7 +124,6 @@ impl LaneColors {
             accent: theme.accent,
             hover: theme.overlay_line,
             text: theme.clip_text,
-            wave: theme.clip_audio_wave.opacity(0.55),
         }
     }
 }
@@ -288,11 +291,15 @@ pub(super) fn paint_lanes(
             size(b.size.width - px(2.), b.size.height - px(2.)),
         );
         window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
+            clip.decor.paint(inner, window, cx);
             if let Some(label) = &clip.label {
-                let room = inner.size.width - px(12.);
+                let room = inner.size.width - px(12. + clip.decor.label_inset());
                 paint_text(
                     label,
-                    point(inner.origin.x + px(6.), inner.origin.y),
+                    point(
+                        inner.origin.x + px(6. + clip.decor.before_label()),
+                        inner.origin.y,
+                    ),
                     room,
                     (px(TEXT_XS), px(LABEL_H)),
                     &font,
@@ -315,16 +322,11 @@ pub(super) fn paint_lanes(
                     _ => {}
                 }
             }
-            if clip.wave {
-                // A quiet center line until waveforms arrive from the audio crate.
-                let y = inner.origin.y + px(LABEL_H) + (inner.size.height - px(LABEL_H)) * 0.5;
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(inner.origin.x, y - px(1.)),
-                        size(inner.size.width, px(1.)),
-                    ),
-                    colors.wave,
-                ));
+            if let Some(wave) = &clip.wave {
+                wave.paint(inner, o.x, window);
+            }
+            if let Some(fades) = &clip.fades {
+                fades.paint(inner, o.x, window);
             }
         });
         if clip.opacity < 1.0 {

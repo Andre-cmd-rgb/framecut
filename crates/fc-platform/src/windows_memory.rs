@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use fc_power::Pressure;
 
 use crate::windows_map::{Signal, initial_pressure, pressure_after, waits_for};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
     CreateMemoryResourceNotification, HighMemoryResourceNotification,
     LowMemoryResourceNotification, QueryMemoryResourceNotification,
@@ -71,8 +71,10 @@ impl std::fmt::Debug for MemoryWatch {
 impl MemoryWatch {
     /// Reports the current pressure through `changed` right away, on this thread, then each
     /// change from the watching thread. `None` if the OS objects are unavailable (nothing is
-    /// reported then) or the thread can't start (the first report stays).
-    pub fn start(changed: impl Fn(Pressure) + Send + 'static) -> Option<MemoryWatch> {
+    /// reported then) or the thread can't start. Whenever nothing watches (any more), the
+    /// last report is [`Pressure::None`]: low memory whose end nobody would notice must not
+    /// hold the app back until it is restarted.
+    pub fn start(changed: impl Fn(Pressure) + Send + Sync + 'static) -> Option<MemoryWatch> {
         // SAFETY: plain object creation; ownership passes to `Owned`.
         let (low, high, stop) = unsafe {
             (
@@ -89,20 +91,27 @@ impl MemoryWatch {
         // the object that moved already signaled and corrects the state at once.
         let state = initial_pressure(low.signaled()?, high.signaled()?);
         changed(state);
+        let changed = Arc::new(changed);
         let stop = Arc::new(stop);
-        let thread_stop = Arc::clone(&stop);
+        let (thread_stop, thread_changed) = (Arc::clone(&stop), Arc::clone(&changed));
         let thread = std::thread::Builder::new()
             .name("framecut-memory-pressure".into())
-            .spawn(move || run(&thread_stop, &low, &high, state, changed))
-            .ok()?;
-        Some(MemoryWatch {
-            stop,
-            thread: Some(thread),
-        })
+            .spawn(move || run(&thread_stop, &low, &high, state, &*thread_changed));
+        match thread {
+            Ok(thread) => Some(MemoryWatch {
+                stop,
+                thread: Some(thread),
+            }),
+            Err(e) => {
+                log::warn!("memory pressure not watched: no thread ({e})");
+                changed(Pressure::None);
+                None
+            }
+        }
     }
 }
 
-fn run(stop: &Owned, low: &Owned, high: &Owned, mut state: Pressure, changed: impl Fn(Pressure)) {
+fn run(stop: &Owned, low: &Owned, high: &Owned, mut state: Pressure, changed: &impl Fn(Pressure)) {
     loop {
         let signals = waits_for(state);
         let mut handles = [stop.0; 3];
@@ -120,7 +129,10 @@ fn run(stop: &Owned, low: &Owned, high: &Owned, mut state: Pressure, changed: im
             return;
         }
         let Some(&signal) = signals.get(index - 1) else {
-            eprintln!("framecut: memory pressure wait failed ({woke}); no longer watching");
+            // SAFETY: reads the calling thread's last error.
+            let error = unsafe { GetLastError() };
+            log::warn!("memory pressure wait failed ({woke}, error {error}); no longer watching");
+            changed(Pressure::None);
             return;
         };
         let next = pressure_after(signal);

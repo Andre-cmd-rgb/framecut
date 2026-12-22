@@ -1,8 +1,8 @@
 //! Transport: play, pause, shuttle and seek one program (the timeline or a source clip).
 //!
 //! The playback engine implements [`Transport`] (see `playback.rs`). Where no video surface
-//! exists, [`StubTransport`] advances a clock with a GPUI timer while playing and does nothing
-//! at all while paused. Listeners may be called from any thread; [`pump_updates`] forwards them
+//! exists, [`StubTransport`] moves the playhead for editing and doesn't play (see
+//! `devices.rs`). Listeners may be called from any thread; [`pump_updates`] forwards them
 //! to the UI and redraws at most 30 times a second while playing, and only on change otherwise.
 
 use std::cell::RefCell;
@@ -36,6 +36,9 @@ pub enum Program {
         duration: Time,
         /// Play its sound too.
         has_audio: bool,
+        /// The source time of the picture the program's first frame shows; its sound starts
+        /// half a frame before it. The program is `duration` long from there.
+        offset: Time,
     },
 }
 
@@ -181,7 +184,9 @@ impl std::fmt::Debug for TransportSubscription {
     }
 }
 
-/// Stand-in for the playback engine: moves the playhead with a GPUI timer while playing.
+/// Stand-in for the playback engine where there is no video surface. It seeks and steps, for
+/// editing; it doesn't play, unless it was asked to simulate playback (`devices::simulated`):
+/// then it moves the playhead with a GPUI timer.
 ///
 /// Time comes from a monotonic clock measured from the moment playback started, converted
 /// exactly to a frame of the program, so it does not drift with timer jitter. It ticks once
@@ -191,6 +196,7 @@ pub struct StubTransport {
     state: Rc<RefCell<StubState>>,
     foreground: ForegroundExecutor,
     background: BackgroundExecutor,
+    simulate: bool,
 }
 
 struct StubState {
@@ -209,7 +215,11 @@ struct StubState {
 const MIN_TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 impl StubTransport {
-    pub fn new(foreground: ForegroundExecutor, background: BackgroundExecutor) -> StubTransport {
+    pub fn new(
+        foreground: ForegroundExecutor,
+        background: BackgroundExecutor,
+        simulate: bool,
+    ) -> StubTransport {
         StubTransport {
             state: Rc::new(RefCell::new(StubState {
                 rate_grid: FrameRate::FPS_24,
@@ -223,6 +233,7 @@ impl StubTransport {
             })),
             foreground,
             background,
+            simulate,
         }
     }
 
@@ -346,7 +357,7 @@ impl Transport for StubTransport {
     }
 
     fn play(&self, rate: Rational) {
-        if rate.is_zero() {
+        if rate.is_zero() || !self.simulate {
             self.pause();
             return;
         }
@@ -446,12 +457,15 @@ pub fn sound_off(rate: Rational) -> bool {
     rate.is_negative() || rate > Rational::from_int(2)
 }
 
-/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops.
+/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops. L while
+/// playing backwards stops first (zero).
 pub fn shuttle(current: Rational, forward: bool) -> Rational {
     let max = Rational::from_int(8);
     if forward {
         if current.is_positive() {
             (current * Rational::from_int(2)).min(max)
+        } else if current.is_negative() {
+            Rational::ZERO
         } else {
             Rational::ONE
         }
@@ -474,7 +488,9 @@ mod tests {
         assert_eq!(shuttle(Rational::from_int(8), true), Rational::from_int(8));
         assert_eq!(shuttle(Rational::from_int(4), false), -one);
         assert_eq!(shuttle(-one, false), Rational::from_int(-2));
-        assert_eq!(shuttle(-one, true), one);
+        // From reverse, L stops; the next press plays.
+        assert_eq!(shuttle(-one, true), Rational::ZERO);
+        assert_eq!(shuttle(Rational::from_int(-8), true), Rational::ZERO);
     }
 
     #[test]

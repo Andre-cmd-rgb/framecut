@@ -93,6 +93,14 @@ pub enum UserOverride {
     AlwaysPluggedIn,
 }
 
+/// The machine going to sleep and waking up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SleepEvent {
+    /// It is about to sleep, within about two seconds.
+    Suspending,
+    Resumed,
+}
+
 /// Implemented per platform. Reports power state and calls back when it changes, so nothing
 /// has to poll.
 pub trait PowerMonitor: Send + Sync + std::fmt::Debug {
@@ -100,6 +108,14 @@ pub trait PowerMonitor: Send + Sync + std::fmt::Debug {
     /// Calls `on_change` from any thread whenever an observed value may have changed. The
     /// watch stops when the returned guard is dropped.
     fn watch(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Result<Box<dyn WatchGuard>, String>;
+    /// Calls `on_event` from any thread when the machine goes to sleep and wakes up; it must
+    /// return quickly. `None` where the platform's adapter doesn't tell (yet).
+    fn watch_sleep(
+        &self,
+        _on_event: Box<dyn Fn(SleepEvent) + Send + Sync>,
+    ) -> Option<Box<dyn WatchGuard>> {
+        None
+    }
     /// The battery's remaining energy and charge or discharge rate, for energy measurements.
     /// `None` without a battery or where the platform has no reader yet. Plugged-in runs
     /// need other counters: see `fc_platform::EnergyMeter`.

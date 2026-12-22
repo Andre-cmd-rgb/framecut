@@ -1,9 +1,8 @@
 //! Inspector: properties of the selected clip, in tabs Cut, Color, Audio and Title. On the
 //! Color page it is the grade alone.
 //!
-//! Cut and Color are live: Color edits the clip's grade (see `grading.rs`). Audio and Title
-//! show their layout with neutral values until the audio engine and compositor provide the
-//! operations behind them.
+//! Color edits the clip's grade (see `grading.rs`), the levels in Cut and Audio are in
+//! `level_rows.rs`, and the Title tab is in `title_tab.rs`.
 
 use std::rc::Rc;
 
@@ -27,8 +26,7 @@ use crate::ui::{
 };
 use crate::workspace::{InspectorTab, Page, Workspace};
 
-const LABEL_W: f32 = 82.0;
-const VALUE_W: f32 = 52.0;
+pub(super) const LABEL_W: f32 = 82.0;
 
 fn row(label: &str, value: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
@@ -70,7 +68,7 @@ pub(super) fn section(title: &str, theme: &Theme) -> Div {
     section_with(title, None, theme)
 }
 
-fn section_with(title: &str, action: Option<gpui::AnyElement>, theme: &Theme) -> Div {
+pub(super) fn section_with(title: &str, action: Option<gpui::AnyElement>, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -96,30 +94,6 @@ fn section_with(title: &str, action: Option<gpui::AnyElement>, theme: &Theme) ->
         )
 }
 
-/// A value box: monospace, right-aligned.
-fn value_box(value: impl Into<SharedString>, changed: bool, theme: &Theme) -> Div {
-    div()
-        .w(px(VALUE_W))
-        .h(px(20.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_end()
-        .px_1p5()
-        .rounded(px(3.))
-        .bg(theme.sunken)
-        .border_1()
-        .border_color(theme.border_soft)
-        .font(mono_font())
-        .text_size(px(TEXT_XS))
-        .text_color(if changed {
-            theme.accent_text
-        } else {
-            theme.text_muted
-        })
-        .child(value.into())
-}
-
 /// What a slider's track shows: the quantity it changes (cool to warm, green to magenta...),
 /// or a plain track with the change from neutral filled in the accent.
 fn slider_track(field: Option<GradeField>, theme: &Theme) -> Option<(Hsla, Hsla)> {
@@ -136,7 +110,7 @@ fn slider_track(field: Option<GradeField>, theme: &Theme) -> Option<(Hsla, Hsla)
 }
 
 /// The track, neutral mark and handle of a slider at `at` (0 to 1) with neutral at `neutral`.
-fn slider_body(
+pub(super) fn slider_body(
     gradient: Option<(Hsla, Hsla)>,
     at: f32,
     neutral: f32,
@@ -208,31 +182,6 @@ fn slider_body(
                 .border_color(theme.panel)
                 .bg(if active { theme.accent } else { theme.text }),
         )
-}
-
-/// A read-only slider showing a neutral value.
-fn slider(label: &str, fraction: f32, value: &str, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .h(px(28.))
-        .text_size(px(TEXT_SMALL))
-        .child(
-            div()
-                .w(px(LABEL_W))
-                .flex_none()
-                .text_color(theme.text_muted)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h(px(18.))
-                .opacity(0.6)
-                .child(slider_body(None, fraction, fraction, false, theme)),
-        )
-        .child(value_box(value.to_string(), false, theme))
 }
 
 impl Workspace {
@@ -337,6 +286,8 @@ impl Workspace {
                         .collect();
                     let speed = format!("{:.0}%", c.speed.to_f64() * 100.0);
                     let selected = self.selection.clips().len();
+                    let composite = self.render_composite(theme, window, cx);
+                    let color = self.render_solid_color(c, theme, cx);
                     div()
                         .flex()
                         .flex_col()
@@ -357,18 +308,23 @@ impl Workspace {
                                     d.child(row("Selected", format!("{selected} clips"), theme))
                                 }),
                         )
+                        .children(color)
+                        .children(composite)
                         .child(
                             section("Timeline", theme)
                                 .child(tc_row("Start", timecode(c.timeline_start, rate), theme))
                                 .child(tc_row("End", timecode(c.timeline_end(), rate), theme))
                                 .child(tc_row("Duration", timecode(c.duration, rate), theme)),
                         )
-                        .child(
-                            section("Source", theme)
-                                .child(tc_row("In", timecode(c.source_in, rate), theme))
-                                .child(tc_row("Out", timecode(c.source_out(), rate), theme))
-                                .child(row("Speed", speed, theme)),
-                        )
+                        // Titles and colors come from no source.
+                        .when(!c.is_generator(), |d| {
+                            d.child(
+                                section("Source", theme)
+                                    .child(tc_row("In", timecode(c.source_in, rate), theme))
+                                    .child(tc_row("Out", timecode(c.source_out(), rate), theme))
+                                    .child(row("Speed", speed, theme)),
+                            )
+                        })
                         .into_any_element()
                 }
                 None => self
@@ -378,31 +334,8 @@ impl Workspace {
                     }),
             },
             InspectorTab::Color => self.render_color_tab(theme, window, cx).into_any_element(),
-            InspectorTab::Audio => div()
-                .flex()
-                .flex_col()
-                .child(
-                    section("Level", theme)
-                        .child(slider("Gain", 0.5, "0.0 dB", theme))
-                        .child(slider("Pan", 0.5, "C", theme)),
-                )
-                .child(
-                    section("Fades", theme)
-                        .child(row("Fade in", "0 frames", theme))
-                        .child(row("Fade out", "0 frames", theme)),
-                )
-                .child(note("Gain and fades arrive with the audio engine.", theme))
-                .into_any_element(),
-            InspectorTab::Title => div()
-                .flex()
-                .flex_col()
-                .child(
-                    section("Title", theme)
-                        .child(row("Text", "\u{2014}", theme))
-                        .child(row("Style", "Lower third", theme)),
-                )
-                .child(note("Titles arrive with the compositor.", theme))
-                .into_any_element(),
+            InspectorTab::Audio => self.render_audio_tab(theme, window, cx),
+            InspectorTab::Title => self.render_title_tab(clip.as_ref(), theme, window, cx),
         };
 
         div()
@@ -904,7 +837,7 @@ impl Workspace {
     }
 }
 
-fn note(text: &str, theme: &Theme) -> Div {
+pub(super) fn note(text: &str, theme: &Theme) -> Div {
     div()
         .px_3()
         .py_2()

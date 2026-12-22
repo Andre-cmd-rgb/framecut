@@ -119,14 +119,13 @@ fn session_start(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The start of a marker or panic file. Whatever isn't text is replaced, not a reason to lose
+/// the rest: the cap can cut a character in two, and a power loss leaves odd bytes.
 fn read_text(path: &Path) -> Option<String> {
-    let mut s = String::new();
-    let mut f = File::open(path).ok()?;
-    Read::by_ref(&mut f)
-        .take(PANIC_FILE_CAP)
-        .read_to_string(&mut s)
-        .ok()
-        .map(|_| s)
+    let mut bytes = Vec::new();
+    let f = File::open(path).ok()?;
+    f.take(PANIC_FILE_CAP).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Whether another live process holds the marker at `path`. When that can't be told (the
@@ -298,6 +297,18 @@ mod tests {
         dismiss(dir.path(), &crashes).unwrap();
         assert!(collect(dir.path(), "5000-5").is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_panic_report_cut_at_the_cap_still_says_why() {
+        let dir = TestDir::new("cut");
+        let m = SessionMarker::create(dir.path(), "1000-1", "x").unwrap();
+        // The cap falls inside a two-byte character.
+        let long = format!("boom{}", "x".repeat(PANIC_FILE_CAP as usize - 5));
+        append_panic(&m.panic_path(), &format!("{long}\u{e9}\u{e9}")).unwrap();
+        drop(m);
+        let crashes = collect(dir.path(), "2000-2");
+        assert!(matches!(&crashes[0].kind, CrashKind::Panic(t) if t.starts_with("boom")));
     }
 
     #[test]

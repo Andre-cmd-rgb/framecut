@@ -11,6 +11,7 @@
 pub mod audio;
 pub mod error;
 pub mod frame;
+pub mod frame_times;
 pub mod provider;
 pub mod source;
 pub mod writer;
@@ -20,6 +21,7 @@ pub use error::MediaError;
 pub use frame::{
     CpuPlanes, FrameData, GpuApi, GpuDevice, GpuSurface, NativeTexture, Rect, VideoFrame,
 };
+pub use frame_times::FrameTimes;
 pub use provider::{
     DecodeControl, DecodeCounters, DecodePath, DecodePreferences, HardwarePreference,
     MediaProvider, ProviderRegistry, StreamTimes, VideoSession, VideoSessionInfo,

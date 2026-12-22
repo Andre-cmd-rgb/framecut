@@ -12,6 +12,7 @@ use fc_timeline::{
 use gpui::SharedString;
 
 use super::chips::ChipKind;
+use crate::ui::clip_decor::ClipExtras;
 
 /// Average glyph width of the clip label font, for choosing a label that fits.
 const LABEL_CHAR_W: f64 = 6.2;
@@ -28,6 +29,8 @@ pub(crate) struct LaneClip {
     pub media: MediaId,
     pub source_in: Time,
     pub generator: bool,
+    /// What it shows besides its name and head picture.
+    pub extras: ClipExtras,
     /// The name, then shorter forms for narrow clips (`A001…C075`, `C075`), with their
     /// lengths in characters.
     pub names: [SharedString; 3],
@@ -104,6 +107,14 @@ fn name_forms(name: &str) -> NameForms {
     (forms, chars)
 }
 
+/// `name` in every form: what a title says is cut with an ellipsis, not shortened like a
+/// camera's file name.
+fn whole_name(name: &str) -> NameForms {
+    let full: SharedString = name.to_string().into();
+    let chars = full.chars().count();
+    ([full.clone(), full.clone(), full], [chars; 3])
+}
+
 impl LaneClip {
     /// The label that fits `width` pixels: the name, else a shorter form, else the name for
     /// the label to cut with an ellipsis. `None` when there is no room for text.
@@ -177,6 +188,7 @@ fn lane_track(seq: &Sequence, track: &Track, names: impl Fn(&Clip) -> NameForms)
                 media: c.media,
                 source_in: c.source_in,
                 generator: c.is_generator(),
+                extras: ClipExtras::of(c, track),
                 names,
                 name_chars,
             }
@@ -242,7 +254,13 @@ impl LaneCache {
         };
         let mut edges = vec![Time::ZERO, seq.duration()];
         for track in top_to_bottom(seq) {
-            let lane = lane_track(seq, track, |c| name_forms(&name(c)));
+            let lane = lane_track(seq, track, |c| {
+                if c.is_generator() {
+                    whole_name(&name(c))
+                } else {
+                    name_forms(&name(c))
+                }
+            });
             let t = cache.tracks.len();
             for (i, c) in lane.clips.iter().enumerate() {
                 cache.index.insert(c.id, (t, i));

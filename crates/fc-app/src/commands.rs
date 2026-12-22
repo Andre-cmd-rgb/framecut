@@ -82,6 +82,7 @@ commands! {
     NextEdit, "Go to next edit", ["down"], EDITOR, Workspace::next_edit;
     GoToStart, "Go to start", ["home"], EDITOR, Workspace::go_to_start;
     GoToEnd, "Go to end", ["end"], EDITOR, Workspace::go_to_end;
+    GoToTimecode, "Go to timecode…", ["secondary-g"], EDITOR, Workspace::go_to_timecode;
     MarkIn, "Mark in", ["i"], EDITOR, Workspace::mark_in;
     MarkOut, "Mark out", ["o"], EDITOR, Workspace::mark_out;
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
@@ -106,6 +107,19 @@ commands! {
     EndTransitionAtCut, "Transition: end at cut", [], EDITOR, Workspace::end_transition_at_cut;
     StartTransitionAtCut, "Transition: start at cut", [], EDITOR, Workspace::start_transition_at_cut;
     RemoveTransition, "Transition: remove", [], EDITOR, Workspace::remove_transition;
+    AddTitle, "Title: add title", [], EDITOR, Workspace::add_title;
+    AddLowerThird, "Title: add lower third", [], EDITOR, Workspace::add_lower_third;
+    AddPlaceAndDate, "Title: add place and date", [], EDITOR, Workspace::add_place_and_date;
+    EditTitleText, "Title: edit text", ["enter"], EDITOR, Workspace::edit_title_text;
+    RefillTitle, "Title: fill again from the clip underneath", [], EDITOR, Workspace::refill_title;
+    AddSolidColor, "Clip: add solid color", [], EDITOR, Workspace::add_solid_color;
+    GainUp, "Clip: raise gain 1 dB", ["secondary-alt-="], EDITOR, Workspace::gain_up;
+    GainDown, "Clip: lower gain 1 dB", ["secondary-alt--"], EDITOR, Workspace::gain_down;
+    FadeInToPlayhead, "Clip: fade in to playhead", [], EDITOR, Workspace::fade_in_to_playhead;
+    FadeOutFromPlayhead, "Clip: fade out from playhead", [], EDITOR, Workspace::fade_out_from_playhead;
+    RemoveFades, "Clip: remove fades", [], EDITOR, Workspace::remove_fades;
+    ResetOpacity, "Clip: reset opacity", [], EDITOR, Workspace::reset_opacity;
+    ResetGain, "Clip: reset gain", [], EDITOR, Workspace::reset_gain;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
     Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;
@@ -125,6 +139,7 @@ commands! {
     ToggleTrackLock, "Track: lock / unlock", [], EDITOR, Workspace::toggle_track_lock;
     ToggleTrackMute, "Track: mute / unmute", [], EDITOR, Workspace::toggle_track_mute;
     ToggleTrackSolo, "Track: solo", [], EDITOR, Workspace::toggle_track_solo;
+    ToggleWaveforms, "Timeline: show waveforms (on / off)", [], EDITOR, Workspace::toggle_waveforms;
     ToggleSnapping, "Toggle snapping", ["n"], EDITOR, Workspace::toggle_snapping;
     ToggleLinkedSelection, "Toggle linked selection", ["secondary-shift-l"], EDITOR, Workspace::toggle_linked_selection;
     ToggleMediaBrowser, "Toggle media browser", ["secondary-b"], EDITOR, Workspace::toggle_media_browser;
@@ -146,6 +161,7 @@ commands! {
     DiscardRecovery, "Recovery: discard autosaved copy", [], WORKSPACE, Workspace::discard_recovery;
     ShowRecoveries, "Recovery: show autosaved copies", [], WORKSPACE, Workspace::show_recoveries;
     LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
+    RestartViewer, "Help: Restart the viewer", [], WORKSPACE, Workspace::retry_video;
     SaveDiagnosticReport, "Help: Save diagnostic report…", [], WORKSPACE, Workspace::open_report_dialog;
     ToggleCrashDumps, "Help: Write crash dumps (on / off)", [], WORKSPACE, Workspace::toggle_crash_dumps;
     Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;
@@ -319,6 +335,8 @@ mod tests {
         assert_eq!(display_keys("space", false), "Space");
         assert_eq!(display_keys("-", false), "-");
         assert_eq!(display_keys("secondary--", false), "Ctrl+-");
+        assert_eq!(display_keys("secondary-alt--", false), "Ctrl+Alt+-");
+        assert_eq!(display_keys("secondary-alt-=", true), "⌘⌥=");
         assert_eq!(display_keys("=", false), "=");
         assert_eq!(display_keys("left", false), "←");
         assert_eq!(display_keys("alt-x", true), "⌥X");
