@@ -421,6 +421,12 @@ impl FfmpegAudioSession {
             return Err(ff_err("resample", av_err(n)));
         }
         out.truncate(n as usize * ch);
+        // Uncompressed sound has nothing else that shows its damage, and mixing would make it
+        // silent.
+        if self.strict.is_some() && !out.iter().all(|s| s.is_finite()) {
+            let detail = "samples that are no numbers".into();
+            return Err(self.damaged(DamageKind::Corrupt, detail));
+        }
         let ts = if f.best_effort_timestamp != NOPTS {
             f.best_effort_timestamp
         } else {
@@ -651,6 +657,39 @@ mod tests {
                 Ok(None) => return (out, Ok(())),
                 Err(e) => return (out, Err(e)),
             }
+        }
+    }
+
+    #[test]
+    fn samples_that_are_no_numbers_are_damage() {
+        let at = 12_000;
+        for damage in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut samples = vec![0.25; 2 * 48_000];
+            samples[2 * at] = damage;
+            let path = crate::testutil::TempFile::new(&format!("number-{damage}.wav"));
+            write_wav(&path, 48_000, 2, &samples, 0);
+            crate::init();
+            let format = AudioFormat::STEREO_48K;
+            let mut s = FfmpegAudioSession::open(&path, 0, format, DamagePolicy::Tolerate).unwrap();
+            assert_eq!(read_all(&mut s).0.len(), samples.len(), "{damage}");
+            let mut s = FfmpegAudioSession::open(&path, 0, format, DamagePolicy::Report).unwrap();
+            let (before, result) = read_all(&mut s);
+            assert!(before.iter().all(|&s| s == 0.25), "{damage}");
+            let e = result.unwrap_err();
+            let MediaError::Damaged {
+                at: found, kind, ..
+            } = &e
+            else {
+                panic!("{damage}: {e}");
+            };
+            assert_eq!(*kind, DamageKind::Corrupt);
+            // The start of the packet it is in: right after what was returned.
+            let frames = Rational::from_int(before.len() as i64 / 2);
+            assert_eq!(
+                *found,
+                Time::from_seconds(frames / Rational::from_int(48_000))
+            );
+            assert!(before.len() <= 2 * at, "{damage}: {} samples", before.len());
         }
     }
 

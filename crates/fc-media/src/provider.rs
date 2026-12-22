@@ -30,7 +30,8 @@ pub enum HardwarePreference {
 /// returns [`MediaError::Damaged`] for
 ///
 /// - a packet the decoder refuses, or whose data the file cuts short;
-/// - a picture or block of sound the decoder marks as decoded with errors;
+/// - a picture or block of sound the decoder marks as decoded with errors, and samples that
+///   are no numbers;
 /// - a picture whose packet was read but that never came out of the decoder;
 /// - data that ends before the last packet the container lists. Only containers that list
 ///   every packet up front can tell (MOV and MP4 do). Elsewhere a file cut short looks like
