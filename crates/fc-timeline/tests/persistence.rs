@@ -654,6 +654,7 @@ fn limits_bound_what_loading_accepts() {
     }
     for (change, what) in [
         case(|l| l.max_values = 50, "JSON values"),
+        case(|l| l.max_objects = 5, "JSON objects"),
         case(|l| l.max_depth = 5, "levels of nesting"),
         case(|l| l.max_media = 1, "media files"),
         case(|l| l.max_sequences = 0, "sequences"),
