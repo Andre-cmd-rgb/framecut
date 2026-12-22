@@ -77,9 +77,10 @@ pub struct ImportOptions {
     /// Read every original's identity slices again (128 KiB each) even when the probe cache
     /// already knows the file, so each clip's [`SourceFile::identity`] describes the bytes on
     /// disk now. The cache recognizes a file by path, size and modified time; a different
-    /// file with the same three would otherwise be reported with the old identity. Set it
-    /// when reopening a project, whose clips are then checked against their saved
-    /// identities; a plain folder import does not need it.
+    /// file with the same three would otherwise be reported with the old identity. Files named
+    /// one by one are also read as named: one in a proxy folder is not taken for the original
+    /// next to that folder. Set it when reopening a project, whose clips are then checked
+    /// against their saved identities; a plain folder import does not need it.
     pub recheck_content: bool,
 }
 
@@ -892,7 +893,12 @@ impl Shared {
                 break;
             }
             let file = absolute(file);
-            let original = near.original_for_proxy(&file).unwrap_or(file);
+            // A project's own source is what it is, even when it lies in a proxy folder and an
+            // original has appeared next to that since.
+            let original = match self.options.recheck_content {
+                true => file,
+                false => near.original_for_proxy(&file).unwrap_or(file),
+            };
             if !seen.insert(original.clone()) {
                 continue;
             }
