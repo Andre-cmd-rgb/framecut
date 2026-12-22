@@ -1256,7 +1256,6 @@ dependencies = [
  "fc-core",
  "fc-ffmpeg",
  "fc-media",
- "rtrb",
  "thiserror 2.0.21",
 ]
 
@@ -1356,6 +1355,7 @@ dependencies = [
  "fc-core",
  "fc-media",
  "ffmpeg-next",
+ "log",
  "serde_json",
 ]
 
@@ -1404,6 +1404,7 @@ name = "fc-platform"
 version = "0.1.0"
 dependencies = [
  "fc-power",
+ "log",
  "windows-sys 0.101.0",
 ]
 
@@ -1420,6 +1421,7 @@ dependencies = [
  "fc-render",
  "fc-timeline",
  "fc-titles",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -4394,12 +4396,6 @@ checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
-
-[[package]]
-name = "rtrb"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-demangle"

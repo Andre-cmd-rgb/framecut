@@ -6,10 +6,6 @@
 //! sequence, with the same checks as a real edit, and records nothing. Drags ask through
 //! [`PreviewCache`], so the edit runs only when the frame-snapped edit changes, never on every
 //! mouse move.
-#![allow(
-    dead_code,
-    reason = "the trim, roll and transition drags (spec chunks 4, 5, 9) use it; tests do meanwhile"
-)]
 
 use fc_timeline::{Created, Edit, EditError, Project, Sequence};
 
@@ -60,6 +56,7 @@ impl PreviewCache {
         self.last = None;
     }
 
+    #[cfg(test)]
     pub fn computed(&self) -> u64 {
         self.computed
     }
