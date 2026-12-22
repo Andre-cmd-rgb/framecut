@@ -250,7 +250,9 @@ struct Feeder {
     quiet_wakes: u32,
     /// Times the device stopped asking for sound since it last did.
     stalls: u32,
-    /// Times the device failed lately, and the wakes since the last one.
+    /// The queue still holds what an edit changed: there was no room for the new sound.
+    stale: bool,
+    /// Times the sound failed lately, and the wakes since the last one.
     failures: u32,
     steady_wakes: u32,
 }
@@ -278,6 +280,7 @@ impl Feeder {
             periods: 0,
             quiet_wakes: 0,
             stalls: 0,
+            stale: false,
             failures: 0,
             steady_wakes: 0,
         }
@@ -446,7 +449,7 @@ impl Feeder {
     /// Keeps the audio queued for the device in step with an edit made while playing. Audio
     /// the edit leaves unchanged stays queued; otherwise the queued range is mixed again and
     /// swapped in without stopping the clock, so video never waits for the device to refill.
-    /// `old` is what is queued now.
+    /// `old` is what is queued now, if that is known.
     fn follow_edit(&mut self, old: Option<&Program>) {
         let Some((format, clock)) = self.output.as_ref().map(|o| (o.format(), o.clock())) else {
             return;
@@ -456,6 +459,8 @@ impl Feeder {
         // The speaker's position: the device has read at least this far, often further.
         let heard = clock.now();
         let queued = heard..self.next;
+        let old = old.filter(|_| !self.stale);
+        self.stale = false;
         let same = match (old, &self.program) {
             (Some(old), Some((new, _))) => old.sounds_like(new, &queued),
             _ => false,
@@ -478,8 +483,8 @@ impl Feeder {
                 self.next = from + span(consumed, rate);
                 self.stats.requeued.fetch_add(1, Ordering::Relaxed);
             }
-            // No room in the queue (or a partial frame): start over from the speaker.
-            _ => self.seek(heard),
+            // No room in the queue: the device hasn't dropped what earlier edits replaced yet.
+            _ => self.stale = true,
         }
     }
 
@@ -663,6 +668,9 @@ impl Feeder {
             }
             return self.recover();
         }
+        if woke && self.stale {
+            self.follow_edit(None);
+        }
         self.fill();
     }
 
@@ -687,6 +695,7 @@ impl Feeder {
 
     fn seek(&mut self, at: Time) {
         self.next = at;
+        self.stale = false;
         if let Some(o) = self.output.as_mut() {
             o.flush_to(at);
         }
@@ -698,8 +707,13 @@ pub(crate) fn spawn(
     providers: ProviderRegistry,
     link: Arc<ClockLink>,
 ) -> (AudioFeed, std::thread::JoinHandle<()>) {
-    let open: OpenOutput = Box::new(|| {
-        AudioOutput::open_default(OutputOptions::default()).map(|o| Box::new(o) as Box<dyn Output>)
+    let options = OutputOptions {
+        // Room for what is queued, and for all of it again when an edit replaces it.
+        max_buffered: Duration::from_secs(1),
+        ..OutputOptions::default()
+    };
+    let open: OpenOutput = Box::new(move || {
+        AudioOutput::open_default(options.clone()).map(|o| Box::new(o) as Box<dyn Output>)
     });
     spawn_with(providers, link, open)
 }
@@ -812,6 +826,8 @@ mod tests {
         reopens: u32,
         /// Calls to play that fail from now on, breaking the stream.
         refuse_plays: u32,
+        /// The queue has no room for a replacement.
+        full: bool,
         period: Time,
         periods: u64,
         clock: Time,
@@ -836,6 +852,7 @@ mod tests {
                 reopen_format: STEREO,
                 reopens: 0,
                 refuse_plays: 0,
+                full: false,
                 period: Time::ZERO,
                 periods: 0,
                 clock: Time::ZERO,
@@ -889,6 +906,9 @@ mod tests {
         }
         fn replace_queued(&mut self, start: Time, samples: &[f32]) -> Result<usize, AudioError> {
             let mut s = self.st();
+            if s.full {
+                return Ok(0);
+            }
             let frames = samples.len() / s.format.channels as usize;
             s.replaces.push((start, frames));
             s.queued = frames;
@@ -1238,6 +1258,48 @@ mod tests {
         clock.set_timeline(&timeline(), &other);
         deliver(&mut feeder, &rx);
         assert_eq!(device.st().replaces.len(), 2);
+    }
+
+    #[test]
+    fn an_edit_without_room_in_the_queue_is_heard_a_little_later() {
+        // Edits in quick succession: the device hasn't dropped what the last ones replaced.
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        device.st().clock = ms(100);
+        let queued_to = feeder.next;
+        device.st().full = true;
+        clock.set_timeline(&timeline_from(ms(500)), &sources());
+        deliver(&mut feeder, &rx);
+        feeder.tick(false);
+        assert_eq!(feeder.next, queued_to);
+        // The same sound again, but not what is queued.
+        clock.set_timeline(&timeline_from(ms(500)), &sources());
+        deliver(&mut feeder, &rx);
+        assert!(device.st().replaces.is_empty());
+        {
+            let mut s = device.st();
+            (s.full, s.clock) = (false, ms(150));
+        }
+        feeder.tick(true);
+        {
+            let s = device.st();
+            assert_eq!(queued_to, ms(260));
+            assert_eq!(s.replaces, [(ms(150), 110 * 48)], "from the speaker on");
+            assert_eq!(s.flushes.len(), 1, "the clock never stopped");
+        }
+        assert!(feeder.next >= queued_to);
+        feeder.tick(true);
+        assert_eq!(device.st().replaces.len(), 1, "once");
+        // A seek leaves nothing to replace.
+        device.st().full = true;
+        clock.set_timeline(&timeline(), &sources());
+        clock.set(ms(900));
+        deliver(&mut feeder, &rx);
+        device.st().full = false;
+        feeder.tick(true);
+        assert_eq!(device.st().replaces.len(), 1);
     }
 
     #[test]
