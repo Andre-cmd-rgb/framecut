@@ -13,6 +13,8 @@
 //!   letting go of the hold first (it keeps out the rename too); this closes that gap.
 //! - [`FileId`] tells which file a path names, whatever its spelling: case, 8.3 short names,
 //!   hard links, symbolic links and junctions, mapped drives and UNC paths.
+//! - [`user_on_machine`] tells this user on this computer from all others, to know one's own
+//!   files on a shared folder, where other computers' holds may not be seen.
 //! - [`free_space`] says how much a folder's volume still takes, to refuse a job that can't fit
 //!   before it starts.
 
@@ -244,6 +246,52 @@ pub fn rename_checked(file: &File, from: &Path, to: &Path, replace: bool) -> io:
     }
 }
 
+/// A number for this user on this computer: the same in every program and after a restart, and
+/// another for other users and other computers. `None` when the system doesn't tell. It is 64
+/// bits of a hash, to compare and nothing else.
+pub fn user_on_machine() -> Option<u64> {
+    #[cfg(windows)]
+    let parts = windows::user_on_machine()?;
+    #[cfg(unix)]
+    let parts = {
+        // SAFETY: has no arguments and always succeeds.
+        let user = unsafe { libc::geteuid() };
+        [machine()?, user.to_le_bytes().to_vec()]
+    };
+    #[cfg(not(any(unix, windows)))]
+    let parts: [Vec<u8>; 0] = return None;
+    // FNV-1a, each part closed off by its length.
+    let bytes = parts
+        .iter()
+        .flat_map(|p| p.iter().copied().chain((p.len() as u64).to_le_bytes()));
+    Some(bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    }))
+}
+
+/// What the system calls this computer and no other.
+#[cfg(unix)]
+fn machine() -> Option<Vec<u8>> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut id = [0u8; 16];
+        let now = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        // SAFETY: room for the 16 bytes of a UUID, and a timeout that outlives the call.
+        let ok = unsafe { libc::gethostuuid(id.as_mut_ptr(), &now) } == 0;
+        (ok && id != [0; 16]).then(|| id.to_vec())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // Written once when the system is installed; images meant for copying leave it empty.
+        let id = std::fs::read("/etc/machine-id").ok()?;
+        let id = id.trim_ascii();
+        (id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit)).then(|| id.to_vec())
+    }
+}
+
 /// Bytes this user can still write on the volume that holds `folder`, which must exist (quotas
 /// and space reserved for the system count as taken).
 pub fn free_space(folder: &Path) -> io::Result<u64> {
@@ -296,12 +344,15 @@ mod windows {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
 
     use windows_sys::Win32::Foundation::{
         ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-        ERROR_SHARING_VIOLATION,
+        ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_DELETE_ON_CLOSE,
@@ -311,6 +362,13 @@ mod windows {
         GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
         SYNCHRONIZE, SetFileInformationByHandle,
     };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalNetBIOS, GetComputerNameExW,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::FileId;
 
@@ -380,6 +438,79 @@ mod windows {
             };
         out.push(0);
         Ok(out)
+    }
+
+    /// This installation of Windows (`MachineGuid`, with the computer's name, since copied disks
+    /// share the first), and the account.
+    pub fn user_on_machine() -> Option<[Vec<u8>; 3]> {
+        Some([machine_guid()?, computer_name()?, account()?])
+    }
+
+    fn machine_guid() -> Option<Vec<u8>> {
+        let utf16 = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let key = utf16(r"SOFTWARE\Microsoft\Cryptography");
+        let value = utf16("MachineGuid");
+        let mut text = [0u8; 256];
+        let mut len = text.len() as u32;
+        // SAFETY: NUL-terminated names, and a buffer with its length in bytes.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                std::ptr::null_mut(),
+                text.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        // At least a character and the terminator, both of two bytes.
+        (r == ERROR_SUCCESS && len > 2).then(|| text[..len as usize].to_vec())
+    }
+
+    fn computer_name() -> Option<Vec<u8>> {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        // SAFETY: a buffer with its length in characters.
+        let ok =
+            unsafe { GetComputerNameExW(ComputerNamePhysicalNetBIOS, name.as_mut_ptr(), &mut len) };
+        let name = name
+            .get(..len as usize)
+            .filter(|n| ok != 0 && !n.is_empty())?;
+        Some(name.iter().flat_map(|c| c.to_le_bytes()).collect())
+    }
+
+    /// The security identifier of the account this process runs as.
+    fn account() -> Option<Vec<u8>> {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: the current process' own pseudo handle and an out-parameter.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        // SAFETY: opened above and owned by nobody else; closed when dropped.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        // Aligned for TOKEN_USER; an identifier is at most 68 bytes.
+        let mut user = [0u64; 32];
+        let mut len = 0;
+        // SAFETY: a buffer with its length in bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                size_of_val(&user) as u32,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: the call filled in a TOKEN_USER, whose identifier lies in the same buffer.
+        unsafe {
+            let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let len = GetLengthSid(sid) as usize;
+            Some(std::slice::from_raw_parts(sid.cast::<u8>(), len).to_vec())
+        }
     }
 
     pub fn free_space(folder: &Path) -> io::Result<u64> {
@@ -707,6 +838,16 @@ mod tests {
         }
         assert!(FileId::of_path(&dir.join("missing.mov")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn this_user_here_keeps_one_number() {
+        // Only where the system has an identity: a container may not.
+        let me = user_on_machine();
+        assert_eq!(me, user_on_machine());
+        if cfg!(any(windows, target_vendor = "apple")) {
+            assert!(me.is_some());
+        }
     }
 
     #[test]

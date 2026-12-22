@@ -19,9 +19,10 @@
 //! which reports a plugged-in machine. That is safe: the plugged-in profile is efficient too.
 //!
 //! Files a job writes and then publishes ([`create_held`], [`release_hold`],
-//! [`remove_unused`], [`rename_no_replace`], [`rename_checked`], [`FileId`], [`free_space`])
-//! live here too: holding a file against renames, knowing whether anyone uses it, renaming
-//! without replacing, telling files apart and a volume's free space all need the OS.
+//! [`remove_unused`], [`rename_no_replace`], [`rename_checked`], [`FileId`], [`user_on_machine`],
+//! [`free_space`]) live here too: holding a file against renames, knowing whether anyone uses
+//! it, renaming without replacing, telling files apart, whose they are and a volume's free
+//! space all need the OS.
 
 use fc_power::{MachineInfo, PowerMonitor};
 
@@ -30,7 +31,8 @@ mod files;
 
 pub use energy::{EnergyChannel, EnergyMeter, EnergyReading, EnergyUse, Rail};
 pub use files::{
-    FileId, create_held, free_space, release_hold, remove_unused, rename_checked, rename_no_replace,
+    FileId, create_held, free_space, release_hold, remove_unused, rename_checked,
+    rename_no_replace, user_on_machine,
 };
 
 #[cfg(any(target_os = "linux", test))]

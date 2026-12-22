@@ -329,6 +329,8 @@ pub const FILES: ExportFiles = ExportFiles {
     rename: fc_platform::rename_checked,
     same_file: |a, b| Ok(fc_platform::FileId::of_path(a)? == fc_platform::FileId::of_path(b)?),
     remove_unused: fc_platform::remove_unused,
+    // The same everywhere: a container may have no identity.
+    maker: || Some(1),
     free_space: fc_platform::free_space,
 };
 

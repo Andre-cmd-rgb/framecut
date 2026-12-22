@@ -87,7 +87,7 @@ impl ExportJob {
 
 /// What an export needs from the file system beyond the standard library, from the platform
 /// adapter (wired at startup: `fc_platform`'s `create_held`, `release_hold`, `rename_checked`,
-/// `remove_unused`, `free_space` and `FileId`).
+/// `remove_unused`, `user_on_machine`, `free_space` and `FileId`).
 #[derive(Debug, Clone, Copy)]
 pub struct ExportFiles {
     /// Creates a file that must not exist yet (`AlreadyExists` otherwise) and returns it
@@ -110,6 +110,11 @@ pub struct ExportFiles {
     /// Deletes a file made by `create_held` unless some program still uses it, and returns
     /// whether it did. `Ok(false)` when it is in use, or when the system can't tell.
     pub remove_unused: fn(&Path) -> io::Result<bool>,
+    /// A number for this user on this computer, which no other has. Temporary files carry it,
+    /// so that only their maker removes leftovers: on a network or synchronized folder
+    /// `remove_unused` may not see that another computer still writes one. `None` when
+    /// unknown: leftovers then stay.
+    pub maker: fn() -> Option<u64>,
     /// Bytes that can still be written to the volume of a folder. An error when unknown: the
     /// export then starts without checking.
     pub free_space: fn(&Path) -> io::Result<u64>,
@@ -145,6 +150,7 @@ impl ExportFiles {
         },
         same_file: |a, b| Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?),
         remove_unused: |_| Ok(false),
+        maker: || None,
         free_space: |_| Err(io::ErrorKind::Unsupported.into()),
     };
 }

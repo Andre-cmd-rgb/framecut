@@ -27,6 +27,7 @@ const PLATFORM_FILES: ExportFiles = ExportFiles {
     rename: fc_platform::rename_checked,
     same_file: |a, b| Ok(FileId::of_path(a)? == FileId::of_path(b)?),
     remove_unused: fc_platform::remove_unused,
+    maker: fc_platform::user_on_machine,
     free_space: fc_platform::free_space,
 };
 

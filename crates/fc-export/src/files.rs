@@ -93,54 +93,67 @@ pub(crate) fn reserve_temp(
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let stem = temp_stem(output).to_string_lossy().into_owned();
+    // A name nobody claims later when the maker is unknown.
+    let maker = (files.maker)().unwrap_or(0);
     reserve_temp_with(
         output,
         (0..64).map(|_| {
             let id = format!("{pid:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
-            format!("{id}-{:016x}", signature(&stem, &id))
+            format!("{id}-{:016x}", signature(maker, &stem, &id))
         }),
         files,
     )
 }
 
-/// Ends every temporary name an export makes: a checksum of the name's other parts. Names that
-/// only look like ours (typed by a person, or a renamed leftover someone kept) don't have it,
-/// so [`sweep_leftovers`] never takes them for its own. FNV-1a, 64 bits.
-fn signature(stem: &str, id: &str) -> u64 {
-    ["framecut export", stem, id]
-        .iter()
-        .flat_map(|part| part.bytes().chain([0]))
+/// Ends every temporary name an export makes: a checksum of the name's other parts and of who
+/// made it ([`ExportFiles::maker`]). Names that only look like ours (typed by a person, a
+/// renamed leftover someone kept, or another user's or computer's export) don't have it, so
+/// [`sweep_leftovers`] never takes them for its own. FNV-1a, 64 bits.
+fn signature(maker: u64, stem: &str, id: &str) -> u64 {
+    let parts = ["framecut export", stem, id];
+    maker
+        .to_le_bytes()
+        .into_iter()
+        .chain(parts.iter().flat_map(|part| part.bytes().chain([0])))
         .fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         })
 }
 
-/// Whether an export made the file name `name` for its temporary file: marker, token and the
-/// token's [`signature`] all fit together.
-fn is_our_name(name: &str) -> bool {
+/// Whether an export of `maker` made the file name `name` for its temporary file: marker, token
+/// and the token's [`signature`] all fit together.
+fn is_our_name(name: &str, maker: u64) -> bool {
     let Some((stem, rest)) = name.rsplit_once(PARTIAL_MARKER) else {
         return false;
     };
     let token = rest.split_once('.').map_or(rest, |(token, _)| token);
     token.rsplit_once('-').is_some_and(|(id, check)| {
-        check.len() == 16 && u64::from_str_radix(check, 16) == Ok(signature(stem, id))
+        check.len() == 16 && u64::from_str_radix(check, 16) == Ok(signature(maker, stem, id))
     })
 }
 
 /// Deletes temporary files that exports ended by a crash, a power loss or the task manager
-/// left in `folder`, and returns them. Only files whose name an export made (see
-/// [`is_our_name`]) and that no running export holds ([`ExportFiles::remove_unused`]);
-/// everything else, links and folders included, stays. A folder that can't be read has none.
+/// left in `folder`, and returns them. Only files whose name an export of this user on this
+/// computer made (see [`is_our_name`]) and that no running export holds
+/// ([`ExportFiles::remove_unused`]); everything else, links and folders included, stays. A
+/// folder that can't be read has none.
 ///
 /// [`crate::export`] does this in its output folder before it checks the space there. Call it
 /// for other folders exports went to, at startup for example.
 pub fn sweep_leftovers(folder: &Path, files: &ExportFiles) -> Vec<PathBuf> {
+    let Some(maker) = (files.maker)() else {
+        return Vec::new();
+    };
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(is_our_name))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|name| is_our_name(name, maker))
+        })
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         // One that can't be deleted now is tried again by the next export.
@@ -413,8 +426,12 @@ mod tests {
                 .share_mode(FILE_SHARE_READ_WRITE)
                 .open(path)
         },
+        maker: || Some(ME),
         ..ExportFiles::PORTABLE
     };
+
+    /// Who makes the files here.
+    const ME: u64 = 7;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -502,11 +519,12 @@ mod tests {
         let files = ExportFiles {
             create_held: |path| {
                 let name = path.file_name().unwrap().to_str().unwrap();
-                assert!(is_our_name(name), "{name}");
+                assert!(is_our_name(name, ME), "{name}");
+                assert!(!is_our_name(name, 8), "another user or computer");
                 // The same name with anything changed isn't.
-                assert!(!is_our_name(&name.replacen("My", "Our", 1)), "renamed");
-                assert!(!is_our_name(&name.replacen("partial-", "partial-1", 1)));
-                assert!(!is_our_name(&format!("copy of {name}")));
+                assert!(!is_our_name(&name.replacen("My", "Our", 1), ME), "renamed");
+                assert!(!is_our_name(&name.replacen("partial-", "partial-1", 1), ME));
+                assert!(!is_our_name(&format!("copy of {name}"), ME));
                 Err(io::ErrorKind::PermissionDenied.into())
             },
             ..FILES
@@ -519,7 +537,7 @@ mod tests {
             "film.framecut-partial-.mov",
             "film.mov",
         ] {
-            assert!(!is_our_name(name), "{name}");
+            assert!(!is_our_name(name, ME), "{name}");
         }
     }
 
@@ -537,11 +555,6 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("inside.txt"), b"kept").unwrap();
 
-        // The standard library can't tell whether a file is in use: nothing goes.
-        assert_eq!(
-            sweep_leftovers(&dir, &ExportFiles::PORTABLE),
-            Vec::<PathBuf>::new()
-        );
         let files = ExportFiles {
             remove_unused: |path| {
                 let name = path.file_name().unwrap().to_string_lossy();
@@ -556,6 +569,12 @@ mod tests {
             },
             ..FILES
         };
+        // Another user or computer, or one that doesn't know who it is, finds nothing.
+        let others: [fn() -> Option<u64>; 2] = [|| Some(8), || None];
+        for maker in others {
+            let others = ExportFiles { maker, ..files };
+            assert_eq!(sweep_leftovers(&dir, &others), Vec::<PathBuf>::new());
+        }
         assert_eq!(sweep_leftovers(&dir, &files), [left.as_path()]);
         assert!(!left.exists());
         assert_eq!(std::fs::read(&busy).unwrap(), b"being written");
