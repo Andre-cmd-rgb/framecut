@@ -14,14 +14,15 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{
-    DecodeControl, DecodeCounters, DecodePath, DecodePreferences, FrameData, HardwarePreference,
-    MediaError, Rect, VideoFrame, VideoSession, VideoSessionInfo,
+    DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences, FrameData,
+    HardwarePreference, MediaError, Rect, VideoFrame, VideoSession, VideoSessionInfo,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::{Mut as _, Ref as _};
 
 use crate::convert::{self, NOPTS, cstr};
+use crate::damage::{self, PacketTag, PictureWatch, Reading};
 use crate::frames::{FfmpegCpuFrame, FfmpegHwFrame, OwnedFrame};
 use crate::hw::{self, DeviceKey, FormatKey, HwDevice, HwDeviceKind};
 use crate::{
@@ -123,12 +124,40 @@ struct Decoder {
     threads: u16,
     /// The stream format, when known, for remembering hardware rejections.
     format: Option<FormatKey>,
+    /// What the context's `opaque` points at, so declared after it (it is dropped first).
+    /// More than the packets the decoder's threads can hold.
+    tags: Box<[PacketTag]>,
 }
 
 impl Decoder {
     fn ptr(&mut self) -> *mut ffi::AVCodecContext {
         // SAFETY: the context lives as long as `inner`.
         unsafe { self.inner.as_mut_ptr() }
+    }
+
+    /// Points the context's `opaque` at tag `i`, for the packet sent next.
+    fn tag_packets(&mut self, i: usize) {
+        if let Some(tag) = self.tags.get(i) {
+            let tag = tag as *const PacketTag as *mut c_void;
+            // SAFETY: an open context; the tags outlive it.
+            unsafe { (*self.ptr()).opaque = tag };
+        }
+    }
+}
+
+/// What a session that reports damage keeps track of.
+struct Strict {
+    pictures: PictureWatch,
+    reading: Reading,
+}
+
+impl Strict {
+    fn new(decoder: &mut Decoder) -> Strict {
+        Strict {
+            // SAFETY: an open context.
+            pictures: PictureWatch::new(unsafe { &*decoder.ptr() }),
+            reading: Reading::default(),
+        }
     }
 }
 
@@ -161,6 +190,10 @@ pub struct FfmpegVideoSession {
     /// again (after the input was reopened in the middle of sequential reading).
     last_pts: Option<Time>,
     skip_through: Option<Time>,
+    /// With [`DamagePolicy::Report`]: finds damage. A picture that came out after some is
+    /// `held` while the damage is reported.
+    strict: Option<Strict>,
+    held: Option<OwnedFrame>,
     /// Declared after `input`, which closes first: its I/O may call the interrupt callback.
     interrupt: Box<Interrupt>,
     /// Tests: cancel through this counter after so many more decoded pictures.
@@ -248,6 +281,7 @@ fn open_decoder(
     let mut gpu_frames = false;
     let mut reason = None;
     let mut format = None;
+    let mut hw_format = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
     if try_hw {
         // With the renderer's device, only that device's kind: frames from another device
         // type couldn't be drawn.
@@ -282,7 +316,7 @@ fn open_decoder(
                 unsafe {
                     (*raw).hw_device_ctx = ffi::av_buffer_ref(dev.buf);
                     (*raw).get_format = Some(hw::get_format);
-                    (*raw).opaque = hw::opaque_for(kind);
+                    hw_format = kind.pixel_format() as i32;
                     // Fixed-size surface pools must cover the frames the consumer holds.
                     // Copied frames give their surface back at once.
                     (*raw).extra_hw_frames = if gpu { prefs.frames_held as i32 } else { 0 };
@@ -303,6 +337,12 @@ fn open_decoder(
     } else {
         software_threads(prefs)
     };
+    let tags: Box<[PacketTag]> = (0..damage::tags_for(threads))
+        .map(|_| PacketTag::new(hw_format))
+        .collect();
+    // SAFETY: the context is not open yet. The tags outlive it: it is dropped before them,
+    // here when opening fails and in the `Decoder` otherwise.
+    unsafe { (*raw).opaque = &raw const tags[0] as *mut c_void };
     ctx.set_threading(ffmpeg_next::codec::threading::Config {
         kind: ffmpeg_next::codec::threading::Type::Frame,
         count: threads as usize,
@@ -318,6 +358,7 @@ fn open_decoder(
             gpu_frames,
             threads,
             format,
+            tags,
         },
         reason,
     ))
@@ -407,7 +448,7 @@ impl FfmpegVideoSession {
         discard_other_streams(&mut input, index);
 
         let try_hw = prefs.hardware != HardwarePreference::Avoid;
-        let (decoder, reason) = open_decoder(&input, index, prefs, try_hw)?;
+        let (mut decoder, reason) = open_decoder(&input, index, prefs, try_hw)?;
         if prefs.hardware == HardwarePreference::Require && decoder.hw.is_none() {
             return Err(MediaError::PathUnavailable {
                 path: "hardware decode",
@@ -415,6 +456,7 @@ impl FfmpegVideoSession {
             });
         }
         let info = session_info(&decoder, prefs.keep_on_gpu, reason);
+        let strict = (prefs.damage == DamagePolicy::Report).then(|| Strict::new(&mut decoder));
         Ok(FfmpegVideoSession {
             path: path.to_path_buf(),
             input,
@@ -435,6 +477,8 @@ impl FfmpegVideoSession {
             broken: false,
             last_pts: None,
             skip_through: None,
+            strict,
+            held: None,
             interrupt,
             #[cfg(test)]
             cancel_after: None,
@@ -446,31 +490,43 @@ impl FfmpegVideoSession {
     /// Stops with [`MediaError::Cancelled`] before reading a packet once `control` is
     /// cancelled, holding nothing: the next call goes on. A read interrupted half way marks
     /// the input broken (see [`FfmpegVideoSession::restore`]).
+    ///
+    /// Damaged packets and frames are skipped. With [`DamagePolicy::Report`] they are
+    /// reported once every picture shown before them was returned.
     fn receive(&mut self, control: &DecodeControl) -> Result<Option<OwnedFrame>, MediaError> {
+        if let Some(frame) = self.held.take() {
+            return Ok(Some(frame));
+        }
         let frame = OwnedFrame::alloc();
         let mut skipped = 0;
         loop {
             // SAFETY: valid open decoder and frame.
             let r = unsafe { ffi::avcodec_receive_frame(self.decoder.ptr(), frame.0) };
+            self.collect_tags();
             if r == 0 {
                 self.counters.frames += 1;
                 #[cfg(test)]
                 self.count_down();
+                let found = self
+                    .strict
+                    .as_mut()
+                    .and_then(|s| s.pictures.picture(frame.get()));
+                if let Some(found) = found {
+                    self.held = Some(frame);
+                    return Err(found.error(self.stream, self.tb));
+                }
                 return Ok(Some(frame));
             }
-            if r == ffi::AVERROR_EOF {
-                return Ok(None);
-            }
-            if r == ffi::AVERROR_INVALIDDATA && skipped < MAX_SKIPPED {
-                // A damaged frame (frame threads report it here): go on with the next.
-                skipped += 1;
-                continue;
+            if r == ffi::AVERROR_EOF || (r == AVERROR_EAGAIN && self.draining) {
+                return match self.strict.as_mut().and_then(|s| s.pictures.end()) {
+                    Some(found) => Err(found.error(self.stream, self.tb)),
+                    None => Ok(None),
+                };
             }
             if r != AVERROR_EAGAIN {
-                return Err(ff_err("decode", av_err(r)));
-            }
-            if self.draining {
-                return Ok(None);
+                // Frame threads report a damaged packet here.
+                self.skip_damage("decode", r, &mut skipped)?;
+                continue;
             }
             // Feed the next packet of our stream. Stopping before a read holds nothing back:
             // every packet read was sent.
@@ -483,6 +539,17 @@ impl FfmpegVideoSession {
                 match read {
                     Ok(()) => {
                         if self.packet.stream() != self.stream {
+                            continue;
+                        }
+                        // SAFETY: the packet just read.
+                        let empty = {
+                            let packet = unsafe { &*self.packet.as_ptr() };
+                            if let Some(s) = &mut self.strict {
+                                s.reading.note(packet);
+                            }
+                            damage::is_empty(packet)
+                        };
+                        if empty {
                             continue;
                         }
                         if let Some(data) = self.new_extradata.take() {
@@ -498,27 +565,24 @@ impl FfmpegVideoSession {
                                 }
                             }
                         }
+                        if let Some(s) = &mut self.strict {
+                            // SAFETY: the packet just read.
+                            let packet = unsafe { &*self.packet.as_ptr() };
+                            let tag = s.pictures.sending(packet, &self.decoder.tags);
+                            self.decoder.tag_packets(tag);
+                        }
                         // SAFETY: valid decoder and packet.
                         let s = unsafe {
                             ffi::avcodec_send_packet(self.decoder.ptr(), self.packet.as_ptr())
                         };
-                        if s == ffi::AVERROR_INVALIDDATA && skipped < MAX_SKIPPED {
-                            // A damaged packet: skip it.
-                            skipped += 1;
-                            continue;
-                        }
+                        self.collect_tags();
                         if s < 0 && s != AVERROR_EAGAIN {
-                            return Err(ff_err("send packet", av_err(s)));
+                            self.skip_damage("send packet", s, &mut skipped)?;
+                            continue;
                         }
                         if s >= 0 {
                             self.counters.packets += 1;
                         }
-                        break;
-                    }
-                    Err(ffmpeg_next::Error::Eof) => {
-                        // SAFETY: a null packet starts draining.
-                        unsafe { ffi::avcodec_send_packet(self.decoder.ptr(), ptr::null()) };
-                        self.draining = true;
                         break;
                     }
                     Err(ffmpeg_next::Error::Exit) if control.is_cancelled() => {
@@ -526,9 +590,81 @@ impl FfmpegVideoSession {
                         self.mark_broken();
                         return Err(MediaError::Cancelled);
                     }
-                    Err(e) => return Err(ff_err("read packet", e)),
+                    Err(e) => {
+                        let ends = e == ffmpeg_next::Error::Eof;
+                        let Some(s) = &mut self.strict else {
+                            if ends {
+                                self.drain();
+                                break;
+                            }
+                            return Err(ff_err("read packet", e));
+                        };
+                        if ends {
+                            if let Some(found) = s.reading.cut_short(&self.input, self.stream) {
+                                s.pictures.add(found);
+                            }
+                        } else if e == ffmpeg_next::Error::InvalidData {
+                            // The container itself is damaged here: everything read before
+                            // is shown first.
+                            s.pictures.add(s.reading.unreadable(e.to_string()));
+                        } else {
+                            return Err(ff_err("read packet", e));
+                        }
+                        self.drain();
+                        break;
+                    }
                 }
             }
+        }
+    }
+
+    /// Nothing is left to send: the decoder gives out what it still holds.
+    fn drain(&mut self) {
+        // SAFETY: valid decoder; a null packet starts draining.
+        unsafe { ffi::avcodec_send_packet(self.decoder.ptr(), ptr::null()) };
+        self.draining = true;
+        if let Some(s) = &mut self.strict {
+            s.pictures.draining();
+        }
+    }
+
+    /// After a call into the decoder: which packets it skipped slices of.
+    fn collect_tags(&mut self) {
+        if let Some(s) = &mut self.strict {
+            s.pictures.collect(&self.decoder.tags);
+        }
+    }
+
+    /// The decoder returned `code` for a packet. Damage is skipped (and noted, where it is to
+    /// be reported), unless it goes on and on; everything else is an error.
+    fn skip_damage(&mut self, what: &str, code: i32, skipped: &mut u32) -> Result<(), MediaError> {
+        if !damage::is_damage(code) {
+            return Err(ff_err(what, av_err(code)));
+        }
+        *skipped += 1;
+        if let Some(s) = &mut self.strict {
+            s.pictures.refused(av_err(code));
+        }
+        if *skipped <= MAX_SKIPPED {
+            return Ok(());
+        }
+        Err(
+            match self.strict.as_mut().and_then(|s| s.pictures.give_up()) {
+                Some(found) => found.error(self.stream, self.tb),
+                None => ff_err(what, av_err(code)),
+            },
+        )
+    }
+
+    /// Empties the decoder: decoding goes on somewhere else (at `ticks`, if known).
+    fn flush(&mut self, ticks: Option<i64>) {
+        // SAFETY: valid decoder.
+        unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
+        self.draining = false;
+        self.held = None;
+        if let Some(s) = &mut self.strict {
+            s.pictures.reset();
+            s.reading.restart(ticks);
         }
     }
 
@@ -582,9 +718,8 @@ impl FfmpegVideoSession {
             discard_other_streams(&mut input, self.stream);
             self.input = input;
             self.broken = false;
-            // SAFETY: valid decoder; it held packets of the closed input.
-            unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
-            self.draining = false;
+            // The decoder held packets of the closed input.
+            self.flush(None);
         }
         if let Some(ticks) = self.reposition {
             self.seek_ticks(ticks, control)?;
@@ -639,7 +774,9 @@ impl FfmpegVideoSession {
     }
 
     fn reopen_software(&mut self, reason: &str) -> Result<(), MediaError> {
-        let (decoder, _) = open_decoder(&self.input, self.stream, &self.prefs, false)?;
+        let (mut decoder, _) = open_decoder(&self.input, self.stream, &self.prefs, false)?;
+        self.strict = self.strict.is_some().then(|| Strict::new(&mut decoder));
+        self.held = None;
         self.decoder = decoder;
         self.info = session_info(&self.decoder, false, Some(reason.to_string()));
         self.verified = true;
@@ -739,9 +876,7 @@ impl FfmpegVideoSession {
             }
             return Err(ff_err("seek", av_err(r)));
         }
-        // SAFETY: valid decoder.
-        unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
-        self.draining = false;
+        self.flush(Some(ticks));
         self.pending = None;
         Ok(())
     }
@@ -849,7 +984,7 @@ impl FfmpegVideoSession {
     }
 }
 
-fn best_ts(f: &ffi::AVFrame) -> i64 {
+pub(crate) fn best_ts(f: &ffi::AVFrame) -> i64 {
     if f.best_effort_timestamp != NOPTS {
         f.best_effort_timestamp
     } else if f.pts != NOPTS {
@@ -953,16 +1088,15 @@ impl VideoSession for FfmpegVideoSession {
         self.path = path.to_path_buf();
         self.new_extradata = extradata;
         let (num, den) = (tb.as_rational().num(), tb.as_rational().den());
-        // SAFETY: valid open decoder; drops references to the old stream's frames. The time
-        // base came from an AVRational, so it fits.
+        // Drops references to the old stream's frames.
+        self.flush(None);
+        // SAFETY: valid open decoder. The time base came from an AVRational, so it fits.
         unsafe {
-            ffi::avcodec_flush_buffers(self.decoder.ptr());
             (*self.decoder.ptr()).pkt_timebase = ffi::AVRational {
                 num: num as i32,
                 den: den as i32,
             };
         }
-        self.draining = false;
         self.pending = None;
         self.seek_target = None;
         self.preroll = Preroll::default();
@@ -1017,7 +1151,8 @@ impl VideoSession for FfmpegVideoSession {
                     self.skip_through = None;
                 }
                 Ok(None) => self.skip_through = None,
-                Err(e) if e.is_cancelled() => {}
+                // Both leave a seek where it stands; the next call goes on with it.
+                Err(e) if e.is_cancelled() || e.is_damage() => {}
                 // A failed seek doesn't linger: seeking again starts over.
                 Err(_) => {
                     self.seek_target = None;

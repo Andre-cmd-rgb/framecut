@@ -1,0 +1,311 @@
+//! Clips for tests, written with this crate's encoders and FFmpeg's muxers: small, moving
+//! pictures whose number can be read back, with what the writer never makes itself
+//! (B-frames, open groups of pictures, edit lists, missing color tags).
+
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use fc_core::{FrameRate, Time};
+use fc_media::{
+    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, DecodePreferences,
+    HardwarePreference, MatrixCoefficients, ProResProfile, RateControl, TransferCharacteristic,
+    VideoCodec, VideoEncoding,
+};
+use ffmpeg_next::ffi;
+use ffmpeg_next::packet::Ref as _;
+
+use crate::encode::{self, Candidate, CodecCtx, Family, OpenEncoder, Packet};
+use crate::frames::OwnedFrame;
+use crate::{AVERROR_EAGAIN, av_err};
+
+pub const REC709: ColorTags = ColorTags {
+    matrix: MatrixCoefficients::Bt709,
+    primaries: ColorPrimaries::Bt709,
+    transfer: TransferCharacteristic::Bt709,
+    range: ColorRange::Limited,
+};
+
+/// A file in the temporary folder, removed when dropped.
+pub struct TempFile(pub PathBuf);
+
+impl TempFile {
+    pub fn new(name: &str) -> TempFile {
+        TempFile(std::env::temp_dir().join(format!("fc-ffmpeg-{}-{name}", std::process::id())))
+    }
+}
+
+impl std::ops::Deref for TempFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How to make a clip.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    pub encoder: Encoder,
+    pub options: Vec<(String, String)>,
+    pub frames: i64,
+    pub width: u32,
+    pub height: u32,
+    /// Keyframe distance.
+    pub gop: u32,
+    pub color: ColorTags,
+    /// Timestamps start this many frames before zero, which MP4 and MOV files hide with an
+    /// edit list.
+    pub hidden: i64,
+    pub fast_start: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoder {
+    H264,
+    Hevc,
+    ProRes,
+}
+
+impl Clip {
+    pub fn new(encoder: Encoder) -> Clip {
+        Clip {
+            encoder,
+            options: Vec::new(),
+            frames: 48,
+            width: 160,
+            height: 96,
+            gop: 12,
+            color: REC709,
+            hidden: 0,
+            fast_start: true,
+        }
+    }
+
+    pub fn option(mut self, key: &str, value: &str) -> Clip {
+        self.options.push((key.into(), value.into()));
+        self
+    }
+
+    fn candidate(&self) -> Candidate {
+        let (name, family) = match self.encoder {
+            Encoder::H264 => ("libopenh264", Family::OpenH264),
+            Encoder::Hevc => ("libkvazaar", Family::Kvazaar),
+            Encoder::ProRes => ("prores_ks", Family::ProResKs),
+        };
+        Candidate {
+            name,
+            hardware: false,
+            family,
+        }
+    }
+
+    pub fn encoding(&self) -> VideoEncoding {
+        let prores = self.encoder == Encoder::ProRes;
+        VideoEncoding {
+            codec: match self.encoder {
+                Encoder::H264 => VideoCodec::H264,
+                Encoder::Hevc => VideoCodec::Hevc,
+                Encoder::ProRes => VideoCodec::ProRes(ProResProfile::Standard),
+            },
+            width: self.width,
+            height: self.height,
+            frame_rate: FrameRate::FPS_24,
+            bit_depth: if prores { 10 } else { 8 },
+            chroma: if prores {
+                ChromaSubsampling::Cs422
+            } else {
+                ChromaSubsampling::Cs420
+            },
+            color: self.color.clone(),
+            rate: if prores {
+                RateControl::CodecDefined
+            } else {
+                RateControl::Vbr {
+                    average_bps: 1_000_000,
+                    peak_bps: 2_000_000,
+                }
+            },
+            keyframe_interval: self.gop,
+        }
+    }
+
+    /// Writes the clip as a MOV file. `None` (with a note) when this FFmpeg build lacks the
+    /// encoder.
+    pub fn write(&self, name: &str) -> Option<TempFile> {
+        crate::init();
+        let file = TempFile::new(&format!("{name}.mov"));
+        let cand = self.candidate();
+        let video = self.encoding();
+        let OpenEncoder { ctx, pix, .. } =
+            match encode::open_encoder(&cand, &video, 1, true, &self.options) {
+                Ok(o) => o,
+                Err(e) if e.contains("not in this FFmpeg build") => {
+                    eprintln!("skipping: {} {e}", cand.name);
+                    return None;
+                }
+                Err(e) => panic!("{}: {e}", cand.name),
+            };
+        // SAFETY: an open encoder, a muxer of our own and packets moved between them; every
+        // result is checked.
+        unsafe {
+            let c_path = crate::c_path(&file).unwrap();
+            let mut oc = ptr::null_mut();
+            let r = ffi::avformat_alloc_output_context2(
+                &mut oc,
+                ptr::null(),
+                c"mov".as_ptr(),
+                c_path.as_ptr(),
+            );
+            assert!(r >= 0, "{}", av_err(r));
+            let st = ffi::avformat_new_stream(oc, ptr::null());
+            assert!(ffi::avcodec_parameters_from_context((*st).codecpar, ctx.0) >= 0);
+            (*st).time_base = ffi::AVRational { num: 1, den: 2400 };
+            (*st).avg_frame_rate = (*ctx.0).framerate;
+            assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
+            // Keep negative timestamps, for the edit list.
+            (*oc).avoid_negative_ts = 0;
+            let mut opts = encode::Dict::new();
+            if self.fast_start {
+                opts.set("movflags", "+faststart");
+            }
+            let r = ffi::avformat_write_header(oc, &mut opts.0);
+            assert!(r >= 0, "{}", av_err(r));
+            for i in 0..=self.frames {
+                let frame = (i < self.frames).then(|| picture(&video, pix, i));
+                let r = ffi::avcodec_send_frame(ctx.0, frame.as_ref().map_or(ptr::null(), |f| f.0));
+                assert!(r >= 0, "{}", av_err(r));
+                drain(&ctx, oc, st, self.hidden);
+            }
+            let r = ffi::av_write_trailer(oc);
+            assert!(r >= 0, "{}", av_err(r));
+            ffi::avio_closep(&mut (*oc).pb);
+            ffi::avformat_free_context(oc);
+        }
+        Some(file)
+    }
+}
+
+/// Moves finished packets into the file, `hidden` frames early.
+unsafe fn drain(
+    enc: &CodecCtx,
+    oc: *mut ffi::AVFormatContext,
+    st: *mut ffi::AVStream,
+    hidden: i64,
+) {
+    let pkt = Packet::alloc();
+    loop {
+        // SAFETY: the caller's open encoder and muxer.
+        unsafe {
+            let r = ffi::avcodec_receive_packet(enc.0, pkt.0);
+            if r == AVERROR_EAGAIN || r == ffi::AVERROR_EOF {
+                return;
+            }
+            assert!(r >= 0, "{}", av_err(r));
+            (*pkt.0).pts -= hidden;
+            (*pkt.0).dts -= hidden;
+            (*pkt.0).duration = 1;
+            ffi::av_packet_rescale_ts(pkt.0, (*enc.0).time_base, (*st).time_base);
+            (*pkt.0).stream_index = 0;
+            let r = ffi::av_interleaved_write_frame(oc, pkt.0);
+            assert!(r >= 0, "{}", av_err(r));
+        }
+    }
+}
+
+/// Picture `n`: a moving texture, so every packet has some size and predicted pictures need
+/// the ones before.
+fn picture(video: &VideoEncoding, pix: ffi::AVPixelFormat, n: i64) -> OwnedFrame {
+    let frame = OwnedFrame::alloc();
+    // SAFETY: a fresh frame, described, given buffers and filled inside them.
+    unsafe {
+        let f = &mut *frame.0;
+        f.width = video.width as i32;
+        f.height = video.height as i32;
+        f.format = pix as i32;
+        f.pts = n;
+        f.duration = 1;
+        assert!(ffi::av_frame_get_buffer(frame.0, 0) >= 0);
+        let wide = video.bit_depth > 8;
+        for plane in 0..3 {
+            if f.data[plane].is_null() {
+                continue;
+            }
+            // Interleaved chroma (NV12) is as wide as luma; planar 4:2:0 and 4:2:2 half.
+            let two = f.data[2].is_null();
+            let w = if plane == 0 || two {
+                f.width
+            } else {
+                f.width / 2
+            };
+            let half = plane > 0 && video.chroma == ChromaSubsampling::Cs420;
+            let h = if half { f.height / 2 } else { f.height };
+            for y in 0..h as i64 {
+                let row = f.data[plane].offset(y as isize * f.linesize[plane] as isize);
+                for x in 0..w as i64 {
+                    let v = (((x + 3 * n) * 7) ^ ((y + n) * 13)) & 0x7f;
+                    let v = v + 64 + (n % 16);
+                    if wide {
+                        (row as *mut u16).add(x as usize).write((v * 4) as u16);
+                    } else {
+                        row.add(x as usize).write(v as u8);
+                    }
+                }
+            }
+        }
+    }
+    frame
+}
+
+/// A packet as the demuxer returns it.
+#[derive(Debug, Clone)]
+pub struct Pkt {
+    pub pts: i64,
+    pub pos: usize,
+    pub size: usize,
+}
+
+pub fn packets(path: &Path, stream: usize) -> Vec<Pkt> {
+    crate::init();
+    let mut input = crate::open_container(path).unwrap();
+    let mut packet = ffmpeg_next::Packet::empty();
+    let mut out = Vec::new();
+    while crate::read_packet(&mut packet, &mut input).is_ok() {
+        // SAFETY: the packet just read.
+        let p = unsafe { &*packet.as_ptr() };
+        if p.stream_index as usize == stream {
+            out.push(Pkt {
+                pts: p.pts,
+                pos: p.pos as usize,
+                size: p.size as usize,
+            });
+        }
+    }
+    out
+}
+
+/// Changes a file's bytes.
+pub fn edit(path: &Path, f: impl FnOnce(&mut Vec<u8>)) {
+    let mut bytes = std::fs::read(path).unwrap();
+    f(&mut bytes);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Software decoding with `threads` threads.
+pub fn software(threads: u16) -> DecodePreferences {
+    DecodePreferences {
+        hardware: HardwarePreference::Avoid,
+        keep_on_gpu: false,
+        max_threads: threads,
+        ..Default::default()
+    }
+}
+
+/// The time of picture `n` in clips without hidden frames.
+pub fn at(n: i64) -> Time {
+    FrameRate::FPS_24.time_of_frame(n)
+}

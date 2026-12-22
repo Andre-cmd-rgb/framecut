@@ -930,6 +930,7 @@ fn decode_prefs(shared: &Shared, profile: &PowerProfile) -> DecodePreferences {
         keep_on_gpu: true,
         device: shared.sink.device(),
         frames_held: (shared.lock().frames_ahead + 4) as u16,
+        ..Default::default()
     }
 }
 
