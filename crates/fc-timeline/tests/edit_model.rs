@@ -1415,9 +1415,36 @@ fn check_frames(seq: &Sequence, m: &Model, a: Time, b: Time) {
     assert!(empty.is_empty() || a == b, "{empty:?}");
 }
 
+/// What `reference` works out, or `None` if it meets times too fine to add up in 64 bits, which
+/// repeated speed changes off the frame grid lead to: its plain arithmetic panics on those.
+/// Whatever is tested must answer without panicking, so call it outside.
+fn if_it_fits<R>(reference: impl FnOnce() -> R) -> Option<R> {
+    match catch_unwind(AssertUnwindSafe(reference)) {
+        Ok(result) => Some(result),
+        Err(panic) => match panic.downcast_ref::<String>() {
+            Some(text) if text.ends_with("does not fit in 64 bits") => None,
+            _ => resume_unwind(panic),
+        },
+    }
+}
+
 fn check_queries(rng: &mut Rng, seq: &Sequence, m: &Model) {
-    let times = moments(rng, m, 6);
+    let Some(times) = if_it_fits(|| moments(rng, m, 6)) else {
+        return;
+    };
+    let (a, b) = (times[0].min(times[1]), times[0].max(times[1]));
     for &time in &times {
+        seq.composite_at(time);
+        seq.at(time);
+    }
+    seq.audio_parts(a..b);
+    seq.audible(a..b);
+    seq.frame_range(a..b);
+    if_it_fits(|| compare_queries(seq, m, &times));
+}
+
+fn compare_queries(seq: &Sequence, m: &Model, times: &[Time]) {
+    for &time in times {
         check_picture(seq, m, time);
         let moment = seq.at(time);
         for (kind, layers) in [
@@ -1438,8 +1465,8 @@ fn check_queries(rng: &mut Rng, seq: &Sequence, m: &Model) {
         }
     }
     let (a, b) = (times[0].min(times[1]), times[0].max(times[1]));
-    check_sound(seq, m, a..b, &times);
-    check_sound(seq, m, a..a + t(1024, 48000), &times);
+    check_sound(seq, m, a..b, times);
+    check_sound(seq, m, a..a + t(1024, 48000), times);
     check_frames(seq, m, times[2], times[3]);
 }
 
@@ -1453,6 +1480,7 @@ enum Expected {
     Model(Checked<Model>),
     /// Of a batch: exactly what its edits do in turn.
     InTurn(Result<(Sequence, Created), EditError>),
+    /// The model can't say; the edit may well be refused with [`EditError::Overflow`].
     Unknown,
 }
 
@@ -1486,14 +1514,9 @@ fn check_edit(p: &mut Project, index: usize, edit: &Edit) -> Result<Created, Edi
                 None => Ok((one_by_one.sequences()[index].clone(), all)),
             })
         }
-        // The model's plain arithmetic panics on times too fine to add up, which repeated speed
-        // changes off the frame grid lead to; an edit refuses those.
-        _ => match catch_unwind(AssertUnwindSafe(|| old.after(edit, p.media()))) {
-            Ok(expected) => Expected::Model(expected),
-            Err(panic) => match panic.downcast_ref::<String>() {
-                Some(text) if text.ends_with("does not fit in 64 bits") => Expected::Unknown,
-                _ => resume_unwind(panic),
-            },
+        _ => match if_it_fits(|| old.after(edit, p.media())) {
+            Some(expected) => Expected::Model(expected),
+            None => Expected::Unknown,
         },
     };
 
