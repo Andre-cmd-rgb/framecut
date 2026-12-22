@@ -290,16 +290,16 @@ impl Workspace {
         }
     }
 
-    /// Adds `generator` at the playhead (see [`placement`]), selects it and shows it on the
+    /// Adds `generator` at `at` (see [`placement`]), selects it and shows it on the
     /// Edit page.
     fn add_generator(
         &mut self,
+        at: Time,
         generator: Generator,
         seconds: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ClipId> {
-        let at = self.live_time(ViewerMode::Timeline);
         let duration = whole_frames(self.sequence(), seconds);
         let edit = placement(self.sequence(), at, generator, duration);
         let clip = *self.apply_edit(edit, cx)?.clips.first()?;
@@ -319,7 +319,7 @@ impl Workspace {
         let seq = self.sequence();
         let track = free_track(seq, at, whole_frames(seq, TITLE_SECONDS));
         let spec = new_title(template, &self.title_fill(None, track, at));
-        let added = self.add_generator(title_generator(&spec), TITLE_SECONDS, window, cx);
+        let added = self.add_generator(at, title_generator(&spec), TITLE_SECONDS, window, cx);
         if added.is_some() {
             self.inspector_tab = InspectorTab::Title;
             self.title.focus_text();
@@ -339,7 +339,8 @@ impl Workspace {
     }
 
     pub fn add_solid_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let added = self.add_generator(solid_generator(NEW_COLOR), COLOR_SECONDS, window, cx);
+        let at = self.live_time(ViewerMode::Timeline);
+        let added = self.add_generator(at, solid_generator(NEW_COLOR), COLOR_SECONDS, window, cx);
         if added.is_some() {
             self.inspector_tab = InspectorTab::Cut;
         }
