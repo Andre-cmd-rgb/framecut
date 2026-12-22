@@ -15,6 +15,7 @@ use crate::commands::GoToTimecode;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{nominal_fps, picture_timecode, timecode};
 use crate::ui::action_tooltip;
+use crate::ui::focus::Control;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::workspace::{ViewerMode, Workspace};
 
@@ -221,8 +222,11 @@ impl Workspace {
                 TimecodeBox::Ruler => "timecode-ruler",
                 TimecodeBox::Viewer => "timecode-viewer",
             })
-            .role(Role::Button)
-            .aria_label(format!("{what} {text}. Type a timecode to go to"))
+            .control(
+                Role::Button,
+                format!("{what} {text}. Type a timecode to go to"),
+                theme.accent_text,
+            )
             .flex_none()
             // The text stays where it was; only the hover box reaches past it.
             .px(px(4.))

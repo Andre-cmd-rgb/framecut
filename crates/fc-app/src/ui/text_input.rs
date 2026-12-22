@@ -495,7 +495,7 @@ impl Focusable for TextInput {
 
 impl TextInput {
     pub fn new(model: TextModel, window: &mut Window, cx: &mut Context<Self>) -> TextInput {
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         let blur = cx.on_blur(&focus, window, |this, _, cx| {
             if !this.finished {
                 this.finished = true;

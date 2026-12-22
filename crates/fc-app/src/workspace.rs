@@ -309,6 +309,7 @@ pub struct Workspace {
     _appearance: Subscription,
     _visibility: Subscription,
     _value_blur: Subscription,
+    _focus_lost: Subscription,
     _keys: [Subscription; 2],
     _quit: Subscription,
     /// This session's diagnostics: logs, crash markers and reports (`None` without a log
@@ -462,6 +463,7 @@ impl Workspace {
                 cx.notify();
             }
         });
+        let focus_lost = cx.on_focus_lost(window, Self::focus_lost);
         let panels = Panels::new(cx);
 
         // Quitting without the user having decided about unsaved changes (the operating
@@ -588,6 +590,7 @@ impl Workspace {
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
+            _focus_lost: focus_lost,
             _keys: [keys, activation],
             _quit: quit,
             diag: init.diag,

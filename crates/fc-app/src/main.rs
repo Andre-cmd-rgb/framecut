@@ -157,6 +157,7 @@ fn main() {
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::value_field::key_bindings());
+            cx.bind_keys(ui::focus::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -166,7 +167,8 @@ fn main() {
                     title: Some("Framecut".into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(960.), px(600.))),
+                // Fits a 1920x1080 screen at 200 % scaling, with the taskbar and title bar.
+                window_min_size: Some(size(px(960.), px(440.))),
                 app_id: Some("framecut".into()),
                 ..Default::default()
             };
