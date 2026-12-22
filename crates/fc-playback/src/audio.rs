@@ -19,6 +19,7 @@
 //! clock: the thread starts the device with silence, waits until its clock moves, sets that
 //! clock to the time video shows, and only then hands it over ([`AudioCmd::Join`]).
 
+use std::mem::discriminant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -743,13 +744,15 @@ impl Drop for Gone {
     }
 }
 
-/// The next command, skipping timelines that are already out of date: while a clip is
-/// dragged or a gain slider moves, edits can arrive faster than they are worth compiling.
+/// The next command, skipping timelines and jumps that are already out of date: while a clip
+/// is dragged or a gain slider moves, edits can arrive faster than they are worth compiling,
+/// and while a key repeats, jumps faster than every file is found again. The clock holds at
+/// the latest jump until that one is answered.
 fn latest(first: AudioCmd, rx: &Receiver<AudioCmd>, held: &mut Option<AudioCmd>) -> AudioCmd {
     let mut cmd = first;
-    while matches!(cmd, AudioCmd::Timeline(..)) {
+    while matches!(cmd, AudioCmd::Timeline(..) | AudioCmd::Seek(..)) {
         match rx.try_recv() {
-            Ok(newer @ AudioCmd::Timeline(..)) => cmd = newer,
+            Ok(newer) if discriminant(&newer) == discriminant(&cmd) => cmd = newer,
             Ok(other) => {
                 *held = Some(other);
                 break;
@@ -1586,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_of_several_waiting_edits_is_compiled() {
+    fn only_the_last_of_several_waiting_edits_or_jumps_counts() {
         let (tx, rx) = std::sync::mpsc::channel();
         let seqs: Vec<_> = (0..4).map(|i| timeline_from(ms(i * 100))).collect();
         for seq in &seqs[1..] {
@@ -1604,6 +1607,18 @@ mod tests {
         // Commands never change places.
         assert!(matches!(held, Some(AudioCmd::Pause)));
         assert!(matches!(rx.try_recv(), Ok(AudioCmd::Timeline(..))));
+
+        for n in 2..=4 {
+            tx.send(AudioCmd::Seek(ms(n * 100), n as u64)).unwrap();
+        }
+        tx.send(AudioCmd::Timeline(seqs[0].clone(), sources()))
+            .unwrap();
+        tx.send(AudioCmd::Seek(ms(900), 5)).unwrap();
+        let mut held = None;
+        let last = latest(AudioCmd::Seek(ms(100), 1), &rx, &mut held);
+        assert!(matches!(last, AudioCmd::Seek(at, 4) if at == ms(400)));
+        assert!(matches!(held, Some(AudioCmd::Timeline(..))));
+        assert!(matches!(rx.try_recv(), Ok(AudioCmd::Seek(_, 5))));
     }
 
     /// A device that runs by itself: its clock follows real time while it has sound.
