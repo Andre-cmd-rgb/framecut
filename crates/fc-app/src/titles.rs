@@ -1,0 +1,645 @@
+//! Generator clips: what titles and solid colors are called, where a new one goes, and the
+//! rules for filling a place-and-date title from the clip underneath. The inspector's Title
+//! tab is in `ui/title_tab.rs`.
+
+use fc_catalog::CalendarDate;
+use fc_core::{ClipId, Rounding, Time, TrackId};
+use fc_timeline::{Clip, Edit, Generator, Placement, Sequence, TrackKind};
+use fc_titles::{FORMAT_VERSION, Template, TitleLine, TitleSpec};
+use gpui::{Context, Window};
+
+use crate::selection::TimelineSelection;
+use crate::workspace::{InspectorTab, Page, ViewerMode, Workspace};
+
+/// How long a new title and a new solid color last, in seconds.
+const TITLE_SECONDS: i64 = 4;
+const COLOR_SECONDS: i64 = 5;
+
+/// A new solid color: a dark neutral, as a background for titles.
+const NEW_COLOR: fc_titles::Color = fc_titles::Color::rgb(0x1a, 0x1a, 0x1a);
+
+/// Characters of a clip's name on the timeline and in messages.
+const NAME_CHARS: usize = 120;
+
+/// The templates offered, in order.
+pub const TEMPLATES: [Template; 3] = [
+    Template::CenteredTitle,
+    Template::LowerThird,
+    Template::PlaceAndDate,
+];
+
+/// What the inspector can do with a title clip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Title {
+    Editable(Box<TitleSpec>),
+    /// Made by a newer Framecut: kept as it is, not edited here.
+    Newer,
+    /// Its description is damaged; kept as it is.
+    Unreadable,
+}
+
+/// The title a generator describes, or `None` for other generators.
+pub fn read_title(generator: &Generator) -> Option<Title> {
+    if !generator.is_title() {
+        return None;
+    }
+    // The generator's version is the title format's; the description repeats it.
+    let described = generator.params.get("version").and_then(|v| v.as_u64());
+    if generator.version > FORMAT_VERSION || described.is_some_and(|v| v > FORMAT_VERSION.into()) {
+        return Some(Title::Newer);
+    }
+    Some(match TitleSpec::from_value(generator.params.clone()) {
+        Ok(spec) => Title::Editable(Box::new(spec)),
+        Err(_) => Title::Unreadable,
+    })
+}
+
+/// A clip's title, if it is one the inspector can edit.
+pub fn editable_title(clip: &Clip) -> Option<TitleSpec> {
+    match read_title(clip.generator.as_ref()?)? {
+        Title::Editable(spec) => Some(*spec),
+        Title::Newer | Title::Unreadable => None,
+    }
+}
+
+/// The generator that stores `spec`.
+pub fn title_generator(spec: &TitleSpec) -> Generator {
+    Generator::title(FORMAT_VERSION, spec.to_value())
+}
+
+/// `Title`, `Lower third`, `Place and date`. A template from a newer build is drawn as a
+/// centered title.
+pub fn template_label(template: &Template) -> &'static str {
+    match template {
+        Template::CenteredTitle | Template::Unknown(_) => "Title",
+        Template::LowerThird => "Lower third",
+        Template::PlaceAndDate => "Place and date",
+    }
+}
+
+/// What a generator clip is called: a title by its first line, a solid color by its value.
+pub fn generator_name(generator: &Generator) -> String {
+    if let Some(color) = solid_color(generator) {
+        return format!("Color {}", hex(color));
+    }
+    if !generator.is_title() {
+        return "Generator".into();
+    }
+    // Read without the format's checks: a title from a newer Framecut still has its name.
+    let text = generator
+        .params
+        .pointer("/lines/0/text")
+        .and_then(|t| t.as_str())
+        .unwrap_or_default();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        let template = generator.params.get("template").and_then(|t| t.as_str());
+        return template_label(&template.map(Template::from_name).unwrap_or_default()).into();
+    }
+    words.join(" ").chars().take(NAME_CHARS).collect()
+}
+
+/// A solid color generator's color in 8 bits a channel, as titles and color fields have it.
+pub fn solid_color(generator: &Generator) -> Option<fc_titles::Color> {
+    let [r, g, b] = generator
+        .solid_rgb()?
+        .map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8);
+    Some(fc_titles::Color::rgb(r, g, b))
+}
+
+/// The generator for a solid `color`.
+pub fn solid_generator(color: fc_titles::Color) -> Generator {
+    Generator::solid_color([color.r, color.g, color.b].map(|c| f64::from(c) / 255.0))
+}
+
+/// `#1A1A1A`: colors as the UI writes them.
+pub fn hex(color: fc_titles::Color) -> String {
+    color.to_hex().to_uppercase()
+}
+
+/// The lowest video track above V1 with room over `[at, at + duration)`. Locked and hidden
+/// tracks are passed over: a clip can't be put on the one and wouldn't be seen on the other.
+pub fn free_track(seq: &Sequence, at: Time, duration: Time) -> Option<TrackId> {
+    let end = at.checked_add(duration).ok()?;
+    seq.tracks_of(TrackKind::Video)
+        .skip(1)
+        .find(|t| {
+            let flags = t.flags();
+            let first_after = t.clips().partition_point(|c| c.timeline_end() <= at);
+            !flags.locked
+                && !flags.muted
+                && t.clips()
+                    .get(first_after)
+                    .is_none_or(|c| c.timeline_start >= end)
+        })
+        .map(|t| t.id())
+}
+
+/// `seconds` in whole frames of `seq`.
+fn whole_frames(seq: &Sequence, seconds: i64) -> Time {
+    let rate = seq.frame_rate();
+    let frames = rate.frame_at(Time::from_secs_int(seconds), Rounding::Nearest);
+    rate.time_of_frame(frames.max(1))
+}
+
+/// Places `generator` at `at` for `duration`, on a new top track when none has room. Either
+/// way it is one undo step.
+pub fn placement(seq: &Sequence, at: Time, generator: Generator, duration: Time) -> Edit {
+    let placement = Placement::Overwrite(at);
+    match free_track(seq, at, duration) {
+        Some(track) => Edit::PlaceGenerator {
+            tracks: vec![track],
+            placement,
+            generator,
+            duration,
+        },
+        None => Edit::PlaceGeneratorOnNewTrack {
+            index: None,
+            placement,
+            generator,
+            duration,
+        },
+    }
+}
+
+/// The clip a title at `at` sits over: the topmost one from a file, below the track `title`
+/// (all tracks for a title not placed yet), on a track that is shown.
+pub fn clip_under(seq: &Sequence, title: Option<TrackId>, at: Time) -> Option<&Clip> {
+    let below: Vec<_> = seq
+        .tracks_of(TrackKind::Video)
+        .take_while(|t| Some(t.id()) != title)
+        .collect();
+    below
+        .into_iter()
+        .rev()
+        .filter(|t| !t.flags().muted)
+        .filter_map(|t| t.clip_at(at))
+        .find(|c| !c.is_generator())
+}
+
+/// `10 June 2026`, as a place-and-date title shows a day.
+pub fn date_text(date: CalendarDate) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month = MONTHS[usize::from(date.month().clamp(1, 12)) - 1];
+    format!("{} {month} {}", date.day(), date.year())
+}
+
+/// The place written on another place-and-date title whose clip was recorded on `date`: the
+/// title added last, when several say something. `date_of` is a clip's recording day.
+pub fn place_on_day(
+    sequences: &[Sequence],
+    date: CalendarDate,
+    except: Option<ClipId>,
+    date_of: impl Fn(&Clip) -> Option<CalendarDate>,
+) -> Option<String> {
+    sequences
+        .iter()
+        .flat_map(|seq| seq.tracks_of(TrackKind::Video).map(move |t| (seq, t)))
+        .flat_map(|(seq, t)| t.clips().iter().map(move |c| (seq, t.id(), c)))
+        .filter(|(_, _, c)| Some(c.id) != except)
+        .filter_map(|(seq, track, c)| {
+            let spec = editable_title(c).filter(|s| s.template == Template::PlaceAndDate)?;
+            let place = spec.lines.first()?.text.trim().to_string();
+            let under = clip_under(seq, Some(track), c.timeline_start)?;
+            (!place.is_empty() && date_of(under) == Some(date)).then_some((c.id, place))
+        })
+        .max_by_key(|(id, _)| *id)
+        .map(|(_, place)| place)
+}
+
+/// What a place-and-date title takes from the clip underneath.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Fill {
+    pub place: Option<String>,
+    pub date: Option<String>,
+}
+
+/// Fills the place and the date of `spec`, replacing a line only while it is empty or still
+/// says what the last fill wrote. The date follows the clip underneath, also when that has
+/// none; a place stays until there is another to suggest. Returns whether anything changed.
+pub fn refill(spec: &mut TitleSpec, fill: &Fill) -> bool {
+    let before = spec.clone();
+    if spec.lines.len() < 2 {
+        spec.lines.resize_with(2, TitleLine::default);
+    }
+    let ours =
+        |line: &TitleLine| line.text.trim().is_empty() || line.filled.as_ref() == Some(&line.text);
+    let write = |line: &mut TitleLine, text: Option<&String>| {
+        line.text = text.cloned().unwrap_or_default();
+        line.filled = text.cloned();
+    };
+    if fill.place.is_some() && ours(&spec.lines[0]) {
+        write(&mut spec.lines[0], fill.place.as_ref());
+    }
+    if ours(&spec.lines[1]) {
+        write(&mut spec.lines[1], fill.date.as_ref());
+    }
+    // Lines added only to be filled go again when there was nothing to fill them with.
+    while spec.lines.len() > before.lines.len()
+        && spec.lines.last().is_some_and(|l| l.text.is_empty())
+    {
+        spec.lines.pop();
+    }
+    *spec != before
+}
+
+/// A new title of `template` with its starting text.
+pub fn new_title(template: Template, fill: &Fill) -> TitleSpec {
+    match template {
+        Template::LowerThird => TitleSpec::new(template, ["Name", "Role"]),
+        Template::PlaceAndDate => {
+            let mut spec = TitleSpec::new(template, ["", ""]);
+            refill(&mut spec, fill);
+            spec
+        }
+        Template::CenteredTitle | Template::Unknown(_) => TitleSpec::new(template, ["Title"]),
+    }
+}
+
+impl Workspace {
+    /// The day the clip's media was recorded, when the catalog knows it.
+    fn recording_date(&self, clip: &Clip) -> Option<CalendarDate> {
+        self.library.catalog.get(clip.media)?.recording_date()
+    }
+
+    /// What the clip under a title at `at` on `track` (`None`: a new top track) fills into
+    /// it. `title` is the title's own clip, once it is placed.
+    pub fn title_fill(&self, title: Option<ClipId>, track: Option<TrackId>, at: Time) -> Fill {
+        let under = clip_under(self.sequence(), track, at);
+        let Some(date) = under.and_then(|c| self.recording_date(c)) else {
+            return Fill::default();
+        };
+        Fill {
+            place: place_on_day(self.project.sequences(), date, title, |c| {
+                self.recording_date(c)
+            }),
+            date: Some(date_text(date)),
+        }
+    }
+
+    /// Adds `generator` at `at` (see [`placement`]), selects it and shows it on the
+    /// Edit page.
+    fn add_generator(
+        &mut self,
+        at: Time,
+        generator: Generator,
+        seconds: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ClipId> {
+        let duration = whole_frames(self.sequence(), seconds);
+        let edit = placement(self.sequence(), at, generator, duration);
+        let clip = *self.apply_edit(edit, cx)?.clips.first()?;
+        self.set_page(Page::Edit, window, cx);
+        self.set_viewer_mode(ViewerMode::Timeline, cx);
+        self.selection = TimelineSelection::clips_from(vec![clip]);
+        if !self.layout.inspector_open {
+            self.layout.inspector_open = true;
+            self.save_settings();
+        }
+        cx.notify();
+        Some(clip)
+    }
+
+    fn add_title_of(&mut self, template: Template, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.live_time(ViewerMode::Timeline);
+        let seq = self.sequence();
+        let track = free_track(seq, at, whole_frames(seq, TITLE_SECONDS));
+        let spec = new_title(template, &self.title_fill(None, track, at));
+        let added = self.add_generator(at, title_generator(&spec), TITLE_SECONDS, window, cx);
+        if added.is_some() {
+            self.inspector_tab = InspectorTab::Title;
+            self.title.focus_text();
+        }
+    }
+
+    pub fn add_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_title_of(Template::CenteredTitle, window, cx);
+    }
+
+    pub fn add_lower_third(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_title_of(Template::LowerThird, window, cx);
+    }
+
+    pub fn add_place_and_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_title_of(Template::PlaceAndDate, window, cx);
+    }
+
+    pub fn add_solid_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.live_time(ViewerMode::Timeline);
+        let added = self.add_generator(at, solid_generator(NEW_COLOR), COLOR_SECONDS, window, cx);
+        if added.is_some() {
+            self.inspector_tab = InspectorTab::Cut;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fc_core::{FrameRate, MediaId, Rational};
+    use fc_timeline::{NO_MEDIA, NewClip, Project, TrackFlags};
+    use serde_json::json;
+
+    fn secs(s: i64) -> Time {
+        Time::from_secs_int(s)
+    }
+
+    /// One 10 s shot on V1 at the start of an empty timeline.
+    fn project() -> (Project, TrackId, MediaId) {
+        let mut project = Project::new();
+        let media = project.add_media("a/A001.mov");
+        project.add_sequence("Main", FrameRate::FPS_24);
+        let v1 = project
+            .apply(
+                0,
+                Edit::AddTrack {
+                    kind: TrackKind::Video,
+                    index: None,
+                },
+            )
+            .unwrap()
+            .track
+            .unwrap();
+        append(&mut project, v1, media, 10);
+        (project, v1, media)
+    }
+
+    fn append(project: &mut Project, track: TrackId, media: MediaId, seconds: i64) -> ClipId {
+        project
+            .apply(
+                0,
+                Edit::Append {
+                    tracks: vec![track],
+                    clip: NewClip::new(media, Time::ZERO, secs(seconds)),
+                },
+            )
+            .unwrap()
+            .clips[0]
+    }
+
+    fn add(project: &mut Project, at: i64, spec: &TitleSpec) -> ClipId {
+        let edit = placement(
+            project.sequence(0).unwrap(),
+            secs(at),
+            title_generator(spec),
+            secs(4),
+        );
+        project.apply(0, edit).unwrap().clips[0]
+    }
+
+    fn title(text: &str) -> TitleSpec {
+        TitleSpec::new(Template::CenteredTitle, [text])
+    }
+
+    fn video_tracks(project: &Project) -> usize {
+        project
+            .sequence(0)
+            .unwrap()
+            .tracks_of(TrackKind::Video)
+            .count()
+    }
+
+    #[test]
+    fn names_say_what_a_generator_shows() {
+        let name = |g: &Generator| generator_name(g);
+        assert_eq!(name(&title_generator(&title("Morocco"))), "Morocco");
+        assert_eq!(
+            name(&title_generator(&title(" Two\nlines  of text\n"))),
+            "Two lines of text"
+        );
+        for (template, label) in TEMPLATES
+            .iter()
+            .zip(["Title", "Lower third", "Place and date"])
+        {
+            let empty = TitleSpec::new(template.clone(), [" \n"]);
+            assert_eq!(name(&title_generator(&empty)), label);
+            let none = TitleSpec::new(template.clone(), Vec::<String>::new());
+            assert_eq!(name(&title_generator(&none)), label);
+        }
+        assert_eq!(
+            name(&Generator::solid_color([0.1, 0.5, 1.0])),
+            "Color #1A80FF"
+        );
+        // A title from a newer build keeps its name; a long text stays a name.
+        let newer = Generator::title(
+            FORMAT_VERSION + 1,
+            json!({"version": FORMAT_VERSION + 1, "lines": [{"text": "Fin"}]}),
+        );
+        assert_eq!(name(&newer), "Fin");
+        assert_eq!(
+            name(&title_generator(&title(&"é".repeat(5000))))
+                .chars()
+                .count(),
+            NAME_CHARS
+        );
+        assert_eq!(name(&Generator::new("sparkles", 1, json!({}))), "Generator");
+        assert_eq!(name(&Generator::title(1, json!(null))), "Title");
+    }
+
+    #[test]
+    fn titles_from_a_newer_build_are_not_read_as_ours() {
+        let ours = title("Morocco");
+        assert_eq!(
+            read_title(&title_generator(&ours)),
+            Some(Title::Editable(Box::new(ours.clone())))
+        );
+        let mut newer = title_generator(&ours);
+        newer.version = FORMAT_VERSION + 1;
+        assert_eq!(read_title(&newer), Some(Title::Newer));
+        let mut params = ours.to_value();
+        params["version"] = json!(FORMAT_VERSION + 1);
+        assert_eq!(
+            read_title(&Generator::title(FORMAT_VERSION, params)),
+            Some(Title::Newer)
+        );
+        assert_eq!(
+            read_title(&Generator::title(1, json!({"lines": 5}))),
+            Some(Title::Unreadable)
+        );
+        assert_eq!(read_title(&Generator::solid_color([0.0; 3])), None);
+    }
+
+    /// A title goes on the lowest track above V1 with room, else on a new top track, and
+    /// either way undoing once takes it away again.
+    #[test]
+    fn a_new_title_takes_the_lowest_free_track_above_v1() {
+        let (mut project, v1, _) = project();
+        let track_of = |p: &Project, id| p.sequence(0).unwrap().track_of(id).unwrap().id();
+
+        let first = add(&mut project, 2, &title("One"));
+        assert_eq!(video_tracks(&project), 2, "V1 is taken: a new track");
+        let v2 = track_of(&project, first);
+        assert_ne!(v2, v1);
+        project.undo();
+        assert_eq!(video_tracks(&project), 1, "undone in one step");
+        project.redo();
+
+        // Right after the first one ends there is room on V2 again; half over it there isn't.
+        let after = add(&mut project, 6, &title("Two"));
+        assert_eq!(track_of(&project, after), v2);
+        let over = add(&mut project, 4, &title("Three"));
+        assert_eq!(video_tracks(&project), 3);
+        let v3 = track_of(&project, over);
+        assert_ne!(v3, v2);
+
+        // Locked and hidden tracks are passed over.
+        let seq = project.sequence(0).unwrap();
+        assert_eq!(free_track(seq, secs(20), secs(4)), Some(v2));
+        for flags in [
+            TrackFlags {
+                locked: true,
+                ..TrackFlags::default()
+            },
+            TrackFlags {
+                muted: true,
+                ..TrackFlags::default()
+            },
+        ] {
+            project
+                .apply(0, Edit::SetTrackFlags { track: v2, flags })
+                .unwrap();
+            let seq = project.sequence(0).unwrap();
+            assert_eq!(free_track(seq, secs(20), secs(4)), Some(v3));
+        }
+    }
+
+    #[test]
+    fn new_clips_last_whole_frames() {
+        let mut project = Project::new();
+        project.add_sequence("Main", FrameRate::new(30000, 1001));
+        let seq = project.sequence(0).unwrap();
+        // 4 s is 119.88 frames.
+        assert_eq!(
+            whole_frames(seq, 4),
+            Time::from_seconds(Rational::new(120 * 1001, 30000))
+        );
+    }
+
+    #[test]
+    fn the_clip_under_a_title_is_the_top_file_below_it() {
+        let (mut project, v1, media) = project();
+        let id = add(&mut project, 2, &title("One"));
+        let seq = project.sequence(0).unwrap();
+        let shot = seq.track(v1).unwrap().clips()[0].id;
+        let v2 = seq.track_of(id).unwrap().id();
+        assert_eq!(clip_under(seq, Some(v2), secs(2)).unwrap().id, shot);
+        // A title not placed yet: the title in the way is not a source.
+        assert_eq!(clip_under(seq, None, secs(2)).unwrap().id, shot);
+        assert_eq!(clip_under(seq, Some(v2), secs(12)), None);
+        // A shot above the title is not under it.
+        let v3 = project
+            .apply(
+                0,
+                Edit::AddTrack {
+                    kind: TrackKind::Video,
+                    index: None,
+                },
+            )
+            .unwrap()
+            .track
+            .unwrap();
+        let top = append(&mut project, v3, media, 10);
+        let seq = project.sequence(0).unwrap();
+        assert_eq!(clip_under(seq, Some(v2), secs(2)).unwrap().id, shot);
+        assert_eq!(clip_under(seq, None, secs(2)).unwrap().id, top);
+    }
+
+    #[test]
+    fn dates_are_written_out() {
+        let d = |y, m, d| date_text(CalendarDate::new(y, m, d).unwrap());
+        assert_eq!(d(2026, 6, 10), "10 June 2026");
+        assert_eq!(d(2024, 12, 1), "1 December 2024");
+        assert_eq!(d(2024, 1, 31), "31 January 2024");
+    }
+
+    #[test]
+    fn the_place_comes_from_a_title_on_the_same_day() {
+        let (mut project, v1, first) = project();
+        let second = project.add_media("a/A002.mov");
+        append(&mut project, v1, second, 10); // 10..20 s
+        let day = CalendarDate::new(2026, 6, 10).unwrap();
+        let next = CalendarDate::new(2026, 6, 11).unwrap();
+        let date_of = |c: &Clip| {
+            assert_ne!(c.media, NO_MEDIA);
+            Some(if c.media == first { day } else { next })
+        };
+        let place = |text: &str| TitleSpec::new(Template::PlaceAndDate, [text, ""]);
+        add(&mut project, 0, &place("Essaouira"));
+        let other_day = add(&mut project, 12, &place("Marrakech"));
+        // Neither a centered title nor an empty place says where a day was.
+        add(&mut project, 5, &title("Chapter one"));
+        let find = |p: &Project, date, except| place_on_day(p.sequences(), date, except, date_of);
+        assert_eq!(find(&project, day, None).as_deref(), Some("Essaouira"));
+        assert_eq!(find(&project, next, None).as_deref(), Some("Marrakech"));
+        assert_eq!(find(&project, next, Some(other_day)), None);
+        // The title added last wins.
+        add(&mut project, 5, &place("  Agadir "));
+        assert_eq!(find(&project, day, None).as_deref(), Some("Agadir"));
+    }
+
+    /// Filling again follows the clip underneath but never touches what the user wrote.
+    #[test]
+    fn filling_again_keeps_what_the_user_wrote() {
+        let fill = |place: Option<&str>, date: Option<&str>| Fill {
+            place: place.map(Into::into),
+            date: date.map(Into::into),
+        };
+        let text =
+            |s: &TitleSpec| -> Vec<String> { s.lines.iter().map(|l| l.text.clone()).collect() };
+        let mut spec = new_title(Template::PlaceAndDate, &fill(None, Some("10 June 2026")));
+        assert_eq!(text(&spec), ["", "10 June 2026"]);
+        // Nothing new: nothing changes, so nothing goes into the history.
+        assert!(!refill(&mut spec, &fill(None, Some("10 June 2026"))));
+
+        // Moved over a clip from another day whose place is known.
+        assert!(refill(
+            &mut spec,
+            &fill(Some("Agadir"), Some("12 June 2026"))
+        ));
+        assert_eq!(text(&spec), ["Agadir", "12 June 2026"]);
+        // Over a clip without a date: the date of another day would be wrong, a place stays.
+        assert!(refill(&mut spec, &fill(None, None)));
+        assert_eq!(text(&spec), ["Agadir", ""]);
+
+        // What the user typed stays, also when it once was filled.
+        spec.lines[0].text = "Agadir beach".into();
+        spec.lines[1].text = "Summer".into();
+        assert!(!refill(
+            &mut spec,
+            &fill(Some("Taghazout"), Some("13 June 2026"))
+        ));
+        assert_eq!(text(&spec), ["Agadir beach", "Summer"]);
+        // An emptied line is filled again.
+        spec.lines[1].text.clear();
+        assert!(refill(&mut spec, &fill(None, Some("13 June 2026"))));
+        assert_eq!(text(&spec), ["Agadir beach", "13 June 2026"]);
+
+        // A title whose second line was removed gets it back only for a date.
+        let mut one = TitleSpec::new(Template::PlaceAndDate, ["Fes"]);
+        assert!(!refill(&mut one, &fill(None, None)));
+        assert_eq!(one.lines.len(), 1);
+        assert!(refill(&mut one, &fill(None, Some("14 June 2026"))));
+        assert_eq!(text(&one), ["Fes", "14 June 2026"]);
+    }
+
+    #[test]
+    fn solid_colors_round_trip() {
+        let c = fc_titles::Color::rgb(26, 128, 255);
+        assert_eq!(solid_color(&solid_generator(c)), Some(c));
+        assert_eq!(hex(c), "#1A80FF");
+    }
+}

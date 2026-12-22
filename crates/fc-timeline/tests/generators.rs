@@ -65,7 +65,7 @@ fn generator_clips_edit_like_any_clip() {
         clip: right,
         generator: new.clone(),
     });
-    assert_eq!(fx.p.undo_label(), Some("Change generator"));
+    assert_eq!(fx.p.undo_label(), Some("Change title"));
     assert_eq!(fx.clip(right).generator, Some(new));
     assert_eq!(fx.clip(clip).generator, Some(spec));
 
@@ -125,7 +125,7 @@ fn generators_go_on_video_tracks_only() {
     );
     // On two video tracks it is placed twice, linked.
     let created = fx.edit(black(vec![fx.v1, fx.v2], Placement::Append));
-    assert_eq!(fx.p.undo_label(), Some("Add generator"));
+    assert_eq!(fx.p.undo_label(), Some("Add solid color"));
     assert_eq!(created.clips.len(), 2);
     assert!(fx.clip(created.clips[0]).link.is_some());
     // Inserting pushes later material right, as for a file clip.

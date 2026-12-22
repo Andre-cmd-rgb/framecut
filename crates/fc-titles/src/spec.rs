@@ -173,9 +173,12 @@ impl TitleSpec {
     }
 
     /// A string that identifies how the title looks, for caching rendered images: the
-    /// serialized title without its fades, which don't change the image.
+    /// serialized title without its fades and fill marks, which don't change the image.
     pub fn appearance_key(&self) -> String {
         let mut still = self.clone();
+        for line in &mut still.lines {
+            line.filled = None;
+        }
         still.fade_in = Time::ZERO;
         still.fade_out = Time::ZERO;
         still.fade_curve = FadeCurve::Linear;
@@ -319,6 +322,11 @@ pub struct TitleLine {
     /// Show the text in capitals (the stored text is unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
+    /// What an automatic fill wrote here last (the recording date of the clip underneath).
+    /// While the text still says it, filling again may replace it; text the user wrote is
+    /// never replaced. Has no effect on how the line looks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -549,6 +557,7 @@ mod tests {
         let mut spec = TitleSpec::new(Template::LowerThird, ["Amina Haddad", "Guide"]);
         spec.lines[1].weight = Some(300);
         spec.lines[1].color = Some(Color::rgb(230, 200, 120));
+        spec.lines[1].filled = Some("Guide".into());
         spec.align = Some(Align::Right);
         spec.shadow = Some(Shadow::default());
         spec.fade_curve = FadeCurve::Smooth;
@@ -683,6 +692,7 @@ mod tests {
         let mut b = a.clone();
         b.fade_in = secs(2, 1);
         b.fade_curve = FadeCurve::Smooth;
+        b.lines[0].filled = Some("Morocco".into());
         assert_eq!(a.appearance_key(), b.appearance_key());
         b.lines[0].text.push('!');
         assert_ne!(a.appearance_key(), b.appearance_key());

@@ -1,8 +1,11 @@
 //! Drawing the workspace: top bar, pages, dividers and status bar. Panels live in submodules.
 
 pub mod alert_bar;
+pub(crate) mod clip_decor;
 pub mod deliver;
+pub(crate) mod fades;
 pub mod inspector;
+mod level_rows;
 pub mod media_browser;
 pub mod menu;
 pub mod palette;
@@ -10,10 +13,14 @@ pub mod panel;
 pub mod recovery_bar;
 pub mod report_dialog;
 pub mod shots;
+mod text_geometry;
 pub mod text_input;
 pub mod timeline;
+mod title_tab;
+pub(crate) mod title_tile;
 pub mod value_field;
 pub mod viewer_panel;
+pub(crate) mod wave_tiles;
 
 use gpui::{
     Action, AnyElement, AnyView, App, Context, CursorStyle, Div, ElementId, ExternalPaths,
@@ -290,6 +297,38 @@ pub fn toggle(
     }
 }
 
+/// A box to tick, with its label.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(TEXT_SMALL))
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(14.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if on { theme.accent } else { theme.text_dim })
+                .when(on, |d| {
+                    d.bg(theme.accent)
+                        .child(icon(Icon::Check, 11., theme.on_accent))
+                }),
+        )
+        .child(label.into())
+}
+
 /// Mutually exclusive choices drawn as one control: `[ Source | Timeline ]`.
 pub fn segmented(theme: &Theme) -> Div {
     div()
@@ -459,6 +498,8 @@ impl Workspace {
             || self.tl.drag.is_some()
             || self.scrubbing_source
             || self.grade.drag.is_some()
+            || self.levels.drag.is_some()
+            || self.levels.handles.drag.is_some()
             || self.values.scrub.is_some();
         if !dragging {
             return;
@@ -495,6 +536,10 @@ impl Workspace {
             self.source_scrub_to(e.position.x, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_move(e.position.x, cx);
+        } else if self.levels.drag.is_some() {
+            self.level_slider_move(e.position.x, cx);
+        } else {
+            self.drag_fade(e.position.x, e.modifiers.alt, cx);
         }
     }
 
@@ -510,6 +555,7 @@ impl Workspace {
         if self.tl.drag.is_some() {
             self.timeline_drag_end(cx);
         }
+        self.end_fade(true, cx);
         if std::mem::take(&mut self.scrubbing_source) {
             // The exact final frame, at once.
             self.flush_seek();
@@ -519,6 +565,8 @@ impl Workspace {
             self.value_scrub_end(window, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_end(cx);
+        } else {
+            self.end_level(true, cx);
         }
     }
 
@@ -798,7 +846,12 @@ impl Workspace {
                     .add(self.grade.bypass)
                     .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
-                    .add(self.values.scrub.as_ref().map(|s| s.0));
+                    .add(self.values.scrub.as_ref().map(|s| s.0))
+                    .add(self.live.key())
+                    .add(self.title.key());
+                if let Some(d) = &self.levels.drag {
+                    h.add(d.field).add_f64(d.value);
+                }
                 if let Some(d) = &self.grade.drag {
                     h.add(d.clip).add(d.field).add_f64(d.field.get(&d.live));
                 }
@@ -995,6 +1048,7 @@ impl Render for Workspace {
         crate::stats::begin_frame();
         // A scrub or a held step key asked for a frame since the last one: one seek, the latest.
         self.flush_seek();
+        self.flush_live();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
         self.scale_factor = window.scale_factor();
@@ -1004,6 +1058,7 @@ impl Render for Workspace {
             f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
         );
         self.frame_layout = layout;
+        self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
         let viewer = self.viewer_bounds.get();
@@ -1040,7 +1095,9 @@ impl Render for Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+            .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                this.end_typing_unless_at(e.position, cx);
+                this.end_value_typing_unless_at(e.position, window, cx);
                 if this.palette.is_none() && this.menu.is_none() {
                     window.focus(&this.editor_focus, cx);
                 }

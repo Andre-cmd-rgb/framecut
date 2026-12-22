@@ -48,6 +48,8 @@ impl Workspace {
             .flat_map(|(level, t)| {
                 t.clips()
                     .iter()
+                    // Titles and colors are drawn over the graded picture, never graded.
+                    .filter(|c| !c.is_generator())
                     .map(move |c| (c.timeline_start, level, c.id))
             })
             .collect();
