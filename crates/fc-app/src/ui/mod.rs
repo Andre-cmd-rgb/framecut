@@ -180,8 +180,10 @@ pub fn command_tooltip(
     )
 }
 
-fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+/// `text` colors the label, `bright` under the pointer. An element takes one hover style only
+/// (a second one panics in debug builds), so buttons that keep their color come from here.
+fn button_base(id: impl Into<ElementId>, text: Hsla, bright: Hsla, theme: &Theme) -> Stateful<Div> {
+    let hover = theme.hover;
     div()
         .id(id)
         .flex()
@@ -194,7 +196,7 @@ fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .px_2()
         .rounded(px(4.))
         .text_size(px(TEXT_SMALL))
-        .text_color(theme.text_muted)
+        .text_color(text)
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(bright))
@@ -206,7 +208,17 @@ pub fn button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    button_base(id, theme).child(label.into())
+    button_base(id, theme.text_muted, theme.text, theme).child(label.into())
+}
+
+/// A text button in a color of its own, such as the accent.
+pub fn colored_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
+    button_base(id, color, color, theme).child(label.into())
 }
 
 /// A text button with a leading icon.
@@ -217,7 +229,7 @@ pub fn labeled_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let bright = theme.text;
-    button_base(id, theme)
+    button_base(id, theme.text_muted, bright, theme)
         .group("labeled-button")
         .pl(px(6.))
         .child(
@@ -236,10 +248,8 @@ pub fn accent_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let accent = theme.accent_text;
-    button_base(id, theme)
+    button_base(id, accent, accent, theme)
         .pl(px(6.))
-        .text_color(accent)
-        .hover(move |s| s.text_color(accent))
         .when(lit, |d| d.bg(theme.accent_soft))
         .child(icon(glyph, 14., accent))
         .child(label.into())
@@ -281,14 +291,10 @@ pub fn toggle(
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let b = button(id, label, theme);
     if on {
-        let accent = theme.accent_text;
-        b.text_color(accent)
-            .bg(theme.accent_soft)
-            .hover(move |s| s.text_color(accent))
+        colored_button(id, label, theme.accent_text, theme).bg(theme.accent_soft)
     } else {
-        b
+        button(id, label, theme)
     }
 }
 
@@ -770,10 +776,8 @@ impl Workspace {
                         )
                         .when_some(n.action, |d, action| {
                             d.child(
-                                button("notice-action", action.label, theme)
+                                colored_button("notice-action", action.label, accent, theme)
                                     .h(px(20.))
-                                    // Its hover style is the button's own: a second one panics.
-                                    .text_color(accent)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         (action.run)(this, window, cx)
                                     })),
@@ -1131,7 +1135,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_name;
+    use super::*;
 
     #[test]
     fn names_keep_what_tells_clips_apart() {
@@ -1150,5 +1154,21 @@ mod tests {
             fit_name("Long sunset", 20.0, w).as_deref(),
             Some("Long sunset")
         );
+    }
+
+    /// Making them is enough to panic when one sets two hover styles.
+    #[test]
+    fn every_kind_of_button_can_be_made() {
+        let theme = &Theme::dark();
+        let _ = icon_button("a", Icon::Export, theme);
+        let _ = button("b", "B", theme);
+        let _ = colored_button("c", "C", theme.accent, theme);
+        let _ = labeled_button("d", Icon::Export, "D", theme);
+        let _ = primary_button("e", Some(Icon::Export), "E", theme);
+        for on in [false, true] {
+            let _ = accent_button("f", Icon::Export, "F", on, theme);
+            let _ = toggle("g", "G", on, theme);
+            let _ = segment("h", "H", on, theme);
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::recovery::{RecoveryRow, original_label};
 use crate::theme::Theme;
-use crate::ui::{TEXT_SMALL, accent_button, button, icon, icon_button, tooltip};
+use crate::ui::{TEXT_SMALL, accent_button, button, colored_button, icon, icon_button, tooltip};
 use crate::workspace::Workspace;
 
 /// The bar's own line.
@@ -79,12 +79,9 @@ impl Workspace {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let accent = theme.accent_text;
-        button(("recovery-undo", i), "Undo", theme)
+        colored_button(("recovery-undo", i), "Undo", theme.accent_text, theme)
             .role(Role::Button)
             .aria_label(format!("Bring back the autosaved copy of {name}"))
-            .text_color(accent)
-            .hover(move |s| s.text_color(accent))
             .on_click(cx.listener(move |this, _, _, cx| this.undo_discard_at(i, cx)))
     }
 
