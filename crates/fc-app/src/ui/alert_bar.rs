@@ -12,7 +12,9 @@ use crate::alerts::{Alert, AlertKind};
 use crate::commands;
 use crate::icons::Icon;
 use crate::theme::Theme;
-use crate::ui::{TEXT_SMALL, accent_button, button, colored_button, icon, icon_button, tooltip};
+use crate::ui::{
+    TEXT_SMALL, accent_button, accent_text_button, button, icon, icon_button, tooltip,
+};
 use crate::workspace::Workspace;
 
 /// One alert's line.
@@ -41,17 +43,60 @@ impl Workspace {
                     .tooltip(crate::ui::action_tooltip::<commands::SaveProject>(mac))
                     .on_click(cx.listener(|this, _, window, cx| this.save_project(window, cx))),
             ),
+            AlertKind::MissingMedia => {
+                actions
+                    .child(
+                        button("alert-look-again", "Look again", theme)
+                            .role(Role::Button)
+                            .aria_label("Look for the missing files again")
+                            .tooltip(tooltip(
+                                "Read the files again, for example after connecting a disk",
+                                None,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.look_again_for_media(window, cx)
+                            })),
+                    )
+                    .child(
+                        accent_button("alert-relink", Icon::Link, "Relink\u{2026}", false, theme)
+                            .role(Role::Button)
+                            .aria_label("Relink missing media")
+                            // Not over the review it opens.
+                            .when(self.bin.dialog.is_none(), |b| {
+                                b.tooltip(tooltip("Choose where the files are now", None))
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.relink_missing(window, cx)),
+                            ),
+                    )
+            }
+            AlertKind::MissingLut => actions.child(
+                accent_button(
+                    "alert-lut",
+                    Icon::FolderOpen,
+                    "Choose LUT\u{2026}",
+                    false,
+                    theme,
+                )
+                .role(Role::Button)
+                .aria_label("Choose the missing LUT file")
+                .tooltip(tooltip(
+                    "Use another file on every clip with this LUT",
+                    None,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.replace_missing_lut(window, cx))),
+            ),
             // Without an adapter for this system, trying again can't help.
             AlertKind::NoVideo if !self.can_retry_video() => actions,
             AlertKind::NoVideo => actions.child(
-                colored_button("alert-video", "Try again", theme.accent_text, theme)
+                accent_text_button("alert-video", "Try again", theme)
                     .role(Role::Button)
                     .aria_label("Try to show video again")
                     .tooltip(tooltip("Start the viewer again", None))
                     .on_click(cx.listener(|this, _, window, cx| this.retry_video(window, cx))),
             ),
             AlertKind::NoSound => actions.child(
-                colored_button("alert-sound", "Try again", theme.accent_text, theme)
+                accent_text_button("alert-sound", "Try again", theme)
                     .role(Role::Button)
                     .aria_label("Look for a sound output again")
                     .tooltip(tooltip("Look for speakers or headphones again", None))
@@ -97,6 +142,8 @@ impl Workspace {
                 "Hide the autosave warning",
                 "Hide until autosave works again",
             ),
+            AlertKind::MissingMedia => ("Hide the missing media", "Hide until all media is back"),
+            AlertKind::MissingLut => ("Hide the missing LUT", "Hide until the LUT is back"),
             AlertKind::NoVideo => ("Hide the video warning", "Hide until video works again"),
             AlertKind::NoSound => ("Hide the sound warning", "Hide until sound works again"),
             // Dismiss says what ✕ would.

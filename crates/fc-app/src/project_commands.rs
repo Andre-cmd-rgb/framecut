@@ -24,10 +24,10 @@ use fc_timeline::{
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::alerts::{self, AlertKind};
-use crate::media::MediaItem;
 use crate::notice::Notice;
 use crate::project_file::{self, Copies, ProjectFile, Recovery, Sidecar, Snapshot};
 use crate::project_save::{self, AfterSave, PlatformFs, Problem, SaveTo};
+use crate::start::is_gone;
 use crate::workspace::Workspace;
 
 /// What to do after the user agreed to leave the current project.
@@ -353,10 +353,11 @@ impl Workspace {
         let reading = cx.background_executor().spawn(async move {
             let result = read_project(&target, true);
             let backup = result.is_err() && Project::backup_path(&target).is_file();
-            (result, backup)
+            let gone = result.as_ref().is_err_and(|e| is_gone(e, &target));
+            (result, backup, gone)
         });
         self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (result, backup) = reading.await;
+            let (result, backup, gone) = reading.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.open_task = None;
                 match result {
@@ -372,6 +373,9 @@ impl Workspace {
                     ),
                     Err(e) => {
                         log::warn!("cannot open {}: {e}", path.display());
+                        if gone {
+                            this.forget_project(&path);
+                        }
                         let problem = project_save::open_problem(&e, &path, backup);
                         this.show_problem(problem, window, cx);
                     }
@@ -396,12 +400,13 @@ impl Workspace {
             copy,
         } = opened;
         log::info!("opened {} ({} bytes)", path.display(), on_disk.size());
+        self.remember_project(&path);
         let file = opened_file(path.clone(), on_disk, &project);
         let name = file.name().to_string();
-        let (present, total) = self.open_loaded_project(project, file, &present, window, cx);
-        let offline = total - present;
+        // Missing and replaced media have their own alert, with what to do about them.
+        self.open_loaded_project(project, file, &present, window, cx);
         let dropped = self.project.dropped_transitions().len();
-        self.show_notice(opened_notice(&name, offline, dropped), cx);
+        self.show_notice(opened_notice(&name, dropped), cx);
         // A project that lost transitions to loading has unsaved changes from the start.
         self.schedule_autosave(cx);
         if let Some(copy) = copy {
@@ -411,8 +416,7 @@ impl Workspace {
 
     /// Makes `project`, loaded from disk, the open project with `file` as its file state, and
     /// imports its media. `present` says which of its media files are there, in
-    /// [`Project::media`]'s order ([`read_project`] looked, off this thread). Returns how
-    /// many are, and of how many.
+    /// [`Project::media`]'s order ([`read_project`] looked, off this thread).
     pub(crate) fn open_loaded_project(
         &mut self,
         mut project: Project,
@@ -420,40 +424,14 @@ impl Workspace {
         present: &[bool],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (usize, usize) {
+    ) {
         if project.sequences().is_empty() {
             crate::demo::add_default_sequence(&mut project);
         }
-        let there = |index: usize| present.get(index).copied().unwrap_or(false);
-        let media: Vec<MediaItem> = project
-            .media()
-            .iter()
-            .enumerate()
-            .map(|(index, m)| MediaItem {
-                id: m.id(),
-                name: project_file::name_of(&m.path),
-                path: m.path.clone(),
-                duration: m.duration,
-                day: "Unknown".into(),
-                proxy_status: if there(index) {
-                    "Reading…".into()
-                } else {
-                    "Offline".into()
-                },
-                thumbnail: None,
-            })
-            .collect();
-        // Only files: a media path that names a folder must not import the whole folder.
-        let files: Vec<PathBuf> = media
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| there(*index))
-            .map(|(_, m)| m.path.clone())
-            .collect();
-        let (found, total) = (files.len(), media.len());
+        let media = Workspace::items_of(&project, present);
         self.replace_project(project, file, media, window, cx);
-        self.library.import_files(files);
-        (found, total)
+        self.read_checked_sources();
+        self.check_luts(cx);
     }
 
     /// Saves the project as it is now to `path` on a background thread, then runs `then` if
@@ -611,6 +589,7 @@ impl Workspace {
                 }
                 let name = project_file::name_of(&path);
                 log::info!("saved {} ({} bytes)", path.display(), saved.on_disk.size());
+                self.remember_project(&path);
                 self.show_message(format!("Saved {name}"), false, cx);
                 // What the user asked to do next (quit, open or restore another project)
                 // leaves this one behind, and the file holds it only as it was when the save
@@ -850,24 +829,14 @@ fn opened_file(path: PathBuf, on_disk: DiskVersion, project: &Project) -> Projec
     file
 }
 
-/// What the status bar says about the project `name`, just opened: how many of its source
-/// files are offline and how many transitions no longer fitted.
-fn opened_notice(name: &str, offline: usize, dropped: usize) -> Notice {
-    let dropped = crate::recovery::dropped_transitions_text(dropped);
-    match (offline, dropped.is_empty()) {
-        (0, true) => Notice::info(format!("Opened {name}")),
-        (0, false) => Notice::info(dropped).held(crate::notice::LONG_TIME),
-        (n, no_loss) => {
-            let mut text = match n {
-                1 => format!("Opened {name}; 1 source file is offline"),
-                n => format!("Opened {name}; {n} source files are offline"),
-            };
-            if !no_loss {
-                text.push_str(". ");
-                text.push_str(&dropped);
-            }
-            Notice::error(text)
-        }
+/// What the status bar says about the project `name`, just opened, and the transitions that no
+/// longer fitted.
+fn opened_notice(name: &str, dropped: usize) -> Notice {
+    let text = crate::recovery::dropped_transitions_text(dropped);
+    if text.is_empty() {
+        Notice::info(format!("Opened {name}"))
+    } else {
+        Notice::info(text).held(crate::notice::LONG_TIME)
     }
 }
 
@@ -980,18 +949,12 @@ mod tests {
         lost.project.clear_dropped_transitions();
         assert!(lost.project.dropped_transitions().is_empty());
 
-        assert_eq!(opened_notice("Trip", 0, 0).text, "Opened Trip");
+        assert_eq!(opened_notice("Trip", 0).text, "Opened Trip");
         let text = "2 transitions no longer fit their clips and were left out. Save to keep the \
                     project this way.";
-        let notice = opened_notice("Trip", 0, 2);
+        let notice = opened_notice("Trip", 2);
         assert_eq!(notice.text, text);
         assert!(!notice.is_error());
         assert_eq!(notice.lifetime(), crate::notice::LONG_TIME);
-        let notice = opened_notice("Trip", 3, 2);
-        assert_eq!(
-            notice.text,
-            format!("Opened Trip; 3 source files are offline. {text}")
-        );
-        assert!(notice.is_error());
     }
 }
