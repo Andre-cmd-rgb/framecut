@@ -1,7 +1,12 @@
 //! Playback on time that a test moves by hand, frame by frame: what is shown, dropped or late
 //! doesn't depend on how fast the machine is.
 
+use std::sync::mpsc::Receiver;
+
+use fc_audio::PlaybackClock;
+
 use super::*;
+use crate::audio::{AudioCmd, AudioFeed};
 
 /// A rig whose time stands still between the steps of its test.
 pub(super) struct Paced {
@@ -17,16 +22,124 @@ impl std::ops::Deref for Paced {
 }
 
 pub(super) fn paced(screen: Screen) -> Paced {
-    let timer = Timer::by_hand();
+    paced_by(Timer::by_hand(), None, screen)
+}
+
+fn paced_by(timer: Timer, clock: Option<EngineClock>, screen: Screen) -> Paced {
+    let config = EngineConfig::default();
     Paced {
-        rig: rig_by(
-            timer.clone(),
-            screen,
-            Duration::ZERO,
-            EngineConfig::default(),
-        ),
+        rig: rig_by(timer.clone(), clock, screen, Duration::ZERO, config),
         timer,
     }
+}
+
+/// The audio thread's side of a clock that sound times, for a test to play.
+struct Sound {
+    link: Arc<ClockLink>,
+    commands: Receiver<AudioCmd>,
+    /// Where the device's clock stands.
+    device: Arc<Device>,
+}
+
+#[derive(Debug, Default)]
+struct Device(Mutex<Time>);
+
+impl PlaybackClock for Device {
+    fn now(&self) -> Time {
+        *self.0.lock().unwrap()
+    }
+    fn is_running(&self) -> bool {
+        true
+    }
+}
+
+impl Sound {
+    /// The sound starts where the engine asked for it last.
+    fn start(&self) {
+        let last = self.commands.try_iter().filter_map(|c| match c {
+            AudioCmd::Play(at, generation) | AudioCmd::Seek(at, generation) => {
+                Some((at, generation))
+            }
+            _ => None,
+        });
+        let (at, generation) = last.last().expect("the engine asked for sound");
+        *self.device.0.lock().unwrap() = at;
+        self.link.audio_answer(generation, true);
+    }
+}
+
+/// [`paced`], with sound.
+fn paced_with_sound() -> (Paced, Sound) {
+    let timer = Timer::by_hand();
+    let link = Arc::new(ClockLink::by(timer.clone()));
+    let device = Arc::new(Device::default());
+    link.set_audio_clock(device.clone());
+    let (tx, commands) = std::sync::mpsc::channel();
+    let stats = Default::default();
+    let clock = EngineClock::new(Some(AudioFeed { tx, stats }), Arc::clone(&link));
+    let sound = Sound {
+        link,
+        commands,
+        device,
+    };
+    (paced_by(timer, Some(clock), Screen::default()), sound)
+}
+
+/// Ten minutes of picture and sound.
+fn with_sound() -> (Arc<Sequence>, Arc<dyn SourceResolver>) {
+    let mut p = Project::new();
+    let seq = p.add_sequence("t", RATE);
+    let media = p.add_media("a.mov");
+    let mut add = |kind| {
+        let edit = Edit::AddTrack { kind, index: None };
+        p.apply(seq, edit).unwrap().track.unwrap()
+    };
+    let tracks = vec![add(TrackKind::Video), add(TrackKind::Audio)];
+    let clip = NewClip::new(media, Time::ZERO, RATE.time_of_frame(36_000));
+    p.apply(seq, Edit::Append { tracks, clip }).unwrap();
+    let seq = Arc::new(p.sequence(seq).unwrap().clone());
+    (seq, Arc::new(Names(vec![(media, "a.mov")])))
+}
+
+/// Whether video goes on without the sound within some seconds, with nobody but the engine
+/// looking at the clock.
+fn goes_on(r: &Paced) {
+    wait_until("video without the sound", || {
+        r.timer.advance(Duration::from_millis(100));
+        !r.engine.audio_driven()
+    });
+}
+
+#[test]
+fn sound_that_never_comes_does_not_stop_the_clock_of_hidden_video() {
+    let (r, _sound) = paced_with_sound();
+    let (seq, resolver) = with_sound();
+    r.engine.set_timeline(seq, resolver);
+    shown_first(&r);
+    r.engine.set_video_visible(false);
+    r.engine.play();
+    assert!(r.engine.audio_driven());
+    goes_on(&r);
+}
+
+#[test]
+fn sound_that_stops_while_a_picture_is_missing_does_not_stop_the_clock() {
+    let (r, sound) = paced_with_sound();
+    let (seq, resolver) = with_sound();
+    r.counts.gate.hold_from(10);
+    r.engine.set_timeline(seq, resolver);
+    shown_first(&r);
+    r.engine.play();
+    sound.start();
+    wait_until("the read", || r.counts.gate.waiting() == 1);
+    // The sound plays a little longer than the picture: both are on a drive that is gone.
+    *sound.device.0.lock().unwrap() = RATE.time_of_frame(40);
+    wait_until("the missing frame noticed", || {
+        r.engine.trace_summary().underflows == 1
+    });
+    assert!(r.engine.audio_driven());
+    goes_on(&r);
+    r.counts.gate.open();
 }
 
 impl Paced {

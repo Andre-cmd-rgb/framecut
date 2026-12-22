@@ -611,7 +611,8 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
             }
             // Nothing is decoded or drawn. Sleep until the sequence ends, to stop on its last
             // frame; that frame is drawn when video can be seen again. The clock never runs
-            // faster than real time, and a seek, pause or change of visibility wakes this.
+            // faster than real time, and a seek, pause or change of visibility wakes this. But
+            // sound that isn't ready must not hold it up.
             let end = seq.duration();
             let now = shared.clock.now();
             if now >= end {
@@ -619,7 +620,8 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
                 continue;
             }
             let rest = Duration::from_secs_f64((end - now).as_secs_f64());
-            wait(shared, st, Some(rest));
+            let look = shared.clock.look_within();
+            wait(shared, st, Some(look.map_or(rest, |l| rest.min(l))));
             continue;
         }
 
@@ -656,7 +658,9 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
                     continue;
                 }
             }
-            wait(shared, st, None);
+            // Until the decode thread has it. The sound may wait for the same drive, and what
+            // else is heard should go on.
+            wait(shared, st, shared.clock.look_within());
             continue;
         };
 

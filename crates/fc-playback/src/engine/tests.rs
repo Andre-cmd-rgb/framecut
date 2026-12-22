@@ -658,10 +658,17 @@ fn profile() -> PowerProfile {
 }
 
 fn rig_on(screen: Screen, decode_delay: Duration, config: EngineConfig) -> Rig {
-    rig_by(Timer::default(), screen, decode_delay, config)
+    rig_by(Timer::default(), None, screen, decode_delay, config)
 }
 
-fn rig_by(timer: Timer, screen: Screen, decode_delay: Duration, config: EngineConfig) -> Rig {
+/// A rig that goes by `timer`, and by a clock without sound unless there is a `clock`.
+fn rig_by(
+    timer: Timer,
+    clock: Option<EngineClock>,
+    screen: Screen,
+    decode_delay: Duration,
+    config: EngineConfig,
+) -> Rig {
     let counts = Arc::new(Counts::default());
     counts.set_delay(decode_delay);
     let mut providers = ProviderRegistry::new();
@@ -674,8 +681,12 @@ fn rig_by(timer: Timer, screen: Screen, decode_delay: Duration, config: EngineCo
         audio: false,
         ..config
     };
+    let clock = clock.unwrap_or_else(|| {
+        let link = ClockLink::by(timer.clone());
+        EngineClock::new(None, Arc::new(link))
+    });
     let sink = Arc::new(Sink(screen.clone()));
-    let engine = Engine::by(timer, sink, providers, profile(), config);
+    let engine = Engine::by(timer, clock, None, sink, providers, profile(), config);
     Rig {
         engine,
         screen,

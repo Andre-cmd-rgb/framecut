@@ -469,17 +469,7 @@ impl Engine {
         profile: PowerProfile,
         config: EngineConfig,
     ) -> Engine {
-        Engine::by(Timer::default(), sink, providers, profile, config)
-    }
-
-    /// An engine that goes by `timer`.
-    fn by(
-        timer: Timer,
-        sink: Arc<dyn VideoSink>,
-        providers: ProviderRegistry,
-        profile: PowerProfile,
-        config: EngineConfig,
-    ) -> Engine {
+        let timer = Timer::default();
         let link = Arc::new(ClockLink::by(timer.clone()));
         let (feed, audio_thread) = if config.audio {
             let (f, h) = crate::audio::spawn(providers.clone(), link.clone());
@@ -487,7 +477,21 @@ impl Engine {
         } else {
             (None, None)
         };
-        let clock = Arc::new(EngineClock::new(feed, link));
+        let clock = EngineClock::new(feed, link);
+        Engine::by(timer, clock, audio_thread, sink, providers, profile, config)
+    }
+
+    /// An engine that goes by `timer` and by `clock`, whose sound `audio_thread` plays.
+    fn by(
+        timer: Timer,
+        clock: EngineClock,
+        audio_thread: Option<JoinHandle<()>>,
+        sink: Arc<dyn VideoSink>,
+        providers: ProviderRegistry,
+        profile: PowerProfile,
+        config: EngineConfig,
+    ) -> Engine {
+        let clock = Arc::new(clock);
         let device = sink.target(config.output).device;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {

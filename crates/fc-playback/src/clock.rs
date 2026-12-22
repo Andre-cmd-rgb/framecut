@@ -430,6 +430,13 @@ impl EngineClock {
         }
     }
 
+    /// How soon whoever waits for the clock must look at it again, for it to notice that the
+    /// audio clock stands still ([`ClockLink::now`]). `None` while sound has no part in it.
+    pub fn look_within(&self) -> Option<Duration> {
+        let st = self.link.lock();
+        (st.audio || st.joining).then_some(PATIENCE)
+    }
+
     /// Whether video is currently timed by the audio device.
     pub fn audio_driven(&self) -> bool {
         self.link.lock().audio
