@@ -33,11 +33,44 @@ pub struct ResolvedSource {
     pub is_proxy: bool,
 }
 
+impl ResolvedSource {
+    /// This file's own sound, if it has any.
+    pub fn audio(&self) -> Option<ResolvedAudio> {
+        Some(ResolvedAudio {
+            path: self.path.clone(),
+            stream: self.audio_stream?,
+            start: self.start,
+        })
+    }
+}
+
+/// Where to read a source's sound. Music has no picture to resolve, and a proxy may have been
+/// made without the original's sound, so sound is asked for on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAudio {
+    pub path: PathBuf,
+    pub stream: u32,
+    /// Media time of source time zero: the first presentation time of the file's picture, or
+    /// of its sound when it has no picture.
+    pub start: Time,
+}
+
 pub trait SourceResolver: Send + Sync + std::fmt::Debug {
     /// The source to preview `media` with under `ceiling`.
     fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource>;
     /// The original, for export and full-quality inspection.
     fn original(&self, media: MediaId) -> Option<ResolvedSource>;
+    /// Where to read the sound of `media`: from the original (for export) or from what
+    /// previews it. `None` when it has no sound or is offline. The default finds only the
+    /// sound of sources with a picture, in the file that shows it.
+    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
+        let source = if original {
+            self.original(media)
+        } else {
+            self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        };
+        source?.audio()
+    }
 }
 
 /// Resolves by probing: originals from a path table, camera proxies from a `Proxy/`
@@ -48,6 +81,8 @@ pub struct ProbeResolver {
     profiles: ProfileRegistry,
     paths: HashMap<MediaId, PathBuf>,
     cache: Mutex<HashMap<(MediaId, bool), Option<ResolvedSource>>>,
+    /// The sound of files without a picture.
+    sounds: Mutex<HashMap<MediaId, Option<ResolvedAudio>>>,
 }
 
 fn color_hints(desc: &SourceDescription) -> SourceHints {
@@ -100,6 +135,7 @@ impl ProbeResolver {
             profiles,
             paths: HashMap::new(),
             cache: Mutex::new(HashMap::new()),
+            sounds: Mutex::new(HashMap::new()),
         }
     }
 
@@ -212,6 +248,32 @@ impl SourceResolver for ProbeResolver {
 
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.lookup(media, false)
+    }
+
+    /// The previewed file's sound, else the original's (a proxy made without sound), else a
+    /// music file's.
+    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
+        let shown = self.lookup(media, !original);
+        if let Some(source) = shown {
+            return source
+                .audio()
+                .or_else(|| self.lookup(media, false)?.audio());
+        }
+        let mut sounds = self.sounds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = sounds.get(&media) {
+            return hit.clone();
+        }
+        let path = self.paths.get(&media)?;
+        let sound = self.probe(path).and_then(|desc| {
+            let (stream, _) = desc.audio().filter(|_| desc.video().is_none())?;
+            Some(ResolvedAudio {
+                path: path.clone(),
+                stream: stream.index,
+                start: stream.start.unwrap_or(Time::ZERO),
+            })
+        });
+        sounds.insert(media, sound.clone());
+        sound
     }
 }
 

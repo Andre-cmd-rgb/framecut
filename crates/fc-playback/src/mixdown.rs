@@ -8,7 +8,6 @@ use std::sync::Arc;
 use fc_audio::MixInput;
 use fc_core::{MediaId, Rational, Rounding, Time, TimeBase};
 use fc_media::{AudioBlock, AudioFormat, AudioSession, ProviderRegistry};
-use fc_power::PreviewCeiling;
 use fc_timeline::{Sequence, TrackKind};
 
 use crate::resolve::SourceResolver;
@@ -102,19 +101,6 @@ fn trim(b: &AudioBlock, cut_from: Option<Time>, cut_to: Option<Time>) -> Option<
     })
 }
 
-/// The file that plays `media`'s sound.
-fn resolve(
-    resolver: &dyn SourceResolver,
-    media: MediaId,
-    originals: bool,
-) -> Option<crate::resolve::ResolvedSource> {
-    if originals {
-        resolver.original(media)
-    } else {
-        resolver.preview(media, PreviewCeiling::ProxyAtViewerSize)
-    }
-}
-
 /// Whether `old` and `new` sound the same over `range`: the same parts of the same media at
 /// the same source times and speeds, from clips with the same operations. Clip and track
 /// identities don't matter (a split keeps the sound).
@@ -198,7 +184,9 @@ impl TimelineAudio {
         let originals = self.originals;
         self.cursors.retain(|path, c| {
             used.contains(&c.media)
-                && resolve(resolver, c.media, originals).is_some_and(|s| &s.path == path)
+                && resolver
+                    .audio(c.media, originals)
+                    .is_some_and(|s| &s.path == path)
         });
     }
 
@@ -232,10 +220,7 @@ impl TimelineAudio {
             if part.speed != Rational::ONE {
                 continue;
             }
-            let Some(src) = resolve(resolver, part.media, self.originals) else {
-                continue;
-            };
-            let Some(stream) = src.audio_stream else {
+            let Some(src) = resolver.audio(part.media, self.originals) else {
                 continue;
             };
             if self.failed.contains(&src.path) {
@@ -246,7 +231,8 @@ impl TimelineAudio {
             let cursor = match self.cursors.get_mut(&src.path) {
                 Some(c) => c,
                 None => {
-                    let Ok(session) = self.providers.open_audio(&src.path, stream, format) else {
+                    let Ok(session) = self.providers.open_audio(&src.path, src.stream, format)
+                    else {
                         self.decode_errors += 1;
                         self.failed.insert(src.path.clone());
                         continue;
@@ -322,10 +308,11 @@ mod tests {
 
     use fc_core::{FrameRate, MediaId};
     use fc_media::{DecodePreferences, MediaError, MediaProvider, SourceDescription, VideoSession};
+    use fc_power::PreviewCeiling;
     use fc_timeline::{Edit, NewClip, Project, TrackKind};
 
     use super::*;
-    use crate::resolve::ResolvedSource;
+    use crate::resolve::{ResolvedAudio, ResolvedSource};
     use crate::test_support::source;
 
     const STEREO: AudioFormat = AudioFormat::STEREO_48K;
@@ -547,6 +534,35 @@ mod tests {
         let all = render_all(&mut m, &seq, &names, 3000, 960);
         assert_eq!(all.iter().position(|&s| s != 0.0), Some(800));
         assert!(all[800..].iter().all(|&s| s == 0.1));
+    }
+
+    /// Media with nothing to show: a music file, or a clip whose proxy has no sound.
+    #[derive(Debug)]
+    struct SoundOnly(Names);
+
+    impl SourceResolver for SoundOnly {
+        fn preview(&self, _: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+            None
+        }
+        fn original(&self, _: MediaId) -> Option<ResolvedSource> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
+            self.0.audio(media, original)
+        }
+    }
+
+    #[test]
+    fn sound_plays_from_where_the_resolver_says_even_without_a_picture() {
+        let (seq, names) = timeline(&[("a.mov", 0, 3000)]);
+        let sources = SoundOnly(names);
+        let (mut m, _) = mixer(0, 48_000);
+        let mut out = Vec::new();
+        m.render(&seq, &sources, STEREO, samples(0), samples(960), &mut out);
+        assert!(left(&out).iter().all(|&s| s == 0.1), "{:?}", &out[..8]);
+        // The decoder stays open for as long as a clip plays it.
+        m.release_unused(&seq, &sources);
+        assert_eq!(m.sources(), 1);
     }
 
     #[test]

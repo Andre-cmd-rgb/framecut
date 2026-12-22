@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
 use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
 use fc_playback::{
-    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource,
-    SinkPresent, SourceResolver, VideoSink,
+    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedAudio,
+    ResolvedSource, SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
 use fc_render::RenderLook;
@@ -122,11 +122,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A source clip as a one-clip sequence, so the engine plays it like a timeline: the whole
-/// clip on V1 (and A1 when it has sound), in whole frames of `rate`. The sequence lives in its
-/// own small project, so the clip's media id is local; [`Remap`] translates it back.
+/// clip on V1 and A1, or only on one of them when it has only a picture or only sound, in
+/// whole frames of `rate`. The sequence lives in its own small project, so the clip's media id
+/// is local; [`Remap`] translates it back.
 fn source_sequence(
     rate: FrameRate,
     duration: Time,
+    has_video: bool,
     has_audio: bool,
 ) -> Option<(Sequence, MediaId)> {
     let frames = rate.frame_at(duration, Rounding::Down);
@@ -139,12 +141,11 @@ fn source_sequence(
     // The rate comes from the media: one a project could not hold gives no source program.
     let seq = project.try_add_sequence("Source", rate).ok()?;
     let mut tracks = Vec::new();
-    let kinds: &[TrackKind] = if has_audio {
-        &[TrackKind::Video, TrackKind::Audio]
-    } else {
-        &[TrackKind::Video]
-    };
-    for &kind in kinds {
+    let kinds = [
+        has_video.then_some(TrackKind::Video),
+        has_audio.then_some(TrackKind::Audio),
+    ];
+    for kind in kinds.into_iter().flatten() {
         let created = project
             .apply(seq, Edit::AddTrack { kind, index: None })
             .ok()?;
@@ -175,6 +176,12 @@ impl SourceResolver for Remap {
             .then(|| self.inner.original(self.media))
             .flatten()
     }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<ResolvedAudio> {
+        (media == self.local)
+            .then(|| self.inner.audio(self.media, original))
+            .flatten()
+    }
 }
 
 /// A program ready for the engine.
@@ -192,9 +199,10 @@ fn build(program: Program, resolver: &Arc<dyn SourceResolver>) -> Option<Loaded>
             media,
             frame_rate,
             duration,
+            has_video,
             has_audio,
         } => {
-            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio)?;
+            let (seq, local) = source_sequence(*frame_rate, *duration, *has_video, *has_audio)?;
             let remap: Arc<dyn SourceResolver> = Arc::new(Remap {
                 local,
                 media: *media,
@@ -604,7 +612,7 @@ mod tests {
         let rate = FrameRate::FPS_24;
         // 2.5 frames long: two whole frames.
         let d = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (seq, local) = source_sequence(rate, d, true).unwrap();
+        let (seq, local) = source_sequence(rate, d, true, true).unwrap();
         assert_eq!(seq.duration(), rate.time_of_frame(2));
         assert_eq!(seq.tracks_of(TrackKind::Video).count(), 1);
         assert_eq!(seq.tracks_of(TrackKind::Audio).count(), 1);
@@ -612,11 +620,22 @@ mod tests {
         assert_eq!(m.video[0].media, local);
         assert_eq!(m.video[0].source_time, rate.time_of_frame(1));
         assert_eq!(m.audio.len(), 1);
-        let (silent, _) = source_sequence(rate, d, false).unwrap();
+        let (silent, _) = source_sequence(rate, d, true, false).unwrap();
         assert_eq!(silent.tracks_of(TrackKind::Audio).count(), 0);
+        // Music: no picture track, so the viewer shows nothing rather than a missing clip.
+        let (music, local) = source_sequence(rate, d, false, true).unwrap();
+        assert_eq!(music.tracks_of(TrackKind::Video).count(), 0);
+        assert_eq!(music.duration(), rate.time_of_frame(2));
+        assert_eq!(music.at(Time::ZERO).audio[0].media, local);
         // Shorter than a frame: nothing to play.
         assert!(
-            source_sequence(rate, rate.frame_duration().scale(Rational::new(1, 2)), true).is_none()
+            source_sequence(
+                rate,
+                rate.frame_duration().scale(Rational::new(1, 2)),
+                true,
+                true
+            )
+            .is_none()
         );
     }
 
@@ -645,6 +664,13 @@ mod tests {
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
         }
+        fn audio(&self, media: MediaId, _: bool) -> Option<ResolvedAudio> {
+            (media == self.0).then(|| ResolvedAudio {
+                path: "x.wav".into(),
+                stream: 0,
+                start: Time::ZERO,
+            })
+        }
     }
 
     #[test]
@@ -659,6 +685,9 @@ mod tests {
                 .is_some()
         );
         assert!(r.original(MediaId(1)).is_some());
+        // Its sound comes from where the catalog says, not from the picture's file.
+        assert_eq!(r.audio(MediaId(1), false).unwrap().path, Path::new("x.wav"));
+        assert!(r.audio(MediaId(7), false).is_none());
         assert!(
             r.preview(MediaId(7), PreviewCeiling::ProxyAtViewerSize)
                 .is_none()
@@ -668,7 +697,7 @@ mod tests {
     #[test]
     fn still_times_snap_and_clamp() {
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false).unwrap();
+        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), true, false).unwrap();
         assert_eq!(
             still_time(&seq, rate.time_of_frame(3) + Time::from_secs_int(0)),
             rate.time_of_frame(3)
@@ -682,7 +711,7 @@ mod tests {
         // A source two and a half frames long plays two: its last picture is frame 1, also
         // for a seek to the half frame the UI's scrub bar still reaches.
         let half = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (short, _) = source_sequence(rate, half, false).unwrap();
+        let (short, _) = source_sequence(rate, half, true, false).unwrap();
         assert_eq!(
             still_time(&short, rate.time_of_frame(2)),
             rate.time_of_frame(1)
@@ -828,12 +857,13 @@ mod tests {
         };
 
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true).unwrap();
+        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true, true).unwrap();
         timeline.load(Program::Timeline(seq.clone()));
         source.load(Program::Source {
             media: MediaId(3),
             frame_rate: rate,
             duration: Time::from_secs_int(4),
+            has_video: true,
             has_audio: false,
         });
         assert!(!hub.active_has_program());

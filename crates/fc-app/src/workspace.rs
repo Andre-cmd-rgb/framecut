@@ -925,15 +925,13 @@ impl Workspace {
             self.source_transport.unload();
             return;
         };
+        let entry = self.library.catalog.get(m.id);
         let program = Program::Source {
             media: m.id,
             frame_rate: self.media_frame_rate(m.id),
             duration: m.duration.unwrap_or_default(),
-            has_audio: self
-                .library
-                .catalog
-                .get(m.id)
-                .is_some_and(|e| e.original.description.audio().is_some()),
+            has_video: entry.is_none_or(|e| e.video().is_some()),
+            has_audio: entry.is_some_and(|e| e.original.description.audio().is_some()),
         };
         self.source_transport.load(program);
     }
@@ -1255,7 +1253,7 @@ impl Workspace {
                         let (text, error) = import_message(&source, &summary);
                         self.show_message(text, error, cx);
                     }
-                    ImportEvent::Failed { path, error } => {
+                    ImportEvent::Failed { path, error, .. } => {
                         log::warn!("cannot import {}: {error}", path.display());
                     }
                     ImportEvent::ScanFinished { .. } | ImportEvent::Skipped { .. } => {}
