@@ -657,7 +657,13 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.begin_grade_drag(field, e.position.x, e.click_count, cx);
+                        let key = ValueKey::Grade(field);
+                        if e.click_count >= 2 {
+                            this.reset_slider(key, cx);
+                        } else {
+                            this.slider_pressed(key);
+                            this.begin_grade_drag(field, e.position.x, e.click_count, cx);
+                        }
                         cx.stop_propagation();
                     }),
                 ),

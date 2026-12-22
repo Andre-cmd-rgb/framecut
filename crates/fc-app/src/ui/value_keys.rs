@@ -3,7 +3,8 @@
 //!
 //! A held key previews live, as a drag does, and is applied when it is let go. Presses on one
 //! value that follow each other within a second are one undo step: each takes the place of the
-//! change before it. Nothing runs in between: the time is compared with the next press.
+//! change before it. So does the double click that resets a slider, whose first click already
+//! moved it. Nothing runs in between: the time is compared with the next press.
 
 use std::time::{Duration, Instant};
 
@@ -102,12 +103,14 @@ struct Moment {
     generation: u64,
 }
 
-/// What the next press on the same value may take the place of.
+/// What the next press or click on the same value may take the place of.
 #[derive(Debug, Default)]
 pub struct ValueKeys {
     held: Option<Held>,
     /// The last change made with keys, and when.
     last: Option<(Moment, Instant)>,
+    /// The first press of what may become a double click on a slider.
+    pressed: Option<Moment>,
 }
 
 impl ValueKeys {
@@ -121,6 +124,16 @@ impl ValueKeys {
     fn continues(&self, at: Moment, now: Instant) -> bool {
         self.last
             .is_some_and(|(m, t)| m == at && now.saturating_duration_since(t) < BURST)
+    }
+
+    /// Whether the press before this one, on the same slider, made the only change since.
+    fn first_click_moved(&mut self, at: Moment) -> bool {
+        self.pressed.take().is_some_and(|p| {
+            p == Moment {
+                generation: at.generation.wrapping_sub(1),
+                ..at
+            }
+        })
     }
 }
 
@@ -250,6 +263,27 @@ impl Workspace {
                 self.reload_timeline_program();
                 cx.notify();
             }
+        }
+    }
+
+    /// The first press on a slider, before it moves.
+    pub(crate) fn slider_pressed(&mut self, key: ValueKey) {
+        self.values.keys.pressed = Some(self.moment(key));
+    }
+
+    /// A double click on a slider: back to its default, in one undo step with what the first
+    /// click did.
+    pub(crate) fn reset_slider(&mut self, key: ValueKey, cx: &mut Context<Self>) {
+        let at = self.moment(key);
+        let moved = self.values.keys.first_click_moved(at);
+        let Some((spec, _)) = self.value_of(key) else {
+            return;
+        };
+        let reset = |this: &mut Self, cx: &mut Context<Self>| this.reset_value(key, cx);
+        if moved {
+            self.in_place_of_last(key, spec.default, cx, reset);
+        } else {
+            reset(self, cx);
         }
     }
 
@@ -421,6 +455,22 @@ mod tests {
         ));
         assert!(!keys.continues(Moment { file: 2, ..at(5) }, now));
         assert!(!ValueKeys::default().continues(at(5), now));
+    }
+
+    #[test]
+    fn a_double_click_replaces_only_what_its_first_click_did() {
+        let pressed = |generation| ValueKeys {
+            pressed: Some(at(generation)),
+            ..ValueKeys::default()
+        };
+        assert!(pressed(5).first_click_moved(at(6)));
+        // The first click hit the value it had, or something else changed too.
+        assert!(!pressed(5).first_click_moved(at(5)));
+        assert!(!pressed(5).first_click_moved(at(7)));
+        // A third click has nothing more to replace.
+        let mut keys = pressed(5);
+        assert!(keys.first_click_moved(at(6)));
+        assert!(!keys.first_click_moved(at(6)));
     }
 
     /// A change to the project ends the preview of a held key, except a grade's.

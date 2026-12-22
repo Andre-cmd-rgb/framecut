@@ -310,6 +310,19 @@ impl Workspace {
         }
     }
 
+    /// Puts the value back to its default as one undo step.
+    pub(super) fn reset_value(&mut self, key: ValueKey, cx: &mut Context<Self>) {
+        match key {
+            // Every clip has its own default.
+            ValueKey::Level(field) => self.reset_level_fields(&[field], cx),
+            _ => {
+                if let Some((spec, _)) = self.value_of(key) {
+                    self.set_value(key, spec.default, cx);
+                }
+            }
+        }
+    }
+
     /// A mouse button went down at `at`: anywhere but in the field being typed into, that
     /// commits what is typed, to the clips it was typed for: the click may select others.
     pub(crate) fn end_value_typing_unless_at(
