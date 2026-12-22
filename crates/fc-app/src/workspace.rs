@@ -1966,6 +1966,7 @@ impl Workspace {
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
         self.levels.drop_drags();
+        self.values = ValueEdit::default();
         self.live = LiveEdit::default();
         self.drop_title_fields(window);
         self.autosave_task = None;

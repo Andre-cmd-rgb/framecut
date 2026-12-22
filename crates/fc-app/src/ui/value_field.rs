@@ -7,8 +7,8 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, Div, Entity, Focusable, KeyBinding, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Styled, Subscription, Window, actions, div, prelude::*,
-    px,
+    MouseDownEvent, Pixels, Point, SharedString, Styled, Subscription, Window, actions, div,
+    prelude::*, px,
 };
 
 use crate::grade::GradeField;
@@ -272,6 +272,24 @@ impl Workspace {
         }
     }
 
+    /// A mouse button went down at `at`: anywhere but in the field being typed into, that
+    /// commits what is typed, to the clips it was typed for: the click may select others.
+    pub(crate) fn end_value_typing_unless_at(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = &self.values.typing else {
+            return;
+        };
+        let (key, input) = (t.key, t.input.read(cx));
+        if !input.contains(at) {
+            let text = input.text().to_string();
+            self.commit_typing(key, &text, false, window, cx);
+        }
+    }
+
     /// Starts the live preview of a scrub. Returns false when there is nothing to scrub.
     fn begin_value_preview(&mut self, key: ValueKey, cx: &mut Context<Self>) -> bool {
         match key {
@@ -410,25 +428,7 @@ impl Workspace {
         // Still focused: Enter or Esc. Not: a click elsewhere took the keyboard.
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         match event {
-            // Nothing typed over differing values: they stay.
-            TextInputEvent::Commit(text) if text.trim().is_empty() && self.value_mixed(key) => {
-                self.close_typing(focused, window, cx);
-            }
-            TextInputEvent::Commit(text) => match self.value_from_text(key, text) {
-                Some(v) => {
-                    self.close_typing(focused, window, cx);
-                    if let Some((spec, old)) = self.value_of(key) {
-                        let v = spec.clamp(v);
-                        if v != old || self.value_mixed(key) {
-                            self.set_value(key, v, cx);
-                        }
-                    }
-                }
-                // Not a number: say so with the border and keep the field, or drop the text
-                // when the user went elsewhere.
-                None if focused => input.update(cx, |i, cx| i.set_invalid(true, cx)),
-                None => self.close_typing(false, window, cx),
-            },
+            TextInputEvent::Commit(text) => self.commit_typing(key, text, focused, window, cx),
             TextInputEvent::Cancel => self.close_typing(focused, window, cx),
             TextInputEvent::Step(steps) => {
                 self.step_value(key, *steps, false, cx);
@@ -443,6 +443,41 @@ impl Workspace {
                 }
             }
             TextInputEvent::Changed => input.update(cx, |i, cx| i.set_invalid(false, cx)),
+        }
+    }
+
+    /// Sets what is typed into `key`'s field. `focused`: the field still has the keyboard.
+    fn commit_typing(
+        &mut self,
+        key: ValueKey,
+        text: &str,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Nothing typed over differing values: they stay.
+        if text.trim().is_empty() && self.value_mixed(key) {
+            self.close_typing(focused, window, cx);
+            return;
+        }
+        match self.value_from_text(key, text) {
+            Some(v) => {
+                self.close_typing(focused, window, cx);
+                if let Some((spec, old)) = self.value_of(key) {
+                    let v = spec.clamp(v);
+                    if v != old || self.value_mixed(key) {
+                        self.set_value(key, v, cx);
+                    }
+                }
+            }
+            // Not a number: say so with the border and keep the field, or drop the text when
+            // the user went elsewhere.
+            None if focused => {
+                if let Some(t) = &self.values.typing {
+                    t.input.update(cx, |i, cx| i.set_invalid(true, cx));
+                }
+            }
+            None => self.close_typing(false, window, cx),
         }
     }
 

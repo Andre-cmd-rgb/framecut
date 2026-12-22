@@ -1097,6 +1097,7 @@ impl Render for Workspace {
             .flex_col()
             .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 this.end_typing_unless_at(e.position, cx);
+                this.end_value_typing_unless_at(e.position, window, cx);
                 if this.palette.is_none() && this.menu.is_none() {
                     window.focus(&this.editor_focus, cx);
                 }
