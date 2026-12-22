@@ -241,8 +241,9 @@ impl Workspace {
                             .tooltip(tooltip(note, None)),
                     )
             }
-            None => header
-                .child(quality.tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))),
+            None => {
+                header.child(quality.tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac)))
+            }
         };
 
         // Without a picture the viewer says where it is; with one, the native surface covers

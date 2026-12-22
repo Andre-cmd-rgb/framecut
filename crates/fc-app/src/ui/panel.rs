@@ -148,7 +148,13 @@ mod tests {
         };
         assert_eq!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Lanes, 1, 0.5));
         assert_ne!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Lanes, 2, 0.5));
-        assert_ne!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Lanes, 1, 0.25));
-        assert_ne!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Inspector, 1, 0.5));
+        assert_ne!(
+            key(PanelKind::Lanes, 1, 0.5),
+            key(PanelKind::Lanes, 1, 0.25)
+        );
+        assert_ne!(
+            key(PanelKind::Lanes, 1, 0.5),
+            key(PanelKind::Inspector, 1, 0.5)
+        );
     }
 }

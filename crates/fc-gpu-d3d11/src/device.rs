@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fc_media::{GpuApi, GpuDevice};
 use windows::Win32::Foundation::{E_POINTER, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory6,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter,
+    IDXGIAdapter1, IDXGIFactory6,
 };
 use windows::core::Interface;
 
@@ -49,7 +51,10 @@ impl fmt::Debug for D3d11Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("D3d11Device")
             .field("adapter", &self.adapter)
-            .field("feature_level", &format_args!("{:#x}", self.feature_level.0))
+            .field(
+                "feature_level",
+                &format_args!("{:#x}", self.feature_level.0),
+            )
             .field("video", &self.video)
             .finish()
     }
@@ -112,7 +117,10 @@ impl D3d11Device {
         Self::on_adapter(preference, false)
     }
 
-    fn on_adapter(preference: AdapterPreference, want_video: bool) -> windows::core::Result<Arc<D3d11Device>> {
+    fn on_adapter(
+        preference: AdapterPreference,
+        want_video: bool,
+    ) -> windows::core::Result<Arc<D3d11Device>> {
         // SAFETY: factory creation and adapter enumeration with out-parameters.
         let (adapter, adapter_name) = unsafe {
             let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -122,14 +130,22 @@ impl D3d11Device {
             };
             let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, gpu_pref)?;
             let desc = adapter.GetDesc1()?;
-            let name_len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            (adapter.cast::<IDXGIAdapter>()?, String::from_utf16_lossy(&desc.Description[..name_len]))
+            let name_len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            (
+                adapter.cast::<IDXGIAdapter>()?,
+                String::from_utf16_lossy(&desc.Description[..name_len]),
+            )
         };
         let create = |flags| create_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, flags);
         // Adapters without video decoding (a basic display driver, some virtual GPUs) still
         // render. Decoders then can't use this device: they decode on their own and deliver
         // CPU frames, since the renderer must never be handed another device's textures.
-        let with_video = want_video.then(|| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT));
+        let with_video = want_video
+            .then(|| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT));
         let (created, video) = match with_video {
             Some(Ok(created)) => (created, true),
             Some(Err(e)) => {
@@ -150,14 +166,26 @@ impl D3d11Device {
         Self::wrap(created, "WARP".into(), false)
     }
 
-    fn wrap((device, context, level): Created, adapter: String, video: bool) -> windows::core::Result<Arc<D3d11Device>> {
+    fn wrap(
+        (device, context, level): Created,
+        adapter: String,
+        video: bool,
+    ) -> windows::core::Result<Arc<D3d11Device>> {
         // Decoders run on their own threads; let D3D11 serialize the immediate context.
         let multithread: ID3D11Multithread = context.cast()?;
         // SAFETY: plain setter on a live context.
         let _ = unsafe { multithread.SetMultithreadProtected(true) };
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(D3d11Device { device, context, multithread, adapter, feature_level: level, video, id }))
+        Ok(Arc::new(D3d11Device {
+            device,
+            context,
+            multithread,
+            adapter,
+            feature_level: level,
+            video,
+            id,
+        }))
     }
 
     /// The adapter's name, for traces and the status bar.

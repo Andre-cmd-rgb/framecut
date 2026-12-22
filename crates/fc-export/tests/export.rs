@@ -33,7 +33,7 @@ fn c075() -> Option<PathBuf> {
             .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
     )
     .join("../../media")
-        .join(C075);
+    .join(C075);
     if p.exists() {
         Some(p)
     } else {

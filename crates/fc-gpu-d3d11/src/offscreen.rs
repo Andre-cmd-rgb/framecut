@@ -32,7 +32,10 @@ impl Target {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             CPUAccessFlags: 0,
@@ -43,8 +46,13 @@ impl Target {
             let mut tex = None;
             device.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
             let mut rtv = None;
-            device.device.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))?;
-            Ok(Target { rtv: rtv.unwrap(), size })
+            device
+                .device
+                .CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))?;
+            Ok(Target {
+                rtv: rtv.unwrap(),
+                size,
+            })
         }
     }
 }
@@ -61,7 +69,10 @@ struct State {
 
 impl State {
     /// The target frames render into now, made if needed.
-    fn target(&mut self, device: &D3d11Device) -> Result<(ID3D11RenderTargetView, (u32, u32)), RenderError> {
+    fn target(
+        &mut self,
+        device: &D3d11Device,
+    ) -> Result<(ID3D11RenderTargetView, (u32, u32)), RenderError> {
         match self.quality {
             PreviewQuality::Full => Ok((self.full.rtv.clone(), self.full.size)),
             PreviewQuality::Reduced => {
@@ -92,18 +103,29 @@ unsafe impl Sync for OffscreenSink {}
 
 impl std::fmt::Debug for OffscreenSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OffscreenSink").field("device", &self.device).finish()
+        f.debug_struct("OffscreenSink")
+            .field("device", &self.device)
+            .finish()
     }
 }
 
 impl OffscreenSink {
-    pub fn new(device: Arc<D3d11Device>, size: (u32, u32)) -> Result<Arc<OffscreenSink>, RenderError> {
+    pub fn new(
+        device: Arc<D3d11Device>,
+        size: (u32, u32),
+    ) -> Result<Arc<OffscreenSink>, RenderError> {
         let full = Target::new(&device, size)?;
         let renderer = Renderer::new(device.clone())?;
         Ok(Arc::new(OffscreenSink {
             device,
             assets: renderer.assets.clone(),
-            state: Mutex::new(State { renderer, full, reduced: None, quality: PreviewQuality::Full, surface: 0 }),
+            state: Mutex::new(State {
+                renderer,
+                full,
+                reduced: None,
+                quality: PreviewQuality::Full,
+                surface: 0,
+            }),
             on_target_change: Mutex::new(None),
         }))
     }
@@ -133,13 +155,22 @@ impl OffscreenSink {
     /// with 8-bit dither, a black matte, this device and the surface generation.
     pub fn target(&self, output: OutputEncoding) -> PlanTarget {
         let s = self.lock();
-        sink_target(&self.device, s.quality.render_size(s.full.size), output, BLACK, s.surface)
+        sink_target(
+            &self.device,
+            s.quality.render_size(s.full.size),
+            output,
+            BLACK,
+            s.surface,
+        )
     }
 
     /// As [`crate::Viewer::set_on_target_change`]: called when a quality step changes the
     /// target.
     pub fn set_on_target_change(&self, listener: impl Fn() + Send + Sync + 'static) {
-        *self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
+        *self
+            .on_target_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
     }
 
     /// As [`crate::Viewer::prepare_plan`].
@@ -186,11 +217,18 @@ impl fc_playback::VideoSink for OffscreenSink {
         Some(self.device.clone())
     }
 
-    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<fc_playback::SinkPresent, String> {
+    fn show(
+        &self,
+        frame: VideoFrame,
+        look: RenderLook,
+    ) -> Result<fc_playback::SinkPresent, String> {
         let start = Instant::now();
         let mut s = self.lock();
         let (rtv, size) = s.target(&self.device).map_err(|e| e.to_string())?;
-        let stats = s.renderer.draw(&frame, &look, &rtv, size, Some(8), BLACK).map_err(|e| e.to_string())?;
+        let stats = s
+            .renderer
+            .draw(&frame, &look, &rtv, size, Some(8), BLACK)
+            .map_err(|e| e.to_string())?;
         let submitting = Instant::now();
         // SAFETY: submitting recorded work.
         unsafe { self.device.context.Flush() };
@@ -211,14 +249,20 @@ impl fc_playback::VideoSink for OffscreenSink {
         // SAFETY: clearing our own targets, then submitting the work (which also lets D3D11
         // destroy the released views).
         unsafe {
-            self.device.context.ClearRenderTargetView(&s.full.rtv, &BLACK);
+            self.device
+                .context
+                .ClearRenderTargetView(&s.full.rtv, &BLACK);
             if let Some(t) = &s.reduced {
                 self.device.context.ClearRenderTargetView(&t.rtv, &BLACK);
             }
             submitting = Instant::now();
             self.device.context.Flush();
         }
-        Ok(fc_playback::SinkPresent { cpu_time: start.elapsed(), submit: submitting.elapsed(), ..Default::default() })
+        Ok(fc_playback::SinkPresent {
+            cpu_time: start.elapsed(),
+            submit: submitting.elapsed(),
+            ..Default::default()
+        })
     }
 
     fn set_preview_quality(&self, quality: PreviewQuality, _redraw: bool) -> bool {
@@ -231,7 +275,11 @@ impl fc_playback::VideoSink for OffscreenSink {
         }
         drop(s);
         if changed {
-            let listener = self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let listener = self
+                .on_target_change
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(listener) = listener {
                 listener();
             }

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use fc_media::{FrameData, GpuApi, NativeTexture, VideoFrame};
 use fc_playback::plan::FrameLease;
 use fc_render::{
-    OutputEncoding, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams, build_params, place,
-    source_params,
+    OutputEncoding, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams,
+    build_params, place, source_params,
 };
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -50,7 +50,9 @@ impl std::fmt::Display for RenderError {
             RenderError::Params(e) => write!(f, "{e}"),
             RenderError::Device(e) => write!(f, "Direct3D 11: {e}"),
             RenderError::DeviceLost(e) => write!(f, "Direct3D 11 device lost: {e}"),
-            RenderError::TargetChanged => write!(f, "the frame was bound for a target the sink no longer has"),
+            RenderError::TargetChanged => {
+                write!(f, "the frame was bound for a target the sink no longer has")
+            }
         }
     }
 }
@@ -174,7 +176,11 @@ impl UploadShape {
 
     fn bytes(&self) -> usize {
         (0..self.planes as usize)
-            .map(|i| self.sizes[i].0 as usize * self.sizes[i].1 as usize * self.formats[i].bytes_per_texel() as usize)
+            .map(|i| {
+                self.sizes[i].0 as usize
+                    * self.sizes[i].1 as usize
+                    * self.formats[i].bytes_per_texel() as usize
+            })
             .sum()
     }
 }
@@ -198,7 +204,10 @@ impl UploadSet {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: dxgi_format(shape.formats[i]),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 CPUAccessFlags: 0,
@@ -210,7 +219,11 @@ impl UploadSet {
             unsafe {
                 d.CreateTexture2D(&desc, None, Some(&mut tex))?;
                 let tex = tex.as_ref().expect("texture");
-                d.CreateShaderResourceView(tex, Some(&array_srv_desc(desc.Format, 0)), Some(&mut srv))?;
+                d.CreateShaderResourceView(
+                    tex,
+                    Some(&array_srv_desc(desc.Format, 0)),
+                    Some(&mut srv),
+                )?;
             }
             textures.push(tex.expect("texture"));
             views.push(srv.expect("view"));
@@ -218,7 +231,12 @@ impl UploadSet {
         // Two-plane layouts read the chroma pair for Cb and Cr.
         let third = views.get(2).unwrap_or(&views[1]).clone();
         let views = [views[0].clone(), views[1].clone(), third];
-        Ok(UploadSet { shape, textures, views, last_use: 0 })
+        Ok(UploadSet {
+            shape,
+            textures,
+            views,
+            last_use: 0,
+        })
     }
 }
 
@@ -247,7 +265,10 @@ pub(crate) enum Held {
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Renderer").field("device", &self.dev).field("cached_views", &self.srvs.len()).finish()
+        f.debug_struct("Renderer")
+            .field("device", &self.dev)
+            .field("cached_views", &self.srvs.len())
+            .finish()
     }
 }
 
@@ -303,11 +324,16 @@ pub(crate) fn compile(source: &str, entry: &str, target: &str) -> Result<ID3DBlo
     if let Err(e) = r {
         let msg = errors
             .map(|b: ID3DBlob| unsafe {
-                String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()))
-                    .into_owned()
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    b.GetBufferPointer() as *const u8,
+                    b.GetBufferSize(),
+                ))
+                .into_owned()
             })
             .unwrap_or_default();
-        return Err(RenderError::Unsupported(format!("shader compile failed: {e} {msg}")));
+        return Err(RenderError::Unsupported(format!(
+            "shader compile failed: {e} {msg}"
+        )));
     }
     Ok(blob.expect("blob"))
 }
@@ -330,7 +356,11 @@ fn dxgi_format(f: PlaneFormat) -> DXGI_FORMAT {
 /// two-plane 4:2:0 texture (NV12 for 8-bit planes, P010 or P016 for 16-bit ones, the formats
 /// D3D11 decoders write) with that slice, single-sampled and made shader-readable (FFmpeg's
 /// decoders on the renderer's device ask for that; on their own devices they don't).
-fn check_decoder_texture(desc: &D3D11_TEXTURE2D_DESC, slice: u32, setup: &PlaneSetup) -> Result<(), RenderError> {
+fn check_decoder_texture(
+    desc: &D3D11_TEXTURE2D_DESC,
+    slice: u32,
+    setup: &PlaneSetup,
+) -> Result<(), RenderError> {
     if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 || desc.SampleDesc.Count != 1 {
         return Err(RenderError::Unsupported(format!(
             "decoder texture is not shader-readable (bind flags {:#x}, {} samples)",
@@ -339,7 +369,9 @@ fn check_decoder_texture(desc: &D3D11_TEXTURE2D_DESC, slice: u32, setup: &PlaneS
     }
     let formats_fit = match (setup.formats[0], setup.formats[1]) {
         (PlaneFormat::R8, PlaneFormat::Rg8) => desc.Format == DXGI_FORMAT_NV12,
-        (PlaneFormat::R16, PlaneFormat::Rg16) => desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_P016,
+        (PlaneFormat::R16, PlaneFormat::Rg16) => {
+            desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_P016
+        }
         _ => false,
     };
     if setup.planes != 2 || setup.chroma_div != (2, 2) || !formats_fit {
@@ -361,7 +393,9 @@ fn check_decoder_texture(desc: &D3D11_TEXTURE2D_DESC, slice: u32, setup: &PlaneS
 /// through another interface of the same device still counts as its own.
 pub(crate) fn owned_by(texture: &ID3D11Texture2D, device: &ID3D11Device) -> bool {
     // SAFETY: GetDevice on a live texture returns its device with a new reference.
-    let Ok(owner) = (unsafe { texture.GetDevice() }) else { return false };
+    let Ok(owner) = (unsafe { texture.GetDevice() }) else {
+        return false;
+    };
     match (owner.cast::<IUnknown>(), device.cast::<IUnknown>()) {
         (Ok(a), Ok(b)) => a.as_raw() == b.as_raw(),
         _ => false,
@@ -373,7 +407,12 @@ pub(crate) fn array_srv_desc(format: DXGI_FORMAT, slice: u32) -> D3D11_SHADER_RE
         Format: format,
         ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2DArray: D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: slice, ArraySize: 1 },
+            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                FirstArraySlice: slice,
+                ArraySize: 1,
+            },
         },
     }
 }
@@ -381,18 +420,25 @@ pub(crate) fn array_srv_desc(format: DXGI_FORMAT, slice: u32) -> D3D11_SHADER_RE
 /// Checks that a CPU frame's planes hold what `setup` reads at the frame's size. Returns the
 /// bytes an upload copies.
 fn check_cpu_planes(frame: &VideoFrame, setup: &PlaneSetup) -> Result<usize, RenderError> {
-    let FrameData::Cpu(planes) = &frame.data else { unreachable!("a CPU frame") };
+    let FrameData::Cpu(planes) = &frame.data else {
+        unreachable!("a CPU frame")
+    };
     let mut bytes = 0;
     for i in 0..setup.planes as usize {
         let size = setup.plane_size(i, frame.width, frame.height);
         let row_bytes = (size.0 as usize).checked_mul(setup.formats[i].bytes_per_texel() as usize);
         let stride = planes.stride(i);
         let needed = stride.checked_mul(size.1 as usize);
-        let (Some(row_bytes), Some(needed), Ok(_)) = (row_bytes, needed, u32::try_from(stride)) else {
-            return Err(RenderError::Unsupported(format!("plane {i}'s size is out of range")));
+        let (Some(row_bytes), Some(needed), Ok(_)) = (row_bytes, needed, u32::try_from(stride))
+        else {
+            return Err(RenderError::Unsupported(format!(
+                "plane {i}'s size is out of range"
+            )));
         };
         if planes.plane(i).len() < needed || stride < row_bytes {
-            return Err(RenderError::Unsupported(format!("plane {i} is smaller than expected")));
+            return Err(RenderError::Unsupported(format!(
+                "plane {i} is smaller than expected"
+            )));
         }
         bytes += needed;
     }
@@ -412,7 +458,11 @@ impl Renderer {
             d.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps))?;
 
             let mut cbuffer = None;
-            d.CreateBuffer(&constant_buffer_desc(std::mem::size_of::<ShaderParams>()), None, Some(&mut cbuffer))?;
+            d.CreateBuffer(
+                &constant_buffer_desc(std::mem::size_of::<ShaderParams>()),
+                None,
+                Some(&mut cbuffer),
+            )?;
 
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -496,8 +546,13 @@ impl Renderer {
             lut_bytes: assets.lut_bytes,
             titles: assets.titles,
             title_bytes: assets.title_bytes,
-            accumulator_bytes: self.compositor.as_ref().map_or(0, Compositor::accumulator_bytes),
-            readback_slots: self.in_flight.len() + self.spare_targets.len() + usize::from(self.readback_targets.is_some()),
+            accumulator_bytes: self
+                .compositor
+                .as_ref()
+                .map_or(0, Compositor::accumulator_bytes),
+            readback_slots: self.in_flight.len()
+                + self.spare_targets.len()
+                + usize::from(self.readback_targets.is_some()),
             in_flight: self.in_flight.len(),
             held_frames: held,
             upload_sets_made: self.upload_sets_made,
@@ -509,7 +564,10 @@ impl Renderer {
     /// Classifies a failed submission: when the device is gone, releases everything and says
     /// so; otherwise passes the error on.
     pub(crate) fn on_error(&mut self, e: RenderError) -> RenderError {
-        if matches!(e, RenderError::Params(_) | RenderError::TargetChanged | RenderError::DeviceLost(_)) {
+        if matches!(
+            e,
+            RenderError::Params(_) | RenderError::TargetChanged | RenderError::DeviceLost(_)
+        ) {
             return e;
         }
         match self.dev.lost() {
@@ -551,7 +609,11 @@ impl Renderer {
         setup: &PlaneSetup,
     ) -> Result<([ID3D11ShaderResourceView; 2], (u32, u32)), RenderError> {
         let now = self.submission;
-        let key = (native.handle as usize, native.slice, [setup.formats[0], setup.formats[1]]);
+        let key = (
+            native.handle as usize,
+            native.slice,
+            [setup.formats[0], setup.formats[1]],
+        );
         if let Some(e) = self.srvs.iter_mut().find(|e| e.key == key) {
             e.last_use = now;
             return Ok((e.views.clone(), e.size));
@@ -559,9 +621,13 @@ impl Renderer {
         // SAFETY: `GpuSurface` implementations guarantee a null handle or a live
         // `ID3D11Texture2D` for a D3D11 surface. QueryInterface checks that it is one.
         let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&native.handle) }
-            .ok_or_else(|| RenderError::Unsupported("the surface has no Direct3D 11 texture".into()))?
+            .ok_or_else(|| {
+                RenderError::Unsupported("the surface has no Direct3D 11 texture".into())
+            })?
             .cast::<ID3D11Texture2D>()
-            .map_err(|e| RenderError::Unsupported(format!("the surface's handle is not a 2D texture ({e})")))?;
+            .map_err(|e| {
+                RenderError::Unsupported(format!("the surface's handle is not a 2D texture ({e})"))
+            })?;
         // Views of another device's texture are undefined in the driver (the runtime checks
         // only with the debug layer) and can corrupt memory: refuse them.
         if !owned_by(&texture, &self.dev.device) {
@@ -588,12 +654,24 @@ impl Renderer {
             views.push(srv.expect("srv"));
         }
         if self.srvs.len() >= SRV_CACHE {
-            let oldest = self.srvs.iter().enumerate().min_by_key(|(_, e)| e.last_use).map(|(i, _)| i).unwrap();
+            let oldest = self
+                .srvs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_use)
+                .map(|(i, _)| i)
+                .unwrap();
             self.srvs.swap_remove(oldest);
         }
         let views: [ID3D11ShaderResourceView; 2] = [views[0].clone(), views[1].clone()];
         let size = (desc.Width, desc.Height);
-        self.srvs.push(SrvEntry { key, _texture: texture, views: views.clone(), size, last_use: now });
+        self.srvs.push(SrvEntry {
+            key,
+            _texture: texture,
+            views: views.clone(),
+            size,
+            last_use: now,
+        });
         Ok((views, size))
     }
 
@@ -647,13 +725,24 @@ impl Renderer {
     /// Copies a CPU frame's planes into upload set `set`. Inside the context lock; the planes
     /// were checked by [`check_cpu_planes`] for this set's shape.
     pub(crate) fn write_upload(&self, set: usize, frame: &VideoFrame) {
-        let FrameData::Cpu(planes) = &frame.data else { unreachable!("a CPU frame") };
+        let FrameData::Cpu(planes) = &frame.data else {
+            unreachable!("a CPU frame")
+        };
         for (i, texture) in self.uploads[set].textures.iter().enumerate() {
             let data = planes.plane(i);
             let pitch = planes.stride(i) as u32;
             // SAFETY: `data` holds the plane's rows of `pitch` bytes, each at least a texture
             // row (checked before the lock was taken).
-            unsafe { self.dev.context.UpdateSubresource(texture, 0, None, data.as_ptr() as *const c_void, pitch, 0) };
+            unsafe {
+                self.dev.context.UpdateSubresource(
+                    texture,
+                    0,
+                    None,
+                    data.as_ptr() as *const c_void,
+                    pitch,
+                    0,
+                )
+            };
         }
     }
 
@@ -668,10 +757,13 @@ impl Renderer {
         direct: Option<(OutputEncoding, Option<u8>)>,
     ) -> Result<BoundFile, RenderError> {
         let frame = file.frame;
-        let setup = PlaneSetup::for_layout(&frame.layout)
-            .ok_or_else(|| RenderError::Unsupported(format!("pixel format {}", frame.layout.format)))?;
+        let setup = PlaneSetup::for_layout(&frame.layout).ok_or_else(|| {
+            RenderError::Unsupported(format!("pixel format {}", frame.layout.format))
+        })?;
         let v = frame.visible;
-        let inside = |start: u32, len: u32, total: u32| u64::from(start) + u64::from(len) <= u64::from(total);
+        let inside = |start: u32, len: u32, total: u32| {
+            u64::from(start) + u64::from(len) <= u64::from(total)
+        };
         if !inside(v.x, v.width, frame.width) || !inside(v.y, v.height, frame.height) {
             return Err(RenderError::Unsupported(format!(
                 "visible region {v:?} outside the {}x{} picture",
@@ -681,7 +773,10 @@ impl Renderer {
         let (views, tex_size, zero_copy, upload) = match &frame.data {
             FrameData::Gpu(surface) => {
                 if surface.api() != GpuApi::D3D11 {
-                    return Err(RenderError::Unsupported(format!("{:?} surface", surface.api())));
+                    return Err(RenderError::Unsupported(format!(
+                        "{:?} surface",
+                        surface.api()
+                    )));
                 }
                 let (views, size) = self.gpu_views(surface.native(), &setup)?;
                 if frame.width > size.0 || frame.height > size.1 {
@@ -701,25 +796,52 @@ impl Renderer {
                 let (set, upload) = match self.scratch.uploaded.iter().find(|(k, _)| *k == key) {
                     Some(&(_, set)) => (set, None),
                     None => {
-                        let set = self.acquire_upload(UploadShape::of(&setup, frame.width, frame.height))?;
+                        let set = self.acquire_upload(UploadShape::of(
+                            &setup,
+                            frame.width,
+                            frame.height,
+                        ))?;
                         self.scratch.uploaded.push((key, set));
                         (set, Some((set, bytes)))
                     }
                 };
-                (self.uploads[set].views.clone(), (frame.width, frame.height), false, upload)
+                (
+                    self.uploads[set].views.clone(),
+                    (frame.width, frame.height),
+                    false,
+                    upload,
+                )
             }
         };
-        let placed = place(frame.visible, tex_size, file.rotation, file.pixel_aspect, canvas);
-        let chroma = (tex_size.0.div_ceil(setup.chroma_div.0), tex_size.1.div_ceil(setup.chroma_div.1));
+        let placed = place(
+            frame.visible,
+            tex_size,
+            file.rotation,
+            file.pixel_aspect,
+            canvas,
+        );
+        let chroma = (
+            tex_size.0.div_ceil(setup.chroma_div.0),
+            tex_size.1.div_ceil(setup.chroma_div.1),
+        );
         let params = match direct {
-            Some((output, dither)) => build_params(&setup, file.color, file.grade, output, placed.uv, chroma, dither)?,
+            Some((output, dither)) => build_params(
+                &setup, file.color, file.grade, output, placed.uv, chroma, dither,
+            )?,
             None => source_params(&setup, file.color, file.grade, placed.uv, chroma)?,
         };
         let lut = match file.grade.lut.as_ref().filter(|l| l.strength > 0.0) {
             Some(l) => self.assets.lut(&l.lut)?,
             None => self.dummy_lut.clone(),
         };
-        Ok(BoundFile { views, lut, params, fit: placed.fit, zero_copy, upload })
+        Ok(BoundFile {
+            views,
+            lut,
+            params,
+            fit: placed.fit,
+            zero_copy,
+            upload,
+        })
     }
 
     /// Records a draw of `frame` into `rtv`, fitted into a `target` of the given size and
@@ -743,7 +865,16 @@ impl Renderer {
             rotation: look.rotation,
             pixel_aspect: look.pixel_aspect,
         };
-        self.draw_direct(&file, look.output, rtv, target, dither_bits, background, start).map_err(|e| self.on_error(e))
+        self.draw_direct(
+            &file,
+            look.output,
+            rtv,
+            target,
+            dither_bits,
+            background,
+            start,
+        )
+        .map_err(|e| self.on_error(e))
     }
 
     /// The direct draw (today's grade draw): `file` with its own look straight into `rtv`,
@@ -830,10 +961,27 @@ impl Renderer {
         height: u32,
     ) -> Result<RgbaImage, RenderError> {
         let mut pixels = vec![0; width as usize * height as usize * 4];
-        self.readback_into((width, height), DXGI_FORMAT_R8G8B8A8_UNORM, 4, &mut pixels, |r, rtv| {
-            r.draw(frame, look, rtv, (width, height), Some(8), [0.0, 0.0, 0.0, 1.0])
-        })?;
-        Ok(RgbaImage { width, height, pixels })
+        self.readback_into(
+            (width, height),
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            &mut pixels,
+            |r, rtv| {
+                r.draw(
+                    frame,
+                    look,
+                    rtv,
+                    (width, height),
+                    Some(8),
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+            },
+        )?;
+        Ok(RgbaImage {
+            width,
+            height,
+            pixels,
+        })
     }
 
     /// Renders `frame` at export quality into a `width` x `height` RGBA image with 16 bits
@@ -848,7 +996,11 @@ impl Renderer {
     ) -> Result<Rgba16Image, RenderError> {
         let mut pixels = Vec::new();
         self.render_to_rgba16(frame, look, width, height, &mut pixels)?;
-        Ok(Rgba16Image { width, height, pixels })
+        Ok(Rgba16Image {
+            width,
+            height,
+            pixels,
+        })
     }
 
     /// [`Renderer::render_to_image16`] into `out` (resized to `width * height * 4` values,
@@ -865,10 +1017,24 @@ impl Renderer {
         out.resize(width as usize * height as usize * 4, 0);
         // SAFETY: any bytes are a valid u16; the texture holds little-endian values, the
         // byte order of every machine Direct3D 11 runs on.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 2) };
-        self.readback_into((width, height), DXGI_FORMAT_R16G16B16A16_UNORM, 8, bytes, |r, rtv| {
-            r.draw(frame, look, rtv, (width, height), None, [0.0, 0.0, 0.0, 1.0])
-        })
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 2) };
+        self.readback_into(
+            (width, height),
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            8,
+            bytes,
+            |r, rtv| {
+                r.draw(
+                    frame,
+                    look,
+                    rtv,
+                    (width, height),
+                    None,
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+            },
+        )
     }
 
     /// Draws with `draw` into the readback target of `size` and `format`, copies it to the
@@ -881,7 +1047,10 @@ impl Renderer {
         out: &mut [u8],
         draw: impl FnOnce(&mut Renderer, &ID3D11RenderTargetView) -> Result<RenderStats, RenderError>,
     ) -> Result<(), RenderError> {
-        let reuse = self.readback_targets.as_ref().is_some_and(|t| t.size == size && t.format == format);
+        let reuse = self
+            .readback_targets
+            .as_ref()
+            .is_some_and(|t| t.size == size && t.format == format);
         if !reuse {
             self.readback_targets = Some(ReadbackTargets::new(&self.dev.device, size, format)?);
         }
@@ -889,7 +1058,10 @@ impl Renderer {
         let (target, rtv, staging) = (t.target.clone(), t.rtv.clone(), t.staging.clone());
         draw(self, &rtv)?;
         let row_bytes = size.0 as usize * bytes_per_pixel;
-        assert!(out.len() >= row_bytes * size.1 as usize, "readback buffer too small");
+        assert!(
+            out.len() >= row_bytes * size.1 as usize,
+            "readback buffer too small"
+        );
         {
             let _context = self.dev.lock_context();
             // SAFETY: copying between our own textures of one size and format.
@@ -905,8 +1077,23 @@ impl Renderer {
     /// [`Renderer::finish_rgba16`]; pictures come back in the order they were started. With
     /// one picture in flight the GPU renders the next frame while the CPU reads the last.
     /// At most [`Renderer::PIPELINE_DEPTH`] pictures can be in flight.
-    pub fn begin_rgba16(&mut self, frame: &VideoFrame, look: &RenderLook, width: u32, height: u32) -> Result<(), RenderError> {
-        self.begin_with((width, height), |r, rtv| r.draw(frame, look, rtv, (width, height), None, [0.0, 0.0, 0.0, 1.0]))
+    pub fn begin_rgba16(
+        &mut self,
+        frame: &VideoFrame,
+        look: &RenderLook,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        self.begin_with((width, height), |r, rtv| {
+            r.draw(
+                frame,
+                look,
+                rtv,
+                (width, height),
+                None,
+                [0.0, 0.0, 0.0, 1.0],
+            )
+        })
     }
 
     /// Takes a readback slot of `size`, draws into it with `draw`, copies it to its staging
@@ -917,12 +1104,19 @@ impl Renderer {
         draw: impl FnOnce(&mut Renderer, &ID3D11RenderTargetView) -> Result<RenderStats, RenderError>,
     ) -> Result<(), RenderError> {
         if self.in_flight.len() >= Self::PIPELINE_DEPTH {
-            return Err(RenderError::Unsupported("too many pictures in flight; finish one first".into()));
+            return Err(RenderError::Unsupported(
+                "too many pictures in flight; finish one first".into(),
+            ));
         }
         let format = DXGI_FORMAT_R16G16B16A16_UNORM;
-        let slot = match self.spare_targets.iter().position(|t| t.size == size && t.format == format) {
+        let slot = match self
+            .spare_targets
+            .iter()
+            .position(|t| t.size == size && t.format == format)
+        {
             Some(i) => self.spare_targets.swap_remove(i),
-            None => ReadbackTargets::new(&self.dev.device, size, format).map_err(|e| self.on_error(e))?,
+            None => ReadbackTargets::new(&self.dev.device, size, format)
+                .map_err(|e| self.on_error(e))?,
         };
         if let Err(e) = draw(self, &slot.rtv) {
             self.spare_targets.push(slot);
@@ -944,7 +1138,10 @@ impl Renderer {
     /// [`Renderer::begin_plan_rgba16`]) and reads it into `out` (resized to
     /// `width * height * 4` values, RGBA rows). Frames the picture held are released.
     pub fn finish_rgba16(&mut self, out: &mut Vec<u16>) -> Result<(), RenderError> {
-        let mut slot = self.in_flight.pop_front().ok_or_else(|| RenderError::Unsupported("no picture in flight".into()))?;
+        let mut slot = self
+            .in_flight
+            .pop_front()
+            .ok_or_else(|| RenderError::Unsupported("no picture in flight".into()))?;
         let (width, height) = slot.size;
         let row_bytes = width as usize * 8;
         out.resize(width as usize * height as usize * 4, 0);
@@ -1052,14 +1249,21 @@ pub(crate) struct ReadbackTargets {
 
 impl ReadbackTargets {
     /// A render target and a CPU-readable staging copy of it.
-    fn new(d: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<ReadbackTargets, RenderError> {
+    fn new(
+        d: &ID3D11Device,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Result<ReadbackTargets, RenderError> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
             MipLevels: 1,
             ArraySize: 1,
             Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             CPUAccessFlags: 0,
@@ -1142,7 +1346,10 @@ mod tests {
             self
         }
         fn native(&self) -> NativeTexture {
-            NativeTexture { handle: self.0.as_raw(), slice: self.1 }
+            NativeTexture {
+                handle: self.0.as_raw(),
+                slice: self.1,
+            }
         }
     }
 
@@ -1159,7 +1366,10 @@ mod tests {
             MipLevels: 1,
             ArraySize: 2,
             Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: bind,
             CPUAccessFlags: 0,
@@ -1167,12 +1377,16 @@ mod tests {
         };
         let mut tex = None;
         // SAFETY: valid descriptor, no initial data.
-        unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok().and(tex)
+        unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .ok()
+            .and(tex)
     }
 
     /// NV12 where the device can sample it, else R8 (the device check comes first).
     fn pool(dev: &D3d11Device) -> ID3D11Texture2D {
-        texture(dev, DXGI_FORMAT_NV12).or_else(|| texture(dev, DXGI_FORMAT_R8_UNORM)).expect("an R8 texture array")
+        texture(dev, DXGI_FORMAT_NV12)
+            .or_else(|| texture(dev, DXGI_FORMAT_R8_UNORM))
+            .expect("an R8 texture array")
     }
 
     /// An 8-bit 4:2:0 frame of `size` on slice `slice` of `texture`.
@@ -1183,7 +1397,12 @@ mod tests {
             duration: None,
             width: size,
             height: size,
-            visible: Rect { x: 0, y: 0, width: size, height: size },
+            visible: Rect {
+                x: 0,
+                y: 0,
+                width: size,
+                height: size,
+            },
             layout: PixelLayout {
                 format: "nv12".into(),
                 bit_depth: 8,
@@ -1201,9 +1420,17 @@ mod tests {
     }
 
     fn look() -> RenderLook {
-        let profile = ProfileRegistry::with_builtins().get("apple-log").unwrap().clone();
+        let profile = ProfileRegistry::with_builtins()
+            .get("apple-log")
+            .unwrap()
+            .clone();
         RenderLook {
-            color: ColorSetup::from_profile(&profile, Some(YuvMatrix::Bt709), Some(Range::Limited), BitDepth::EIGHT),
+            color: ColorSetup::from_profile(
+                &profile,
+                Some(YuvMatrix::Bt709),
+                Some(Range::Limited),
+                BitDepth::EIGHT,
+            ),
             grade: GradeSettings::default(),
             rotation: 0,
             pixel_aspect: (1, 1),
@@ -1212,28 +1439,46 @@ mod tests {
     }
 
     fn refused(renderer: &mut Renderer, frame: &VideoFrame, why: &str) {
-        let err = renderer.render_to_image(frame, &look(), SIZE, SIZE).unwrap_err().to_string();
+        let err = renderer
+            .render_to_image(frame, &look(), SIZE, SIZE)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains(why), "expected `{why}`: {err}");
     }
 
     #[test]
     fn textures_know_their_device() {
-        let (Some(a), Some(b)) = (warp(), warp()) else { return };
+        let (Some(a), Some(b)) = (warp(), warp()) else {
+            return;
+        };
         let texture = pool(&b);
         assert!(owned_by(&texture, &b.device));
-        assert!(!owned_by(&texture, &a.device), "two devices on one adapter are still two devices");
+        assert!(
+            !owned_by(&texture, &a.device),
+            "two devices on one adapter are still two devices"
+        );
     }
 
     #[test]
     fn another_devices_texture_is_refused_not_drawn() {
-        let (Some(renderer_device), Some(decoder_device)) = (warp(), warp()) else { return };
+        let (Some(renderer_device), Some(decoder_device)) = (warp(), warp()) else {
+            return;
+        };
         let mut renderer = Renderer::new(renderer_device).unwrap();
         let foreign = frame(&pool(&decoder_device));
         for _ in 0..2 {
             refused(&mut renderer, &foreign, "another Direct3D 11 device");
         }
-        assert_eq!(renderer.cached_decoder_views(), 0, "nothing of the foreign texture is kept");
-        assert!(renderer.begin_rgba16(&foreign, &look(), SIZE, SIZE).is_err());
+        assert_eq!(
+            renderer.cached_decoder_views(),
+            0,
+            "nothing of the foreign texture is kept"
+        );
+        assert!(
+            renderer
+                .begin_rgba16(&foreign, &look(), SIZE, SIZE)
+                .is_err()
+        );
         assert_eq!(renderer.pictures_in_flight(), 0);
     }
 
@@ -1255,12 +1500,18 @@ mod tests {
             Some(unbound) => refused(&mut renderer, &frame(&unbound), "not shader-readable"),
             None => eprintln!("skipping the unbound case: WARP can't make that NV12 texture"),
         }
-        refused(&mut renderer, &frame_on(&nv12, 1, SIZE * 2), "128x128 frame on a 64x64");
+        refused(
+            &mut renderer,
+            &frame_on(&nv12, 1, SIZE * 2),
+            "128x128 frame on a 64x64",
+        );
         let mut outside = frame(&nv12);
         outside.visible.x = 8;
         refused(&mut renderer, &outside, "visible region");
         // The same texture, slice and size as the decoder made them draws.
-        renderer.render_to_image(&frame(&nv12), &look(), SIZE, SIZE).unwrap();
+        renderer
+            .render_to_image(&frame(&nv12), &look(), SIZE, SIZE)
+            .unwrap();
         assert_eq!(renderer.cached_decoder_views(), 1);
     }
 }

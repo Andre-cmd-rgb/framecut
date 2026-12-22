@@ -15,7 +15,11 @@ fn main() {
     let a = media.join("A001_06150834_C076.mov");
     let b = media.join("A001_06150832_C075.mov");
     for held in [2u16, 8, 22] {
-        let prefs = DecodePreferences { device: Some(dev.clone() as Arc<dyn GpuDevice>), frames_held: held, ..Default::default() };
+        let prefs = DecodePreferences {
+            device: Some(dev.clone() as Arc<dyn GpuDevice>),
+            frames_held: held,
+            ..Default::default()
+        };
         // A background decode loop on clip A, timing each frame.
         let stop = Arc::new(AtomicBool::new(false));
         let worst = {
@@ -25,7 +29,9 @@ fn main() {
                 let mut worst = Duration::ZERO;
                 while !stop.load(Ordering::Relaxed) {
                     let t = Instant::now();
-                    if s.next_frame().unwrap().is_none() { break; }
+                    if s.next_frame().unwrap().is_none() {
+                        break;
+                    }
                     worst = worst.max(t.elapsed());
                     std::thread::sleep(Duration::from_millis(8));
                 }
@@ -42,6 +48,11 @@ fn main() {
         std::thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Relaxed);
         let worst = worst.join().unwrap();
-        println!("frames_held {held:2}: open {:6.1} ms, first frame {:6.1} ms, worst concurrent frame {:6.1} ms", open.as_secs_f64() * 1e3, first.as_secs_f64() * 1e3, worst.as_secs_f64() * 1e3);
+        println!(
+            "frames_held {held:2}: open {:6.1} ms, first frame {:6.1} ms, worst concurrent frame {:6.1} ms",
+            open.as_secs_f64() * 1e3,
+            first.as_secs_f64() * 1e3,
+            worst.as_secs_f64() * 1e3
+        );
     }
 }

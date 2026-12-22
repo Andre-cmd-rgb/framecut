@@ -354,4 +354,3 @@ fn continues(track: &Track, prev: &Clip, clip: &Clip) -> bool {
         && prev.source_out() == clip.source_in
         && track.transition_from(prev.id).is_none()
 }
-

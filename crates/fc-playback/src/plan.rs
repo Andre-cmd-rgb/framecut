@@ -543,7 +543,8 @@ impl FramePlan<'_> {
                         a.key == b.key
                             && a.rotation == b.rotation
                             && a.pixel_aspect == b.pixel_aspect
-                            && (fa.width, fa.height, fa.visible) == (fb.width, fb.height, fb.visible)
+                            && (fa.width, fa.height, fa.visible)
+                                == (fb.width, fb.height, fb.visible)
                     }
                     (None, None) => true,
                     _ => false,

@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
 use fc_core::{ClipId, MediaId, Rounding, Time, TrackId};
 use fc_timeline::{Edge, Edit, Sequence, TrackFlags, TrackKind};
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    FontWeight, Hitbox, HitboxBehavior, Hsla, IntoElement, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, Styled, TextAlign, TextRun, TruncateFrom, WeakEntity, Window, canvas, div, fill,
-    point, prelude::*, px, quad, size, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle,
+    DispatchPhase, FontWeight, Hitbox, HitboxBehavior, Hsla, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, Styled, TextAlign, TextRun, TruncateFrom, WeakEntity,
+    Window, canvas, div, fill, point, prelude::*, px, quad, size, transparent_black,
 };
 
 use crate::commands;
@@ -41,8 +41,8 @@ use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
 use crate::ui::{
-    HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, header_note, header_title,
-    icon_button, icon_toggle, keycap, panel_header, separator, tooltip,
+    HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, header_note, header_title, icon_button,
+    icon_toggle, keycap, panel_header, separator, tooltip,
 };
 use crate::workspace::{ViewerMode, Workspace};
 
@@ -257,7 +257,10 @@ impl LaneCache {
         let rate = seq.frame_rate().as_rational();
         let frames = |t: Time| (t.seconds() * rate).to_f64();
         let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
-        let order = video.into_iter().rev().chain(seq.tracks_of(TrackKind::Audio));
+        let order = video
+            .into_iter()
+            .rev()
+            .chain(seq.tracks_of(TrackKind::Audio));
         let mut cache = LaneCache {
             duration: seq.duration(),
             ..LaneCache::default()
@@ -566,7 +569,11 @@ impl Workspace {
             0.0
         };
         self.set_autoscroll(over, cx);
-        let lx = if width > 0.0 { lx.clamp(0.0, width) } else { lx };
+        let lx = if width > 0.0 {
+            lx.clamp(0.0, width)
+        } else {
+            lx
+        };
         let mut t = self.tl.scale.time_at_x(lx, Rounding::Down);
         if self.tl.snapping != modifiers.alt {
             t = snap_to(t, &self.tl.scrub_targets, self.snap_threshold()).0;
@@ -1009,7 +1016,11 @@ impl Workspace {
         } else {
             // A wheel line moves a thirtieth of the lanes, at least 24 px.
             let line = (width / 30.0).max(24.0);
-            let (dx, dy) = if lines { (dx * line, dy * line) } else { (dx, dy) };
+            let (dx, dy) = if lines {
+                (dx * line, dy * line)
+            } else {
+                (dx, dy)
+            };
             let (along, down) = if e.modifiers.shift || !overflow {
                 // Shift, or tracks with nothing to scroll down to: a vertical swipe or wheel
                 // scrolls along the timeline.
@@ -1239,7 +1250,11 @@ impl Workspace {
     /// Track headers and clip lanes: the timeline's cached panel. The lanes are one painted
     /// element: only clips within the visible frames are worked out, and nothing is laid out
     /// per clip, so the rebuild a scroll or a zoom needs stays cheap.
-    pub(crate) fn render_lanes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_lanes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
@@ -1262,7 +1277,10 @@ impl Workspace {
         let mut top = 0.0f32;
         for track in &tracks {
             let h = self.row_height(track.kind);
-            headers.push(self.render_track_header(track, h, &theme, cx).into_any_element());
+            headers.push(
+                self.render_track_header(track, h, &theme, cx)
+                    .into_any_element(),
+            );
             let flags = track.flags;
             let dim = if flags.muted { 0.45 } else { 1.0 };
             for c in &track.clips[visible(&track.clips, from, to)] {
@@ -1311,18 +1329,9 @@ impl Workspace {
                     self.head_frame(c.media, c.source_in, false)
                         .map_or(Head::None, Head::Image)
                 };
-                clips.extend(self.clip_paint(
-                    &c,
-                    *p,
-                    track.kind,
-                    top,
-                    h,
-                    width,
-                    head,
-                    dim,
-                    false,
-                    &theme,
-                ));
+                clips.extend(
+                    self.clip_paint(&c, *p, track.kind, top, h, width, head, dim, false, &theme),
+                );
             }
             rows.push(RowPaint {
                 top,
@@ -1446,7 +1455,11 @@ impl Workspace {
 
     /// The ruler's ticks, labels and marked range: a cached panel, redrawn for a zoom, a
     /// scroll or new marks only. A press scrubs. The playhead is drawn over it.
-    pub(crate) fn render_ruler(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_ruler(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
         let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
@@ -2049,7 +2062,9 @@ fn paint_label(
             TruncateFrom::End,
         );
         let len = cut.len();
-        line = window.text_system().shape_line(cut, size, &[run(len)], None);
+        line = window
+            .text_system()
+            .shape_line(cut, size, &[run(len)], None);
     }
     let _ = line.paint(origin, px(LABEL_H), TextAlign::Left, None, window, cx);
 }
@@ -2179,9 +2194,8 @@ mod tests {
         assert_eq!(near.left, -3.0);
         assert!(!near.cut_left);
 
-        let at = |left: f32, width: f32| {
-            Bounds::new(point(px(left), px(3.)), size(px(width), px(38.)))
-        };
+        let at =
+            |left: f32, width: f32| Bounds::new(point(px(left), px(3.)), size(px(width), px(38.)));
         let span = |zone: Option<Bounds<Pixels>>| zone.map(|z| (z.origin.x, z.size.width));
         let (head, tail) = edge_zones(at(100., 200.), (true, true));
         assert_eq!(head, Some(at(100., EDGE_GRAB)));
@@ -2203,14 +2217,15 @@ mod tests {
     fn lane_cache_finds_visible_clips_and_labels_fit() {
         let d = crate::demo::demo();
         let seq = d.project.sequence(0).unwrap();
-        let cache = LaneCache::build(seq, |c| {
-            crate::names::clip_name(c, &d.media, &d.project)
-        });
+        let cache = LaneCache::build(seq, |c| crate::names::clip_name(c, &d.media, &d.project));
         // V2 on top, then V1, A1, A2.
         let labels: Vec<&str> = cache.tracks.iter().map(|t| t.label.as_ref()).collect();
         assert_eq!(labels, ["V2", "V1", "A1", "A2"]);
         assert_eq!(cache.shots, 5);
-        assert_eq!(cache.clips, seq.tracks().map(|t| t.clips().len()).sum::<usize>());
+        assert_eq!(
+            cache.clips,
+            seq.tracks().map(|t| t.clips().len()).sum::<usize>()
+        );
         let v1 = &cache.tracks[1].clips;
         assert!(v1.windows(2).all(|w| w[0].end_f <= w[1].start_f));
         // The whole timeline: every clip. One frame inside the third clip: only it.

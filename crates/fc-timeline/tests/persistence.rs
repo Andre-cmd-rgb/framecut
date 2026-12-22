@@ -180,7 +180,10 @@ fn empty_files_and_damaged_projects_may_be_replaced() {
     // doesn't make a project binary data that no save may replace.
     let mut named = fx.p.clone();
     named.set_id(ProjectId::new());
-    let named_json = named.to_json().unwrap().replace("\"Main\"", "\"Caf\u{e9}\"");
+    let named_json = named
+        .to_json()
+        .unwrap()
+        .replace("\"Main\"", "\"Caf\u{e9}\"");
     let at = named_json.find("Caf\u{e9}").unwrap() + 4;
     for (name, bytes) in [
         ("cut-in-char.framecut", named_json.as_bytes()[..at].to_vec()),
@@ -216,7 +219,9 @@ fn a_damaged_version_never_replaces_a_good_backup() {
     let cut = &current[..current.len() / 2];
     fs::write(&path, cut).unwrap();
     let other = sample();
-    let saved = other.p.save_with(&path, SaveOptions::new(Expect::AnyProject));
+    let saved = other
+        .p
+        .save_with(&path, SaveOptions::new(Expect::AnyProject));
     let saved = saved.unwrap();
     assert_eq!(saved.backup, None, "the damaged version was not kept");
     assert_eq!(fs::read(&backup).unwrap(), good, "the good backup is kept");
@@ -799,7 +804,11 @@ fn times_stay_within_conversion_range() {
     let mut v: Value = serde_json::from_str(&json).unwrap();
     v["media"][2]["duration"] = over.clone();
     let loaded = Project::from_json(&v.to_string()).unwrap();
-    assert_eq!(loaded.media_ref(long).unwrap().duration, None, "read as unknown");
+    assert_eq!(
+        loaded.media_ref(long).unwrap().duration,
+        None,
+        "read as unknown"
+    );
     let mut fx = sample();
     let shot = fx.shot;
     fx.p.media_mut(shot).unwrap().duration = Some(Time::from_secs_int(1 << 40));

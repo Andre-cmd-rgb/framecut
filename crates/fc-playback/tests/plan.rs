@@ -18,13 +18,13 @@ use fc_media::{
     DecodePreferences, FrameData, MediaError, MediaProvider, PixelLayout, ProviderRegistry, Rect,
     SourceDescription, VideoFrame, VideoSession, VideoSessionInfo,
 };
+use fc_playback::grade::{GradeParams, LutCache};
+use fc_playback::plan::Resolve;
 use fc_playback::plan::{
     Accepted, CursorPool, Evaluator, Horizon, Input, LookTable, Mix, PictureState, Prewarm,
     Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleNeed, TitlePrep, bind,
     decode_slot, open_run, wanted_frames,
 };
-use fc_playback::plan::Resolve;
-use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::{ResolvedSource, SourceResolver};
 use fc_power::{CompositionLimits, PreviewCeiling};
 use fc_render::{ColorSetup, Finish};
@@ -292,7 +292,11 @@ impl MediaProvider for Files {
 
 fn color() -> ColorSetup {
     let profiles = ProfileRegistry::with_builtins();
-    let profile = &profiles.profiles().next().expect("a built-in profile").profile;
+    let profile = &profiles
+        .profiles()
+        .next()
+        .expect("a built-in profile")
+        .profile;
     ColorSetup::from_profile(profile, None, None, BitDepth::EIGHT)
 }
 
@@ -606,7 +610,12 @@ fn check_parity(program: &Program) {
                 break;
             }
         }
-        assert_eq!(slot.layers.len(), want.len(), "frame {n}: {:?}", slot.layers);
+        assert_eq!(
+            slot.layers.len(),
+            want.len(),
+            "frame {n}: {:?}",
+            slot.layers
+        );
         layers_seen += want.len();
         for (got, (track, sides, join, covers)) in slot.layers.iter().zip(&want) {
             assert_eq!(got.track, *track, "frame {n}");
@@ -674,7 +683,12 @@ fn busy(rate: FrameRate) -> Tl {
     tl.opacity(solid, Opacity::new(0.5).with_fades(f4, f4));
     let m = tl.place(1, b, 1000, 130, 30);
     tl.opacity(m, Opacity::new(0.75).with_fades(f8, Time::ZERO));
-    tl.generator(1, Generator::new("particles", 1, serde_json::json!({})), 160, 10);
+    tl.generator(
+        1,
+        Generator::new("particles", 1, serde_json::json!({})),
+        160,
+        10,
+    );
 
     // A hidden track over everything changes nothing.
     tl.place(2, a, 0, 0, 200);
@@ -1006,7 +1020,11 @@ fn resolving_again_shares_aliases_and_discards_relinked_pictures() {
     let failure = slot.error.clone().expect("the top picture failed");
     sources.insert(a, tl.names.original(b).unwrap());
     sources.resolve_slot(&mut slot, &tl.names);
-    assert_eq!(slot.error.as_ref(), Some(&failure), "the unchanged side is still failed");
+    assert_eq!(
+        slot.error.as_ref(),
+        Some(&failure),
+        "the unchanged side is still failed"
+    );
     sources.invalidate();
     sources.resolve_slot(&mut slot, &Names::default());
     assert!(slot.error.is_some() && slot.is_sealed());
@@ -1124,8 +1142,21 @@ fn a_same_file_dissolve_decodes_with_two_cursors_without_seeking_again() {
     pool.begin(program.id(), 1);
     let mut both = 0;
     for n in 0..program.frames() {
-        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
-        assert!(slot.is_sealed() && slot.error.is_none(), "frame {n}: {:?}", slot.error);
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
+        assert!(
+            slot.is_sealed() && slot.error.is_none(),
+            "frame {n}: {:?}",
+            slot.error
+        );
         let layer = slot.layers[0];
         let out = shown(&slot, &layer.a);
         let inc = layer.b.and_then(|b| shown(&slot, &b));
@@ -1174,12 +1205,29 @@ fn pictures_are_the_last_frame_at_or_before_the_wanted_time() {
     pool.begin(program.id(), 1);
     let mut keys = Vec::new();
     for n in 0..30 {
-        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
         let wanted = origin + tl.f(n);
-        let Input::File { wanted_pts, picture, .. } = slot.layers[0].a.input else {
+        let Input::File {
+            wanted_pts,
+            picture,
+            ..
+        } = slot.layers[0].a.input
+        else {
             panic!()
         };
-        assert_eq!(wanted_pts, wanted, "the source's start plus the source time");
+        assert_eq!(
+            wanted_pts, wanted,
+            "the source's start plus the source time"
+        );
         let p = slot.picture(picture).unwrap();
         let expect = *pts.iter().rev().find(|&&t| t <= wanted).unwrap();
         assert_eq!(p.actual_pts, expect, "frame {n}");
@@ -1248,10 +1296,21 @@ fn handles_are_prepared_before_a_transition() {
     pool.begin(program.id(), 1);
     assert_eq!(pool.expect(horizon.peak()), Ok(7));
     for n in 0..program.frames() {
-        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
         if n == *asked {
             let source = sources.resolve(pb.media, &tl.names).unwrap().clone();
-            let job = pool.prepare(pb.run, &source, pb.source_time, pb.frame).unwrap();
+            let job = pool
+                .prepare(pb.run, &source, pb.source_time, pb.frame)
+                .unwrap();
             assert!(pool.is_opening(run_b));
             let reply = open_run(job, &providers, &|_| false);
             assert_eq!(pool.accept(reply), Accepted::Ready);
@@ -1292,7 +1351,16 @@ fn stale_opener_replies_are_rejected() {
     // Its session is kept idle and still serves the run, at the new position.
     let mut eval = Evaluator::new(&program);
     let mut slot = program.slot();
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 70, 2);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        70,
+        2,
+    );
     assert_eq!(shown(&slot, &slot.layers[0].a), Some((2, 122)));
     assert_eq!(tl.fake("b.mov").opens(), 1);
 
@@ -1303,7 +1371,10 @@ fn stale_opener_replies_are_rejected() {
     pool.release(run_b);
     let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
     pool.begin(edited.id(), 3);
-    assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Stale);
+    assert_eq!(
+        pool.accept(open_run(job, &providers, &|_| false)),
+        Accepted::Stale
+    );
     let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
     let cancelled = open_run(job, &providers, &|_| true);
     pool.begin(edited.id(), 4);
@@ -1313,13 +1384,23 @@ fn stale_opener_replies_are_rejected() {
     pool.begin(edited.id(), 5);
     let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
     pool.clear();
-    assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Stale);
+    assert_eq!(
+        pool.accept(open_run(job, &providers, &|_| false)),
+        Accepted::Stale
+    );
     assert_eq!(pool.sessions(), 0);
-    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0, "every decoder closed");
+    assert_eq!(
+        lib.sessions.load(Ordering::SeqCst),
+        0,
+        "every decoder closed"
+    );
 
     // A current reply prepares the run.
     let job = pool.prepare(run_b, &source, tl.f(100), 48).unwrap();
-    assert_eq!(pool.accept(open_run(job, &providers, &|_| false)), Accepted::Ready);
+    assert_eq!(
+        pool.accept(open_run(job, &providers, &|_| false)),
+        Accepted::Ready
+    );
     assert!(pool.is_ready(run_b));
 }
 
@@ -1598,10 +1679,34 @@ fn one_held_surface_per_distinct_picture_even_after_close() {
     assert_eq!(pool.frames().overflow(), 0);
     pool.clear();
     assert_eq!(pool.held_surfaces(), 7);
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut next, 60, 1);
-    assert!(next.is_empty() && next.error.is_none(), "a gap needs no decoder");
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut next, 61, 1);
-    assert!(!next.is_empty() && next.error.is_none(), "a solid needs no decoder");
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut next,
+        60,
+        1,
+    );
+    assert!(
+        next.is_empty() && next.error.is_none(),
+        "a gap needs no decoder"
+    );
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut next,
+        61,
+        1,
+    );
+    assert!(
+        !next.is_empty() && next.error.is_none(),
+        "a solid needs no decoder"
+    );
     queued.drain(..3);
     assert_eq!(pool.held_surfaces(), 6);
     drop(queued);
@@ -1722,10 +1827,25 @@ fn the_ledger_stays_within_its_ceilings() {
     let mut slot = program.slot();
     pool.begin(program.id(), 1);
     for n in 0..96 {
-        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
         assert!(slot.error.is_none(), "frame {n}: {:?}", slot.error);
-        assert!(pool.sessions() <= usize::from(limits.max_sessions), "frame {n}");
-        assert!(pool.held_surfaces() <= u32::from(limits.max_extra_surfaces), "frame {n}");
+        assert!(
+            pool.sessions() <= usize::from(limits.max_sessions),
+            "frame {n}"
+        );
+        assert!(
+            pool.held_surfaces() <= u32::from(limits.max_extra_surfaces),
+            "frame {n}"
+        );
         assert!(lib.sessions.load(Ordering::SeqCst) <= usize::from(limits.max_sessions));
     }
     assert_eq!(pool.stats().opens, 1, "later files switch the idle decoder");
@@ -1749,13 +1869,37 @@ fn the_ledger_stays_within_its_ceilings() {
     assert!(slot.error.is_some());
     assert!(pool.sessions() <= usize::from(limits.max_sessions));
     let run_x = program.run_of(x).unwrap();
-    assert!(pool.prepare(RunId(run_x.0 + 1000), &source, Time::ZERO, 200).is_none());
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 95, 1);
-    assert!(slot.error.is_none(), "one overload must not poison later frames");
+    assert!(
+        pool.prepare(RunId(run_x.0 + 1000), &source, Time::ZERO, 200)
+            .is_none()
+    );
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        95,
+        1,
+    );
+    assert!(
+        slot.error.is_none(),
+        "one overload must not poison later frames"
+    );
     // Starting ceilings fit all three.
     pool.set_limits(CompositionLimits::STARTING);
     pool.begin(program.id(), 2);
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 130, 2);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        130,
+        2,
+    );
     assert!(slot.error.is_none(), "{:?}", slot.error);
     assert!(pool.held_surfaces() <= u32::from(CompositionLimits::STARTING.max_extra_surfaces));
 }
@@ -1776,22 +1920,58 @@ fn a_failing_run_is_retried_once_per_epoch() {
     let mut slot = program.slot();
     pool.begin(program.id(), 1);
     for n in 0..9 {
-        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
         assert!(slot.error.is_none());
     }
     // Frame 9 needs frame 10 decoded next: the session fails, a fresh one fails too.
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 9, 1);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        9,
+        1,
+    );
     let error = slot.error.clone().expect("the run failed");
     assert!(error.contains("corrupt frame"), "{error}");
     assert_eq!(file.opens(), 2);
     for n in 10..20 {
-        produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, n, 1);
+        produce(
+            &mut eval,
+            &mut sources,
+            &mut pool,
+            &tl.names,
+            &providers,
+            &mut slot,
+            n,
+            1,
+        );
         assert!(matches!(slot.pictures[0], PictureState::Failed(_)));
     }
     assert_eq!(file.opens(), 2, "no retry loop");
     // The next epoch tries again.
     pool.begin(program.id(), 2);
-    produce(&mut eval, &mut sources, &mut pool, &tl.names, &providers, &mut slot, 0, 2);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        0,
+        2,
+    );
     assert!(slot.error.is_none());
     assert_eq!(file.opens(), 3);
 }
@@ -1913,7 +2093,10 @@ fn titles_rasterize_once_per_size_off_the_caller_thread() {
     }
     // Fading in from nothing, the first two show from their second frame.
     assert_eq!(
-        needs.iter().map(|n| (n.title.0, n.frame)).collect::<Vec<_>>(),
+        needs
+            .iter()
+            .map(|n| (n.title.0, n.frame))
+            .collect::<Vec<_>>(),
         [(0, 1), (1, 49), (2, 72)],
         "each title once, as it comes into view"
     );
@@ -1926,13 +2109,18 @@ fn titles_rasterize_once_per_size_off_the_caller_thread() {
     assert!(prep.generation() >= 3);
     let bindings = prep.bindings(&program, w, h);
     assert!(bindings.is_complete());
-    let view = bindings.get(needs[0].title).expect("a title with text draws");
+    let view = bindings
+        .get(needs[0].title)
+        .expect("a title with text draws");
     assert!(view.crop.width > 0 && view.crop.width <= w);
     assert_eq!(
         view.pixels.len(),
         view.crop.width as usize * view.crop.height as usize * 4
     );
-    assert!(bindings.get(needs[2].title).is_none(), "an empty title draws nothing");
+    assert!(
+        bindings.get(needs[2].title).is_none(),
+        "an empty title draws nothing"
+    );
     // Asked again at the same size: nothing new to do.
     assert!(prep.request(&program, needs[0].title, w, h));
     // A frame plan binds it: the title side's crop, at the title's opacity.
@@ -2035,13 +2223,15 @@ fn warm_planning_scheduling_binding_and_decoding_allocate_nothing() {
         counts
     };
     let warm = pass(1);
-    assert!(warm.iter().sum::<u64>() > 0, "the first pass grows the buffers");
+    assert!(
+        warm.iter().sum::<u64>() > 0,
+        "the first pass grows the buffers"
+    );
     // A second pass settles how many frame cells are in use at once.
     pass(2);
     let steady = pass(3);
     assert_eq!(
-        steady,
-        [0; 6],
+        steady, [0; 6],
         "allocations per stage: evaluate, resolve, decode, looks, bind, horizon"
     );
     assert_eq!(pool.frames().overflow(), 0);

@@ -34,9 +34,12 @@ fn translate(label: &str, source: &str, out: &Path, stem: &str) {
         Ok(m) => m,
         Err(e) => panic!("{label}: {}", e.emit_to_string(source)),
     };
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{label} validation: {e:?}"));
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{label} validation: {e:?}"));
 
     // HLSL for Direct3D 11.
     let options = naga::back::hlsl::Options {
@@ -46,22 +49,37 @@ fn translate(label: &str, source: &str, out: &Path, stem: &str) {
     let mut hlsl = String::new();
     let pipeline_options = Default::default();
     let mut writer = naga::back::hlsl::Writer::new(&mut hlsl, &options, &pipeline_options);
-    let reflection =
-        writer.write(&module, &info, None).unwrap_or_else(|e| panic!("{label}: HLSL translation: {e:?}"));
+    let reflection = writer
+        .write(&module, &info, None)
+        .unwrap_or_else(|e| panic!("{label}: HLSL translation: {e:?}"));
     let mut names = Vec::new();
     for (i, ep) in module.entry_points.iter().enumerate() {
-        let name = reflection.entry_point_names[i].as_ref().expect("entry point name").clone();
-        names.push(format!("pub const {}: &str = \"{}\";", ep.name.to_uppercase(), name));
+        let name = reflection.entry_point_names[i]
+            .as_ref()
+            .expect("entry point name")
+            .clone();
+        names.push(format!(
+            "pub const {}: &str = \"{}\";",
+            ep.name.to_uppercase(),
+            name
+        ));
     }
-    let hlsl =
-        hlsl_samplers::d3d11_samplers(&hlsl).unwrap_or_else(|e| panic!("{label}: HLSL for Direct3D 11: {e}"));
+    let hlsl = hlsl_samplers::d3d11_samplers(&hlsl)
+        .unwrap_or_else(|e| panic!("{label}: HLSL for Direct3D 11: {e}"));
     std::fs::write(out.join(format!("{stem}.hlsl")), &hlsl).unwrap();
-    std::fs::write(out.join(format!("{stem}_entry_points.rs")), names.join("\n")).unwrap();
+    std::fs::write(
+        out.join(format!("{stem}_entry_points.rs")),
+        names.join("\n"),
+    )
+    .unwrap();
 
     // Portability checks: MSL (Metal) and SPIR-V (Vulkan) must translate too.
     let mut msl = String::new();
     let pipeline = naga::back::msl::PipelineOptions::default();
-    let msl_options = naga::back::msl::Options { fake_missing_bindings: true, ..Default::default() };
+    let msl_options = naga::back::msl::Options {
+        fake_missing_bindings: true,
+        ..Default::default()
+    };
     naga::back::msl::Writer::new(&mut msl)
         .write(&module, &info, &msl_options, &pipeline)
         .unwrap_or_else(|e| panic!("{label}: MSL translation: {e:?}"));

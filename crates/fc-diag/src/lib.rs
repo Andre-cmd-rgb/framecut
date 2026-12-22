@@ -595,7 +595,10 @@ mod tests {
             path.file_name().is_some_and(|n| n == "framecut.dmp")
         }
         next.add_crash_dump_dir(dumps.as_path(), |_| false);
-        assert!(next.crash_dumps_since(0).is_empty(), "the filter knows none");
+        assert!(
+            next.crash_dumps_since(0).is_empty(),
+            "the filter knows none"
+        );
         next.add_crash_dump_dir(dumps.as_path(), ours);
         assert_eq!(
             next.crash_dumps_since(crashes[0].started_unix_ms),

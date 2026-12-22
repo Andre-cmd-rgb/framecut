@@ -23,10 +23,10 @@ use gpui::{
 
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
-use panel::{KeyHasher, PanelKind, Panels};
 use crate::settings::Layout;
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
+use panel::{KeyHasher, PanelKind, Panels};
 
 pub const TOP_BAR: f32 = 40.0;
 pub const STATUS_BAR: f32 = 26.0;
@@ -837,9 +837,7 @@ impl Workspace {
                 self.render_media_browser(grid, width, &theme, cx)
                     .into_any_element()
             }
-            PanelKind::Inspector => self
-                .render_inspector(&theme, window, cx)
-                .into_any_element(),
+            PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),
             PanelKind::Shots => self.render_shots(&theme, cx).into_any_element(),
         }
     }
@@ -1013,13 +1011,12 @@ impl Render for Workspace {
             .menu
             .as_ref()
             .is_some_and(|m| m.bounds().intersects(&viewer));
-        self.surface
-            .set_visible(
-                self.palette.is_none()
-                    && self.report.is_none()
-                    && !menu_over_video
-                    && self.viewer_has_picture(),
-            );
+        self.surface.set_visible(
+            self.palette.is_none()
+                && self.report.is_none()
+                && !menu_over_video
+                && self.viewer_has_picture(),
+        );
         let title = self.file.window_title();
         if title != self.window_title {
             window.set_window_title(&title);

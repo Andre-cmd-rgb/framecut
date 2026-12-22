@@ -24,8 +24,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PlatformInput, Pixels, ScrollDelta, ScrollEvent, Window, WindowHandle, point, px,
+    App, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, ScrollDelta, ScrollEvent, Window, WindowHandle, point, px,
 };
 
 use crate::commands;
@@ -211,7 +211,11 @@ fn events(scenario: Scenario, frame: u32, lanes: Bounds<Pixels>) -> Vec<Platform
         }
         Scenario::Scroll => {
             // Swipes of 2 s each way, 10 px per event (600 px a second).
-            let sign = if (frame / 120).is_multiple_of(2) { 1.0 } else { -1.0 };
+            let sign = if (frame / 120).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
             for _ in 0..EVENTS_PER_FRAME {
                 out.push(PlatformInput::Scroll(ScrollEvent {
                     position: middle,
@@ -222,7 +226,11 @@ fn events(scenario: Scenario, frame: u32, lanes: Bounds<Pixels>) -> Vec<Platform
         }
         Scenario::Zoom => {
             // Half a second in, half a second out.
-            let sign = if (frame / 30).is_multiple_of(2) { 1.0 } else { -1.0 };
+            let sign = if (frame / 30).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
             for _ in 0..EVENTS_PER_FRAME {
                 out.push(PlatformInput::Scroll(ScrollEvent {
                     position: middle,

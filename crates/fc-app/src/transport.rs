@@ -302,7 +302,10 @@ impl StubState {
     /// The frame a seek to `time` shows: snapped down to the grid, inside the program.
     fn frame_at(&self, time: Time) -> Time {
         self.rate_grid
-            .time_of_frame(self.rate_grid.frame_at(time.max(Time::ZERO), Rounding::Down))
+            .time_of_frame(
+                self.rate_grid
+                    .frame_at(time.max(Time::ZERO), Rounding::Down),
+            )
             .min(self.last_frame_start())
     }
 }
@@ -474,9 +477,15 @@ mod tests {
         assert_eq!(rate_chip(Rational::ONE), None);
         assert_eq!(rate_chip(r(2)).as_deref(), Some("2\u{d7}"));
         assert_eq!(rate_chip(r(8)).as_deref(), Some("8\u{d7}"));
-        assert_eq!(rate_chip(-Rational::ONE).as_deref(), Some("\u{2212}1\u{d7}"));
+        assert_eq!(
+            rate_chip(-Rational::ONE).as_deref(),
+            Some("\u{2212}1\u{d7}")
+        );
         assert_eq!(rate_chip(r(-4)).as_deref(), Some("\u{2212}4\u{d7}"));
-        assert_eq!(rate_chip(Rational::new(1, 2)).as_deref(), Some("\u{bd}\u{d7}"));
+        assert_eq!(
+            rate_chip(Rational::new(1, 2)).as_deref(),
+            Some("\u{bd}\u{d7}")
+        );
         assert_eq!(
             rate_chip(Rational::new(-1, 2)).as_deref(),
             Some("\u{2212}\u{bd}\u{d7}")

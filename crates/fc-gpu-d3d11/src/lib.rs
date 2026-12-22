@@ -91,7 +91,10 @@ mod tests {
             "SamplerState samp : register(s5)",
         ];
         for decl in grade {
-            assert!(GRADE_HLSL.contains(decl), "`{decl}` missing from the translated shader");
+            assert!(
+                GRADE_HLSL.contains(decl),
+                "`{decl}` missing from the translated shader"
+            );
         }
         // The compositing passes add side B, the composite parameters, the titles and the
         // accumulator, as fc-render's crate docs list them.
@@ -107,7 +110,10 @@ mod tests {
             "accum : register(t14)",
         ];
         for decl in grade.iter().chain(&composite) {
-            assert!(COMPOSITE_HLSL.contains(decl), "`{decl}` missing from the translated compositing shader");
+            assert!(
+                COMPOSITE_HLSL.contains(decl),
+                "`{decl}` missing from the translated compositing shader"
+            );
         }
         for hlsl in [GRADE_HLSL, COMPOSITE_HLSL] {
             assert!(!hlsl.contains("SamplerHeap") && !hlsl.contains("SamplerIndexArray"));
@@ -118,12 +124,22 @@ mod tests {
     #[test]
     fn the_compositing_module_names_every_entry_point() {
         use composite_entry_points as e;
-        let names = [e::VS_MAIN, e::FS_MAIN, e::VS_CANVAS, e::FS_GROUP, e::FS_GROUP_FINISH, e::FS_FINISH];
+        let names = [
+            e::VS_MAIN,
+            e::FS_MAIN,
+            e::VS_CANVAS,
+            e::FS_GROUP,
+            e::FS_GROUP_FINISH,
+            e::FS_FINISH,
+        ];
         for name in names {
             assert!(COMPOSITE_HLSL.contains(name), "{name}");
         }
         // The direct draw's entry points translate the same in both modules.
-        assert_eq!((e::VS_MAIN, e::FS_MAIN), (entry_points::VS_MAIN, entry_points::FS_MAIN));
+        assert_eq!(
+            (e::VS_MAIN, e::FS_MAIN),
+            (entry_points::VS_MAIN, entry_points::FS_MAIN)
+        );
     }
 
     /// Shader Model 5.0 compilation needs no GPU, so a translation the device would reject

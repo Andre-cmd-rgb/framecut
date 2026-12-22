@@ -112,7 +112,12 @@ pub fn collect(on: bool) {
 
 /// The frames collected since [`collect`] turned it on.
 pub fn take_records() -> Vec<Record> {
-    RECORDS.with(|r| r.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
+    RECORDS.with(|r| {
+        r.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
 }
 
 /// The frame's paint reached its end: logs it and starts counting the next one.

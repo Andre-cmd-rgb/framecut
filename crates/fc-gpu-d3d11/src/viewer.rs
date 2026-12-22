@@ -14,29 +14,29 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_FRAME_STATISTICS, DXGI_MWA_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_FRAME_STATISTICS, DXGI_MWA_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowThreadProcessId, HTTRANSPARENT, PostMessageW,
-    RegisterClassExW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT,
-    WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowThreadProcessId, HTTRANSPARENT,
+    PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, WM_CLOSE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{Interface, w};
 
+use crate::D3d11Device;
 use crate::assets::Assets;
 use crate::composite::{prepare, sink_target};
 use crate::renderer::{RenderError, RenderStats, Renderer};
 use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target};
 use fc_render::{OutputEncoding, RenderLook};
-use crate::D3d11Device;
 
 /// Background around the picture: the app's panel color.
 const BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
@@ -99,11 +99,18 @@ unsafe impl Sync for Viewer {}
 
 impl std::fmt::Debug for Viewer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Viewer").field("hwnd", &format_args!("{:#x}", self.hwnd)).finish()
+        f.debug_struct("Viewer")
+            .field("hwnd", &format_args!("{:#x}", self.hwnd))
+            .finish()
     }
 }
 
-unsafe extern "system" fn viewer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn viewer_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         // Mouse input goes to the app underneath (same thread), so the viewer area keeps
         // working as part of the UI.
@@ -167,7 +174,10 @@ impl Viewer {
                 Height: 8,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                 Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -175,7 +185,8 @@ impl Viewer {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 Flags: 0,
             };
-            let swapchain = factory.CreateSwapChainForHwnd(&device.device, hwnd, &desc, None, None)?;
+            let swapchain =
+                factory.CreateSwapChainForHwnd(&device.device, hwnd, &desc, None, None)?;
             // A child window never goes fullscreen; keep DXGI out of the UI thread's message
             // queue (no Alt+Enter handling, no window monitoring).
             let _ = factory.MakeWindowAssociation(
@@ -219,7 +230,15 @@ impl Viewer {
         let (w, h) = (width.max(1), height.max(1));
         // SAFETY: moving our own child window.
         unsafe {
-            let _ = SetWindowPos(self.hwnd(), None, x, y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd(),
+                None,
+                x,
+                y,
+                w as i32,
+                h as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         let mut s = self.lock();
         s.window = (w, h);
@@ -294,11 +313,18 @@ impl Viewer {
     /// then binds its retained frame with [`Viewer::target`] and shows it. Replaces any
     /// listener set before.
     pub fn set_on_target_change(&self, listener: impl Fn() + Send + Sync + 'static) {
-        *self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
+        *self
+            .on_target_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(listener));
     }
 
     fn notify_target_change(&self) {
-        let listener = self.on_target_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let listener = self
+            .on_target_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(listener) = listener {
             listener();
         }
@@ -333,7 +359,8 @@ impl Viewer {
         let start = Instant::now();
         let mut s = self.lock();
         let t = &plan.target;
-        if (t.width, t.height) != s.wanted || t.surface != s.surface || t.device != self.device.id() {
+        if (t.width, t.height) != s.wanted || t.surface != s.surface || t.device != self.device.id()
+        {
             return Err(RenderError::TargetChanged);
         }
         // A frame shown the old way is no longer what the viewer holds.
@@ -348,7 +375,13 @@ impl Viewer {
         }
         let submit = submitting.elapsed();
         let present_count = unsafe { s.swapchain.GetLastPresentCount() }.ok();
-        Ok(PresentInfo { render, presented_at: Instant::now(), cpu_time: start.elapsed(), submit, present_count })
+        Ok(PresentInfo {
+            render,
+            presented_at: Instant::now(),
+            cpu_time: start.elapsed(),
+            submit,
+            present_count,
+        })
     }
 
     /// Releases every GPU resource the viewer's renderer holds (see [`Renderer::release_all`])
@@ -371,7 +404,9 @@ impl Viewer {
     /// engine's, off the source cadence.
     pub fn regrade(&self, look: RenderLook) -> Result<Option<PresentInfo>, RenderError> {
         let mut s = self.lock();
-        let Some(last) = s.last.as_mut() else { return Ok(None) };
+        let Some(last) = s.last.as_mut() else {
+            return Ok(None);
+        };
         last.1 = look;
         Self::render_last(&mut s).map(Some)
     }
@@ -388,7 +423,10 @@ impl Viewer {
         // SAFETY: clearing our back buffer and presenting with vsync.
         let submitting;
         unsafe {
-            s.renderer.device().context.ClearRenderTargetView(&rtv, &BACKGROUND);
+            s.renderer
+                .device()
+                .context
+                .ClearRenderTargetView(&rtv, &BACKGROUND);
             submitting = Instant::now();
             s.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
         }
@@ -420,7 +458,11 @@ impl Viewer {
         let mut stats = DXGI_FRAME_STATISTICS::default();
         // SAFETY: plain out-parameter call.
         unsafe { s.swapchain.GetFrameStatistics(&mut stats) }.ok()?;
-        Some((stats.PresentCount, stats.PresentRefreshCount, stats.SyncQPCTime))
+        Some((
+            stats.PresentCount,
+            stats.PresentRefreshCount,
+            stats.SyncQPCTime,
+        ))
     }
 
     fn prepare_target(s: &mut State) -> Result<(), RenderError> {
@@ -431,7 +473,13 @@ impl Viewer {
             // which ResizeBuffers can fail.
             unsafe {
                 s.renderer.device().context.Flush();
-                s.swapchain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+                s.swapchain.ResizeBuffers(
+                    0,
+                    size.0,
+                    size.1,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
             }
             s.size = size;
         }
@@ -440,7 +488,10 @@ impl Viewer {
             unsafe {
                 let back: ID3D11Texture2D = s.swapchain.GetBuffer(0)?;
                 let mut rtv = None;
-                s.renderer.device().device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+                s.renderer
+                    .device()
+                    .device
+                    .CreateRenderTargetView(&back, None, Some(&mut rtv))?;
                 s.rtv = rtv;
             }
         }
@@ -453,13 +504,21 @@ impl Viewer {
         let rtv = s.rtv.clone().expect("rtv");
         let (frame, look) = s.last.as_ref().expect("frame to render");
         let (frame, look) = (frame.clone(), look.clone());
-        let render = s.renderer.draw(&frame, &look, &rtv, s.size, Some(8), BACKGROUND)?;
+        let render = s
+            .renderer
+            .draw(&frame, &look, &rtv, s.size, Some(8), BACKGROUND)?;
         let submitting = Instant::now();
         // SAFETY: presenting our swap chain with vsync.
         unsafe { s.swapchain.Present(1, DXGI_PRESENT(0)).ok()? };
         let submit = submitting.elapsed();
         let present_count = unsafe { s.swapchain.GetLastPresentCount() }.ok();
-        Ok(PresentInfo { render, presented_at: Instant::now(), cpu_time: start.elapsed(), submit, present_count })
+        Ok(PresentInfo {
+            render,
+            presented_at: Instant::now(),
+            cpu_time: start.elapsed(),
+            submit,
+            present_count,
+        })
     }
 }
 
@@ -486,7 +545,11 @@ impl fc_playback::VideoSink for Viewer {
         Some(self.device.clone())
     }
 
-    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<fc_playback::SinkPresent, String> {
+    fn show(
+        &self,
+        frame: VideoFrame,
+        look: RenderLook,
+    ) -> Result<fc_playback::SinkPresent, String> {
         Viewer::show(self, frame, look)
             .map(|p| fc_playback::SinkPresent {
                 cpu_time: p.cpu_time,
@@ -499,7 +562,11 @@ impl fc_playback::VideoSink for Viewer {
 
     fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
         self.clear()
-            .map(|p| fc_playback::SinkPresent { cpu_time: p.cpu_time, submit: p.submit, ..Default::default() })
+            .map(|p| fc_playback::SinkPresent {
+                cpu_time: p.cpu_time,
+                submit: p.submit,
+                ..Default::default()
+            })
             .map_err(|e| e.to_string())
     }
 

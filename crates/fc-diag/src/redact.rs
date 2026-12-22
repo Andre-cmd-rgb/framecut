@@ -607,8 +607,8 @@ fn path_start(c: &[char], i: usize) -> Option<Kind> {
             || file_url(6)
             || file_url(7);
         // `file:///C:/…` is left to the drive path that starts after the slash.
-        let drive_next = at(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic())
-            && at(i + 2) == Some(':');
+        let drive_next =
+            at(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic()) && at(i + 2) == Some(':');
         if before_ok && at(i + 1) != Some('/') && !drive_next && name_char(at(i + 1)) {
             return Some(Kind::Unix);
         }
