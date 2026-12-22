@@ -71,8 +71,8 @@ pub use identity::{
     IdentityCheck, IdentityDifference, SourceCheck, SourceIdentity, StreamSignature,
 };
 pub use import::{
-    ImportEvent, ImportJob, ImportOptions, ImportSummary, ImportedClip, Importer, SkipReason,
-    VerifyPolicy,
+    FailureKind, ImportControl, ImportEvent, ImportJob, ImportOptions, ImportSummary, ImportedClip,
+    Importer, SkipReason, VerifyPolicy,
 };
 pub use pairing::{
     FrameSpan, PairingIssue, PairingStatus, PictureShape, ProxyPairing, Side, TimeMapping,

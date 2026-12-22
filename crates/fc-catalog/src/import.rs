@@ -15,6 +15,7 @@
 //! battery they are left for [`Importer::verify_pairing`] when a clip is opened. Results
 //! already in the cache are used in every profile, since they cost nothing.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use fc_power::PowerProfile;
 
 use crate::cache::{PROBE_CACHE_FORMAT, ProbeCache, ProbeKey, ProbeRecord, providers_key};
 use crate::day::{RecordingDay, recording_day_from_maps};
-use crate::discover::{self, DiscoveryHints, Found, WalkItem};
+use crate::discover::{self, DiscoveryHints, Found, Neighbors, WalkItem};
 use crate::error::CatalogError;
 use crate::file::{FileStamp, SourceFile, absolute, file_name_of};
 use crate::identity::{SourceIdentity, read_slices};
@@ -127,6 +128,48 @@ pub enum SkipReason {
     NotMedia,
 }
 
+/// What went wrong with a file that could not be imported, for telling the user in plain
+/// words what to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    /// No file at that path (any more).
+    NotFound,
+    /// The system would not let the file or folder be read: permissions, a lock, a disk that
+    /// went away.
+    Unreadable,
+    /// Not a format any provider reads.
+    Unsupported,
+    /// A provider recognized the format but could not read the file: damaged or incomplete.
+    Damaged,
+    /// A bug in Framecut or a provider.
+    Internal,
+}
+
+impl FailureKind {
+    pub fn of(error: &CatalogError) -> FailureKind {
+        match error {
+            CatalogError::Media(e) => match e {
+                MediaError::NotFound(_) => FailureKind::NotFound,
+                MediaError::Io { .. } => FailureKind::Unreadable,
+                MediaError::Unsupported(_) => FailureKind::Unsupported,
+                MediaError::PathUnavailable { .. }
+                | MediaError::NoSuchStream { .. }
+                | MediaError::Provider { .. }
+                | MediaError::Cancelled => FailureKind::Damaged,
+            },
+            CatalogError::Io { .. } => FailureKind::Unreadable,
+            CatalogError::NotMedia(_)
+            | CatalogError::NoVideo(_)
+            | CatalogError::PixelLayout(_)
+            | CatalogError::Profile(_) => FailureKind::Unsupported,
+            CatalogError::UnknownMedia(_)
+            | CatalogError::DuplicateId(_)
+            | CatalogError::Cancelled
+            | CatalogError::Internal(_) => FailureKind::Internal,
+        }
+    }
+}
+
 /// Progress of an import, in the order work completes.
 #[derive(Debug)]
 pub enum ImportEvent {
@@ -152,6 +195,8 @@ pub enum ImportEvent {
     /// A file or folder could not be read or probed.
     Failed {
         path: PathBuf,
+        kind: FailureKind,
+        /// The error in the provider's or the system's words, for logs and details.
         error: String,
     },
     /// Always the last event.
@@ -441,7 +486,7 @@ impl Importer {
     /// [`crate::Catalog::relink`].
     pub fn relink_clip(&self, path: &Path) -> Result<ImportedClip, CatalogError> {
         let path = absolute(path);
-        let proxy = discover::proxy_for(&path, &DiscoveryHints::default());
+        let proxy = Neighbors::new(&DiscoveryHints::default()).proxy_for(&path);
         self.import_clip_counted(
             &path,
             None,
@@ -683,96 +728,86 @@ impl Importer {
         power: &PowerProfile,
         options: ImportOptions,
     ) -> ImportJob {
-        let folder = absolute(folder);
-        let recursive = options.recursive;
-        let job = ImportJob::start(self.clone(), power, options);
-        let shared = Arc::clone(&job.shared);
-        let pool = job.pool.clone();
-        shared.outstanding.fetch_add(1, Ordering::AcqRel);
-        let scan = move || {
-            let mut clips = 0;
-            let hints = shared.options.discovery.clone();
-            let walked =
-                catch_unwind(AssertUnwindSafe(|| {
-                    discover::walk(&folder, &hints, recursive, &shared.cancelled, &mut |item| {
-                        match item {
-                            WalkItem::Clip(found) => {
-                                clips += 1;
-                                shared.enqueue(&pool, ImportTask::Probe(found));
-                            }
-                            WalkItem::OrphanProxy(path) => {
-                                shared.summary().skipped += 1;
-                                shared.send(ImportEvent::Skipped {
-                                    path,
-                                    reason: SkipReason::OrphanProxy,
-                                });
-                            }
-                            WalkItem::Ignored(_) => shared.summary().ignored += 1,
-                            WalkItem::Unreadable(path, error) => {
-                                shared.summary().failed += 1;
-                                shared.send(ImportEvent::Failed { path, error });
-                            }
-                        }
-                    })
-                }));
-            if let Err(panic) = walked {
-                shared.summary().failed += 1;
-                shared.send(ImportEvent::Failed {
-                    path: folder.clone(),
-                    error: format!("internal error: {}", panic_message(panic.as_ref())),
-                });
-            }
-            shared.send(ImportEvent::ScanFinished { clips });
-            shared.task_done();
-        };
-        if let Err(e) = std::thread::Builder::new()
-            .name("fc-catalog-scan".into())
-            .spawn(scan)
-        {
-            // Without a scan thread nothing will run; finish with the error.
-            job.shared.send(ImportEvent::Failed {
-                path: PathBuf::new(),
-                error: format!("could not start the folder scan: {e}"),
-            });
-            job.shared.task_done();
-        }
-        job
+        let folder = folder.to_path_buf();
+        self.scan_job(power, options, move |shared, pool| {
+            shared.walk(pool, &absolute(&folder), &mut HashSet::new())
+        })
     }
 
     /// Imports individual files, each with the proxy next to it if there is one. A file
     /// listed twice is imported once, and a camera proxy picked from its `Proxy/` folder
-    /// imports its original (paired with it) instead, when the original is there.
+    /// imports its original (paired with it) instead, when the original is there. Looking
+    /// around the files happens on the job's scan thread, never on the caller's.
     pub fn import_files(
         &self,
         files: Vec<PathBuf>,
         power: &PowerProfile,
         options: ImportOptions,
     ) -> ImportJob {
-        let job = ImportJob::start(self.clone(), power, options);
-        job.shared.outstanding.fetch_add(1, Ordering::AcqRel);
-        let hints = &job.shared.options.discovery;
-        let mut seen = std::collections::HashSet::new();
-        let mut clips = 0;
-        for file in files {
-            let file = absolute(&file);
-            let original = discover::original_for_proxy(&file, hints).unwrap_or(file);
-            if !seen.insert(original.clone()) {
-                continue;
+        self.scan_job(power, options, move |shared, pool| {
+            shared.files(pool, &files, &mut HashSet::new())
+        })
+    }
+
+    /// Imports files and folders together, as a drop delivers them: folders as
+    /// [`Importer::import_folder`] does, files as [`Importer::import_files`] does, in one job.
+    /// An original reached twice (a folder and a file inside it) is imported once. Telling
+    /// files from folders happens on the scan thread too.
+    pub fn import_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        power: &PowerProfile,
+        options: ImportOptions,
+    ) -> ImportJob {
+        self.scan_job(power, options, move |shared, pool| {
+            let mut seen = HashSet::new();
+            let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+            let mut clips = shared.files(pool, &files, &mut seen);
+            for folder in folders {
+                clips += shared.walk(pool, &absolute(&folder), &mut seen);
             }
-            clips += 1;
-            let proxy = discover::proxy_for(&original, hints);
-            job.shared.enqueue(
-                &job.pool,
-                ImportTask::Probe(Found {
-                    original,
-                    original_stamp: None,
-                    proxy,
-                    proxy_stamp: None,
-                }),
+            clips
+        })
+    }
+
+    /// Starts a job whose sources `scan` finds on a thread of its own, returning how many it
+    /// queued.
+    fn scan_job(
+        &self,
+        power: &PowerProfile,
+        options: ImportOptions,
+        scan: impl FnOnce(&Shared, &WorkPool<ImportTask>) -> usize + Send + 'static,
+    ) -> ImportJob {
+        let job = ImportJob::start(self.clone(), power, options);
+        let shared = Arc::clone(&job.control.shared);
+        let pool = job.control.pool.clone();
+        shared.outstanding.fetch_add(1, Ordering::AcqRel);
+        let run = move || {
+            let clips = match catch_unwind(AssertUnwindSafe(|| scan(&shared, &pool))) {
+                Ok(clips) => clips,
+                Err(panic) => {
+                    shared.fail(
+                        PathBuf::new(),
+                        &CatalogError::Internal(panic_message(panic.as_ref())),
+                    );
+                    0
+                }
+            };
+            shared.send(ImportEvent::ScanFinished { clips });
+            shared.task_done();
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("fc-catalog-scan".into())
+            .spawn(run)
+        {
+            // Without a scan thread nothing will run; finish with the error.
+            let shared = &job.control.shared;
+            shared.fail(
+                PathBuf::new(),
+                &CatalogError::Internal(format!("could not start the import: {e}")),
             );
+            shared.task_done();
         }
-        job.shared.send(ImportEvent::ScanFinished { clips });
-        job.shared.task_done();
         job
     }
 }
@@ -801,6 +836,90 @@ struct Shared {
 }
 
 impl Shared {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Queues the originals below `folder` that are not in `seen` yet; returns how many.
+    fn walk(
+        &self,
+        pool: &WorkPool<ImportTask>,
+        folder: &Path,
+        seen: &mut HashSet<PathBuf>,
+    ) -> usize {
+        let mut clips = 0;
+        let options = &self.options;
+        discover::walk(
+            folder,
+            &options.discovery,
+            options.recursive,
+            &self.cancelled,
+            &mut |item| match item {
+                WalkItem::Clip(found) => {
+                    if seen.insert(found.original.clone()) {
+                        clips += 1;
+                        self.enqueue(pool, ImportTask::Probe(found));
+                    }
+                }
+                WalkItem::OrphanProxy(path) => {
+                    self.summary().skipped += 1;
+                    self.send(ImportEvent::Skipped {
+                        path,
+                        reason: SkipReason::OrphanProxy,
+                    });
+                }
+                WalkItem::Ignored => self.summary().ignored += 1,
+                WalkItem::Unreadable(path, error) => {
+                    self.fail(path.clone(), &CatalogError::io(path, error));
+                }
+            },
+        );
+        clips
+    }
+
+    /// Queues single files that are not in `seen` yet, each with the proxy next to it;
+    /// returns how many.
+    fn files(
+        &self,
+        pool: &WorkPool<ImportTask>,
+        files: &[PathBuf],
+        seen: &mut HashSet<PathBuf>,
+    ) -> usize {
+        let mut near = Neighbors::new(&self.options.discovery);
+        let mut clips = 0;
+        for file in files {
+            if self.is_cancelled() {
+                break;
+            }
+            let file = absolute(file);
+            let original = near.original_for_proxy(&file).unwrap_or(file);
+            if !seen.insert(original.clone()) {
+                continue;
+            }
+            clips += 1;
+            let proxy = near.proxy_for(&original);
+            self.enqueue(
+                pool,
+                ImportTask::Probe(Found {
+                    original,
+                    original_stamp: None,
+                    proxy,
+                    proxy_stamp: None,
+                }),
+            );
+        }
+        clips
+    }
+
+    fn fail(&self, path: PathBuf, error: &CatalogError) {
+        self.summary().failed += 1;
+        self.send(ImportEvent::Failed {
+            path,
+            kind: FailureKind::of(error),
+            error: error.to_string(),
+        });
+    }
+
     fn summary(&self) -> std::sync::MutexGuard<'_, ImportSummary> {
         self.summary.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -829,7 +948,7 @@ impl Shared {
             cache.release_clean_bundles();
             let summary = {
                 let mut s = self.summary();
-                s.cancelled = self.cancelled.load(Ordering::Acquire);
+                s.cancelled = self.is_cancelled();
                 s.elapsed = self.started.elapsed();
                 s.clone()
             };
@@ -840,7 +959,7 @@ impl Shared {
     }
 
     fn run(&self, pool: &WorkPool<ImportTask>, task: ImportTask) {
-        if !self.cancelled.load(Ordering::Acquire) {
+        if !self.is_cancelled() {
             let path = match &task {
                 ImportTask::Probe(found) => found.original.clone(),
                 ImportTask::Verify { original, .. } => original.path().to_path_buf(),
@@ -852,11 +971,7 @@ impl Shared {
                 ImportTask::Verify { original, pairing } => self.verify(&original, &pairing),
             }));
             if let Err(panic) = outcome {
-                self.summary().failed += 1;
-                self.send(ImportEvent::Failed {
-                    path,
-                    error: format!("internal error: {}", panic_message(panic.as_ref())),
-                });
+                self.fail(path, &CatalogError::Internal(panic_message(panic.as_ref())));
             }
         }
         self.task_done();
@@ -935,13 +1050,7 @@ impl Shared {
                     reason: SkipReason::NotMedia,
                 });
             }
-            Err(e) => {
-                self.summary().failed += 1;
-                self.send(ImportEvent::Failed {
-                    path: found.original,
-                    error: e.to_string(),
-                });
-            }
+            Err(e) => self.fail(found.original, &e),
         }
     }
 
@@ -971,16 +1080,17 @@ impl Shared {
     }
 }
 
-/// A running import. Dropping it cancels whatever has not started yet.
-pub struct ImportJob {
+/// Steers a running import from anywhere: the thread reading its events holds the
+/// [`ImportJob`], the UI holds this. Cloning shares the job; dropping one does nothing.
+#[derive(Clone)]
+pub struct ImportControl {
     shared: Arc<Shared>,
     pool: WorkPool<ImportTask>,
-    events: Receiver<ImportEvent>,
 }
 
-impl fmt::Debug for ImportJob {
+impl fmt::Debug for ImportControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ImportJob")
+        f.debug_struct("ImportControl")
             .field(
                 "outstanding",
                 &self.shared.outstanding.load(Ordering::Relaxed),
@@ -991,42 +1101,19 @@ impl fmt::Debug for ImportJob {
     }
 }
 
+/// A running import. Dropping it cancels whatever has not started yet.
+#[derive(Debug)]
+pub struct ImportJob {
+    control: ImportControl,
+    events: Receiver<ImportEvent>,
+}
+
 fn pool_limits(power: &PowerProfile, verify: bool) -> (usize, [usize; 2]) {
     let workers = usize::from(power.background_threads).max(1);
     (workers, [workers, if verify { workers } else { 0 }])
 }
 
-impl ImportJob {
-    fn start(importer: Importer, power: &PowerProfile, options: ImportOptions) -> ImportJob {
-        let (tx, rx) = channel();
-        let verify = verify_during_import(options.verify, power);
-        let shared = Arc::new(Shared {
-            importer,
-            options,
-            events: Mutex::new(Some(tx)),
-            cancelled: AtomicBool::new(false),
-            outstanding: AtomicUsize::new(0),
-            summary: Mutex::new(ImportSummary::default()),
-            verify: Mutex::new((verify, verification_preferences(power))),
-            started: Instant::now(),
-        });
-        let worker_shared = Arc::clone(&shared);
-        let pool = WorkPool::new("import", 2, move |task, pool| worker_shared.run(pool, task));
-        let (threads, lanes) = pool_limits(power, verify);
-        pool.set_limits(threads, &lanes);
-        ImportJob {
-            shared,
-            pool,
-            events: rx,
-        }
-    }
-
-    /// Events in completion order; the last one is [`ImportEvent::Finished`], after which the
-    /// channel closes.
-    pub fn events(&self) -> &Receiver<ImportEvent> {
-        &self.events
-    }
-
+impl ImportControl {
     /// Applies a new power profile at the next job boundary. Switching to a profile without
     /// offscreen work drops queued timestamp checks; they become on-demand.
     pub fn set_power_profile(&self, power: &PowerProfile) {
@@ -1055,6 +1142,56 @@ impl ImportJob {
         for _ in self.pool.take_where(|_| true) {
             self.shared.task_done();
         }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.is_cancelled()
+    }
+}
+
+impl ImportJob {
+    fn start(importer: Importer, power: &PowerProfile, options: ImportOptions) -> ImportJob {
+        let (tx, rx) = channel();
+        let verify = verify_during_import(options.verify, power);
+        let shared = Arc::new(Shared {
+            importer,
+            options,
+            events: Mutex::new(Some(tx)),
+            cancelled: AtomicBool::new(false),
+            outstanding: AtomicUsize::new(0),
+            summary: Mutex::new(ImportSummary::default()),
+            verify: Mutex::new((verify, verification_preferences(power))),
+            started: Instant::now(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let pool = WorkPool::new("import", 2, move |task, pool| worker_shared.run(pool, task));
+        let (threads, lanes) = pool_limits(power, verify);
+        pool.set_limits(threads, &lanes);
+        ImportJob {
+            control: ImportControl { shared, pool },
+            events: rx,
+        }
+    }
+
+    /// A handle to cancel or re-budget the job from another thread.
+    pub fn control(&self) -> ImportControl {
+        self.control.clone()
+    }
+
+    /// Events in completion order; the last one is [`ImportEvent::Finished`], after which the
+    /// channel closes.
+    pub fn events(&self) -> &Receiver<ImportEvent> {
+        &self.events
+    }
+
+    /// See [`ImportControl::set_power_profile`].
+    pub fn set_power_profile(&self, power: &PowerProfile) {
+        self.control.set_power_profile(power);
+    }
+
+    /// See [`ImportControl::cancel`].
+    pub fn cancel(&self) {
+        self.control.cancel();
     }
 
     /// Blocks until the import finishes and returns every event, `Finished` last.
