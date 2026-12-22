@@ -236,10 +236,14 @@ pub(crate) fn ff_err(context: &str, e: impl std::fmt::Display) -> MediaError {
 
 /// `path` as the UTF-8 C string FFmpeg's file functions take (on Windows FFmpeg converts it
 /// to UTF-16). Paths that aren't valid Unicode, or contain NUL, are refused rather than
-/// silently changed into another file name.
+/// silently changed into another file name. FFmpeg takes what is before a colon for a
+/// protocol, so relative paths with one say that they are files.
 pub(crate) fn c_path(path: &Path) -> Result<CString, MediaError> {
     path.to_str()
-        .and_then(|s| CString::new(s).ok())
+        .and_then(|s| {
+            let protocol = path.is_relative() && s.contains(':');
+            CString::new(format!("{}{s}", if protocol { "file:" } else { "" })).ok()
+        })
         .ok_or_else(|| {
             MediaError::Unsupported(format!(
                 "file name FFmpeg can't open (not valid Unicode): {}",
@@ -412,4 +416,21 @@ pub(crate) fn av_err(code: i32) -> String {
     // SAFETY: buffer and length match; FFmpeg always NUL-terminates.
     unsafe { ffi::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
     convert::cstr(buf.as_ptr()).unwrap_or_else(|| format!("error {code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colons_in_file_names_name_no_protocol() {
+        let url = |p: &Path| c_path(p).unwrap().into_string().unwrap();
+        for name in ["take:1.mov", "file:take.mov", "concat:a|b"] {
+            assert_eq!(url(Path::new(name)), format!("file:{name}"));
+        }
+        assert_eq!(url(Path::new("take.mov")), "take.mov");
+        let absolute = std::env::temp_dir().join("take:1.mov");
+        assert_eq!(url(&absolute), absolute.to_str().unwrap());
+        assert!(c_path(Path::new("nul\0.mov")).is_err());
+    }
 }

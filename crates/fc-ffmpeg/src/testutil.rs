@@ -138,7 +138,15 @@ impl Clip {
             } else {
                 ChromaSubsampling::Cs420
             },
-            color: self.color.clone(),
+            color: ColorTags {
+                // ProRes files can't say which range they use.
+                range: if prores {
+                    ColorRange::Limited
+                } else {
+                    self.color.range
+                },
+                ..self.color.clone()
+            },
             rate: if prores {
                 RateControl::CodecDefined
             } else {

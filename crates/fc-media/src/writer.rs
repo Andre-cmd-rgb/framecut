@@ -299,15 +299,23 @@ pub struct WriteSummary {
 
 /// Writes one file. Dropping a writer without calling [`MediaWriter::finish`] abandons the
 /// file: its contents are incomplete and the caller deletes it.
+///
+/// A file never lacks something silently. A picture or sound that is refused before anything
+/// was done with it (a wrong size, a time that doesn't fit) is [`MediaError::Unsupported`],
+/// and the caller may go on. After any other error the file can't be completed, and every
+/// call, [`MediaWriter::finish`] included, fails. When the file itself can't be written the
+/// error is [`MediaError::Io`], with the kind [`std::io::ErrorKind::StorageFull`] for a full
+/// disk.
 pub trait MediaWriter: Send + Debug {
     fn info(&self) -> &WriterInfo;
     /// Encodes one picture shown from `pts` (output time, starting at zero) until the next
-    /// picture. Times must increase; they are rounded to the nearest frame tick.
+    /// picture. Times must increase, by a frame at least; they are rounded to the nearest one.
     fn write_video(&mut self, pts: Time, picture: Rgba16Picture<'_>) -> Result<(), MediaError>;
     /// Appends interleaved samples in the spec's audio format. Audio is continuous from time
     /// zero; write it as video progresses so the file interleaves well.
     fn write_audio(&mut self, samples: &[f32]) -> Result<(), MediaError>;
-    /// Flushes the encoders, writes the index and closes the file.
+    /// Flushes the encoders, writes the index and closes the file. Fails when the encoder
+    /// left out a picture.
     fn finish(self: Box<Self>) -> Result<WriteSummary, MediaError>;
 }
 
