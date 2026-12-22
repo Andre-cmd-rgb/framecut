@@ -1951,6 +1951,7 @@ impl Workspace {
         self.source_seek = None;
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
+        self.values = ValueEdit::default();
         self.autosave_task = None;
         // The old project's autosave trouble is not this one's (yet).
         self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);

@@ -82,7 +82,7 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let mac = self.is_mac(cx);
         let (id, spec) = self.selected_transition()?;
-        let duration = self.render_value_field(ValueKey::TransitionDuration, window, theme, cx);
+        let duration = self.render_value_field(ValueKey::TransitionDuration(id), window, theme, cx);
 
         let kinds = KINDS.iter().enumerate().map(|(i, kind)| {
             radio(

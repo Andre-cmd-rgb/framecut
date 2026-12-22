@@ -57,7 +57,7 @@ impl Workspace {
         self.select_transition(id, cx);
         if e.click_count >= 2 {
             self.layout.inspector_open = true;
-            self.start_typing(ValueKey::TransitionDuration, window, cx);
+            self.start_typing(ValueKey::TransitionDuration(id), window, cx);
             return;
         }
         let Some(tr) = self.sequence().transition(id) else {
@@ -192,8 +192,9 @@ impl Workspace {
         self.carry_out(plan, cx);
     }
 
-    /// Applies what a transition command came to, selects the transition and says what is not
-    /// as asked.
+    /// Applies what a transition command came to, selects a transition it added and says what
+    /// is not as asked. One it changed is left as selected as it was: a duration typed for it
+    /// may be applied by the click that selects something else.
     fn carry_out(&mut self, plan: Result<Plan, Refusal>, cx: &mut Context<Self>) {
         let plan = match plan {
             Ok(plan) => plan,
@@ -214,19 +215,19 @@ impl Workspace {
                 return;
             }
         };
-        let unchanged = match &plan.edit {
+        let (adds, unchanged) = match &plan.edit {
             Edit::SetTransition {
                 transition, spec, ..
-            } => self
-                .sequence()
-                .transition(*transition)
-                .is_some_and(|tr| tr.spec() == *spec),
-            _ => false,
+            } => {
+                let now = self.sequence().transition(*transition);
+                (false, now.is_some_and(|tr| tr.spec() == *spec))
+            }
+            _ => (true, false),
         };
         if !unchanged && self.apply_edit(plan.edit, cx).is_none() {
             return;
         }
-        let made = plan.cuts.first().and_then(|cut| {
+        let made = plan.cuts.first().filter(|_| adds).and_then(|cut| {
             let track = self.sequence().track_of(*cut)?;
             track.transition_from(*cut).map(|tr| tr.id)
         });
@@ -309,9 +310,8 @@ impl Workspace {
 
     // ----- The Duration field (see `value_field.rs`) -------------------------------------
 
-    /// The selected transition's duration in frames, the one on screen while it is changed.
-    pub(crate) fn transition_duration(&self) -> Option<(ValueSpec, f64)> {
-        let (id, _) = self.selected_transition()?;
+    /// A transition's duration in frames, the one on screen while it is changed.
+    pub(crate) fn transition_duration(&self, id: TransitionId) -> Option<(ValueSpec, f64)> {
         let tr = self.shown_sequence().transition(id)?;
         let rate = self.rate();
         let second = crate::timecode::nominal_fps(rate);
@@ -327,23 +327,33 @@ impl Workspace {
         ))
     }
 
-    fn lasting(&self, frames: f64) -> Option<(TransitionId, TransitionSpec)> {
-        let (id, spec) = self.selected_transition()?;
+    fn lasting(&self, id: TransitionId, frames: f64) -> Option<TransitionSpec> {
+        let spec = self.sequence().transition(id)?.spec();
         // Bounded by the field's range, far inside an i64.
         let duration = self.rate().time_of_frame(frames.round() as i64);
-        Some((id, TransitionSpec { duration, ..spec }))
+        Some(TransitionSpec { duration, ..spec })
     }
 
-    pub(crate) fn set_transition_duration(&mut self, frames: f64, cx: &mut Context<Self>) {
-        if let Some((id, spec)) = self.lasting(frames) {
+    pub(crate) fn set_transition_duration(
+        &mut self,
+        id: TransitionId,
+        frames: f64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(spec) = self.lasting(id, frames) {
             self.change_transition(id, spec, cx);
         }
     }
 
     /// Shows the transition `frames` long, or as long as fits, while its field is scrubbed.
-    pub(crate) fn preview_transition_duration(&mut self, frames: f64, cx: &mut Context<Self>) {
+    pub(crate) fn preview_transition_duration(
+        &mut self,
+        id: TransitionId,
+        frames: f64,
+        cx: &mut Context<Self>,
+    ) {
         let linked = self.tl.linked;
-        let Some((id, want)) = self.lasting(frames) else {
+        let Some(want) = self.lasting(id, frames) else {
             return;
         };
         let plan = self.with_names(cx, |names| plan_change(names, id, want, linked));
@@ -354,11 +364,16 @@ impl Workspace {
     }
 
     /// Ends the field's scrub: the length on screen is applied, or with `apply` false dropped.
-    pub(crate) fn end_transition_duration(&mut self, apply: bool, cx: &mut Context<Self>) {
-        let now = self.transition_duration().map(|(_, frames)| frames);
+    pub(crate) fn end_transition_duration(
+        &mut self,
+        id: TransitionId,
+        apply: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.transition_duration(id).map(|(_, frames)| frames);
         self.end_preview(cx);
         if let (true, Some(frames)) = (apply, now) {
-            self.set_transition_duration(frames, cx);
+            self.set_transition_duration(id, frames, cx);
         }
     }
 }

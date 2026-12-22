@@ -5,6 +5,7 @@
 //! [`ValueScrub`] holds the drag arithmetic, which tests drive; the workspace owns which field
 //! is scrubbed, typed into or focused, and what a value means (see `grading.rs`).
 
+use fc_timeline::TransitionId;
 use gpui::{
     AnyElement, Context, CursorStyle, Div, Entity, Focusable, KeyBinding, MouseButton,
     MouseDownEvent, Pixels, SharedString, Styled, Subscription, Window, actions, div, prelude::*,
@@ -186,15 +187,16 @@ pub fn value_box(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueKey {
     Grade(GradeField),
-    /// The selected transition's duration, in frames.
-    TransitionDuration,
+    /// A transition's duration, in frames. It names the transition: a typed value is applied
+    /// when a click elsewhere takes the keyboard, and that click may select another one.
+    TransitionDuration(TransitionId),
 }
 
 impl ValueKey {
     fn id(self) -> usize {
         match self {
             ValueKey::Grade(f) => f as usize,
-            ValueKey::TransitionDuration => 200,
+            ValueKey::TransitionDuration(_) => 300,
         }
     }
 }
@@ -221,21 +223,21 @@ impl Workspace {
     pub fn value_of(&self, key: ValueKey) -> Option<(ValueSpec, f64)> {
         match key {
             ValueKey::Grade(field) => self.grade_value(field),
-            ValueKey::TransitionDuration => self.transition_duration(),
+            ValueKey::TransitionDuration(id) => self.transition_duration(id),
         }
     }
 
     fn value_text(&self, key: ValueKey, value: f64) -> String {
         match key {
             ValueKey::Grade(field) => field.display(value),
-            ValueKey::TransitionDuration => copy_frames(value as i64, self.rate()),
+            ValueKey::TransitionDuration(_) => copy_frames(value as i64, self.rate()),
         }
     }
 
     fn value_from_text(&self, key: ValueKey, text: &str) -> Option<f64> {
         match key {
             ValueKey::Grade(field) => field.parse_display(text),
-            ValueKey::TransitionDuration => parse_frames(text, self.rate()).map(|n| n as f64),
+            ValueKey::TransitionDuration(_) => parse_frames(text, self.rate()).map(|n| n as f64),
         }
     }
 
@@ -243,7 +245,7 @@ impl Workspace {
     pub fn set_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
-            ValueKey::TransitionDuration => self.set_transition_duration(value, cx),
+            ValueKey::TransitionDuration(id) => self.set_transition_duration(id, value, cx),
         }
     }
 
@@ -251,14 +253,14 @@ impl Workspace {
     fn begin_value_preview(&mut self, key: ValueKey, cx: &mut Context<Self>) -> bool {
         match key {
             ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
-            ValueKey::TransitionDuration => self.selected_transition().is_some(),
+            ValueKey::TransitionDuration(id) => self.sequence().transition(id).is_some(),
         }
     }
 
     fn preview_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(_) => self.grade_scrub_to(value),
-            ValueKey::TransitionDuration => self.preview_transition_duration(value, cx),
+            ValueKey::TransitionDuration(id) => self.preview_transition_duration(id, value, cx),
         }
     }
 
@@ -272,7 +274,7 @@ impl Workspace {
                     self.grade.drag = None;
                 }
             }
-            ValueKey::TransitionDuration => self.end_transition_duration(apply, cx),
+            ValueKey::TransitionDuration(id) => self.end_transition_duration(id, apply, cx),
         }
     }
 
