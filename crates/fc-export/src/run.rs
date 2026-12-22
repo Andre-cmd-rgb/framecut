@@ -265,8 +265,8 @@ fn fill_black(buf: &mut Vec<u16>, w: u32, h: u32) {
 /// Opens every original the range uses, picture and sound, the way the export will (on the
 /// renderer's device), so one this machine can't decode fails the export now and not when it
 /// gets there. Returns whether any shown decodes in software: a hardware decoder can still
-/// give up on the first frame, so that is decoded too. A damaged first frame fails nothing: no
-/// clip may show it.
+/// give up on the first frame, so that is decoded too, until one is found. A damaged first
+/// frame fails nothing: no clip may show it.
 fn open_originals(
     job: &ExportJob,
     ctx: &ExportContext,
@@ -274,38 +274,6 @@ fn open_originals(
     ready: &Ready,
     cancel: &CancelToken,
 ) -> Result<bool, ExportError> {
-    let prefs = decode_preferences(renderer, 1);
-    let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
-    let mut seen = HashSet::new();
-    let mut shown = Vec::new();
-    for &(media, clip, at) in &ready.shown {
-        if let Some(Some(source)) = ready.sources.known(media)
-            && seen.insert(source.id)
-        {
-            shown.push((&source.resolved, clip, at));
-        }
-    }
-    let pictures = in_parallel(&shown, cancel, |(source, ..)| {
-        let mut session = ctx
-            .providers
-            .open_video(&source.path, source.stream, &prefs)?;
-        let failed = !software(session.as_ref()) && session.next_frame().is_err();
-        Ok(failed || software(session.as_ref()))
-    });
-    let format = job.writer_spec().audio.map(|a| a.format);
-    let sounds = in_parallel(&ready.heard, cancel, |(source, ..)| match format {
-        Some(format) => {
-            let (path, damage) = (&source.path, DamagePolicy::Report);
-            let opened = ctx
-                .providers
-                .open_audio_with(path, source.stream, format, damage);
-            opened.map(drop)
-        }
-        None => Ok(()),
-    });
-    if cancel.is_cancelled() {
-        return Err(ExportError::Cancelled);
-    }
     let refused = |path: &Path, clip: ClipId, at: Time, e: MediaError| ExportError::Decode {
         path: path.to_path_buf(),
         message: format!(
@@ -314,16 +282,46 @@ fn open_originals(
             timeline_time(at)
         ),
     };
-    let mut any = false;
-    for ((source, clip, at), opened) in shown.into_iter().zip(pictures) {
-        any |= opened
-            .unwrap_or(Ok(false))
-            .map_err(|e| refused(&source.path, clip, at, e))?;
+    let prefs = decode_preferences(renderer, 1);
+    let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
+    let (mut any, mut opened) = (false, HashSet::new());
+    // One at a time: each may take hundreds of megabytes of the device's memory.
+    for &(media, clip, at) in &ready.shown {
+        let Some(Some(source)) = ready.sources.known(media) else {
+            continue;
+        };
+        if !opened.insert(source.id) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        let src = &source.resolved;
+        let mut session = ctx
+            .providers
+            .open_video(&src.path, src.stream, &prefs)
+            .map_err(|e| refused(&src.path, clip, at, e))?;
+        any = any
+            || software(session.as_ref())
+            || session.next_frame().is_err()
+            || software(session.as_ref());
     }
-    for ((source, clip, at), opened) in ready.heard.iter().zip(sounds) {
-        opened
-            .unwrap_or(Ok(()))
-            .map_err(|e| refused(&source.path, *clip, *at, e))?;
+    let Some(audio) = job.writer_spec().audio else {
+        return Ok(any);
+    };
+    let sounds = in_parallel(&ready.heard, cancel, |(source, ..)| {
+        let (path, stream) = (&source.path, source.stream);
+        ctx.providers
+            .open_audio_with(path, stream, audio.format, DamagePolicy::Report)
+            .map(drop)
+    });
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    for ((source, clip, at), result) in ready.heard.iter().zip(sounds) {
+        if let Some(Err(e)) = result {
+            return Err(refused(&source.path, *clip, *at, e));
+        }
     }
     Ok(any)
 }

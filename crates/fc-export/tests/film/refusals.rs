@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fc_color::ProfileRegistry;
@@ -746,6 +747,63 @@ fn luts_changed_during_an_export_change_nothing() {
     let cancel = CancelToken::new();
     fc_export::export(&job(&seq, &out), &ctx, &mut renderer, None, &cancel).unwrap();
     assert_eq!(renderer.seen, [true; 8]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cancels the export when it opens an original, as if the person did then.
+#[derive(Debug)]
+struct CancelsOnOpening {
+    inner: FfmpegProvider,
+    cancel: CancelToken,
+    opened: AtomicUsize,
+}
+
+impl MediaProvider for CancelsOnOpening {
+    pass_on!(about);
+    fn open_video(
+        &self,
+        path: &Path,
+        stream: u32,
+        prefs: &DecodePreferences,
+    ) -> Result<Box<dyn VideoSession>, MediaError> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        self.cancel.cancel();
+        self.inner.open_video(path, stream, prefs)
+    }
+    fn open_audio(
+        &self,
+        path: &Path,
+        _: u32,
+        _: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        panic!("opening sound of {}", path.display());
+    }
+}
+
+#[test]
+fn a_cancel_while_originals_open_opens_no_more() {
+    let dir = scratch("cancel-opening");
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    for (i, name) in ["a.mov", "b.mov", "c.mov"].into_iter().enumerate() {
+        let media = e.media(&small(name, 12).write(&dir));
+        e.place(&[v1], media, 0, i as i64 * 6, 6);
+    }
+    let (seq, ctx) = e.finish();
+    let cancel = CancelToken::new();
+    let provider = Arc::new(CancelsOnOpening {
+        inner: FfmpegProvider::new(),
+        cancel: cancel.clone(),
+        opened: AtomicUsize::new(0),
+    });
+    let mut providers = ProviderRegistry::new();
+    providers.register(provider.clone());
+    let ctx = ExportContext { providers, ..ctx };
+    let job = job(&seq, &dir.join("out.mov"));
+    let result = fc_export::export(&job, &ctx, &mut Unreached, None, &cancel);
+    assert!(matches!(result, Err(ExportError::Cancelled)), "{result:?}");
+    assert_eq!(provider.opened.load(Ordering::Relaxed), 1);
+    assert_eq!(listing(&dir).len(), 3, "nothing written");
     let _ = std::fs::remove_dir_all(dir);
 }
 
