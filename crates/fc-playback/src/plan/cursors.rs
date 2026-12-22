@@ -926,14 +926,14 @@ impl CursorPool {
     }
 
     /// Prepares `run`'s session ahead of its first contributing frame `deadline`, positioned at
-    /// `source_time` (handles included): a job for the opener thread, or `None` when the run
+    /// media time `at` (handles included): a job for the opener thread, or `None` when the run
     /// already has a session or a pending open, failed this epoch, or the ledger has no room
     /// without evicting a prepared or live session (speculative opens wait).
     pub fn prepare(
         &mut self,
         run: RunId,
         source: &SourceEntry,
-        source_time: Time,
+        at: Time,
         deadline: i64,
     ) -> Option<OpenJob> {
         let key = RunKey {
@@ -1013,7 +1013,7 @@ impl CursorPool {
             control: DecodeControl::current(&self.generation),
             path: source.resolved.path.clone(),
             stream: source.resolved.stream,
-            at: source.resolved.start + source_time,
+            at,
             prefs: DecodePreferences {
                 frames_held: held,
                 ..self.prefs.clone()

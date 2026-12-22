@@ -14,7 +14,7 @@ use fc_catalog::{Catalog, CatalogEntry, SourceFile, SourceRole};
 use fc_color::{BitDepth, InputProfile, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{ColorRange, MatrixCoefficients};
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{ResolvedSource, RoundedTimes, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
 
@@ -130,6 +130,7 @@ fn resolve(
         rotation: video.rotation,
         color: ColorSetup::from_profile(profile, matrix, range, depth),
         start,
+        rounded: RoundedTimes::of(stream),
         audio_stream: file.description.audio().map(|(s, _)| s.index),
         pixel_aspect: video.sample_aspect_ratio.unwrap_or((1, 1)),
         is_proxy,

@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fc_color::{BitDepth, ProfileRegistry};
-use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TimeBase, TrackId};
 use fc_media::{
     AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
     DecodePreferences, FrameData, GpuApi, GpuSurface, MediaError, MediaProvider, NativeTexture,
-    PixelLayout, ProviderRegistry, Rect, SourceDescription, VideoFrame, VideoSession,
-    VideoSessionInfo,
+    PixelLayout, ProviderRegistry, Rect, SourceDescription, StreamDescription, StreamKind,
+    VideoFrame, VideoSession, VideoSessionInfo, VideoStreamInfo,
 };
 use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::plan::Resolve;
@@ -26,7 +26,7 @@ use fc_playback::plan::{
     Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleHolder, TitleId,
     TitleNeed, TitlePrep, bind, decode_slot, open_run, wanted_frames,
 };
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{ResolvedSource, RoundedTimes, SourceResolver};
 use fc_power::{CompositionLimits, PreviewCeiling};
 use fc_render::{ColorSetup, Finish};
 use fc_timeline::{
@@ -314,6 +314,7 @@ impl SourceResolver for Names {
             rotation: 0,
             color: color(),
             start: *start,
+            rounded: None,
             audio_stream: None,
             pixel_aspect: (1, 1),
             is_proxy: false,
@@ -1058,6 +1059,7 @@ fn fractional_speed_handles_use_the_first_contributing_pts() {
     let incoming = runs.iter().find(|r| r.clip == y).unwrap();
     assert_eq!(incoming.frame, 22);
     assert_eq!(incoming.source_time, tl.f(100) - tl.f(2).scale(speed));
+    assert_eq!(incoming.speed, speed);
     let mut sources = Sources::new(Resolve::Original);
     let (providers, _) = tl.providers();
     let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
@@ -1066,7 +1068,7 @@ fn fractional_speed_handles_use_the_first_contributing_pts() {
         .prepare(
             incoming.run,
             sources.resolve(m, &tl.names).unwrap(),
-            incoming.source_time,
+            origin + incoming.source_time,
             incoming.frame,
         )
         .unwrap();
@@ -1310,7 +1312,7 @@ fn handles_are_prepared_before_a_transition() {
         if n == *asked {
             let source = sources.resolve(pb.media, &tl.names).unwrap().clone();
             let job = pool
-                .prepare(pb.run, &source, pb.source_time, pb.frame)
+                .prepare(pb.run, &source, pb.media_time(&source), pb.frame)
                 .unwrap();
             assert!(pool.is_opening(run_b));
             let reply = open_run(job, &providers, &|_| false);
@@ -2461,4 +2463,242 @@ fn surfaces_are_kept_only_in_what_their_decoder_has_to_spare() {
     pool.clear();
     assert_eq!((pool.kept_pictures(), pool.held_surfaces()), (0, 1));
     assert_eq!(surfaces_held(&file), 1);
+}
+
+// ----------------------------------------------------------------------------------------
+// Rounded timestamps
+// ----------------------------------------------------------------------------------------
+
+/// The names, for files whose timestamps are rounded.
+#[derive(Debug)]
+struct Rounded<'a>(&'a Names, Option<RoundedTimes>);
+
+impl SourceResolver for Rounded<'_> {
+    fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource> {
+        let rounded = self.1;
+        let source = self.0.preview(media, ceiling)?;
+        Some(ResolvedSource { rounded, ..source })
+    }
+    fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+        self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+}
+
+/// What a probe says about a stream at `rate`, stamped in `base` from `start`.
+fn stamped(rate: FrameRate, base: TimeBase, start: Time) -> StreamDescription {
+    StreamDescription {
+        index: 0,
+        time_base: base,
+        start: Some(start),
+        duration: None,
+        frame_count: None,
+        codec: "test".into(),
+        profile: None,
+        codec_tag: None,
+        kind: StreamKind::Video(VideoStreamInfo {
+            width: 1,
+            height: 1,
+            rotation: 0,
+            nominal_rate: Some(rate),
+            average_rate: Some(rate),
+            pixel: PixelLayout {
+                format: String::new(),
+                bit_depth: 8,
+                chroma: ChromaSubsampling::Cs420,
+                planar: true,
+                alpha: false,
+            },
+            color: ColorTags::UNKNOWN,
+            sample_aspect_ratio: None,
+        }),
+        tags: Default::default(),
+    }
+}
+
+/// When a file's picture `n` is stamped.
+type Stamps<'a> = &'a dyn Fn(i64) -> Time;
+
+/// Which picture each of the first `frames` frames of a timeline at `timeline` shows, of a file
+/// at `rate` whose picture `n` is stamped `stamps(n)` in `base`, played at `speed`.
+fn pictures_shown(
+    timeline: FrameRate,
+    rate: FrameRate,
+    base: TimeBase,
+    stamps: Stamps<'_>,
+    speed: Rational,
+    frames: i64,
+) -> Vec<i64> {
+    let mut tl = Tl::new(timeline, 1);
+    let pts: Vec<Time> = (0..frames * 2 + 2).map(stamps).collect();
+    let start = pts[0];
+    let m = tl.add_file("m", start, FakeFile::variable(1, &pts));
+    tl.p.media_mut(m).unwrap().duration = Some(Time::from_secs_int(600));
+    let clip = NewClip::new(m, Time::ZERO, tl.f(frames)).with_speed(speed);
+    tl.edit(Edit::Append {
+        tracks: vec![tl.v[0]],
+        clip,
+    });
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let names = Rounded(&tl.names, RoundedTimes::of(&stamped(rate, base, start)));
+    let mut eval = Evaluator::new(&program);
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.begin(program.id(), 1);
+    let mut slot = program.slot();
+    (0..frames)
+        .map(|n| {
+            eval.evaluate_into(n, 1, &mut slot);
+            sources.resolve_slot(&mut slot, &names);
+            decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+            shown(&slot, &slot.layers[0].a).expect("a picture").1
+        })
+        .collect()
+}
+
+#[test]
+fn rounded_timestamps_show_every_picture_in_turn() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    let shown = |timeline, rate: FrameRate, base, rounding, from: i64, frames| {
+        // The file's first picture is due `from` pictures into its clock.
+        let stamp = |n| {
+            let ticks = rate.time_of_frame(from + n).to_ticks(base, rounding);
+            Time::from_ticks(ticks, base)
+        };
+        pictures_shown(timeline, rate, base, &stamp, Rational::ONE, frames)
+    };
+    let in_turn: Vec<i64> = (0..1200).collect();
+    for rounding in [Rounding::Nearest, Rounding::Down] {
+        for from in [0, 1, 2] {
+            let own = shown(film, film, ms, rounding, from, 1200);
+            assert_eq!(own, in_turn, "23.976 fps from picture {from}, {rounding:?}");
+            let own = shown(
+                FrameRate::FPS_24,
+                FrameRate::FPS_24,
+                ms,
+                rounding,
+                from,
+                1200,
+            );
+            assert_eq!(own, in_turn, "24 fps from picture {from}, {rounding:?}");
+
+            // One picture in 1001 is held for a frame to fill a timeline at 24 fps, and none is
+            // left out.
+            let faster = shown(FrameRate::FPS_24, film, ms, rounding, from, 1200);
+            let steps: Vec<i64> = faster.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(steps.iter().all(|s| (0..=1).contains(s)), "{faster:?}");
+            let held = steps.iter().filter(|s| **s == 0).count();
+            assert!((1..=2).contains(&held), "{held} held, from picture {from}");
+
+            // Two or three frames each at 60 fps.
+            let faster = shown(FrameRate::FPS_60, film, ms, rounding, from, 1200);
+            for n in 1..*faster.last().unwrap() {
+                let frames = faster.iter().filter(|p| **p == n).count();
+                assert!((2..=3).contains(&frames), "picture {n}: {frames} frames");
+            }
+        }
+        // A Matroska recording remade as MP4 keeps its milliseconds, in 1/16000 s.
+        let stamp = |n| {
+            let ticks = FrameRate::FPS_60.time_of_frame(n).to_ticks(ms, rounding);
+            Time::from_ticks(ticks, ms)
+        };
+        let remade = pictures_shown(
+            FrameRate::FPS_60,
+            FrameRate::FPS_60,
+            TimeBase::new(1, 16_000),
+            &stamp,
+            Rational::ONE,
+            1200,
+        );
+        assert_eq!(remade, in_turn, "60 fps remade, {rounding:?}");
+        let fast = FrameRate::new(60000, 1001);
+        let own = shown(fast, fast, TimeBase::new(1, 90_000), rounding, 0, 1200);
+        assert_eq!(own, in_turn, "59.94 fps in 90 kHz, {rounding:?}");
+    }
+}
+
+#[test]
+fn exact_and_variable_timestamps_and_other_speeds_show_what_their_stamps_say() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    let last_by =
+        |stamp: Stamps<'_>, t: Time| (0..).take_while(|&n| stamp(n) <= t).last().unwrap_or(0);
+    let exact = |n| film.time_of_frame(n);
+    let uneven = |n: i64| Time::from_ticks(n * 41 + n * n % 23, ms);
+    let rounded = |n| Time::from_ticks(film.time_of_frame(n).to_ticks(ms, Rounding::Nearest), ms);
+    let half = Rational::new(1, 2);
+    let cases: [(&str, Stamps<'_>, _, Rational); 5] = [
+        ("exact", &exact, TimeBase::new(1, 24000), Rational::ONE),
+        ("exact, slowed down", &exact, TimeBase::new(1, 24000), half),
+        ("variable", &uneven, ms, Rational::ONE),
+        ("rounded, slowed down", &rounded, ms, half),
+        ("rounded, sped up", &rounded, ms, Rational::new(5, 4)),
+    ];
+    for (what, stamp, base, speed) in cases {
+        for timeline in [film, FrameRate::FPS_24, FrameRate::FPS_30] {
+            // A variable-rate file has an average rate of its own.
+            let rate = if what == "variable" {
+                FrameRate::FPS_25
+            } else {
+                film
+            };
+            let shown = pictures_shown(timeline, rate, base, stamp, speed, 200);
+            let expected: Vec<i64> = (0..200)
+                .map(|n| last_by(stamp, timeline.time_of_frame(n).scale(speed)))
+                .collect();
+            assert_eq!(shown, expected, "{what} at {timeline:?}");
+        }
+    }
+}
+
+/// A clip can start at a picture's own timestamp (marked while looking at the file), and its
+/// decoder is positioned on that picture ahead of the cut.
+#[test]
+fn a_clip_from_a_rounded_picture_starts_with_it() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    let stamp = |n| Time::from_ticks(film.time_of_frame(n).to_ticks(ms, Rounding::Nearest), ms);
+    let pts: Vec<Time> = (0..400).map(stamp).collect();
+    for first in 0..48 {
+        let mut tl = Tl::new(film, 1);
+        let m = tl.add_file("m", Time::ZERO, FakeFile::variable(1, &pts));
+        tl.append(0, m, 200, 24);
+        let clip = NewClip::new(m, stamp(first), tl.f(48));
+        tl.edit(Edit::Append {
+            tracks: vec![tl.v[0]],
+            clip,
+        });
+        let program = tl.program();
+        let (providers, lib) = tl.providers();
+        let names = Rounded(&tl.names, RoundedTimes::of(&stamped(film, ms, Time::ZERO)));
+        let (mut runs, mut titles) = (Vec::new(), Vec::new());
+        let mut eval = Evaluator::new(&program);
+        let mut horizon = Horizon::new(&program, Duration::from_secs(3));
+        horizon.seed(1, 0);
+        horizon.advance(&mut eval, 0, &mut runs, &mut titles);
+        let ahead = runs.iter().find(|r| r.frame == 24).unwrap();
+        let mut sources = Sources::new(Resolve::Original);
+        let source = sources.resolve(m, &names).unwrap().clone();
+        let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+        pool.begin(program.id(), 1);
+        let at = ahead.media_time(&source);
+        let job = pool.prepare(ahead.run, &source, at, ahead.frame).unwrap();
+        assert_eq!(
+            pool.accept(open_run(job, &providers, &|_| false)),
+            Accepted::Ready
+        );
+        let mut slot = program.slot();
+        for n in 24..72 {
+            eval.evaluate_into(n, 1, &mut slot);
+            sources.resolve_slot(&mut slot, &names);
+            if n == 24 {
+                assert_eq!(slot.requests[0].wanted_pts, at);
+            }
+            decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+            let picture = shown(&slot, &slot.layers[0].a).unwrap().1;
+            assert_eq!(picture, first + n - 24, "from picture {first}");
+        }
+        assert_eq!(lib.files[Path::new("m")].seeks(), 1, "by the opener");
+    }
 }

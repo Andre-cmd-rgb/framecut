@@ -1388,6 +1388,7 @@ impl fc_playback::SourceResolver for Names {
             rotation: 0,
             color: color("rec709", BitDepth::TEN),
             start: Time::ZERO,
+            rounded: None,
             audio_stream: None,
             pixel_aspect: (1, 1),
             is_proxy: false,

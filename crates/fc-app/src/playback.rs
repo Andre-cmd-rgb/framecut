@@ -656,6 +656,7 @@ mod tests {
                     fc_color::BitDepth::new(8).unwrap(),
                 ),
                 start: Time::ZERO,
+                rounded: None,
                 audio_stream: None,
                 pixel_aspect: (1, 1),
                 is_proxy: true,

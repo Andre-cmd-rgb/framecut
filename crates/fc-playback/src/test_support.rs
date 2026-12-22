@@ -32,6 +32,7 @@ pub(crate) fn source(path: &Path) -> ResolvedSource {
         rotation: 0,
         color: color_setup(),
         start: Time::ZERO,
+        rounded: None,
         audio_stream: None,
         pixel_aspect: (1, 1),
         is_proxy: false,

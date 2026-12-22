@@ -303,8 +303,8 @@ pub enum Input {
     File {
         media: MediaId,
         run: RunId,
-        /// Media time to show: the resolved source's start plus the source time. Equal to the
-        /// source time until [`Sources::resolve_slot`] runs.
+        /// Media time to show ([`SourceEntry::media_time`]). Equal to the source time until
+        /// [`Sources::resolve_slot`] runs.
         wanted_pts: Time,
         picture: PicIx,
         look: LookIx,
@@ -375,7 +375,7 @@ pub struct Request {
     pub source_time: Time,
     /// Set by [`Sources::resolve_slot`]; `None` until then and for offline media.
     pub source: Option<SourceId>,
-    /// Media time wanted: the source's start plus `source_time`, once resolved.
+    /// Media time wanted, once resolved ([`SourceEntry::media_time`]).
     pub wanted_pts: Time,
 }
 

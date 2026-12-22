@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use fc_core::{ClipId, MediaId, Time};
+use fc_core::{ClipId, MediaId, Rational, Time};
 
 use super::cursors::wanted_frames;
-use super::{Evaluator, Input, Program, ProgramId, RunId, Slot, TitleId};
+use super::{Evaluator, Input, Program, ProgramId, RunId, Slot, SourceEntry, TitleId};
 
 /// A run to prepare: its source time at its first contributing frame, handles included.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16,6 +16,14 @@ pub struct Prewarm {
     /// The frame it first contributes to: its deadline.
     pub frame: i64,
     pub source_time: Time,
+    pub speed: Rational,
+}
+
+impl Prewarm {
+    /// Where to position its decoder: the media time that frame asks `source` for.
+    pub fn media_time(&self, source: &SourceEntry) -> Time {
+        source.media_time(self.source_time, self.speed)
+    }
 }
 
 /// A title coming into view: rasterize it before `frame`.
@@ -123,12 +131,15 @@ impl Horizon {
                     distinct += 1;
                 }
                 if first_again(&mut self.runs, r.run, n) {
+                    let sides = self.scratch.layers.iter().flat_map(|l| l.sides());
+                    let mut speeds = sides.filter(|s| s.clip == r.clip).map(|s| s.speed);
                     runs.push(Prewarm {
                         run: r.run,
                         clip: r.clip,
                         media: r.media,
                         frame: n,
                         source_time: r.source_time,
+                        speed: speeds.next().unwrap_or(Rational::ONE),
                     });
                 }
             }

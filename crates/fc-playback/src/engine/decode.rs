@@ -783,7 +783,10 @@ impl<'a> Decoder<'a> {
                 shared.opener.load_lut(lut.clone());
             }
             // No room yet (it waits for a decoder to become idle): asked again next frame.
-            let Some(open) = self.pool.prepare(u.run, entry, u.source_time, u.frame) else {
+            let Some(open) = self
+                .pool
+                .prepare(u.run, entry, u.media_time(entry), u.frame)
+            else {
                 return true;
             };
             if let Err(open) = shared.opener.open(open.cancelled_by(control.clone())) {

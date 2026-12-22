@@ -26,6 +26,7 @@ pub mod grade;
 mod health;
 pub mod plan;
 pub mod resolve;
+mod rounding;
 mod sink;
 #[cfg(test)]
 mod test_support;
@@ -35,5 +36,6 @@ pub use clock::{Clock, MonotonicClock};
 pub use engine::{Engine, EngineConfig, PlaybackState};
 pub use health::{PlaybackHealth, PreviewQuality};
 pub use resolve::{ProbeResolver, ResolvedSource, SourceResolver};
+pub use rounding::RoundedTimes;
 pub use sink::{SinkError, SinkPresent, VideoSink};
 pub use trace::{TraceEvent, TraceSummary};

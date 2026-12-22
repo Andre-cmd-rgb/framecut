@@ -15,6 +15,8 @@ use fc_media::{ColorRange, MatrixCoefficients, ProviderRegistry, SourceDescripti
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
 
+use crate::rounding::RoundedTimes;
+
 /// A decodable source for a timeline media reference.
 #[derive(Debug, Clone)]
 pub struct ResolvedSource {
@@ -25,6 +27,8 @@ pub struct ResolvedSource {
     pub color: ColorSetup,
     /// Media time of source time zero: the video stream's first presentation time.
     pub start: Time,
+    /// Set when the video stream's timestamps are rounded (see [`RoundedTimes::of`]).
+    pub rounded: Option<RoundedTimes>,
     /// The audio stream to play, if the file has one.
     pub audio_stream: Option<u32>,
     /// Sample aspect ratio, width:height.
@@ -140,6 +144,7 @@ impl ProbeResolver {
             rotation: video.rotation,
             color: ColorSetup::from_profile(profile, matrix, range, depth),
             start: stream.start.unwrap_or(Time::ZERO),
+            rounded: RoundedTimes::of(stream),
             audio_stream: desc.audio().map(|(s, _)| s.index),
             pixel_aspect: video.sample_aspect_ratio.unwrap_or((1, 1)),
             is_proxy,

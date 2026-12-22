@@ -147,6 +147,7 @@ impl fc_playback::SourceResolver for OneFile {
             rotation: 0,
             color: look(GradeSettings::default()).color,
             start: Time::ZERO,
+            rounded: None,
             audio_stream: None,
             pixel_aspect: (1, 1),
             is_proxy: false,

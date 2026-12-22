@@ -462,6 +462,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
         Some(Resolved {
             name: r.path.file_name()?.to_string_lossy().into_owned(),
             start: r.start,
+            rounded: r.rounded,
         })
     };
     let audio_clock = audio_driven.load(Ordering::SeqCst);
