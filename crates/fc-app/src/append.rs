@@ -7,8 +7,9 @@
 //! the reason.
 //!
 //! The first clip with a picture on an empty timeline also sets its frame rate, in the same
-//! undo step, unless the user chose one before ([`Workspace::choose_rate`]). Music placed first
-//! takes it from the first clip in the browser, since the rate is fixed from then on.
+//! undo step, unless the user chose one before ([`Workspace::choose_rate`]). Music or a title
+//! placed first takes it from the first clip in the browser, since the rate is fixed from then
+//! on.
 
 use fc_core::{FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
@@ -210,9 +211,9 @@ impl Workspace {
         self.live_time(ViewerMode::Timeline)
     }
 
-    /// The rate the timeline takes when `items` are the first on it, and the clip it is from;
-    /// `None` when it keeps its own.
-    fn rate_from_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
+    /// The rate the timeline takes when `items` are the first on it (none: a title or a color
+    /// is), and the clip it is from; `None` when it keeps its own.
+    pub(crate) fn rate_from_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
         if self.bin.rate_chosen == Some(self.rate()) || !is_empty(self.sequence()) {
             return None;
         }
