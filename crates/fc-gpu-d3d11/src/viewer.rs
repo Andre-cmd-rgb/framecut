@@ -270,6 +270,8 @@ struct Presenter {
     /// Or why there is none.
     chain: windows::core::Result<Chain>,
     shown: Shown,
+    /// When the renderer's device took the place of a lost one.
+    replaced: Option<Instant>,
 }
 
 impl Presenter {
@@ -329,6 +331,13 @@ impl Presenter {
     /// Whether the picture must wait for a repair.
     fn broken(&self) -> bool {
         self.chain.as_ref().map_or(true, |c| c.failed) || self.renderer.device().lost().is_some()
+    }
+
+    /// When a device that hung may be replaced, if not yet ([`HANG_PAUSE`]).
+    fn hang_pause(&self) -> Option<Instant> {
+        let hung = (self.renderer.device().lost()).is_some_and(|l| l.kind == DeviceLossKind::Hung);
+        let due = self.replaced? + HANG_PAUSE;
+        (hung && due > Instant::now()).then_some(due)
     }
 
     /// Whether another repair is due by itself after `repairs` that didn't help.
@@ -486,20 +495,12 @@ impl Inner {
     }
 
     /// Has the viewer's thread repair the viewer when `device` is lost, also while nothing is
-    /// drawn. `replaced`: it replaces a lost one, from now on.
-    fn watch(self: &Arc<Inner>, device: &D3d11Device, replaced: bool) {
+    /// drawn.
+    fn watch(self: &Arc<Inner>, device: &D3d11Device) {
         let inner: Weak<Inner> = Arc::downgrade(self);
-        let after_hang = replaced.then(|| Instant::now() + HANG_PAUSE);
-        let id = device.id();
-        device.watch().on_loss(move |loss| {
+        device.watch().on_loss(move |_| {
             if let Some(inner) = inner.upgrade() {
-                inner.ask(|w| {
-                    // A draw may have noticed first, and the device be replaced by now.
-                    if w.gpu.device.id() == id {
-                        w.repair = true;
-                        w.repair_after = after_hang.filter(|_| loss.kind == DeviceLossKind::Hung);
-                    }
-                });
+                inner.ask(|w| w.repair = true);
             }
         });
     }
@@ -580,6 +581,13 @@ impl Inner {
     /// Makes the viewer able to present again, then has its picture drawn: by whoever binds
     /// frame plans, or here for a frame it holds itself.
     fn repair(self: &Arc<Inner>) {
+        let pause = self.presenter().hang_pause();
+        if pause.is_some() {
+            let mut w = self.wanted();
+            w.repair = true;
+            w.repair_after = pause;
+            return;
+        }
         let attempt = self.repairs.load(Ordering::Relaxed).saturating_add(1);
         let device = self.wanted().gpu.device.id();
         let result = self.rebuild();
@@ -622,6 +630,7 @@ impl Inner {
                 renderer,
                 chain,
                 shown,
+                ..
             } = &mut *p;
             let device = Arc::clone(renderer.device());
             let lost = device.lost().is_some();
@@ -679,6 +688,7 @@ impl Inner {
                 w.surface += 1;
             }
             p.renderer = renderer;
+            p.replaced = Some(Instant::now());
             log::info!(
                 "the viewer continues on a new device ({})",
                 device.adapter_name()
@@ -695,8 +705,8 @@ impl Inner {
             self.repaired();
         }
         if lost {
-            // After `repaired`, which would forget that this device is lost already.
-            self.watch(&device, true);
+            // After `repaired`, which would drop the request if this device is lost already.
+            self.watch(&device);
         }
         match failed {
             Some(e) => Err(device.classify(e.into())),
@@ -820,6 +830,7 @@ impl Viewer {
                 renderer,
                 chain: Ok(chain),
                 shown: Shown::Nothing,
+                replaced: None,
             }),
             repairs: AtomicU32::new(0),
             on_target_change: TargetListener::default(),
@@ -833,7 +844,7 @@ impl Viewer {
             .map_err(|e| {
                 RenderError::Unsupported(format!("cannot start the viewer's thread: {e}"))
             })?;
-        inner.watch(&device, false);
+        inner.watch(&device);
         Ok(Arc::new(Viewer { inner, window }))
     }
 
@@ -1357,25 +1368,34 @@ mod tests {
         let Some(viewer) = viewer(&parent) else {
             return;
         };
-        let replaced = |old: u64| {
-            wait_until("the replacement", || viewer.device().id() != old);
-            viewer.device()
-        };
+        viewer.set_visible(true);
+        let (tx, changes) = mpsc::channel();
+        viewer.set_on_target_change(move || {
+            let _ = tx.send(());
+        });
         let first = viewer.device();
         first.watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
-        let second = replaced(first.id());
-        second.watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
+        wait_for(&changes, "the first replacement");
+        let second = viewer.device();
+        assert_ne!(second.id(), first.id());
+        // Found by a draw while the device's thread sleeps (it looks around once it starts).
+        std::thread::sleep(Duration::from_millis(100));
+        second.watch().pretend_lost_unheard(DXGI_ERROR_DEVICE_HUNG);
+        viewer.clear().unwrap_err();
         let mut due = None;
         wait_until("a time to replace it", || {
             due = viewer.inner.wanted().repair_after;
             due.is_some()
         });
-        let third = replaced(second.id());
+        wait_for(&changes, "the second replacement");
         assert!(Instant::now() >= due.unwrap(), "replaced too early");
+        let third = viewer.device();
+        assert_ne!(third.id(), second.id());
         // Lost for another reason, the next one comes without that pause.
         third.watch().pretend_lost(DXGI_ERROR_DEVICE_RESET);
-        replaced(third.id());
-        wait_until("a working viewer", || viewer.clear().is_ok());
+        wait_for(&changes, "the third replacement");
+        assert!(viewer.clear().is_ok());
+        assert_eq!(viewer.inner.wanted().repair_after, None);
     }
 
     /// Only the software renderer is there, as while a driver is being installed.
