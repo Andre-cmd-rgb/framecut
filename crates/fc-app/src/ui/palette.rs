@@ -63,6 +63,11 @@ impl Workspace {
             self.close_palette(window, cx);
             return;
         }
+        // A dialog has the keyboard to itself until it is answered.
+        if self.report.is_some() || self.bin.dialog.is_some() {
+            return;
+        }
+        self.menu = None;
         let input = cx.new(|cx| {
             let model = TextModel::new("", false).with_max_chars(QUERY_CHARS);
             let mut input = TextInput::new(model, window, cx).bare().named("Command");
@@ -300,6 +305,8 @@ impl Workspace {
                 .id("palette-backdrop")
                 .absolute()
                 .inset_0()
+                // A click beside the palette closes it, and reaches nothing under it.
+                .occlude()
                 .flex()
                 .flex_col()
                 .items_center()

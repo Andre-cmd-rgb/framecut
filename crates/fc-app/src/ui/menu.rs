@@ -322,7 +322,8 @@ impl Workspace {
             .key_context("Menu")
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(Self::menu_key))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // On a row or between two, no button of the mouse closes it.
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .absolute()
             .left(origin.x)
             .top(origin.y)
