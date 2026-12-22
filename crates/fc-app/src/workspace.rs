@@ -58,6 +58,7 @@ use crate::ui::panel::Panels;
 use crate::ui::timeline::{LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
+use crate::waveforms::Waveforms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -265,6 +266,8 @@ pub struct Workspace {
     pub live: LiveEdit,
     /// The inspector's text and color fields for the selected title or solid color.
     pub title: TitleEditor,
+    /// The waveforms of the project's sound.
+    pub waves: Waveforms,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -363,6 +366,14 @@ impl Workspace {
                 }
             }
         });
+
+        let waves = Waveforms::new(
+            providers.clone(),
+            library::cache_dir(),
+            &power,
+            init.settings.waveforms,
+            cx,
+        );
 
         // The engine presents into the platform surface. Without one, a stub clock stands in.
         let surface = SurfaceLink::new(init.surface);
@@ -562,6 +573,7 @@ impl Workspace {
             levels: LevelEditor::default(),
             live: LiveEdit::default(),
             title: TitleEditor::default(),
+            waves,
             shown: None,
             resolver,
             luts: LutCache::default(),
@@ -1070,6 +1082,7 @@ impl Workspace {
             let settings = Settings {
                 layout: self.layout,
                 crash_dumps: self.crash_dumps,
+                waveforms: self.waves.on,
             };
             if let Err(e) = settings.save(path) {
                 log::warn!("cannot save settings to {}: {e}", path.display());
@@ -1080,6 +1093,7 @@ impl Workspace {
     /// The engine's playback health changed. Redraws only when it did.
     fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
         if self.health != health {
+            self.waves.hold(health.at_risk);
             self.health = health;
             cx.notify();
         }
@@ -1098,6 +1112,7 @@ impl Workspace {
             h.set_profile(profile);
         }
         self.library.set_power_profile(&profile);
+        self.waves.set_power_profile(&profile);
         self.library_rev += 1;
         let paused = self.timeline_rate.is_zero() && self.source_rate.is_zero();
         if self.effective_quality() != quality && paused {
@@ -1940,6 +1955,7 @@ impl Workspace {
         self.head_frames.clear();
         self.shots_shown = None;
         self.library.clear();
+        self.waves.clear();
         self.library_rev += 1;
         self.marks_rev += 1;
         self.menu = None;

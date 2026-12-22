@@ -1,9 +1,9 @@
 //! What a clip shows on the timeline besides its name and the picture at its head: a solid
-//! color's swatch, and its opacity or gain when it is not the usual one. The lanes read it
-//! once per change to the project ([`ClipExtras`]) and place it when they are rebuilt
-//! ([`ClipDecor`]).
+//! color's swatch, its opacity or gain when it is not the usual one, and its sound. The lanes
+//! read it once per change to the project ([`ClipExtras`]) and place it when they are rebuilt
+//! ([`ClipDecor`], [`crate::ui::wave_tiles`]).
 
-use fc_timeline::{Clip, TrackKind};
+use fc_timeline::{Clip, Track, TrackKind};
 use gpui::{
     App, Bounds, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, fill, point, px, rgb, size,
 };
@@ -12,6 +12,7 @@ use crate::levels;
 use crate::theme::{Theme, mono_font};
 use crate::titles;
 use crate::ui::TEXT_TINY;
+use crate::ui::wave_tiles::ClipSound;
 
 /// The swatch's side, and the space from it to the name.
 const SWATCH: f32 = 9.0;
@@ -29,13 +30,19 @@ pub(crate) struct ClipExtras {
     pub swatch: Option<fc_titles::Color>,
     /// `60%` or `+3.0 dB`: the level, when it is not the usual one.
     pub badge: Option<SharedString>,
+    /// An audio clip's sound.
+    pub sound: Option<ClipSound>,
 }
 
 impl ClipExtras {
-    pub fn of(clip: &Clip, kind: TrackKind) -> ClipExtras {
+    /// Of `clip` on its `track`.
+    pub fn of(clip: &Clip, track: &Track) -> ClipExtras {
+        let kind = track.kind();
+        let sounds = kind == TrackKind::Audio && !clip.is_generator();
         ClipExtras {
             swatch: clip.generator.as_ref().and_then(titles::solid_color),
             badge: levels::badge(clip, kind).map(Into::into),
+            sound: sounds.then(|| ClipSound::of(clip, track)),
         }
     }
 }
@@ -135,8 +142,8 @@ mod tests {
     fn badges_need_room_and_take_it_from_the_name() {
         let theme = Theme::dark();
         let extras = ClipExtras {
-            swatch: None,
             badge: Some("+3.0 dB".into()),
+            ..ClipExtras::default()
         };
         assert_eq!(ClipDecor::new(&extras, 95.0, &theme).label_inset(), 0.0);
         let wide = ClipDecor::new(&extras, 96.0, &theme);
@@ -144,7 +151,7 @@ mod tests {
         assert_eq!(wide.before_label(), 0.0);
         let color = ClipExtras {
             swatch: Some(fc_titles::Color::WHITE),
-            badge: None,
+            ..ClipExtras::default()
         };
         let color = ClipDecor::new(&color, 30.0, &theme);
         assert_eq!(color.label_inset(), color.before_label());

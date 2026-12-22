@@ -415,7 +415,7 @@ Not worth it this round: a clip body is 12 px tall at the base audio row height,
 
 ### 3.4 Waveforms on audio clips — **must**
 
-API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec::for_stream(&desc, index)`, `WaveformPriority::{Visible, Background}`, `WaveformEvent::{Progress, Ready, Failed}`, `WaveformTicket::{cancel, set_priority}`, `WaveformService::set_power_profile`, `set_background_paused`, `Waveform::peaks_into(range, width, Channels::All, &mut buf)`, `Peak { min, max, rms }`, `Peak::abs_max()`. fc-app does not use the crate yet: `Library` gets a `WaveformService` built with `WaveformOptions { cache_dir: library::cache_dir(), .. }`, and its events join `LibraryEvent`.
+API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec::for_stream(&desc, index)`, `WaveformPriority::{Visible, Background}`, `WaveformEvent::{Progress, Ready, Failed}`, `WaveformTicket::{cancel, set_priority}`, `WaveformService::set_power_profile`, `set_background_paused`, `Waveform::peaks_into(range, width, Channels::All, &mut buf)`, `Peak { min, max, rms }`, `Peak::abs_max()`. In fc-app, `waveforms.rs` holds the service and what was asked for, and `ui/wave_tiles.rs` the pictures.
 
 **Drawing.** Replaces the center line in `render_clip`. One-sided, rising from the bottom of the clip body (the area below the label strip), because bodies are short:
 
@@ -427,12 +427,12 @@ API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec
 
 **Cost.** The timeline redraws up to 30 times a second while playing, so a waveform is never recomputed or painted bar by bar on redraw:
 
-- Render each visible clip's waveform once into an image (`RenderImage`, body height × visible width, colors baked in) and draw it with `img`. Cache key: clip ID, `source_in`, `duration`, `speed`, gain and fades, pixel width, first visible pixel, body height, theme. Keep at most 16 MiB of images, least recently drawn out first.
-- During a zoom (Ctrl+wheel) draw the stale image stretched to the new box; re-render once, 120 ms after the last zoom event (one-shot timer). Scrolling shifts images; only newly exposed parts render.
+- Render waveforms once into images (`RenderImage`, colors baked in), in tiles 128 device pixels wide that lie on a grid of source time: scrolling, moving and cutting a clip show the same tiles elsewhere, and only newly exposed parts render. Cache key: media, place on the grid, zoom, speed, gain, body height, scale factor, theme, and for clips with fades their `source_in`, `duration` and fades. Keep at most 16 MiB of images, least recently drawn out first, except those on screen.
+- During a zoom (Ctrl+wheel) draw the stale tiles stretched (at most eightfold either way); re-render once, 120 ms after the last zoom event (one-shot timer). Where there is no tile yet, the center line shows.
 
 **Requests.**
 
-- Audio clips on screen: `WaveformPriority::Visible`. Other project media: `Background` (the service runs those only when the power profile allows, so nothing extra happens on battery). Hold tickets per media; `cancel()` when the media leaves the project.
+- Audio clips on screen: `WaveformPriority::Visible`. Other project media: `Background` (the service runs those only when the power profile allows, so nothing extra happens on battery). Hold tickets per media; `cancel()` when the media leaves the project. Finished waveforms off screen are given back once more than 64 MiB is held, and read from the disk cache when they are seen again.
 - On `set_power_profile` in `Workspace`, forward to `WaveformService::set_power_profile`.
 - On `PlaybackHealth::at_risk` (section 5.3) call `set_background_paused(true)` and render no new waveform images until it clears; existing images stay.
 

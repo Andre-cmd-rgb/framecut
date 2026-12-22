@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use fc_core::ClipId;
-use fc_timeline::{Clip, Created, Edit, Sequence};
+use fc_timeline::{Clip, Created, Edit, Sequence, Track};
 use gpui::Context;
 
 use crate::edit_preview;
@@ -128,9 +128,10 @@ impl Workspace {
         self.live.sent = Some(now);
     }
 
-    /// The clip as the live change leaves it, while one is shown.
-    pub(crate) fn live_clip(&self, id: ClipId) -> Option<&Clip> {
-        self.live.result.as_ref()?.clip(id)
+    /// The clip and its track as the live change leaves them, while one is shown.
+    pub(crate) fn live_clip(&self, id: ClipId) -> Option<(&Clip, &Track)> {
+        let seq = self.live.result.as_ref()?;
+        Some((seq.clip(id)?, seq.track_of(id)?))
     }
 }
 

@@ -109,6 +109,7 @@ commands! {
     ZoomIn, "Zoom in", ["=", "secondary-="], EDITOR, Workspace::zoom_in;
     ZoomOut, "Zoom out", ["-", "secondary--"], EDITOR, Workspace::zoom_out;
     ZoomToFit, "Zoom to fit", ["shift-z"], EDITOR, Workspace::zoom_to_fit;
+    ToggleWaveforms, "Timeline: show waveforms (on / off)", [], EDITOR, Workspace::toggle_waveforms;
     ToggleSnapping, "Toggle snapping", ["n"], EDITOR, Workspace::toggle_snapping;
     ToggleLinkedSelection, "Toggle linked selection", ["secondary-shift-l"], EDITOR, Workspace::toggle_linked_selection;
     ToggleMediaBrowser, "Toggle media browser", ["secondary-b"], EDITOR, Workspace::toggle_media_browser;

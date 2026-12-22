@@ -19,6 +19,7 @@ mod title_tab;
 pub(crate) mod title_tile;
 pub mod value_field;
 pub mod viewer_panel;
+pub(crate) mod wave_tiles;
 
 use gpui::{
     Action, AnyElement, AnyView, App, Context, CursorStyle, Div, ElementId, ExternalPaths,

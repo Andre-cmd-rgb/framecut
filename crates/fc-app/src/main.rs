@@ -56,6 +56,7 @@ mod transport;
 mod ui;
 mod ui_bench;
 mod viewer;
+mod waveforms;
 mod workspace;
 
 use std::ffi::OsString;

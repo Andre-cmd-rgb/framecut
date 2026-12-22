@@ -27,6 +27,8 @@ fc-ffmpeg.workspace = true
 fc-export.workspace = true
 # Reading, changing and previewing titles in the inspector.
 fc-titles.workspace = true
+# Waveforms on the timeline's audio clips.
+fc-waveform.workspace = true
 # Rotating logs, crash markers and the diagnostic report.
 fc-diag.workspace = true
 log.workspace = true

@@ -1233,6 +1233,7 @@ dependencies = [
  "fc-render",
  "fc-timeline",
  "fc-titles",
+ "fc-waveform",
  "futures",
  "gpui",
  "gpui_platform",
