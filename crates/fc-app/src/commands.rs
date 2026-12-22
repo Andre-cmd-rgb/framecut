@@ -86,6 +86,8 @@ commands! {
     MarkOut, "Mark out", ["o"], EDITOR, Workspace::mark_out;
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
     AppendToTimeline, "Append to timeline", ["e"], EDITOR, Workspace::append_to_timeline;
+    InsertAtPlayhead, "Insert at playhead", ["f9"], EDITOR, Workspace::insert_at_playhead;
+    OverwriteAtPlayhead, "Overwrite at playhead", ["f10"], EDITOR, Workspace::overwrite_at_playhead;
     SplitAtPlayhead, "Split at playhead", ["s"], EDITOR, Workspace::split_at_playhead;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
@@ -109,17 +111,45 @@ commands! {
     ResetLook, "Color: reset look (contrast, saturation)", [], EDITOR, Workspace::reset_look;
     NextExportPreset, "Deliver: next preset", [], EDITOR, Workspace::next_export_preset;
     ToggleWaitForPower, "Deliver: wait until plugged in (on / off)", [], EDITOR, Workspace::toggle_wait_for_power;
-    ImportFolder, "Import media folder", ["secondary-i"], EDITOR, Workspace::import_folder;
+    ImportFiles, "Import files…", ["secondary-i"], EDITOR, Workspace::import_files;
+    ImportFolder, "Import folder…", ["secondary-shift-i"], EDITOR, Workspace::import_folder;
+    CancelImports, "Media: stop importing", [], EDITOR, Workspace::cancel_imports;
+    ChooseInputProfile, "Media: input profile…", [], EDITOR, Workspace::choose_input_profile;
+    RelinkMedia, "Media: relink…", [], EDITOR, Workspace::relink_media;
+    LookAgainForMedia, "Media: look for missing files again", [], EDITOR, Workspace::look_again_for_media;
+    ShowMediaInFolder, "Media: show in folder", [], EDITOR, Workspace::show_media_in_folder;
+    RateFps23976, "Timeline: 23.976 fps", [], EDITOR, Workspace::choose_rate_at::<0>;
+    RateFps24, "Timeline: 24 fps", [], EDITOR, Workspace::choose_rate_at::<1>;
+    RateFps25, "Timeline: 25 fps", [], EDITOR, Workspace::choose_rate_at::<2>;
+    RateFps2997, "Timeline: 29.97 fps", [], EDITOR, Workspace::choose_rate_at::<3>;
+    RateFps30, "Timeline: 30 fps", [], EDITOR, Workspace::choose_rate_at::<4>;
+    RateFps50, "Timeline: 50 fps", [], EDITOR, Workspace::choose_rate_at::<5>;
+    RateFps5994, "Timeline: 59.94 fps", [], EDITOR, Workspace::choose_rate_at::<6>;
+    RateFps60, "Timeline: 60 fps", [], EDITOR, Workspace::choose_rate_at::<7>;
+    NewProject, "New project", ["secondary-n"], WORKSPACE, Workspace::new_project;
     OpenProject, "Open project…", ["secondary-o"], WORKSPACE, Workspace::open_project;
     SaveProject, "Save project", ["secondary-s"], WORKSPACE, Workspace::save_project;
     SaveProjectAs, "Save project as…", ["secondary-shift-s"], WORKSPACE, Workspace::save_project_as;
     RestoreRecovery, "Recovery: restore autosaved copy", [], WORKSPACE, Workspace::restore_recovery;
     DiscardRecovery, "Recovery: discard autosaved copy", [], WORKSPACE, Workspace::discard_recovery;
     ShowRecoveries, "Recovery: show autosaved copies", [], WORKSPACE, Workspace::show_recoveries;
-    LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
     SaveDiagnosticReport, "Help: Save diagnostic report…", [], WORKSPACE, Workspace::open_report_dialog;
     ToggleCrashDumps, "Help: Write crash dumps (on / off)", [], WORKSPACE, Workspace::toggle_crash_dumps;
     Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;
+}
+
+/// The commands that choose the timeline's frame rate, in [`crate::append::rates`]' order.
+pub fn rate_commands() -> [Option<&'static Command>; 8] {
+    [
+        command_for::<RateFps23976>(),
+        command_for::<RateFps24>(),
+        command_for::<RateFps25>(),
+        command_for::<RateFps2997>(),
+        command_for::<RateFps30>(),
+        command_for::<RateFps50>(),
+        command_for::<RateFps5994>(),
+        command_for::<RateFps60>(),
+    ]
 }
 
 /// Key bindings for every command, with `secondary` resolved for the host OS.
@@ -272,6 +302,15 @@ mod tests {
             command_for::<SplitAtPlayhead>().map(|c| c.label),
             Some("Split at playhead")
         );
+    }
+
+    /// The rate commands say the rate they choose.
+    #[test]
+    fn rate_commands_follow_the_rates() {
+        for (command, rate) in rate_commands().into_iter().zip(crate::append::rates()) {
+            let label = format!("Timeline: {}", crate::timecode::rate_label(rate));
+            assert_eq!(command.map(|c| c.label), Some(label.as_str()));
+        }
     }
 
     /// Editing keys work in the editor but not while a text field inside it has the keyboard,

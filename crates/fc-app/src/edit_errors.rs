@@ -179,6 +179,9 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             "The fades of {} can't be longer than the clip.",
             clip_or(*clip, "the clip")
         ),
+        EditError::SequenceNotEmpty => {
+            "The frame rate is fixed once there are clips on the timeline.".to_string()
+        }
         EditError::EmptyClip => "A clip must keep at least one frame.".to_string(),
         EditError::BreaksSync { moved, partner } => format!(
             "This ripple would move {} out of sync with its linked {}. Trim without ripple, or \

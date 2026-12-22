@@ -41,6 +41,49 @@ impl Workspace {
                     .tooltip(crate::ui::action_tooltip::<commands::SaveProject>(mac))
                     .on_click(cx.listener(|this, _, window, cx| this.save_project(window, cx))),
             ),
+            AlertKind::MissingMedia => {
+                actions
+                    .child(
+                        button("alert-look-again", "Look again", theme)
+                            .role(Role::Button)
+                            .aria_label("Look for the missing files again")
+                            .tooltip(tooltip(
+                                "Read the files again, for example after connecting a disk",
+                                None,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.look_again_for_media(window, cx)
+                            })),
+                    )
+                    .child(
+                        accent_button("alert-relink", Icon::Link, "Relink\u{2026}", false, theme)
+                            .role(Role::Button)
+                            .aria_label("Relink missing media")
+                            // Not over the review it opens.
+                            .when(self.bin.dialog.is_none(), |b| {
+                                b.tooltip(tooltip("Choose where the files are now", None))
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.relink_missing(window, cx)),
+                            ),
+                    )
+            }
+            AlertKind::MissingLut => actions.child(
+                accent_button(
+                    "alert-lut",
+                    Icon::FolderOpen,
+                    "Choose LUT\u{2026}",
+                    false,
+                    theme,
+                )
+                .role(Role::Button)
+                .aria_label("Choose the missing LUT file")
+                .tooltip(tooltip(
+                    "Use another file on every clip with this LUT",
+                    None,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.replace_missing_lut(window, cx))),
+            ),
             AlertKind::PreviousCrash => actions
                 .child(
                     accent_button(
@@ -81,6 +124,8 @@ impl Workspace {
                 "Hide the autosave warning",
                 "Hide until autosave works again",
             ),
+            AlertKind::MissingMedia => ("Hide the missing media", "Hide until all media is back"),
+            AlertKind::MissingLut => ("Hide the missing LUT", "Hide until the LUT is back"),
             // Dismiss says what ✕ would.
             AlertKind::PreviousCrash => return None,
         };

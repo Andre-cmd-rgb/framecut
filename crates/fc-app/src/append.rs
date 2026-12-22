@@ -1,0 +1,518 @@
+//! Placing clips from the media browser on the timeline: append, insert and overwrite.
+//!
+//! Which tracks a clip goes to follows from what it has: a picture goes to the first video
+//! track that isn't locked and its sound, linked, to the audio track of the same number; music
+//! and voice go to audio tracks only, and a clip without sound leaves the audio tracks alone.
+//! Nothing is dropped silently: if a clip's sound has nowhere to go, the edit is refused with
+//! the reason.
+//!
+//! The first clip with a picture on an empty timeline also sets its frame rate, in the same
+//! undo step, unless the user chose one before ([`Workspace::choose_rate`]).
+
+use fc_core::{FrameRate, Rounding, Time, TrackId};
+use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
+use gpui::{Context, MouseDownEvent, Window};
+
+use crate::commands;
+use crate::media::{Marks, MediaItem, SourceState};
+use crate::selection::TimelineSelection;
+use crate::ui::menu::{MenuItem, MenuRow};
+use crate::workspace::{ViewerMode, Workspace, clip_rate, one_step};
+
+/// Where clips from the browser go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// After the last clip.
+    Append,
+    /// At this time, pushing later material right.
+    Insert(Time),
+    /// At this time, over what is there.
+    Overwrite(Time),
+}
+
+/// Which streams of a clip are placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Streams {
+    pub video: bool,
+    pub audio: bool,
+}
+
+/// The frame rates a sequence can have, in the order of the commands that choose them.
+pub fn rates() -> [FrameRate; 8] {
+    [
+        FrameRate::new(24_000, 1001),
+        FrameRate::FPS_24,
+        FrameRate::FPS_25,
+        FrameRate::new(30_000, 1001),
+        FrameRate::FPS_30,
+        FrameRate::new(50, 1),
+        FrameRate::new(60_000, 1001),
+        FrameRate::FPS_60,
+    ]
+}
+
+/// The sequence rate for a clip at `rate`: the nearest one a sequence can have. A phone's
+/// variable rate (29.98) becomes 29.97 or 30, high-speed footage plays at 60.
+pub fn sequence_rate_for(rate: FrameRate) -> FrameRate {
+    let distance = |r: &FrameRate| {
+        let (a, b) = (r.as_rational(), rate.as_rational());
+        if a > b { a - b } else { b - a }
+    };
+    rates()
+        .into_iter()
+        .min_by_key(distance)
+        .unwrap_or(FrameRate::FPS_24)
+}
+
+pub fn is_empty(seq: &Sequence) -> bool {
+    seq.tracks().all(|t| t.clips().is_empty())
+}
+
+/// Whether `track` holds only sound of its own (music, voice), not the sound of pictures.
+fn is_free_sound(track: &Track, seq: &Sequence) -> bool {
+    track.clips().iter().all(|c| {
+        !seq.tracks_of(TrackKind::Video)
+            .flat_map(|t| t.clips())
+            .any(|v| c.link.is_some() && v.link == c.link)
+    })
+}
+
+/// The tracks a clip with `streams` goes to, or why there are none.
+pub fn target_tracks(seq: &Sequence, streams: Streams) -> Result<Vec<TrackId>, &'static str> {
+    let open = |kind| {
+        seq.tracks_of(kind)
+            .enumerate()
+            .filter(|(_, t)| !t.flags().locked)
+            .collect::<Vec<_>>()
+    };
+    let audio = open(TrackKind::Audio);
+    let no_audio = || match seq.tracks_of(TrackKind::Audio).next() {
+        Some(_) => "every audio track is locked",
+        None => "there is no audio track",
+    };
+    if !streams.video {
+        if !streams.audio {
+            return Err("it has no picture or sound");
+        }
+        // Music gets a track of its own while there is one, so it doesn't land after the
+        // last shot's sound.
+        let own = audio.iter().find(|(i, t)| *i > 0 && is_free_sound(t, seq));
+        let (_, track) = own.or_else(|| audio.first()).ok_or_else(no_audio)?;
+        return Ok(vec![track.id()]);
+    }
+    let video = open(TrackKind::Video);
+    let (number, picture) =
+        video
+            .first()
+            .ok_or_else(|| match seq.tracks_of(TrackKind::Video).next() {
+                Some(_) => "every video track is locked",
+                None => "there is no video track",
+            })?;
+    let mut tracks = vec![picture.id()];
+    if streams.audio {
+        let same = audio.iter().find(|(i, _)| i == number);
+        let (_, sound) = same.or_else(|| audio.first()).ok_or_else(no_audio)?;
+        tracks.push(sound.id());
+    }
+    Ok(tracks)
+}
+
+/// The part of a clip that is placed: its marks, or all of it, in whole frames of `rate` so
+/// later edits stay on the grid.
+pub fn placed_part(
+    item: &MediaItem,
+    marks: Marks,
+    rate: FrameRate,
+) -> Result<NewClip, &'static str> {
+    match &item.state {
+        SourceState::Ready => {}
+        SourceState::Checking => return Err("it is still being read"),
+        SourceState::Missing => return Err("it is missing; relink it first"),
+        SourceState::Unreadable(_) => return Err("it can't be read"),
+        SourceState::Changed(_) => return Err("its file was replaced; relink it first"),
+    }
+    let Some((start, end)) = marks.range(item.duration) else {
+        return Err(if item.duration.is_none() {
+            "its length is not known yet; mark in and out first"
+        } else {
+            "the marked range is empty"
+        });
+    };
+    let frames = rate.frame_at(end - start, Rounding::Down).max(1);
+    Ok(NewClip::new(item.id, start, rate.time_of_frame(frames)))
+}
+
+/// The edits that place `parts` one after another, with the tracks each goes to. A later clip
+/// starts where the one before ended.
+pub fn placement(
+    seq: &Sequence,
+    parts: &[(Streams, NewClip)],
+    place: Place,
+) -> Result<Vec<Edit>, &'static str> {
+    let mut offset = Time::ZERO;
+    let mut edits = Vec::with_capacity(parts.len());
+    for (streams, clip) in parts {
+        let tracks = target_tracks(seq, *streams)?;
+        let duration = clip.duration;
+        let clip = clip.clone();
+        edits.push(match place {
+            Place::Append => Edit::Append { tracks, clip },
+            Place::Insert(at) => Edit::Insert {
+                tracks,
+                at: at + offset,
+                clip,
+            },
+            Place::Overwrite(at) => Edit::Overwrite {
+                tracks,
+                at: at + offset,
+                clip,
+            },
+        });
+        offset += duration;
+    }
+    Ok(edits)
+}
+
+impl Workspace {
+    /// Appends the selected clips (their marked ranges) to the end of the timeline, as one undo
+    /// step, and moves the playhead to the end of them.
+    pub fn append_to_timeline(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.place_media(Place::Append, cx);
+    }
+
+    /// Inserts the selected clips at the playhead, pushing later clips right.
+    pub fn insert_at_playhead(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.place_media(Place::Insert(self.placing_time()), cx);
+    }
+
+    /// Puts the selected clips at the playhead over what is there.
+    pub fn overwrite_at_playhead(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.place_media(Place::Overwrite(self.placing_time()), cx);
+    }
+
+    /// The timeline frame clips are placed at: the one on screen, also while playing.
+    fn placing_time(&self) -> Time {
+        self.live_time(ViewerMode::Timeline)
+    }
+
+    /// The rate the timeline takes from the clip placed first; `None` when it keeps its own.
+    fn rate_from_first(&self, items: &[MediaItem]) -> Option<FrameRate> {
+        if self.bin.rate_chosen || !is_empty(self.sequence()) {
+            return None;
+        }
+        let first = items.iter().find(|m| m.has_video)?;
+        let video = self.library.catalog.get(first.id)?.video()?;
+        let rate = sequence_rate_for(clip_rate(video)?);
+        (rate != self.rate()).then_some(rate)
+    }
+
+    fn place_media(&mut self, place: Place, cx: &mut Context<Self>) {
+        let items: Vec<MediaItem> = self
+            .chosen_media()
+            .into_iter()
+            .filter_map(|id| self.media_item(id).cloned())
+            .collect();
+        if items.is_empty() {
+            self.show_message("Select a clip in the media browser first", true, cx);
+            return;
+        }
+        let verb = match place {
+            Place::Append => "append",
+            Place::Insert(_) => "insert",
+            Place::Overwrite(_) => "place",
+        };
+        let new_rate = self.rate_from_first(&items);
+        let rate = new_rate.unwrap_or_else(|| self.rate());
+        // A playhead on the old rate's grid is on the new one's nearest frame.
+        let on_grid = |t| crate::timescale::snap_to_frame(t, rate, Rounding::Down);
+        let place = match place {
+            Place::Append => Place::Append,
+            Place::Insert(at) => Place::Insert(on_grid(at)),
+            Place::Overwrite(at) => Place::Overwrite(on_grid(at)),
+        };
+        let mut parts = Vec::with_capacity(items.len());
+        for item in &items {
+            let marks = self.marks.get(&item.id).copied().unwrap_or_default();
+            let streams = Streams {
+                video: item.has_video,
+                audio: item.has_audio,
+            };
+            let part = placed_part(item, marks, rate).and_then(|clip| {
+                // Checked per clip, to name the one that has nowhere to go.
+                target_tracks(self.sequence(), streams).map(|_| (streams, clip))
+            });
+            match part {
+                Ok(part) => parts.push(part),
+                Err(why) => {
+                    self.show_message(format!("Cannot {verb} {}: {why}", item.name), true, cx);
+                    return;
+                }
+            }
+        }
+        let mut edits = match placement(self.sequence(), &parts, place) {
+            Ok(edits) => edits,
+            Err(why) => {
+                self.show_message(format!("Cannot {verb}: {why}"), true, cx);
+                return;
+            }
+        };
+        if let Some(rate) = new_rate {
+            edits.insert(0, Edit::SetFrameRate { rate });
+        }
+        for item in &items {
+            self.verify_when_opened(item.id);
+        }
+        let Some(edit) = one_step(edits) else {
+            return;
+        };
+        let Some(created) = self.apply_edit(edit, cx) else {
+            return;
+        };
+        let end = created
+            .clips
+            .iter()
+            .filter_map(|id| self.sequence().clip(*id))
+            .map(Clip::timeline_end)
+            .max();
+        self.selection = TimelineSelection::clips_from(created.clips);
+        if let Some(end) = end {
+            self.seek_timeline(end, cx);
+            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+            if width > 0.0 {
+                self.tl.scale.reveal(end, width);
+            }
+        }
+        let what = match items.as_slice() {
+            [one] => one.name.clone(),
+            many => format!("{} clips", many.len()),
+        };
+        let done = match place {
+            Place::Append => "Appended",
+            Place::Insert(_) => "Inserted",
+            Place::Overwrite(_) => "Placed",
+        };
+        let mut text = format!("{done} {what}");
+        if let Some(rate) = new_rate {
+            text.push_str(&format!(
+                " \u{b7} the timeline is {} now, like the clip",
+                crate::timecode::rate_label(rate)
+            ));
+        }
+        self.show_message(text, false, cx);
+    }
+
+    // ----- The sequence's frame rate --------------------------------------------------------
+
+    /// Why the frame rate can't be changed; `None` when it can.
+    pub fn rate_fixed_because(&self) -> Option<&'static str> {
+        (!is_empty(self.sequence()))
+            .then_some("The frame rate is fixed once there are clips on the timeline")
+    }
+
+    /// Gives an empty timeline this frame rate; the first clip then doesn't change it.
+    pub fn choose_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
+        if let Some(why) = self.rate_fixed_because() {
+            self.show_message(why, true, cx);
+            return;
+        }
+        if rate != self.rate() && self.apply_edit(Edit::SetFrameRate { rate }, cx).is_none() {
+            return;
+        }
+        self.bin.rate_chosen = true;
+        self.show_message(
+            format!("The timeline is {}", crate::timecode::rate_label(rate)),
+            false,
+            cx,
+        );
+    }
+
+    /// The command for the rate at `INDEX` of [`rates`].
+    pub fn choose_rate_at<const INDEX: usize>(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.choose_rate(rates()[INDEX], cx);
+    }
+
+    /// The menu of frame rates, from the status bar.
+    pub fn open_rate_menu(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mac = self.is_mac(cx);
+        let rows = commands::rate_commands()
+            .into_iter()
+            .zip(rates())
+            .map(|(command, rate)| {
+                let item = MenuItem::command(crate::timecode::rate_label(rate), command, mac)
+                    .checked(rate == self.rate());
+                MenuRow::Item(match self.rate_fixed_because() {
+                    Some(why) => item.disabled(why),
+                    None => item,
+                })
+            })
+            .collect();
+        self.open_menu(rows, e.position, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fc_core::MediaId;
+    use fc_timeline::{Project, TrackFlags};
+
+    const BOTH: Streams = Streams {
+        video: true,
+        audio: true,
+    };
+    const PICTURE: Streams = Streams {
+        video: true,
+        audio: false,
+    };
+    const SOUND: Streams = Streams {
+        video: false,
+        audio: true,
+    };
+
+    fn labels(seq: &Sequence, streams: Streams) -> Result<Vec<String>, &'static str> {
+        let tracks = target_tracks(seq, streams)?;
+        Ok(tracks
+            .into_iter()
+            .map(|t| crate::names::track_label(seq, t))
+            .collect())
+    }
+
+    fn lock(p: &mut Project, kind: TrackKind, index: usize) {
+        let track = p.sequence(0).unwrap().tracks_of(kind).nth(index).unwrap();
+        let track = track.id();
+        let flags = TrackFlags {
+            locked: true,
+            ..TrackFlags::default()
+        };
+        p.apply(0, Edit::SetTrackFlags { track, flags }).unwrap();
+    }
+
+    fn media(p: &mut Project, name: &str) -> NewClip {
+        let id = p.add_media(name);
+        NewClip::new(id, Time::ZERO, Time::from_secs_int(2))
+    }
+
+    #[test]
+    fn streams_decide_the_tracks() {
+        let mut p = crate::demo::empty();
+        let on = |p: &Project, s| labels(p.sequence(0).unwrap(), s);
+        assert_eq!(on(&p, BOTH).unwrap(), ["V1", "A1"]);
+        assert_eq!(on(&p, PICTURE).unwrap(), ["V1"]);
+        assert_eq!(
+            on(&p, SOUND).unwrap(),
+            ["A2"],
+            "music beside the shots' sound"
+        );
+        // A locked V1: picture and sound go one track up together.
+        lock(&mut p, TrackKind::Video, 0);
+        assert_eq!(on(&p, BOTH).unwrap(), ["V2", "A2"]);
+        // Its partner locked too: any audio track, never no sound.
+        lock(&mut p, TrackKind::Audio, 1);
+        assert_eq!(on(&p, BOTH).unwrap(), ["V2", "A1"]);
+        assert_eq!(on(&p, SOUND).unwrap(), ["A1"]);
+        lock(&mut p, TrackKind::Audio, 0);
+        assert_eq!(on(&p, BOTH), Err("every audio track is locked"));
+        assert_eq!(on(&p, PICTURE).unwrap(), ["V2"]);
+        lock(&mut p, TrackKind::Video, 1);
+        assert_eq!(on(&p, PICTURE), Err("every video track is locked"));
+    }
+
+    /// Two songs in a row share the music track, also when shots with sound came before.
+    #[test]
+    fn music_stays_off_the_shots_sound() {
+        let mut p = crate::demo::empty();
+        let shot = media(&mut p, "shot.mov");
+        let song = media(&mut p, "song.wav");
+        for part in [(BOTH, shot), (SOUND, song.clone()), (SOUND, song)] {
+            let seq = p.sequence(0).unwrap();
+            let edits = placement(seq, &[part], Place::Append).unwrap();
+            p.apply(0, one_step(edits).unwrap()).unwrap();
+        }
+        let seq = p.sequence(0).unwrap();
+        let counts: Vec<usize> = seq
+            .tracks_of(TrackKind::Audio)
+            .map(|t| t.clips().len())
+            .collect();
+        assert_eq!(counts, [1, 2]);
+        let first = seq.tracks_of(TrackKind::Audio).nth(1).unwrap().clips()[0].clone();
+        assert_eq!(first.timeline_start, Time::ZERO, "under the picture");
+        // Picture and sound of the shot are linked.
+        let v = seq.tracks_of(TrackKind::Video).next().unwrap().clips()[0].id;
+        assert_eq!(seq.linked(v).len(), 2);
+    }
+
+    /// Several clips are one undo step, one after another, wherever they go.
+    #[test]
+    fn several_clips_follow_each_other() {
+        for place in [
+            Place::Append,
+            Place::Insert(Time::from_secs_int(1)),
+            Place::Overwrite(Time::from_secs_int(1)),
+        ] {
+            let mut p = crate::demo::empty();
+            let (a, b) = (media(&mut p, "a.mov"), media(&mut p, "b.mov"));
+            let seq = p.sequence(0).unwrap();
+            let mut edits = placement(seq, &[(BOTH, a), (PICTURE, b)], place).unwrap();
+            edits.insert(
+                0,
+                Edit::SetFrameRate {
+                    rate: FrameRate::FPS_60,
+                },
+            );
+            let edit = one_step(edits).unwrap();
+            assert_ne!(edit.label(), "Change frame rate", "named after the clips");
+            p.apply(0, edit).unwrap();
+            let seq = p.sequence(0).unwrap();
+            assert_eq!(seq.frame_rate(), FrameRate::FPS_60);
+            let v1 = seq.tracks_of(TrackKind::Video).next().unwrap().clips();
+            assert_eq!(v1.len(), 2);
+            assert_eq!(v1[0].timeline_end(), v1[1].timeline_start);
+            assert!(p.undo());
+            let seq = p.sequence(0).unwrap();
+            assert!(is_empty(seq) && seq.frame_rate() == FrameRate::FPS_24);
+            assert_eq!(p.undo_label(), None);
+        }
+    }
+
+    #[test]
+    fn only_a_clip_that_can_be_used_is_placed() {
+        let rate = FrameRate::FPS_24;
+        let mut item = MediaItem {
+            duration: Some(Time::from_seconds(fc_core::Rational::new(41, 40))),
+            ..MediaItem::new(MediaId(1), "a.mov")
+        };
+        let part = placed_part(&item, Marks::default(), rate).unwrap();
+        assert_eq!(part.duration, rate.time_of_frame(24), "whole frames");
+        item.state = SourceState::Missing;
+        assert!(
+            placed_part(&item, Marks::default(), rate)
+                .unwrap_err()
+                .contains("relink")
+        );
+        item.state = SourceState::Checking;
+        assert!(placed_part(&item, Marks::default(), rate).is_err());
+        item.state = SourceState::Ready;
+        item.duration = None;
+        assert!(
+            placed_part(&item, Marks::default(), rate)
+                .unwrap_err()
+                .contains("length")
+        );
+    }
+
+    #[test]
+    fn a_sequence_takes_the_nearest_rate_it_can_have() {
+        let near = |n, d| sequence_rate_for(FrameRate::new(n, d));
+        assert_eq!(near(24_000, 1001), FrameRate::new(24_000, 1001));
+        assert_eq!(near(24, 1), FrameRate::FPS_24);
+        assert_eq!(near(2998, 100), FrameRate::new(30_000, 1001));
+        assert_eq!(near(60, 1), FrameRate::FPS_60);
+        assert_eq!(near(240, 1), FrameRate::FPS_60);
+        assert_eq!(near(15, 1), FrameRate::new(24_000, 1001));
+    }
+}

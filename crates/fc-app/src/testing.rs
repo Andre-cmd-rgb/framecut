@@ -291,8 +291,50 @@ fn write_samples() {
         write_clip(&dir.join(name), &clip);
     }
     write_music(&dir.join("Theme music.wav"), 20);
+    write_project(&dir, &clips.map(|(name, _)| name));
     std::fs::write(dir.join("Broken card.mov"), b"not a movie").expect("write a broken file");
     std::fs::write(dir.join("Notes.txt"), b"call sheet").expect("write a note");
+}
+
+/// Saves a project beside `dir` with its clips `names` one after another and the music, as the
+/// app would, to try missing and replaced files with. The first clip's LUT is missing.
+fn write_project(dir: &Path, names: &[&str]) {
+    use crate::append::{Place, Streams, placed_part, placement};
+    use crate::library::{media_item, sync_media_ref};
+    use fc_catalog::Catalog;
+    let mut project = crate::demo::empty();
+    let mut catalog = Catalog::new();
+    let rate = project.sequence(0).expect("a sequence").frame_rate();
+    for name in names.iter().chain(&["Theme music.wav"]) {
+        let path = dir.join(name);
+        let id = project.add_media(&path);
+        let clip = importer().relink_clip(&path).expect("read a sample");
+        catalog.insert(id, clip).expect("a new entry");
+        let entry = catalog.get(id).expect("the entry");
+        sync_media_ref(&mut project, entry);
+        let item = media_item(entry, &profiles());
+        let part = placed_part(&item, Default::default(), rate).expect("a usable clip");
+        let streams = Streams {
+            video: item.has_video,
+            audio: item.has_audio,
+        };
+        let seq = project.sequence(0).expect("a sequence");
+        let edits = placement(seq, &[(streams, part)], Place::Append).expect("open tracks");
+        for edit in edits {
+            project.apply(0, edit).expect("place a sample");
+        }
+    }
+    // A LUT that isn't there, on the first clip.
+    let seq = project.sequence(0).expect("a sequence");
+    let first = seq.tracks().find_map(|t| t.clips().first());
+    let first = first.expect("a clip on the timeline");
+    let mut grade = crate::grade::clip_grade(first);
+    grade.lut = Some(dir.join("Film look.cube"));
+    let edit = crate::grade::grade_edit(first, &grade).expect("a new LUT");
+    project.apply(0, edit).expect("grade a sample");
+    project
+        .save(dir.with_extension("framecut"))
+        .expect("save the sample project");
 }
 
 /// The samples probe as what they claim to be, so tests built on them test what they say.

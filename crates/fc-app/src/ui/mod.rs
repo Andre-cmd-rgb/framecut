@@ -2,14 +2,19 @@
 
 pub mod alert_bar;
 pub mod deliver;
+pub mod dialog;
+pub mod import_strip;
 pub mod inspector;
 pub mod media_browser;
 pub mod menu;
 pub mod palette;
 pub mod panel;
+pub mod profile_dialog;
 pub mod recovery_bar;
+pub mod relink_dialog;
 pub mod report_dialog;
 pub mod shots;
+pub mod start_panel;
 pub mod text_input;
 pub mod timeline;
 pub mod value_field;
@@ -776,7 +781,28 @@ impl Workspace {
                     }),
             )
             // Snapping and linked selection are switched in the timeline's header.
-            .child(div().px_1p5().whitespace_nowrap().child(rate))
+            .child(match self.rate_fixed_because() {
+                Some(why) => div()
+                    .id("sequence-rate")
+                    .px_1p5()
+                    .whitespace_nowrap()
+                    .child(rate)
+                    .tooltip(tooltip(why, None)),
+                None => button("sequence-rate", rate, theme)
+                    .h(px(20.))
+                    .px_1p5()
+                    .role(gpui::Role::Button)
+                    .aria_label("Choose the timeline's frame rate")
+                    // Its menu opens over it, and the tooltip would cover the last row.
+                    .when(self.menu.is_none(), |b| {
+                        b.tooltip(tooltip(
+                            "The timeline's frame rate. It follows the first clip unless you \
+                             choose one.",
+                            None,
+                        ))
+                    })
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::open_rate_menu)),
+            })
             .child(div().px_1p5().whitespace_nowrap().child(khz))
     }
 
@@ -795,6 +821,7 @@ impl Workspace {
                     .add(self.marks_rev)
                     .add(self.media.len())
                     .add(self.selected_media)
+                    .add(self.bin.also_selected())
                     .add_f32(self.frame_layout.media_width);
             }
             PanelKind::Inspector => {
@@ -834,6 +861,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
+        self.thumbnails.begin(kind);
+        self.head_frames.begin(kind);
         match kind {
             PanelKind::Lanes => self.render_lanes(window, cx),
             PanelKind::Ruler => self.render_ruler(window, cx),
@@ -844,7 +873,8 @@ impl Workspace {
                 } else {
                     self.frame_layout.media_width
                 };
-                self.render_media_browser(grid, width, &theme, cx)
+                let window_h = f32::from(window.viewport_size().height);
+                self.render_media_browser(grid, width, window_h, &theme, cx)
                     .into_any_element()
             }
             PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),
@@ -976,6 +1006,17 @@ impl Workspace {
     }
 }
 
+/// A frame around the window while files are dragged over it: they can be dropped anywhere.
+fn drop_frame(theme: &Theme) -> Div {
+    let (line, tint) = (theme.accent, theme.accent.opacity(0.08));
+    div()
+        .absolute()
+        .inset_0()
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(line).bg(tint))
+}
+
 /// With `FRAMECUT_TRACE_RENDERS=1`, every workspace render is logged to stderr, to check that
 /// an idle window does not redraw.
 fn trace_render() {
@@ -1005,6 +1046,15 @@ impl Render for Workspace {
         crate::stats::begin_frame();
         // A scrub or a held step key asked for a frame since the last one: one seek, the latest.
         self.flush_seek();
+        // Pictures that were replaced or let go leave the renderer's memory too.
+        for image in self
+            .thumbnails
+            .take_released()
+            .into_iter()
+            .chain(self.head_frames.take_released())
+        {
+            cx.drop_image(image, Some(window));
+        }
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
         self.scale_factor = window.scale_factor();
@@ -1024,6 +1074,7 @@ impl Render for Workspace {
         self.surface.set_visible(
             self.palette.is_none()
                 && self.report.is_none()
+                && self.bin.dialog.is_none()
                 && !menu_over_video
                 && self.viewer_has_picture(),
         );
@@ -1040,6 +1091,8 @@ impl Render for Workspace {
         let status = self.render_status_bar(&theme, cx);
         let palette = self.render_palette(&theme, cx);
         let report = self.render_report_dialog(&theme, cx);
+        let relink = self.render_relink_dialog(&theme, cx);
+        let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
 
         let editor = div()
@@ -1069,8 +1122,8 @@ impl Render for Workspace {
             .text_size(px(TEXT))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.import_paths(paths.paths(), cx)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx)
             }))
             .child(top_bar)
             .children(alert_bar)
@@ -1079,7 +1132,10 @@ impl Render for Workspace {
             .child(status)
             .children(palette)
             .children(report)
+            .children(relink)
+            .children(profile)
             .children(menu)
+            .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {
                 d.child(
