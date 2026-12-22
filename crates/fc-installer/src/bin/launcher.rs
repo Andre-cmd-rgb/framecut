@@ -110,7 +110,7 @@ mod app {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // The app is a console program today; don't open a console window next to it.
+            // Debug builds of the app are console programs: no console window next to it.
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
         let mut child = match child {
