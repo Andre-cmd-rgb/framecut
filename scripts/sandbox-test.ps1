@@ -9,7 +9,8 @@
 # reboot:
 #   Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
 # -Dist is package.ps1's dist folder (the default) or a downloaded package
-# (scripts/remote.sh --artifact package). Output: target\sandbox\out\installer-test.log.
+# (scripts/remote.sh --artifact package). Output: target\sandbox\out\installer-test.log, and
+# screenshots and the app's logs in target\sandbox\out\shots.
 param(
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [int]$TimeoutMinutes = 20
@@ -35,14 +36,14 @@ New-Item -ItemType Directory -Force (Join-Path $In 'dist') | Out-Null
 foreach ($name in 'Framecut-Setup-windows-x64.exe', 'Framecut-windows-x64.zip', 'test-tools.zip') {
     Copy-Item (Join-Path $Dist $name) (Join-Path $In 'dist')
 }
-Copy-Item (Join-Path $PSScriptRoot 'installer-test.ps1') $In
+Copy-Item (Join-Path $PSScriptRoot 'installer-test.ps1'), (Join-Path $PSScriptRoot 'app-smoke.ps1') $In
 
 # Runs at logon inside the sandbox: the test, a marker, then shutdown (closes the window).
 Set-Content -Path (Join-Path $In 'run.ps1') -Encoding UTF8 -Value @'
 $log = 'C:\Test\out\installer-test.log'
 try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File C:\Test\in\installer-test.ps1 `
-        -Dist C:\Test\in\dist -Work C:\Test\work -Log $log -LaunchApp -DefaultDir
+        -Dist C:\Test\in\dist -Work C:\Test\work -Log $log -Shots C:\Test\out\shots -LaunchApp -DefaultDir
     $code = $LASTEXITCODE
 } catch {
     Add-Content $log "FAIL  the test script didn't run: $($_.Exception.Message)"

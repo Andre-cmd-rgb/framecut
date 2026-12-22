@@ -246,6 +246,35 @@ fn template_style(template: &Template) -> Style {
     }
 }
 
+/// The size and weight a line has unless it sets its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineDefaults {
+    /// Font size as a fraction of the frame height, as [`TitleLine::size`].
+    pub size: f32,
+    pub weight: u16,
+}
+
+impl Template {
+    /// What line `index` of a title takes from the template.
+    pub fn line_defaults(&self, index: usize) -> LineDefaults {
+        let role = template_style(self).role(index);
+        LineDefaults {
+            size: role.size,
+            weight: role.weight as u16,
+        }
+    }
+}
+
+impl Style {
+    fn role(&self, line: usize) -> Role {
+        if line == 0 {
+            self.primary
+        } else {
+            self.secondary
+        }
+    }
+}
+
 /// A line's style after applying template defaults and sanitizing values.
 #[derive(Debug, Clone, Copy)]
 struct Resolved {
@@ -262,11 +291,7 @@ fn finite_or(value: Option<f32>, default: f32) -> f32 {
 }
 
 fn resolve(spec: &TitleSpec, style: &Style, index: usize, line: &TitleLine) -> Resolved {
-    let role = if index == 0 {
-        style.primary
-    } else {
-        style.secondary
-    };
+    let role = style.role(index);
     Resolved {
         weight: clamp_weight(line.weight.map_or(role.weight, f32::from)),
         size: finite_or(line.size, role.size).clamp(0.002, MAX_SIZE),
@@ -1018,6 +1043,28 @@ mod tests {
 
     fn spec(template: Template, lines: &[&str]) -> TitleSpec {
         TitleSpec::new(template, lines.iter().copied())
+    }
+
+    /// The defaults the editor shows are the ones the layout uses.
+    #[test]
+    fn line_defaults_are_what_unset_lines_get() {
+        for template in [
+            Template::CenteredTitle,
+            Template::LowerThird,
+            Template::PlaceAndDate,
+            Template::Unknown("orbit".into()),
+        ] {
+            let l = layout(
+                &TitleSpec::new(template.clone(), ["Fez", "June"]),
+                1920,
+                1080,
+            );
+            assert_eq!(l.scale, 1.0);
+            for line in &l.lines {
+                let d = template.line_defaults(line.source);
+                assert_eq!((line.size, line.weight), (d.size, f32::from(d.weight)));
+            }
+        }
     }
 
     #[test]

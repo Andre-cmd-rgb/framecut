@@ -4,7 +4,7 @@ mod common;
 
 use common::{Fx, secs};
 use fc_core::FrameRate;
-use fc_timeline::{Edge, Edit, EditError, NewClip, TrackFlags, TrackKind};
+use fc_timeline::{Edge, Edit, EditError, Gain, NewClip, Opacity, TrackFlags, TrackKind};
 
 fn fx() -> Fx {
     Fx::new(FrameRate::FPS_24)
@@ -224,4 +224,34 @@ fn batches_report_what_they_created() {
     });
     assert_eq!(nested.clips.len(), 2);
     assert_eq!(fx.p.undo_label(), Some("Split"));
+}
+
+/// Undo says what was changed, also where the edit writes a level and its fades together.
+#[test]
+fn a_fade_is_undone_as_a_fade() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let opacity = |value, fade| Edit::SetOpacity {
+        clip: v,
+        opacity: Opacity::new(value).with_fades(secs(fade), secs(0)),
+    };
+    let gain = |db, fade| Edit::SetGain {
+        clip: a,
+        gain: Gain::new(db).with_fades(secs(fade), secs(0)),
+    };
+    fx.edit(gain(3.0, 0));
+    assert_eq!(fx.p.undo_label(), Some("Change gain"));
+    fx.edit(gain(3.0, 1));
+    assert_eq!(fx.p.undo_label(), Some("Change fade"));
+    fx.edit(opacity(0.5, 0));
+    assert_eq!(fx.p.undo_label(), Some("Change opacity"));
+    // Picture and sound faded together, then a level and a fade.
+    fx.edit(Edit::Batch {
+        edits: vec![opacity(0.5, 2), gain(3.0, 2)],
+    });
+    assert_eq!(fx.p.undo_label(), Some("Change fade"));
+    fx.edit(Edit::Batch {
+        edits: vec![opacity(1.0, 2), gain(3.0, 1)],
+    });
+    assert_eq!(fx.p.undo_label(), Some("Edits"));
 }

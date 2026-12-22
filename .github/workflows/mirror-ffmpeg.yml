@@ -1,0 +1,55 @@
+# Keeps a copy of the pinned FFmpeg build (third_party/ffmpeg.pin) in this repository, because
+# FFmpeg-Builds deletes daily builds after 14 days. Started by hand only, once per pin (while
+# the build still exists): Actions > Mirror FFmpeg > Run workflow.
+#
+# It downloads both archives, checks them against the pin, and publishes them as the
+# pre-release FFMPEG_MIRROR names, together with FFmpeg's source at the exact commit and the
+# build scripts (what the LGPL asks of whoever distributes the build). The fetch scripts try
+# FFMPEG_URL first, then this copy, and check the same SHA-256 either way.
+name: Mirror FFmpeg
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    name: Mirror the pinned build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download, check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pinned() { sed -n "s/^$1=//p" third_party/ffmpeg.pin; }
+          version="$(pinned FFMPEG_VERSION)" commit="$(pinned FFMPEG_COMMIT)" builds="$(pinned FFMPEG_BUILDS_COMMIT)"
+          mirror="$(pinned FFMPEG_MIRROR)"
+          tag="${mirror##*/}"
+          if [ "$mirror" != "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" ]; then
+            echo "::error file=third_party/ffmpeg.pin::FFMPEG_MIRROR isn't a release of $GITHUB_REPOSITORY"; exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::release $tag exists already"; exit 1
+          fi
+          bash scripts/fetch-ffmpeg.sh --archive win64 out
+          bash scripts/fetch-ffmpeg.sh --archive linux64 out
+          curl -fsSL --retry 3 -o "out/ffmpeg-$version-source.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$commit.tar.gz"
+          curl -fsSL --retry 3 -o "out/FFmpeg-Builds-${builds:0:10}-source.tar.gz" "https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/$builds.tar.gz"
+          (cd out && sha256sum -- *) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          mv SHA256SUMS.txt out/
+          cat > notes.md <<EOF
+          Unmodified copy of the FFmpeg build Framecut is compiled against (\`third_party/ffmpeg.pin\`), kept because
+          [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) deletes its daily builds. Not a Framecut release.
+
+          - FFmpeg \`$version\`, LGPL version 3, commit [\`$commit\`](https://github.com/FFmpeg/FFmpeg/commit/$commit)
+          - Build scripts at commit [\`$builds\`](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/$builds); they name the source of every included library
+          EOF
+          gh release create "$tag" out/* --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "FFmpeg $version (build dependency)" --notes-file notes.md
