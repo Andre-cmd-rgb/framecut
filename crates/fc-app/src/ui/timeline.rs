@@ -38,10 +38,12 @@ use crate::stats;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
+use crate::transport::Transport;
 use crate::ui::clip_decor::{ClipDecor, ClipExtras};
 use crate::ui::fades::FadePaint;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
+use crate::ui::timecode_entry::TimecodeBox;
 use crate::ui::wave_tiles::{WavePaint, failure_tip};
 use crate::ui::{
     HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, header_note, header_title, icon_button,
@@ -1635,7 +1637,6 @@ impl Workspace {
         self.refresh_lane_cache();
         let scale = self.tl.scale;
         let rate = self.rate();
-        let playhead_tc = timecode(self.playhead, rate);
 
         // The ruler is a cached panel; only the playhead is drawn over it every frame.
         let x = scale.x_of(self.playhead);
@@ -1667,6 +1668,8 @@ impl Workspace {
                 },
             )
             .absolute()
+            .top_0()
+            .left_0()
             .size_full()
         });
         let ruler = div()
@@ -1690,10 +1693,7 @@ impl Workspace {
                     .items_center()
                     .px_3()
                     .bg(theme.bar)
-                    .font(mono_font())
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.accent_text)
-                    .child(playhead_tc),
+                    .child(self.render_timecode(TimecodeBox::Ruler, TEXT_SMALL, theme, cx)),
             )
             .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
             .child(ruler);

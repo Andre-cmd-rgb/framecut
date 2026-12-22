@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::{MachineInfo, PowerObservation, PowerProfile, UserOverride, decide};
+use crate::{MachineInfo, PowerMonitor, PowerObservation, PowerProfile, UserOverride, decide};
 
 type Listener = Box<dyn Fn(&PowerProfile) + Send + Sync>;
 
@@ -15,6 +15,8 @@ struct State {
     next_listener: u64,
     /// Bumped on every profile change.
     generation: u64,
+    /// The last generation the listeners were told about.
+    delivered: u64,
     /// A thread is calling listeners. Changes made meanwhile are delivered by that thread.
     notifying: bool,
 }
@@ -31,6 +33,9 @@ struct State {
 pub struct PowerPolicy {
     machine: MachineInfo,
     state: Arc<Mutex<State>>,
+    /// Held while [`refresh`](Self::refresh) reads the monitor and applies the reading, so
+    /// a reading never replaces a newer one. Never held while listeners run.
+    reading: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for PowerPolicy {
@@ -83,8 +88,10 @@ impl PowerPolicy {
                 listeners: Vec::new(),
                 next_listener: 1,
                 generation: 0,
+                delivered: 0,
                 notifying: false,
             })),
+            reading: Arc::default(),
         }
     }
 
@@ -100,6 +107,20 @@ impl PowerPolicy {
     /// only on change.
     pub fn observe(&self, observation: PowerObservation) -> Option<PowerProfile> {
         self.update(|s| s.observation = observation)
+    }
+
+    /// Reads `monitor` and applies what it says: what its change callback should call.
+    ///
+    /// The monitor may call back from several threads at once. Readings applied through here
+    /// never overlap, so the last one read is the last one applied; reading first and then
+    /// calling [`observe`](Self::observe) could leave the older of two readings in place
+    /// until the next change.
+    pub fn refresh(&self, monitor: &dyn PowerMonitor) -> Option<PowerProfile> {
+        let reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let observation = monitor.observe();
+        let next = self.apply(|s| s.observation = observation);
+        drop(reading);
+        self.deliver(next)
     }
 
     pub fn set_user_override(&self, user: UserOverride) -> Option<PowerProfile> {
@@ -122,6 +143,13 @@ impl PowerPolicy {
     }
 
     fn update(&self, change: impl FnOnce(&mut State)) -> Option<PowerProfile> {
+        let next = self.apply(change);
+        self.deliver(next)
+    }
+
+    /// Changes the inputs. Returns the new profile if it changed, for
+    /// [`deliver`](Self::deliver).
+    fn apply(&self, change: impl FnOnce(&mut State)) -> Option<PowerProfile> {
         let mut s = self.lock();
         change(&mut s);
         let next = decide(&s.observation, s.user, self.machine);
@@ -130,14 +158,22 @@ impl PowerPolicy {
         }
         s.profile = next;
         s.generation += 1;
+        Some(next)
+    }
+
+    /// Tells the listeners about `changed`, unless another thread already did, or is telling
+    /// them something: it delivers this after its current round.
+    fn deliver(&self, changed: Option<PowerProfile>) -> Option<PowerProfile> {
+        let next = changed?;
+        let mut s = self.lock();
         if s.notifying {
-            // The thread already notifying delivers this change after its current round.
             return Some(next);
         }
         s.notifying = true;
         let mut delivering = Delivering(Some(&self.state));
-        loop {
-            let (generation, profile) = (s.generation, s.profile);
+        while s.delivered != s.generation {
+            s.delivered = s.generation;
+            let profile = s.profile;
             let listeners: Vec<_> = s.listeners.iter().map(|(_, l)| Arc::clone(l)).collect();
             // Notify outside the lock so listeners may read or change the policy.
             drop(s);
@@ -145,9 +181,6 @@ impl PowerPolicy {
                 l(&profile);
             }
             s = self.lock();
-            if s.generation == generation {
-                break;
-            }
         }
         s.notifying = false;
         delivering.0 = None;
@@ -278,6 +311,61 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(*last.lock().unwrap(), Some(policy.current().kind));
+    }
+
+    /// A machine whose charger is pulled between two callbacks: the first one's reading says
+    /// plugged in and takes long, the second one's says battery.
+    #[derive(Debug)]
+    struct Unplugging {
+        reads: AtomicUsize,
+        first_started: std::sync::mpsc::SyncSender<()>,
+        first_may_end: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl PowerMonitor for Unplugging {
+        fn observe(&self) -> PowerObservation {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_started.send(()).unwrap();
+                // Ends once the other callback had every chance to get ahead.
+                let _ = self
+                    .first_may_end
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_millis(200));
+                return PowerObservation::DESKTOP;
+            }
+            PowerObservation {
+                source: PowerSource::Battery,
+                ..PowerObservation::DESKTOP
+            }
+        }
+
+        fn watch(
+            &self,
+            _: Box<dyn Fn() + Send + Sync>,
+        ) -> Result<Box<dyn crate::WatchGuard>, String> {
+            Err("not watched here".to_string())
+        }
+    }
+
+    #[test]
+    fn an_older_reading_never_replaces_a_newer_one() {
+        let policy = PowerPolicy::new(PowerObservation::DESKTOP, UserOverride::Automatic, LAPTOP);
+        let (first_started, started) = std::sync::mpsc::sync_channel(1);
+        let (may_end, first_may_end) = std::sync::mpsc::channel();
+        let monitor = Arc::new(Unplugging {
+            reads: AtomicUsize::new(0),
+            first_started,
+            first_may_end: Mutex::new(first_may_end),
+        });
+        let (p, m) = (policy.clone(), Arc::clone(&monitor));
+        let slow = std::thread::spawn(move || p.refresh(&*m));
+        started.recv().unwrap();
+        policy.refresh(&*monitor);
+        let _ = may_end.send(());
+        slow.join().unwrap();
+        assert_eq!(policy.observation().source, PowerSource::Battery);
+        assert_eq!(policy.current().kind, ProfileKind::Battery);
     }
 
     #[test]

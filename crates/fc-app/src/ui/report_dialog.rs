@@ -19,6 +19,7 @@ use gpui::{
 use crate::diagnostics::ReportDialog;
 use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::focus::Control;
 use crate::ui::{TEXT, TEXT_SMALL, TEXT_XS, button, icon, primary_button};
 use crate::workspace::Workspace;
 
@@ -57,10 +58,14 @@ fn check_row(
         .px_2()
         .py_1p5()
         .rounded(px(4.))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .control(Role::CheckBox, label, theme.accent_text)
+                .hover(move |s| s.bg(hover))
+        })
         .role(Role::CheckBox)
         .aria_label(label)
         .aria_toggled(Toggled::from(on))
-        .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
         .child(mark)
         .child(
             div()
@@ -190,6 +195,8 @@ impl Workspace {
                 .id("report-backdrop")
                 .absolute()
                 .inset_0()
+                // The page behind takes no clicks, and so not the keyboard either.
+                .occlude()
                 .flex()
                 .flex_col()
                 .items_center()

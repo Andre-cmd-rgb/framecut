@@ -20,11 +20,13 @@ mod alerts;
 mod commands;
 mod delivery;
 mod demo;
+mod devices;
 mod diagnostics;
 mod edit_errors;
 mod edit_preview;
 mod grade;
 mod grading;
+mod held_keys;
 mod icons;
 mod levels;
 mod library;
@@ -44,6 +46,7 @@ mod report;
 mod resolver;
 mod selection;
 mod settings;
+mod source_frames;
 mod stats;
 #[cfg(test)]
 mod testing;
@@ -67,11 +70,9 @@ use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
 use futures::channel::mpsc;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use raw_window_handle::HasWindowHandle;
 
 use crate::settings::Settings;
 use crate::theme::Theme;
-use crate::viewer::{StubSurface, VideoSurface};
 use crate::workspace::{Workspace, WorkspaceInit};
 
 /// How long the watcher for the end of the Windows session leaves the app's quit handlers to
@@ -161,6 +162,7 @@ fn main() {
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::value_field::key_bindings());
+            cx.bind_keys(ui::focus::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -170,25 +172,14 @@ fn main() {
                     title: Some("Framecut".into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(960.), px(600.))),
+                // Fits a 1920x1080 screen at 200 % scaling, with the taskbar and title bar.
+                window_min_size: Some(size(px(960.), px(440.))),
                 app_id: Some("framecut".into()),
                 ..Default::default()
             };
             let opening = cx.open_window(options, move |window, cx| {
                 cx.set_global(Theme::for_appearance(window.appearance()));
-                let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
-                    Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
-                    Err(e) => {
-                        log::error!("no native window handle ({e}); video surface disabled");
-                        Box::new(StubSurface)
-                    }
-                };
-                if let Some(d) = &app_diag {
-                    let gpu = surface
-                        .adapter_name()
-                        .unwrap_or_else(|| "none (no video surface)".to_string());
-                    d.set_detail("gpu", &gpu);
-                }
+                let surface = devices::video_surface(window, &profile);
                 let init = WorkspaceInit {
                     settings,
                     settings_path,

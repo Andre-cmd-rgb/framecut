@@ -31,6 +31,7 @@ use fc_power::{PowerProfile, PreviewCeiling};
 use fc_render::RenderLook;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
+use crate::devices::DeviceReport;
 use crate::transport::{
     Listener, Program, Slot, Transport, TransportStatus, TransportSubscription,
 };
@@ -48,10 +49,16 @@ pub enum Shown {
     },
 }
 
+type OnDevices = Box<dyn Fn(DeviceReport) + Send + Sync>;
+
 /// What the sink knows, shared by the engine's present thread and the UI.
 #[derive(Default)]
 struct SinkState {
     shown: Mutex<Option<Shown>>,
+    /// The last picture couldn't be shown.
+    failing: AtomicBool,
+    /// Hears when that changes.
+    on_devices: Mutex<Option<Arc<OnDevices>>>,
     /// The window is minimized or covered: frames are not drawn.
     hidden: AtomicBool,
     /// A frame was skipped while hidden, so the viewer's picture is out of date.
@@ -77,6 +84,21 @@ impl StatusSink {
     }
 }
 
+impl SinkState {
+    /// Reports the viewer when it starts or stops failing, not for every picture.
+    fn note(&self, result: &Result<SinkPresent, String>) {
+        let failed = result.is_err();
+        if self.failing.swap(failed, Ordering::AcqRel) != failed
+            && let Some(tell) = lock(&self.on_devices).clone()
+        {
+            tell(DeviceReport::Video(match result {
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.clone()),
+            }));
+        }
+    }
+}
+
 impl VideoSink for StatusSink {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         self.inner.device()
@@ -93,6 +115,7 @@ impl VideoSink for StatusSink {
             return Ok(SinkPresent::default());
         }
         let result = self.inner.show(frame, look);
+        self.state.note(&result);
         *lock(&self.state.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
         result
     }
@@ -102,7 +125,9 @@ impl VideoSink for StatusSink {
         if self.skip() {
             return Ok(SinkPresent::default());
         }
-        self.inner.show_gap()
+        let result = self.inner.show_gap();
+        self.state.note(&result);
+        result
     }
 
     /// The engine steps preview quality down while frames are at risk; the viewer does the
@@ -121,13 +146,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A source clip as a one-clip sequence, so the engine plays it like a timeline: the whole
-/// clip on V1 (and A1 when it has sound), in whole frames of `rate`. The sequence lives in its
-/// own small project, so the clip's media id is local; [`Remap`] translates it back.
+/// A source clip as a one-clip sequence, so the engine plays it like a timeline: `duration`
+/// of the clip on V1 (and A1 when it has sound), in whole frames of `rate`. The first frame
+/// shows the picture at source time `offset`, the middle of the sound it plays with. The
+/// sequence lives in its own small project, so the clip's media id is local; [`Remap`]
+/// translates it back.
 fn source_sequence(
     rate: FrameRate,
     duration: Time,
     has_audio: bool,
+    offset: Time,
 ) -> Option<(Sequence, MediaId)> {
     let frames = rate.frame_at(duration, Rounding::Down);
     if frames < 1 {
@@ -135,23 +163,23 @@ fn source_sequence(
     }
     let mut project = Project::new();
     let local = project.add_media(Path::new("source"));
-    project.media_mut(local)?.duration = Some(duration);
+    let length = rate.time_of_frame(frames);
+    project.media_mut(local)?.duration = Some(offset + length);
     // The rate comes from the media: one a project could not hold gives no source program.
     let seq = project.try_add_sequence("Source", rate).ok()?;
-    let mut tracks = Vec::new();
-    let kinds: &[TrackKind] = if has_audio {
-        &[TrackKind::Video, TrackKind::Audio]
-    } else {
-        &[TrackKind::Video]
-    };
-    for &kind in kinds {
+    let sound = offset - rate.frame_duration().scale(Rational::new(1, 2));
+    let kinds: &[(TrackKind, Time)] = &[
+        (TrackKind::Video, offset),
+        (TrackKind::Audio, sound.max(Time::ZERO)),
+    ];
+    for &(kind, start) in &kinds[..1 + usize::from(has_audio)] {
         let created = project
             .apply(seq, Edit::AddTrack { kind, index: None })
             .ok()?;
-        tracks.push(created.track?);
+        let tracks = vec![created.track?];
+        let clip = NewClip::new(local, start, length);
+        project.apply(seq, Edit::Append { tracks, clip }).ok()?;
     }
-    let clip = NewClip::new(local, Time::ZERO, rate.time_of_frame(frames));
-    project.apply(seq, Edit::Append { tracks, clip }).ok()?;
     Some((project.sequence(seq)?.clone(), local))
 }
 
@@ -193,8 +221,9 @@ fn build(program: Program, resolver: &Arc<dyn SourceResolver>) -> Option<Loaded>
             frame_rate,
             duration,
             has_audio,
+            offset,
         } => {
-            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio)?;
+            let (seq, local) = source_sequence(*frame_rate, *duration, *has_audio, *offset)?;
             let remap: Arc<dyn SourceResolver> = Arc::new(Remap {
                 local,
                 media: *media,
@@ -328,12 +357,42 @@ impl PlaybackHub {
     pub fn set_on_screen(&self, on_screen: bool) {
         self.sink.hidden.store(!on_screen, Ordering::Release);
         self.engine.set_video_visible(on_screen);
-        if on_screen
-            && self.sink.missed.swap(false, Ordering::AcqRel)
-            && self.active_has_program()
-            && self.engine.state() == PlaybackState::Paused
-        {
+        if on_screen && self.sink.missed.swap(false, Ordering::AcqRel) {
+            self.redraw();
+        }
+    }
+
+    /// Asks for the frame on screen again while paused; playing, the next one is on its way.
+    pub fn redraw(&self) {
+        if self.active_has_program() && self.engine.state() == PlaybackState::Paused {
             self.engine.seek(self.engine.position());
+        }
+    }
+
+    /// Calls `listener` when the viewer starts or stops failing, from the engine's present
+    /// thread, and with every try to open a sound output, from the audio thread.
+    pub fn on_devices(&self, listener: impl Fn(DeviceReport) + Send + Sync + 'static) {
+        let listener: Arc<OnDevices> = Arc::new(Box::new(listener));
+        *lock(&self.sink.on_devices) = Some(Arc::clone(&listener));
+        self.engine
+            .on_sound(move |sound| listener(DeviceReport::Sound(sound)));
+    }
+
+    /// Whether the viewer failed to show the last picture.
+    pub fn viewer_fails(&self) -> bool {
+        self.sink.failing.load(Ordering::Acquire)
+    }
+
+    /// Looks for a sound output now; the answer goes to [`PlaybackHub::on_devices`].
+    pub fn try_sound(&self) {
+        self.engine.try_sound();
+    }
+
+    /// Gives playback that runs without sound its sound back, now that an output works.
+    pub fn join_sound(&self) {
+        if self.engine.state() == PlaybackState::Playing && !self.engine.audio_driven() {
+            self.engine.pause();
+            self.engine.play();
         }
     }
 
@@ -602,22 +661,23 @@ mod tests {
     #[test]
     fn source_programs_are_whole_frames_with_sound_when_there_is_some() {
         let rate = FrameRate::FPS_24;
+        let half = rate.frame_duration().scale(Rational::new(1, 2));
         // 2.5 frames long: two whole frames.
-        let d = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (seq, local) = source_sequence(rate, d, true).unwrap();
+        let d = rate.time_of_frame(2) + half;
+        let (seq, local) = source_sequence(rate, d, true, half).unwrap();
         assert_eq!(seq.duration(), rate.time_of_frame(2));
         assert_eq!(seq.tracks_of(TrackKind::Video).count(), 1);
         assert_eq!(seq.tracks_of(TrackKind::Audio).count(), 1);
+        // Each frame shows the picture on screen in the middle of its sound.
         let m = seq.at(rate.time_of_frame(1));
         assert_eq!(m.video[0].media, local);
-        assert_eq!(m.video[0].source_time, rate.time_of_frame(1));
+        assert_eq!(m.video[0].source_time, rate.time_of_frame(1) + half);
         assert_eq!(m.audio.len(), 1);
-        let (silent, _) = source_sequence(rate, d, false).unwrap();
+        assert_eq!(m.audio[0].source_time, rate.time_of_frame(1));
+        let (silent, _) = source_sequence(rate, d, false, half).unwrap();
         assert_eq!(silent.tracks_of(TrackKind::Audio).count(), 0);
         // Shorter than a frame: nothing to play.
-        assert!(
-            source_sequence(rate, rate.frame_duration().scale(Rational::new(1, 2)), true).is_none()
-        );
+        assert!(source_sequence(rate, half, true, half).is_none());
     }
 
     #[derive(Debug)]
@@ -668,7 +728,7 @@ mod tests {
     #[test]
     fn still_times_snap_and_clamp() {
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false).unwrap();
+        let (seq, _) = source_sequence(rate, rate.time_of_frame(10), false, Time::ZERO).unwrap();
         assert_eq!(
             still_time(&seq, rate.time_of_frame(3) + Time::from_secs_int(0)),
             rate.time_of_frame(3)
@@ -682,7 +742,7 @@ mod tests {
         // A source two and a half frames long plays two: its last picture is frame 1, also
         // for a seek to the half frame the UI's scrub bar still reaches.
         let half = rate.time_of_frame(2) + rate.frame_duration().scale(Rational::new(1, 2));
-        let (short, _) = source_sequence(rate, half, false).unwrap();
+        let (short, _) = source_sequence(rate, half, false, Time::ZERO).unwrap();
         assert_eq!(
             still_time(&short, rate.time_of_frame(2)),
             rate.time_of_frame(1)
@@ -782,6 +842,84 @@ mod tests {
         assert_eq!(*lock(&state.shown), Some(Shown::Gap));
     }
 
+    /// A viewer whose device can be taken away.
+    #[derive(Default)]
+    struct FragileSink {
+        broken: AtomicBool,
+    }
+    impl VideoSink for FragileSink {
+        fn show(&self, _: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
+            self.show_gap()
+        }
+        fn show_gap(&self) -> Result<SinkPresent, String> {
+            if self.broken.load(Ordering::SeqCst) {
+                Err("the graphics card was reset".to_string())
+            } else {
+                Ok(SinkPresent::default())
+            }
+        }
+    }
+
+    /// The viewer says once that it fails and once that it works again, and asking for the
+    /// picture again is what finds out while paused.
+    #[test]
+    fn a_failing_viewer_is_reported_until_a_picture_shows_again() {
+        let profile = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let sink = Arc::new(FragileSink::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            profile,
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let (tx, reports) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        hub.on_devices(move |r| {
+            let _ = lock(&tx).send(r);
+        });
+        let shown = |t: Time| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while hub.engine.position() != t && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let rate = FrameRate::FPS_24;
+        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), false, Time::ZERO).unwrap();
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(seq));
+        timeline.activate();
+        shown(Time::ZERO);
+        assert!(!hub.viewer_fails());
+
+        sink.broken.store(true, Ordering::SeqCst);
+        timeline.seek(rate.time_of_frame(5));
+        let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            report,
+            DeviceReport::Video(Err("the graphics card was reset".to_string()))
+        );
+        assert!(hub.viewer_fails());
+        // Failing again is nothing new.
+        timeline.seek(rate.time_of_frame(6));
+        shown(rate.time_of_frame(6));
+
+        // It works again, but nobody asked it for a picture yet.
+        sink.broken.store(false, Ordering::SeqCst);
+        hub.redraw();
+        let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(report, DeviceReport::Video(Ok(())));
+        assert!(!hub.viewer_fails());
+        assert!(reports.try_recv().is_err());
+    }
+
     #[test]
     fn programs_switch_on_one_engine_and_keep_their_playheads() {
         let profile = decide(
@@ -828,13 +966,14 @@ mod tests {
         };
 
         let rate = FrameRate::FPS_24;
-        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true).unwrap();
+        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), true, Time::ZERO).unwrap();
         timeline.load(Program::Timeline(seq.clone()));
         source.load(Program::Source {
             media: MediaId(3),
             frame_rate: rate,
             duration: Time::from_secs_int(4),
             has_audio: false,
+            offset: Time::ZERO,
         });
         assert!(!hub.active_has_program());
 

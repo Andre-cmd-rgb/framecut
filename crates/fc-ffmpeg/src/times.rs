@@ -15,7 +15,7 @@ use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
-use crate::{discard_other_streams, ff_err, open_input_for_decoding, read_packet};
+use crate::{discard_other_streams, ff_err, open_input_for_decoding_with, read_packet};
 
 /// What one pass over packets found.
 #[derive(Debug, Default)]
@@ -74,11 +74,16 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
     }
 }
 
-pub(crate) fn stream_times(path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
-    let mut input = open_input_for_decoding(path)?;
-    let index = stream as usize;
+/// Opens `path` to read packets of video stream `stream`, with the stream's time base.
+/// `interrupt` can stop its reads (see [`crate::open_container_with`]).
+pub(crate) fn open_stream(
+    path: &Path,
+    stream: u32,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<(Input, TimeBase), MediaError> {
+    let input = open_input_for_decoding_with(path, interrupt)?;
     let st = input
-        .stream(index)
+        .stream(stream as usize)
         .ok_or_else(|| MediaError::NoSuchStream {
             file: path.into(),
             index: stream,
@@ -90,7 +95,19 @@ pub(crate) fn stream_times(path: &Path, stream: u32) -> Result<StreamTimes, Medi
     }
     let tb: TimeBase = convert::time_base(st.time_base().into())
         .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
-    let (start, duration) = (st.start_time(), st.duration());
+    Ok((input, tb))
+}
+
+pub(crate) fn stream_times(
+    path: &Path,
+    stream: u32,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<StreamTimes, MediaError> {
+    let (mut input, tb) = open_stream(path, stream, interrupt)?;
+    let index = stream as usize;
+    let (start, duration) = input
+        .stream(index)
+        .map_or((NOPTS, 0), |st| (st.start_time(), st.duration()));
     discard_other_streams(&mut input, index);
 
     let head = scan(&mut input, index, true)?;
