@@ -460,7 +460,7 @@ impl Workspace {
     }
 
     /// Ends the preview of an edit made without a drag (a value field's).
-    pub(super) fn end_preview(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn end_preview(&mut self, cx: &mut Context<Self>) {
         self.tl.edit.end();
         cx.notify();
     }

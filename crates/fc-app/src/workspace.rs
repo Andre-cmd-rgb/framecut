@@ -990,10 +990,12 @@ impl Workspace {
             .sequence(self.seq)
             .expect("the open sequence exists");
         self.selection.retain_existing(seq);
-        // What a clip drag in progress would do was worked out for the project before this.
-        if self.tl.drag != Some(TimelineDrag::Playhead) {
-            self.cancel_drag(cx);
+        // What a drag in progress, of a clip or of a value, would do was worked out for the
+        // project before this.
+        if self.tl.drag != Some(TimelineDrag::Playhead) && !self.cancel_drag(cx) {
+            self.end_preview(cx);
         }
+        self.values.drop_scrub();
         // So was the edge a keyboard trim still shows in the viewer.
         self.end_trim_view();
         // A notice describes the state before this change; its Undo would undo this one.
@@ -1800,7 +1802,7 @@ impl Workspace {
 
     /// Esc: cancels a drag without applying it, else clears the selection.
     pub fn deselect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cancel_drag(cx) {
+        if self.cancel_drag(cx) || self.cancel_scrub(cx) {
             return;
         }
         if self.selection.clear() {

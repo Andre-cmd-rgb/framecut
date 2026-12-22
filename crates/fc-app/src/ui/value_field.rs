@@ -217,6 +217,15 @@ pub struct ValueEdit {
     pub typing: Option<Typing>,
 }
 
+impl ValueEdit {
+    /// Forgets a scrub: the project changed under it, which ends its preview. A grade's
+    /// preview is its own drag, which goes on.
+    pub fn drop_scrub(&mut self) {
+        self.scrub
+            .take_if(|(key, _)| !matches!(key, ValueKey::Grade(_)));
+    }
+}
+
 impl Workspace {
     /// The value's range and its value now (the live one while it is scrubbed), or `None`
     /// when there is nothing to edit (no clip to grade).
@@ -247,6 +256,18 @@ impl Workspace {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
             ValueKey::TransitionDuration(id) => self.set_transition_duration(id, value, cx),
         }
+    }
+
+    /// Esc: drops the value being scrubbed. Returns whether there was one.
+    pub(crate) fn cancel_scrub(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((key, scrub)) = self.values.scrub.take() else {
+            return false;
+        };
+        // A grade's picture is regraded only by its preview.
+        self.preview_value(key, scrub.start, cx);
+        self.end_value_preview(key, false, cx);
+        cx.notify();
+        true
     }
 
     /// Starts the live preview of a scrub. Returns false when there is nothing to scrub.
@@ -519,6 +540,23 @@ mod tests {
         }
         assert_eq!(s.value(), 2.0, "clamped at the top");
         assert_eq!(s.finish(), Some(2.0));
+    }
+
+    /// An undo in the middle of a scrub ends it: the next move must not start changing the
+    /// transition again.
+    #[test]
+    fn a_change_to_the_project_ends_a_scrub() {
+        for (key, stays) in [
+            (ValueKey::TransitionDuration(TransitionId(7)), false),
+            (ValueKey::Grade(GradeField::Exposure), true),
+        ] {
+            let mut values = ValueEdit {
+                scrub: Some((key, ValueScrub::begin(PERCENT, 1.0, 0.0, false))),
+                ..ValueEdit::default()
+            };
+            values.drop_scrub();
+            assert_eq!(values.scrub.is_some(), stays, "{key:?}");
+        }
     }
 
     #[test]
