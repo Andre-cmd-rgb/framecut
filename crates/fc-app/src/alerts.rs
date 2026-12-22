@@ -12,6 +12,9 @@ pub enum AlertKind {
     /// An earlier session ended without a clean quit (a crash, a forced quit, a power loss).
     /// Shown at startup until the user saves a diagnostic report or dismisses it.
     PreviousCrash,
+    /// The graphics device stopped working and the viewer has none that does. Cleared when it
+    /// has one.
+    VideoStopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

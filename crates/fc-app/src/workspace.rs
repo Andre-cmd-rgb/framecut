@@ -429,6 +429,8 @@ impl Workspace {
             }
         });
 
+        let device_task = crate::device_loss::watch(hub.as_ref(), cx);
+
         let mut power_rx = init.power_changes;
         let power_task = cx.spawn(async move |this, cx| {
             while let Some(mut profile) = power_rx.next().await {
@@ -569,7 +571,13 @@ impl Workspace {
             notice_task: None,
             _power: power_watch,
             _transport_subscriptions: subscriptions,
-            _tasks: vec![transport_task, power_task, library_task, health_task],
+            _tasks: vec![
+                transport_task,
+                power_task,
+                library_task,
+                health_task,
+                device_task,
+            ],
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,

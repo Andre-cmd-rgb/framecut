@@ -347,6 +347,12 @@ impl PlaybackHub {
         self.engine.set_grade_bypass(bypass);
     }
 
+    /// Calls `listener` from the engine's threads when the graphics device stops working,
+    /// with the reason, and with `None` once there is another one.
+    pub fn on_device_loss(&self, listener: impl Fn(Option<&str>) + Send + Sync + 'static) {
+        self.engine.on_device_loss(listener);
+    }
+
     /// Calls `listener` from the engine's present thread when playback becomes at risk or
     /// recovers, or the preview quality changes. Never per frame.
     pub fn on_health(&self, listener: impl Fn(PlaybackHealth) + Send + Sync + 'static) {

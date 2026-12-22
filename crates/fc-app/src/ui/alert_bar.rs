@@ -66,6 +66,8 @@ impl Workspace {
                         .tooltip(tooltip("Don't report this crash again", None))
                         .on_click(cx.listener(|this, _, _, cx| this.dismiss_previous_crashes(cx))),
                 ),
+            // It ends by itself; restarting is up to the user.
+            AlertKind::VideoStopped => actions,
         }
     }
 
@@ -80,6 +82,10 @@ impl Workspace {
             AlertKind::AutosaveFailed => (
                 "Hide the autosave warning",
                 "Hide until autosave works again",
+            ),
+            AlertKind::VideoStopped => (
+                "Hide the video warning",
+                "Hide until video has worked again",
             ),
             // Dismiss says what ✕ would.
             AlertKind::PreviousCrash => return None,

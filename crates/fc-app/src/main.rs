@@ -20,6 +20,7 @@ mod alerts;
 mod commands;
 mod delivery;
 mod demo;
+mod device_loss;
 mod diagnostics;
 mod edit_errors;
 mod edit_preview;
