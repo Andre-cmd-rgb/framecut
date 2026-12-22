@@ -54,6 +54,15 @@ impl Scrub {
         self.moved = true;
         Moved::First
     }
+
+    /// What a seek of a program is for, given that this scrub is `held` on that program.
+    fn intent(&self, held: bool) -> SeekIntent {
+        if held && self.moved {
+            SeekIntent::Dragging
+        } else {
+            SeekIntent::Exact
+        }
+    }
 }
 
 impl Workspace {
@@ -188,24 +197,16 @@ impl Workspace {
             stats::seek();
             self.tl.seek_target = Some(t);
             let held = self.tl.drag == Some(TimelineDrag::Playhead);
-            self.timeline_transport.scrub(t, self.scrub_intent(held));
+            self.timeline_transport
+                .scrub(t, self.tl.edit.scrub.intent(held));
         }
         if let Some(t) = self.source_seek.take() {
             stats::seek();
             self.source_seek_target = Some(t);
-            let intent = self.scrub_intent(self.scrubbing_source);
+            let intent = self.tl.edit.scrub.intent(self.scrubbing_source);
             self.source_transport.scrub(t, intent);
         }
         self.flush_trim_view();
-    }
-
-    /// What a seek is for, given that a scrub of its program is `held`.
-    fn scrub_intent(&self, held: bool) -> SeekIntent {
-        if held && self.tl.edit.scrub.moved {
-            SeekIntent::Dragging
-        } else {
-            SeekIntent::Exact
-        }
     }
 
     /// Before the transport plays or stops: the viewer is at the playhead, and what was asked
@@ -293,5 +294,17 @@ mod tests {
         let mut held = Scrub::press(px(100.));
         assert_eq!(held.moved_to(px(101.), false), Moved::First);
         assert_eq!(held.moved_to(px(102.), false), Moved::On);
+    }
+
+    /// Only a drag of the program's own position is a preview: a click, and a jump of the
+    /// other viewer meanwhile, are exact.
+    #[test]
+    fn only_a_drag_asks_for_previews() {
+        let mut held = Scrub::press(px(100.));
+        assert_eq!(held.intent(true), SeekIntent::Exact, "a click");
+        held.moved_to(px(110.), true);
+        assert_eq!(held.intent(true), SeekIntent::Dragging);
+        assert_eq!(held.intent(false), SeekIntent::Exact, "the other viewer");
+        assert_eq!(Scrub::default().intent(true), SeekIntent::Exact);
     }
 }
