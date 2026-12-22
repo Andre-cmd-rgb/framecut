@@ -3,17 +3,22 @@
 pub mod alert_bar;
 pub(crate) mod clip_decor;
 pub mod deliver;
+pub mod dialog;
 pub(crate) mod fades;
 pub mod focus;
+pub mod import_strip;
 pub mod inspector;
 mod level_rows;
 pub mod media_browser;
 pub mod menu;
 pub mod palette;
 pub mod panel;
+pub mod profile_dialog;
 pub mod recovery_bar;
+pub mod relink_dialog;
 pub mod report_dialog;
 pub mod shots;
+pub mod start_panel;
 mod text_geometry;
 mod text_history;
 pub mod text_input;
@@ -235,15 +240,14 @@ pub fn button(
     button_base(id, &label, theme.text_muted, theme.text, theme).child(label)
 }
 
-/// A text button in a color of its own, such as the accent.
-pub fn colored_button(
+/// A [`button`] with its text in the accent: what a notice or an alert offers to do.
+pub fn accent_text_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    color: Hsla,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let label = label.into();
-    button_base(id, &label, color, color, theme).child(label)
+    let (label, accent) = (label.into(), theme.accent_text);
+    button_base(id, &label, accent, accent, theme).child(label)
 }
 
 /// A text button with a leading icon.
@@ -318,7 +322,7 @@ pub fn toggle(
     theme: &Theme,
 ) -> Stateful<Div> {
     if on {
-        colored_button(id, label, theme.accent_text, theme).bg(theme.accent_soft)
+        accent_text_button(id, label, theme).bg(theme.accent_soft)
     } else {
         button(id, label, theme)
     }
@@ -843,22 +847,37 @@ impl Workspace {
                         )
                         .when_some(n.action, |d, action| {
                             d.child(
-                                colored_button(
-                                    "notice-action",
-                                    action.label,
-                                    theme.accent_text,
-                                    theme,
-                                )
-                                .h(px(20.))
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| (action.run)(this, window, cx),
-                                )),
+                                accent_text_button("notice-action", action.label, theme)
+                                    .h(px(20.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        (action.run)(this, window, cx)
+                                    })),
                             )
                         })
                     }),
             )
             // Snapping and linked selection are switched in the timeline's header.
-            .child(div().px_1p5().whitespace_nowrap().child(rate))
+            .child(match self.rate_fixed_because() {
+                Some(why) => div()
+                    .id("sequence-rate")
+                    .px_1p5()
+                    .whitespace_nowrap()
+                    .child(rate)
+                    .tooltip(tooltip(why, None)),
+                None => button("sequence-rate", rate, theme)
+                    .h(px(20.))
+                    .px_1p5()
+                    .aria_label("Choose the timeline's frame rate")
+                    // Its menu opens over it, and the tooltip would cover the last row.
+                    .when(self.menu.is_none(), |b| {
+                        b.tooltip(tooltip(
+                            "The timeline's frame rate. It follows the first clip unless you \
+                             choose one.",
+                            None,
+                        ))
+                    })
+                    .on_click(cx.listener(Self::open_rate_menu)),
+            })
             .child(div().px_1p5().whitespace_nowrap().child(khz))
     }
 
@@ -877,6 +896,8 @@ impl Workspace {
                     .add(self.marks_rev)
                     .add(self.media.len())
                     .add(self.selected_media)
+                    .add(self.bin.also_selected())
+                    .add(self.menu.is_some())
                     .add_f32(self.frame_layout.media_width);
             }
             PanelKind::Inspector => {
@@ -921,6 +942,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
+        self.thumbnails.begin(kind);
+        self.head_frames.begin(kind);
         match kind {
             PanelKind::Lanes => self.render_lanes(window, cx),
             PanelKind::Ruler => self.render_ruler(window, cx),
@@ -931,7 +954,8 @@ impl Workspace {
                 } else {
                     self.frame_layout.media_width
                 };
-                self.render_media_browser(grid, width, &theme, cx)
+                let window_h = f32::from(window.viewport_size().height);
+                self.render_media_browser(grid, width, window_h, &theme, cx)
                     .into_any_element()
             }
             PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),
@@ -1063,6 +1087,17 @@ impl Workspace {
     }
 }
 
+/// A frame around the window while files are dragged over it: they can be dropped anywhere.
+fn drop_frame(theme: &Theme) -> Div {
+    let (line, tint) = (theme.accent, theme.accent.opacity(0.08));
+    div()
+        .absolute()
+        .inset_0()
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(line).bg(tint))
+}
+
 /// With `FRAMECUT_TRACE_RENDERS=1`, every workspace render is logged to stderr, to check that
 /// an idle window does not redraw.
 fn trace_render() {
@@ -1092,6 +1127,15 @@ impl Render for Workspace {
         crate::stats::begin_frame();
         // A scrub or a held step key asked for a frame since the last one: one seek, the latest.
         self.flush_seek();
+        // Pictures that were replaced or let go leave the renderer's memory too.
+        for image in self
+            .thumbnails
+            .take_released()
+            .into_iter()
+            .chain(self.head_frames.take_released())
+        {
+            cx.drop_image(image, Some(window));
+        }
         self.flush_live();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
@@ -1113,6 +1157,7 @@ impl Render for Workspace {
         self.surface.set_visible(
             self.palette.is_none()
                 && self.report.is_none()
+                && self.bin.dialog.is_none()
                 && !menu_over_video
                 && self.viewer_has_picture(),
         );
@@ -1129,6 +1174,8 @@ impl Render for Workspace {
         let status = self.render_status_bar(&theme, cx);
         let palette = self.render_palette(f32::from(size.height), &theme, cx);
         let report = self.render_report_dialog(&theme, cx);
+        let relink = self.render_relink_dialog(&theme, cx);
+        let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
 
         let editor = div()
@@ -1165,8 +1212,8 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_modifiers_changed(cx.listener(Self::trim_modifiers_changed))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.import_paths(paths.paths(), cx)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx)
             }))
             .child(top_bar)
             .children(alert_bar)
@@ -1175,7 +1222,10 @@ impl Render for Workspace {
             .child(status)
             .children(palette)
             .children(report)
+            .children(relink)
+            .children(profile)
             .children(menu)
+            .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {
                 d.child(
@@ -1198,7 +1248,7 @@ mod tests {
     fn buttons_have_one_hover_style() {
         for theme in [Theme::dark(), Theme::light()] {
             let _ = button("a", "A", &theme);
-            let _ = colored_button("b", "B", theme.accent_text, &theme);
+            let _ = accent_text_button("b", "B", &theme);
             let _ = labeled_button("c", Icon::Folder, "C", &theme);
             let _ = accent_button("d", Icon::Folder, "D", true, &theme);
             let _ = primary_button("e", Some(Icon::Folder), "E", &theme);

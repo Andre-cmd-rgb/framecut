@@ -276,6 +276,8 @@ impl Workspace {
             Some(palette.focus())
         } else if self.menu.is_some() {
             Some(&self.menu_focus)
+        } else if self.bin.dialog.is_some() {
+            Some(&self.bin.dialog_focus)
         } else if self.report.is_some() {
             Some(&self.report_focus)
         } else {

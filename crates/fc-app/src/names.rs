@@ -1,4 +1,6 @@
-//! What the UI calls clips and tracks, so messages name them as the panels do.
+//! What the UI calls clips, tracks and folders, so messages name them as the panels do.
+
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 
 use fc_core::TrackId;
 use fc_timeline::{Clip, Project, Sequence, TrackKind};
@@ -50,6 +52,20 @@ pub fn track_label(seq: &Sequence, track: TrackId) -> String {
     }
 }
 
+/// A folder for narrow places: its last `keep` names, which tell folders apart, after an
+/// ellipsis (`…/Lisbon/Card 1`). Tooltips give the whole path.
+pub fn short_folder(folder: &Path, keep: usize) -> String {
+    let names: Vec<Component<'_>> = folder
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    if names.len() <= keep {
+        return folder.display().to_string();
+    }
+    let last: PathBuf = names[names.len() - keep..].iter().collect();
+    format!("\u{2026}{MAIN_SEPARATOR}{}", last.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +91,15 @@ mod tests {
             ["V1", "V2 Titles", "A1"]
         );
         assert_eq!(track_title(seq, TrackId(999)), "");
+    }
+
+    #[test]
+    fn long_folders_keep_their_last_names() {
+        let folder: PathBuf = ["films", "2026", "Lisbon", "Card 1"].iter().collect();
+        let short = short_folder(&folder, 2);
+        let end: PathBuf = ["Lisbon", "Card 1"].iter().collect();
+        assert_eq!(short, format!("\u{2026}{MAIN_SEPARATOR}{}", end.display()));
+        assert_eq!(short_folder(&folder, 4), folder.display().to_string());
+        assert_eq!(short_folder(Path::new(""), 2), "");
     }
 }

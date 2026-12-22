@@ -4,8 +4,10 @@
 //! snapshot built when the catalog changes: lookups take no lock and do no probing. Preview
 //! uses the camera proxy once the catalog has verified it, with the catalog's time mapping;
 //! originals are used for export, when there is no usable proxy, or when the user asked for
-//! full quality and the power profile allows it. Colors come from the catalog's selected input
-//! profile (the user's choice, else the suggestion).
+//! full quality and the power profile allows it. Colors come from the catalog's diagnosis of
+//! the input profile (the user's choice, a recognized one, or one that is only assumed, which
+//! the media browser and the inspector say). Sound comes from the file that is previewed, or
+//! from the original when its proxy was made without sound.
 
 use std::collections::HashMap;
 
@@ -13,19 +15,19 @@ use fc_catalog::{Catalog, CatalogEntry, SourceFile, SourceRole};
 use fc_color::{BitDepth, InputProfile, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{ColorRange, MatrixCoefficients};
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
-
-/// Profile used for sources no profile matched: show the signal as a Rec.709 display picture,
-/// which is what an unmanaged player would do.
-const FALLBACK_PROFILE: &str = "rec709";
 
 #[derive(Debug, Clone)]
 struct Sources {
     original: Option<ResolvedSource>,
     /// The verified, enabled camera proxy.
     proxy: Option<ResolvedSource>,
+    /// The original's sound; also of files without a picture.
+    sound: Option<AudioSource>,
+    /// The proxy's sound, if it has any.
+    proxy_sound: Option<AudioSource>,
 }
 
 /// A snapshot of where every catalogued source is and how to color it.
@@ -74,32 +76,47 @@ impl SourceResolver for CatalogResolver {
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.sources.get(&media)?.original.clone()
     }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        let s = self.sources.get(&media)?;
+        let proxy = s.proxy_sound.as_ref().filter(|_| !original);
+        // The mixer doesn't know the power profile. The proxy's sound is the original's on the
+        // same clock, so which of the two files plays is not heard.
+        proxy.or(s.sound.as_ref()).cloned()
+    }
 }
 
 fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
     let profile = entry
-        .input_profile()
-        .and_then(|id| profiles.get(id))
-        .or_else(|| profiles.get(FALLBACK_PROFILE));
+        .profile_diagnosis(profiles)
+        .preview_profile()
+        .and_then(|id| profiles.get(id));
     let original_start = entry
         .original
         .video()
         .and_then(|(s, _)| s.start)
         .unwrap_or(Time::ZERO);
     let original = resolve(&entry.original, profile, original_start, false);
+    let sound = AudioSource::of(entry.original.path(), &entry.original.description, None);
     let preview = entry.preview_source();
-    let proxy = match preview.role {
-        // Source time zero is the original's first presentation time; the mapping says where
-        // that is on the proxy's clock.
-        SourceRole::Proxy => resolve(
-            preview.file,
-            profile,
-            preview.mapping.to_proxy(original_start),
-            true,
-        ),
-        SourceRole::Original => None,
+    let (proxy, proxy_sound) = match preview.role {
+        SourceRole::Proxy => {
+            // Source time zero is the original's first presentation time; the mapping says
+            // where that is on the proxy's clock.
+            let start = preview.mapping.to_proxy(original_start);
+            (
+                resolve(preview.file, profile, start, true),
+                AudioSource::of(preview.file.path(), &preview.file.description, Some(start)),
+            )
+        }
+        SourceRole::Original => (None, None),
     };
-    Sources { original, proxy }
+    Sources {
+        original,
+        proxy,
+        sound,
+        proxy_sound,
+    }
 }
 
 fn resolve(
@@ -138,7 +155,9 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{footage, importer, profiles};
+    use crate::testing::{
+        SampleClip, TempDir, footage, importer, profiles, write_clip, write_music,
+    };
     use fc_catalog::import::verification_preferences;
     use fc_core::IdAllocator;
     use fc_power::{MachineInfo, PowerObservation, UserOverride, decide};
@@ -188,6 +207,10 @@ mod tests {
         let (ostream, _) = entry.original.video().unwrap();
         assert_eq!(preview.start, ostream.start.unwrap_or(Time::ZERO));
         assert!(preview.audio_stream.is_some());
+        let sound = r.audio(id, false).unwrap();
+        assert_eq!((&sound.path, sound.start), (&preview.path, preview.start));
+        assert_eq!(Some(sound.stream), preview.audio_stream);
+        assert_eq!(r.audio(id, true).unwrap().path, entry.path());
         assert_eq!(preview.rotation, 0);
         assert_eq!(preview.pixel_aspect, (1, 1));
         // Apple Log through the selected profile, with the proxy's own 10-bit tags.
@@ -261,5 +284,75 @@ mod tests {
                 .unwrap()
                 .is_proxy
         );
+    }
+
+    /// A catalog of made clips, with their proxies verified.
+    fn catalog_of_files(files: &[(&std::path::Path, Option<&std::path::Path>)]) -> Catalog {
+        let importer = importer();
+        let power = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let mut catalog = Catalog::new();
+        let mut ids = IdAllocator::new();
+        for (original, proxy) in files {
+            let mut clip = importer
+                .import_clip(original, *proxy)
+                .expect("import a clip");
+            if let Some(p) = &clip.proxy {
+                let (o, p) =
+                    importer.verify_pairing(&clip.original, p, &verification_preferences(&power));
+                clip.original = o;
+                clip.proxy = Some(p);
+            }
+            catalog.add(clip, &mut ids);
+        }
+        catalog
+    }
+
+    #[test]
+    fn music_has_sound_and_no_picture() {
+        let dir = TempDir::new("resolver-music");
+        let music = dir.path().join("theme.wav");
+        write_music(&music, 1);
+        let catalog = catalog_of_files(&[(&music, None)]);
+        let r = CatalogResolver::build(&catalog, &profiles(), false);
+        let id = catalog.entries().next().unwrap().id;
+        assert!(r.preview(id, PreviewCeiling::ProxyAtViewerSize).is_none());
+        assert!(r.original(id).is_none());
+        for original in [false, true] {
+            let sound = r.audio(id, original).expect("its sound");
+            assert_eq!(sound.path, catalog.get(id).unwrap().path());
+            assert_eq!(sound.start, Time::ZERO);
+            let format = sound.format.expect("its own format");
+            assert_eq!((format.sample_rate, format.channels), (48_000, 2));
+        }
+        assert!(r.audio(MediaId(9999), false).is_none());
+    }
+
+    #[test]
+    fn a_proxy_made_without_sound_plays_the_originals() {
+        let dir = TempDir::new("resolver-silent-proxy");
+        let (original, proxy) = (dir.path().join("a.mov"), dir.path().join("p.mov"));
+        write_clip(&original, &SampleClip::default());
+        let silent = SampleClip {
+            width: 160,
+            height: 90,
+            sound: false,
+            ..SampleClip::default()
+        };
+        write_clip(&proxy, &silent);
+        let catalog = catalog_of_files(&[(&original, Some(&proxy))]);
+        let entry = catalog.entries().next().unwrap();
+        assert!(entry.usable_proxy().is_some(), "{:?}", entry.proxy);
+        let r = CatalogResolver::build(&catalog, &profiles(), false);
+        let shown = r
+            .preview(entry.id, PreviewCeiling::ProxyAtViewerSize)
+            .unwrap();
+        assert!(shown.is_proxy);
+        assert_eq!(shown.audio_stream, None);
+        let sound = r.audio(entry.id, false).expect("the original's sound");
+        assert_eq!(sound.path, entry.path());
     }
 }

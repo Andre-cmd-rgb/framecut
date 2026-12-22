@@ -562,9 +562,16 @@ fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
             ctx.resolver
                 .preview(m, PreviewCeiling::OriginalsAtViewerSize),
         ];
-        for src in sources.into_iter().flatten() {
-            if !files.contains(&src.path) {
-                files.push(src.path);
+        // Music has no picture to resolve, and a clip's sound may come from another file.
+        let sound = [true, false].map(|original| ctx.resolver.audio(m, original));
+        let paths = sources
+            .into_iter()
+            .flatten()
+            .map(|s| s.path)
+            .chain(sound.into_iter().flatten().map(|a| a.path));
+        for path in paths {
+            if !files.contains(&path) {
+                files.push(path);
             }
         }
     }
@@ -635,11 +642,14 @@ fn preflight(
         }
     }
     for m in media {
-        let src = ctx
-            .resolver
-            .original(m)
-            .ok_or(ExportError::MediaOffline(m))?;
-        if !src.path.exists() {
+        // A clip without sound on an audio track is silent, not missing; music has no picture.
+        let picture = ctx.resolver.original(m).map(|s| s.path);
+        let path = if video.contains(&m) {
+            picture
+        } else {
+            picture.or_else(|| ctx.resolver.audio(m, true).map(|a| a.path))
+        };
+        if !path.ok_or(ExportError::MediaOffline(m))?.exists() {
             return Err(ExportError::MediaOffline(m));
         }
     }
@@ -832,16 +842,13 @@ pub fn export(
 /// Fails when the mixer couldn't open or decode the sound of a clip. (Its providers decide
 /// what counts: one that skips damaged packets reports none for them.)
 fn audio_errors(mixer: &TimelineAudio) -> Result<(), ExportError> {
-    if mixer.decode_errors == 0 {
-        return Ok(());
+    match mixer.failure() {
+        None => Ok(()),
+        Some(f) => Err(ExportError::Decode {
+            path: f.path.clone(),
+            message: format!("its sound could not be read: {}", f.message),
+        }),
     }
-    Err(ExportError::Decode {
-        path: PathBuf::new(),
-        message: format!(
-            "the sound of a clip could not be read ({} audio decode errors)",
-            mixer.decode_errors
-        ),
-    })
 }
 
 /// Sends finished pictures and their sound to the encode thread, in output order.

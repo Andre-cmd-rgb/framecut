@@ -263,11 +263,16 @@ impl Workspace {
 
         // Without a picture the viewer says where it is; with one, the native surface covers
         // all of this. The viewer stays dark in both themes, like a monitor.
+        let offline = self
+            .selected_item()
+            .and_then(|m| m.state.explanation(&m.name));
+        let start = self.is_blank().then(|| self.render_start_panel(theme, cx));
         let (headline, detail) = match mode {
+            ViewerMode::Source if offline.is_some() => (None, offline.unwrap_or_default()),
             ViewerMode::Source if clip_name.is_none() => (
                 None,
                 if self.media.is_empty() {
-                    "Import a folder of clips to start"
+                    "Import clips to view them here"
                 } else {
                     "Select a clip to view it"
                 }
@@ -275,8 +280,7 @@ impl Workspace {
             ),
             ViewerMode::Timeline if self.sequence().duration() <= Time::ZERO => (
                 None,
-                "The timeline is empty. Mark a clip in Source and press E to append it."
-                    .to_string(),
+                "The timeline is empty. Select a clip and press E to add it.".to_string(),
             ),
             _ => (
                 Some(picture_timecode(time, rate)),
@@ -309,23 +313,27 @@ impl Workspace {
                 .absolute()
                 .size_full(),
             )
-            .when_some(headline, |d, tc| {
-                d.child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(26.))
-                        .text_color(theme.viewer_text)
-                        .child(tc),
-                )
-            })
-            .child(
-                div()
-                    .px_4()
-                    .text_center()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.viewer_text_dim)
-                    .child(detail),
-            );
+            .map(|d| match start {
+                Some(start) => d.child(start),
+                None => d
+                    .when_some(headline, |d, tc| {
+                        d.child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(26.))
+                                .text_color(theme.viewer_text)
+                                .child(tc),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_4()
+                            .text_center()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(theme.viewer_text_dim)
+                            .child(detail),
+                    ),
+            });
 
         let source = mode == ViewerMode::Source;
         let transport_button = |id: &'static str, glyph: Icon| icon_button(id, glyph, theme);
