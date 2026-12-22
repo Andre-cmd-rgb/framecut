@@ -54,6 +54,8 @@ pub struct Source {
     pub flash: i64,
     /// 0 writes no sound.
     pub tone_hz: f64,
+    /// Pictures that have sound: the file's sound may end before them.
+    pub sound_frames: i64,
     pub color: ColorTags,
 }
 
@@ -70,6 +72,7 @@ impl Source {
             gradient: [[0.2, 0.3, 0.5], [0.7, 0.6, 0.4]],
             flash: -1,
             tone_hz: 500.0,
+            sound_frames: frames,
             color: REC709_LIMITED,
         }
     }
@@ -146,7 +149,7 @@ impl Source {
                 pixels: &pixels,
             };
             writer.write_video(self.time(n), picture).unwrap();
-            if self.tone_hz > 0.0 {
+            if self.tone_hz > 0.0 && n < self.sound_frames {
                 writer.write_audio(&self.sound(n)).unwrap();
             }
         }

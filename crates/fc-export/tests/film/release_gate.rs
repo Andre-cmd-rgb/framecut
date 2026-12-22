@@ -32,7 +32,7 @@ const TILES: (usize, usize) = (SIZE.0 / TILE, SIZE.1 / TILE);
 const FRAMES: i64 = 240;
 const SOLID: Rgb = [0.1, 0.25, 0.5];
 /// Largest difference of a tile's mean from the model: the encoder's loss and 10-bit rounding.
-const TOLERANCE: f64 = 0.012;
+const TOLERANCE: f64 = 0.007;
 
 /// Color mixes a LUT reproduces exactly between its points: linear, and gray stays gray, so the
 /// code blocks stay black and white.

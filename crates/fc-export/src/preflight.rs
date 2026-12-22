@@ -24,7 +24,8 @@ use fc_playback::plan::{Evaluator, Program, Resolve, Sources};
 use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_render::{PlaneSetup, place, source_params};
 use fc_timeline::{
-    AudioPart, Clip, Gain, Generator, LayerContent, LinkGroup, Opacity, Sequence, TransitionKind,
+    AudioPart, Clip, ClipSource, Gain, Generator, LayerContent, LinkGroup, Opacity, Sequence,
+    TransitionKind,
 };
 use fc_titles::{Template, TitleSpec};
 
@@ -32,8 +33,8 @@ use crate::coverage::coverage_gap;
 use crate::files::{protected_at, protected_files};
 use crate::{CancelToken, ExportContext, ExportError, ExportJob};
 
-/// How far a clip may reach past the start or end of its original's sound before that counts
-/// as missing sound. Recorders start and stop sound and picture a little apart.
+/// How far a clip may be heard past the start or end of its original before that counts as
+/// missing sound: lengths in file headers are rounded.
 fn sound_slack() -> Time {
     Time::from_seconds(Rational::new(1, 2))
 }
@@ -298,6 +299,7 @@ pub fn preflight(
         ctx,
         cancel,
         found: &mut found,
+        by_id: clips_by_id(&job.sequence),
         clips: HashMap::new(),
     }
     .check(first, frames as i64)?;
@@ -435,7 +437,9 @@ struct Picture {
 
 struct Sound {
     source: AudioSource,
-    /// Where it starts and ends, in media time, where known.
+    /// Where the file starts and ends, sound and picture, in media time, where known. Sound
+    /// that starts later or ends earlier than the picture was recorded so, and is silent
+    /// there in the preview too; time outside the file was never recorded.
     span: Option<(Time, Time)>,
 }
 
@@ -445,11 +449,24 @@ struct Timeline<'a> {
     ctx: &'a ExportContext,
     cancel: &'a CancelToken,
     found: &'a mut Found,
+    /// Every clip of the sequence, which only finds one by walking all of them.
+    by_id: HashMap<ClipId, &'a Clip>,
     /// Clips met so far, for messages.
     clips: HashMap<ClipId, Subject>,
 }
 
-impl Timeline<'_> {
+/// Whether `clip` can show at all: one set to be fully transparent never does, whatever is
+/// wrong with it.
+fn shows(clip: &Clip) -> bool {
+    clip.opacity().value > 0.0
+}
+
+fn clips_by_id(seq: &Sequence) -> HashMap<ClipId, &Clip> {
+    let clips = seq.tracks().flat_map(|t| t.clips());
+    clips.map(|c| (c.id, c)).collect()
+}
+
+impl<'a> Timeline<'a> {
     fn check(mut self, first: i64, frames: i64) -> Result<Ready, ExportError> {
         let seq = Arc::clone(&self.job.sequence);
         let program = Arc::new(Program::compile(Arc::clone(&seq), None));
@@ -486,13 +503,13 @@ impl Timeline<'_> {
                     && transitions.insert(tr.transition)
                     && let TransitionKind::Other(name) = tr.kind
                 {
-                    self.transition(&seq, tr.outgoing.clip, name, t);
+                    self.transition(tr.outgoing.clip, name, t);
                 }
                 for c in layer.clips() {
-                    let Some(clip) = self.meet(&seq, c.clip) else {
+                    let Some(clip) = self.meet(c.clip) else {
                         continue;
                     };
-                    if !known.insert(clip.id) {
+                    if !known.insert(clip.id) || !shows(clip) {
                         continue;
                     }
                     met.push((clip.id, t));
@@ -533,7 +550,7 @@ impl Timeline<'_> {
             }
         }
 
-        let facts = self.originals(&seq, &order, &met, &parts, &mut ready)?;
+        let facts = self.originals(&order, &met, &parts, &mut ready)?;
         for (&media, f) in &facts {
             if let Some((_, _, len)) = f.picture.as_ref().and_then(|p| p.span) {
                 ready.picture_length.insert(media, len);
@@ -542,7 +559,9 @@ impl Timeline<'_> {
 
         let mut luts = HashMap::new();
         for &(id, at) in &met {
-            let Some(clip) = seq.clip(id) else { continue };
+            let Some(clip) = self.meet(id) else {
+                continue;
+            };
             self.effects(clip, true, at);
             match &clip.generator {
                 Some(g) => self.generator(clip, g, at),
@@ -560,10 +579,13 @@ impl Timeline<'_> {
             let t = rate.time_of_frame(i);
             seq.composite_into(t, &mut layers);
             for c in layers.iter().flat_map(|l| l.clips()) {
-                let Some(clip) = seq.clip(c.clip).filter(|c| c.generator.is_none()) else {
+                let ClipSource::Media(media) = c.source else {
                     continue;
                 };
-                let picture = facts.get(&clip.media).and_then(|f| f.picture.as_ref());
+                if !self.by_id.get(&c.clip).is_some_and(|c| shows(c)) {
+                    continue;
+                }
+                let picture = facts.get(&media).and_then(|f| f.picture.as_ref());
                 let Some((p, (start, last, len))) = picture.and_then(|p| Some((p, p.span?))) else {
                     continue;
                 };
@@ -575,20 +597,20 @@ impl Timeline<'_> {
                     coverage_gap(last, Some(len), None, wanted.max(last))
                 };
                 if let Some(gap) = gap
-                    && uncovered.insert(clip.id)
+                    && uncovered.insert(c.clip)
                 {
                     let message = format!(
                         "no picture for its source time {:.3} s: {gap}",
                         wanted.as_secs_f64()
                     );
-                    self.clip(ProblemKind::Coverage, clip.id, t, message);
+                    self.clip(ProblemKind::Coverage, c.clip, t, message);
                 }
             }
         }
 
         let mut tracks = HashSet::new();
         for part in &parts {
-            let Some(clip) = self.meet(&seq, part.clip) else {
+            let Some(clip) = self.meet(part.clip) else {
                 continue;
             };
             self.effects(clip, false, part.timeline.start);
@@ -606,7 +628,7 @@ impl Timeline<'_> {
                     && heard.start < span.end
                     && heard.end > span.start
                 {
-                    self.transition(&seq, tr.from, name, heard.start.max(span.start));
+                    self.transition(tr.from, name, heard.start.max(span.start));
                 }
             }
         }
@@ -623,8 +645,8 @@ impl Timeline<'_> {
     }
 
     /// Clip `id` of the timeline, known by name from now on.
-    fn meet<'s>(&mut self, seq: &'s Sequence, id: ClipId) -> Option<&'s Clip> {
-        let clip = seq.clip(id)?;
+    fn meet(&mut self, id: ClipId) -> Option<&'a Clip> {
+        let clip = *self.by_id.get(&id)?;
         let resolver = &*self.ctx.resolver;
         self.clips
             .entry(id)
@@ -638,8 +660,8 @@ impl Timeline<'_> {
         }
     }
 
-    fn transition(&mut self, seq: &Sequence, from: ClipId, name: &str, at: Time) {
-        self.meet(seq, from);
+    fn transition(&mut self, from: ClipId, name: &str, at: Time) {
+        self.meet(from);
         let message = format!("this version can't draw its \"{name}\" transition");
         self.clip(ProblemKind::Transition, from, at, message);
     }
@@ -649,27 +671,34 @@ impl Timeline<'_> {
     /// that needs it; the rest is returned.
     fn originals(
         &mut self,
-        seq: &Sequence,
         order: &[MediaId],
         met: &[(ClipId, Time)],
         parts: &[AudioPart],
         ready: &mut Ready,
     ) -> Result<HashMap<MediaId, Facts>, ExportError> {
         let resolver = &*self.ctx.resolver;
-        let (shown, sources) = (&ready.shown, &mut ready.sources);
+        let sources = &mut ready.sources;
+        // The clips that show and that sound each media.
+        type Uses = HashMap<MediaId, Vec<(ClipId, Time)>>;
+        let (mut shows, mut sounds) = (Uses::new(), Uses::new());
+        for &(id, at) in met {
+            if let Some(clip) = self.by_id.get(&id).filter(|c| c.generator.is_none()) {
+                shows.entry(clip.media).or_default().push((id, at));
+            }
+        }
+        for p in parts {
+            let at = p.timeline.start;
+            sounds.entry(p.media).or_default().push((p.clip, at));
+        }
         let used: Vec<Used> = order
             .iter()
-            .map(|&media| {
-                let shown = shown.iter().any(|s| s.0 == media);
-                let heard = parts.iter().any(|p| p.media == media);
-                Used {
-                    media,
-                    shown,
-                    heard,
-                    picture: sources.resolve(media, resolver).map(|e| e.resolved.clone()),
-                    sound: resolver.audio(media, true),
-                    color: resolver.unsupported_color(media),
-                }
+            .map(|&media| Used {
+                media,
+                shown: shows.contains_key(&media),
+                heard: sounds.contains_key(&media),
+                picture: sources.resolve(media, resolver).map(|e| e.resolved.clone()),
+                sound: resolver.audio(media, true),
+                color: resolver.unsupported_color(media),
             })
             .collect();
         let results = in_parallel(&used, self.cancel, |u| read_facts(self.ctx, u));
@@ -681,16 +710,11 @@ impl Timeline<'_> {
             let Some((picture, sound)) = result else {
                 continue;
             };
-            let of_media = |id: &ClipId| {
-                seq.clip(*id)
-                    .is_some_and(|c| c.generator.is_none() && c.media == u.media)
-            };
-            let shows: Vec<_> = met.iter().copied().filter(|m| of_media(&m.0)).collect();
-            let sounds = parts.iter().filter(|p| p.media == u.media);
-            let sounds: Vec<_> = sounds.map(|p| (p.clip, p.timeline.start)).collect();
+            let clips_of = |uses: &Uses| uses.get(&u.media).cloned().unwrap_or_default();
+            let (shows, sounds) = (clips_of(&shows), clips_of(&sounds));
             let mut problem = |clips: &[(ClipId, Time)], (kind, message): Refused| {
                 for &(id, at) in clips {
-                    self.meet(seq, id);
+                    self.meet(id);
                     self.clip(kind, id, at, message.clone());
                 }
             };
@@ -845,7 +869,7 @@ impl Timeline<'_> {
         }
     }
 
-    /// The clip's original has sound where the clip is heard, slow enough to be heard in a
+    /// The clip's original goes on for as long as the clip is heard, slow enough to be heard in a
     /// film at `rate` samples per second.
     fn sound(&mut self, clip: &Clip, sound: &Sound, part: &AudioPart, rate: u32) {
         let at = part.timeline.start;
@@ -865,10 +889,10 @@ impl Timeline<'_> {
         let from = sound.source.start + part.source.start;
         let to = sound.source.start + part.source.end;
         let message = if from + slack < start {
-            format!("its original has sound only from {}", secs(start))
+            format!("its original starts at {}", secs(start))
         } else if to > end + slack {
             format!(
-                "the clip needs sound up to {}, but its original's sound ends at {}",
+                "the clip needs sound up to {}, but its original ends at {}",
                 secs(to),
                 secs(end)
             )
@@ -985,7 +1009,13 @@ fn read_sound(source: &AudioSource, desc: &SourceDescription) -> Result<Sound, R
     match stream {
         Some(s) if matches!(s.kind, StreamKind::Audio(_)) => Ok(Sound {
             source: source.clone(),
-            span: span(s),
+            span: span(s).map(|sound| {
+                let played = |s: &&StreamDescription| {
+                    matches!(s.kind, StreamKind::Audio(_) | StreamKind::Video(_))
+                };
+                let spans = desc.streams.iter().filter(played).filter_map(span);
+                spans.fold(sound, |(a, b), (c, d)| (a.min(c), b.max(d)))
+            }),
         }),
         _ => Err(no_sound()),
     }

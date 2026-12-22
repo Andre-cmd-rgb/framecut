@@ -360,7 +360,7 @@ fn everything_wrong_with_a_film_is_reported_at_once() {
         (K::Sound, "mute.mov", 110, 1, "no sound"),
         (K::Color, "hdr.mov", 110, 1, "PQ"),
         (K::Generator, "The title", 120, 1, "newer version"),
-        (K::Sound, "short.mov", 120, 1, "sound ends at 1.0"),
+        (K::Sound, "short.mov", 120, 1, "original ends at 1.0"),
         (K::Generator, "The title", 130, 1, "credits_roll"),
         (K::Generator, "The color", 140, 1, "particles"),
         (K::Source, "music.wav", 150, 1, "no pictures"),
@@ -537,6 +537,79 @@ impl FrameRenderer for SpoilsLuts {
     fn describe(&self) -> String {
         "spoiling".into()
     }
+}
+
+#[test]
+fn a_film_with_nothing_wrong_in_what_shows_is_not_refused() {
+    let dir = scratch("fine");
+    // Its sound was recorded for one of its two seconds.
+    let quiet = Source {
+        sound_frames: 24,
+        ..small("quiet.mov", 48)
+    }
+    .write(&dir);
+    let mut e = Edits::new();
+    let (v1, v2) = (e.track(TrackKind::Video), e.track(TrackKind::Video));
+    let a1 = e.track(TrackKind::Audio);
+    let quiet = e.media(&quiet);
+    let offline = e.media(&dir.join("offline.mov"));
+    e.place(&[v1, a1], quiet, 0, 0, 48);
+    // A title nobody typed anything into, and a clip nobody can see.
+    let blank = TitleSpec::new(Template::LowerThird, ["", ""]);
+    let blank = Generator::title(fc_titles::FORMAT_VERSION, blank.to_value());
+    e.generator(v2, blank.clone(), 0, 12);
+    e.place(&[v2], offline, 0, 12, 12);
+    let clip = e.clip(v2, 12);
+    let opacity = Opacity::new(0.0);
+    e.edit(Edit::SetOpacity { clip, opacity });
+    // The blank title over nothing, up to the end of the film.
+    e.generator(v2, blank, 48, 6);
+
+    let (seq, ctx) = e.finish();
+    let out = dir.join("film.mov");
+    let job = job(&seq, &out);
+    let found = preflight(&job, &ctx, &CancelToken::new()).unwrap();
+    assert_eq!(found.problems, []);
+    let ctx = ExportContext {
+        providers: providers(),
+        ..ctx
+    };
+    let mut cpu = CpuFrameRenderer::new(1);
+    let report = fc_export::export(&job, &ctx, &mut cpu, None, &CancelToken::new()).unwrap();
+    assert_eq!(report.frames, 54);
+
+    let luma = |frame: &fc_media::VideoFrame, x: usize, y: usize| {
+        let fc_media::FrameData::Cpu(planes) = &frame.data else {
+            panic!("decoded in software");
+        };
+        let at = y * planes.stride(0) + 2 * x;
+        let code = u16::from_le_bytes([planes.plane(0)[at], planes.plane(0)[at + 1]]);
+        (f64::from(code) - 64.0) / 876.0
+    };
+    let film = pictures(&out);
+    assert_eq!(film.len(), 54);
+    for (n, picture) in film.iter().enumerate() {
+        // Blocks of four pixels: white, black, two bits of file, eight of frame.
+        let block = |b: usize| luma(picture, 4 * b + 2, 3) > 0.5;
+        if n < 48 {
+            assert!(block(0) && !block(1), "picture {n} shows the source");
+            let shown = (4..BLOCKS).fold(0, |v, b| v << 1 | usize::from(block(b)));
+            assert_eq!(shown, n);
+        } else {
+            assert!(
+                (0..16).all(|b| luma(picture, 4 * b, 20) < 0.01),
+                "{n} is black"
+            );
+        }
+    }
+    let heard = sound(&out);
+    let level = |frame: i64| {
+        let from = sample_at(f(frame)) as usize;
+        amplitude(&heard[from..from + 4800], 500.0)
+    };
+    assert!((level(10) - 0.1).abs() < 0.01, "{}", level(10));
+    assert!(level(30) < 0.002, "{}", level(30));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Draws on the CPU, and holds each frame's originals until it is read, as a GPU does.
