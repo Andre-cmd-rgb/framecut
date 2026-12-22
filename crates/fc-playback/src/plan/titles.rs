@@ -1,6 +1,7 @@
 //! Title preparation: rasterized at the target size on a worker, bound by immutable snapshot.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -210,11 +211,14 @@ impl State {
     }
 }
 
+/// Rasterizes a title at a size.
+type Draw = dyn Fn(&TitleSpec, u32, u32) -> Arc<TitleImage> + Send + Sync;
+
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
     ready: Condvar,
-    cache: Arc<TitleCache>,
+    draw: Box<Draw>,
     budget: usize,
     on_ready: Box<dyn Fn() + Send + Sync>,
 }
@@ -259,11 +263,22 @@ impl TitlePrep {
         budget_bytes: usize,
         on_ready: impl Fn() + Send + Sync + 'static,
     ) -> TitlePrep {
+        let draw = move |spec: &TitleSpec, width, height| {
+            cache.get(spec, width, height, PixelFormat::Rgba16)
+        };
+        TitlePrep::drawing_with(Box::new(draw), budget_bytes, on_ready)
+    }
+
+    fn drawing_with(
+        draw: Box<Draw>,
+        budget_bytes: usize,
+        on_ready: impl Fn() + Send + Sync + 'static,
+    ) -> TitlePrep {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             work: Condvar::new(),
             ready: Condvar::new(),
-            cache,
+            draw,
             budget: budget_bytes,
             on_ready: Box::new(on_ready),
         });
@@ -462,12 +477,7 @@ fn work(shared: &Shared) {
             }
         };
         // Layout, shaping and rasterization, outside the lock.
-        let image = shared.cache.get(
-            &job.spec,
-            job.key.width,
-            job.key.height,
-            PixelFormat::Rgba16,
-        );
+        let image = draw_or_nothing(shared, &job);
         {
             let mut st = shared.lock();
             st.queued.remove(&job.key);
@@ -492,6 +502,26 @@ fn work(shared: &Shared) {
     }
 }
 
+/// The job's image. A title that can't be drawn (its text trips the shaper or rasterizer) is
+/// left out: frames that show it would otherwise wait for it forever, and so would every title
+/// after it.
+fn draw_or_nothing(shared: &Shared, job: &Job) -> Arc<TitleImage> {
+    let (width, height) = (job.key.width, job.key.height);
+    let draw = || (shared.draw)(&job.spec, width, height);
+    catch_unwind(AssertUnwindSafe(draw)).unwrap_or_else(|_| {
+        log::error!("a title can't be drawn at {width}x{height}; frames go on without it");
+        Arc::new(TitleImage {
+            frame_width: width,
+            frame_height: height,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            pixels: Pixels::Rgba16(Vec::new()),
+        })
+    })
+}
+
 /// Drops unpinned images, least recently used first, until within `budget`. Bindings that
 /// still hold one keep its pixels alive.
 fn evict(st: &mut State, budget: usize, newest: Option<u64>) {
@@ -508,5 +538,56 @@ fn evict(st: &mut State, budget: usize, newest: Option<u64>) {
         if let Some(r) = st.resident.remove(&key) {
             st.bytes -= r.image.byte_len();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use fc_titles::Template;
+
+    use super::*;
+
+    fn asset(text: &str) -> TitleAsset {
+        let spec = TitleSpec::new(Template::CenteredTitle, [text]);
+        TitleAsset {
+            appearance: spec.appearance_key().into(),
+            spec: Arc::new(spec),
+        }
+    }
+
+    #[test]
+    fn a_title_that_cannot_be_drawn_holds_up_nothing() {
+        let cache = TitleCache::new(1 << 20);
+        let draw = move |spec: &TitleSpec, width, height| {
+            assert_ne!(spec.lines[0].text, "bad", "the shaper's bug");
+            cache.get(spec, width, height, PixelFormat::Rgba16)
+        };
+        let (tx, ready) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let prep = TitlePrep::drawing_with(Box::new(draw), 1 << 20, move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let assets = [asset("bad"), asset("good")];
+        let keys = assets.each_ref().map(|a| TitleKey::new(a, 320, 180, 0));
+        {
+            let mut st = prep.shared.lock();
+            for (asset, key) in assets.iter().zip(&keys) {
+                assert!(matches!(st.ask(key.clone(), asset), Asked::Queued));
+            }
+        }
+        prep.shared.work.notify_one();
+        for _ in 0..2 {
+            let word = ready.recv_timeout(Duration::from_secs(10));
+            word.expect("word that each is done");
+        }
+        prep.wait_idle();
+        let st = prep.shared.lock();
+        assert_eq!(
+            keys.each_ref().map(|k| st.resident[k].image.is_empty()),
+            [true, false]
+        );
     }
 }
