@@ -18,7 +18,7 @@ use gpui::{
     Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
     KeyBinding, KeyBindingContextPredicate, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, Subscription, TextRun,
+    MouseUpEvent, Pixels, Point, Role, ShapedLine, SharedString, Style, Subscription, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
     size,
 };
@@ -26,6 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{Theme, mono_font};
 use crate::ui::TEXT_SMALL;
+use crate::ui::focus::ShowControl;
 use crate::ui::text_geometry::{LineGeometry, line_origin, reads_right_to_left};
 use crate::ui::text_history::{Kind, Selection, Step, TextHistory};
 
@@ -576,6 +577,8 @@ pub struct TextInput {
     focus: FocusHandle,
     pub model: TextModel,
     placeholder: SharedString,
+    /// What the field is for, to screen readers.
+    name: SharedString,
     mono: bool,
     /// Drawn with an error border (the owner's validation said no).
     invalid: bool,
@@ -615,6 +618,7 @@ impl TextInput {
             focus,
             model,
             placeholder: SharedString::default(),
+            name: SharedString::default(),
             mono: false,
             invalid: false,
             layout: Vec::new(),
@@ -634,6 +638,16 @@ impl TextInput {
             self.placeholder = text;
             cx.notify();
         }
+    }
+
+    /// What screen readers call the field.
+    pub fn named(mut self, name: impl Into<SharedString>) -> TextInput {
+        self.name = name.into();
+        self
+    }
+
+    pub fn set_name(&mut self, name: impl Into<SharedString>) {
+        self.name = name.into();
     }
 
     /// Monospace digits, for timecode.
@@ -1013,7 +1027,24 @@ impl Render for TextInput {
             .id("text-input")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .role(if self.model.is_multiline() {
+                Role::MultilineTextInput
+            } else {
+                Role::TextInput
+            })
+            .aria_label(self.name.clone())
+            .aria_value(self.model.text().to_string())
+            .aria_placeholder(self.placeholder.clone())
             .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(|this, show: &ShowControl, window, cx| {
+                // Tab came here: typing replaces the text, as in other apps.
+                this.model.select_all();
+                this.moved(window, cx);
+                if let Some(frame) = this.frame {
+                    show.answer(frame);
+                }
+                cx.propagate();
+            }))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))

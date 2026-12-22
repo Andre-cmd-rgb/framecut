@@ -23,6 +23,7 @@ mod title_tab;
 pub(crate) mod title_tile;
 mod transition_panel;
 pub mod value_field;
+pub mod value_keys;
 pub mod viewer_panel;
 pub(crate) mod wave_tiles;
 
@@ -331,11 +332,15 @@ pub fn checkbox(
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
+        .control(Role::CheckBox, label.clone(), theme.accent_text)
+        .aria_toggled(Toggled::from(on))
         .flex()
         .items_center()
         .gap_2()
+        .rounded(px(3.))
         .text_size(px(TEXT_SMALL))
         .cursor_pointer()
         .child(
@@ -353,7 +358,7 @@ pub fn checkbox(
                         .child(icon(Icon::Check, 11., theme.on_accent))
                 }),
         )
-        .child(label.into())
+        .child(label)
 }
 
 /// Mutually exclusive choices drawn as one control: `[ Source | Timeline ]`.
@@ -577,6 +582,7 @@ impl Workspace {
     }
 
     fn end_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_key_steps(cx);
         if self.divider_drag.take().is_some() {
             self.save_settings();
             cx.notify();
@@ -882,7 +888,6 @@ impl Workspace {
                     .add(self.inspector_tab as u8)
                     .add(self.grade_target())
                     .add(self.grade.bypass)
-                    .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
                     .add(self.tl.edit.revision())

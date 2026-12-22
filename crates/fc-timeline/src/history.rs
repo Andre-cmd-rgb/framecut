@@ -121,6 +121,11 @@ impl Project {
         true
     }
 
+    /// Forgets the undone edits, as applying another one does: nothing is left to redo.
+    pub fn clear_redo(&mut self) {
+        self.history.redo.clear();
+    }
+
     /// Label of the edit [`Project::undo`] would revert.
     pub fn undo_label(&self) -> Option<&'static str> {
         self.history.undo.back().map(|s| s.label)

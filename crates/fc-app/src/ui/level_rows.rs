@@ -12,8 +12,8 @@ use crate::commands::{self, Command, command_for};
 use crate::icons::Icon;
 use crate::levels::{Level, LevelField};
 use crate::theme::Theme;
-use crate::ui::inspector::{LABEL_W, note, section_with, slider_body};
-use crate::ui::value_field::{ValueKey, value_box};
+use crate::ui::inspector::{LABEL_W, SECTION_BUTTON, SLIDER_HIT, note, section_with, slider_body};
+use crate::ui::value_field::{BLOCKED, ValueKey};
 use crate::ui::{TEXT_SMALL, command_tooltip, icon_button, tooltip};
 use crate::workspace::Workspace;
 
@@ -29,7 +29,8 @@ impl Workspace {
         let changed = self.levels_changed(&LevelField::VIDEO);
         let reset = (changed && opacity.blocked.is_none()).then(|| {
             icon_button("composite-reset", Icon::Reset, theme)
-                .size(px(20.))
+                .size(px(SECTION_BUTTON))
+                .aria_label("Reset opacity and fades")
                 .tooltip(tooltip("Reset opacity and fades", None))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.reset_level_fields(&LevelField::VIDEO, cx);
@@ -72,7 +73,8 @@ impl Workspace {
         });
         let reset_fades = (open && self.levels_changed(&FADES)).then(|| {
             icon_button("fades-reset", Icon::Reset, theme)
-                .size(px(20.))
+                .size(px(SECTION_BUTTON))
+                .aria_label("Remove the fades")
                 .tooltip(tooltip("Remove the fades", None))
                 .on_click(cx.listener(|this, _, _, cx| this.reset_level_fields(&FADES, cx)))
                 .into_any_element()
@@ -125,12 +127,13 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         icon_button(id, Icon::Reset, theme)
-            .size(px(20.))
+            .size(px(SECTION_BUTTON))
+            .when_some(command, |d, c| d.aria_label(c.label))
             .tooltip(command_tooltip(command, self.is_mac(cx)))
     }
 
-    /// A label, a slider (opacity and gain) and the value. Shown dimmed, with the reason in a
-    /// tooltip, when it can't be changed.
+    /// A label, a slider (opacity and gain) and the value. Shown dimmed when it can't be
+    /// changed, with the reason in a tooltip and, for the keyboard, in the status bar.
     fn level_row(
         &self,
         field: LevelField,
@@ -163,18 +166,19 @@ impl Workspace {
                 }),
             )
         } else {
-            label
+            label.opacity(BLOCKED)
         };
+        let key = ValueKey::Level(field);
         let value = match &blocked {
-            Some(_) if level.has_value() => {
-                value_box(self.level_text(field, &level), false, false, false, theme)
-                    .w(px(ValueKey::Level(field).width()))
-                    .into_any_element()
+            Some(why) => {
+                let text = if level.has_value() {
+                    self.level_text(field, &level)
+                } else {
+                    "\u{2014}".into()
+                };
+                self.render_blocked_value(key, text, why.clone(), theme, cx)
             }
-            Some(_) => value_box("\u{2014}", false, false, false, theme)
-                .w(px(ValueKey::Level(field).width()))
-                .into_any_element(),
-            None => self.render_value_field(ValueKey::Level(field), window, theme, cx),
+            None => self.render_value_field(key, window, theme, cx),
         };
         let row = div()
             .id(("level-row", field as usize))
@@ -192,11 +196,8 @@ impl Workspace {
                 }
             })
             .child(value);
-        match blocked {
-            Some(why) => row.opacity(0.6).tooltip(tooltip(why, None)),
-            None => row,
-        }
-        .into_any_element()
+        row.when_some(blocked, |d, why| d.tooltip(tooltip(why, None)))
+            .into_any_element()
     }
 
     fn level_slider(
@@ -213,14 +214,17 @@ impl Workspace {
         let track = div()
             .id(("level-slider", field as usize))
             .flex_1()
-            .h(px(18.))
+            .h(px(SLIDER_HIT))
+            .rounded(px(4.))
             .relative();
         let body = slider_body(None, at, neutral, live, theme);
         if !enabled {
-            return track.child(body).into_any_element();
+            // The value next to it is the row's stop for Tab, and says why.
+            return track.opacity(BLOCKED).child(body).into_any_element();
         }
         let cells = Rc::clone(&self.levels.sliders);
-        track
+        let text = self.level_text(field, level);
+        self.keyed_value(track, ValueKey::Level(field), true, text, theme, cx)
             .cursor(CursorStyle::ResizeLeftRight)
             .child(
                 canvas(

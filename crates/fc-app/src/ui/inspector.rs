@@ -9,9 +9,9 @@ use std::rc::Rc;
 use fc_playback::grade::GradeParams;
 use fc_timeline::TrackKind;
 use gpui::{
-    Context, CursorStyle, Div, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, Window, canvas, div, linear_color_stop, linear_gradient,
-    prelude::*, px, rgb,
+    App, Context, CursorStyle, Div, FocusHandle, FontWeight, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Point, Role, ScrollHandle, SharedString, Styled, Window, canvas,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 
 use crate::commands::{self, command_for};
@@ -19,6 +19,9 @@ use crate::grade::{GradeField, LUT_INPUT_DISPLAY, LUT_INPUT_LOG};
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{rate_label, timecode};
+use crate::ui::focus::{
+    self, Control, FirstInRow, LastInRow, NextInRow, PreviousInRow, ROW, Scrolls,
+};
 use crate::ui::value_field::ValueKey;
 use crate::ui::{
     TEXT_SMALL, TEXT_XS, action_tooltip, button, header_note, header_title, icon, icon_button,
@@ -27,6 +30,30 @@ use crate::ui::{
 use crate::workspace::{InspectorTab, Page, Workspace};
 
 pub(super) const LABEL_W: f32 = 82.0;
+/// How high a slider is to the mouse; it is drawn [`SLIDER_H`] high in the middle of that.
+pub(super) const SLIDER_HIT: f32 = 24.0;
+const SLIDER_H: f32 = 18.0;
+/// The buttons in the titles of sections.
+pub(super) const SECTION_BUTTON: f32 = 24.0;
+const COLOR_SPACE: &str =
+    "The clip's input profile, graded in scene-linear light, delivered as Rec.709 SDR";
+
+/// What the inspector keeps between frames.
+#[derive(Debug)]
+pub struct InspectorUi {
+    /// The keyboard's place on the row of tabs, which the shown tab has.
+    tabs: FocusHandle,
+    scroll: ScrollHandle,
+}
+
+impl InspectorUi {
+    pub fn new(cx: &App) -> InspectorUi {
+        InspectorUi {
+            tabs: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
 
 fn row(label: &str, value: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
@@ -79,7 +106,7 @@ pub(super) fn section_with(title: &str, action: Option<gpui::AnyElement>, theme:
         .border_color(theme.border_soft)
         .child(
             div()
-                .h(px(22.))
+                .h(px(SECTION_BUTTON))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -155,8 +182,11 @@ pub(super) fn slider_body(
         ),
     };
     div()
-        .size_full()
-        .relative()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px((SLIDER_HIT - SLIDER_H) / 2.))
+        .h(px(SLIDER_H))
         .children(ring)
         .child(track)
         // Neutral: where a double click returns the slider.
@@ -184,7 +214,22 @@ pub(super) fn slider_body(
         )
 }
 
+/// The tab `steps` from `tab`, round the ends.
+fn tab_beside(tab: InspectorTab, steps: isize) -> InspectorTab {
+    let all = InspectorTab::ALL;
+    let at = all.iter().position(|t| *t == tab).unwrap_or(0) as isize;
+    all[(at + steps).rem_euclid(all.len() as isize) as usize]
+}
+
 impl Workspace {
+    fn show_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if self.inspector_tab != tab {
+            self.inspector_tab = tab;
+            self.inspector_ui.scroll.set_offset(Point::default());
+            cx.notify();
+        }
+    }
+
     pub fn render_inspector(
         &mut self,
         theme: &Theme,
@@ -232,6 +277,21 @@ impl Workspace {
 
         let tabs = (!color_page).then(|| {
             div()
+                .id("inspector-tabs")
+                .role(Role::TabList)
+                .aria_label("Inspector")
+                .on_action(cx.listener(|this, _: &PreviousInRow, _, cx| {
+                    this.show_tab(tab_beside(this.inspector_tab, -1), cx)
+                }))
+                .on_action(cx.listener(|this, _: &NextInRow, _, cx| {
+                    this.show_tab(tab_beside(this.inspector_tab, 1), cx)
+                }))
+                .on_action(cx.listener(|this, _: &FirstInRow, _, cx| {
+                    this.show_tab(InspectorTab::ALL[0], cx)
+                }))
+                .on_action(cx.listener(|this, _: &LastInRow, _, cx| {
+                    this.show_tab(tab_beside(InspectorTab::ALL[0], -1), cx)
+                }))
                 .flex_none()
                 .flex()
                 .gap(px(2.))
@@ -247,8 +307,18 @@ impl Workspace {
                     let (hover, bright) = (theme.hover, theme.text);
                     div()
                         .id(("inspector-tab", i))
+                        .map(|d| {
+                            if active {
+                                d.control(Role::Tab, t.label(), theme.accent_text)
+                                    .key_context(format!("{} {ROW}", focus::CONTEXT).as_str())
+                                    .track_focus(&self.inspector_ui.tabs)
+                            } else {
+                                d.role(Role::Tab).aria_label(t.label())
+                            }
+                        })
+                        .aria_selected(active)
                         .flex_1()
-                        .h(px(22.))
+                        .h(px(24.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -264,10 +334,7 @@ impl Workspace {
                             }
                         })
                         .child(t.label())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.inspector_tab = t;
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_tab(t, cx)))
                 }))
         });
 
@@ -349,9 +416,12 @@ impl Workspace {
             .child(
                 div()
                     .id("inspector-body")
+                    .role(Role::TabPanel)
+                    .aria_label(tab.label())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .scrolls_to_controls(&self.inspector_ui.scroll)
                     .child(content),
             )
     }
@@ -506,8 +576,9 @@ impl Workspace {
 }
 
 impl Workspace {
-    /// A grade slider: drag to change (one undo step per drag), double-click to reset. The
-    /// track shows what the slider changes; the value box turns to the accent once it does.
+    /// A grade slider: drag or use the arrows to change (one undo step per drag), double-click
+    /// to reset. The track shows what the slider changes; the value box turns to the accent
+    /// once it does.
     fn grade_slider(
         &self,
         field: GradeField,
@@ -550,40 +621,46 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
-                    .id(("grade-slider", field as usize))
-                    .flex_1()
-                    .h(px(18.))
-                    .relative()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .child(
-                        canvas(
-                            move |b, _, _| {
-                                cells.borrow_mut().insert(field, b);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
+                self.keyed_value(
+                    div().id(("grade-slider", field as usize)),
+                    ValueKey::Grade(field),
+                    true,
+                    field.display(value),
+                    theme,
+                    cx,
+                )
+                .flex_1()
+                .h(px(SLIDER_HIT))
+                .rounded(px(4.))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            cells.borrow_mut().insert(field, b);
+                        },
+                        |_, _, _, _| {},
                     )
-                    .child(slider_body(
-                        slider_track(Some(field), theme),
-                        at,
-                        neutral,
-                        dragging,
-                        theme,
-                    ))
-                    .tooltip(tooltip(
-                        format!("{}: drag to change, double-click to reset", field.label()),
-                        None,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.begin_grade_drag(field, e.position.x, e.click_count, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .absolute()
+                    .size_full(),
+                )
+                .child(slider_body(
+                    slider_track(Some(field), theme),
+                    at,
+                    neutral,
+                    dragging,
+                    theme,
+                ))
+                .tooltip(tooltip(
+                    format!("{}: drag to change, double-click to reset", field.label()),
+                    None,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.begin_grade_drag(field, e.position.x, e.click_count, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
             )
             .child(self.render_value_field(ValueKey::Grade(field), window, theme, cx))
     }
@@ -605,7 +682,8 @@ impl Workspace {
         let mac = self.is_mac(cx);
         changed.then(|| {
             icon_button(id, Icon::Reset, theme)
-                .size(px(20.))
+                .size(px(SECTION_BUTTON))
+                .when_some(command, |d, c| d.aria_label(c.label))
                 .tooltip(crate::ui::command_tooltip(command, mac))
                 .on_click(cx.listener(move |this, _, _, cx| this.reset_grade_fields(fields, cx)))
                 .into_any_element()
@@ -679,6 +757,15 @@ impl Workspace {
         let pipeline = section("Color space", theme).child(
             div()
                 .id("color-pipeline")
+                .control(
+                    Role::Button,
+                    format!("Color space: {input} to Rec.709 SDR"),
+                    theme.accent_text,
+                )
+                .aria_description(COLOR_SPACE)
+                // The tooltip, for the keyboard.
+                .on_click(cx.listener(|this, _, _, cx| this.show_message(COLOR_SPACE, false, cx)))
+                .rounded(px(4.))
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -690,11 +777,7 @@ impl Workspace {
                         .child("\u{2192}"),
                 )
                 .child(chip("Rec.709 SDR".to_string(), false))
-                .tooltip(tooltip(
-                    "The clip's input profile, graded in scene-linear light, delivered as \
-                     Rec.709 SDR",
-                    None,
-                )),
+                .tooltip(tooltip(COLOR_SPACE, None)),
         );
 
         let balance_reset = self.section_reset(
@@ -739,12 +822,14 @@ impl Workspace {
             )
             .child(
                 button("lut-choose", "Choose\u{2026}", theme)
+                    .aria_label("Choose a LUT")
                     .tooltip(action_tooltip::<commands::ChooseLut>(mac))
                     .on_click(cx.listener(|this, _, w, cx| this.choose_lut(w, cx))),
             )
             .when(lut_name.is_some(), |d| {
                 d.child(
                     icon_button("lut-clear", Icon::Close, theme)
+                        .aria_label("Remove the LUT")
                         .tooltip(tooltip("Remove the LUT", None))
                         .on_click(cx.listener(|this, _, _, cx| this.clear_lut(cx))),
                 )
@@ -776,6 +861,7 @@ impl Workspace {
                         )
                         .child(
                             toggle("lut-log", "Camera log", log_input, theme)
+                                .aria_label("LUT input: camera log")
                                 .tooltip(tooltip(
                                     "The LUT converts the camera's log signal to display \
                                      (a camera LUT)",
@@ -787,6 +873,7 @@ impl Workspace {
                         )
                         .child(
                             toggle("lut-display", "Display", !log_input, theme)
+                                .aria_label("LUT input: display")
                                 .tooltip(tooltip(
                                     "The LUT restyles the neutral display picture (a look LUT)",
                                     None,
@@ -844,4 +931,18 @@ pub(super) fn note(text: &str, theme: &Theme) -> Div {
         .text_size(px(TEXT_SMALL))
         .text_color(theme.text_dim)
         .child(text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrows_go_round_the_tabs() {
+        use InspectorTab::*;
+        assert_eq!(tab_beside(Cut, 1), Color);
+        assert_eq!(tab_beside(Title, 1), Cut);
+        assert_eq!(tab_beside(Cut, -1), Title);
+        assert_eq!(tab_beside(Audio, -1), Color);
+    }
 }

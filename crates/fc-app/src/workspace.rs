@@ -56,6 +56,7 @@ use crate::title_editor::TitleEditor;
 use crate::transport::{
     Program, Slot, Transport, TransportStatus, TransportSubscription, judge, pump_updates, shuttle,
 };
+use crate::ui::inspector::InspectorUi;
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
 use crate::ui::timecode_entry::TimecodeEntry;
@@ -215,6 +216,8 @@ pub struct Workspace {
     pub head_frames: HashMap<HeadKey, Option<Arc<RenderImage>>>,
     /// The Color page's shot strip: its scroll, and the shot it last brought into view.
     pub shots_scroll: ScrollHandle,
+    /// The keyboard's place on the strip, which the current shot has.
+    pub shots_focus: FocusHandle,
     pub shots_shown: Option<ClipId>,
     pub tl: TimelineUi,
     pub layout: Layout,
@@ -252,9 +255,9 @@ pub struct Workspace {
     /// The open right-click menu, which has the keyboard while open.
     pub menu: Option<Menu>,
     pub menu_focus: FocusHandle,
-    /// The value field that is scrubbed, typed into or has focus.
+    /// The value field that is scrubbed or typed into, and what keys change.
     pub values: ValueEdit,
-    pub value_focus: FocusHandle,
+    pub inspector_ui: InspectorUi,
     /// The cached panels: lanes, media browser, inspector, shot strip.
     pub panels: Panels,
     /// Bumped when the catalog reports anything the panels show (names, thumbnails, proxy
@@ -321,7 +324,6 @@ pub struct Workspace {
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
     _visibility: Subscription,
-    _value_blur: Subscription,
     _focus_lost: Subscription,
     _keys: [Subscription; 2],
     _quit: Subscription,
@@ -343,7 +345,6 @@ impl Workspace {
         let editor_focus = cx.focus_handle();
         let palette_focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
-        let value_focus = cx.focus_handle();
         let report_focus = cx.focus_handle();
         window.focus(&editor_focus, cx);
 
@@ -476,18 +477,11 @@ impl Workspace {
         });
 
         let keys = cx.observe_keystrokes(Self::key_pressed);
-        let activation = cx.observe_window_activation(window, |this, _, _| this.forget_held_keys());
-
-        // A value field that loses the keyboard stops drawing as focused. When it is gone with
-        // what it edited, nothing took the keyboard: it goes back to the editor.
-        let value_blur = cx.on_blur(&value_focus, window, |this, window, cx| {
-            if this.value_focus.is_focused(window) {
-                window.focus(&this.editor_focus, cx);
-            }
-            if this.values.focused.take().is_some() {
-                cx.notify();
-            }
+        let activation = cx.observe_window_activation(window, |this, _, cx| {
+            this.forget_held_keys();
+            this.end_key_steps(cx);
         });
+
         let focus_lost = cx.on_focus_lost(window, Self::focus_lost);
         let panels = Panels::new(cx);
 
@@ -530,6 +524,7 @@ impl Workspace {
             thumbnails: HashMap::new(),
             head_frames: HashMap::new(),
             shots_scroll: ScrollHandle::new(),
+            shots_focus: cx.focus_handle().tab_stop(true),
             shots_shown: None,
             tl: TimelineUi {
                 scale: TimeScale::new(rate),
@@ -573,7 +568,7 @@ impl Workspace {
             menu: None,
             menu_focus,
             values: ValueEdit::default(),
-            value_focus,
+            inspector_ui: InspectorUi::new(cx),
             panels,
             library_rev: 0,
             marks_rev: 0,
@@ -620,7 +615,6 @@ impl Workspace {
             ],
             _appearance: appearance,
             _visibility: visibility,
-            _value_blur: value_blur,
             _focus_lost: focus_lost,
             _keys: [keys, activation],
             _quit: quit,
@@ -1040,7 +1034,7 @@ impl Workspace {
         })
     }
 
-    fn after_project_change(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn after_project_change(&mut self, cx: &mut Context<Self>) {
         let seq = self
             .project
             .sequence(self.seq)

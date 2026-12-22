@@ -16,6 +16,7 @@ use fc_titles::{
 use gpui::{Context, Entity, Focusable, Pixels, Point, Subscription, Window, prelude::*};
 
 use crate::titles::{self, Title};
+use crate::ui::focus::show_focused;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::ui::title_tile::TitleTile;
 use crate::ui::value_field::ValueSpec;
@@ -369,6 +370,7 @@ impl Workspace {
         {
             window.defer(cx, move |window, cx| {
                 input.update(cx, |i, cx| i.focus_all(window, cx));
+                show_focused(window, cx);
             });
         }
     }
@@ -417,7 +419,9 @@ impl Workspace {
                 Template::PlaceAndDate => row_label(&spec.template, row),
                 _ => String::new(),
             };
+            let name = row_label(&spec.template, row);
             input.view.update(cx, |i, cx| {
+                i.set_name(name);
                 i.model.set_max_chars(room);
                 i.set_placeholder(placeholder, cx);
                 if i.text() != text {
@@ -477,7 +481,7 @@ impl Workspace {
             let input = TextInput::new(model, window, cx);
             match field {
                 Field::Row(_) => input,
-                Field::Color => input.with_mono(),
+                Field::Color => input.with_mono().named("Color, as a hex code"),
             }
         });
         let events = cx.subscribe_in(&view, window, move |this, input, event, window, cx| {
@@ -580,9 +584,10 @@ impl Workspace {
         }
     }
 
-    /// Makes what is typed so far one undo step. Saving, undoing and every other change to
-    /// the project do this first, so nothing typed is left out or lost.
+    /// Makes what is typed so far one undo step, and what a held key changes. Saving, undoing
+    /// and every other change to the project do this first, so nothing is left out or lost.
     pub(crate) fn commit_title_draft(&mut self, cx: &mut Context<Self>) {
+        self.end_key_steps(cx);
         let Some(generator) = self.title.draft.take() else {
             return;
         };
@@ -631,6 +636,10 @@ impl Workspace {
             Some(_) => self.set_generator(clip, titles::solid_generator(color), cx),
             None => self.choose_for_title(&Choice::Color(color), cx),
         }
+    }
+
+    pub(crate) fn title_row_label(&self, row: usize) -> Option<String> {
+        Some(row_label(&self.shown_title()?.1.template, row))
     }
 
     /// The text size of `row`, in percent of the frame height.

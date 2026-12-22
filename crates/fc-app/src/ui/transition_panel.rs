@@ -3,13 +3,15 @@
 
 use fc_timeline::{Alignment, Edge, TransitionKind};
 use gpui::{
-    AnyElement, Context, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    AnyElement, Context, ParentElement, Role, SharedString, Stateful, Styled, Toggled, Window, div,
+    prelude::*, px,
 };
 
 use crate::commands;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::copy_time;
 use crate::transitions::{kind_name, parts, side_of, spare_frames};
+use crate::ui::focus::Control;
 use crate::ui::inspector::section;
 use crate::ui::value_field::ValueKey;
 use crate::ui::{TEXT_SMALL, action_tooltip, button};
@@ -28,16 +30,20 @@ const PLACES: [(Alignment, &str); 3] = [
     (Alignment::StartAtCut, "Starts at cut"),
 ];
 
-/// One choice of several, 24 px tall: a ring with a dot on the current one.
+/// One choice of several, 24 px tall: a ring with a dot on the current one. Not yet a stop for
+/// Tab: one of the kinds can't be chosen.
 fn radio(
     id: (&'static str, usize),
     label: impl Into<SharedString>,
     on: bool,
     theme: &Theme,
 ) -> Stateful<gpui::Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+    let (label, hover, bright) = (label.into(), theme.hover, theme.text);
     div()
         .id(id)
+        .role(Role::RadioButton)
+        .aria_label(label.clone())
+        .aria_toggled(Toggled::from(on))
         .h(px(24.))
         .mx(px(-6.))
         .px(px(6.))
@@ -63,7 +69,7 @@ fn radio(
                     d.child(div().size(px(6.)).rounded_full().bg(theme.accent))
                 }),
         )
-        .child(label.into())
+        .child(label)
 }
 
 impl Workspace {
@@ -91,6 +97,7 @@ impl Workspace {
                 spec.kind == *kind,
                 theme,
             )
+            .control(Role::RadioButton, kind_name(kind), theme.accent_text)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some((id, now)) = this.selected_transition()
                     && now.kind != KINDS[i]
@@ -116,6 +123,7 @@ impl Workspace {
                 spec.alignment == alignment,
                 theme,
             )
+            .control(Role::RadioButton, label, theme.accent_text)
             .on_click(cx.listener(move |this, _, _, cx| this.align_transition(alignment, cx)))
         });
 
