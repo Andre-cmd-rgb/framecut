@@ -1,13 +1,12 @@
 //! What a run showed, checked against the timeline.
 //!
 //! [`coverage`] counts the frames that need compositing (transitions, titles, translucent or
-//! stacked layers). Until compositing lands, the engine shows only the top file layer there;
-//! the counts say how much of a run each wave changes.
+//! stacked layers).
 //!
-//! [`check_frames`] pairs each traced present with the source timestamp the sink received for
-//! that timeline frame (the engine reports each present's frame right after the sink call, so
-//! pairing is exact, never a best fit that could absorb a lag) and compares it with what the
-//! timeline asks for at that frame: the right file, and the last
+//! [`check_frames`] pairs each traced present with the source timestamp of the topmost file on
+//! screen for that timeline frame (the engine reports each present's frame right after the
+//! sink call, so pairing is exact, never a best fit that could absorb a lag) and compares it
+//! with what the timeline asks for at that frame ([`top_file`]): the right file, and the last
 //! source frame at or before the wanted time. Where the next source frame starts comes from
 //! the run itself (the same file's frames it showed) or, when the run never showed it, from
 //! the frame's duration. A present is stale when that next frame was already due, frozen
@@ -26,8 +25,7 @@ use serde::{Deserialize, Serialize};
 pub struct Coverage {
     /// Presented frames counted.
     pub frames: u32,
-    /// Frames that are more than one full-opacity file (or a gap): the current engine shows
-    /// only the top file there.
+    /// Frames that are more than one full-opacity file (or a gap).
     pub needs_compositing: u32,
     /// Frames with more than one layer (titles or files over files).
     pub layered: u32,
@@ -108,7 +106,7 @@ pub struct FrameChecks {
     /// not resolve. At most [`MAX_UNCHECKED`] is expected: a present at either end of the
     /// measured stretch that only one side saw.
     pub unchecked: u32,
-    /// Showed another file than the timeline's top file layer, or a picture in a gap, or a
+    /// Showed another file than the timeline's topmost one, or a picture in a gap, or a
     /// gap over a clip.
     pub wrong_source: u32,
     /// Showed a source frame when the next one (shown elsewhere in the run) was already due.
@@ -118,8 +116,8 @@ pub struct FrameChecks {
     /// Showed a source frame later than the wanted time while an earlier one existed.
     pub ahead: u32,
     /// Presents repeating the picture before them (a 24 fps source on a 60 fps timeline
-    /// repeats every source frame two or three times). Not a failure: what compositing can
-    /// skip redrawing.
+    /// repeats every source frame two or three times). Not a failure: nothing needs drawing
+    /// for them.
     pub repeated: u32,
     /// The largest |video - audio clock| offset at hand-off, when the audio device timed the
     /// run. `None` when headless or silent: no audio clock to compare with.
@@ -276,6 +274,35 @@ fn pair(events: &[TraceEvent], shown: &[Shown]) -> Vec<Option<Option<Picture>>> 
         .collect()
 }
 
+/// The media and source time of the topmost file seen at timeline frame `index`: what traces
+/// name and [`Picture`]s come from. In a transition the outgoing clip comes first, for as long
+/// as it has any weight.
+pub fn top_file(seq: &Sequence, index: i64) -> Option<(MediaId, Time)> {
+    for layer in &seq.composite_at_frame(index).layers {
+        let sides = match &layer.content {
+            LayerContent::Clip(c) => [Some((c, 1.0)), None],
+            LayerContent::Transition(t) => {
+                let (a, b) = t.weights();
+                [Some((&t.outgoing, a)), Some((&t.incoming, b))]
+            }
+        };
+        let seen = || sides.iter().flatten().filter(|(_, weight)| *weight > 0.0);
+        for (c, _) in seen().filter(|(c, _)| c.opacity > 0.0) {
+            if let ClipSource::Media(media) = c.source {
+                return Some((media, c.source_time));
+            }
+        }
+        // Colors that hide what is below, a dip's too.
+        if seen().all(|(c, _)| {
+            c.opacity >= 1.0
+                && matches!(c.source, ClipSource::Generator(g) if g.solid_rgb().is_some())
+        }) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Checks `events` (one per present, from the trace) against `seq`. `shown` holds, per sink
 /// call while the run was measured, the present's timeline index and the timestamp of the
 /// frame it got (`None` for a gap); each event pairs with the entry for its own index, never
@@ -294,14 +321,14 @@ pub fn check_frames(
     let expected: Vec<Wanted> = events
         .iter()
         .map(|e| {
-            let Some(layer) = seq.at_frame(e.index).video.first().copied() else {
+            let Some((media, source_time)) = top_file(seq, e.index) else {
                 return Some(None);
             };
             let r = resolved
-                .entry(layer.media)
-                .or_insert_with(|| resolve(layer.media))
+                .entry(media)
+                .or_insert_with(|| resolve(media))
                 .clone()?;
-            Some(Some((Arc::from(r.name), r.start + layer.source_time)))
+            Some(Some((Arc::from(r.name), r.start + source_time)))
         })
         .collect();
 
@@ -478,14 +505,14 @@ mod tests {
         let mut events = Vec::new();
         let mut shown = Vec::new();
         for i in 0..n {
-            let Some(l) = seq.at_frame(i).video.first().copied() else {
+            let Some((media, source_time)) = top_file(&seq, i) else {
                 events.push(event(i, ""));
                 shown.push((i, None));
                 continue;
             };
-            let (name, src_rate) = source(&s, l.media);
+            let (name, src_rate) = source(&s, media);
             // Last source frame at or before the wanted time, on the source's own grid.
-            let k = src_rate.frame_at(l.source_time, fc_core::Rounding::Down);
+            let k = src_rate.frame_at(source_time, fc_core::Rounding::Down);
             events.push(event(i, &name));
             shown.push((
                 i,
@@ -524,6 +551,7 @@ mod tests {
         for (name, rate) in [
             ("cuts", FrameRate::FPS_24),
             ("mixed-rate", FrameRate::FPS_60),
+            ("dissolves", FrameRate::FPS_24),
         ] {
             let (seq, events, shown) = perfect(name, rate, 30.0);
             let c = check_frames(&seq, &events, &shown, &resolver(name, rate), false);
@@ -536,6 +564,28 @@ mod tests {
                 assert!(c.repeated as usize > events.len() / 2, "{}", c.repeated);
             }
         }
+    }
+
+    #[test]
+    fn the_file_expected_in_a_transition_is_the_outgoing_one_while_it_shows() {
+        let rate = FrameRate::FPS_24;
+        let s = script::build_unchecked("dissolves", rate, 24.0, Path::new("m"), false).unwrap();
+        let seq = s.project.sequence(s.sequence).unwrap();
+        let at = |index: i64| {
+            let (media, time) = top_file(seq, index)?;
+            Some((
+                source(&s, media).0,
+                rate.frame_at(time, fc_core::Rounding::Down),
+            ))
+        };
+        let c076 = "A001_06150834_C076.mov".to_string();
+        // Three-second shots of C076 from 1 s and from 13 s, dissolving over frames 66..78.
+        assert_eq!(at(0), Some((c076.clone(), 24)));
+        assert_eq!(at(77), Some((c076.clone(), 24 + 77)));
+        assert_eq!(at(78), Some((c076, 13 * 24 + 6)));
+        // The dip to black between the third shot and the fourth, all black at its cut.
+        assert!(at(215).is_some() && at(217).is_some());
+        assert_eq!(at(216), None);
     }
 
     #[test]
