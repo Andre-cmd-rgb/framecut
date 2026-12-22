@@ -71,6 +71,19 @@ impl Sources {
         self.media.clear();
     }
 
+    /// The media resolved to `source` so far: more than one when they share a file.
+    pub(crate) fn media_of(&self, source: SourceId) -> impl Iterator<Item = MediaId> + '_ {
+        self.media
+            .iter()
+            .filter(move |(_, ix)| ix.is_some_and(|i| self.entries[i].id == source))
+            .map(|(media, _)| *media)
+    }
+
+    /// Records that `media` is offline, found out elsewhere (by the opener thread).
+    pub(crate) fn insert_offline(&mut self, media: MediaId) {
+        self.media.insert(media, None);
+    }
+
     /// The source `media` plays from, resolving it the first time it is asked for (which may
     /// probe files). `None` when it is offline.
     pub fn resolve(

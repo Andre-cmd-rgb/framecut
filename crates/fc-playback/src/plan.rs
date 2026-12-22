@@ -50,6 +50,7 @@ pub use cursors::{
     Accepted, CursorPool, FrameLease, FramePool, OpenJob, OpenReply, OpenTicket, PoolStats,
     RunCursor, RunError, RunKey, decode_slot, open_run, wanted_frames,
 };
+pub(crate) use cursors::{SlotReport, decode_slot_with};
 pub use evaluator::Evaluator;
 pub use horizon::{Horizon, Prewarm, TitleNeed};
 pub use looks::{Appearance, LookTable, LutId};
@@ -211,12 +212,39 @@ impl Slot {
         self.is_sealed()
     }
 
+    /// Lets go of its pictures, so their decoder surfaces can be reused.
+    pub(crate) fn release(&mut self) {
+        self.pictures.clear();
+        self.requests.clear();
+        self.layers.clear();
+        self.error = None;
+    }
+
     /// The decoded picture for `ix`, if it has one.
     pub fn picture(&self, ix: PicIx) -> Option<&Picture> {
         match self.pictures.get(usize::from(ix.0)) {
             Some(PictureState::Ready(p)) => Some(p),
             _ => None,
         }
+    }
+
+    /// Whether there is anything to draw, taking titles as rasterized: false for a gap and
+    /// for files that are all offline or failed.
+    pub(crate) fn has_picture(&self) -> bool {
+        self.shows(|_| true)
+    }
+
+    /// Whether anything is drawn, given which titles have an image.
+    fn shows(&self, title: impl Fn(TitleId) -> bool) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.mix.dip_weight() > 0.0
+                || layer.sides().any(|side| match side.input {
+                    Input::File { picture, .. } => self.picture(picture).is_some(),
+                    Input::Title(id) => title(id),
+                    Input::Solid(_) => true,
+                    Input::Inactive => false,
+                })
+        })
     }
 
     /// Records the first problem only.
@@ -449,6 +477,18 @@ impl FramePlan<'_> {
             Input::File { picture, .. } => self.slot.picture(picture),
             _ => None,
         }
+    }
+
+    /// Whether nothing is drawn: a gap, or only files without a picture (offline, failed) and
+    /// titles without an image. The preview shows its background.
+    pub fn is_gap(&self) -> bool {
+        !self.slot.shows(|id| self.title(id).is_some())
+    }
+
+    /// The topmost picture of a file drawn, for the status line.
+    pub fn top_picture(&self) -> Option<&Picture> {
+        let sides = self.slot.layers.iter().flat_map(Layer::sides);
+        sides.filter_map(|side| self.picture(side)).next()
     }
 
     /// `fc_render`'s groups for this frame, bottom first: files fitted into the target with

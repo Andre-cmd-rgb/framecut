@@ -1269,6 +1269,7 @@ dependencies = [
  "fc-platform",
  "fc-playback",
  "fc-power",
+ "fc-render",
  "fc-timeline",
  "serde",
  "serde_json",

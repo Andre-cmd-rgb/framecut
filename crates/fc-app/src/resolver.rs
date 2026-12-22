@@ -1,7 +1,8 @@
 //! The playback engine's [`SourceResolver`] over the media catalog.
 //!
-//! The engine asks for a source on every decoded frame, so the resolver is an immutable
-//! snapshot built when the catalog changes: lookups take no lock and do no probing. Preview
+//! The engine asks from its own threads, once per clip and again after an edit, so the resolver
+//! is an immutable snapshot built when the catalog changes: lookups take no lock and do no
+//! probing. Preview
 //! uses the camera proxy once the catalog has verified it, with the catalog's time mapping;
 //! originals are used for export, when there is no usable proxy, or when the user asked for
 //! full quality and the power profile allows it. Colors come from the catalog's selected input

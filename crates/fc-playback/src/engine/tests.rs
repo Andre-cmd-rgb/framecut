@@ -1,19 +1,29 @@
 //! Tests of the engine with fake files and a fake screen.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use fc_core::{FrameRate, MediaId, Rational};
 use fc_media::{
-    AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath, FrameData,
-    MediaError, MediaProvider, PixelLayout, Rect, SourceDescription, VideoSession,
-    VideoSessionInfo,
+    AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
+    DecodePreferences, FrameData, MediaError, MediaProvider, PixelLayout, Rect, SourceDescription,
+    VideoFrame, VideoSession, VideoSessionInfo,
 };
 use fc_power::{MachineInfo, PowerObservation, PreviewCeiling, UserOverride};
+use fc_render::Finish;
 use fc_timeline::{Edit, NewClip, Project, TrackKind};
 
+use super::present::MAX_LEAD;
 use super::*;
+use crate::plan::{FramePlan, Input, Side, Target};
+use crate::resolve::ResolvedSource;
+use crate::sink::{SinkError, SinkPresent};
 use crate::test_support::source;
+use crate::trace::DecoderUse;
+
+mod plans;
 
 const RATE: FrameRate = FrameRate::FPS_60;
 
@@ -88,7 +98,8 @@ impl Counts {
 
 /// Fake 60 fps files: `a.mov` is source 1, `b.mov` source 2 and so on. A frame's width is
 /// its source and `visible.x` its frame number. `*.alt` files have another format, so a
-/// decoder can't switch to them. Frame `fail_at` of `bad.mov` fails to decode.
+/// decoder can't switch to them, and `*.film` files 24 fps. Frame `fail_at` of `bad.mov` fails
+/// to decode.
 #[derive(Debug)]
 struct Files {
     counts: Arc<Counts>,
@@ -106,11 +117,20 @@ fn source_id(path: &Path) -> u32 {
     }
 }
 
+fn file_rate(path: &Path) -> FrameRate {
+    if path.extension().is_some_and(|e| e == "film") {
+        FrameRate::FPS_24
+    } else {
+        RATE
+    }
+}
+
 #[derive(Debug)]
 struct Session {
     info: VideoSessionInfo,
     id: u32,
     alt: bool,
+    rate: FrameRate,
     next: i64,
     frames: i64,
     counts: Arc<Counts>,
@@ -146,7 +166,8 @@ impl VideoSession for Session {
     /// target still being reached goes on with its preroll, like FFmpeg's.
     fn seek_with(&mut self, time: Time, control: &DecodeControl) -> Result<(), MediaError> {
         control.check()?;
-        let target = RATE
+        let target = self
+            .rate
             .frame_at(time, Rounding::Down)
             .clamp(0, self.frames - 1);
         if self.target == Some(target) {
@@ -183,6 +204,7 @@ impl VideoSession for Session {
         }
         self.counts.switches.fetch_add(1, Ordering::SeqCst);
         self.id = source_id(path);
+        self.rate = file_rate(path);
         self.target = None;
         Ok(true)
     }
@@ -214,8 +236,8 @@ impl Session {
         c.live.fetch_add(1, Ordering::SeqCst);
         Ok(Some(VideoFrame {
             stream: 0,
-            pts: RATE.time_of_frame(n),
-            duration: Some(RATE.frame_duration()),
+            pts: self.rate.time_of_frame(n),
+            duration: Some(self.rate.frame_duration()),
             width: self.id,
             height: 1,
             visible: Rect {
@@ -268,6 +290,7 @@ impl MediaProvider for Files {
             },
             id: source_id(path),
             alt: path.extension().is_some_and(|e| e == "alt"),
+            rate: file_rate(path),
             next: 0,
             frames: self.frames,
             counts: self.counts.clone(),
@@ -285,47 +308,186 @@ impl MediaProvider for Files {
     }
 }
 
-/// What the viewer showed: (source, source frame), or `None` for a gap.
-#[derive(Default)]
+/// What a side of a drawn layer was filled with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fill {
+    /// A source's frame, with the exposure it was graded with and whether through a LUT.
+    File(u32, i64, f64, bool),
+    /// A title, by the size of its image.
+    Title(u32, u32),
+    Solid([f32; 3]),
+    Nothing,
+}
+
+/// A drawn layer: what fills it with which share (opacity times weight), and a dip's color
+/// with its share.
+#[derive(Debug, Clone, PartialEq)]
+struct Drawn {
+    sides: Vec<(Fill, f32)>,
+    dip: f32,
+}
+
+/// The target's size and the layers drawn, top first.
+type DrawnFrame = ((u32, u32), Vec<Drawn>);
+
+/// A viewer that records what it is told to draw.
 struct Screen {
+    /// The topmost file's (source, source frame) of each picture, or `None` for a gap.
     shown: Mutex<Vec<Option<(u32, i64)>>>,
+    /// What each picture was drawn with.
+    drawn: Mutex<Vec<DrawnFrame>>,
+    /// Times the engine asked it to let go of everything.
+    cleared: AtomicUsize,
     changed: Condvar,
+    size: Mutex<(u32, u32)>,
+    surface: AtomicU64,
+    device: AtomicU64,
+    /// The device stopped working: every draw fails until [`Screen::replace_device`].
+    broken: std::sync::atomic::AtomicBool,
+    listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The output encoding of the last frame.
     output: Mutex<Option<OutputEncoding>>,
     /// Quality requests: (quality, redraw).
     quality: Mutex<Vec<(PreviewQuality, bool)>>,
-    /// The sink renders at reduced quality.
+    /// The sink can render at reduced quality, and does now.
     scales: bool,
+    reduced: std::sync::atomic::AtomicBool,
     /// How long each draw takes, like a stalled GPU.
     draw_time: Mutex<Duration>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Screen {
+            shown: Mutex::default(),
+            drawn: Mutex::default(),
+            cleared: AtomicUsize::new(0),
+            changed: Condvar::new(),
+            size: Mutex::new((640, 360)),
+            surface: AtomicU64::new(1),
+            device: AtomicU64::new(1),
+            broken: false.into(),
+            listener: Mutex::default(),
+            output: Mutex::default(),
+            quality: Mutex::default(),
+            scales: false,
+            reduced: false.into(),
+            draw_time: Mutex::default(),
+        }
+    }
 }
 
 struct Sink(Arc<Screen>);
 
 impl VideoSink for Sink {
-    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+    fn target(&self, output: OutputEncoding) -> Target {
+        let quality = if self.0.reduced.load(Ordering::SeqCst) {
+            PreviewQuality::Reduced
+        } else {
+            PreviewQuality::Full
+        };
+        let (width, height) = quality.render_size(*self.0.size.lock().unwrap());
+        Target {
+            width,
+            height,
+            finish: Finish {
+                output,
+                dither_bits: Some(8),
+            },
+            matte: [0.0; 3],
+            device: self.0.device.load(Ordering::SeqCst),
+            surface: self.0.surface.load(Ordering::SeqCst),
+        }
+    }
+    fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
         std::thread::sleep(*self.0.draw_time.lock().unwrap());
-        *self.0.output.lock().unwrap() = Some(look.output);
-        self.0
-            .shown
-            .lock()
-            .unwrap()
-            .push(Some((frame.width, i64::from(frame.visible.x))));
+        if self.0.broken.load(Ordering::SeqCst) {
+            return Err(SinkError::DeviceLost("the driver stopped".into()));
+        }
+        if plan.target != self.target(plan.target.finish.output) {
+            return Err(SinkError::TargetChanged);
+        }
+        let side = |s: &Side, weight: f32| {
+            let fill = match s.input {
+                Input::File { look, .. } => plan.picture(s).map_or(Fill::Nothing, |p| {
+                    let f = p.frame.frame();
+                    let look = plan.appearance(look).expect("a look for every file");
+                    let grade = &look.grade;
+                    let lut = grade.lut.is_some();
+                    Fill::File(f.width, i64::from(f.visible.x), grade.exposure_stops, lut)
+                }),
+                Input::Title(id) => {
+                    let title = plan.titles.get(id).expect("every title is there");
+                    Fill::Title(title.crop.width, title.crop.height)
+                }
+                Input::Solid(rgb) => Fill::Solid(rgb),
+                Input::Inactive => Fill::Nothing,
+            };
+            let share = if fill == Fill::Nothing {
+                0.0
+            } else {
+                s.opacity * weight
+            };
+            (fill, share)
+        };
+        let layers = plan.slot.layers.iter().map(|l| {
+            let [a, b] = l.mix.weights();
+            let sides = std::iter::once(side(&l.a, a)).chain(l.b.iter().map(|s| side(s, b)));
+            Drawn {
+                sides: sides.collect(),
+                dip: l.mix.dip_weight(),
+            }
+        });
+        let size = (plan.target.width, plan.target.height);
+        self.0.drawn.lock().unwrap().push((size, layers.collect()));
+        *self.0.output.lock().unwrap() = Some(plan.target.finish.output);
+        let top = plan.top_picture().map(|p| {
+            let f = p.frame.frame();
+            (f.width, i64::from(f.visible.x))
+        });
+        self.0.shown.lock().unwrap().push(top);
         self.0.changed.notify_all();
         Ok(SinkPresent::default())
     }
-    fn show_gap(&self) -> Result<SinkPresent, String> {
+    fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+        self.0.cleared.fetch_add(1, Ordering::SeqCst);
         self.0.shown.lock().unwrap().push(None);
         self.0.changed.notify_all();
         Ok(SinkPresent::default())
     }
     fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
         self.0.quality.lock().unwrap().push((quality, redraw));
+        let reduced = self.0.scales && quality == PreviewQuality::Reduced;
+        if self.0.reduced.swap(reduced, Ordering::SeqCst) != reduced {
+            self.0.surface.fetch_add(1, Ordering::SeqCst);
+            self.0.notify();
+        }
         self.0.scales
+    }
+    fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        *self.0.listener.lock().unwrap() = Some(listener);
     }
 }
 
 impl Screen {
+    /// Tells the engine that the picture must be drawn again.
+    fn notify(&self) {
+        let listener = self.listener.lock().unwrap().clone();
+        listener.expect("the engine listens")();
+    }
+
+    fn resize(&self, width: u32, height: u32) {
+        *self.size.lock().unwrap() = (width, height);
+        self.surface.fetch_add(1, Ordering::SeqCst);
+        self.notify();
+    }
+
+    fn replace_device(&self) {
+        self.device.fetch_add(1, Ordering::SeqCst);
+        self.broken.store(false, Ordering::SeqCst);
+        self.notify();
+    }
+
     fn shown(&self) -> Vec<Option<(u32, i64)>> {
         self.shown.lock().unwrap().clone()
     }
@@ -771,11 +933,14 @@ fn a_settle_during_the_draw_completes_with_it() {
     /// Draws take 150 ms, like a stalled GPU.
     struct Slow(Sink);
     impl VideoSink for Slow {
-        fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
-            std::thread::sleep(Duration::from_millis(150));
-            self.0.show(frame, look)
+        fn target(&self, output: OutputEncoding) -> Target {
+            self.0.target(output)
         }
-        fn show_gap(&self) -> Result<SinkPresent, String> {
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            std::thread::sleep(Duration::from_millis(150));
+            self.0.show_plan(plan)
+        }
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
             self.0.show_gap()
         }
     }
@@ -1143,9 +1308,9 @@ fn pausing_releases_decoded_frames() {
     );
     r.engine.pause();
     std::thread::sleep(Duration::from_millis(50));
-    // Only the decoder's current and next frames stay.
+    // Only the frame on screen stays, and the decoder's current and next ones.
     assert!(
-        r.counts.live.load(Ordering::SeqCst) <= 2,
+        r.counts.live.load(Ordering::SeqCst) <= 3,
         "{} frames alive",
         r.counts.live.load(Ordering::SeqCst)
     );
@@ -1171,7 +1336,16 @@ fn seeking_while_playing_continues_from_the_target() {
     let last: Vec<i64> = shown[before + 1..].iter().map(|s| s.unwrap().1).collect();
     assert!(last.iter().all(|&f| (3000..3100).contains(&f)), "{last:?}");
     assert!(last.windows(2).all(|w| w[1] > w[0]));
-    assert_eq!(r.engine.trace_summary().hitches, 0, "a seek is not a hitch");
+    // A seek is not a hitch: its frame starts a run of its own, the only one besides the
+    // first. (The summary's count would include real hitches of a busy machine.)
+    let events = r.engine.trace_events();
+    let runs: Vec<i64> = events
+        .iter()
+        .filter(|e| e.starts_run)
+        .map(|e| e.index)
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs[0] < 100 && runs[1] >= 3000, "{runs:?}");
 }
 
 #[test]
@@ -1311,25 +1485,6 @@ fn grade(exposure: f64) -> fc_timeline::Operation {
         ..GradeParams::default()
     }
     .to_operation(1)
-}
-
-#[test]
-fn same_picture_ignores_clip_identity_but_not_content() {
-    let clips = [("a.mov", 60), ("b.mov", 60)];
-    let (seq, _) = timeline_in(&clips, &[]);
-    // Rebuilt from scratch: new clip ids, same pictures.
-    let (again, _) = timeline_in(&clips, &[]);
-    assert!((0..120).all(|i| same_picture(&seq, &again, i)));
-    // A grade on the second clip changes only its frames.
-    let (graded, _) = timeline_in(&clips, &[(1, grade(1.0))]);
-    assert!((0..60).all(|i| same_picture(&seq, &graded, i)));
-    assert!((60..120).all(|i| !same_picture(&seq, &graded, i)));
-    // A shorter first clip moves the second one earlier: frames from the cut on differ,
-    // and past the new end there is nothing.
-    let (trimmed, _) = timeline_in(&[("a.mov", 50), ("b.mov", 60)], &[]);
-    assert!((0..50).all(|i| same_picture(&seq, &trimmed, i)));
-    assert!((50..120).all(|i| !same_picture(&seq, &trimmed, i)));
-    assert!(same_picture(&seq, &trimmed, 130), "a gap in both");
 }
 
 #[test]
@@ -1535,36 +1690,6 @@ fn edits_away_from_the_playhead_keep_playing_without_a_restart() {
             .windows(2)
             .all(|w| w[1].index == w[0].index + 1 + i64::from(w[1].dropped_before)),
         "no frame missing or repeated"
-    );
-}
-
-#[test]
-fn an_edit_under_the_playhead_restarts_at_the_clock() {
-    let r = rig();
-    let clips = [("a.mov", 6000)];
-    let (seq, names) = timeline_in(&clips, &[]);
-    let resolver: Arc<dyn SourceResolver> = Arc::new(names);
-    r.engine.set_timeline(seq, resolver.clone());
-    r.engine.play();
-    r.screen.wait(|s| s.len() >= 30);
-    let at = RATE.frame_at(r.engine.position(), Rounding::Down);
-    let (graded, _) = timeline_in(&clips, &[(0, grade(1.0))]);
-    r.engine.set_timeline(graded, resolver);
-    let n = r.screen.shown().len();
-    let after = r.screen.wait(|s| s.len() >= n + 10);
-    r.engine.pause();
-    let events = r.engine.trace_events();
-    assert_eq!(events.iter().filter(|e| e.starts_run).count(), 2);
-    let restart = events.iter().rfind(|e| e.starts_run).unwrap();
-    assert!(
-        (at..at + 6).contains(&restart.index),
-        "restarted at {} with the clock at {at}",
-        restart.index
-    );
-    assert!(
-        after[n..]
-            .windows(2)
-            .all(|w| w[1].unwrap().1 > w[0].unwrap().1)
     );
 }
 
@@ -1898,15 +2023,18 @@ fn slow_presents_never_hand_a_frame_over_more_than_max_lead_early() {
     /// A sink whose every present takes 20 ms.
     struct Slow(Sink);
     impl VideoSink for Slow {
-        fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
+        fn target(&self, output: OutputEncoding) -> Target {
+            self.0.target(output)
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
             std::thread::sleep(Duration::from_millis(20));
-            self.0.show(frame, look)?;
+            self.0.show_plan(plan)?;
             Ok(SinkPresent {
                 cpu_time: Duration::from_millis(20),
                 ..SinkPresent::default()
             })
         }
-        fn show_gap(&self) -> Result<SinkPresent, String> {
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
             self.0.show_gap()
         }
     }

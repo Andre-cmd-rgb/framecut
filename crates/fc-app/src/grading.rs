@@ -1,20 +1,19 @@
 //! Color page commands: slider drags with a live preview, the LUT picker, reset and the
 //! before/after comparison. The grade model itself is in `grade.rs`.
 //!
-//! While a slider is dragged and the timeline is paused on the graded clip, the frame on
-//! screen is regraded directly (no decode, coalesced to the display rate by the surface).
-//! Releasing the slider applies one edit, which reloads the timeline into the engine.
+//! While a slider is dragged, every move goes to the engine as a preview: the next frame it
+//! shows has it, playing or paused, and nothing is decoded again. Releasing the slider applies
+//! one edit, which reloads the timeline into the engine, and then ends the preview. Comparing
+//! leaves the timeline alone too: the engine shows it without its grades.
 
 use fc_core::ClipId;
-use fc_playback::SourceResolver;
-use fc_playback::grade::GradeParams;
-use fc_render::{OutputEncoding, RenderLook};
+use fc_playback::grade::{GradeParams, LutCache};
 use fc_timeline::{Clip, TrackKind};
 use gpui::{Context, PathPromptOptions, Pixels, Window};
 
 use crate::grade::{self, GradeField};
 use crate::ui::value_field::ValueSpec;
-use crate::workspace::{Page, ViewerMode, Workspace};
+use crate::workspace::{Page, Workspace};
 
 impl Workspace {
     /// The clip the Color inspector grades: the first selected video clip, else on the Color
@@ -75,19 +74,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if click_count >= 2 {
-            self.grade.drag = None;
             self.change_grade(cx, |g| field.set(g, field.neutral()));
+            self.cancel_grade_drag();
             return;
         }
         let Some(clip) = self.grade_target_clip() else {
             self.show_message("Select a video clip to grade", true, cx);
             return;
         };
-        if self.grade.bypass {
-            // Grading while comparing would preview nothing; show the grade again.
-            self.grade.bypass = false;
-            self.reload_timeline_program();
-        }
+        // Grading while comparing would preview nothing; show the grade again.
+        self.set_grade_bypass(false);
         let fraction = self.slider_fraction(field, x);
         self.grade.begin(&clip, field, fraction);
         self.preview_grade();
@@ -125,10 +121,7 @@ impl Workspace {
             self.show_message("Select a video clip to grade", true, cx);
             return false;
         };
-        if self.grade.bypass {
-            self.grade.bypass = false;
-            self.reload_timeline_program();
-        }
+        self.set_grade_bypass(false);
         let value = field.get(&grade::clip_grade(&clip));
         self.grade.begin_at(&clip, field, value);
         true
@@ -149,34 +142,31 @@ impl Workspace {
         if let Some(edit) = self.grade.finish(seq) {
             self.apply_edit(edit, cx);
         }
+        // Once the engine has the edit, so the picture goes from the last move straight to it.
+        self.cancel_grade_drag();
         cx.notify();
     }
 
-    /// Regrades the frame on screen with the live grade, when it shows the dragged clip.
+    /// Ends a drag without an edit: the picture shows the grade the clip has.
+    pub(crate) fn cancel_grade_drag(&mut self) {
+        self.grade.drag = None;
+        if let Some(hub) = &self.hub {
+            hub.end_grade_preview();
+        }
+    }
+
+    fn set_grade_bypass(&mut self, bypass: bool) {
+        self.grade.bypass = bypass;
+        if let Some(hub) = &self.hub {
+            hub.set_grade_bypass(bypass);
+        }
+    }
+
+    /// Shows the clip being graded with the live grade.
     fn preview_grade(&self) {
-        let Some(d) = &self.grade.drag else { return };
-        let paused = self.timeline_rate.is_zero();
-        if self.effective_viewer() != ViewerMode::Timeline || !paused {
-            return;
+        if let (Some(d), Some(hub)) = (&self.grade.drag, &self.hub) {
+            hub.preview_grade(d.clip, &d.live);
         }
-        let Some(layer) = self.sequence().at(self.playhead).video.first().copied() else {
-            return;
-        };
-        if layer.clip != d.clip {
-            return;
-        }
-        let Some(src) = self.resolver.preview(layer.media, self.power.preview) else {
-            return;
-        };
-        self.surface.regrade(RenderLook {
-            color: src.color,
-            grade: self.luts.settings(&d.live),
-            rotation: src.rotation,
-            pixel_aspect: src.pixel_aspect,
-            // The viewer is an sRGB desktop monitor, like the engine's frames (export alone
-            // writes the Rec.709 signal).
-            output: OutputEncoding::Rec709OnSrgbDisplay,
-        });
     }
 
     /// Changes the target clip's grade as one undo step.
@@ -207,23 +197,24 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = chosen.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |this, cx| this.use_lut(path, cx));
+                // Check the file before it goes into the project: the engine skips unreadable
+                // LUTs.
+                let file = path.clone();
+                let readable = cx
+                    .background_executor()
+                    .spawn(async move { LutCache::default().get(&file).is_some() })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if readable {
+                        this.change_grade(cx, |g| g.lut = Some(path));
+                    } else {
+                        let text = format!("{} is not a 3D .cube LUT", path.display());
+                        this.show_message(text, true, cx);
+                    }
+                });
             }
         })
         .detach();
-    }
-
-    fn use_lut(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        // Check the file before it goes into the project: the engine skips unreadable LUTs.
-        if self.luts.get(&path).is_none() {
-            self.show_message(
-                format!("{} is not a 3D .cube LUT", path.display()),
-                true,
-                cx,
-            );
-            return;
-        }
-        self.change_grade(cx, |g| g.lut = Some(path));
     }
 
     pub fn clear_lut(&mut self, cx: &mut Context<Self>) {
@@ -257,9 +248,8 @@ impl Workspace {
 
     /// Before/after: shows the timeline without grades, or with them again.
     pub fn toggle_grade_bypass(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.grade.bypass = !self.grade.bypass;
-        self.grade.drag = None;
-        self.reload_timeline_program();
+        self.cancel_grade_drag();
+        self.set_grade_bypass(!self.grade.bypass);
         let text = if self.grade.bypass {
             "Showing the source without grades"
         } else {

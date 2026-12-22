@@ -448,6 +448,9 @@ pub(crate) fn test_event(index: i64, source: &str) -> TraceEvent {
         resolve_ms: 0.0,
         lock_wait_ms: 0.0,
         submit_ms: 0.0,
+        reused: false,
+        layers: 1,
+        runs: 1,
     }
 }
 

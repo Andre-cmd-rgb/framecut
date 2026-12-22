@@ -1,11 +1,13 @@
 //! Look slots: each file clip's grade applied to the source it plays from.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use fc_color::Lut3d;
 use fc_render::{ColorSetup, GradeSettings};
 
+use super::program::next_rev;
 use super::{Input, LookIx, Program, ProgramId, Slot, SourceId, Sources};
 use crate::grade::{GradeParams, LutCache};
 
@@ -97,6 +99,34 @@ impl LookTable {
         })
     }
 
+    /// As [`LookTable::prepare`], for playback: a grade whose LUT isn't loaded yet doesn't hold
+    /// up a clip that already has a look on the same source, in this table or (just after an
+    /// edit) in `before`'s program. The clip keeps that look and `loading` gets the file; call
+    /// again once it is loaded. A clip without a look yet waits here for its LUT, rather than
+    /// showing ungraded first.
+    pub(crate) fn prepare_live(
+        &mut self,
+        slot: &Slot,
+        program: &Program,
+        sources: &Sources,
+        before: Option<(&Program, &LookTable)>,
+        luts: &LutCache,
+        loading: &mut Vec<PathBuf>,
+    ) -> bool {
+        self.update(slot, program, sources, before, |grade, has_look| {
+            let settings = luts.try_settings(grade);
+            if settings.is_some() || !has_look {
+                return Some(settings.unwrap_or_else(|| luts.settings(grade)));
+            }
+            if let Some(path) = &grade.lut
+                && !loading.contains(path)
+            {
+                loading.push(path.clone());
+            }
+            None
+        })
+    }
+
     /// `settings` turns a grade into settings, or says `None` to keep the look the clip has
     /// (told by its second argument).
     fn update(
@@ -162,6 +192,50 @@ impl LookTable {
             changed = true;
         }
         changed
+    }
+
+    /// Replaces the grade of `look`, keeping its source and color (a grade being dragged).
+    /// Without an appearance yet, nothing happens.
+    pub(crate) fn regrade(&mut self, look: LookIx, grade: GradeSettings) {
+        let lut_id = grade.lut.as_ref().map(|l| self.lut_id(&l.lut));
+        if let Some(Some(entry)) = self.entries.get_mut(look.0 as usize) {
+            *entry = Arc::new(Appearance {
+                rev: next_rev(),
+                source: entry.source,
+                color: entry.color.clone(),
+                grade,
+                lut_id,
+            });
+        }
+    }
+
+    /// Every look without its grade: the source's colors only.
+    pub(crate) fn ungraded(&self) -> LookTable {
+        let mut table = self.clone();
+        for i in 0..table.entries.len() {
+            table.regrade(LookIx(i as u32), GradeSettings::default());
+        }
+        table
+    }
+
+    /// Takes `look` from `other`, a table of the same program.
+    pub(crate) fn copy_from(&mut self, look: LookIx, other: &LookTable) {
+        if other.program == self.program
+            && let Some(Some(a)) = other.entries.get(look.0 as usize)
+            && let Some(entry) = self.entries.get_mut(look.0 as usize)
+        {
+            *entry = Some(Arc::clone(a));
+        }
+    }
+
+    /// Uses the IDs `other` gave LUTs this table hasn't seen, so a backend doesn't upload the
+    /// same LUT again.
+    pub(crate) fn know_luts_of(&mut self, other: &LookTable) {
+        for (lut, id) in &other.luts {
+            if lut.strong_count() > 0 && !self.luts.iter().any(|(l, _)| l.ptr_eq(lut)) {
+                self.luts.push((lut.clone(), *id));
+            }
+        }
     }
 
     fn lut_id(&mut self, lut: &Arc<Lut3d>) -> LutId {

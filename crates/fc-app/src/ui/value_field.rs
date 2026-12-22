@@ -259,7 +259,7 @@ impl Workspace {
                 if apply {
                     self.grade_drag_end(cx);
                 } else {
-                    self.grade.drag = None;
+                    self.cancel_grade_drag();
                 }
             }
         }

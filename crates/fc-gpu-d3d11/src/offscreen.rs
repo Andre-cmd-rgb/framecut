@@ -4,10 +4,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use fc_media::VideoFrame;
-use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target as PlanTarget};
-use fc_render::{OutputEncoding, RenderLook};
+use fc_playback::{PreviewQuality, SinkError, SinkPresent};
+use fc_render::OutputEncoding;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -217,31 +216,24 @@ impl fc_playback::VideoSink for OffscreenSink {
         Some(self.device.clone())
     }
 
-    fn show(
-        &self,
-        frame: VideoFrame,
-        look: RenderLook,
-    ) -> Result<fc_playback::SinkPresent, String> {
-        let start = Instant::now();
-        let mut s = self.lock();
-        let (rtv, size) = s.target(&self.device).map_err(|e| e.to_string())?;
-        let stats = s
-            .renderer
-            .draw(&frame, &look, &rtv, size, Some(8), BLACK)
-            .map_err(|e| e.to_string())?;
-        let submitting = Instant::now();
-        // SAFETY: submitting recorded work.
-        unsafe { self.device.context.Flush() };
-        Ok(fc_playback::SinkPresent {
-            cpu_time: start.elapsed(),
-            zero_copy: stats.zero_copy,
-            lock_wait: stats.lock_wait,
-            submit: submitting.elapsed(),
-        })
+    fn target(&self, output: OutputEncoding) -> PlanTarget {
+        OffscreenSink::target(self, output)
+    }
+
+    fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), SinkError> {
+        OffscreenSink::prepare_plan(self, plan).map_err(Into::into)
+    }
+
+    fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+        Ok(OffscreenSink::show_plan(self, plan)?.into())
+    }
+
+    fn on_target_change(&self, listener: TargetListener) {
+        self.set_on_target_change(move || listener());
     }
 
     /// Clears the targets and drops the views that keep decoder surfaces alive.
-    fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
+    fn show_gap(&self) -> Result<SinkPresent, SinkError> {
         let start = Instant::now();
         let mut s = self.lock();
         s.renderer.release_decoder_views();
@@ -258,7 +250,7 @@ impl fc_playback::VideoSink for OffscreenSink {
             submitting = Instant::now();
             self.device.context.Flush();
         }
-        Ok(fc_playback::SinkPresent {
+        Ok(SinkPresent {
             cpu_time: start.elapsed(),
             submit: submitting.elapsed(),
             ..Default::default()
@@ -285,15 +277,5 @@ impl fc_playback::VideoSink for OffscreenSink {
             }
         }
         true
-    }
-
-    /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
-    /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
-    /// against its deadline. Software frames left nothing queued.
-    fn prepare(&self, frame: &VideoFrame) {
-        if frame.is_gpu() {
-            // SAFETY: submitting recorded work on the device's immediate context.
-            unsafe { self.device.context.Flush() };
-        }
     }
 }

@@ -62,7 +62,7 @@ pub(crate) struct LookAsset {
     pub rev: u64,
 }
 
-fn next_rev() -> u64 {
+pub(super) fn next_rev() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }

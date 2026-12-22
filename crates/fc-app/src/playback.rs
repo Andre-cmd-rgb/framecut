@@ -18,17 +18,18 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
-use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time};
+use fc_media::{GpuDevice, ProviderRegistry};
+use fc_playback::grade::GradeParams;
+use fc_playback::plan::{FramePlan, Target};
 use fc_playback::{
-    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource,
+    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource, SinkError,
     SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
-use fc_render::RenderLook;
+use fc_render::OutputEncoding;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
 use crate::transport::{
@@ -40,6 +41,9 @@ use crate::transport::{
 pub enum Shown {
     /// A gap, an offline clip or a failed present.
     Gap,
+    /// Titles or colors only.
+    Graphics,
+    /// The topmost file's frame, with whatever is over and under it.
     Frame {
         /// Decoded to a GPU surface (hardware decode) rather than CPU planes.
         gpu: bool,
@@ -48,33 +52,28 @@ pub enum Shown {
     },
 }
 
-/// What the sink knows, shared by the engine's present thread and the UI.
-#[derive(Default)]
-struct SinkState {
-    shown: Mutex<Option<Shown>>,
-    /// The window is minimized or covered: frames are not drawn.
-    hidden: AtomicBool,
-    /// A frame was skipped while hidden, so the viewer's picture is out of date.
-    missed: AtomicBool,
+impl Shown {
+    fn of(plan: &FramePlan<'_>) -> Shown {
+        match plan.top_picture() {
+            Some(picture) => {
+                let frame = picture.frame.frame();
+                Shown::Frame {
+                    gpu: frame.is_gpu(),
+                    width: frame.visible.width,
+                    height: frame.visible.height,
+                }
+            }
+            None if plan.is_gap() => Shown::Gap,
+            None => Shown::Graphics,
+        }
+    }
 }
 
 /// Passes frames to the platform viewer and remembers what it showed, for the status bar.
-/// While the window cannot be seen, frames are skipped instead of drawn and presented; the
-/// engine keeps its timing from its own clock.
 struct StatusSink {
     inner: Arc<dyn VideoSink>,
-    state: Arc<SinkState>,
-}
-
-impl StatusSink {
-    /// Whether to skip drawing; remembers that the picture is now out of date.
-    fn skip(&self) -> bool {
-        let hidden = self.state.hidden.load(Ordering::Acquire);
-        if hidden {
-            self.state.missed.store(true, Ordering::Release);
-        }
-        hidden
-    }
+    /// Shared with the UI.
+    shown: Arc<Mutex<Option<Shown>>>,
 }
 
 impl VideoSink for StatusSink {
@@ -82,26 +81,26 @@ impl VideoSink for StatusSink {
         self.inner.device()
     }
 
-    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
-        let shown = Shown::Frame {
-            gpu: frame.is_gpu(),
-            width: frame.visible.width,
-            height: frame.visible.height,
-        };
-        if self.skip() {
-            *lock(&self.state.shown) = Some(shown);
-            return Ok(SinkPresent::default());
+    fn target(&self, output: OutputEncoding) -> Target {
+        self.inner.target(output)
+    }
+
+    fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), SinkError> {
+        self.inner.prepare_plan(plan)
+    }
+
+    fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+        let result = self.inner.show_plan(plan);
+        // For another target nothing was drawn: the engine draws it again.
+        if !matches!(result, Err(SinkError::TargetChanged)) {
+            let shown = result.as_ref().map_or(Shown::Gap, |_| Shown::of(plan));
+            *lock(&self.shown) = Some(shown);
         }
-        let result = self.inner.show(frame, look);
-        *lock(&self.state.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
         result
     }
 
-    fn show_gap(&self) -> Result<SinkPresent, String> {
-        *lock(&self.state.shown) = Some(Shown::Gap);
-        if self.skip() {
-            return Ok(SinkPresent::default());
-        }
+    fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+        *lock(&self.shown) = Some(Shown::Gap);
         self.inner.show_gap()
     }
 
@@ -111,9 +110,8 @@ impl VideoSink for StatusSink {
         self.inner.set_preview_quality(quality, redraw)
     }
 
-    /// The decode thread hands the decoder's queued GPU work to the viewer early.
-    fn prepare(&self, frame: &VideoFrame) {
-        self.inner.prepare(frame);
+    fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.on_target_change(listener);
     }
 }
 
@@ -279,7 +277,7 @@ pub struct PlaybackHub {
     engine: Engine,
     state: RefCell<HubState>,
     routing: Arc<Mutex<Routing>>,
-    sink: Arc<SinkState>,
+    shown: Arc<Mutex<Option<Shown>>>,
 }
 
 impl std::fmt::Debug for PlaybackHub {
@@ -299,10 +297,10 @@ impl PlaybackHub {
         resolver: Arc<dyn SourceResolver>,
         config: EngineConfig,
     ) -> Rc<PlaybackHub> {
-        let state = Arc::new(SinkState::default());
+        let shown = Arc::new(Mutex::new(None));
         let sink: Arc<dyn VideoSink> = Arc::new(StatusSink {
             inner: sink,
-            state: Arc::clone(&state),
+            shown: Arc::clone(&shown),
         });
         let engine = Engine::new(sink, providers, profile, config);
         let routing = Arc::new(Mutex::new(Routing::default()));
@@ -317,24 +315,36 @@ impl PlaybackHub {
                 resolver,
             }),
             routing,
-            sink: state,
+            shown,
         })
     }
 
     /// The window was minimized or covered (`false`), or can be seen again. Hidden, the engine
     /// decodes and draws nothing and releases its queued frames, while the clock and sound go
-    /// on; seen again, it resumes at the clock's frame. A frame already on its way when the
-    /// window hid is skipped by the sink, and drawn again once seen while paused.
+    /// on; seen again, it resumes at the clock's frame, or draws the paused frame if that
+    /// changed.
     pub fn set_on_screen(&self, on_screen: bool) {
-        self.sink.hidden.store(!on_screen, Ordering::Release);
         self.engine.set_video_visible(on_screen);
-        if on_screen
-            && self.sink.missed.swap(false, Ordering::AcqRel)
-            && self.active_has_program()
-            && self.engine.state() == PlaybackState::Paused
-        {
-            self.engine.seek(self.engine.position());
+    }
+
+    /// Shows `clip` of the timeline graded with `grade` while it is dragged, for every move:
+    /// only the latest counts, and it reaches the next frame shown (see
+    /// [`Engine::preview_grades`]). The source viewer shows no grades.
+    pub fn preview_grade(&self, clip: ClipId, grade: &GradeParams) {
+        if self.is_active(Slot::Timeline) {
+            self.engine.preview_grades(&[(clip, grade.clone())]);
         }
+    }
+
+    /// Ends the preview, after the edit is loaded if there was one: the timeline's own grades
+    /// show again, without the one before flashing up.
+    pub fn end_grade_preview(&self) {
+        self.engine.end_grade_preview();
+    }
+
+    /// Shows the timeline without its grades, to compare, or with them again.
+    pub fn set_grade_bypass(&self, bypass: bool) {
+        self.engine.set_grade_bypass(bypass);
     }
 
     /// Calls `listener` from the engine's present thread when playback becomes at risk or
@@ -347,6 +357,7 @@ impl PlaybackHub {
     /// its frame. Both programs are forgotten; loading new ones starts afresh.
     pub fn clear(&self) {
         self.engine.clear();
+        self.engine.set_grade_bypass(false);
         let mut st = self.state.borrow_mut();
         st.programs = [None, None];
         st.times = [Time::ZERO; 2];
@@ -392,7 +403,7 @@ impl PlaybackHub {
 
     /// What the viewer shows now, if anything was presented yet.
     pub fn shown(&self) -> Option<Shown> {
-        *lock(&self.sink.shown)
+        *lock(&self.shown)
     }
 
     /// Whether the program on screen has anything to show.
@@ -422,6 +433,8 @@ impl PlaybackHub {
             // Pausing reports the old program's position to its own listeners.
             self.engine.pause();
             self.state.borrow_mut().times[old as usize] = self.engine.position();
+            // Clip ids of the other program are its own.
+            self.engine.end_grade_preview();
         }
         self.state.borrow_mut().active = Some(slot);
         {
@@ -754,32 +767,80 @@ mod tests {
         gaps: std::sync::atomic::AtomicUsize,
     }
     impl VideoSink for CountingSink {
-        fn show(&self, _: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
+        fn target(&self, output: OutputEncoding) -> Target {
+            Target {
+                width: 640,
+                height: 360,
+                finish: fc_render::Finish {
+                    output,
+                    dither_bits: Some(8),
+                },
+                matte: [0.0; 3],
+                device: 1,
+                surface: 1,
+            }
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            if plan.is_gap() {
+                self.gaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             Ok(SinkPresent::default())
         }
-        fn show_gap(&self) -> Result<SinkPresent, String> {
-            self.gaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
             Ok(SinkPresent::default())
         }
     }
 
     #[test]
-    fn hidden_windows_skip_drawing_and_remember_it() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let inner = Arc::new(CountingSink::default());
-        let state = Arc::new(SinkState::default());
-        let sink = StatusSink {
-            inner: inner.clone(),
-            state: Arc::clone(&state),
+    fn titles_and_colors_alone_are_something_to_show() {
+        let profile = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let hub = PlaybackHub::new(
+            Arc::new(CountingSink::default()),
+            ProviderRegistry::new(),
+            profile,
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let rate = FrameRate::FPS_24;
+        let mut p = Project::new();
+        let seq = p.add_sequence("t", rate);
+        let add = Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: None,
         };
-        sink.show_gap().unwrap();
-        assert_eq!(inner.gaps.load(SeqCst), 1);
-        assert!(!state.missed.load(SeqCst));
-        state.hidden.store(true, SeqCst);
-        sink.show_gap().unwrap();
-        assert_eq!(inner.gaps.load(SeqCst), 1, "nothing is drawn while hidden");
-        assert!(state.missed.load(SeqCst));
-        assert_eq!(*lock(&state.shown), Some(Shown::Gap));
+        let track = p.apply(seq, add).unwrap().track.unwrap();
+        p.apply(
+            seq,
+            Edit::PlaceGenerator {
+                tracks: vec![track],
+                placement: fc_timeline::Placement::Overwrite(rate.time_of_frame(10)),
+                generator: fc_timeline::Generator::solid_color([1.0, 0.0, 0.0]),
+                duration: rate.time_of_frame(10),
+            },
+        )
+        .unwrap();
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(p.sequence(seq).unwrap().clone()));
+        timeline.activate();
+        let shows = |what: Shown| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while hub.shown() != Some(what) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", hub.shown());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        shows(Shown::Gap);
+        timeline.seek(rate.time_of_frame(12));
+        shows(Shown::Graphics);
+        timeline.seek(rate.time_of_frame(2));
+        shows(Shown::Gap);
     }
 
     #[test]

@@ -344,8 +344,6 @@ pub(crate) struct SlotReport {
     pub exact: Option<bool>,
     /// The first request's decode path.
     pub label: Option<Arc<str>>,
-    /// Some layer had no decoder: more run at once than the ledger allows.
-    pub overload: bool,
 }
 
 impl SlotReport {
@@ -611,6 +609,13 @@ impl CursorPool {
             self.frames.capacity = capacity;
         }
         self.trim();
+        self.resize_queue();
+    }
+
+    /// Another queue length ([`wanted_frames`]): another frame rate. Sessions keep the surfaces
+    /// they were opened with.
+    pub fn set_wanted(&mut self, wanted: u16) {
+        self.wanted = wanted;
         self.resize_queue();
     }
 
@@ -1048,6 +1053,12 @@ impl CursorPool {
         self.frames.sweep();
     }
 
+    /// Forgets pending opens whose replies will never come (the opener thread is gone), so
+    /// their runs open here instead.
+    pub fn abandon_opens(&mut self) {
+        self.sessions.retain(|s| s.state != State::Opening);
+    }
+
     /// The sources of the sessions in the ledger, one per session (for a session being opened,
     /// the source it opens).
     pub fn session_sources(&self) -> impl Iterator<Item = SourceId> + '_ {
@@ -1466,11 +1477,10 @@ pub(crate) fn decode_slot_with(
     control: &DecodeControl,
     report: &mut SlotReport,
 ) -> Result<(), RunError> {
-    if let Err(e) = pool.reserve(slot) {
-        report.overload = true;
-        let message = e.to_string();
-        slot.note_error(|| message.clone());
-    }
+    // Over the ceilings (more runs than they allow, or they came down while these run): the
+    // queue is at its shortest, and runs there is no room for fail below. Ones that still have
+    // their session go on, and a frame they complete is no failure.
+    let _ = pool.reserve(slot);
     for i in 0..slot.requests.len() {
         if !matches!(slot.pictures[i], PictureState::Pending) {
             continue;
@@ -1484,7 +1494,6 @@ pub(crate) fn decode_slot_with(
             Ok(picture) => slot.pictures[i] = PictureState::Ready(picture),
             Err(e @ (RunError::Opening(_) | RunError::Cancelled)) => return Err(e),
             Err(e) => {
-                report.overload |= matches!(e, RunError::Overload { .. });
                 let message: Arc<str> = Arc::from(e.to_string());
                 slot.note_error(|| message.to_string());
                 slot.pictures[i] = PictureState::Failed(message);

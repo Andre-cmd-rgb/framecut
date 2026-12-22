@@ -154,6 +154,26 @@ enum Asked {
 }
 
 impl State {
+    /// Replaces the titles `holder` keeps resident. Ones it asked for before, still waiting
+    /// and wanted by nobody now (another size while the viewer is being resized), aren't
+    /// rasterized any more.
+    fn hold(&mut self, holder: TitleHolder, keys: HashSet<TitleKey>) {
+        let before = std::mem::replace(&mut self.pinned[holder as usize], keys);
+        let State {
+            queue,
+            queued,
+            pinned,
+            ..
+        } = self;
+        queue.retain(|job| {
+            let keep = !before.contains(&job.key) || pinned.iter().any(|p| p.contains(&job.key));
+            if !keep {
+                queued.remove(&job.key);
+            }
+            keep
+        });
+    }
+
     fn ask(&mut self, key: TitleKey, asset: &TitleAsset) -> Asked {
         if self.resident.contains_key(&key) {
             return Asked::Ready;
@@ -313,7 +333,7 @@ impl TitlePrep {
                 None => queued |= matches!(st.ask(key, asset), Asked::Queued),
             }
         }
-        st.pinned[holder as usize] = pinned;
+        st.hold(holder, pinned);
         evict(&mut st, self.shared.budget, None);
         let generation = st.generation;
         drop(st);
@@ -381,6 +401,13 @@ impl TitlePrep {
             generation: st.generation,
             images,
         }
+    }
+
+    /// Keeps nothing resident for `holder` any more: its timeline closed.
+    pub fn release(&self, holder: TitleHolder) {
+        let mut st = self.shared.lock();
+        st.hold(holder, HashSet::new());
+        evict(&mut st, self.shared.budget, None);
     }
 
     /// Counts images made ready: bindings older than this may lack some.

@@ -16,7 +16,6 @@ use std::sync::Arc;
 use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
-use fc_playback::grade::LutCache;
 use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
@@ -259,7 +258,6 @@ pub struct Workspace {
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
-    pub(crate) luts: LutCache,
     pub(crate) hub: Option<Rc<PlaybackHub>>,
     /// The engine's latest word on playback health (at risk, preview stepped down).
     pub health: PlaybackHealth,
@@ -451,7 +449,7 @@ impl Workspace {
             cx.notify();
         });
         // Minimized or covered, the window is not drawn (GPUI asks for no frames) and the
-        // viewer neither presents nor regrades.
+        // engine decodes and draws nothing.
         let visibility = cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.set_on_screen(visibility.is_visible(), cx);
         });
@@ -552,7 +550,6 @@ impl Workspace {
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
             shown: None,
             resolver,
-            luts: LutCache::default(),
             hub,
             health: PlaybackHealth::default(),
             alerts: Default::default(),
@@ -803,7 +800,7 @@ impl Workspace {
     pub fn decode_label(&self) -> Option<String> {
         let shown = self.shown?;
         let (gpu, width, height) = match shown {
-            Shown::Gap => return None,
+            Shown::Gap | Shown::Graphics => return None,
             Shown::Frame { gpu, width, height } => (gpu, width, height),
         };
         let (time, _) = self.viewer_time();
@@ -909,13 +906,7 @@ impl Workspace {
     }
 
     pub(crate) fn reload_timeline_program(&mut self) {
-        // Before/after: the same timeline without grades.
-        let seq = self
-            .grade
-            .bypass
-            .then(|| crate::grade::without_grades(&self.project, self.seq))
-            .flatten()
-            .unwrap_or_else(|| self.sequence().clone());
+        let seq = self.sequence().clone();
         self.timeline_transport.load(Program::Timeline(seq));
     }
 
@@ -1032,10 +1023,9 @@ impl Workspace {
         }
     }
 
-    /// The window became visible or was minimized or covered. Hidden, the viewer skips
-    /// frames and regrades (playback and sound go on); visible again, it catches up.
+    /// The window became visible or was minimized or covered. Hidden, the engine decodes and
+    /// draws nothing (playback and sound go on); visible again, it catches up.
     fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
-        self.surface.set_on_screen(on_screen);
         if let Some(h) = &self.hub {
             h.set_on_screen(on_screen);
         }

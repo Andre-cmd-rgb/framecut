@@ -234,10 +234,9 @@ mod d3d11 {
     use fc_gpu_d3d11::{AdapterPreference, D3d11Device, Viewer};
     use fc_playback::VideoSink;
     use fc_power::{GpuPreference, PowerProfile};
-    use fc_render::RenderLook;
     use raw_window_handle::RawWindowHandle;
 
-    use crate::viewer::{Latest, StubSurface, VideoSurface};
+    use crate::viewer::{StubSurface, VideoSurface};
 
     /// Integrated by default in every profile. Playback is not a job that measurably benefits
     /// from a discrete GPU, and switching adapters live is a later optimization.
@@ -264,7 +263,7 @@ mod d3d11 {
             }
         };
         match Viewer::new(Arc::clone(&device), handle.hwnd.get()) {
-            Ok(viewer) => Box::new(D3d11Surface::new(viewer)),
+            Ok(viewer) => Box::new(D3d11Surface { viewer }),
             Err(e) => {
                 log::error!("cannot create the viewer ({e}); video surface disabled");
                 Box::new(StubSurface)
@@ -274,19 +273,6 @@ mod d3d11 {
 
     struct D3d11Surface {
         viewer: Arc<Viewer>,
-        regrades: Latest<RenderLook>,
-    }
-
-    impl D3d11Surface {
-        fn new(viewer: Arc<Viewer>) -> D3d11Surface {
-            let target = Arc::clone(&viewer);
-            let regrades = Latest::new("framecut-regrade", move |look| {
-                if let Err(e) = target.regrade(look) {
-                    log::warn!("regrade failed: {e}");
-                }
-            });
-            D3d11Surface { viewer, regrades }
-        }
     }
 
     impl VideoSurface for D3d11Surface {
@@ -300,10 +286,6 @@ mod d3d11 {
 
         fn sink(&self) -> Option<Arc<dyn VideoSink>> {
             Some(Arc::clone(&self.viewer) as Arc<dyn VideoSink>)
-        }
-
-        fn regrade(&self, look: RenderLook) {
-            self.regrades.submit(look);
         }
 
         fn adapter_name(&self) -> Option<String> {

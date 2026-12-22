@@ -128,6 +128,78 @@ fn look(grade: GradeSettings) -> RenderLook {
     }
 }
 
+/// The one file of a timeline.
+#[derive(Debug)]
+struct OneFile;
+
+impl fc_playback::SourceResolver for OneFile {
+    fn preview(
+        &self,
+        media: fc_core::MediaId,
+        _: fc_power::PreviewCeiling,
+    ) -> Option<fc_playback::ResolvedSource> {
+        self.original(media)
+    }
+    fn original(&self, _: fc_core::MediaId) -> Option<fc_playback::ResolvedSource> {
+        Some(fc_playback::ResolvedSource {
+            path: "a.mov".into(),
+            stream: 0,
+            rotation: 0,
+            color: look(GradeSettings::default()).color,
+            start: Time::ZERO,
+            audio_stream: None,
+            pixel_aspect: (1, 1),
+            is_proxy: false,
+        })
+    }
+}
+
+/// Shows a timeline of one clip in `sink`, with `texture` as its decoded frame.
+fn show(sink: &OffscreenSink, texture: &ID3D11Texture2D) {
+    use fc_playback::plan::{
+        Evaluator, FramePool, LookTable, Picture, PictureKey, PictureState, Program, Resolve,
+        Sources, TitleBindings, bind,
+    };
+    use fc_timeline::{Edit, NewClip, Project, TrackKind};
+    let mut p = Project::new();
+    p.add_sequence("t", fc_core::FrameRate::FPS_24);
+    let add = Edit::AddTrack {
+        kind: TrackKind::Video,
+        index: None,
+    };
+    let track = p.apply(0, add).unwrap().track.unwrap();
+    let media = p.add_media("a.mov");
+    let append = Edit::Append {
+        tracks: vec![track],
+        clip: NewClip::new(media, Time::ZERO, Time::from_secs_int(1)),
+    };
+    p.apply(0, append).unwrap();
+    let program = Program::compile(Arc::new(p.sequence(0).unwrap().clone()), None);
+    let mut slot = program.slot();
+    Evaluator::new(&program).evaluate_into(0, 1, &mut slot);
+    let mut sources = Sources::new(Resolve::Original);
+    sources.resolve_slot(&mut slot, &OneFile);
+    let request = slot.requests[0];
+    slot.pictures[0] = PictureState::Ready(Picture {
+        key: PictureKey {
+            source: request.source.unwrap(),
+            pts: request.wanted_pts,
+            serial: 0,
+        },
+        actual_pts: request.wanted_pts,
+        frame: FramePool::new(1).lease(frame(texture)),
+        rotation: 0,
+        pixel_aspect: (1, 1),
+    });
+    let mut looks = LookTable::new(&program, None);
+    let luts = fc_playback::grade::LutCache::default();
+    looks.prepare(&slot, &program, &sources, &luts);
+    let titles = TitleBindings::empty();
+    let target = sink.target(OutputEncoding::Rec709);
+    sink.show_plan(&bind(&slot, &looks, &titles, target))
+        .unwrap();
+}
+
 /// The public reference count of a COM object.
 fn refs(object: &impl Interface) -> u32 {
     let raw = object.as_raw();
@@ -172,13 +244,12 @@ fn views_of_a_closed_decoders_pool_are_released() {
 
 #[test]
 fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
-    use fc_playback::VideoSink;
+    use fc_playback::VideoSink as _;
     let Some(dev) = device() else { return };
     let Some(texture) = pool(&dev) else { return };
     let sink = OffscreenSink::new(dev, (SIZE, SIZE)).unwrap();
     let before = refs(&texture);
-    sink.show(frame(&texture), look(GradeSettings::default()))
-        .unwrap();
+    show(&sink, &texture);
     assert_eq!(sink.cached_decoder_views(), 1);
     assert!(
         refs(&texture) > before,

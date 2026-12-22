@@ -311,7 +311,7 @@ Field by field:
 
 ### 2.4 Safe-area guides in the viewer — **should**
 
-Drawn by the renderer over the presented picture (rule 3), never into exports. **Missing:** `VideoSurface::set_guides(Option<ViewerGuides>)` in `fc-app/src/viewer.rs`, implemented in `fc-gpu-d3d11`'s present pass; one extra present when guides change while paused (as `regrade` does).
+Drawn by the renderer over the presented picture (rule 3), never into exports. **Missing:** `VideoSurface::set_guides(Option<ViewerGuides>)` in `fc-app/src/viewer.rs`, implemented in `fc-gpu-d3d11`'s present pass; one extra draw when guides change while paused (the viewer calls its target-change listener, and the engine draws the frame again).
 
 ```rust
 struct ViewerGuides { rects: Vec<GuideRect>, center_cross: bool }   // normalized 0..1 of the picture

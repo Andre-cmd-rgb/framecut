@@ -1,0 +1,954 @@
+//! The decode thread: fills the queue with frame plans ahead of the playhead.
+//!
+//! It owns everything a frame is made with: the compiled program, the resolved sources, the
+//! ledger of decoder sessions and the looks. Control calls only change `State`; this thread
+//! picks the changes up between frames, and a control that makes the frame being decoded
+//! useless cancels it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use fc_core::{FrameRate, MediaId, Rounding, Time};
+use fc_media::{DecodeControl, DecodePreferences, HardwarePreference};
+use fc_power::{PowerProfile, Pressure, composition_limits};
+
+use super::opener::{Lookup, Reply, Waited, opener_loop};
+use super::stage::Stage;
+use super::{Inflight, Queued, Shared, State, restart_at_clock};
+use crate::clock::Clock;
+use crate::plan::{
+    CursorPool, Evaluator, Horizon, Input, LookTable, Prewarm, Program, Resolve, RunError, Slot,
+    SlotReport, SourceId, Sources, Target, TitleBindings, TitleHolder, TitleId, TitleNeed,
+    TitlePrep, bind, decode_slot_with, open_run, wanted_frames,
+};
+use crate::resolve::SourceResolver;
+use crate::sink::{SinkError, VideoSink};
+use crate::trace::{Fate, Interaction, Names};
+
+pub(super) fn decode_loop(shared: &Arc<Shared>, titles: &TitlePrep) {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("framecut-open".into())
+            .spawn_scoped(scope, || opener_loop(shared))
+            .expect("spawn opener");
+        // Also when this thread panics: the scope waits for the opener.
+        let _close = CloseOpener(shared);
+        Decoder::new(shared, titles).run();
+    });
+    // Decoders the opener handed over last close here, before the engine is gone.
+    drop(shared.opener.take_replies());
+}
+
+struct CloseOpener<'a>(&'a Shared);
+
+impl Drop for CloseOpener<'_> {
+    fn drop(&mut self) {
+        self.0.opener.close();
+    }
+}
+
+/// How far the decoder may fall behind the clock before it skips to the frame due next.
+/// Frames further behind would only be dropped by the present thread.
+const CATCH_UP_FRAMES: i64 = 3;
+
+/// After a stall, moves the decode target past frames already behind the clock: decoding them
+/// would only produce frames to drop. Returns how many frames it skipped.
+fn catch_up(st: &mut State, rate: FrameRate, now: Time) -> u32 {
+    let due = rate.frame_at(now, Rounding::Down);
+    if due - st.next_decode <= CATCH_UP_FRAMES {
+        return 0;
+    }
+    // The frame due next: by the time it is decoded the current one is gone.
+    let target = (due + 1).min(st.end - 1);
+    let skipped = target - st.next_decode;
+    if skipped <= 0 {
+        return 0;
+    }
+    st.next_decode = target;
+    skipped as u32
+}
+
+/// A timeline to decode for.
+struct Timeline {
+    generation: u64,
+    seq: Arc<fc_timeline::Sequence>,
+    resolver: Arc<dyn SourceResolver>,
+}
+
+/// One frame to decode.
+struct Job {
+    run: u64,
+    index: i64,
+    /// Frames the clock passed that are not decoded at all.
+    skipped: u32,
+    playing: bool,
+    /// The seek this frame answers, if any.
+    request: Option<u64>,
+    /// Draw it even if the same picture is on screen.
+    refresh: bool,
+    /// The frame on screen, when its pictures may serve again (a redraw after an edit).
+    on_air: Option<Arc<Slot>>,
+    /// Cancelled when the frame becomes useless.
+    control: DecodeControl,
+    target_gen: u64,
+    titles_ready: u64,
+}
+
+enum Work {
+    Exit,
+    /// Another timeline, or none.
+    Timeline(Option<Timeline>),
+    /// Another sink or graphics device.
+    Device(Arc<dyn VideoSink>),
+    Profile(PowerProfile),
+    /// The opener answered.
+    Replies,
+    /// Frames no slot shows any more can be let go.
+    Sweep,
+    Frame(Job),
+}
+
+/// Cancelled in the middle of a frame.
+struct Cancelled;
+
+/// The titles bound for frames being prepared.
+struct Ahead {
+    bindings: TitleBindings,
+    /// `State::titles_ready` they were bound at.
+    ready: u64,
+}
+
+struct Decoder<'a> {
+    shared: &'a Arc<Shared>,
+    titles: &'a TitlePrep,
+    pool: CursorPool,
+    sources: Sources,
+    /// Counts resolvers and ceilings: answers the opener made for an earlier one are dropped.
+    revision: u64,
+    resolver: Option<Arc<dyn SourceResolver>>,
+    names: Names,
+    /// Every slot made, to fill again once nobody else holds it.
+    slots: Vec<Arc<Slot>>,
+    /// Slots were emptied since the pool last let go of their frames.
+    unswept: bool,
+    /// The newest stage, and the one before the last edit: its looks stand in while a LUT
+    /// loads.
+    stage: Option<Stage>,
+    before: Option<Stage>,
+    /// The media of the files with open decoders when `sources` last forgot its answers, until
+    /// an edit has sorted out which ones the timeline still uses.
+    media_of: Vec<(SourceId, Vec<MediaId>)>,
+    /// Runs coming up whose decoder isn't prepared yet.
+    upcoming: Vec<Prewarm>,
+    title_needs: Vec<TitleNeed>,
+    ahead: Ahead,
+    /// Frames skipped and not reported with a frame yet.
+    skipped: u32,
+    sink: Arc<dyn VideoSink>,
+    target: Option<Target>,
+    // What of `State` this thread has taken in.
+    timeline_gen: u64,
+    target_gen: u64,
+    /// `None` before the first.
+    device_gen: Option<u64>,
+    profile: PowerProfile,
+    /// The run the pool and the horizon are in.
+    run: Option<u64>,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(shared: &'a Arc<Shared>, titles: &'a TitlePrep) -> Decoder<'a> {
+        let (sink, profile) = {
+            let st = shared.lock();
+            (Arc::clone(&st.sink), st.profile)
+        };
+        Decoder {
+            shared,
+            titles,
+            pool: CursorPool::new(
+                composition_limits(&profile, Pressure::None),
+                0,
+                preferences(&*sink, &profile),
+            ),
+            sources: Sources::new(Resolve::Preview(profile.preview)),
+            revision: 0,
+            resolver: None,
+            names: Names::default(),
+            slots: Vec::new(),
+            unswept: false,
+            stage: None,
+            before: None,
+            media_of: Vec::new(),
+            upcoming: Vec::new(),
+            title_needs: Vec::new(),
+            ahead: Ahead {
+                bindings: TitleBindings::empty(),
+                ready: 0,
+            },
+            skipped: 0,
+            sink,
+            target: None,
+            timeline_gen: 0,
+            target_gen: 0,
+            device_gen: None,
+            profile,
+            run: None,
+        }
+    }
+
+    fn run(&mut self) {
+        let mut timeline = None;
+        loop {
+            let next = match timeline.take() {
+                Some(t) => self.play(t),
+                None => self.next_timeline(),
+            };
+            match next {
+                Some(t) => timeline = t,
+                None => return,
+            }
+        }
+    }
+
+    /// Without a timeline: waits for one. `None` at shutdown.
+    fn next_timeline(&mut self) -> Option<Option<Timeline>> {
+        self.close_timeline();
+        loop {
+            match self.next_work() {
+                Work::Exit => return None,
+                Work::Timeline(t) => return Some(t),
+                other => self.upkeep(other),
+            }
+        }
+    }
+
+    /// Decodes for `timeline` until there is another one (`Some`) or shutdown (`None`).
+    fn play(&mut self, timeline: Timeline) -> Option<Option<Timeline>> {
+        let previous = self.stage.take();
+        let program = Arc::new(Program::compile(
+            Arc::clone(&timeline.seq),
+            previous.as_ref().map(|s| &*s.program),
+        ));
+        let mut eval = Evaluator::new(&program);
+        let mut horizon = Horizon::new(&program, self.shared.config.prewarm);
+        self.take_over(&timeline, &program, previous, &mut eval, &mut horizon);
+        loop {
+            match self.next_work() {
+                Work::Exit => return None,
+                Work::Timeline(t) => return Some(t),
+                Work::Frame(job) => {
+                    self.frame(job, &timeline, &program, &mut eval, &mut horizon);
+                }
+                other => self.upkeep(other),
+            }
+        }
+    }
+
+    fn next_work(&mut self) -> Work {
+        let shared = self.shared;
+        let mut st = shared.lock();
+        loop {
+            if st.shutdown {
+                return Work::Exit;
+            }
+            if self.device_gen != Some(st.device_gen) {
+                self.device_gen = Some(st.device_gen);
+                return Work::Device(Arc::clone(&st.sink));
+            }
+            if st.profile != self.profile {
+                return Work::Profile(st.profile);
+            }
+            if std::mem::take(&mut st.replies) {
+                return Work::Replies;
+            }
+            if st.timeline_gen != self.timeline_gen {
+                self.timeline_gen = st.timeline_gen;
+                let generation = st.timeline_gen;
+                let timeline = st.seq.clone().zip(st.resolver.clone());
+                return Work::Timeline(timeline.map(|(seq, resolver)| Timeline {
+                    generation,
+                    seq,
+                    resolver,
+                }));
+            }
+            if let Some(job) = self.next_frame(&mut st) {
+                return Work::Frame(job);
+            }
+            if self.unswept || self.slots.iter().any(is_garbage) {
+                return Work::Sweep;
+            }
+            st = shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The next frame the queue has room for.
+    fn next_frame(&self, st: &mut State) -> Option<Job> {
+        let rate = st.seq.as_ref()?.frame_rate();
+        let want = if !st.video_on() {
+            0
+        } else if st.playing {
+            st.frames_ahead
+        } else {
+            usize::from(st.still_pending)
+        };
+        // Previews of a drag waiting to be shown don't count.
+        let run = st.run;
+        let queued = st.queue.iter().filter(|q| q.run == run).count();
+        // Paused at the start of an empty timeline, its nothing is shown too.
+        let end = if st.playing { st.end } else { st.end.max(1) };
+        if queued >= want || st.next_decode >= end {
+            return None;
+        }
+        let skipped = if st.playing {
+            catch_up(st, rate, self.shared.clock.now())
+        } else {
+            0
+        };
+        let request = st.request.take();
+        if let Some(id) = request {
+            let now = st.interactions.ms(Instant::now());
+            if let Some(r) = st.interactions.get_mut(id) {
+                r.start_ms = Some(now);
+            }
+        }
+        st.inflight = (!st.playing).then_some(Inflight { preview: false });
+        Some(Job {
+            run,
+            index: st.next_decode,
+            skipped,
+            playing: st.playing,
+            request,
+            refresh: std::mem::take(&mut st.refresh),
+            // A seek decodes its frame, to report on it.
+            on_air: st
+                .on_air
+                .clone()
+                .filter(|_| !st.playing && request.is_none()),
+            // Under the lock, so it matches the run.
+            control: self.shared.control(),
+            target_gen: st.target_gen,
+            titles_ready: st.titles_ready,
+        })
+    }
+
+    fn upkeep(&mut self, work: Work) {
+        match work {
+            Work::Device(sink) => {
+                // Nothing decoded on the old device may be drawn, or matched, again.
+                self.pool.clear();
+                self.sources.invalidate();
+                self.revision += 1;
+                self.pool.set_prefs(preferences(&*sink, &self.profile));
+                self.sink = sink;
+                self.target = None;
+                self.run = None;
+                self.sweep();
+            }
+            Work::Profile(profile) => {
+                let resolve = Resolve::Preview(profile.preview);
+                if resolve != self.sources.mode() {
+                    self.sources.set_mode(resolve);
+                    self.revision += 1;
+                }
+                self.pool
+                    .set_limits(composition_limits(&profile, Pressure::None));
+                self.pool.set_prefs(preferences(&*self.sink, &profile));
+                self.profile = profile;
+            }
+            Work::Replies => {
+                if self.take_replies() {
+                    self.luts_loaded();
+                }
+            }
+            Work::Sweep => self.sweep(),
+            Work::Exit | Work::Timeline(_) | Work::Frame(_) => {}
+        }
+    }
+
+    // -- timelines -------------------------------------------------------------------------
+
+    /// No timeline: every decoder closes, and nothing decoded stays.
+    fn close_timeline(&mut self) {
+        self.pool.clear();
+        self.sources.refresh();
+        self.revision += 1;
+        self.resolver = None;
+        self.stage = None;
+        self.before = None;
+        self.upcoming.clear();
+        self.media_of.clear();
+        self.ahead.bindings = TitleBindings::empty();
+        self.titles.release(TitleHolder::Ahead);
+        self.run = None;
+        self.sweep();
+    }
+
+    /// Makes `program` the one frames are decoded and shown for. While playing, queued frames
+    /// whose pictures the edit left alone are kept, planned anew: their pictures move over,
+    /// whichever clip or layer shows them now. Decoding goes on after the last one kept, or at
+    /// the clock when there is none. Decoders for files the program doesn't use close.
+    fn take_over(
+        &mut self,
+        timeline: &Timeline,
+        program: &Arc<Program>,
+        previous: Option<Stage>,
+        eval: &mut Evaluator<'_>,
+        horizon: &mut Horizon,
+    ) {
+        for id in self.pool.session_sources() {
+            let media: Vec<MediaId> = self.sources.media_of(id).collect();
+            if !media.is_empty() {
+                self.media_of.retain(|(known, _)| *known != id);
+                self.media_of.push((id, media));
+            }
+        }
+        let same = |r: &Arc<dyn SourceResolver>| Arc::ptr_eq(r, &timeline.resolver);
+        if !self.resolver.as_ref().is_some_and(same) {
+            // Another view of the library: ask again. Answers that come out the same keep
+            // their decoders and pictures.
+            self.sources.refresh();
+            self.revision += 1;
+            self.resolver = Some(Arc::clone(&timeline.resolver));
+        }
+        self.pool.set_wanted(wanted_frames(
+            self.shared.config.ahead,
+            program.frame_rate(),
+        ));
+        self.upcoming.clear();
+        self.title_needs.clear();
+        self.ahead.bindings = TitleBindings::empty();
+        self.stage = Some(Stage {
+            timeline: timeline.generation,
+            program: Arc::clone(program),
+            looks: Arc::new(LookTable::new(
+                program,
+                previous.as_ref().map(|s| &*s.looks),
+            )),
+        });
+        self.before = previous;
+
+        // Plan the queued frames again, outside the lock: the old ones go on showing.
+        let (run, held) = {
+            let st = self.shared.lock();
+            let playing = st.playing && st.video_on() && st.timeline_gen == timeline.generation;
+            let held: Vec<_> = st
+                .queue
+                .iter()
+                .filter(|q| playing && q.run == st.run)
+                .map(|q| (q.index, Arc::clone(&q.slot)))
+                .collect();
+            (st.run, held)
+        };
+        let mut kept: Vec<(i64, Arc<Slot>)> = Vec::with_capacity(held.len());
+        for (index, old) in &held {
+            if *index >= program.frames() {
+                break;
+            }
+            let mut slot = self.take_slot(program);
+            let s = Arc::make_mut(&mut slot);
+            eval.evaluate_into(*index, run, s);
+            self.sources.resolve_slot(s, &*timeline.resolver);
+            // Nearly always the same frame's; a trim may have moved it to another's.
+            let sealed = s.adopt(old) || held.iter().any(|(_, other)| s.adopt(other));
+            if sealed {
+                self.prepare_looks(program, s);
+            }
+            self.slots.push(Arc::clone(&slot));
+            if !sealed {
+                break;
+            }
+            kept.push((*index, slot));
+        }
+        drop(held);
+
+        let going_on = {
+            let mut st = self.shared.lock();
+            if st.timeline_gen != timeline.generation {
+                // A newer one is on its way, and takes over from the stage before.
+                drop(st);
+                self.stage = self.before.take();
+                return;
+            }
+            st.stage.clone_from(&self.stage);
+            let playing = st.playing && st.video_on() && st.run == run;
+            if playing {
+                // The present thread may have shown some of them meanwhile.
+                st.queue.retain_mut(|q| {
+                    let slot = kept.iter().find(|(index, _)| *index == q.index);
+                    slot.is_some_and(|(_, slot)| {
+                        q.slot = Arc::clone(slot);
+                        (q.source, q.proxy) = describe(&mut self.names, &self.sources, slot);
+                        true
+                    })
+                });
+                match kept.last() {
+                    Some((last, _)) => st.next_decode = last + 1,
+                    None => restart_at_clock(self.shared, &mut st),
+                }
+            }
+            self.shared.present_cv.notify_all();
+            playing
+                .then(|| kept.last())
+                .flatten()
+                .map(|(index, slot)| (index + 1, slot))
+        };
+        match going_on {
+            Some((next, slot)) => {
+                self.pool.rebase(program.id());
+                let _ = self.pool.reserve(slot);
+                horizon.seed(run, next);
+            }
+            // The next frame starts a run of its own.
+            None => {
+                self.run = None;
+                self.pool.begin(program.id(), run);
+            }
+        }
+        // Looks up only the media of open decoders.
+        let mut unused = std::mem::take(&mut self.media_of);
+        unused.retain(|(id, media)| {
+            !media.iter().any(|m| {
+                program.runs().iter().any(|r| r.media == *m)
+                    && self
+                        .sources
+                        .resolve(*m, &*timeline.resolver)
+                        .is_some_and(|e| e.id == *id)
+            })
+        });
+        self.pool
+            .retain(|key| !unused.iter().any(|(id, _)| *id == key.source));
+        self.unswept = true;
+    }
+
+    // -- frames ----------------------------------------------------------------------------
+
+    /// Decodes and publishes one frame. Stops early, publishing nothing, once its control is
+    /// cancelled: around resolving media, opening a decoder and between decoded pictures.
+    fn frame(
+        &mut self,
+        job: Job,
+        timeline: &Timeline,
+        program: &Arc<Program>,
+        eval: &mut Evaluator<'_>,
+        horizon: &mut Horizon,
+    ) {
+        let start = Instant::now();
+        if self.run != Some(job.run) {
+            self.run = Some(job.run);
+            self.pool.begin(program.id(), job.run);
+            horizon.seed(job.run, job.index);
+            self.upcoming.clear();
+            self.skipped = 0;
+        }
+        self.skipped += job.skipped;
+        if self.target.is_none() || self.target_gen != job.target_gen {
+            self.target_gen = job.target_gen;
+            self.target = Some(self.sink.target(self.shared.config.output));
+        }
+        let mut slot = self.take_slot(program);
+        let s = Arc::make_mut(&mut slot);
+        eval.evaluate_into(job.index, job.run, s);
+        if job.playing {
+            horizon.advance(eval, job.index, &mut self.upcoming, &mut self.title_needs);
+            // More layers at once than the ledger allows are reported when they come up.
+            let _ = self.pool.expect(horizon.peak());
+        } else if let Some(target) = self.target {
+            // Nothing is prepared for cuts and titles ahead while paused, but this frame's
+            // titles rasterize while its pictures decode.
+            for title in s.titles() {
+                self.titles
+                    .request(program, title, target.width, target.height);
+            }
+        }
+        let mut report = SlotReport::default();
+        let resolving = Instant::now();
+        let mut outcome = self.resolve(s, &*timeline.resolver, &job.control);
+        let resolve_ms = resolving.elapsed().as_secs_f64() * 1000.0;
+        if outcome.is_ok() {
+            if let Some(on_air) = &job.on_air {
+                s.adopt(on_air);
+            }
+            outcome = self.decode(s, &job.control, &mut report);
+        }
+        let mut lost = None;
+        if outcome.is_ok() && !job.control.is_cancelled() {
+            self.prepare_looks(program, s);
+            lost = self.prepare_sink(&job, program, s, horizon);
+        }
+        let (source, proxy) = describe(&mut self.names, &self.sources, s);
+        let mut q = Queued {
+            run: job.run,
+            index: job.index,
+            decode_ms: start.elapsed().as_secs_f64() * 1000.0,
+            resolve_ms,
+            source,
+            proxy,
+            decode_path: report.label.clone().unwrap_or_else(|| self.names.get("")),
+            skipped_before: self.skipped,
+            request: job.request,
+            preview: false,
+            refresh: job.refresh,
+            slot,
+        };
+        self.slots.push(Arc::clone(&q.slot));
+        #[cfg(test)]
+        self.shared.before_publish();
+        let (published, discarded) = {
+            let mut st = self.shared.lock();
+            // Under the lock: a control call that cancelled this frame a moment ago (a settle
+            // on the frame wanted moves no run) must not see it published after.
+            let cancelled = outcome.is_err() || job.control.is_cancelled() || st.shutdown;
+            let inflight = st.inflight.take();
+            let now = st.interactions.ms(Instant::now());
+            if let Some(r) = job.request.and_then(|id| st.interactions.get_mut(id)) {
+                record(&report, &q, r);
+                if cancelled {
+                    r.fate = Fate::Cancelled;
+                    r.cancelled_ms = Some(now);
+                } else {
+                    r.decoded_ms = Some(now);
+                }
+            }
+            // A drag that moved on while this was decoded shows it on the way.
+            let preview = !st.playing
+                && st.video_on()
+                && st.still_pending
+                && inflight.is_some_and(|f| f.preview)
+                && q.slot.has_picture();
+            if cancelled || !(st.run == job.run || preview) {
+                (false, Some(q))
+            } else {
+                st.frames_ahead = usize::from(self.pool.queue_depth());
+                st.stage.clone_from(&self.stage);
+                if st.run == job.run {
+                    st.next_decode = job.index + 1;
+                    self.skipped = 0;
+                } else {
+                    q.preview = true;
+                }
+                st.queue.push_back(q);
+                self.shared.present_cv.notify_all();
+                (true, None)
+            }
+        };
+        // Frames nobody will see are released outside the lock.
+        drop(discarded);
+        if let Some((device, reason)) = lost {
+            let sink = Arc::clone(&self.sink);
+            self.shared.device_failed(&sink, device, &reason);
+        }
+        if job.playing && published {
+            self.prewarm(&job, &timeline.resolver);
+        }
+    }
+
+    /// Resolves the slot's media, waiting for the opener when it is probing one of them.
+    fn resolve(
+        &mut self,
+        slot: &mut Slot,
+        resolver: &dyn SourceResolver,
+        control: &DecodeControl,
+    ) -> Result<(), Cancelled> {
+        for r in &slot.requests {
+            while self.sources.known(r.media).is_none()
+                && self.shared.opener.is_resolving(r.media, self.revision)
+            {
+                self.wait_for_opener(control)?;
+            }
+        }
+        if control.is_cancelled() {
+            return Err(Cancelled);
+        }
+        self.sources.resolve_slot(slot, resolver);
+        Ok(())
+    }
+
+    /// Decodes the slot's pictures. A run whose decoder the opener is preparing is waited for:
+    /// opening another here would only cost a second decoder.
+    fn decode(
+        &mut self,
+        slot: &mut Slot,
+        control: &DecodeControl,
+        report: &mut SlotReport,
+    ) -> Result<(), Cancelled> {
+        loop {
+            match decode_slot_with(
+                slot,
+                &self.sources,
+                &mut self.pool,
+                &self.shared.providers,
+                control,
+                report,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(RunError::Opening(_)) => self.wait_for_opener(control)?,
+                Err(_) => return Err(Cancelled),
+            }
+        }
+    }
+
+    fn wait_for_opener(&mut self, control: &DecodeControl) -> Result<(), Cancelled> {
+        match self.shared.opener.wait(control) {
+            Waited::Answered => {
+                if self.take_replies() {
+                    self.luts_loaded();
+                }
+                Ok(())
+            }
+            Waited::Cancelled => Err(Cancelled),
+            Waited::Closed => {
+                self.pool.abandon_opens();
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes in what the opener did. Returns whether it loaded a LUT.
+    fn take_replies(&mut self) -> bool {
+        let mut luts = false;
+        for reply in self.shared.opener.take_replies() {
+            match reply {
+                Reply::Resolved {
+                    media,
+                    revision,
+                    source,
+                } if revision == self.revision => match source {
+                    Some(source) => {
+                        self.sources.insert(media, *source);
+                    }
+                    None => self.sources.insert_offline(media),
+                },
+                Reply::Resolved { .. } => {}
+                // A failed one is tried once more when its frame comes.
+                Reply::Opened(reply) => {
+                    self.pool.accept(*reply);
+                }
+                Reply::LutLoaded => luts = true,
+            }
+        }
+        luts
+    }
+
+    /// Has the opener prepare the decoders, sources and LUTs of clips coming up, so cuts and
+    /// transitions don't stall. This thread never waits for them, nor resolves their media.
+    fn prewarm(&mut self, job: &Job, resolver: &Arc<dyn SourceResolver>) {
+        let shared = self.shared;
+        let control = DecodeControl::new(Arc::clone(&shared.run_generation), job.run);
+        let mut upcoming = std::mem::take(&mut self.upcoming);
+        upcoming.retain(|u| {
+            // Reached: decoding its frame took it on.
+            if u.frame <= job.index || self.pool.is_ready(u.run) || self.pool.is_opening(u.run) {
+                return false;
+            }
+            let entry = match self.sources.known(u.media) {
+                Some(Some(entry)) => entry,
+                Some(None) => return false,
+                None => {
+                    shared.opener.resolve(Lookup {
+                        media: u.media,
+                        revision: self.revision,
+                        resolver: Arc::clone(resolver),
+                        ceiling: self.profile.preview,
+                    });
+                    return true;
+                }
+            };
+            if let Some(stage) = &self.stage
+                && let Some(look) = stage.program.look_of(u.clip)
+                && let Some((Some(grade), _)) = stage.program.grade(look)
+                && let Some(lut) = &grade.lut
+                && shared.luts.try_settings(grade).is_none()
+            {
+                shared.opener.load_lut(lut.clone());
+            }
+            // No room yet (it waits for a decoder to become idle): asked again next frame.
+            let Some(open) = self.pool.prepare(u.run, entry, u.source_time, u.frame) else {
+                return true;
+            };
+            if let Err(open) = shared.opener.open(open.cancelled_by(control.clone())) {
+                // The opener is gone: the session comes back unused.
+                let reply = open_run(*open, &shared.providers, &|_| true);
+                self.pool.accept(reply);
+            }
+            false
+        });
+        self.upcoming = upcoming;
+    }
+
+    // -- looks and titles ------------------------------------------------------------------
+
+    /// Makes the looks `slot` needs, as part of the newest stage (published with the slot). A
+    /// LUT still to load doesn't hold up a clip that has a look already.
+    fn prepare_looks(&mut self, program: &Arc<Program>, slot: &Slot) -> bool {
+        let Some(stage) = self.stage.as_mut() else {
+            return false;
+        };
+        let before = self.before.as_ref().map(|b| (&*b.program, &*b.looks));
+        let mut loading: Vec<PathBuf> = Vec::new();
+        // The table is shared with the present thread; most slots change nothing in it.
+        let mut looks = LookTable::clone(&stage.looks);
+        let changed = looks.prepare_live(
+            slot,
+            program,
+            &self.sources,
+            before,
+            &self.shared.luts,
+            &mut loading,
+        );
+        if changed {
+            stage.looks = Arc::new(looks);
+        }
+        for lut in loading {
+            self.shared.opener.load_lut(lut);
+        }
+        changed
+    }
+
+    /// A LUT arrived: clips waiting for it get their look, also in frames queued or on screen.
+    fn luts_loaded(&mut self) {
+        let Some(program) = self.stage.as_ref().map(|s| Arc::clone(&s.program)) else {
+            return;
+        };
+        let slots: Vec<Arc<Slot>> = {
+            let st = self.shared.lock();
+            let queued = st.queue.iter().map(|q| &q.slot);
+            queued.chain(&st.on_air).cloned().collect()
+        };
+        let mut changed = false;
+        for slot in &slots {
+            changed |= self.prepare_looks(&program, slot);
+        }
+        if changed {
+            let mut st = self.shared.lock();
+            if st.timeline_gen == self.timeline_gen {
+                st.stage.clone_from(&self.stage);
+                st.redraw = true;
+                self.shared.present_cv.notify_all();
+            }
+        }
+    }
+
+    /// Asks for the titles coming up at the size they will be drawn at, and lets the sink
+    /// upload what the frame needs. Returns the device that turned out to be lost, if any.
+    fn prepare_sink(
+        &mut self,
+        job: &Job,
+        program: &Program,
+        slot: &Slot,
+        horizon: &Horizon,
+    ) -> Option<(u64, String)> {
+        let target = self.target?;
+        let size = (target.width, target.height);
+        let late = self.ahead.ready != job.titles_ready && !self.ahead.bindings.is_complete();
+        if job.playing
+            && !program.titles().is_empty()
+            && (!self.title_needs.is_empty()
+                || late
+                || self.ahead.bindings.program() != program.id()
+                || self.ahead.bindings.size() != size)
+        {
+            self.title_needs.clear();
+            let ids: Vec<TitleId> = horizon.titles().collect();
+            self.ahead = Ahead {
+                bindings: self.titles.bind_titles(
+                    TitleHolder::Ahead,
+                    program,
+                    &ids,
+                    size.0,
+                    size.1,
+                ),
+                ready: job.titles_ready,
+            };
+        }
+        let looks = &self.stage.as_ref()?.looks;
+        let plan = bind(slot, looks, &self.ahead.bindings, target);
+        match self.sink.prepare_plan(&plan) {
+            Err(SinkError::DeviceLost(reason)) => Some((target.device, reason)),
+            // Drawing it decides, and reports.
+            Ok(()) | Err(SinkError::TargetChanged | SinkError::Failed(_)) => None,
+        }
+    }
+
+    // -- slots -----------------------------------------------------------------------------
+
+    /// A slot nobody holds, empty, or a new one.
+    fn take_slot(&mut self, program: &Program) -> Arc<Slot> {
+        self.release_slots();
+        let free = self.slots.iter().position(|s| Arc::strong_count(s) == 1);
+        match free {
+            Some(i) => self.slots.swap_remove(i),
+            None => Arc::new(program.slot()),
+        }
+    }
+
+    /// Empties slots nobody holds any more, so their pictures' surfaces can be used again.
+    fn release_slots(&mut self) {
+        for slot in self.slots.iter_mut().filter(|s| is_garbage(s)) {
+            if let Some(slot) = Arc::get_mut(slot) {
+                slot.release();
+                self.unswept = true;
+            }
+        }
+    }
+
+    fn sweep(&mut self) {
+        self.release_slots();
+        self.pool.sweep();
+        self.unswept = false;
+    }
+}
+
+/// Whether nobody but the decode thread holds `slot`, and it still holds pictures.
+fn is_garbage(slot: &Arc<Slot>) -> bool {
+    Arc::strong_count(slot) == 1 && !slot.pictures.is_empty()
+}
+
+fn preferences(sink: &dyn VideoSink, profile: &PowerProfile) -> DecodePreferences {
+    DecodePreferences {
+        hardware: HardwarePreference::Prefer,
+        max_threads: profile.decoder_threads,
+        keep_on_gpu: true,
+        device: sink.device(),
+        // `frames_held` is the pool's to set, for each session.
+        ..DecodePreferences::default()
+    }
+}
+
+/// The file name of the topmost clip that is a file, and whether it is a proxy.
+fn describe(names: &mut Names, sources: &Sources, slot: &Slot) -> (Arc<str>, bool) {
+    let sides = slot.layers.iter().flat_map(|l| l.sides());
+    let source = sides
+        .filter_map(|side| match side.input {
+            Input::File { picture, .. } => slot.requests.get(usize::from(picture.0)),
+            _ => None,
+        })
+        .next()
+        .and_then(|r| r.source)
+        .and_then(|id| sources.get(id));
+    match source {
+        Some(e) => {
+            let name = e.resolved.path.file_name().unwrap_or_default();
+            (names.get(&name.to_string_lossy()), e.resolved.is_proxy)
+        }
+        None => (names.get(""), false),
+    }
+}
+
+/// Fills in request `r` with what decoding `q` did.
+fn record(report: &SlotReport, q: &Queued, r: &mut Interaction) {
+    let ms = |t: Time| t.as_secs_f64() * 1000.0;
+    r.source = Arc::clone(&q.source);
+    r.target_ms = report.target.map(ms);
+    r.pts_ms = report.pts.map(ms);
+    r.next_pts_ms = report.next_pts.map(ms);
+    r.exact = report.exact;
+    r.frames = report.stats.frames;
+    r.hidden = report.stats.frames.saturating_sub(report.stats.returned);
+    r.packets = report.stats.packets;
+    r.seeks = report.stats.seeks;
+    r.decoder = report.decoder;
+    r.decode_ms = q.decode_ms;
+    r.resolve_ms = q.resolve_ms;
+    r.error.clone_from(&q.slot.error);
+}

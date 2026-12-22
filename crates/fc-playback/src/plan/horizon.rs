@@ -84,6 +84,12 @@ impl Horizon {
         self.peak
     }
 
+    /// The titles in view in the frames scanned, except ones over before the playhead: the
+    /// ones to keep resident.
+    pub fn titles(&self) -> impl Iterator<Item = TitleId> + '_ {
+        self.titles.iter().map(|&(title, _)| title)
+    }
+
     /// The first frame not scanned yet.
     pub fn scanned_to(&self) -> i64 {
         self.next

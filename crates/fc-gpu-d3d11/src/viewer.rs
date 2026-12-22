@@ -542,46 +542,58 @@ impl Drop for Viewer {
 
 impl fc_playback::VideoSink for Viewer {
     fn device(&self) -> Option<Arc<dyn fc_media::GpuDevice>> {
-        Some(self.device.clone())
+        Some(Viewer::device(self).clone())
     }
 
-    fn show(
+    fn target(&self, output: OutputEncoding) -> Target {
+        Viewer::target(self, output)
+    }
+
+    fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), fc_playback::SinkError> {
+        Viewer::prepare_plan(self, plan).map_err(Into::into)
+    }
+
+    fn show_plan(
         &self,
-        frame: VideoFrame,
-        look: RenderLook,
-    ) -> Result<fc_playback::SinkPresent, String> {
-        Viewer::show(self, frame, look)
-            .map(|p| fc_playback::SinkPresent {
-                cpu_time: p.cpu_time,
-                zero_copy: p.render.zero_copy,
-                lock_wait: p.render.lock_wait,
-                submit: p.submit,
-            })
-            .map_err(|e| e.to_string())
+        plan: &FramePlan<'_>,
+    ) -> Result<fc_playback::SinkPresent, fc_playback::SinkError> {
+        Ok(Viewer::show_plan(self, plan)?.into())
     }
 
-    fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
-        self.clear()
-            .map(|p| fc_playback::SinkPresent {
-                cpu_time: p.cpu_time,
-                submit: p.submit,
-                ..Default::default()
-            })
-            .map_err(|e| e.to_string())
+    fn show_gap(&self) -> Result<fc_playback::SinkPresent, fc_playback::SinkError> {
+        let info = self.clear()?;
+        self.release_all();
+        Ok(info.into())
     }
 
-    fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
-        Viewer::set_preview_quality(self, quality, redraw);
+    fn set_preview_quality(&self, quality: PreviewQuality, _: bool) -> bool {
+        // The engine redraws: the viewer holds no frame of a plan.
+        Viewer::set_preview_quality(self, quality, false);
         true
     }
 
-    /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
-    /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
-    /// against its deadline. Software frames left nothing queued.
-    fn prepare(&self, frame: &VideoFrame) {
-        if frame.is_gpu() {
-            // SAFETY: submitting recorded work on the device's immediate context.
-            unsafe { self.device.context.Flush() };
+    fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.set_on_target_change(move || listener());
+    }
+}
+
+impl From<PresentInfo> for fc_playback::SinkPresent {
+    fn from(p: PresentInfo) -> Self {
+        fc_playback::SinkPresent {
+            cpu_time: p.cpu_time,
+            zero_copy: p.render.zero_copy,
+            lock_wait: p.render.lock_wait,
+            submit: p.submit,
+        }
+    }
+}
+
+impl From<RenderError> for fc_playback::SinkError {
+    fn from(e: RenderError) -> Self {
+        match &e {
+            RenderError::TargetChanged => fc_playback::SinkError::TargetChanged,
+            RenderError::DeviceLost(_) => fc_playback::SinkError::DeviceLost(e.to_string()),
+            _ => fc_playback::SinkError::Failed(e.to_string()),
         }
     }
 }
