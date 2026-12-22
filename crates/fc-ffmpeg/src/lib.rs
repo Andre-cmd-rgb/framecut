@@ -22,7 +22,10 @@ mod frames;
 mod gain;
 mod hw;
 mod log;
+#[cfg(test)]
+mod malformed_tests;
 mod probe;
+mod raw;
 #[cfg(test)]
 mod testutil;
 mod times;
@@ -338,10 +341,12 @@ pub(crate) fn open_input_for_decoding_with(
     let complete = input.streams().all(|s| {
         // SAFETY: parameters of a stream of an open input.
         let par = unsafe { &*s.parameters().as_ptr() };
-        let known = par.codec_id != ffi::AVCodecID::AV_CODEC_ID_NONE;
-        match par.codec_type {
-            ffi::AVMediaType::AVMEDIA_TYPE_VIDEO => known && par.width > 0 && par.height > 0,
-            ffi::AVMediaType::AVMEDIA_TYPE_AUDIO => known && par.sample_rate > 0,
+        // SAFETY: the same parameters.
+        let (id, medium) = unsafe { (raw::codec_id(par), raw::media_type(par)) };
+        let known = id != ffi::AVCodecID::AV_CODEC_ID_NONE as i32;
+        match medium {
+            raw::VIDEO => known && par.width > 0 && par.height > 0,
+            raw::AUDIO => known && par.sample_rate > 0,
             // Timecode and metadata tracks are never decoded.
             _ => true,
         }
@@ -351,6 +356,15 @@ pub(crate) fn open_input_for_decoding_with(
     } else {
         open_input_with(path, interrupt)
     }
+}
+
+/// FFmpeg's decoder for a codec id.
+pub(crate) fn decoder_for(id: i32) -> Result<ffmpeg_next::Codec, MediaError> {
+    let codec = raw::find_decoder(id).ok_or_else(|| {
+        MediaError::Unsupported(format!("no decoder for {}", raw::codec_name(id)))
+    })?;
+    // SAFETY: a codec of libavcodec's static list.
+    Ok(unsafe { ffmpeg_next::Codec::wrap(codec) })
 }
 
 /// Tells the demuxer to skip every stream but `keep`, so it doesn't read their data where the

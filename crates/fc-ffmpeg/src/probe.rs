@@ -28,9 +28,9 @@ use fc_media::{
     AudioStreamInfo, MediaError, SourceDescription, StreamDescription, StreamKind, VideoStreamInfo,
 };
 use ffmpeg_next::ffi;
-use ffmpeg_next::media::Type as Medium;
 
 use crate::convert::{self, NOPTS, cstr};
+use crate::raw::{self, read_enum, write_enum};
 use crate::{AVERROR_EAGAIN, log, open_container, open_input};
 
 /// Which path [`probe_with_mode`] took.
@@ -135,40 +135,6 @@ const PACKET_DECODERS: [(&CStr, bool); 4] = [
     (c"aac", false),
 ];
 
-// Enum fields are read and written as numbers: decoders store what the bitstream says (ProRes
-// copies header bytes), which need not be a variant of the bindings' enums.
-const _: () = assert!(
-    size_of::<ffi::AVColorRange>() == 4
-        && size_of::<ffi::AVColorPrimaries>() == 4
-        && size_of::<ffi::AVColorTransferCharacteristic>() == 4
-        && size_of::<ffi::AVColorSpace>() == 4
-        && size_of::<ffi::AVChromaLocation>() == 4
-        && size_of::<ffi::AVPixelFormat>() == 4
-        && size_of::<ffi::AVSampleFormat>() == 4
-        && size_of::<ffi::AVDiscard>() == 4
-        && size_of::<ffi::AVStreamGroupParamsType>() == 4
-);
-
-/// Reads a 4-byte C enum field as its number.
-///
-/// # Safety
-///
-/// `field` points to a live 4-byte enum field.
-unsafe fn read_enum<E>(field: *const E) -> i32 {
-    // SAFETY: per the contract; the sizes are checked above.
-    unsafe { field.cast::<i32>().read() }
-}
-
-/// Writes a number into a 4-byte C enum field.
-///
-/// # Safety
-///
-/// `field` points to a live, writable 4-byte enum field.
-unsafe fn write_enum<E>(field: *mut E, value: i32) {
-    // SAFETY: per the contract; the sizes are checked above.
-    unsafe { field.cast::<i32>().write(value) }
-}
-
 /// What the replay knows about one stream.
 struct Track {
     st: *mut ffi::AVStream,
@@ -259,7 +225,6 @@ unsafe fn replay_stream_info(ic: *mut ffi::AVFormatContext) -> Replayed<()> {
 ///
 /// `ic` is an open input format context.
 unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
-    use ffi::AVMediaType as M;
     // SAFETY: per the contract.
     unsafe {
         let mut tracks = Vec::with_capacity((*ic).nb_streams as usize);
@@ -283,32 +248,32 @@ unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
             if (*st).disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 {
                 return Err("attached picture");
             }
-            let id = (*par).codec_id;
-            let media = match (*par).codec_type {
-                M::AVMEDIA_TYPE_VIDEO => {
-                    if !VIDEO_CODECS.contains(&id) {
+            let id = raw::codec_id(par);
+            let media = match raw::media_type(par) {
+                raw::VIDEO => {
+                    if !VIDEO_CODECS.iter().any(|&c| c as i32 == id) {
                         return Err("video codec not replayed");
                     }
                     let (r, a) = ((*st).r_frame_rate, (*st).avg_frame_rate);
                     if r.num <= 0 || r.den <= 0 || a.num <= 0 || a.den <= 0 {
                         return Err("video stream without frame rates");
                     }
-                    if id != ffi::AVCodecID::AV_CODEC_ID_PRORES
+                    if id != ffi::AVCodecID::AV_CODEC_ID_PRORES as i32
                         && ((*par).extradata.is_null() || (*par).extradata_size <= 0)
                     {
                         return Err("video stream without decoder configuration");
                     }
                     true
                 }
-                M::AVMEDIA_TYPE_AUDIO => {
-                    if !AUDIO_CODECS.contains(&id) {
+                raw::AUDIO => {
+                    if !AUDIO_CODECS.iter().any(|&c| c as i32 == id) {
                         return Err("audio codec not replayed");
                     }
                     true
                 }
                 // Timecode and metadata tracks: nothing decodes them.
-                M::AVMEDIA_TYPE_DATA => {
-                    if !ffi::avcodec_find_decoder(id).is_null() {
+                raw::DATA => {
+                    if raw::find_decoder(id).is_some() {
                         return Err("data stream with a decoder");
                     }
                     false
@@ -513,32 +478,32 @@ impl Drop for Frame {
 /// `c` is a live codec context.
 unsafe fn has_codec_parameters(c: *const ffi::AVCodecContext) -> bool {
     use ffi::AVCodecID as C;
-    use ffi::AVMediaType as M;
-    // SAFETY: per the contract. Codec id and type come from the stream parameters the demuxer
-    // set; formats are read as numbers.
+    // SAFETY: per the contract.
     unsafe {
-        let (id, kind) = ((*c).codec_id, (*c).codec_type);
-        if id == C::AV_CODEC_ID_NONE && kind != M::AVMEDIA_TYPE_DATA {
+        let id = read_enum(ptr::addr_of!((*c).codec_id));
+        let kind = read_enum(ptr::addr_of!((*c).codec_type));
+        if id == C::AV_CODEC_ID_NONE as i32 && kind != raw::DATA {
             return false;
         }
         match kind {
-            M::AVMEDIA_TYPE_AUDIO => {
-                let determinable_frame_size = matches!(
-                    id,
-                    C::AV_CODEC_ID_MP1
-                        | C::AV_CODEC_ID_MP2
-                        | C::AV_CODEC_ID_MP3
-                        | C::AV_CODEC_ID_CODEC2
-                );
+            raw::AUDIO => {
+                let determinable_frame_size = [
+                    C::AV_CODEC_ID_MP1,
+                    C::AV_CODEC_ID_MP2,
+                    C::AV_CODEC_ID_MP3,
+                    C::AV_CODEC_ID_CODEC2,
+                ]
+                .iter()
+                .any(|&c| c as i32 == id);
                 // DTS also needs a decoded frame; it isn't replayed.
                 !((*c).frame_size == 0 && determinable_frame_size)
                     && read_enum(ptr::addr_of!((*c).sample_fmt))
                         != ffi::AVSampleFormat::AV_SAMPLE_FMT_NONE as i32
                     && (*c).sample_rate != 0
                     && (*c).ch_layout.nb_channels != 0
-                    && id != C::AV_CODEC_ID_DTS
+                    && id != C::AV_CODEC_ID_DTS as i32
             }
-            M::AVMEDIA_TYPE_VIDEO => {
+            raw::VIDEO => {
                 (*c).width != 0
                     && read_enum(ptr::addr_of!((*c).pix_fmt))
                         != ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
@@ -550,32 +515,21 @@ unsafe fn has_codec_parameters(c: *const ffi::AVCodecContext) -> bool {
 
 /// `find_probe_decoder`: FFmpeg's own H.264 decoder, else the registered decoder for the
 /// codec, avoiding one that asks not to be used for probing.
-fn find_probe_decoder(id: ffi::AVCodecID) -> *const ffi::AVCodec {
+fn find_probe_decoder(id: i32) -> *const ffi::AVCodec {
     let avoid = (ffi::AV_CODEC_CAP_AVOID_PROBING | ffi::AV_CODEC_CAP_EXPERIMENTAL) as c_int;
-    // SAFETY: lookups in libavcodec's static codec list.
-    unsafe {
-        if id == ffi::AVCodecID::AV_CODEC_ID_H264 {
-            return ffi::avcodec_find_decoder_by_name(c"h264".as_ptr());
-        }
-        let codec = ffi::avcodec_find_decoder(id);
-        if codec.is_null() || (*codec).capabilities & ffi::AV_CODEC_CAP_AVOID_PROBING as c_int == 0
-        {
-            return codec;
-        }
-        let mut iter = ptr::null_mut();
-        loop {
-            let probe = ffi::av_codec_iterate(&mut iter);
-            if probe.is_null() {
-                return codec;
-            }
-            if (*probe).id == id
-                && ffi::av_codec_is_decoder(probe) != 0
-                && (*probe).capabilities & avoid == 0
-            {
-                return probe;
-            }
-        }
+    if id == ffi::AVCodecID::AV_CODEC_ID_H264 as i32 {
+        // SAFETY: a lookup in libavcodec's static codec list.
+        return unsafe { ffi::avcodec_find_decoder_by_name(c"h264".as_ptr()) };
     }
+    let Some(codec) = raw::find_decoder(id) else {
+        return ptr::null();
+    };
+    if codec.capabilities & ffi::AV_CODEC_CAP_AVOID_PROBING as c_int == 0 {
+        return codec;
+    }
+    raw::decoders(id)
+        .find(|c| c.capabilities & avoid == 0)
+        .unwrap_or(codec)
 }
 
 /// Opens the decoder the way `avformat_find_stream_info` does: one thread, no `lowres`.
@@ -586,7 +540,7 @@ fn find_probe_decoder(id: ffi::AVCodecID) -> *const ffi::AVCodec {
 unsafe fn open_like_probe(c: *mut ffi::AVCodecContext) -> Replayed<()> {
     // SAFETY: per the contract; the options dictionary is freed before returning.
     unsafe {
-        let codec = find_probe_decoder((*c).codec_id);
+        let codec = find_probe_decoder(read_enum(ptr::addr_of!((*c).codec_id)));
         if codec.is_null() {
             return Err("no decoder");
         }
@@ -685,7 +639,7 @@ unsafe fn would_decode_first(c: *const ffi::AVCodecContext) -> bool {
         let channel_conf =
             (*(*c).codec).capabilities & ffi::AV_CODEC_CAP_CHANNEL_CONF as c_int != 0;
         !has_codec_parameters(c)
-            || (*c).codec_id == ffi::AVCodecID::AV_CODEC_ID_H264
+            || read_enum(ptr::addr_of!((*c).codec_id)) == ffi::AVCodecID::AV_CODEC_ID_H264 as i32
             || channel_conf
     }
 }
@@ -872,10 +826,7 @@ unsafe fn update_stream_timings(ic: *mut ffi::AVFormatContext) {
         for i in 0..(*ic).nb_streams as usize {
             let st = *(*ic).streams.add(i);
             let tb = (*st).time_base;
-            let text = matches!(
-                (*(*st).codecpar).codec_type,
-                ffi::AVMediaType::AVMEDIA_TYPE_SUBTITLE | ffi::AVMediaType::AVMEDIA_TYPE_DATA
-            );
+            let text = matches!(raw::media_type((*st).codecpar), raw::SUBTITLE | raw::DATA);
             if (*st).start_time != NOPTS && tb.den != 0 {
                 let start1 = ffi::av_rescale_q((*st).start_time, tb, q);
                 if text {
@@ -1014,16 +965,12 @@ fn describe(
         // are no variant of their enums.
         // SAFETY: parameters stay valid while `input` lives.
         let par = unsafe { params.as_ptr() };
-        // SAFETY: fields of live parameters; FFmpeg's name lookups accept any codec and
-        // profile and return static strings or null.
-        let (codec, profile, codec_tag) = unsafe {
-            let id = (*par).codec_id;
-            let profile = (*par).profile;
+        // SAFETY: fields of live parameters.
+        let (id, medium, profile, codec_tag) = unsafe {
             (
-                cstr(ffi::avcodec_get_name(id)).unwrap_or_default(),
-                (profile != ffi::AV_PROFILE_UNKNOWN)
-                    .then(|| cstr(ffi::avcodec_profile_name(id, profile)))
-                    .flatten(),
+                raw::codec_id(par),
+                raw::media_type(par),
+                (*par).profile,
                 (*par).codec_tag,
             )
         };
@@ -1034,9 +981,9 @@ fn describe(
                 .collect::<String>()
         });
 
-        let kind = match params.medium() {
+        let kind = match medium {
             // SAFETY: fields of live parameters; the enum fields are read as numbers.
-            Medium::Video => unsafe {
+            raw::VIDEO => unsafe {
                 let pix = convert::pix_fmt((*par).format);
                 let sar = convert::rational((*par).sample_aspect_ratio)
                     .filter(|r| r.is_positive())
@@ -1055,7 +1002,7 @@ fn describe(
             // SAFETY: fields of live parameters; the layout description is written into a
             // buffer of the given size, NUL-terminated, and the sample format name lookup
             // accepts any variant.
-            Medium::Audio => unsafe {
+            raw::AUDIO => unsafe {
                 let fmt = convert::sample_fmt((*par).format);
                 let mut layout_buf = [0 as std::os::raw::c_char; 64];
                 let n = ffi::av_channel_layout_describe(
@@ -1065,12 +1012,13 @@ fn describe(
                 );
                 StreamKind::Audio(AudioStreamInfo {
                     sample_rate: (*par).sample_rate.max(0) as u32,
-                    channels: (*par).ch_layout.nb_channels.max(0) as u16,
+                    channels: u16::try_from((*par).ch_layout.nb_channels.max(0))
+                        .unwrap_or(u16::MAX),
                     channel_layout: (n > 0).then(|| cstr(layout_buf.as_ptr())).flatten(),
                     sample_format: cstr(ffi::av_get_sample_fmt_name(fmt)).unwrap_or_default(),
                 })
             },
-            Medium::Data | Medium::Attachment | Medium::Subtitle => StreamKind::Data,
+            raw::DATA | raw::ATTACHMENT | raw::SUBTITLE => StreamKind::Data,
             _ => StreamKind::Unknown,
         };
 
@@ -1081,8 +1029,8 @@ fn describe(
             start: convert::ts(stream.start_time(), tb),
             duration: convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO),
             frame_count: (frames > 0).then_some(frames as u64),
-            codec,
-            profile,
+            codec: raw::codec_name(id),
+            profile: raw::profile_name(id, profile),
             codec_tag,
             kind,
             // SAFETY: the stream's metadata, live while `input` lives.

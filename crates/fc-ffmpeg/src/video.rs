@@ -31,8 +31,9 @@ use crate::convert::{self, NOPTS, RawColor, cstr};
 use crate::damage::{self, PacketTag, PictureWatch, Reading};
 use crate::frames::{FfmpegCpuFrame, FfmpegHwFrame, OwnedFrame};
 use crate::hw::{self, DeviceKey, FormatKey, HwDevice, HwDeviceKind};
+use crate::raw::{self, read_enum};
 use crate::{
-    AVERROR_EAGAIN, PROVIDER, av_err, discard_other_streams, ff_err, io_failure,
+    AVERROR_EAGAIN, PROVIDER, av_err, decoder_for, discard_other_streams, ff_err, io_failure,
     open_input_for_decoding_with, read_packet,
 };
 
@@ -200,7 +201,7 @@ impl Seek {
     fn new(goal: Goal, tb: TimeBase) -> Seek {
         Seek {
             goal,
-            asked: goal.time().to_ticks(tb, Rounding::Down),
+            asked: convert::seek_ticks(goal.time(), tb),
             landing: None,
             earliest: None,
             tries: 0,
@@ -243,6 +244,10 @@ const FURTHER_BACK: Rational = Rational::from_int(1);
 const GO_ON_AHEAD: Rational = Rational::from_int(2);
 
 const REJECTED: &str = "the GPU decoder rejected this stream (profile or chroma format)";
+
+/// The largest picture decoded: 16384x8192, more than any camera's. A damaged header can ask
+/// for one that fills the memory several times over.
+const MAX_PIXELS: i64 = 16384 * 8192;
 
 struct Decoder {
     // Owns the AVCodecContext.
@@ -358,12 +363,11 @@ fn format_key(
     params: &ffmpeg_next::codec::Parameters,
     codec: *const ffi::AVCodec,
 ) -> Option<FormatKey> {
+    const NONE: i32 = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
     // SAFETY: parameters of a stream of an open input.
     let par = unsafe { &*params.as_ptr() };
     let mut key = FormatKey::of(par);
-    if key.format == ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
-        || key.profile == ffi::AV_PROFILE_UNKNOWN
-    {
+    if key.format == NONE || key.profile == ffi::AV_PROFILE_UNKNOWN {
         let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone()).ok()?;
         // SAFETY: a fresh context opened with one thread, read, then freed by its wrapper.
         unsafe {
@@ -372,17 +376,16 @@ fn format_key(
             if ffi::avcodec_open2(raw, codec, ptr::null_mut()) < 0 {
                 return None;
             }
-            if (*raw).pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-                key.format = (*raw).pix_fmt as i32;
+            let format = read_enum(ptr::addr_of!((*raw).pix_fmt));
+            if format != NONE {
+                key.format = format;
             }
             if (*raw).profile != ffi::AV_PROFILE_UNKNOWN {
                 key.profile = (*raw).profile;
             }
         }
     }
-    (key.format != ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
-        && key.profile != ffi::AV_PROFILE_UNKNOWN)
-        .then_some(key)
+    (key.format != NONE && key.profile != ffi::AV_PROFILE_UNKNOWN).then_some(key)
 }
 
 fn open_decoder(
@@ -402,13 +405,10 @@ fn open_decoder(
     // SAFETY: as above. Decoders need the stream time base to compute frame durations and to
     // shift timestamps for skipped samples or frames.
     unsafe { (*raw).pkt_timebase = st.time_base().into() };
-    // SAFETY: lookup by the context's codec id.
-    let codec = unsafe { ffi::avcodec_find_decoder((*raw).codec_id) };
-    if codec.is_null() {
-        // SAFETY: name lookup accepts any codec id.
-        let name = cstr(unsafe { ffi::avcodec_get_name((*raw).codec_id) }).unwrap_or_default();
-        return Err(MediaError::Unsupported(format!("no decoder for {name}")));
-    }
+    // SAFETY: parameters of a stream of an open input.
+    let decoder = decoder_for(unsafe { raw::codec_id(params.as_ptr()) })?;
+    // SAFETY: a codec of libavcodec's static list.
+    let codec = unsafe { decoder.as_ptr() };
 
     let mut hw = None;
     let mut gpu_frames = false;
@@ -476,13 +476,16 @@ fn open_decoder(
     // SAFETY: the context is not open yet. The tags outlive it: it is dropped before them,
     // here when opening fails and in the `Decoder` otherwise.
     unsafe { (*raw).opaque = &raw const tags[0] as *mut c_void };
+    // SAFETY: as above.
+    unsafe { (*raw).max_pixels = MAX_PIXELS };
     ctx.set_threading(ffmpeg_next::codec::threading::Config {
         kind: ffmpeg_next::codec::threading::Type::Frame,
         count: threads as usize,
     });
     let inner = ctx
         .decoder()
-        .video()
+        .open_as(decoder)
+        .and_then(|d| d.video())
         .map_err(|e| ff_err("open decoder", e))?;
     Ok((
         Decoder {
@@ -571,15 +574,16 @@ impl FfmpegVideoSession {
                 file: path.into(),
                 index: stream,
             })?;
-        if st.parameters().medium() != ffmpeg_next::media::Type::Video {
+        let params = st.parameters();
+        // SAFETY: parameters of a stream of an open input.
+        if unsafe { raw::media_type(params.as_ptr()) } != raw::VIDEO {
             return Err(MediaError::Unsupported(format!(
                 "stream {stream} is not video"
             )));
         }
         let tb = convert::time_base(st.time_base().into())
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
-        let params = st.parameters();
-        // SAFETY: parameters of a stream of an open input.
+        // SAFETY: as above.
         let (sets, container_color) = unsafe {
             let par = &*params.as_ptr();
             (extradata(par).to_vec(), convert::codecpar_color(par))
@@ -681,10 +685,13 @@ impl FfmpegVideoSession {
         // SAFETY: the open decoder's context.
         let ctx = unsafe { &*self.decoder.inner.as_ptr() };
         let new = extradata(par);
+        // SAFETY: live parameters.
+        let id = unsafe { raw::codec_id(par) };
+        let one_of = |ids: &[Id]| ids.iter().any(|&i| i as i32 == id);
         let same_sets = new == self.extradata;
         // Of the decoders FFmpeg has, these take new parameter sets with a packet. Without
         // any, the stream's packets may not even be framed like the last one's.
-        let takes_sets = matches!(par.codec_id, Id::AV_CODEC_ID_H264 | Id::AV_CODEC_ID_HEVC);
+        let takes_sets = one_of(&[Id::AV_CODEC_ID_H264, Id::AV_CODEC_ID_HEVC]);
         if !same_sets && (!takes_sets || new.is_empty()) {
             return false;
         }
@@ -698,10 +705,11 @@ impl FfmpegVideoSession {
         // says nothing, and there is no way to take them back (each decoding thread has its
         // own). Then both must come out the same: the same containers' tags, with streams
         // that say the same, or that say what the container does.
-        let says = matches!(
-            par.codec_id,
-            Id::AV_CODEC_ID_HEVC | Id::AV_CODEC_ID_PRORES | Id::AV_CODEC_ID_AV1
-        );
+        let says = one_of(&[
+            Id::AV_CODEC_ID_HEVC,
+            Id::AV_CODEC_ID_PRORES,
+            Id::AV_CODEC_ID_AV1,
+        ]);
         // SAFETY: as above.
         let kept = unsafe { convert::context_color(ctx) };
         says || color == self.container_color
@@ -984,14 +992,12 @@ impl FfmpegVideoSession {
         }
         let mut input = opened?;
         let same = input.stream(self.stream).is_some_and(|st| {
-            // SAFETY: parameters of a stream of an open input, and the open decoder's codec.
-            let (par, codec) = unsafe {
-                (
-                    &*st.parameters().as_ptr(),
-                    (*self.decoder.inner.as_ptr()).codec_id,
-                )
+            // SAFETY: parameters of a stream of an open input, and the open decoder.
+            let same_codec = unsafe {
+                raw::codec_id(st.parameters().as_ptr())
+                    == raw::context_codec_id(&*self.decoder.inner.as_ptr())
             };
-            par.codec_id == codec && convert::time_base(st.time_base().into()) == Some(self.tb)
+            same_codec && convert::time_base(st.time_base().into()) == Some(self.tb)
         });
         if !same {
             return Err(ff_err(
@@ -1136,10 +1142,11 @@ impl FfmpegVideoSession {
                 }
                 // SAFETY: hardware frames carry a frames context describing the software layout.
                 let sw = unsafe {
-                    (*((*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext)).sw_format
+                    let frames = (*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext;
+                    read_enum(ptr::addr_of!((*frames).sw_format))
                 };
                 (
-                    convert::pixel_layout(sw),
+                    convert::pixel_layout(convert::pix_fmt(sw)),
                     FrameData::Gpu(Arc::new(FfmpegHwFrame::new(frame, kind))),
                 )
             }
@@ -1157,12 +1164,12 @@ impl FfmpegVideoSession {
                 }
                 (
                     convert::pixel_layout(convert::pix_fmt(cpu.get().format)),
-                    FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(cpu))),
+                    FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(cpu)?)),
                 )
             }
             None => (
                 convert::pixel_layout(convert::pix_fmt(f.format)),
-                FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(frame))),
+                FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(frame)?)),
             ),
         };
         Ok(VideoFrame {
@@ -1334,11 +1341,14 @@ pub(crate) fn best_ts(f: &ffi::AVFrame) -> i64 {
 /// on the GPU at all), so it takes a new decoder.
 fn same_layout(ctx: &ffi::AVCodecContext, profile: i32, layout: i32) -> bool {
     const NONE: i32 = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
-    let old = if ctx.sw_pix_fmt as i32 != NONE {
-        ctx.sw_pix_fmt
-    } else {
-        ctx.pix_fmt
-    } as i32;
+    // SAFETY: fields of a live context.
+    let (software, any) = unsafe {
+        (
+            read_enum(ptr::addr_of!(ctx.sw_pix_fmt)),
+            read_enum(ptr::addr_of!(ctx.pix_fmt)),
+        )
+    };
+    let old = if software != NONE { software } else { any };
     let same = |a: i32, b: i32, unknown: i32| a == b || a == unknown || b == unknown;
     same(profile, ctx.profile, ffi::AV_PROFILE_UNKNOWN) && same(layout, old, NONE)
 }
@@ -1415,7 +1425,9 @@ impl VideoSession for FfmpegVideoSession {
         let params = st.parameters();
         // SAFETY: parameters of an open input and the decoder's open context.
         let (par, ctx) = unsafe { (&*params.as_ptr(), &*self.decoder.inner.as_ptr()) };
-        if par.codec_type != ffi::AVMediaType::AVMEDIA_TYPE_VIDEO || par.codec_id != ctx.codec_id {
+        // SAFETY: as above.
+        let (medium, id) = unsafe { (raw::media_type(par), raw::codec_id(par)) };
+        if medium != raw::VIDEO || id != raw::context_codec_id(ctx) {
             return Ok(false);
         }
         // The new stream's profile and layout, which MOV headers often leave out.

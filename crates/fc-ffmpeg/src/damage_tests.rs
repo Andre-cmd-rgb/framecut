@@ -251,7 +251,7 @@ fn samples_without_data_are_passed_over() {
 
 /// A movie with two seconds of sound, from the writer: AAC starts with priming samples and
 /// ends with padding, both hidden by an edit list. `None` without the encoders.
-fn movie(name: &str) -> Option<TempFile> {
+pub(crate) fn movie(name: &str) -> Option<TempFile> {
     let clip = Clip::new(Encoder::ProRes);
     let file = TempFile::new(&format!("{name}.mov"));
     let spec = WriterSpec {

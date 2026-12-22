@@ -4,7 +4,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
-use fc_core::{Rational, Rounding, Time, TimeBase};
+use fc_core::{Rational, Time, TimeBase};
 use fc_media::{AudioBlock, AudioFormat, AudioSession, DamageKind, DamagePolicy, MediaError};
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
@@ -13,9 +13,10 @@ use ffmpeg_next::packet::Ref as _;
 use crate::convert::{self, NOPTS};
 use crate::damage::{self, Reading};
 use crate::frames::OwnedFrame;
+use crate::raw;
 use crate::{
-    AVERROR_EAGAIN, av_err, discard_other_streams, ff_err, io_failure, open_input_for_decoding,
-    read_packet,
+    AVERROR_EAGAIN, av_err, decoder_for, discard_other_streams, ff_err, io_failure,
+    open_input_for_decoding, read_packet,
 };
 
 /// Output frames asked of the resampler per call when emptying it at the end of a stream.
@@ -29,6 +30,14 @@ const MIN_PREROLL_SAMPLES: i64 = 2048;
 /// Damaged packets skipped in a row before decoding gives up: a few minutes of sound at the
 /// usual packet sizes. Past that the file is not worth reading to its end.
 const MAX_SKIPPED: u32 = 8192;
+
+/// Sample rates sound is recorded at, from telephone lines to DSD. A damaged header can say
+/// anything: one hertz would turn a packet into hours of sound, billions into a filter that
+/// fills the memory.
+const SAMPLE_RATES: std::ops::RangeInclusive<i32> = 1_000..=4_000_000;
+
+/// Samples a frame may become: minutes at any rate, far more than a packet holds.
+const MAX_BLOCK_FRAMES: usize = 1 << 24;
 
 /// A resampler for one input layout, format and rate.
 struct Resampler {
@@ -139,7 +148,12 @@ impl FfmpegAudioSession {
                 file: path.into(),
                 index: stream,
             })?;
-        if st.parameters().medium() != ffmpeg_next::media::Type::Audio {
+        let params = st.parameters();
+        // SAFETY: parameters of a stream of an open input.
+        let par = unsafe { &*params.as_ptr() };
+        // SAFETY: as above.
+        let (medium, codec) = unsafe { (raw::media_type(par), raw::codec_id(par)) };
+        if medium != raw::AUDIO {
             return Err(MediaError::Unsupported(format!(
                 "stream {stream} is not audio"
             )));
@@ -148,15 +162,14 @@ impl FfmpegAudioSession {
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
         let start = convert::ts(st.start_time(), tb).unwrap_or(Time::ZERO);
         let preroll = {
-            // SAFETY: parameters of a stream of an open input.
-            let par = unsafe { &*st.parameters().as_ptr() };
             let samples = i64::from(par.seek_preroll)
                 .max(2 * i64::from(par.frame_size))
                 .max(MIN_PREROLL_SAMPLES);
             let rate = i64::from(par.sample_rate.max(1));
             Time::from_seconds(Rational::new(samples, rate))
         };
-        let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(st.parameters())
+        let codec = decoder_for(codec)?;
+        let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone())
             .map_err(|e| ff_err("audio decoder context", e))?;
         // Without the packet time base, AAC priming samples are skipped but the timestamps
         // are not shifted, so audio would start 160 samples early on the test clips.
@@ -165,7 +178,8 @@ impl FfmpegAudioSession {
         discard_other_streams(&mut input, index);
         let decoder = ctx
             .decoder()
-            .audio()
+            .open_as(codec)
+            .and_then(|d| d.audio())
             .map_err(|e| ff_err("open audio decoder", e))?;
         Ok(FfmpegAudioSession {
             input,
@@ -331,6 +345,12 @@ impl FfmpegAudioSession {
         if let Some(r) = self.swr.as_ref().filter(|r| r.accepts(f)) {
             return Ok(r.ctx);
         }
+        if !SAMPLE_RATES.contains(&f.sample_rate) {
+            return Err(ff_err(
+                "audio resampler",
+                format!("damaged sample rate {}", f.sample_rate),
+            ));
+        }
         self.swr = None;
         // SAFETY: zeroed is a valid empty layout; filled by av_channel_layout_default/copy.
         let mut out_layout: ffi::AVChannelLayout = unsafe { std::mem::zeroed() };
@@ -376,6 +396,12 @@ impl FfmpegAudioSession {
         let ch = self.format.channels as usize;
         // SAFETY: valid resampler.
         let capacity = unsafe { ffi::swr_get_out_samples(swr, f.nb_samples) }.max(0) as usize;
+        if capacity > MAX_BLOCK_FRAMES {
+            return Err(ff_err(
+                "audio resampler",
+                format!("{} samples in one frame", f.nb_samples),
+            ));
+        }
         let mut out = vec![0f32; capacity * ch];
         let out_ptr = out.as_mut_ptr() as *mut u8;
         // SAFETY: valid resampler.
@@ -477,7 +503,7 @@ impl AudioSession for FfmpegAudioSession {
                 ffi::av_seek_frame(
                     input.as_mut_ptr(),
                     self.stream as i32,
-                    t.to_ticks(self.tb, Rounding::Down),
+                    convert::seek_ticks(t, self.tb),
                     ffi::AVSEEK_FLAG_BACKWARD,
                 )
             }
@@ -497,7 +523,7 @@ impl AudioSession for FfmpegAudioSession {
         self.seek_target = Some(time);
         (self.unsure, self.held, self.heard) = (None, None, false);
         if let Some(s) = &mut self.strict {
-            s.restart(Some(from.to_ticks(self.tb, Rounding::Down)));
+            s.restart(Some(convert::seek_ticks(from, self.tb)));
         }
         // Every packet of an audio stream is a seek point, so decoding resumes at about
         // `from`; the best guess for a first frame without a timestamp.
@@ -521,17 +547,22 @@ impl AudioSession for FfmpegAudioSession {
                 return Ok(Some(block));
             };
             let rate = Rational::from_int(i64::from(self.format.sample_rate));
-            let end =
-                block.start + Time::from_seconds(Rational::from_int(block.frames() as i64) / rate);
-            if end <= target {
+            // The block ends where the next one would start.
+            if self.next_start <= target {
                 continue;
             }
             // Trim the samples before the target.
-            let skip = ((target - block.start).seconds() * rate).floor().max(0) as usize;
-            let ch = self.format.channels as usize;
+            let too_far = |e| ff_err("audio time", e);
+            let early = target.checked_sub(block.start).map_err(too_far)?;
+            let skip = early.checked_scale(rate).map_err(too_far)?;
+            let skip = skip.seconds().floor().clamp(0, block.frames() as i64);
             if skip > 0 {
-                block.samples = Arc::from(&block.samples[skip * ch..]);
-                block.start += Time::from_seconds(Rational::from_int(skip as i64) / rate);
+                let ch = self.format.channels as usize;
+                block.samples = Arc::from(&block.samples[skip as usize * ch..]);
+                block.start = block
+                    .start
+                    .checked_add(Time::from_seconds(Rational::from_int(skip) / rate))
+                    .map_err(too_far)?;
             }
             self.seek_target = None;
             return Ok(Some(block));
@@ -575,7 +606,7 @@ mod tests {
         b.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
         b.extend_from_slice(&channels.to_le_bytes());
         b.extend_from_slice(&rate.to_le_bytes());
-        b.extend_from_slice(&(rate * u32::from(channels) * 4).to_le_bytes());
+        b.extend_from_slice(&rate.wrapping_mul(u32::from(channels) * 4).to_le_bytes());
         b.extend_from_slice(&(channels * 4).to_le_bytes());
         b.extend_from_slice(&32u16.to_le_bytes());
         b.extend_from_slice(b"data");
@@ -620,6 +651,19 @@ mod tests {
                 Ok(None) => return (out, Ok(())),
                 Err(e) => return (out, Err(e)),
             }
+        }
+    }
+
+    #[test]
+    fn sample_rates_no_sound_has_are_refused() {
+        for rate in [1, 999, 4_000_001, i32::MAX as u32] {
+            let path = crate::testutil::TempFile::new(&format!("rate-{rate}.wav"));
+            write_wav(&path, rate, 2, &[0.5; 8192], 0);
+            crate::init();
+            let format = AudioFormat::STEREO_48K;
+            let opened = FfmpegAudioSession::open(&path, 0, format, DamagePolicy::Tolerate);
+            let e = opened.and_then(|mut s| s.next_block()).unwrap_err();
+            assert!(e.to_string().contains("sample rate"), "{rate}: {e}");
         }
     }
 

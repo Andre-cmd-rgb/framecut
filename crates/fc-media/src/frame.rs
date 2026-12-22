@@ -118,7 +118,7 @@ pub struct VideoFrame {
 impl VideoFrame {
     /// End of this frame's display interval, if its duration is known.
     pub fn end(&self) -> Option<Time> {
-        self.duration.map(|d| self.pts + d)
+        self.pts.checked_add(self.duration?).ok()
     }
 
     pub fn is_gpu(&self) -> bool {

@@ -23,6 +23,7 @@ use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
 
 use crate::convert::{self, NOPTS};
+use crate::raw;
 
 /// Error codes that mean the data can't be decoded, as opposed to a failure of the machine
 /// or of our own calls. FFmpeg's decoders mostly return `AVERROR_INVALIDDATA`; some paths of
@@ -205,7 +206,10 @@ impl PictureWatch {
         } else {
             0
         };
-        PictureWatch::with(behind, ctx.codec_id == ffi::AVCodecID::AV_CODEC_ID_HEVC)
+        PictureWatch::with(
+            behind,
+            raw::context_codec_id(ctx) == ffi::AVCodecID::AV_CODEC_ID_HEVC as i32,
+        )
     }
 
     fn with(behind: usize, silent_losses: bool) -> PictureWatch {

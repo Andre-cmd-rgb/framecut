@@ -136,7 +136,7 @@ pub struct StreamTimes {
 impl StreamTimes {
     /// End of the last picture, if its duration is known.
     pub fn end(&self) -> Option<Time> {
-        self.last_duration.map(|d| self.last + d)
+        self.last.checked_add(self.last_duration?).ok()
     }
 }
 

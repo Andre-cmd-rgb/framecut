@@ -5,7 +5,7 @@ use std::os::raw::c_char;
 use std::ptr;
 use std::sync::OnceLock;
 
-use fc_core::{FrameRate, Rational, Time, TimeBase};
+use fc_core::{FrameRate, Rational, Rounding, Time, TimeBase};
 use fc_media::{
     ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients, MediaError,
     PixelLayout, TransferCharacteristic,
@@ -52,28 +52,47 @@ pub fn time(ticks: i64, base: TimeBase) -> Result<Time, MediaError> {
     })
 }
 
-/// Every pixel format FFmpeg describes, indexed by number. The values come from FFmpeg as the
-/// enum, so no number is ever reinterpreted as one.
+/// The farthest times demuxers are asked about, with room for those that shift them.
+const FAR: i64 = i64::MAX / 4;
+
+/// `time` in ticks of `base`, or `None` when there are too many to work with.
+pub fn ticks(time: Time, base: TimeBase, rounding: Rounding) -> Option<i64> {
+    let (t, b) = (time.seconds(), base.as_rational());
+    let wide = |a: i64, b: i64| i128::from(a) * i128::from(b);
+    let about = wide(t.num(), b.den()) / wide(t.den(), b.num());
+    (about.unsigned_abs() < FAR.unsigned_abs().into()).then(|| time.to_ticks(base, rounding))
+}
+
+/// Where to seek for `time`: the tick at or before it. Past everything a file can hold (its
+/// time base can be damaged, too), just very far.
+pub fn seek_ticks(time: Time, base: TimeBase) -> i64 {
+    let far = if time.is_negative() { -FAR } else { FAR };
+    ticks(time, base, Rounding::Down).unwrap_or(far)
+}
+
+/// Every pixel format FFmpeg describes and these bindings know, indexed by number. The values
+/// come from FFmpeg as the enum, so no number is ever reinterpreted as one.
 fn pixel_formats() -> &'static [Option<ffi::AVPixelFormat>] {
     static TABLE: OnceLock<Vec<Option<ffi::AVPixelFormat>>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut table = Vec::new();
-        let mut desc = ptr::null();
-        loop {
-            // SAFETY: walks FFmpeg's static descriptor table, starting from null, until null.
-            desc = unsafe { ffi::av_pix_fmt_desc_next(desc) };
-            if desc.is_null() {
-                return table;
-            }
-            // SAFETY: a descriptor from that table.
-            let format = unsafe { ffi::av_pix_fmt_desc_get_id(desc) };
-            if let Ok(i) = usize::try_from(format as i32) {
-                if table.len() <= i {
-                    table.resize(i + 1, None);
-                }
-                table[i] = Some(format);
+        let mut table = vec![None; ffi::AVPixelFormat::AV_PIX_FMT_NB as usize];
+        // SAFETY: the first entry of FFmpeg's static descriptor table.
+        let first = unsafe { ffi::av_pix_fmt_desc_next(ptr::null()) };
+        let mut desc = first;
+        while !desc.is_null() {
+            // The table is in the order of the formats. A library newer than the bindings
+            // has more of them at the end, which it can't be asked to return as the enum.
+            let i = (desc as usize - first as usize) / size_of::<ffi::AVPixFmtDescriptor>();
+            let Some(entry) = table.get_mut(i) else {
+                break;
+            };
+            // SAFETY: an entry of that table, then the one after it.
+            unsafe {
+                *entry = Some(ffi::av_pix_fmt_desc_get_id(desc));
+                desc = ffi::av_pix_fmt_desc_next(desc);
             }
         }
+        table
     })
 }
 
@@ -380,6 +399,21 @@ mod tests {
         assert!(time(i64::MAX - 7, ntsc).is_err());
         assert_eq!(ts(30, ntsc), Some(Time::from_ticks(30, ntsc)));
         assert_eq!(time(-30, ntsc).unwrap(), Time::from_ticks(-30, ntsc));
+    }
+
+    #[test]
+    fn times_too_far_for_a_time_base_are_very_far_not_panics() {
+        let fine = TimeBase::new(1, i64::from(i32::MAX));
+        let far = Time::from_secs_int(1 << 40);
+        assert_eq!(ticks(far, fine, Rounding::Nearest), None);
+        assert_eq!(seek_ticks(far, fine), i64::MAX / 4);
+        assert_eq!(seek_ticks(Time::ZERO - far, fine), -(i64::MAX / 4));
+        let film = TimeBase::new(1001, 24_000);
+        for t in [Time::from_ticks(-7, film), Time::from_ticks(100_000, film)] {
+            assert_eq!(seek_ticks(t, film), t.to_ticks(film, Rounding::Down));
+        }
+        let between = Time::from_seconds(Rational::new(-1, 100));
+        assert_eq!(seek_ticks(between, film), -1);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use fc_media::{
 use ffmpeg_next::ffi;
 use ffmpeg_next::ffi::AVPixelFormat as Pix;
 
-use crate::convert::cstr;
+use crate::convert::{self, cstr};
 use crate::frames::OwnedFrame;
 use crate::{PROVIDER, av_err, log};
 
@@ -137,8 +137,9 @@ fn supported_formats(codec: *const ffi::AVCodec) -> Option<Vec<Pix>> {
     if r < 0 || out.is_null() {
         return None;
     }
-    // SAFETY: `n` pixel formats.
-    Some(unsafe { std::slice::from_raw_parts(out as *const Pix, n.max(0) as usize) }.to_vec())
+    // SAFETY: `n` pixel formats, read as the integers they are.
+    let formats = unsafe { std::slice::from_raw_parts(out as *const i32, n.max(0) as usize) };
+    Some(formats.iter().map(|&f| convert::pix_fmt(f)).collect())
 }
 
 /// The input layout to feed `codec` for this bit depth and chroma format.
