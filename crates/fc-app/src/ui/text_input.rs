@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{Theme, mono_font};
 use crate::ui::TEXT_SMALL;
-use crate::ui::focus::ShowControl;
+use crate::ui::focus::{ShowControl, show_focused};
 use crate::ui::text_geometry::{LineGeometry, line_origin, reads_right_to_left};
 use crate::ui::text_history::{Kind, Selection, Step, TextHistory};
 
@@ -590,6 +590,8 @@ pub struct TextInput {
     bounds: Option<Bounds<Pixels>>,
     /// The whole field, with its padding and border.
     frame: Option<Bounds<Pixels>>,
+    /// To be scrolled into view, once it is drawn where it is now.
+    show: bool,
     /// Where the caret's line starts, when it is longer than the field.
     scroll: f32,
     selecting: bool,
@@ -630,6 +632,7 @@ impl TextInput {
             scroll: 0.0,
             bounds: None,
             frame: None,
+            show: false,
             selecting: false,
             finished: false,
             _blur: blur,
@@ -695,9 +698,11 @@ impl TextInput {
         self.model.text()
     }
 
-    /// Gives the field focus with all of its text selected, so typing replaces it.
+    /// Gives the field focus with all of its text selected, so typing replaces it, and scrolls
+    /// it into view.
     pub fn focus_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.select_all();
+        self.show = true;
         self.finished = false;
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1053,10 +1058,7 @@ impl Render for TextInput {
             .aria_placeholder(self.placeholder.clone())
             .when_some(self.description.clone(), |d, text| d.aria_description(text))
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(|this, show: &ShowControl, window, cx| {
-                // Tab came here: typing replaces the text, as in other apps.
-                this.model.select_all();
-                this.moved(window, cx);
+            .on_action(cx.listener(|this, show: &ShowControl, _, cx| {
                 if let Some(frame) = this.frame {
                     show.answer(frame);
                 }
@@ -1240,7 +1242,9 @@ impl Element for TextElement {
                 scroll = origin;
             }
             let y = top + px(row as f32 * LINE_H);
-            if !empty
+            // Shown only where typing would replace it.
+            if focused
+                && !empty
                 && !selected.is_empty()
                 && selected.start <= range.end
                 && selected.end >= range.start
@@ -1333,17 +1337,22 @@ impl Element for TextElement {
         }
         let placed = std::mem::take(&mut painted.placed);
         let scroll = painted.scroll;
-        self.input.update(cx, |input, _| {
+        let show = self.input.update(cx, |input, _| {
+            let pad = px(if input.bare { 1. } else { PAD_X + 1. });
             input.layout = placed;
             input.scroll = scroll;
             input.bounds = Some(Bounds::new(point(bounds.left(), top), bounds.size));
             input.frame = Some(bounds.extend(gpui::Edges {
                 top: px(1.),
-                right: px(PAD_X + 1.),
+                right: pad,
                 bottom: px(1.),
-                left: px(PAD_X + 1.),
+                left: pad,
             }));
+            std::mem::take(&mut input.show)
         });
+        if show {
+            window.defer(cx, show_focused);
+        }
     }
 }
 

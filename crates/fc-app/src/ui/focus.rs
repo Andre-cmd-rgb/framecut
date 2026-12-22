@@ -21,6 +21,7 @@ use gpui::{
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
 use crate::ui::command_tooltip;
+use crate::ui::text_input::SelectAll;
 use crate::workspace::Workspace;
 
 actions!(
@@ -99,6 +100,16 @@ fn reveal(view: (f32, f32), item: (f32, f32)) -> f32 {
     }
 }
 
+/// The offset at which a panel shows `item`, which it drew where it is at the offset `drawn`,
+/// and how far that moves it. Offsets go from 0 down to `-most`.
+fn scrolled(view: (f32, f32), item: (f32, f32), drawn: f32, most: f32) -> (f32, f32) {
+    let within = |offset: f32| offset.max(-most).min(0.0);
+    // The panel drew itself within its limits, whatever it was told.
+    let drawn = within(drawn);
+    let to = within(drawn + reveal(view, item));
+    (to, to - drawn)
+}
+
 /// A panel that scrolls.
 pub trait Scrolls: Sized {
     /// Follows `scroll`, which moves when a control inside takes the keyboard out of view.
@@ -108,6 +119,9 @@ pub trait Scrolls: Sized {
 impl Scrolls for Stateful<Div> {
     fn scrolls_to_controls(self, scroll: &ScrollHandle) -> Self {
         let handle = scroll.clone();
+        // The controls say where they were drawn, which was at this offset: asked twice before
+        // the next frame, the panel must not go twice as far.
+        let drawn = scroll.offset();
         self.track_scroll(scroll)
             .on_action(move |show: &ShowControl, window, cx| {
                 // Panels around this one look for it too.
@@ -115,32 +129,30 @@ impl Scrolls for Stateful<Div> {
                 let Some(item) = show.at() else {
                     return;
                 };
-                let (view, now, most) = (handle.bounds(), handle.offset(), handle.max_offset());
-                let axis =
-                    |view: (Pixels, Pixels), item: (Pixels, Pixels), now: Pixels, most: Pixels| {
-                        let by = reveal(
-                            (f32::from(view.0), f32::from(view.1)),
-                            (f32::from(item.0), f32::from(item.1)),
-                        );
-                        (now + px(by)).max(-most).min(px(0.))
-                    };
-                let to = point(
-                    axis(
-                        (view.left(), view.size.width),
-                        (item.left(), item.size.width),
-                        now.x,
-                        most.x,
-                    ),
-                    axis(
-                        (view.top(), view.size.height),
-                        (item.top(), item.size.height),
-                        now.y,
-                        most.y,
-                    ),
+                let (view, most) = (handle.bounds(), handle.max_offset());
+                let axis = |view: (Pixels, Pixels), item: (Pixels, Pixels), at: Pixels, most| {
+                    let f = |(start, len): (Pixels, Pixels)| (f32::from(start), f32::from(len));
+                    let (to, moved) = scrolled(f(view), f(item), f32::from(at), f32::from(most));
+                    (px(to), px(moved))
+                };
+                let (x, moved_x) = axis(
+                    (view.left(), view.size.width),
+                    (item.left(), item.size.width),
+                    drawn.x,
+                    most.x,
                 );
-                if to != now {
-                    handle.set_offset(to);
-                    show.answer(Bounds::new(item.origin + (to - now), item.size));
+                let (y, moved_y) = axis(
+                    (view.top(), view.size.height),
+                    (item.top(), item.size.height),
+                    drawn.y,
+                    most.y,
+                );
+                show.answer(Bounds::new(
+                    item.origin + point(moved_x, moved_y),
+                    item.size,
+                ));
+                if point(x, y) != handle.offset() {
+                    handle.set_offset(point(x, y));
                     window.refresh();
                 }
             })
@@ -303,6 +315,8 @@ impl Workspace {
             // The only stop there is has nothing to show, nor text to select once more.
             if window.focused(cx) != before {
                 show_focused(window, cx);
+                // Typing in a text field replaces its text then, as in other apps.
+                window.dispatch_action(Box::new(SelectAll), cx);
             }
         } else if let Some(before) = before {
             window.focus(&before, cx);
@@ -399,6 +413,18 @@ mod tests {
         assert_eq!(reveal(view, (500.0, 24.0)), -136.0);
         // Too long for the panel: its start.
         assert_eq!(reveal(view, (150.0, 400.0)), -38.0);
+
+        // From where it was drawn, and never past the panel's start or end.
+        assert_eq!(
+            scrolled(view, (500.0, 24.0), -50.0, 400.0),
+            (-186.0, -136.0)
+        );
+        assert_eq!(
+            scrolled(view, (500.0, 24.0), -50.0, 150.0),
+            (-150.0, -100.0)
+        );
+        assert_eq!(scrolled(view, (100.0, 24.0), 0.0, 400.0), (0.0, 0.0));
+        assert_eq!(scrolled(view, (200.0, 24.0), -500.0, 400.0), (-400.0, 0.0));
     }
 
     #[test]

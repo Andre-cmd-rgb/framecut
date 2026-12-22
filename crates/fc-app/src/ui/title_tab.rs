@@ -46,6 +46,7 @@ fn labeled(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div
         .justify_between()
         .gap_2()
         .min_h(px(30.))
+        .py(px(2.))
         .text_size(px(TEXT_SMALL))
         .child(div().flex_none().text_color(theme.text_muted).child(label))
         .child(control)

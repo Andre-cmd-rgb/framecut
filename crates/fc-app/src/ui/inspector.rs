@@ -44,6 +44,17 @@ pub struct InspectorUi {
     /// The keyboard's place on the row of tabs, which the shown tab has.
     tabs: FocusHandle,
     scroll: ScrollHandle,
+    /// What it showed last. Something else starts at the top, while another clip keeps the
+    /// place, to compare the same rows.
+    shown: Option<(InspectorTab, Subject)>,
+}
+
+/// What kind of thing the inspector is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    Sequence,
+    Clip,
+    Transition,
 }
 
 impl InspectorUi {
@@ -51,6 +62,7 @@ impl InspectorUi {
         InspectorUi {
             tabs: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
+            shown: None,
         }
     }
 }
@@ -225,7 +237,6 @@ impl Workspace {
     fn show_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         if self.inspector_tab != tab {
             self.inspector_tab = tab;
-            self.inspector_ui.scroll.set_offset(Point::default());
             cx.notify();
         }
     }
@@ -238,11 +249,10 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let mac = self.is_mac(cx);
         let rate = self.rate();
-        let seq = self.sequence();
         let clip = self
             .selection
             .first_clip()
-            .and_then(|id| seq.clip(id))
+            .and_then(|id| self.sequence().clip(id))
             .cloned();
         let color_page = self.page == Page::Color;
         let tab = if color_page {
@@ -250,6 +260,17 @@ impl Workspace {
         } else {
             self.inspector_tab
         };
+        let subject = if self.transition_title().is_some() {
+            Subject::Transition
+        } else if clip.is_some() {
+            Subject::Clip
+        } else {
+            Subject::Sequence
+        };
+        if self.inspector_ui.shown.replace((tab, subject)) != Some((tab, subject)) {
+            self.inspector_ui.scroll.set_offset(Point::default());
+        }
+        let seq = self.sequence();
         let header = if color_page {
             let target = self
                 .grade_target()
@@ -814,11 +835,14 @@ impl Workspace {
             )
             .child(
                 div()
+                    .id("lut-name")
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    // Often too long for the row.
+                    .when_some(lut_name.clone(), |d, name| d.tooltip(tooltip(name, None)))
                     .text_color(if lut_name.is_some() {
                         theme.text
                     } else {

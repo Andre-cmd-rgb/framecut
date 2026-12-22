@@ -16,7 +16,6 @@ use fc_titles::{
 use gpui::{Context, Entity, Focusable, Pixels, Point, Subscription, Window, prelude::*};
 
 use crate::titles::{self, Title};
-use crate::ui::focus::show_focused;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::ui::title_tile::TitleTile;
 use crate::ui::value_field::ValueSpec;
@@ -370,7 +369,6 @@ impl Workspace {
         {
             window.defer(cx, move |window, cx| {
                 input.update(cx, |i, cx| i.focus_all(window, cx));
-                show_focused(window, cx);
             });
         }
     }
