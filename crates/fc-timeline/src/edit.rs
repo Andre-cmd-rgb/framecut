@@ -370,18 +370,51 @@ impl Edit {
             Edit::AddTransition { .. } => "Add transition",
             Edit::SetTransition { .. } => "Change transition",
             Edit::RemoveTransition { .. } => "Remove transition",
-            Edit::PlaceGenerator { .. } | Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator",
-            Edit::SetGenerator { .. } => "Change generator",
+            Edit::PlaceGenerator { generator, .. }
+            | Edit::PlaceGeneratorOnNewTrack { generator, .. } => match generator {
+                g if g.is_title() => "Add title",
+                g if g.solid_rgb().is_some() => "Add solid color",
+                _ => "Add generator",
+            },
+            Edit::SetGenerator { generator, .. } => match generator {
+                g if g.is_title() => "Change title",
+                g if g.solid_rgb().is_some() => "Change solid color",
+                _ => "Change generator",
+            },
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
             // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
-            Edit::Batch { edits } => match edits.split_first() {
-                Some((first, rest)) if rest.iter().all(|e| e.label() == first.label()) => {
-                    first.label()
-                }
-                _ => "Edits",
-            },
+            Edit::Batch { edits } => batch_label(edits, Edit::label),
         }
+    }
+
+    /// [`Edit::label`] of this edit made to `seq`: an opacity or a gain that stays while its
+    /// fades change is a change of the fades.
+    pub(crate) fn label_on(&self, seq: &Sequence) -> &'static str {
+        let same_value = match self {
+            Edit::SetOpacity { clip, opacity } => seq
+                .clip(*clip)
+                .is_some_and(|c| c.opacity().value.to_bits() == opacity.value.to_bits()),
+            Edit::SetGain { clip, gain } => seq
+                .clip(*clip)
+                .is_some_and(|c| c.gain().db.to_bits() == gain.db.to_bits()),
+            Edit::Batch { edits } => return batch_label(edits, |e| e.label_on(seq)),
+            _ => false,
+        };
+        if same_value {
+            "Change fade"
+        } else {
+            self.label()
+        }
+    }
+}
+
+/// The label all of `edits` share.
+fn batch_label(edits: &[Edit], label: impl Fn(&Edit) -> &'static str) -> &'static str {
+    let mut labels = edits.iter().map(label);
+    match labels.next() {
+        Some(first) if labels.all(|l| l == first) => first,
+        _ => "Edits",
     }
 }
 

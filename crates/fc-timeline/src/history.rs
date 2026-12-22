@@ -66,12 +66,13 @@ impl Project {
         if work == *old {
             return Ok(created);
         }
+        let label = edit.label_on(old);
         let before = std::mem::replace(&mut self.sequences[sequence], work);
         self.revision += 1;
         let history = &mut self.history;
         history.redo.clear();
         history.undo.push_back(Step {
-            label: edit.label(),
+            label,
             sequence,
             state: before,
         });
