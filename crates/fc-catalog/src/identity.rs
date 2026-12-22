@@ -262,6 +262,15 @@ impl SourceIdentity {
         self.format == found.format && self.size == found.size && self.slices == found.slices
     }
 
+    /// Whether the same end slices mean the same recording even under another name. Sound
+    /// alone may begin and end in silence: the stems of one mix are equally long and share
+    /// both ends, so there only a file of the same name is taken for the source.
+    pub fn is_distinctive(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|s| matches!(s, StreamSignature::Video { .. }))
+    }
+
     /// Everything that differs between this (saved) identity and `found`. Size and content
     /// always. Duration, streams and creation time come from a probe, not from the bytes:
     /// they are compared only when the bytes differ or cannot be compared (another recipe),

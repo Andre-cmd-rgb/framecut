@@ -756,6 +756,39 @@ fn a_grade_whose_lut_is_loading_leaves_the_look_until_it_is_there() {
     let _ = std::fs::remove_file(other);
 }
 
+#[test]
+fn a_lut_that_comes_back_is_used_from_the_next_seek_or_edit() {
+    let mut tl = Tl::new(1);
+    let clip = tl.place(0, "a.mov", 0, 0, 6000);
+    let r = rig();
+    let shows = |look| {
+        wait_until("the look", || has_lut(&last_drawn(&r).1) == Some(look));
+    };
+    for (name, exposure, by_seeking) in [("seek.cube", 1.0, true), ("edit.cube", 2.0, false)] {
+        let lut = lut_file(name);
+        let away = lut.with_extension("away");
+        std::fs::rename(&lut, &away).unwrap();
+        let graded = GradeParams {
+            lut: Some(lut.clone()),
+            ..exposed(exposure)
+        };
+        tl.edit(Edit::SetOperations {
+            clip,
+            operations: vec![graded.to_operation(1)],
+        });
+        tl.set(&r);
+        shows((exposure, false));
+        std::fs::rename(&away, &lut).unwrap();
+        if by_seeking {
+            r.engine.seek(RATE.time_of_frame(10));
+        } else {
+            tl.set(&r);
+        }
+        shows((exposure, true));
+        let _ = std::fs::remove_file(lut);
+    }
+}
+
 // ----------------------------------------------------------------------------------------
 // Edits while playing
 // ----------------------------------------------------------------------------------------

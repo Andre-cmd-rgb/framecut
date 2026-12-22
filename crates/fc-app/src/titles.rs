@@ -3,13 +3,14 @@
 //! tab is in `ui/title_tab.rs`.
 
 use fc_catalog::CalendarDate;
-use fc_core::{ClipId, Rounding, Time, TrackId};
+use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, Generator, Placement, Sequence, TrackKind};
 use fc_titles::{FORMAT_VERSION, Template, TitleLine, TitleSpec};
 use gpui::{Context, Window};
 
 use crate::selection::TimelineSelection;
-use crate::workspace::{InspectorTab, Page, ViewerMode, Workspace};
+use crate::timescale::snap_to_frame;
+use crate::workspace::{InspectorTab, Page, ViewerMode, Workspace, one_step};
 
 /// How long a new title and a new solid color last, in seconds.
 const TITLE_SECONDS: i64 = 4;
@@ -135,9 +136,8 @@ pub fn free_track(seq: &Sequence, at: Time, duration: Time) -> Option<TrackId> {
         .map(|t| t.id())
 }
 
-/// `seconds` in whole frames of `seq`.
-fn whole_frames(seq: &Sequence, seconds: i64) -> Time {
-    let rate = seq.frame_rate();
+/// `seconds` in whole frames of `rate`.
+fn whole_frames(rate: FrameRate, seconds: i64) -> Time {
     let frames = rate.frame_at(Time::from_secs_int(seconds), Rounding::Nearest);
     rate.time_of_frame(frames.max(1))
 }
@@ -160,6 +160,22 @@ pub fn placement(seq: &Sequence, at: Time, generator: Generator, duration: Time)
             duration,
         },
     }
+}
+
+/// [`placement`] for `seconds`. As the first clip on the timeline it also gives it `new_rate`,
+/// that of the footage, in the same undo step: from then on the rate is fixed.
+fn placed(
+    seq: &Sequence,
+    new_rate: Option<FrameRate>,
+    at: Time,
+    generator: Generator,
+    seconds: i64,
+) -> Option<Edit> {
+    let rate = new_rate.unwrap_or(seq.frame_rate());
+    let at = snap_to_frame(at, rate, Rounding::Down);
+    let first = new_rate.map(|rate| Edit::SetFrameRate { rate });
+    let clip = placement(seq, at, generator, whole_frames(rate, seconds));
+    one_step(first.into_iter().chain([clip]).collect())
 }
 
 /// The clip a title at `at` sits over: the topmost one from a file, below the track `title`
@@ -300,9 +316,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ClipId> {
-        let duration = whole_frames(self.sequence(), seconds);
-        let edit = placement(self.sequence(), at, generator, duration);
+        let first = self.rate_from_first(&[]);
+        let new_rate = first.as_ref().map(|(rate, _)| *rate);
+        let edit = placed(self.sequence(), new_rate, at, generator, seconds)?;
         let clip = *self.apply_edit(edit, cx)?.clips.first()?;
+        if let Some((rate, like)) = first {
+            let rate = crate::timecode::rate_label(rate);
+            self.show_message(
+                format!("The timeline is {rate} now, like {like}"),
+                false,
+                cx,
+            );
+        }
         self.set_page(Page::Edit, window, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         self.selection = TimelineSelection::clips_from(vec![clip]);
@@ -317,7 +342,7 @@ impl Workspace {
     fn add_title_of(&mut self, template: Template, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.live_time(ViewerMode::Timeline);
         let seq = self.sequence();
-        let track = free_track(seq, at, whole_frames(seq, TITLE_SECONDS));
+        let track = free_track(seq, at, whole_frames(seq.frame_rate(), TITLE_SECONDS));
         let spec = new_title(template, &self.title_fill(None, track, at));
         let added = self.add_generator(at, title_generator(&spec), TITLE_SECONDS, window, cx);
         if added.is_some() {
@@ -519,13 +544,38 @@ mod tests {
 
     #[test]
     fn new_clips_last_whole_frames() {
-        let mut project = Project::new();
-        project.add_sequence("Main", FrameRate::new(30000, 1001));
-        let seq = project.sequence(0).unwrap();
         // 4 s is 119.88 frames.
         assert_eq!(
-            whole_frames(seq, 4),
+            whole_frames(FrameRate::new(30000, 1001), 4),
             Time::from_seconds(Rational::new(120 * 1001, 30000))
+        );
+    }
+
+    /// The rate is fixed once there is a clip: a film that starts with a title card would
+    /// otherwise stay at 24 fps and every shot after it would stutter.
+    #[test]
+    fn a_title_placed_first_takes_the_rate_of_the_footage() {
+        let ntsc = FrameRate::new(24000, 1001);
+        let mut project = Project::new();
+        let main = project.add_sequence("Main", FrameRate::FPS_24);
+        let seq = project.sequence(main).unwrap();
+        let card = title_generator(&new_title(Template::CenteredTitle, &Fill::default()));
+        let edit = placed(seq, Some(ntsc), secs(1), card.clone(), 4).unwrap();
+        let made = project.apply(main, edit).unwrap();
+        let seq = project.sequence(main).unwrap();
+        assert_eq!(seq.frame_rate(), ntsc);
+        let clip = seq.clip(made.clips[0]).unwrap();
+        // On its frames.
+        assert_eq!(clip.timeline_start, ntsc.time_of_frame(23));
+        assert_eq!(clip.duration, ntsc.time_of_frame(96));
+        assert_eq!(project.undo_label(), Some("Add title"));
+        // The next one keeps it.
+        let edit = placed(project.sequence(main).unwrap(), None, secs(0), card, 1).unwrap();
+        assert!(!matches!(edit, Edit::Batch { .. }));
+        assert!(project.undo() && project.undo_label().is_none());
+        assert_eq!(
+            project.sequence(main).unwrap().frame_rate(),
+            FrameRate::FPS_24
         );
     }
 

@@ -327,6 +327,11 @@ impl Program {
             .map(|l| (l.grade.as_ref(), l.rev))
     }
 
+    /// The grades of every look slot that has one.
+    pub(crate) fn grades(&self) -> impl Iterator<Item = &GradeParams> {
+        self.looks.iter().filter_map(|l| l.grade.as_ref())
+    }
+
     /// Clips the program leaves out because it can't read them.
     pub fn problems(&self) -> &[String] {
         &self.problems

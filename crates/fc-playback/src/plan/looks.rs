@@ -94,7 +94,7 @@ impl LookTable {
         sources: &Sources,
         luts: &LutCache,
     ) -> bool {
-        self.update(slot, program, sources, None, |grade, _| {
+        self.update(slot, program, sources, None, luts, |grade, _| {
             Some(luts.settings(grade))
         })
     }
@@ -113,7 +113,7 @@ impl LookTable {
         luts: &LutCache,
         loading: &mut Vec<PathBuf>,
     ) -> bool {
-        self.update(slot, program, sources, before, |grade, has_look| {
+        self.update(slot, program, sources, before, luts, |grade, has_look| {
             let settings = luts.try_settings(grade);
             if settings.is_some() || !has_look {
                 return Some(settings.unwrap_or_else(|| luts.settings(grade)));
@@ -135,6 +135,7 @@ impl LookTable {
         program: &Program,
         sources: &Sources,
         before: Option<(&Program, &LookTable)>,
+        luts: &LutCache,
         mut settings: impl FnMut(&GradeParams, bool) -> Option<GradeSettings>,
     ) -> bool {
         if slot.program != self.program || program.id() != self.program {
@@ -159,7 +160,13 @@ impl LookTable {
             let ix = look.0 as usize;
             let on_source = |a: &Arc<Appearance>| a.source == source.id;
             let own = self.entries[ix].clone().filter(on_source);
-            if own.as_ref().is_some_and(|a| a.rev == rev) {
+            // Made while its LUT couldn't be read, which is there now.
+            let lut = grade.and_then(|g| g.lut.as_deref());
+            let lacks_lut = |a: &Appearance| {
+                a.grade.lut.is_none()
+                    && lut.is_some_and(|path| matches!(luts.peek(path), Some(Some(_))))
+            };
+            if own.as_ref().is_some_and(|a| a.rev == rev && !lacks_lut(a)) {
                 continue;
             }
             let grade = match grade {

@@ -12,20 +12,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
-    Clip, Created, Edit, EditError, NO_MEDIA, NewClip, Project, Sequence, TrackFlags, TrackKind,
+    Clip, Created, Edit, EditError, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use gpui::{
-    App, Bounds, Context, FocusHandle, PathPromptOptions, Pixels, RenderImage, ScrollHandle,
-    SharedString, Subscription, Task, Window,
+    App, Bounds, Context, FocusHandle, Pixels, RenderImage, ScrollHandle, SharedString,
+    Subscription, Task, Window,
 };
 
 use crate::commands;
@@ -34,10 +34,12 @@ use crate::devices::{DeviceReport, Devices, Playback, PlaybackEvents};
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
 use crate::held_keys::HeldKeys;
+use crate::images::{HEAD_FRAME_BYTES, ImageCache, POSTER_BYTES, Picture};
 use crate::levels::LevelEditor;
 use crate::library::{self, HeadKey, Library, LibraryEvent};
 use crate::live_edit::LiveEdit;
-use crate::media::{Marks, MediaItem, whole_frames};
+use crate::media::{Marks, MediaItem};
+use crate::media_bin::MediaBin;
 use crate::names;
 use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
@@ -62,6 +64,10 @@ use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
 use crate::waveforms::Waveforms;
+
+/// How long catalog reports are collected between redraws while an import runs: at first, and
+/// at most. The first clips show at once.
+const LIBRARY_PAUSE: (Duration, Duration) = (Duration::from_millis(50), Duration::from_millis(400));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -180,8 +186,8 @@ pub struct WorkspaceInit {
     pub settings_path: Option<PathBuf>,
     pub surface: Box<dyn VideoSurface>,
     pub demo: bool,
-    /// A project file to open at startup.
-    pub open: Option<PathBuf>,
+    /// What Framecut was started with: a project to open, or files and folders to import.
+    pub open: Vec<PathBuf>,
     pub power: PowerWatch,
     pub power_changes: UnboundedReceiver<PowerProfile>,
     /// The media providers registered at startup; the engine and catalog see only the registry.
@@ -208,10 +214,12 @@ pub struct Workspace {
     pub media: Vec<MediaItem>,
     pub selected_media: Option<MediaId>,
     pub marks: HashMap<MediaId, Marks>,
-    pub thumbnails: HashMap<MediaId, Arc<RenderImage>>,
-    /// Frames at clips' in points (timeline clips, the Color page's shots); `None` when the
-    /// frame could not be rendered, so it is not asked for again.
-    pub head_frames: HashMap<HeadKey, Option<Arc<RenderImage>>>,
+    /// Posters, and frames at clips' in points (timeline clips, the Color page's shots), each
+    /// up to a limit (see `images.rs`).
+    pub thumbnails: ImageCache<MediaId>,
+    pub head_frames: ImageCache<HeadKey>,
+    /// Imports, the browser's selection and its dialogs.
+    pub bin: MediaBin,
     /// The Color page's shot strip: its scroll, and the shot it last brought into view.
     pub shots_scroll: ScrollHandle,
     pub shots_shown: Option<ClipId>,
@@ -345,6 +353,7 @@ impl Workspace {
         let report_focus = cx.focus_handle();
         window.focus(&editor_focus, cx);
 
+        let bin = MediaBin::new(init.settings.recent, cx);
         let (project, media) = if init.demo {
             let d = demo::demo();
             (d.project, d.media)
@@ -367,16 +376,26 @@ impl Workspace {
             library::cache_dir().as_deref(),
         );
         let library_task = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let mut pause = LIBRARY_PAUSE.0;
             while let Some(event) = library_rx.next().await {
                 let mut events = vec![event];
                 while let Ok(next) = library_rx.try_recv() {
                     events.push(next);
                 }
-                if this
-                    .update(cx, |this, cx| this.apply_library_events(events, cx))
-                    .is_err()
-                {
-                    break;
+                let importing = this.update(cx, |this, cx| {
+                    this.apply_library_events(events, cx);
+                    this.library.is_importing()
+                });
+                match importing {
+                    // Clips arrive by the hundred: collect them for a moment, so the window
+                    // redraws a few times a second at most.
+                    Ok(true) => {
+                        executor.timer(pause).await;
+                        pause = (pause * 2).min(LIBRARY_PAUSE.1);
+                    }
+                    Ok(false) => pause = LIBRARY_PAUSE.0,
+                    Err(_) => break,
                 }
             }
         });
@@ -474,7 +493,13 @@ impl Workspace {
         });
 
         let keys = cx.observe_keystrokes(Self::key_pressed);
-        let activation = cx.observe_window_activation(window, |this, _, _| this.forget_held_keys());
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.forget_held_keys();
+            // Files may have been replaced or put back in another program.
+            if window.is_window_active() {
+                this.look_at_sources(cx);
+            }
+        });
 
         // A value field that loses the keyboard stops drawing as focused. When it is gone with
         // what it edited, nothing took the keyboard: it goes back to the editor.
@@ -525,8 +550,9 @@ impl Workspace {
             selected_media: media.first().map(|m| m.id),
             media,
             marks: HashMap::new(),
-            thumbnails: HashMap::new(),
-            head_frames: HashMap::new(),
+            thumbnails: ImageCache::new(POSTER_BYTES),
+            head_frames: ImageCache::new(HEAD_FRAME_BYTES),
+            bin,
             shots_scroll: ScrollHandle::new(),
             shots_shown: None,
             tl: TimelineUi {
@@ -633,9 +659,7 @@ impl Workspace {
         ws.reload_timeline_program();
         ws.reload_source_program(cx);
         ws.sync_viewer();
-        if let Some(path) = init.open {
-            ws.open_project_at(path, window, cx);
-        }
+        ws.open_at_start(init.open, window, cx);
         // The scripted UI bench leaves the autosave folder and crash reports alone.
         if !crate::ui_bench::requested() {
             ws.offer_crash_report();
@@ -754,8 +778,10 @@ impl Workspace {
             return self.thumbnail_image(media);
         }
         let key = (media, source_in);
-        if let Some(image) = self.head_frames.get(&key) {
-            return image.clone();
+        match self.head_frames.get(key) {
+            Picture::Ready(image) => return Some(image),
+            Picture::Failed => return None,
+            Picture::Absent => {}
         }
         let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
         // A project's media reach the catalog after it opens; ask once they are known.
@@ -773,9 +799,6 @@ impl Workspace {
 
     /// Forgets frames at in points no clip starts at any more (after trims, splits, deletes).
     fn prune_head_frames(&mut self) {
-        if self.head_frames.is_empty() {
-            return;
-        }
         let used: HashSet<HeadKey> = self
             .project
             .sequences()
@@ -784,16 +807,12 @@ impl Workspace {
             .flat_map(|t| t.clips())
             .map(|c| (c.media, c.source_in))
             .collect();
-        self.head_frames.retain(|k, _| used.contains(k));
+        self.head_frames.retain(|k| used.contains(k));
     }
 
     /// `V1`, `V2`, `A1`...
     pub fn track_title(&self, track: TrackId) -> String {
         names::track_title(self.sequence(), track)
-    }
-
-    fn first_track(&self, kind: TrackKind) -> Option<TrackId> {
-        self.sequence().tracks_of(kind).next().map(|t| t.id())
     }
 
     /// Clip starts and ends on every track, sorted, without duplicates.
@@ -817,10 +836,25 @@ impl Workspace {
         }
     }
 
+    /// What the viewer shows clips from: camera proxies are preferred, but a clip without a
+    /// usable one shows its original.
     pub fn quality_label(&self) -> &'static str {
+        let proxy = || {
+            self.viewed_media()
+                .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
+        };
         match self.effective_quality() {
-            Quality::Proxy => "Camera proxy",
-            Quality::Original => "Original media",
+            Quality::Proxy if proxy() != Some(false) => "Camera proxy",
+            _ => "Original media",
+        }
+    }
+
+    /// The source of the picture under the viewer's playhead.
+    fn viewed_media(&self) -> Option<MediaId> {
+        let (time, _) = self.viewer_time();
+        match self.effective_viewer() {
+            ViewerMode::Source => self.selected_media,
+            ViewerMode::Timeline => self.sequence().at(time).video.first().map(|l| l.media),
         }
     }
 
@@ -855,12 +889,7 @@ impl Workspace {
             Shown::Gap | Shown::Graphics => return None,
             Shown::Frame { gpu, width, height } => (gpu, width, height),
         };
-        let (time, _) = self.viewer_time();
-        let media = match self.effective_viewer() {
-            ViewerMode::Source => self.selected_media,
-            ViewerMode::Timeline => self.sequence().at(time).video.first().map(|l| l.media),
-        };
-        let source = media.and_then(|m| {
+        let source = self.viewed_media().and_then(|m| {
             let proxy = self.resolver.previews_proxy(m, self.power.preview)?;
             Some(match (proxy, self.original_note(m)) {
                 (true, _) => "Proxy".to_string(),
@@ -966,21 +995,19 @@ impl Workspace {
     }
 
     pub(crate) fn reload_source_program(&mut self, cx: &mut Context<Self>) {
-        let Some(m) = self.selected_item() else {
-            // Nothing selected (an empty project): show nothing, not the last clip.
+        let Some(m) = self.selected_item().filter(|m| !m.state.is_offline()) else {
+            // Nothing selected (an empty project), or nothing to read: not the last clip.
             self.source_transport.unload();
             self.picture_times.cancel();
             return;
         };
+        let entry = self.library.catalog.get(m.id);
         let program = Program::Source {
             media: m.id,
             frame_rate: self.media_frame_rate(m.id),
             duration: m.duration.unwrap_or_default(),
-            has_audio: self
-                .library
-                .catalog
-                .get(m.id)
-                .is_some_and(|e| e.original.description.audio().is_some()),
+            has_video: entry.is_none_or(|e| e.video().is_some()),
+            has_audio: entry.is_some_and(|e| e.original.description.audio().is_some()),
             // The transport picks it.
             offset: Time::ZERO,
         };
@@ -1031,7 +1058,7 @@ impl Workspace {
         })
     }
 
-    fn after_project_change(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn after_project_change(&mut self, cx: &mut Context<Self>) {
         let seq = self
             .project
             .sequence(self.seq)
@@ -1049,6 +1076,8 @@ impl Workspace {
             self.notice_task = None;
         }
         self.prune_head_frames();
+        // An empty timeline can take another frame rate.
+        self.tl.scale.rate = self.rate();
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();
@@ -1117,6 +1146,7 @@ impl Workspace {
             let settings = Settings {
                 layout: self.layout,
                 crash_dumps: self.crash_dumps,
+                recent: self.bin.recent.clone(),
                 waveforms: self.waves.on,
             };
             if let Err(e) = settings.save(path) {
@@ -1257,6 +1287,7 @@ impl Workspace {
     }
 
     pub fn select_media(&mut self, id: MediaId, cx: &mut Context<Self>) {
+        self.bin.select_one();
         if self.selected_media != Some(id) {
             self.source_transport.pause();
             self.selected_media = Some(id);
@@ -1273,7 +1304,7 @@ impl Workspace {
     }
 
     /// On battery, proxies are checked when a clip is opened rather than during the import.
-    fn verify_when_opened(&mut self, id: MediaId) {
+    pub(crate) fn verify_when_opened(&mut self, id: MediaId) {
         if !self.power.background.thumbnails_offscreen {
             self.library.verify_on_demand(id);
         }
@@ -1299,157 +1330,6 @@ impl Workspace {
 
     pub fn set_track_flags(&mut self, track: TrackId, flags: TrackFlags, cx: &mut Context<Self>) {
         self.apply_edit(Edit::SetTrackFlags { track, flags }, cx);
-    }
-
-    /// Takes a batch of catalog reports: new and refreshed clips, proxy checks, thumbnails and
-    /// finished imports.
-    fn apply_library_events(&mut self, events: Vec<LibraryEvent>, cx: &mut Context<Self>) {
-        let mut changed: HashSet<MediaId> = HashSet::new();
-        let mut project_changed = false;
-        // A thumbnail arrived; other reports (stale imports, failures) change nothing shown.
-        let mut redraw = false;
-        for event in events {
-            // Frames at clips' in points come back under their own tickets.
-            if let LibraryEvent::Thumbnail(t) = &event {
-                let ticket = match t {
-                    ThumbnailEvent::Ready { ticket, .. }
-                    | ThumbnailEvent::Failed { ticket, .. } => *ticket,
-                };
-                if let Some(key) = self.library.head_frame_finished(ticket) {
-                    let image = match t {
-                        ThumbnailEvent::Ready { thumbnail, .. } => {
-                            crate::ui::media_browser::render_image(&library::thumbnail(thumbnail))
-                        }
-                        ThumbnailEvent::Failed { error, .. } => {
-                            log::warn!("no frame at {:?} of {}: {error}", key.1, key.0);
-                            None
-                        }
-                    };
-                    self.head_frames.insert(key, image);
-                    redraw = true;
-                    continue;
-                }
-            }
-            match event {
-                LibraryEvent::Import { generation, .. } if !self.library.is_current(generation) => {
-                }
-                LibraryEvent::Import { source, event, .. } => match event {
-                    ImportEvent::Clip { clip, .. } => {
-                        let (id, added) = self.library.add_clip(&mut self.project, *clip);
-                        project_changed |= added;
-                        self.waves.file_read(id);
-                        changed.insert(id);
-                    }
-                    ImportEvent::Verified { original, pairing } => {
-                        if let Some(id) = self.library.catalog.set_verified(*original, *pairing) {
-                            self.library.verification_done(id);
-                            changed.insert(id);
-                        }
-                    }
-                    ImportEvent::Finished(summary) => {
-                        self.library.import_finished();
-                        let (text, error) = import_message(&source, &summary);
-                        self.show_message(text, error, cx);
-                    }
-                    ImportEvent::Failed { path, error } => {
-                        log::warn!("cannot import {}: {error}", path.display());
-                    }
-                    ImportEvent::ScanFinished { .. } | ImportEvent::Skipped { .. } => {}
-                },
-                LibraryEvent::Thumbnail(ThumbnailEvent::Ready {
-                    ticket,
-                    media,
-                    thumbnail,
-                    ..
-                }) => {
-                    let asked = self.library.thumbnail_finished(media, ticket);
-                    if asked && let Some(item) = self.media.iter_mut().find(|m| m.id == media) {
-                        item.thumbnail = Some(library::thumbnail(&thumbnail));
-                        self.thumbnails.remove(&media);
-                        redraw = true;
-                    }
-                }
-                LibraryEvent::Thumbnail(ThumbnailEvent::Failed {
-                    ticket,
-                    media,
-                    error,
-                }) => {
-                    let _ = self.library.thumbnail_finished(media, ticket);
-                    log::warn!("no thumbnail for {media}: {error}");
-                }
-            }
-        }
-        if changed.is_empty() {
-            if redraw {
-                self.library_rev += 1;
-                cx.notify();
-            }
-            return;
-        }
-        for &id in &changed {
-            if let Some(entry) = self.library.catalog.get(id) {
-                project_changed |= library::sync_media_ref(&mut self.project, entry);
-            }
-            self.upsert_item(id);
-        }
-        let catalog = &self.library.catalog;
-        self.media.sort_by_cached_key(|m| {
-            (
-                m.day.clone(),
-                library::recording_order(catalog.get(m.id), &m.name),
-            )
-        });
-        if project_changed {
-            self.project_changed(cx);
-        }
-        self.refresh_resolver(Some(&changed));
-        self.library_rev += 1;
-        if self.selected_media.is_some_and(|id| changed.contains(&id)) {
-            self.reload_source_program(cx);
-        }
-        cx.notify();
-    }
-
-    /// Adds or refreshes the browser item for a catalog entry and asks for its thumbnail.
-    fn upsert_item(&mut self, id: MediaId) {
-        let Some(entry) = self.library.catalog.get(id) else {
-            return;
-        };
-        let mut item = library::media_item(entry);
-        match self.media.iter_mut().find(|m| m.id == id) {
-            Some(existing) => {
-                item.thumbnail = existing.thumbnail.take();
-                *existing = item;
-            }
-            None => self.media.push(item),
-        }
-        if self
-            .media_item(id)
-            .is_some_and(|m| m.thumbnail.is_none() && m.duration.is_some())
-            && entry.video().is_some()
-        {
-            self.library.request_thumbnail(id);
-        }
-        if self.selected_media.is_none() {
-            self.selected_media = Some(id);
-        }
-    }
-
-    /// Imports dropped or chosen folders and files through the catalog.
-    pub fn import_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
-        }
-        self.library.import(paths);
-        let what = match paths {
-            [one] => one.file_name().map_or_else(
-                || one.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            ),
-            many => format!("{} items", many.len()),
-        };
-        self.library_rev += 1;
-        self.show_message(format!("Importing {what}…"), false, cx);
     }
 
     /// The time on screen. While playing it comes from the transport itself (the UI's copy
@@ -1764,52 +1644,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Appends the selected media clip's marked range to the end of V1 and A1, as one undo
-    /// step, and moves the playhead to the end of it.
-    pub fn append_to_timeline(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.selected_item().cloned() else {
-            self.show_message("Select a clip in the media browser first", true, cx);
-            return;
-        };
-        let marks = self.marks.get(&item.id).copied().unwrap_or_default();
-        let Some(range) = marks.range(item.duration) else {
-            let why = if item.duration.is_none() {
-                "its length is not known yet; mark in and out first"
-            } else {
-                "the marked range is empty"
-            };
-            self.show_message(format!("Cannot append {}: {why}", item.name), true, cx);
-            return;
-        };
-        self.verify_when_opened(item.id);
-        let rate = self.rate();
-        // Whole sequence frames, so later edits stay on the grid.
-        let duration = rate.time_of_frame(whole_frames(range, item.duration, rate));
-        let tracks: Vec<TrackId> = [TrackKind::Video, TrackKind::Audio]
-            .into_iter()
-            .filter_map(|k| self.first_track(k))
-            .collect();
-        let edit = Edit::Append {
-            tracks,
-            clip: NewClip::new(item.id, range.0, duration),
-        };
-        if let Some(created) = self.apply_edit(edit, cx)
-            && let Some(first) = created
-                .clips
-                .first()
-                .and_then(|id| self.sequence().clip(*id))
-        {
-            let end = first.timeline_end();
-            self.selection = TimelineSelection::clips_from(created.clips.clone());
-            self.seek_timeline(end, cx);
-            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
-            if width > 0.0 {
-                self.tl.scale.reveal(end, width);
-            }
-            self.show_message(format!("Appended {}", item.name), false, cx);
-        }
-    }
-
     /// Splits at the playhead, as one undo step: every selected clip under it, or else the top
     /// clip under it.
     pub fn split_at_playhead(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1898,8 +1732,10 @@ impl Workspace {
     pub fn undo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_title_draft(cx);
         let label = self.project.undo_label();
+        let sources = self.project.undo_sources();
         if self.project.undo() {
             self.after_project_change(cx);
+            self.sources_changed(&sources, cx);
             self.show_message(format!("Undo {}", label.unwrap_or("")), false, cx);
         }
     }
@@ -1907,8 +1743,10 @@ impl Workspace {
     pub fn redo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_title_draft(cx);
         let label = self.project.redo_label();
+        let sources = self.project.redo_sources();
         if self.project.redo() {
             self.after_project_change(cx);
+            self.sources_changed(&sources, cx);
             self.show_message(format!("Redo {}", label.unwrap_or("")), false, cx);
         }
     }
@@ -2014,32 +1852,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn import_folder(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("Import".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await {
-                let _ = this.update(cx, |this, cx| this.import_paths(&paths, cx));
-            }
-        })
-        .detach();
-    }
-
-    pub fn load_demo_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_discard(
-            window,
-            cx,
-            Box::new(|this, window, cx| {
-                let d = demo::demo();
-                this.replace_project(d.project, ProjectFile::new("Demo"), d.media, window, cx);
-            }),
-        );
-    }
-
     /// Replaces the open project and resets everything that belonged to the old one.
     pub(crate) fn replace_project(
         &mut self,
@@ -2066,6 +1878,8 @@ impl Workspace {
         self.marks.clear();
         self.thumbnails.clear();
         self.head_frames.clear();
+        self.bin.clear();
+        self.bin.rate_chosen = crate::append::rate_kept(self.sequence());
         self.shots_shown = None;
         self.library.clear();
         self.waves.clear();
@@ -2087,6 +1901,9 @@ impl Workspace {
         self.autosave_task = None;
         // The old project's autosave trouble is not this one's (yet).
         self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);
+        self.alerts.clear(crate::alerts::AlertKind::MissingLut);
+        self.alerts.clear(crate::alerts::AlertKind::MissingMedia);
+        self.refresh_media_alert();
         // A project still being read to open would replace this one later.
         self.open_task = None;
         self.timeline_marks = Marks::default();
@@ -2155,29 +1972,6 @@ pub fn clip_rate(video: &VideoStreamInfo) -> Option<FrameRate> {
         .nominal_rate
         .filter(picture_rate)
         .or_else(|| video.average_rate.filter(picture_rate))
-}
-
-/// The status bar message for a finished import.
-pub fn import_message(source: &str, s: &ImportSummary) -> (String, bool) {
-    let clips = match s.clips {
-        1 => "1 clip".to_string(),
-        n => format!("{n} clips"),
-    };
-    let mut text = format!("Imported {clips} from {source}");
-    let checked = s.verified + s.not_usable;
-    if s.proxies > 0 {
-        text.push_str(&format!(" · {} camera proxies", s.proxies));
-        if s.deferred > 0 && checked < s.proxies {
-            text.push_str(", checked when opened or plugged in");
-        }
-    }
-    if s.failed > 0 {
-        text.push_str(&format!(" · {} could not be read", s.failed));
-    }
-    if s.cancelled {
-        text.push_str(" (stopped)");
-    }
-    (text, s.failed > 0 && s.clips == 0)
 }
 
 #[cfg(test)]
@@ -2251,35 +2045,5 @@ mod tests {
         assert_eq!(clip_rate(&v), Some(FrameRate::new(5994, 100)));
         v.average_rate = None;
         assert_eq!(clip_rate(&v), None, "the sequence rate is used then");
-    }
-
-    #[test]
-    fn import_messages() {
-        let s = ImportSummary {
-            clips: 9,
-            proxies: 9,
-            verified: 2,
-            deferred: 7,
-            ..Default::default()
-        };
-        assert_eq!(
-            import_message("iphone", &s),
-            (
-                "Imported 9 clips from iphone · 9 camera proxies, checked when opened or plugged in"
-                    .to_string(),
-                false
-            )
-        );
-        let failed = ImportSummary {
-            failed: 2,
-            ..Default::default()
-        };
-        assert_eq!(
-            import_message("x.txt", &failed),
-            (
-                "Imported 0 clips from x.txt · 2 could not be read".to_string(),
-                true
-            )
-        );
     }
 }

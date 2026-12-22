@@ -548,6 +548,7 @@ impl<'a> Decoder<'a> {
         self.pool
             .retain(|key| !unused.iter().any(|(id, _)| *id == key.source));
         self.unswept = true;
+        self.look_for_luts(program);
     }
 
     // -- frames ----------------------------------------------------------------------------
@@ -570,6 +571,7 @@ impl<'a> Decoder<'a> {
             horizon.seed(job.run, job.index);
             self.upcoming.clear();
             self.skipped = 0;
+            self.look_for_luts(program);
         }
         self.skipped += job.skipped;
         if self.target.is_none() || self.target_gen != job.target_gen {
@@ -846,6 +848,16 @@ impl<'a> Decoder<'a> {
             self.shared.opener.load_lut(lut);
         }
         changed
+    }
+
+    /// Has the opener look again for the program's LUTs that couldn't be read, after an edit, a
+    /// seek or a start: their files may be there by now.
+    fn look_for_luts(&self, program: &Program) {
+        for lut in program.grades().filter_map(|g| g.lut.as_ref()) {
+            if matches!(self.shared.luts.peek(lut), Some(None)) {
+                self.shared.opener.load_lut(lut.clone());
+            }
+        }
     }
 
     /// A LUT arrived: clips waiting for it get their look, also in frames queued or on screen.

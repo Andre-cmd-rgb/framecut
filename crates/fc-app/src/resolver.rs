@@ -5,8 +5,10 @@
 //! probing. Preview
 //! uses the camera proxy once the catalog has verified it, with the catalog's time mapping;
 //! originals are used for export, when there is no usable proxy, or when the user asked for
-//! full quality and the power profile allows it. Colors come from the catalog's selected input
-//! profile (the user's choice, else the suggestion).
+//! full quality and the power profile allows it. Colors come from the catalog's diagnosis of
+//! the input profile (the user's choice, a recognized one, or one that is only assumed, which
+//! the media browser and the inspector say). Sound comes from the file that is previewed, or
+//! from the original when its proxy was made without sound.
 
 use std::collections::HashMap;
 
@@ -17,10 +19,6 @@ use fc_media::{ColorRange, MatrixCoefficients};
 use fc_playback::{AudioSource, ResolvedSource, RoundedTimes, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
-
-/// Profile used for sources no profile matched: show the signal as a Rec.709 display picture,
-/// which is what an unmanaged player would do.
-const FALLBACK_PROFILE: &str = "rec709";
 
 #[derive(Debug, Clone)]
 struct Sources {
@@ -83,15 +81,17 @@ impl SourceResolver for CatalogResolver {
     fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
         let s = self.sources.get(&media)?;
         let proxy = s.proxy_sound.as_ref().filter(|_| !original);
+        // The mixer doesn't know the power profile. The proxy's sound is the original's on the
+        // same clock, so which of the two files plays is not heard.
         proxy.or(s.sound.as_ref()).cloned()
     }
 }
 
 fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
     let profile = entry
-        .input_profile()
-        .and_then(|id| profiles.get(id))
-        .or_else(|| profiles.get(FALLBACK_PROFILE));
+        .profile_diagnosis(profiles)
+        .preview_profile()
+        .and_then(|id| profiles.get(id));
     let original_start = entry
         .original
         .video()
@@ -157,7 +157,9 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{footage, importer, profiles};
+    use crate::testing::{
+        SampleClip, TempDir, footage, importer, profiles, write_clip, write_music,
+    };
     use fc_catalog::import::verification_preferences;
     use fc_core::IdAllocator;
     use fc_power::{MachineInfo, PowerObservation, UserOverride, decide};
@@ -286,38 +288,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn files_without_a_picture_have_sound() {
-        let dir = crate::testing::TempDir::new("resolver-sound");
-        let path = dir.path().join("music.wav");
-        // A tenth of a second of 44.1 kHz stereo, 16-bit.
-        let data = vec![0u8; 4410 * 4];
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        for field in [16u32, 1 | 2 << 16, 44_100, 44_100 * 4, 4 | 16 << 16] {
-            wav.extend_from_slice(&field.to_le_bytes());
-        }
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        wav.extend_from_slice(&data);
-        std::fs::write(&path, wav).unwrap();
-
-        let clip = importer().import_clip(&path, None).expect("import music");
-        let mut catalog = Catalog::new();
-        let id = catalog.add(clip, &mut IdAllocator::new());
-        let r = CatalogResolver::build(&catalog, &profiles(), false);
-        assert!(
-            r.original(id).is_none() && r.preview(id, PreviewCeiling::ProxyAtViewerSize).is_none()
+    /// A catalog of made clips, with their proxies verified.
+    fn catalog_of_files(files: &[(&std::path::Path, Option<&std::path::Path>)]) -> Catalog {
+        let importer = importer();
+        let power = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
         );
+        let mut catalog = Catalog::new();
+        let mut ids = IdAllocator::new();
+        for (original, proxy) in files {
+            let mut clip = importer
+                .import_clip(original, *proxy)
+                .expect("import a clip");
+            if let Some(p) = &clip.proxy {
+                let (o, p) =
+                    importer.verify_pairing(&clip.original, p, &verification_preferences(&power));
+                clip.original = o;
+                clip.proxy = Some(p);
+            }
+            catalog.add(clip, &mut ids);
+        }
+        catalog
+    }
+
+    #[test]
+    fn music_has_sound_and_no_picture() {
+        let dir = TempDir::new("resolver-music");
+        let music = dir.path().join("theme.wav");
+        write_music(&music, 1);
+        let catalog = catalog_of_files(&[(&music, None)]);
+        let r = CatalogResolver::build(&catalog, &profiles(), false);
+        let id = catalog.entries().next().unwrap().id;
+        assert!(r.preview(id, PreviewCeiling::ProxyAtViewerSize).is_none());
+        assert!(r.original(id).is_none());
         for original in [false, true] {
             let sound = r.audio(id, original).expect("its sound");
             assert_eq!(sound.path, catalog.get(id).unwrap().path());
             assert_eq!(sound.start, Time::ZERO);
-            let format = sound.format.unwrap();
-            assert_eq!((format.sample_rate, format.channels), (44_100, 2));
+            let format = sound.format.expect("its own format");
+            assert_eq!((format.sample_rate, format.channels), (48_000, 2));
         }
         assert!(r.audio(MediaId(9999), false).is_none());
+    }
+
+    #[test]
+    fn a_proxy_made_without_sound_plays_the_originals() {
+        let dir = TempDir::new("resolver-silent-proxy");
+        let (original, proxy) = (dir.path().join("a.mov"), dir.path().join("p.mov"));
+        write_clip(&original, &SampleClip::default());
+        let silent = SampleClip {
+            width: 160,
+            height: 90,
+            sound: false,
+            ..SampleClip::default()
+        };
+        write_clip(&proxy, &silent);
+        let catalog = catalog_of_files(&[(&original, Some(&proxy))]);
+        let entry = catalog.entries().next().unwrap();
+        assert!(entry.usable_proxy().is_some(), "{:?}", entry.proxy);
+        let r = CatalogResolver::build(&catalog, &profiles(), false);
+        let shown = r
+            .preview(entry.id, PreviewCeiling::ProxyAtViewerSize)
+            .unwrap();
+        assert!(shown.is_proxy);
+        assert_eq!(shown.audio_stream, None);
+        let sound = r.audio(entry.id, false).expect("the original's sound");
+        assert_eq!(sound.path, entry.path());
     }
 }

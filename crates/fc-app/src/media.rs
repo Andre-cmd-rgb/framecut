@@ -1,22 +1,104 @@
 //! The media browser's view model. The catalog (`library.rs`) fills it as clips are probed.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
+use fc_catalog::IdentityDifference;
 use fc_core::{FrameRate, MediaId, Rounding, Time};
 
-/// A thumbnail in RGBA8, row by row without padding.
-#[derive(Clone)]
-pub struct Thumbnail {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Arc<[u8]>,
+/// Whether a source can be used, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SourceState {
+    /// Read, and the file the project knows.
+    #[default]
+    Ready,
+    /// Being read: its project was just opened, or it was just relinked.
+    Checking,
+    /// Nothing is at its path.
+    Missing,
+    /// Something is at its path, but it can't be read (why, in plain words).
+    Unreadable(String),
+    /// Another file is at its path. It is not used until the user says so.
+    Changed(Vec<IdentityDifference>),
 }
 
-impl std::fmt::Debug for Thumbnail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Thumbnail({}x{})", self.width, self.height)
+impl SourceState {
+    /// Whether the user has to do something before the source can be used.
+    pub fn is_offline(&self) -> bool {
+        !matches!(self, SourceState::Ready | SourceState::Checking)
     }
+
+    /// A word or two for the browser.
+    pub fn label(&self) -> Option<&'static str> {
+        Some(match self {
+            SourceState::Ready => return None,
+            SourceState::Checking => "Reading\u{2026}",
+            SourceState::Missing => "Missing",
+            SourceState::Unreadable(_) => "Can't be read",
+            SourceState::Changed(_) => "File changed",
+        })
+    }
+
+    /// What is wrong and what to do, for a source called `name`.
+    pub fn explanation(&self, name: &str) -> Option<String> {
+        Some(match self {
+            SourceState::Ready | SourceState::Checking => return None,
+            SourceState::Missing => {
+                format!("{name} is not where it was. Relink it to its new place.")
+            }
+            SourceState::Unreadable(why) => format!("{name} can't be read: {why}"),
+            SourceState::Changed(d) => format!(
+                "Another file is where {name} was ({}). Framecut doesn't use it until you \
+                 choose it or relink the original.",
+                differences_text(d)
+            ),
+        })
+    }
+}
+
+/// How a file differs from the source the project knows, in a few words.
+pub fn differences_text(differences: &[IdentityDifference]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for d in differences {
+        let part = match d {
+            IdentityDifference::Duration { saved, found } => {
+                let [was, is] = [*saved, *found].map(crate::timecode::short_duration);
+                if was != is {
+                    format!("{is} long instead of {was}")
+                } else if found > saved {
+                    "a little longer".to_string()
+                } else {
+                    "a little shorter".to_string()
+                }
+            }
+            IdentityDifference::Streams { .. } => "other picture or sound".to_string(),
+            IdentityDifference::CreationTime { .. } => "recorded at another time".to_string(),
+            IdentityDifference::Size { .. } => "another size".to_string(),
+            IdentityDifference::Content => "other content".to_string(),
+        };
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    // Every other file has other content; a more telling difference says it better.
+    if parts.len() > 1 {
+        parts.retain(|p| p != "other content");
+    }
+    match parts.as_slice() {
+        [] => "it could not be compared".to_string(),
+        _ => parts.join(", "),
+    }
+}
+
+/// How sure Framecut is about a clip's colors, when the user should know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorNote {
+    /// No profile shows its colors right (HDR, an unknown wide gamut, a missing profile), or
+    /// the user chose one anyway. Otherwise the profile is only a guess.
+    pub unsupported: bool,
+    /// A word or two for the browser: `HDR`, `Color assumed`.
+    pub label: &'static str,
+    /// What Framecut does with its colors and why.
+    pub text: String,
 }
 
 /// One clip in the media browser.
@@ -30,10 +112,74 @@ pub struct MediaItem {
     pub duration: Option<Time>,
     /// Recording day, `YYYY-MM-DD`, used for grouping.
     pub day: String,
-    /// For example "Camera proxy", "Proxy queued", "No proxy".
+    /// For example "Camera proxy", "Proxy queued", "No proxy". Empty until it is known.
     pub proxy_status: String,
-    pub thumbnail: Option<Thumbnail>,
+    pub state: SourceState,
+    /// Music has sound and no picture; a drone clip may have a picture and no sound.
+    pub has_video: bool,
+    pub has_audio: bool,
+    /// What the user should know about its colors.
+    pub color: Option<ColorNote>,
 }
+
+impl MediaItem {
+    /// A source nothing is known about yet but its file.
+    pub fn new(id: MediaId, path: impl Into<PathBuf>) -> MediaItem {
+        let path = path.into();
+        MediaItem {
+            id,
+            name: crate::project_file::name_of(&path),
+            path,
+            duration: None,
+            day: UNKNOWN_DAY.into(),
+            proxy_status: String::new(),
+            state: SourceState::default(),
+            has_video: true,
+            has_audio: true,
+            color: None,
+        }
+    }
+
+    /// Whether it is known to be music or another recording without a picture.
+    pub fn is_audio_only(&self) -> bool {
+        self.has_audio && !self.has_video
+    }
+
+    /// The heading it stands under in the browser.
+    fn group(&self) -> &str {
+        match self.day.as_str() {
+            UNKNOWN_DAY if self.state.is_offline() => OFFLINE_DAY,
+            day => day,
+        }
+    }
+
+    /// The browser's line under the name: `0:12 \u{b7} Camera proxy`, or what is wrong with it.
+    pub fn detail(&self) -> String {
+        let length = self
+            .duration
+            .map_or_else(|| "--:--".to_string(), crate::timecode::short_duration);
+        let status = match self.state.label() {
+            Some(label) => label,
+            None => &self.proxy_status,
+        };
+        let mut text = length;
+        if !status.is_empty() {
+            text.push_str(" \u{b7} ");
+            text.push_str(status);
+        }
+        if self.state == SourceState::Ready && self.has_video && !self.has_audio {
+            text.push_str(" \u{b7} no sound");
+        }
+        text
+    }
+}
+
+/// Sources that can't be used, so their recording day was never read: they come first.
+const OFFLINE_DAY: &str = "!offline";
+/// The group of clips whose recording day is not known, and the one of music and other sound
+/// without a picture. Both sort after the days.
+pub const UNKNOWN_DAY: &str = "Unknown";
+pub const SOUND_DAY: &str = "~sound";
 
 /// Human label for a `YYYY-MM-DD` day: `Aug 5, 2026`. Other strings are shown as they are.
 pub fn day_label(day: &str) -> String {
@@ -47,16 +193,21 @@ pub fn day_label(day: &str) -> String {
     {
         return format!("{} {d}, {y}", MONTHS[m - 1]);
     }
-    day.to_string()
+    match day {
+        OFFLINE_DAY => "Missing or changed".to_string(),
+        UNKNOWN_DAY => "No date".to_string(),
+        SOUND_DAY => "Music and sound".to_string(),
+        _ => day.to_string(),
+    }
 }
 
 /// Indices of `items` grouped by day, days in order, items in their original order.
 pub fn group_by_day(items: &[MediaItem]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        match groups.iter_mut().find(|(d, _)| *d == item.day) {
+        match groups.iter_mut().find(|(d, _)| d == item.group()) {
             Some((_, v)) => v.push(i),
-            None => groups.push((item.day.clone(), vec![i])),
+            None => groups.push((item.group().to_string(), vec![i])),
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));
@@ -104,20 +255,85 @@ mod tests {
 
     fn item(day: &str, name: &str) -> MediaItem {
         MediaItem {
-            id: MediaId(1),
-            path: PathBuf::from(name),
-            name: name.into(),
-            duration: None,
             day: day.into(),
-            proxy_status: String::new(),
-            thumbnail: None,
+            ..MediaItem::new(MediaId(1), name)
         }
     }
 
     #[test]
     fn days() {
         assert_eq!(day_label("2026-08-05"), "Aug 5, 2026");
-        assert_eq!(day_label("Unknown"), "Unknown");
+        assert_eq!(day_label("Unknown"), "No date");
+        // A file that is missing has no day because it wasn't read, and comes first.
+        let gone = MediaItem {
+            state: SourceState::Missing,
+            ..item(UNKNOWN_DAY, "c")
+        };
+        let dated = MediaItem {
+            state: SourceState::Missing,
+            ..item("2026-08-05", "d")
+        };
+        let groups = group_by_day(&[item(UNKNOWN_DAY, "a"), item("2026-08-05", "b"), gone, dated]);
+        let labels: Vec<_> = groups
+            .iter()
+            .map(|(d, i)| (day_label(d), i.len()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Missing or changed".to_string(), 1),
+                ("Aug 5, 2026".to_string(), 2),
+                ("No date".to_string(), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn details_say_what_matters_most() {
+        let mut m = MediaItem {
+            duration: Some(Time::from_secs_int(12)),
+            proxy_status: "No proxy".into(),
+            ..MediaItem::new(MediaId(1), "/trip/Coast.mov")
+        };
+        assert_eq!(m.name, "Coast");
+        assert_eq!(m.detail(), "0:12 \u{b7} No proxy");
+        m.has_audio = false;
+        assert_eq!(m.detail(), "0:12 \u{b7} No proxy \u{b7} no sound");
+        m.state = SourceState::Missing;
+        assert_eq!(m.detail(), "0:12 \u{b7} Missing");
+        assert!(m.state.is_offline() && !SourceState::Checking.is_offline());
+        let unread = MediaItem::new(MediaId(2), "a.mov");
+        assert_eq!(unread.detail(), "--:--");
+    }
+
+    #[test]
+    fn differences_read_as_a_person_would_say_them() {
+        let s = Time::from_secs_int;
+        let size = IdentityDifference::Size { saved: 1, found: 2 };
+        let length = IdentityDifference::Duration {
+            saved: s(12),
+            found: s(8),
+        };
+        assert_eq!(
+            differences_text(&[size.clone(), length]),
+            "another size, 0:08 long instead of 0:12"
+        );
+        let nearly = IdentityDifference::Duration {
+            saved: s(3),
+            found: s(3) + Time::from_seconds(fc_core::Rational::new(1, 300)),
+        };
+        assert_eq!(differences_text(&[nearly]), "a little longer");
+        assert_eq!(
+            differences_text(&[size, IdentityDifference::Content]),
+            "another size"
+        );
+        assert_eq!(
+            differences_text(&[IdentityDifference::Content]),
+            "other content"
+        );
+        let state = SourceState::Changed(vec![IdentityDifference::Content]);
+        let text = state.explanation("Coast").unwrap();
+        assert!(text.starts_with("Another file is where Coast was (other content)."));
     }
 
     #[test]

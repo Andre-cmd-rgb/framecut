@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use fc_color::{CubeLut, Look, Lut3d};
 use fc_render::{GradeSettings, LutInput, LutSetup};
@@ -63,14 +64,30 @@ impl GradeParams {
     }
 }
 
-/// Loads LUT files once and shares them. No lock is held while a file loads: a thread that
-/// must not wait asks with [`LutCache::try_settings`].
+/// Loads LUT files once and shares them. One that can't be used is tried again once its file
+/// is there or has changed. No lock is held while a file is read: a thread that must not wait
+/// asks with [`LutCache::try_settings`].
 #[derive(Debug, Default)]
 pub struct LutCache {
-    luts: Mutex<HashMap<PathBuf, Option<Arc<Lut3d>>>>,
+    luts: Mutex<HashMap<PathBuf, Loaded>>,
     /// Files being loaded now, by some thread in [`LutCache::get`].
     loading: Mutex<HashSet<PathBuf>>,
     loaded: Condvar,
+}
+
+#[derive(Debug)]
+enum Loaded {
+    Lut(Arc<Lut3d>),
+    /// What was there when it could not be used.
+    Failed(FileState),
+}
+
+/// A file's size and modified time; `None` without a file.
+type FileState = Option<(u64, Option<SystemTime>)>;
+
+fn file_state(path: &Path) -> FileState {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 /// Ends the load of a file when dropped, even by a panic, so nobody waits for it for ever.
@@ -90,67 +107,89 @@ impl Drop for Loading<'_> {
 
 impl LutCache {
     /// The LUT in the file at `path`, loaded now if it wasn't yet (waiting when another thread
-    /// is loading it). `None` when it can't be read or holds no 3D LUT.
+    /// is loading it). `None` when it can't be read or holds no 3D LUT; the file is looked at
+    /// again the next time.
     pub fn get(&self, path: &Path) -> Option<Arc<Lut3d>> {
         let mut loading = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
         loop {
-            if let Some(known) = self.peek(path) {
-                return known;
+            match self.peek(path) {
+                Some(Some(lut)) => return Some(lut),
+                // The thread that was loading it has just looked.
+                Some(None) if waited => return None,
+                _ => {}
             }
             if loading.insert(path.to_path_buf()) {
                 break;
             }
             loading = self.loaded.wait(loading).unwrap_or_else(|e| e.into_inner());
+            waited = true;
         }
         drop(loading);
         let _done = Loading { cache: self, path };
-        let lut = match CubeLut::load(path) {
-            Ok(CubeLut::ThreeD(l)) => Some(Arc::new(l)),
-            _ => None,
+        // Looked at before the file is read: one replaced meanwhile is tried again.
+        let state = file_state(path);
+        if matches!(self.luts().get(path), Some(Loaded::Failed(then)) if *then == state) {
+            return None;
+        }
+        let (loaded, lut) = match CubeLut::load(path) {
+            Ok(CubeLut::ThreeD(l)) => {
+                let lut = Arc::new(l);
+                (Loaded::Lut(Arc::clone(&lut)), Some(lut))
+            }
+            _ => (Loaded::Failed(state), None),
         };
-        let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(path.to_path_buf()).or_insert(lut).clone()
+        self.luts().insert(path.to_path_buf(), loaded);
+        lut
     }
 
-    /// What [`LutCache::get`] answered for `path`, if it was asked before. Never loads or waits.
-    fn peek(&self, path: &Path) -> Option<Option<Arc<Lut3d>>> {
-        let map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(path).cloned()
+    fn luts(&self) -> MutexGuard<'_, HashMap<PathBuf, Loaded>> {
+        self.luts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What [`LutCache::get`] answered for `path` last, if it was asked before. Never reads the
+    /// file or waits.
+    pub(crate) fn peek(&self, path: &Path) -> Option<Option<Arc<Lut3d>>> {
+        self.luts().get(path).map(|loaded| match loaded {
+            Loaded::Lut(lut) => Some(Arc::clone(lut)),
+            Loaded::Failed(_) => None,
+        })
     }
 
     /// [`LutCache::settings`] without loading anything or waiting: `None` while the grade's LUT
     /// isn't loaded.
     pub fn try_settings(&self, params: &GradeParams) -> Option<GradeSettings> {
         match params.lut.as_deref() {
-            Some(path) => self.peek(path).map(|_| self.settings(params)),
-            None => Some(self.settings(params)),
+            Some(path) => self.peek(path).map(|lut| settings_with(params, lut)),
+            None => Some(settings_with(params, None)),
         }
     }
 
+    /// `params` with its LUT, loaded now if need be ([`LutCache::get`]).
     pub fn settings(&self, params: &GradeParams) -> GradeSettings {
-        GradeSettings {
-            exposure_stops: params.exposure,
-            temperature: params.temperature,
-            tint: params.tint,
-            look: Look {
-                contrast: params.contrast,
-                pivot: 0.18,
-                saturation: params.saturation,
+        settings_with(params, params.lut.as_deref().and_then(|p| self.get(p)))
+    }
+}
+
+fn settings_with(params: &GradeParams, lut: Option<Arc<Lut3d>>) -> GradeSettings {
+    GradeSettings {
+        exposure_stops: params.exposure,
+        temperature: params.temperature,
+        tint: params.tint,
+        look: Look {
+            contrast: params.contrast,
+            pivot: 0.18,
+            saturation: params.saturation,
+        },
+        lut: lut.map(|lut| LutSetup {
+            lut,
+            strength: params.lut_strength,
+            input: if params.lut_input == "display" {
+                LutInput::Display
+            } else {
+                LutInput::SourceLog
             },
-            lut: params
-                .lut
-                .as_deref()
-                .and_then(|p| self.get(p))
-                .map(|lut| LutSetup {
-                    lut,
-                    strength: params.lut_strength,
-                    input: if params.lut_input == "display" {
-                        LutInput::Display
-                    } else {
-                        LutInput::SourceLog
-                    },
-                }),
-        }
+        }),
     }
 }
 
@@ -208,6 +247,21 @@ mod tests {
         assert!(luts.get(missing.lut.as_deref().unwrap()).is_none());
         assert!(luts.try_settings(&missing).unwrap().lut.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lut_that_comes_back_is_used() {
+        let path = std::env::temp_dir().join(format!("framecut-lut-{}.cube", std::process::id()));
+        let cache = LutCache::default();
+        assert!(cache.get(&path).is_none(), "missing");
+        std::fs::write(&path, "not a LUT").unwrap();
+        assert!(cache.get(&path).is_none() && cache.get(&path).is_none());
+        let corners = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        std::fs::write(&path, format!("LUT_3D_SIZE 2\n{corners}")).unwrap();
+        let lut = cache.get(&path).expect("read again");
+        std::fs::remove_file(&path).unwrap();
+        let again = cache.get(&path).expect("kept");
+        assert!(Arc::ptr_eq(&lut, &again), "loaded once");
     }
 
     #[test]

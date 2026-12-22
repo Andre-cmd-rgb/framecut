@@ -943,3 +943,62 @@ fn input_profiles_are_known_assumed_or_unsupported_never_silent() {
         assert!(!diagnosis(&catalog, name).explanation().is_empty());
     }
 }
+
+/// Sound can begin and end in silence, so the same size and ends under another name may be
+/// another stem of the same mix: it is offered, never preselected.
+#[test]
+fn sound_under_another_name_is_offered_unconfirmed() {
+    let (folder, cache) = (TempDir::new("stems"), TempDir::new("cache"));
+    let (drums, bass) = (folder.join("Drums.wav"), folder.join("Bass.wav"));
+    Fake::audio_only().write(&drums);
+    std::fs::copy(&drums, &bass).unwrap();
+    let imp = importer(&cache);
+    let clip = imp.relink_clip(&drums).unwrap();
+    let identity = clip.original.identity().cloned();
+    assert!(!identity.as_ref().unwrap().is_distinctive());
+    let lost = |path: &str| LostSource {
+        media: MediaId(1),
+        path: PathBuf::from(path),
+        identity: identity.clone(),
+    };
+    let look = |lost: LostSource| {
+        let roots = [folder.path().to_path_buf()];
+        let none = AtomicBool::new(false);
+        imp.find_relink_candidates(&[lost], &roots, &none)
+            .unwrap()
+            .remove(0)
+    };
+    let named = look(lost("/gone/Drums.wav"));
+    assert_eq!(named.preselected().unwrap().path, drums);
+    let qualities: Vec<MatchQuality> = named.candidates.iter().map(|c| c.quality).collect();
+    assert_eq!(qualities, [MatchQuality::Exact, MatchQuality::Alike]);
+    let renamed = look(lost("/gone/Mix.wav"));
+    assert_eq!(renamed.candidates.len(), 2);
+    assert_eq!(renamed.preselected(), None);
+}
+
+/// A project can use a file in a proxy folder as a source. An original that appears next to
+/// that folder later doesn't take its place, though an import would choose it.
+#[test]
+fn a_projects_source_in_a_proxy_folder_is_read_itself() {
+    let (folder, cache) = (TempDir::new("proxy-source"), TempDir::new("cache"));
+    card(folder.path());
+    let (original, source) = (folder.join(C053), folder.path().join("Proxy").join(C053));
+    let imp = importer(&cache);
+    let read = |recheck_content| {
+        let options = ImportOptions {
+            recheck_content,
+            ..ImportOptions::default()
+        };
+        let events = imp
+            .import_files(vec![source.clone()], &plugged_in(), options)
+            .wait();
+        let clip = events.into_iter().find_map(|e| match e {
+            ImportEvent::Clip { clip, .. } => Some(clip.path().to_path_buf()),
+            _ => None,
+        });
+        clip.expect("a clip")
+    };
+    assert_eq!(read(false), original, "an import takes the original");
+    assert_eq!(read(true), source, "a project keeps its source");
+}
