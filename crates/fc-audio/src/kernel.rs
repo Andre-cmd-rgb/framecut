@@ -240,6 +240,34 @@ fn round_div(num: i128, den: i128) -> i128 {
     }
 }
 
+/// The frame of `time` counted from `start` at `rate`, rounded up (`up`) or to the nearest
+/// frame, kept within [`FAR`].
+fn grid(start: Time, rate: i128, time: Time, up: bool) -> i64 {
+    let Ok(d) = time.checked_sub(start) else {
+        let far = if time > start { FAR } else { -FAR };
+        return far as i64;
+    };
+    let (num, den) = (
+        i128::from(d.seconds().num()) * rate,
+        i128::from(d.seconds().den()),
+    );
+    let n = if up {
+        ceil_div(num, den)
+    } else {
+        round_div(num, den)
+    };
+    n.clamp(-FAR, FAR) as i64
+}
+
+/// The frames heard in `range` of a block of `frames` frames that starts at `start` and plays
+/// at `rate`: those whose time lies in the range, so both bounds round up. What [`Mix`]
+/// mixes for a part heard there, for preparing its samples first.
+pub fn frames_in(start: Time, rate: u32, frames: usize, range: &Range<Time>) -> Range<usize> {
+    let at = |t| grid(start, i128::from(rate), t, true).clamp(0, frames as i64) as usize;
+    let first = at(range.start);
+    first..at(range.end).max(first)
+}
+
 impl<'a> Mix<'a> {
     /// A silent block in `out`: `out.len() / channels` interleaved frames in `format`, the
     /// first at timeline time `start`.
@@ -280,20 +308,7 @@ impl<'a> Mix<'a> {
     /// The output frame of `time`, rounded up (`up`) or to the nearest frame, kept within
     /// [`FAR`].
     fn grid(&self, time: Time, up: bool) -> i64 {
-        let Ok(d) = time.checked_sub(self.start) else {
-            let far = if time > self.start { FAR } else { -FAR };
-            return far as i64;
-        };
-        let (num, den) = (
-            i128::from(d.seconds().num()) * self.rate,
-            i128::from(d.seconds().den()),
-        );
-        let n = if up {
-            ceil_div(num, den)
-        } else {
-            round_div(num, den)
-        };
-        n.clamp(-FAR, FAR) as i64
+        grid(self.start, self.rate, time, up)
     }
 
     fn ramp(&self, r: Ramp) -> GridRamp {
@@ -330,18 +345,30 @@ impl<'a> Mix<'a> {
     /// Adds `part` into the block at its level, frame by frame. Its frames outside the
     /// block, outside its heard range or where its envelope is silent add nothing.
     pub fn add(&mut self, part: &MixPart<'_>) -> Result<(), MixError> {
+        let offset = self.grid(part.start, false);
+        self.add_at(offset, part.samples, part.heard.as_ref(), part.envelope)
+    }
+
+    /// [`Mix::add`] for `samples` whose first frame is the block's frame `offset` (which may
+    /// lie before the block or after it).
+    pub fn add_at(
+        &mut self,
+        offset: i64,
+        samples: &[f32],
+        heard: Option<&Range<Time>>,
+        env: Envelope,
+    ) -> Result<(), MixError> {
         let channels = self.channels;
-        if !part.samples.len().is_multiple_of(channels) {
+        if !samples.len().is_multiple_of(channels) {
             return Err(MixError::PartialFrame {
-                len: part.samples.len(),
+                len: samples.len(),
                 channels: self.format.channels,
             });
         }
-        let offset = self.grid(part.start, false);
-        let len = (part.samples.len() / channels) as i64;
+        let len = (samples.len() / channels) as i64;
         let mut lo = offset.max(0);
-        let mut hi = (offset + len).min(self.frames);
-        if let Some(heard) = &part.heard {
+        let mut hi = offset.saturating_add(len).min(self.frames);
+        if let Some(heard) = heard {
             lo = lo.max(self.grid(heard.start, true));
             hi = hi.min(self.grid(heard.end, true));
         }
@@ -350,7 +377,6 @@ impl<'a> Mix<'a> {
         }
         self.parts += 1;
 
-        let env = part.envelope;
         let rise = env.rise.map(|r| self.ramp(r));
         let fall = env.fall.map(|r| self.ramp(r));
         // Stretches between the envelope's corners, where each factor is silent, moving
@@ -387,8 +413,7 @@ impl<'a> Mix<'a> {
             if rising == Level::Silent || falling == Level::Silent {
                 continue;
             }
-            let src =
-                &part.samples[(a - offset) as usize * channels..(b - offset) as usize * channels];
+            let src = &samples[(a - offset) as usize * channels..(b - offset) as usize * channels];
             let dst = &mut self.out[a as usize * channels..b as usize * channels];
             if rising == Level::Full && falling == Level::Full {
                 add_scaled(dst, src, gain);
