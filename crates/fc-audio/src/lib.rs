@@ -9,9 +9,10 @@
 //! # Pieces
 //!
 //! - [`AudioOutput`] opens the default output device at its own mix rate and channel count.
-//!   Mix at exactly its rate, so nothing is resampled in the callback. It is also the producer: one feeding thread owns it, pushes interleaved `f32`
-//!   samples tagged with the timeline time of their first sample, and calls `play`, `pause`
-//!   and `flush_to` (for seeks).
+//!   Mix at exactly its rate, so nothing is resampled in the callback. It is also the
+//!   producer: one feeding thread owns it, decodes and mixes ahead of the device, pushes
+//!   interleaved `f32` samples tagged with the timeline time of their first sample, and calls
+//!   `play`, `pause` and `flush_to` (for seeks).
 //! - [`AudioClock`] and [`MonotonicClock`] implement [`PlaybackClock`].
 //! - [`Mix`] is the mix kernel: it adds slices of samples into one block, each placed
 //!   sample-accurately on the timeline with its own gain envelope (clip gain, quarter-sine
@@ -21,8 +22,6 @@
 //! - [`SourceMap`] says exactly which source sample is heard when, and [`Sinc`] reads a source
 //!   at another rate: sample-rate conversion and clip speeds in one step, pitch following the
 //!   speed, the same samples however the timeline is cut into blocks.
-//! - [`SlotRing`] passes reusable buffers between a producer and a consumer thread without
-//!   locks, allocations or polling.
 //!
 //! # Rules this crate keeps
 //!
@@ -54,7 +53,6 @@ mod mix;
 mod output;
 mod resample;
 mod ring;
-mod slots;
 
 pub use clock::{AudioClock, MonotonicClock, PlaybackClock};
 pub use error::{AudioError, OutputStatus};
@@ -62,7 +60,6 @@ pub use kernel::{Envelope, Mix, MixPart, Ramp, frames_in, quarter_sine};
 pub use mix::{LIMITER_THRESHOLD, LimitReport, MixError, MixInput, MixReport, limit, mix};
 pub use output::{AudioOutput, OutputOptions, StatusCallback, Underruns};
 pub use resample::{MAX_RATIO, Sinc, SourceMap, Stride};
-pub use slots::{Notify, SlotConsumer, SlotProducer, SlotRing};
 
 #[cfg(test)]
 mod tests {
@@ -79,8 +76,5 @@ mod tests {
         send_sync::<AudioClock>();
         send_sync::<MonotonicClock>();
         send_sync::<Arc<dyn PlaybackClock>>();
-        // Slot rings: each end moves to its own thread.
-        send::<SlotProducer<Vec<f32>>>();
-        send::<SlotConsumer<Vec<f32>>>();
     }
 }

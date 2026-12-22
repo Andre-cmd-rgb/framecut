@@ -27,7 +27,7 @@ const POS_BITS: u32 = 24;
 const POS_MASK: u64 = (1 << POS_BITS) - 1;
 
 /// The largest ring, well below 2^24 frames: 87 s at 48 kHz.
-const MAX_FRAMES: usize = 1 << 22;
+pub(crate) const MAX_FRAMES: usize = 1 << 22;
 
 struct Ring {
     samples: Box<[UnsafeCell<f32>]>,

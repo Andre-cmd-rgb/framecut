@@ -48,11 +48,13 @@ pub(crate) enum AudioCmd {
     Shutdown,
 }
 
-/// Audio kept ahead of the device (a quarter second) and the chunks it is mixed in, per
-/// second.
-fn fill_target() -> Time {
-    Time::from_seconds(Rational::new(1, 4))
+/// Audio kept ahead of a device that takes `period` at a time: a quarter second, or for one
+/// that takes a lot at once two periods and what it plays while the thread sleeps.
+fn fill_target(period: Time) -> Time {
+    let two_and_a_wake = period + period + Time::from_seconds(Rational::new(1, 10));
+    two_and_a_wake.max(Time::from_seconds(Rational::new(1, 4)))
 }
+/// The chunks it is mixed in, per second.
 const CHUNKS_PER_SEC: u32 = 50;
 /// How often the thread tops up the device while playing.
 const WAKE: Duration = Duration::from_millis(100);
@@ -64,6 +66,10 @@ const JOIN_WAKES: u32 = 200;
 /// A device that asks for no sound for this many wakes in a row (three seconds) has stopped,
 /// whatever it says.
 const STALLED_WAKES: u32 = 30;
+/// A device that fails this many times without playing [`STEADY_WAKES`] (ten seconds) in
+/// between is given up until the next start, so video doesn't stop for it over and over.
+const MAX_FAILURES: u32 = 3;
+const STEADY_WAKES: u32 = 100;
 
 /// Counters for traces.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -141,6 +147,8 @@ pub(crate) trait Output: Send {
     fn broken(&self) -> bool;
     /// Opens the default device again, paused and empty, with the clock held where it was.
     fn reopen(&mut self) -> Result<AudioFormat, AudioError>;
+    /// How much sound the device takes at a time (zero if it doesn't say).
+    fn period(&self) -> Time;
     /// How often the device has asked for sound since it was opened.
     fn periods(&self) -> u64;
     /// Underrun events and padded frames.
@@ -187,6 +195,9 @@ impl Output for AudioOutput {
     }
     fn reopen(&mut self) -> Result<AudioFormat, AudioError> {
         AudioOutput::reopen(self)
+    }
+    fn period(&self) -> Time {
+        AudioOutput::period(self).unwrap_or(Time::ZERO)
     }
     fn periods(&self) -> u64 {
         AudioOutput::periods(self)
@@ -239,6 +250,9 @@ struct Feeder {
     quiet_wakes: u32,
     /// Times the device stopped asking for sound since it last did.
     stalls: u32,
+    /// Times the device failed lately, and the wakes since the last one.
+    failures: u32,
+    steady_wakes: u32,
 }
 
 /// `frames` at `rate`, as a duration.
@@ -264,6 +278,8 @@ impl Feeder {
             periods: 0,
             quiet_wakes: 0,
             stalls: 0,
+            failures: 0,
+            steady_wakes: 0,
         }
     }
 
@@ -368,7 +384,7 @@ impl Feeder {
         while self
             .output
             .as_ref()
-            .is_some_and(|o| o.buffered() < fill_target())
+            .is_some_and(|o| o.buffered() < fill_target(o.period()))
         {
             if self.next >= end {
                 if let Some(o) = self.output.as_mut() {
@@ -392,12 +408,19 @@ impl Feeder {
 
     /// Flushes to `at`, fills and plays. Whether the device is playing.
     fn start_at(&mut self, at: Time) -> bool {
-        if self.output().is_none() {
-            return false;
+        // A stream that was fine when playback paused may not start any more: the second try
+        // opens another.
+        for _ in 0..2 {
+            if self.output().is_none() {
+                return false;
+            }
+            self.seek(at);
+            self.fill();
+            if self.output.as_mut().is_some_and(|o| o.play().is_ok()) {
+                return true;
+            }
         }
-        self.seek(at);
-        self.fill();
-        self.output.as_mut().is_some_and(|o| o.play().is_ok())
+        false
     }
 
     fn set_playing(&mut self, playing: bool) {
@@ -460,6 +483,13 @@ impl Feeder {
         }
     }
 
+    /// A new start: whatever the device did before is forgotten.
+    fn trust_device(&mut self) {
+        self.stalls = 0;
+        self.failures = 0;
+        self.steady_wakes = 0;
+    }
+
     fn update_sources(&self) {
         self.stats
             .sources
@@ -496,7 +526,7 @@ impl Feeder {
             }
             AudioCmd::Play(at, generation) => {
                 self.generation = generation;
-                self.stalls = 0;
+                self.trust_device();
                 self.mixer.jump();
                 let playing = self.start_at(at);
                 self.set_playing(playing);
@@ -504,7 +534,7 @@ impl Feeder {
             }
             AudioCmd::Join(generation) => {
                 self.generation = generation;
-                self.stalls = 0;
+                self.trust_device();
                 self.mixer.jump();
                 if !self.start_joining() {
                     self.pause();
@@ -527,7 +557,7 @@ impl Feeder {
 
     /// Starts the device on silence beside the clock video runs on. Whether it did.
     fn start_joining(&mut self) -> bool {
-        let Some(format) = self.output().map(|o| o.format()) else {
+        let Some((format, period)) = self.output().map(|o| (o.format(), o.period())) else {
             return false;
         };
         let rate = format.sample_rate;
@@ -535,7 +565,7 @@ impl Feeder {
         let grid = TimeBase::new(1, i64::from(rate.max(1)));
         let from = Time::from_ticks(self.link.now().to_ticks(grid, Rounding::Down), grid);
         self.seek(from);
-        let frames = fill_target().to_ticks(grid, Rounding::Up).max(1) as usize;
+        let frames = fill_target(period).to_ticks(grid, Rounding::Up).max(1) as usize;
         self.scratch.clear();
         self.scratch
             .resize(frames * usize::from(format.channels), 0.0);
@@ -590,8 +620,10 @@ impl Feeder {
     /// The device must be replaced: opens the default one and carries on from where the sound
     /// stopped, or hands video to the monotonic clock.
     fn recover(&mut self) {
+        self.failures += 1;
+        self.steady_wakes = 0;
         // The clock holds from here on.
-        let playing = self.reopen() && {
+        let playing = self.failures <= MAX_FAILURES && self.reopen() && {
             let at = self.output.as_ref().map(|o| o.clock().now());
             self.start_at(at.unwrap_or(self.next))
         };
@@ -618,14 +650,18 @@ impl Feeder {
         if self.output.as_ref().is_some_and(|o| o.broken()) {
             return self.recover();
         }
-        if woke && self.stalled() {
-            if self.stalls < 2 {
-                return self.recover();
+        if woke {
+            self.steady_wakes += 1;
+            if self.steady_wakes >= STEADY_WAKES {
+                self.failures = 0;
             }
-            // The replacement doesn't run either.
-            self.pause();
-            self.link.audio_answer(self.generation, false);
-            return;
+        }
+        if woke && self.stalled() {
+            if self.stalls > 1 {
+                // The replacement doesn't run either.
+                self.failures = MAX_FAILURES;
+            }
+            return self.recover();
         }
         self.fill();
     }
@@ -774,6 +810,9 @@ mod tests {
         reopen_works: bool,
         reopen_format: AudioFormat,
         reopens: u32,
+        /// Calls to play that fail from now on, breaking the stream.
+        refuse_plays: u32,
+        period: Time,
         periods: u64,
         clock: Time,
     }
@@ -796,6 +835,8 @@ mod tests {
                 reopen_works: true,
                 reopen_format: STEREO,
                 reopens: 0,
+                refuse_plays: 0,
+                period: Time::ZERO,
                 periods: 0,
                 clock: Time::ZERO,
             })))
@@ -861,6 +902,10 @@ mod tests {
         }
         fn play(&mut self) -> Result<(), AudioError> {
             let mut s = self.st();
+            if s.refuse_plays > 0 {
+                s.refuse_plays -= 1;
+                s.broken = true;
+            }
             if s.broken {
                 return Err(AudioError::NoDevice);
             }
@@ -885,6 +930,9 @@ mod tests {
             s.queued = 0;
             s.format = s.reopen_format;
             Ok(s.format)
+        }
+        fn period(&self) -> Time {
+            self.st().period
         }
         fn periods(&self) -> u64 {
             self.st().periods
@@ -1413,6 +1461,69 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_fails_again_and_again_is_given_up() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        // Every new stream opens and fails at once.
+        for n in 1..=MAX_FAILURES {
+            device.st().broken = true;
+            feeder.tick(true);
+            assert_eq!(device.st().reopens, n);
+            assert!(clock.audio_driven());
+        }
+        device.st().broken = true;
+        feeder.tick(true);
+        assert_eq!(device.st().reopens, MAX_FAILURES, "enough");
+        assert!(!clock.audio_driven() && !device.st().playing);
+        // The next start tries again, and failures far apart don't add up.
+        clock.stop();
+        clock.start(ms(100));
+        deliver(&mut feeder, &rx);
+        assert!(clock.audio_driven());
+        for _ in 0..3 * MAX_FAILURES {
+            device.st().broken = true;
+            for _ in 0..=STEADY_WAKES {
+                device.drain();
+                feeder.next = Time::ZERO;
+                feeder.tick(true);
+            }
+            assert!(clock.audio_driven());
+        }
+    }
+
+    #[test]
+    fn a_stream_that_does_not_start_is_opened_again() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        device.st().refuse_plays = 1;
+        clock.start(ms(500));
+        deliver(&mut feeder, &rx);
+        assert!(clock.audio_driven());
+        assert_eq!(device.st().reopens, 1);
+        assert_eq!(device.st().flushes.last(), Some(&ms(500)));
+        assert!(feeder.next > ms(500), "filled again");
+        clock.stop();
+        device.st().refuse_plays = 9;
+        clock.start(ms(700));
+        deliver(&mut feeder, &rx);
+        assert!(!clock.audio_driven(), "video goes on without it");
+        assert_eq!(device.st().reopens, 2);
+    }
+
+    #[test]
+    fn a_device_that_takes_a_lot_at_once_gets_more() {
+        let device = Device::new();
+        device.st().period = ms(400);
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(feeder.next, ms(900), "two periods and a wake's worth");
+        assert_eq!(fill_target(ms(10)), ms(250));
+    }
+
+    #[test]
     fn only_the_last_of_several_waiting_edits_is_compiled() {
         let (tx, rx) = std::sync::mpsc::channel();
         let seqs: Vec<_> = (0..4).map(|i| timeline_from(ms(i * 100))).collect();
@@ -1544,6 +1655,9 @@ mod tests {
             (s.base, s.played, s.queued) = (at, 0, 0);
             (s.since, s.lost) = (None, false);
             Ok(STEREO)
+        }
+        fn period(&self) -> Time {
+            Time::ZERO
         }
         fn periods(&self) -> u64 {
             let mut s = self.st();
