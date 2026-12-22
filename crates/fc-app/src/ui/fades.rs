@@ -119,6 +119,14 @@ impl FadePaint {
         self.fade_in?.handle.map(|x| x + HANDLE / 2.0)
     }
 
+    /// The fades with their edges, in the order their handles are drawn. Where the two handles
+    /// meet, the longer fade's is on top: it has room to move, the other may have none.
+    fn edges(&self) -> [(Edge, Option<EdgeFade>); 2] {
+        let mut edges = [(Edge::In, self.fade_in), (Edge::Out, self.fade_out)];
+        edges.sort_by_key(|(_, fade)| fade.map(|f| f.length));
+        edges
+    }
+
     /// The ramps to draw: from the silent (or clear) end to the full one.
     fn ramps(&self) -> impl Iterator<Item = (f64, f64)> {
         let ramp = |fade: Option<EdgeFade>, edge: f64| {
@@ -260,7 +268,7 @@ impl Workspace {
             if !shown {
                 continue;
             }
-            for (edge, fade) in [(Edge::In, fades.fade_in), (Edge::Out, fades.fade_out)] {
+            for (edge, fade) in fades.edges() {
                 let Some((fade, x)) = fade.and_then(|f| Some((f, f.handle?))) else {
                     continue;
                 };
@@ -540,6 +548,21 @@ mod tests {
                 .handle
                 .is_some()
         );
+    }
+
+    /// A fade over the whole clip ends where the other edge's handle is: it can still be
+    /// taken back.
+    #[test]
+    fn a_fade_over_the_whole_clip_keeps_its_handle_on_top() {
+        for (fade_in, fade_out, top) in [(100, 0, Edge::In), (0, 100, Edge::Out)] {
+            let fades = ClipFades {
+                fade_in: Some(frames(fade_in)),
+                fade_out: Some(frames(fade_out)),
+            };
+            let p = paint(&fades, TrackKind::Audio, 20, 100);
+            assert_eq!(p.fade_in.unwrap().handle, p.fade_out.unwrap().handle);
+            assert_eq!(p.edges()[1].0, top);
+        }
     }
 
     #[test]
