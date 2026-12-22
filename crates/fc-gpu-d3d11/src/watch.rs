@@ -233,6 +233,13 @@ impl Watch {
             .mark_lost(loss_kind(code).unwrap_or(DeviceLossKind::Other), code)
     }
 
+    /// [`Watch::pretend_lost`] before the device's thread has heard: for a draw to find.
+    #[cfg(test)]
+    pub(crate) fn pretend_lost_unheard(&self, code: HRESULT) {
+        let kind = loss_kind(code).unwrap_or(DeviceLossKind::Other);
+        let _ = self.0.loss.set(DeviceLoss { kind, code: code.0 });
+    }
+
     /// Starts the thread unless it runs. Returns whether it does.
     fn start(&self) -> bool {
         let mut s = self.0.lock();

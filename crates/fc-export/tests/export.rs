@@ -59,6 +59,11 @@ fn renderer() -> Option<D3d11FrameRenderer> {
     match D3d11FrameRenderer::new() {
         Ok(r) => Some(r),
         Err(e) => {
+            // CI's Windows jobs set it, so a runner without a device can't pass by skipping.
+            assert!(
+                std::env::var_os("FRAMECUT_REQUIRE_D3D11").is_none_or(|v| v != "1"),
+                "FRAMECUT_REQUIRE_D3D11=1, but there is no Direct3D 11 device: {e}"
+            );
             eprintln!("skipping: no Direct3D 11 device ({e})");
             None
         }

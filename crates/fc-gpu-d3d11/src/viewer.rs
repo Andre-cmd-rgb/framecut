@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
 use std::time::{Duration, Instant};
 
-use fc_media::VideoFrame;
+use fc_media::{DeviceLossKind, VideoFrame};
 use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target};
 use fc_render::{OutputEncoding, RenderLook};
@@ -64,12 +64,24 @@ const BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
 /// The size of the window and swap chain until the first `set_bounds`.
 const INITIAL_SIZE: (u32, u32) = (8, 8);
 
-/// How long to wait after the first failed repair before the next one; doubles up to
+/// How long to wait after the first repair before the next one; doubles up to
 /// [`REPAIR_PAUSE_MAX`]. A driver update takes some seconds.
-const REPAIR_PAUSE: Duration = Duration::from_millis(500);
-const REPAIR_PAUSE_MAX: Duration = Duration::from_secs(8);
-/// Repairs tried in a row. After that only a new draw asks for another.
+const REPAIR_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+const REPAIR_PAUSE_MAX: Duration = REPAIR_PAUSE.saturating_mul(16);
+/// How long a device that replaced a lost one must have been in use before it is replaced in
+/// turn because the GPU hung: what is drawn or decoded may be what hangs it, and Windows
+/// stops the whole machine at more than five hangs in a minute.
+const HANG_PAUSE: Duration = REPAIR_PAUSE.saturating_mul(40);
+/// Repairs tried in a row on a device that works. After that only a new draw asks for
+/// another. A lost device is replaced however long that takes: nobody draws on it, so nobody
+/// would ask.
 const REPAIR_ATTEMPTS: u32 = 6;
+/// Attempts to replace a lost graphics card's device before one on Windows' software renderer
+/// will do: some 40 seconds.
+const SOFTWARE_AFTER: u32 = 8;
+/// A viewer that did without repairs this long has recovered, and the next one is the first
+/// in a row again. (A present that succeeds says little: the GPU may yet hang on it.)
+const RECOVERED_AFTER: Duration = Duration::from_secs(60);
 
 /// What one `show` did, for playback traces.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +115,8 @@ struct Wanted {
     redraw: bool,
     /// Make a working swap chain, on a new device if this one is lost.
     repair: bool,
+    /// Not before this ([`HANG_PAUSE`]).
+    repair_after: Option<Instant>,
     /// The viewer was dropped.
     closing: bool,
 }
@@ -144,9 +158,12 @@ struct Chain {
     presented: bool,
     /// A resize or present failed: it needs a repair.
     failed: bool,
-    /// Resizes to fail, for tests.
+    /// Resizes to fail, and what was presented, for tests: DXGI's own count may leave out
+    /// presents nobody can see.
     #[cfg(test)]
     fail_resizes: u32,
+    #[cfg(test)]
+    presents: u32,
 }
 
 impl Chain {
@@ -191,6 +208,8 @@ impl Chain {
             failed: false,
             #[cfg(test)]
             fail_resizes: 0,
+            #[cfg(test)]
+            presents: 0,
         })
     }
 
@@ -251,6 +270,8 @@ struct Presenter {
     /// Or why there is none.
     chain: windows::core::Result<Chain>,
     shown: Shown,
+    /// When the renderer's device took the place of a lost one.
+    replaced: Option<Instant>,
 }
 
 impl Presenter {
@@ -290,6 +311,12 @@ impl Presenter {
                 renderer.on_error(e.into())
             })?;
         chain.presented = true;
+        // Also when it failed before: a repair on its way then finds nothing to do.
+        chain.failed = false;
+        #[cfg(test)]
+        {
+            chain.presents += 1;
+        }
         // SAFETY: plain query.
         let present_count = unsafe { chain.swapchain.GetLastPresentCount() }.ok();
         Ok(PresentInfo {
@@ -306,6 +333,18 @@ impl Presenter {
         self.chain.as_ref().map_or(true, |c| c.failed) || self.renderer.device().lost().is_some()
     }
 
+    /// When a device that hung may be replaced, if not yet ([`HANG_PAUSE`]).
+    fn hang_pause(&self) -> Option<Instant> {
+        let hung = (self.renderer.device().lost()).is_some_and(|l| l.kind == DeviceLossKind::Hung);
+        let due = self.replaced? + HANG_PAUSE;
+        (hung && due > Instant::now()).then_some(due)
+    }
+
+    /// Whether another repair is due by itself after `repairs` that didn't help.
+    fn keeps_trying(&self, repairs: u32) -> bool {
+        repairs < REPAIR_ATTEMPTS || self.renderer.device().lost().is_some()
+    }
+
     /// Whether a hidden viewer's draws can be skipped. The first picture is drawn also while
     /// hidden, so that the window never appears without one.
     fn can_skip(&self) -> bool {
@@ -320,9 +359,12 @@ struct Inner {
     /// Wakes the viewer's thread after a change of `wanted`.
     wake: Condvar,
     presenter: Mutex<Presenter>,
-    /// Repairs since the last successful present.
+    /// Repairs in a row (see [`RECOVERED_AFTER`]). Changed by the viewer's thread alone.
     repairs: AtomicU32,
     on_target_change: TargetListener,
+    /// Replacement swap chains to fail, for tests.
+    #[cfg(test)]
+    fail_chains: AtomicU32,
 }
 
 /// The viewer's child window. Dropping it closes the window, on any thread.
@@ -474,7 +516,6 @@ impl Inner {
         let result = p.present(size, start, draw);
         match &result {
             Ok(_) => {
-                self.repairs.store(0, Ordering::Relaxed);
                 let mut w = self.wanted();
                 // This present is as good as the redraw someone asked for meanwhile.
                 w.redraw &= w.size != size;
@@ -527,9 +568,10 @@ impl Inner {
             return;
         }
         if let Err(e) = self.draw_shown(&mut p) {
+            let again = p.keeps_trying(self.repairs.load(Ordering::Relaxed));
             let mut w = self.wanted();
             // Repairs that don't help end here, or this redraw would ask for them forever.
-            w.repair &= self.repairs.load(Ordering::Relaxed) < REPAIR_ATTEMPTS;
+            w.repair &= again;
             if !w.closing {
                 log::warn!("cannot redraw the viewer: {e}");
             }
@@ -539,25 +581,43 @@ impl Inner {
     /// Makes the viewer able to present again, then has its picture drawn: by whoever binds
     /// frame plans, or here for a frame it holds itself.
     fn repair(self: &Arc<Inner>) {
+        let pause = self.presenter().hang_pause();
+        if pause.is_some() {
+            let mut w = self.wanted();
+            w.repair = true;
+            w.repair_after = pause;
+            return;
+        }
+        let attempt = self.repairs.load(Ordering::Relaxed).saturating_add(1);
+        let device = self.wanted().gpu.device.id();
         let result = self.rebuild();
         if matches!(result, Ok(false)) {
             return;
         }
-        let attempt = self.repairs.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut wanted = self.wanted();
-        if wanted.closing {
-            return;
-        }
+        self.repairs.store(attempt, Ordering::Relaxed);
         if let Err(e) = result {
-            wanted.repair = attempt < REPAIR_ATTEMPTS;
-            drop(wanted);
-            log::warn!("cannot restore the viewer (attempt {attempt}): {e}");
+            let again = self.presenter().keeps_trying(attempt);
+            let (closing, moved) = {
+                let mut w = self.wanted();
+                w.repair |= again;
+                (w.closing, w.gpu.device.id() != device)
+            };
+            if closing {
+                return;
+            }
+            if attempt <= REPAIR_ATTEMPTS {
+                log::warn!("cannot restore the viewer (attempt {attempt}): {e}");
+            }
+            if moved {
+                // On a new device, only its swap chain is missing: what others still hold of
+                // the old one may be in the way.
+                self.on_target_change.notify();
+            }
             return;
         }
-        // Shows that failed meanwhile asked for what is done now.
-        wanted.repair = false;
-        wanted.redraw = true;
-        drop(wanted);
+        if self.wanted().closing {
+            return;
+        }
         self.on_target_change.notify();
         self.redraw();
     }
@@ -570,6 +630,7 @@ impl Inner {
                 renderer,
                 chain,
                 shown,
+                ..
             } = &mut *p;
             let device = Arc::clone(renderer.device());
             let lost = device.lost().is_some();
@@ -581,6 +642,7 @@ impl Inner {
                 if chain.size != size && chain.back_buffer(&device, size).is_ok() {
                     // A resize that failed before works now.
                     chain.failed = false;
+                    self.repaired();
                     return Ok(true);
                 }
             }
@@ -600,7 +662,7 @@ impl Inner {
         // the window's thread a message and wait for it. That thread may be waiting for one
         // that wants to draw (joining it, on quitting), whose shows fail meanwhile instead.
         let renderer = if lost {
-            Some(Renderer::new(old.replacement()?)?)
+            Some(Renderer::new(self.replacement(&old)?)?)
         } else {
             None
         };
@@ -609,30 +671,68 @@ impl Inner {
             .map_or(old, |renderer| Arc::clone(renderer.device()));
         let size = self.wanted().size;
         let chain = Chain::new(&device, HWND(self.hwnd as *mut _), size);
+        #[cfg(test)]
+        let chain = match self.fail_chains.load(Ordering::Relaxed) {
+            0 => chain,
+            n => {
+                self.fail_chains.store(n - 1, Ordering::Relaxed);
+                Err(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.into())
+            }
+        };
 
         let mut p = self.presenter();
         if let Some(renderer) = renderer {
-            self.watch(&device);
             {
                 let mut w = self.wanted();
                 w.gpu = Gpu::of(&renderer);
                 w.surface += 1;
             }
             p.renderer = renderer;
+            p.replaced = Some(Instant::now());
             log::info!(
                 "the viewer continues on a new device ({})",
                 device.adapter_name()
             );
         }
         p.chain = chain;
-        if let Err(e) = &p.chain {
-            return Err(device.classify(e.clone().into()));
+        let failed = p.chain.as_ref().err().cloned();
+        if failed.is_none() {
+            if matches!(p.shown, Shown::Nothing) {
+                // Until the plan's frame is bound again, the background, not an undefined
+                // buffer.
+                p.shown = Shown::Gap;
+            }
+            self.repaired();
         }
-        if matches!(p.shown, Shown::Nothing) {
-            // Until the plan's frame is bound again, the background, not an undefined buffer.
-            p.shown = Shown::Gap;
+        if lost {
+            // After `repaired`, which would drop the request if this device is lost already.
+            self.watch(&device);
         }
-        Ok(true)
+        match failed {
+            Some(e) => Err(device.classify(e.into())),
+            None => Ok(true),
+        }
+    }
+
+    /// A device to go on with instead of the lost `old`. Windows' software renderer is there
+    /// also while a driver is being installed; settling for it at once would leave the viewer
+    /// and the decoders on the CPU until the next start.
+    fn replacement(&self, old: &D3d11Device) -> Result<Arc<D3d11Device>, RenderError> {
+        let device = old.replacement()?;
+        let repairs = self.repairs.load(Ordering::Relaxed);
+        if device.is_software() && !old.is_software() && repairs < SOFTWARE_AFTER {
+            return Err(windows::core::Error::from(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE).into());
+        }
+        Ok(device)
+    }
+
+    /// The viewer can present again. The caller holds the presenter's lock, so shows that
+    /// failed asked for what is done now, and one that fails from here on asks again.
+    fn repaired(&self) {
+        let mut w = self.wanted();
+        w.repair = false;
+        w.repair_after = None;
+        w.redraw = true;
     }
 }
 
@@ -654,8 +754,7 @@ fn skipped(start: Instant) -> PresentInfo {
     }
 }
 
-/// How long the next repair must wait after the last one, given how many there were since the
-/// last successful present.
+/// How long the next repair must wait after the last one, given how many there were in a row.
 fn repair_pause(repairs: u32) -> Duration {
     let Some(doublings) = repairs.checked_sub(1) else {
         return Duration::ZERO;
@@ -674,9 +773,13 @@ fn work(inner: &Arc<Inner>) {
                 if w.closing {
                     return;
                 }
-                let pause = last_repair.map_or(Duration::ZERO, |last| {
-                    repair_pause(inner.repairs.load(Ordering::Relaxed))
-                        .saturating_sub(last.elapsed())
+                if last_repair.is_some_and(|last| last.elapsed() >= RECOVERED_AFTER) {
+                    inner.repairs.store(0, Ordering::Relaxed);
+                }
+                let paced = last_repair
+                    .map(|last| last + repair_pause(inner.repairs.load(Ordering::Relaxed)));
+                let pause = paced.max(w.repair_after).map_or(Duration::ZERO, |due| {
+                    due.saturating_duration_since(Instant::now())
                 });
                 if w.repair && pause.is_zero() {
                     w.repair = false;
@@ -719,6 +822,7 @@ impl Viewer {
                 visible: false,
                 redraw: false,
                 repair: false,
+                repair_after: None,
                 closing: false,
             }),
             wake: Condvar::new(),
@@ -726,9 +830,12 @@ impl Viewer {
                 renderer,
                 chain: Ok(chain),
                 shown: Shown::Nothing,
+                replaced: None,
             }),
             repairs: AtomicU32::new(0),
             on_target_change: TargetListener::default(),
+            #[cfg(test)]
+            fail_chains: AtomicU32::new(0),
         });
         let worker = Arc::clone(&inner);
         std::thread::Builder::new()
@@ -1012,13 +1119,14 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
-    use fc_media::DeviceLossKind;
-    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    };
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
     use super::*;
     use crate::testing::{
-        HiddenWindow, PATIENCE, cpu_frame, look, pump, wait_for, wait_until, warp,
+        HiddenWindow, PATIENCE, cpu_frame, look, pump, wait_for, wait_until, warp, warp_as_a_card,
     };
 
     /// The parent, declared after the viewer in each test so that it goes last.
@@ -1036,9 +1144,7 @@ mod tests {
 
     fn presents(viewer: &Viewer) -> u32 {
         let p = viewer.inner.presenter();
-        let chain = p.chain.as_ref().expect("a swap chain");
-        // SAFETY: plain query.
-        unsafe { chain.swapchain.GetLastPresentCount() }.unwrap()
+        p.chain.as_ref().expect("a swap chain").presents
     }
 
     #[test]
@@ -1157,9 +1263,7 @@ mod tests {
             wait_until("the picture after a failed resize", || {
                 presented_size(&viewer) == Some(size)
             });
-            let p = viewer.inner.presenter();
-            assert!(!p.broken());
-            assert_eq!(viewer.inner.repairs.load(Ordering::Relaxed), 0);
+            assert!(!viewer.inner.presenter().broken());
         }
     }
 
@@ -1174,11 +1278,14 @@ mod tests {
         viewer.set_bounds(0, 0, 64, 48);
         viewer.show(cpu_frame(32), look()).unwrap();
         viewer.set_on_target_change(move || tx.send(()).unwrap());
-        for _ in 0..2 {
+        for (code, kind) in [
+            (DXGI_ERROR_DEVICE_HUNG, DeviceLossKind::Hung),
+            (DXGI_ERROR_DEVICE_RESET, DeviceLossKind::Reset),
+        ] {
             let old = viewer.device();
             let before = viewer.target(OutputEncoding::Rec709);
             // Paused: nothing draws, only the device's own notice can start the recovery.
-            old.watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
+            old.watch().pretend_lost(code);
             wait_for(&changes, "word that plans must be bound again");
             let after = viewer.target(OutputEncoding::Rec709);
             assert_ne!(after.device, before.device);
@@ -1186,7 +1293,7 @@ mod tests {
             assert_eq!((after.width, after.height), (64, 48));
             assert_eq!(viewer.device().id(), after.device);
             assert_eq!(viewer.device().lost(), None);
-            assert_eq!(old.lost().unwrap().kind, DeviceLossKind::Hung);
+            assert_eq!(old.lost().unwrap().kind, kind);
             // The software frame it held draws on the new device without being asked for.
             wait_until("the picture on the new device", || {
                 presented_size(&viewer) == Some((64, 48))
@@ -1199,6 +1306,158 @@ mod tests {
                 kept.strong_count() == 0
             });
         }
+    }
+
+    /// Paused, whoever binds plans hasn't noticed the loss, and what it holds of the old device
+    /// may be what keeps the window from getting a swap chain on the new one.
+    #[test]
+    fn a_new_device_is_announced_before_its_swap_chain_works() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        let inner = Arc::downgrade(&viewer.inner);
+        viewer.set_on_target_change(move || {
+            let inner = inner.upgrade().expect("the viewer");
+            let device = inner.wanted().gpu.device.id();
+            let _ = tx.send((device, inner.repairs.load(Ordering::Relaxed)));
+        });
+        viewer.inner.fail_chains.store(3, Ordering::Relaxed);
+        let old = viewer.device();
+        old.watch().pretend_lost(DXGI_ERROR_DEVICE_REMOVED);
+        let (device, repairs) = wait_for(&changes, "word of the new device");
+        assert_ne!(device, old.id());
+        assert_eq!(repairs, 1);
+        let drawable = wait_for(&changes, "word that it can be drawn on");
+        assert_eq!(drawable, (device, 4));
+        assert!(viewer.clear().is_ok());
+    }
+
+    /// Playing, the next frame's resize often works before the repair gets its turn.
+    #[test]
+    fn a_swap_chain_that_presents_again_is_not_replaced() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        viewer.set_visible(true);
+        viewer.show(cpu_frame(32), look()).unwrap();
+        // Holding the lock keeps the repair out until the second draw is through.
+        let mut p = viewer.inner.presenter();
+        p.chain
+            .as_mut()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .fail_resizes = 1;
+        viewer.set_bounds(0, 0, 80, 60);
+        viewer.inner.draw_shown(&mut p).unwrap_err();
+        assert!(p.broken());
+        viewer.inner.draw_shown(&mut p).unwrap();
+        assert!(!p.broken(), "it just presented");
+    }
+
+    /// A present on a device that then fails is no sign that the repair helped.
+    #[test]
+    fn devices_lost_in_a_row_are_replaced_ever_more_slowly() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        viewer.set_on_target_change(move || {
+            let _ = tx.send(());
+        });
+        for lost in 1..=3 {
+            viewer
+                .device()
+                .watch()
+                .pretend_lost(DXGI_ERROR_DEVICE_RESET);
+            wait_for(&changes, "the replacement");
+            wait_until("a present on it", || presented_size(&viewer).is_some());
+            assert_eq!(viewer.inner.repairs.load(Ordering::Relaxed), lost);
+        }
+    }
+
+    /// The picture itself may hang the GPU: the replacement hangs on it again.
+    #[test]
+    fn a_replacement_that_hangs_is_left_alone_for_a_while() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        viewer.set_visible(true);
+        let (tx, changes) = mpsc::channel();
+        viewer.set_on_target_change(move || {
+            let _ = tx.send(());
+        });
+        let first = viewer.device();
+        first.watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
+        wait_for(&changes, "the first replacement");
+        let second = viewer.device();
+        assert_ne!(second.id(), first.id());
+        // Found by a draw while the device's thread sleeps (it looks around once it starts).
+        std::thread::sleep(Duration::from_millis(100));
+        second.watch().pretend_lost_unheard(DXGI_ERROR_DEVICE_HUNG);
+        viewer.clear().unwrap_err();
+        let mut due = None;
+        wait_until("a time to replace it", || {
+            due = viewer.inner.wanted().repair_after;
+            due.is_some()
+        });
+        wait_for(&changes, "the second replacement");
+        assert!(Instant::now() >= due.unwrap(), "replaced too early");
+        let third = viewer.device();
+        assert_ne!(third.id(), second.id());
+        // Lost for another reason, the next one comes without that pause.
+        third.watch().pretend_lost(DXGI_ERROR_DEVICE_RESET);
+        wait_for(&changes, "the third replacement");
+        assert!(viewer.clear().is_ok());
+        assert_eq!(viewer.inner.wanted().repair_after, None);
+    }
+
+    /// Only the software renderer is there, as while a driver is being installed.
+    #[test]
+    fn a_lost_graphics_card_is_waited_for_before_the_software_renderer_will_do() {
+        let parent = HiddenWindow::new();
+        let Some(card) = warp_as_a_card() else {
+            return;
+        };
+        let viewer = Viewer::new(Arc::clone(&card), parent.id()).expect("a viewer");
+        for replaced_after in [SOFTWARE_AFTER + 1, 1] {
+            viewer.inner.repairs.store(0, Ordering::Relaxed);
+            let old = viewer.device();
+            old.watch().pretend_lost(DXGI_ERROR_DEVICE_REMOVED);
+            wait_until("the replacement", || viewer.device().id() != old.id());
+            wait_until("a present on it", || presented_size(&viewer).is_some());
+            assert_eq!(
+                viewer.inner.repairs.load(Ordering::Relaxed),
+                replaced_after,
+                "from {}",
+                old.adapter_name()
+            );
+        }
+        assert!(viewer.device().is_software() && !card.is_software());
+    }
+
+    /// A driver update can take longer than any number of attempts, and nobody draws until
+    /// the listener says that there is a device again.
+    #[test]
+    fn a_lost_device_is_replaced_however_long_it_takes() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        viewer.set_on_target_change(move || {
+            let _ = tx.send(());
+        });
+        let old = viewer.device();
+        let fails = REPAIR_ATTEMPTS + 2;
+        old.fail_replacements(fails);
+        old.watch().pretend_lost(DXGI_ERROR_DEVICE_REMOVED);
+        wait_for(&changes, "the replacement");
+        assert_ne!(viewer.device().id(), old.id());
+        assert_eq!(viewer.inner.repairs.load(Ordering::Relaxed), fails + 1);
     }
 
     #[test]
@@ -1222,8 +1481,8 @@ mod tests {
 
     #[test]
     fn repairs_that_keep_failing_come_ever_more_slowly() {
-        let pauses = [0, 1, 2, 3, 5, 6, u32::MAX].map(|n| repair_pause(n).as_millis());
-        assert_eq!(pauses, [0, 500, 1000, 2000, 8000, 8000, 8000]);
+        let pauses = [0, 1, 2, 3, 5, 6, u32::MAX].map(repair_pause);
+        assert_eq!(pauses, [0, 1, 2, 4, 16, 16, 16].map(|n| REPAIR_PAUSE * n));
     }
 
     /// The UI thread waits for a drawing thread (as when the engine is dropped) without

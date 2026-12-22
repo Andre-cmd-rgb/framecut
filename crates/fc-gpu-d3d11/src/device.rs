@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE,
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE,
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter,
     IDXGIAdapter1, IDXGIFactory6,
 };
@@ -41,9 +41,13 @@ pub struct D3d11Device {
     adapter: String,
     feature_level: D3D_FEATURE_LEVEL,
     video: bool,
+    software: bool,
     id: u64,
     origin: Origin,
     watch: Watch,
+    /// Replacements to fail, for tests.
+    #[cfg(test)]
+    fail_replacements: std::sync::atomic::AtomicU32,
 }
 
 /// How a device was made, to make another like it ([`D3d11Device::replacement`]).
@@ -138,7 +142,7 @@ impl D3d11Device {
         want_video: bool,
     ) -> windows::core::Result<Arc<D3d11Device>> {
         // SAFETY: factory creation and adapter enumeration with out-parameters.
-        let (adapter, adapter_name) = unsafe {
+        let (adapter, adapter_name, software) = unsafe {
             let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let gpu_pref: DXGI_GPU_PREFERENCE = match preference {
                 AdapterPreference::MinimumPower => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
@@ -154,6 +158,7 @@ impl D3d11Device {
             (
                 adapter.cast::<IDXGIAdapter>()?,
                 String::from_utf16_lossy(&desc.Description[..name_len]),
+                desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
             )
         };
         let create = |flags| create_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, flags);
@@ -174,16 +179,25 @@ impl D3d11Device {
             preference,
             want_video,
         };
-        Self::wrap(created, adapter_name, video, origin)
+        Self::wrap(created, adapter_name, video, software, origin)
     }
 
     /// A device on WARP, Direct3D's CPU rasterizer, which every Windows machine has: for
     /// tests that need real Direct3D objects but no GPU (see `testing::warp`).
     #[cfg(test)]
     pub(crate) fn warp() -> windows::core::Result<Arc<D3d11Device>> {
+        Self::warp_named("WARP", true)
+    }
+
+    /// A device on WARP that passes for one on a graphics card (`software` false) or not.
+    #[cfg(test)]
+    pub(crate) fn warp_named(
+        name: &str,
+        software: bool,
+    ) -> windows::core::Result<Arc<D3d11Device>> {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
         let created = create_device(None, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
-        Self::wrap(created, "WARP".into(), false, Origin::Warp)
+        Self::wrap(created, name.into(), false, software, Origin::Warp)
     }
 
     /// WARP again, as Direct3D 11 on top of a Direct3D 12 device, which can be removed on
@@ -230,7 +244,8 @@ impl D3d11Device {
             return Err(E_POINTER.into());
         };
         let created = (device, context, level);
-        let top = Self::wrap(created, "WARP on Direct3D 12".into(), false, Origin::Warp)?;
+        let name = "WARP on Direct3D 12".into();
+        let top = Self::wrap(created, name, false, true, Origin::Warp)?;
         Ok((top, below))
     }
 
@@ -238,6 +253,7 @@ impl D3d11Device {
         (device, context, level): Created,
         adapter: String,
         video: bool,
+        software: bool,
         origin: Origin,
     ) -> windows::core::Result<Arc<D3d11Device>> {
         // Decoders run on their own threads; let D3D11 serialize the immediate context.
@@ -254,15 +270,23 @@ impl D3d11Device {
             adapter,
             feature_level: level,
             video,
+            software,
             id,
             origin,
             watch,
+            #[cfg(test)]
+            fail_replacements: Default::default(),
         }))
     }
 
     /// The adapter's name, for traces and the status bar.
     pub fn adapter_name(&self) -> &str {
         &self.adapter
+    }
+
+    /// Whether the adapter is Windows' software renderer (WARP): no graphics card, or none now.
+    pub fn is_software(&self) -> bool {
+        self.software
     }
 
     /// Identifies this device within the process (never 0, never reused): a frame plan's
@@ -279,9 +303,15 @@ impl D3d11Device {
     }
 
     /// A new device made as this one was, for when it is lost. The adapter is chosen again: a
-    /// machine whose graphics card went away continues on another. Fails while there is none
-    /// (a driver being installed), so try again a little later.
+    /// machine whose graphics card went away continues on another, or on Windows' software
+    /// renderer ([`D3d11Device::is_software`]), which may be all there is while a driver is
+    /// being installed. Fails while there is none, so try again a little later.
     pub fn replacement(&self) -> windows::core::Result<Arc<D3d11Device>> {
+        #[cfg(test)]
+        if let n @ 1.. = self.fail_replacements.load(Ordering::Relaxed) {
+            self.fail_replacements(n - 1);
+            return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.into());
+        }
         match self.origin {
             Origin::Adapter {
                 preference,
@@ -290,6 +320,12 @@ impl D3d11Device {
             #[cfg(test)]
             Origin::Warp => Self::warp(),
         }
+    }
+
+    /// Has the next `n` calls of [`D3d11Device::replacement`] fail.
+    #[cfg(test)]
+    pub(crate) fn fail_replacements(&self, n: u32) {
+        self.fail_replacements.store(n, Ordering::Relaxed);
     }
 
     /// Frames kept until the GPU has read them, for tests and leak checks.

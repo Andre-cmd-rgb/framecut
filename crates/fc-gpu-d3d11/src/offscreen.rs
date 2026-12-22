@@ -326,7 +326,7 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
 
     use super::*;
-    use crate::testing::{skipped, solid, warp};
+    use crate::testing::{skipped, solid, wait_until, warp};
 
     /// Shows a solid color, bound for the target `sink` has now.
     fn show(sink: &OffscreenSink) -> Result<PresentInfo, RenderError> {
@@ -379,7 +379,13 @@ mod tests {
             Ok(loss) => eprintln!("noticed while idle: {loss}"),
             Err(_) => skipped("the notice while idle: D3D11On12 didn't give one"),
         }
-        let e = show(&sink).unwrap_err();
+        // Direct3D 11 may learn of it only from work it submits, some draws later.
+        let mut failed = None;
+        wait_until("a show that finds the device removed", || {
+            failed = show(&sink).err();
+            failed.is_some()
+        });
+        let e = failed.unwrap();
         let loss = dev.lost().expect("the reason of the removal");
         assert_eq!(e.to_string(), loss.to_string());
         assert_ne!(sink.target(OutputEncoding::Rec709).device, dev.id());

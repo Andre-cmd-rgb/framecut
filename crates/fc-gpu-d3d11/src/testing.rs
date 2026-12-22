@@ -33,7 +33,16 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 /// A WARP device, or `None` with a note. With `FRAMECUT_REQUIRE_D3D11=1` (CI's Windows
 /// jobs) a missing device fails the test instead, as in the integration tests.
 pub(crate) fn warp() -> Option<Arc<D3d11Device>> {
-    match D3d11Device::warp() {
+    opened(D3d11Device::warp())
+}
+
+/// [`warp`], passing for a graphics card.
+pub(crate) fn warp_as_a_card() -> Option<Arc<D3d11Device>> {
+    opened(D3d11Device::warp_named("a graphics card", false))
+}
+
+fn opened(made: windows::core::Result<Arc<D3d11Device>>) -> Option<Arc<D3d11Device>> {
+    match made {
         Ok(d) => Some(d),
         Err(e) => {
             assert!(
