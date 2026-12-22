@@ -145,6 +145,14 @@ impl MediaItem {
         self.has_audio && !self.has_video
     }
 
+    /// The heading it stands under in the browser.
+    fn group(&self) -> &str {
+        match self.day.as_str() {
+            UNKNOWN_DAY if self.state.is_offline() => OFFLINE_DAY,
+            day => day,
+        }
+    }
+
     /// The browser's line under the name: `0:12 \u{b7} Camera proxy`, or what is wrong with it.
     pub fn detail(&self) -> String {
         let length = self
@@ -166,6 +174,8 @@ impl MediaItem {
     }
 }
 
+/// Sources that can't be used, so their recording day was never read: they come first.
+const OFFLINE_DAY: &str = "!offline";
 /// The group of clips whose recording day is not known, and the one of music and other sound
 /// without a picture. Both sort after the days.
 pub const UNKNOWN_DAY: &str = "Unknown";
@@ -184,6 +194,7 @@ pub fn day_label(day: &str) -> String {
         return format!("{} {d}, {y}", MONTHS[m - 1]);
     }
     match day {
+        OFFLINE_DAY => "Missing or changed".to_string(),
         UNKNOWN_DAY => "No date".to_string(),
         SOUND_DAY => "Music and sound".to_string(),
         _ => day.to_string(),
@@ -194,9 +205,9 @@ pub fn day_label(day: &str) -> String {
 pub fn group_by_day(items: &[MediaItem]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        match groups.iter_mut().find(|(d, _)| *d == item.day) {
+        match groups.iter_mut().find(|(d, _)| d == item.group()) {
             Some((_, v)) => v.push(i),
-            None => groups.push((item.day.clone(), vec![i])),
+            None => groups.push((item.group().to_string(), vec![i])),
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));
@@ -239,6 +250,28 @@ mod tests {
     fn days() {
         assert_eq!(day_label("2026-08-05"), "Aug 5, 2026");
         assert_eq!(day_label("Unknown"), "No date");
+        // A file that is missing has no day because it wasn't read, and comes first.
+        let gone = MediaItem {
+            state: SourceState::Missing,
+            ..item(UNKNOWN_DAY, "c")
+        };
+        let dated = MediaItem {
+            state: SourceState::Missing,
+            ..item("2026-08-05", "d")
+        };
+        let groups = group_by_day(&[item(UNKNOWN_DAY, "a"), item("2026-08-05", "b"), gone, dated]);
+        let labels: Vec<_> = groups
+            .iter()
+            .map(|(d, i)| (day_label(d), i.len()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Missing or changed".to_string(), 1),
+                ("Aug 5, 2026".to_string(), 2),
+                ("No date".to_string(), 1)
+            ]
+        );
     }
 
     #[test]
