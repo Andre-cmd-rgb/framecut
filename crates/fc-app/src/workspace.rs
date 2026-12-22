@@ -487,7 +487,8 @@ impl Workspace {
         // Quitting without the user having decided about unsaved changes (the operating
         // system ends the session) writes them to the recovery copy first, on this thread:
         // GPUI calls this before it closes the window, and nothing may run after it.
-        let quit = cx.on_app_quit(|this, _| {
+        let quit = cx.on_app_quit(|this, cx| {
+            this.commit_title_draft(cx);
             this.write_recovery_at_quit();
             async {}
         });
