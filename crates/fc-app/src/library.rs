@@ -567,13 +567,14 @@ fn saved_overrides(metadata: &Value) -> Option<UserOverrides> {
 }
 
 /// Copies what the project should remember about a source from the catalog into its media
-/// reference: length, the paired proxy and the user's overrides. Returns whether anything
-/// changed (the project then has unsaved changes).
+/// reference: length, the paired proxy and the user's overrides. Returns whether the
+/// overrides changed (the project then has unsaved changes). The rest is read from the files
+/// again whenever the project is opened: filling it in is no change of the user's, and must
+/// not make a project ask to be saved that was only opened.
 pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
     let Some(m) = project.media_mut(entry.id) else {
         return false;
     };
-    let before = m.clone();
     m.duration = entry.duration();
     m.proxy = entry
         .proxy
@@ -583,6 +584,7 @@ pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
     let overrides = (entry.overrides != UserOverrides::default())
         .then(|| serde_json::to_value(&entry.overrides).ok())
         .flatten();
+    let before = saved_overrides(&m.metadata);
     match (&mut m.metadata, overrides) {
         (Value::Object(map), None) => {
             map.remove(METADATA_KEY);
@@ -595,7 +597,7 @@ pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
         }
         (_, None) => {}
     }
-    *m != before
+    before.unwrap_or_default() != entry.overrides
 }
 
 #[cfg(test)]
@@ -800,6 +802,32 @@ mod tests {
         );
     }
 
+    /// A project saved before its media was read (or with a proxy that turned out not to be
+    /// usable) learns its lengths when it is opened. That alone is nothing to save.
+    #[test]
+    fn what_a_file_says_about_itself_is_no_unsaved_change() {
+        let dir = crate::testing::TempDir::new("sync-media");
+        let path = dir.path().join("theme.wav");
+        crate::testing::write_silence(&path, 2);
+        let mut p = Project::new();
+        let id = p.add_media(&path);
+        p.media_mut(id).unwrap().proxy = Some("old/theme.wav".into());
+        let mut p = Project::from_json(&p.to_json().unwrap()).unwrap();
+        let mut c = Catalog::new();
+        let clip = importer().import_clip(&path, None).unwrap();
+        c.insert(id, clip).unwrap();
+        assert!(!sync_media_ref(&mut p, c.get(id).unwrap()));
+        let m = p.media_ref(id).unwrap();
+        assert_eq!(m.duration, Some(Time::from_secs_int(2)));
+        assert_eq!(m.proxy, None);
+        // What the user chose is.
+        c.overrides_mut(id).unwrap().disable_proxy = true;
+        assert!(sync_media_ref(&mut p, c.get(id).unwrap()));
+        assert!(!sync_media_ref(&mut p, c.get(id).unwrap()), "once");
+        *c.overrides_mut(id).unwrap() = UserOverrides::default();
+        assert!(sync_media_ref(&mut p, c.get(id).unwrap()), "taken back");
+    }
+
     #[test]
     fn project_media_refs_follow_the_catalog_and_keep_overrides() {
         let Some(mut e) = entry("A001_06150834_C076.mov") else {
@@ -808,8 +836,7 @@ mod tests {
         let mut p = Project::new();
         let id = p.add_media(e.path());
         e.id = id;
-        assert!(sync_media_ref(&mut p, &e));
-        assert!(!sync_media_ref(&mut p, &e), "nothing new the second time");
+        assert!(!sync_media_ref(&mut p, &e), "only read from the file");
         let m = p.media_ref(id).unwrap();
         assert_eq!(m.duration, e.duration());
         assert_eq!(
