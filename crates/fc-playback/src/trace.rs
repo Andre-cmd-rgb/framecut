@@ -82,8 +82,9 @@ pub struct TraceSummary {
     pub frames: u32,
     /// Frames not shown: dropped late, or skipped by the decoder (`skipped`).
     pub dropped: u32,
-    /// Frames still not decoded at their due time during continuous playback (each counted
-    /// once; the first frame after a start, seek or edit is not).
+    /// Times a frame wasn't decoded at its due time during continuous playback. The frames it
+    /// holds up count with it, until one is shown in its own time again; the first frame after
+    /// a start, seek or edit doesn't count.
     pub underflows: u32,
     /// Presented more than half a frame interval late.
     pub late_frames: u32,

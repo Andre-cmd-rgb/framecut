@@ -25,6 +25,7 @@ use crate::trace::DecoderUse;
 
 mod devices;
 mod history;
+mod paced;
 mod plans;
 
 const RATE: FrameRate = FrameRate::FPS_60;
@@ -51,6 +52,50 @@ impl Drop for Planes {
     }
 }
 
+/// Holds up whoever comes to it, like a file on a drive that doesn't answer: number `n`
+/// passes once the gate is open beyond it. Open for all at first.
+#[derive(Debug)]
+struct Gate {
+    /// The first number held up, and the numbers waiting.
+    state: Mutex<(i64, Vec<i64>)>,
+    changed: Condvar,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Gate {
+            state: Mutex::new((i64::MAX, Vec::new())),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl Gate {
+    fn pass(&self, n: i64) {
+        let mut s = self.state.lock().unwrap();
+        if n >= s.0 {
+            s.1.push(n);
+            drop(self.changed.wait_while(s, |s| n >= s.0).unwrap());
+        }
+    }
+
+    fn hold_from(&self, n: i64) {
+        let mut s = self.state.lock().unwrap();
+        s.0 = n;
+        // Whoever can go on isn't waiting, though its thread may not have noticed yet.
+        s.1.retain(|&w| w >= n);
+        self.changed.notify_all();
+    }
+
+    fn open(&self) {
+        self.hold_from(i64::MAX);
+    }
+
+    fn waiting(&self) -> usize {
+        self.state.lock().unwrap().1.len()
+    }
+}
+
 #[derive(Debug)]
 struct Counts {
     opens: AtomicUsize,
@@ -63,9 +108,8 @@ struct Counts {
     seeks: AtomicUsize,
     /// Time each frame takes to decode, in microseconds.
     delay_us: AtomicU64,
-    /// A one-time stall of `stall_ms` before decoding this source frame (-1: none).
-    stall_at: AtomicI64,
-    stall_ms: AtomicU64,
+    /// Which source frames can be decoded.
+    gate: Gate,
     /// How long opening a decoder takes, in milliseconds.
     open_ms: AtomicU64,
     /// Frames from one keyframe to the next: a seek decodes from the keyframe at or before
@@ -83,8 +127,7 @@ impl Default for Counts {
             sessions: AtomicUsize::new(0),
             seeks: AtomicUsize::new(0),
             delay_us: AtomicU64::new(0),
-            stall_at: AtomicI64::new(-1),
-            stall_ms: AtomicU64::new(0),
+            gate: Gate::default(),
             open_ms: AtomicU64::new(0),
             gop: AtomicI64::new(1),
         }
@@ -221,10 +264,7 @@ impl Session {
             return Err(MediaError::Unsupported("corrupt frame".into()));
         }
         let c = &self.counts;
-        if c.stall_at.load(Ordering::SeqCst) == self.next {
-            c.stall_at.store(-1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(c.stall_ms.load(Ordering::SeqCst)));
-        }
+        c.gate.pass(self.next);
         // No sleep at all without a delay: even a zero sleep yields the thread's time
         // slice, which on a busy machine makes a fast decoder slow.
         let delay = c.delay_us.load(Ordering::SeqCst);
@@ -356,6 +396,8 @@ struct Screen {
     reduced: std::sync::atomic::AtomicBool,
     /// How long each draw takes, like a stalled GPU.
     draw_time: Mutex<Duration>,
+    /// Which draws can finish, by the number of pictures shown before.
+    gate: Gate,
 }
 
 impl Default for Screen {
@@ -375,6 +417,7 @@ impl Default for Screen {
             scales: false,
             reduced: false.into(),
             draw_time: Mutex::default(),
+            gate: Gate::default(),
         }
     }
 }
@@ -403,6 +446,7 @@ impl VideoSink for Sink {
     }
     fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
         std::thread::sleep(*self.0.draw_time.lock().unwrap());
+        self.0.gate.pass(self.0.shown().len() as i64);
         if self.0.broken.load(Ordering::SeqCst) {
             return Err(SinkError::DeviceLost("the driver stopped".into()));
         }
@@ -614,6 +658,10 @@ fn profile() -> PowerProfile {
 }
 
 fn rig_on(screen: Screen, decode_delay: Duration, config: EngineConfig) -> Rig {
+    rig_by(Timer::default(), screen, decode_delay, config)
+}
+
+fn rig_by(timer: Timer, screen: Screen, decode_delay: Duration, config: EngineConfig) -> Rig {
     let counts = Arc::new(Counts::default());
     counts.set_delay(decode_delay);
     let mut providers = ProviderRegistry::new();
@@ -626,7 +674,8 @@ fn rig_on(screen: Screen, decode_delay: Duration, config: EngineConfig) -> Rig {
         audio: false,
         ..config
     };
-    let engine = Engine::new(Arc::new(Sink(screen.clone())), providers, profile(), config);
+    let sink = Arc::new(Sink(screen.clone()));
+    let engine = Engine::by(timer, sink, providers, profile(), config);
     Rig {
         engine,
         screen,
@@ -997,10 +1046,9 @@ fn settling_drops_earlier_moves_waiting_or_just_decoded() {
     r.engine.set_timeline(seq, resolver);
     shown_first(&r);
     // While frame 100 is drawn, frame 200 is decoded and waits; the drag moves on to 3000,
-    // which takes longer to decode than the draw.
-    r.counts.stall_ms.store(300, Ordering::SeqCst);
-    r.counts.stall_at.store(3000, Ordering::SeqCst);
-    *r.screen.draw_time.lock().unwrap() = Duration::from_millis(150);
+    // which is decoded after the draw.
+    r.counts.gate.hold_from(3000);
+    r.screen.gate.hold_from(1);
     r.engine
         .scrub(RATE.time_of_frame(100), SeekIntent::Dragging);
     let first = last_id(&r.engine);
@@ -1012,13 +1060,16 @@ fn settling_drops_earlier_moves_waiting_or_just_decoded() {
         })
     };
     decoded(first);
-    std::thread::sleep(Duration::from_millis(20));
+    wait_until("frame 100 being drawn", || r.screen.gate.waiting() == 1);
     r.engine
         .scrub(RATE.time_of_frame(200), SeekIntent::Dragging);
     decoded(first + 1);
     r.engine
         .scrub(RATE.time_of_frame(3000), SeekIntent::Dragging);
     r.engine.scrub(RATE.time_of_frame(3000), SeekIntent::Settle);
+    r.screen.gate.open();
+    r.screen.wait(|s| s.len() == 2);
+    r.counts.gate.open();
     shown_request(&r.engine, last_id(&r.engine));
     assert_eq!(
         r.screen.shown(),
@@ -1026,7 +1077,6 @@ fn settling_drops_earlier_moves_waiting_or_just_decoded() {
     );
 
     // The release arrives between the end of the decode and its publication.
-    *r.screen.draw_time.lock().unwrap() = Duration::ZERO;
     let (reached, at_publish) = std::sync::mpsc::channel();
     let (go_on, released) = std::sync::mpsc::channel::<()>();
     *r.engine.shared.publish_hook.lock().unwrap() = Some(Box::new(move || {
@@ -1330,32 +1380,6 @@ fn pausing_releases_decoded_frames() {
         0,
         "dropping the engine frees every frame"
     );
-}
-
-#[test]
-fn seeking_while_playing_continues_from_the_target() {
-    let r = rig();
-    let (seq, resolver) = timeline(&[("a.mov", 6000)]);
-    r.engine.set_timeline(seq, resolver);
-    r.engine.play();
-    r.screen.wait(|s| s.len() >= 4);
-    r.engine.seek(RATE.time_of_frame(3000));
-    let before = r.screen.shown().len();
-    let shown = r.screen.wait(|s| s.len() >= before + 6);
-    r.engine.pause();
-    let last: Vec<i64> = shown[before + 1..].iter().map(|s| s.unwrap().1).collect();
-    assert!(last.iter().all(|&f| (3000..3100).contains(&f)), "{last:?}");
-    assert!(last.windows(2).all(|w| w[1] > w[0]));
-    // A seek is not a hitch: its frame starts a run of its own, the only one besides the
-    // first. (The summary's count would include real hitches of a busy machine.)
-    let events = r.engine.trace_events();
-    let runs: Vec<i64> = events
-        .iter()
-        .filter(|e| e.starts_run)
-        .map(|e| e.index)
-        .collect();
-    assert_eq!(runs.len(), 2, "{runs:?}");
-    assert!(runs[0] < 100 && runs[1] >= 3000, "{runs:?}");
 }
 
 #[test]
@@ -1703,111 +1727,11 @@ fn edits_away_from_the_playhead_keep_playing_without_a_restart() {
     );
 }
 
-#[test]
-fn after_a_stall_the_decoder_skips_frames_it_would_only_drop() {
-    let r = rig();
-    let (seq, resolver) = timeline(&[("a.mov", 6000)]);
-    // 400 ms stuck at source frame 40: longer than the 300 ms queue.
-    r.counts.stall_at.store(40, Ordering::SeqCst);
-    r.counts.stall_ms.store(400, Ordering::SeqCst);
-    r.engine.set_timeline(seq, resolver);
-    r.engine.play();
-    r.screen
-        .wait(|s| s.last().and_then(|f| *f).is_some_and(|(_, n)| n >= 120));
-    r.engine.pause();
-    let s = r.engine.trace_summary();
-    // About 24 frames went by during the stall beyond what the queue covered; the
-    // decoder skipped most of them instead of decoding frames already late.
-    assert!(s.skipped >= 5, "{s:?}");
-    assert!(
-        s.dropped - s.skipped <= 3,
-        "late frames decoded anyway: {s:?}"
-    );
-    assert!(s.underflows >= 1, "{s:?}");
-    let events = r.engine.trace_events();
-    let jump = events
-        .iter()
-        .find(|e| e.skipped_before > 0)
-        .expect("a skip");
-    assert!(
-        jump.late_ms < 1000.0 / 60.0,
-        "the frame after the skip is on time: {jump:?}"
-    );
-    assert!(
-        events
-            .windows(2)
-            .filter(|w| !w[1].starts_run)
-            .all(|w| w[1].index == w[0].index + 1 + i64::from(w[1].dropped_before)),
-        "dropped counts every frame not shown"
-    );
-}
-
 fn healthy_changes(r: &Rig) -> Arc<Mutex<Vec<PlaybackHealth>>> {
     let changes = Arc::new(Mutex::new(Vec::new()));
     let c = changes.clone();
     r.engine.on_health(move |h| c.lock().unwrap().push(h));
     changes
-}
-
-#[test]
-fn at_risk_steps_quality_down_and_back_without_flapping() {
-    let screen = Screen {
-        scales: true,
-        ..Screen::default()
-    };
-    let r = rig_on(screen, Duration::ZERO, EngineConfig::default());
-    let changes = healthy_changes(&r);
-    let (seq, resolver) = timeline(&[("a.mov", 100_000)]);
-    r.engine.set_timeline(seq, resolver);
-    r.engine.play();
-    r.screen.wait(|s| s.len() >= 40);
-    // On a loaded machine the start may stumble; count from a healthy stretch.
-    wait_long("healthy", Duration::from_secs(8), || {
-        r.engine.health() == PlaybackHealth::default()
-    });
-    r.engine.reset_trace();
-    changes.lock().unwrap().clear();
-    r.screen.quality.lock().unwrap().clear();
-
-    // The decoder becomes slower than real time.
-    r.counts.set_delay(Duration::from_millis(25));
-    wait_until("at risk", || r.engine.health().at_risk);
-    wait_until("reduced", || {
-        r.engine.health().quality == PreviewQuality::Reduced
-    });
-    assert_eq!(
-        r.screen.quality.lock().unwrap().first(),
-        Some(&(PreviewQuality::Reduced, false))
-    );
-    // Fast again: once the queue has been full for a while, back to full quality.
-    r.counts.set_delay(Duration::ZERO);
-    wait_long("recovered", Duration::from_secs(8), || {
-        r.engine.health() == PlaybackHealth::default()
-    });
-    assert_eq!(
-        r.screen.quality.lock().unwrap().last(),
-        Some(&(PreviewQuality::Full, false))
-    );
-    r.screen.wait(|s| s.len() >= 10);
-    r.engine.pause();
-    let changes = changes.lock().unwrap().clone();
-    let entries = changes
-        .iter()
-        .scan(false, |was, h| {
-            let entered = h.at_risk && !*was;
-            *was = h.at_risk;
-            Some(entered)
-        })
-        .filter(|&e| e)
-        .count();
-    assert_eq!(entries, 1, "no flapping: {changes:?}");
-    let s = r.engine.trace_summary();
-    assert_eq!(s.risk_entries, 1, "{s:?}");
-    // Only trouble steps the quality down. How long it stays down is the monitor's business: a
-    // start that stumbled counts too, and makes it hold longer than the risk lasts.
-    let events = r.engine.trace_events();
-    let first = events.iter().find(|e| e.reduced).expect("a reduced frame");
-    assert!(first.at_risk, "{s:?}");
 }
 
 #[test]
@@ -1885,12 +1809,14 @@ fn no_step_down_when_configured_off() {
     assert!(r.screen.quality.lock().unwrap().is_empty());
 }
 
-/// Resolves like [`Names`], but the first lookup of each media takes `delay`, like a
-/// resolver probing a file it hasn't seen.
+/// Resolves like [`Names`], but the first lookup of each media takes `delay` and passes the
+/// `gate`, like a resolver probing a file it hasn't seen.
 #[derive(Debug)]
 struct Probing {
     names: Names,
     delay: Duration,
+    /// Its numbers are the media seen before.
+    gate: Gate,
     seen: Mutex<HashSet<MediaId>>,
     /// Lookups made on the engine's decode thread.
     on_decode_thread: AtomicUsize,
@@ -1901,48 +1827,20 @@ impl SourceResolver for Probing {
         if std::thread::current().name() == Some("framecut-decode") {
             self.on_decode_thread.fetch_add(1, Ordering::SeqCst);
         }
-        if self.seen.lock().unwrap().insert(media) {
+        let before = {
+            let mut seen = self.seen.lock().unwrap();
+            let before = seen.len() as i64;
+            seen.insert(media).then_some(before)
+        };
+        if let Some(before) = before {
             std::thread::sleep(self.delay);
+            self.gate.pass(before);
         }
         self.names.preview(media, ceiling)
     }
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.preview(media, PreviewCeiling::ProxyAtViewerSize)
     }
-}
-
-#[test]
-fn a_slow_resolver_prepares_the_next_clip_without_stalling_playback() {
-    let r = rig();
-    let (seq, names) = timeline_in(&[("a.mov", 90), ("b.mov", 90), ("c.mov", 60)], &[]);
-    let a = names.0[0].0;
-    let probing = Arc::new(Probing {
-        names,
-        delay: Duration::from_millis(400),
-        seen: Mutex::new(HashSet::from([a])),
-        on_decode_thread: AtomicUsize::new(0),
-    });
-    r.engine.set_timeline(seq, probing.clone());
-    r.screen.wait(|s| s.len() == 1);
-    r.engine.play();
-    wait_long("the end", Duration::from_secs(8), || {
-        r.engine.state() == PlaybackState::Paused
-    });
-    let s = r.engine.trace_summary();
-    // b and c were probed for 400 ms each, longer than the 300 ms queue, on the opener
-    // thread: playback never waited, or the queue would have run dry. (Single frames may
-    // still be dropped when the machine is too busy to wake a thread in time.)
-    assert_eq!((s.underflows, s.skipped), (0, 0), "{s:?}");
-    assert!(s.max_resolve_ms < 100.0, "{s:?}");
-    let shown = r.screen.shown();
-    assert_eq!(shown.last(), Some(&Some((3, 59))));
-    assert!(
-        shown.iter().any(|f| f.is_some_and(|(src, _)| src == 2)),
-        "b was shown"
-    );
-    // Asked once per cut ahead, not once per frame.
-    let opens = r.counts.opens.load(Ordering::SeqCst);
-    assert!(opens <= 3, "opens: {opens}");
 }
 
 #[test]
@@ -1961,6 +1859,7 @@ fn closing_while_the_next_clip_is_prepared_leaves_no_decoder_open() {
     let probing = Arc::new(Probing {
         names,
         delay: Duration::from_millis(400),
+        gate: Gate::default(),
         seen: Mutex::new(seen),
         on_decode_thread: AtomicUsize::new(0),
     });
@@ -1996,6 +1895,7 @@ fn a_cut_reached_while_its_media_resolves_opens_one_decoder() {
     let probing = Arc::new(Probing {
         names,
         delay: Duration::from_millis(400),
+        gate: Gate::default(),
         seen: Mutex::new(seen),
         on_decode_thread: AtomicUsize::new(0),
     });

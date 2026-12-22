@@ -332,7 +332,8 @@ fn show(
     let mut health = None;
     if kind == Shown::Playback {
         let cost = present.unwrap_or_default();
-        health = record(&mut st, q, due, clock_at, passed, &cost, reused, error);
+        let now = shared.timer.now();
+        health = record(&mut st, q, due, clock_at, now, passed, &cost, reused, error);
     }
     let listener = st
         .listener
@@ -371,13 +372,13 @@ fn record(
     q: Queued,
     due: Time,
     clock_at: Time,
+    now: Instant,
     passed: Passed,
     cost: &SinkPresent,
     reused: bool,
     error: Option<String>,
 ) -> Option<PlaybackHealth> {
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    let now = Instant::now();
     let starts_run = st.trace.last_run != Some(q.run);
     st.trace.last_run = Some(q.run);
     let late_ms = (clock_at - due).as_secs_f64() * 1000.0;
@@ -535,8 +536,9 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
         bound: Bound::default(),
         showing: None,
     };
-    // The frame last found missing at its due time, so a starved frame counts once.
-    let mut starved: Option<(u64, i64)> = None;
+    // The run in which frames are missing at their due times, until one is shown in its own
+    // time again: a stall counts once, however many frames it holds up.
+    let mut starved: Option<u64> = None;
     // The still last found not ready, and what it waits for: it is tried again once one of
     // them moves.
     let mut not_ready: Option<(u64, u64, u64)> = None;
@@ -642,11 +644,10 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
                 wait(shared, st, Some(until(due, now)));
                 continue;
             }
-            let key = (st.run, st.next_decode);
-            if st.trace.last_run == Some(st.run) && starved != Some(key) {
+            if st.trace.last_run == Some(st.run) && starved != Some(st.run) {
                 st.trace.underflows += 1;
-                starved = Some(key);
-                if st.health.monitor.trouble(Instant::now()).is_some() {
+                starved = Some(st.run);
+                if st.health.monitor.trouble(shared.timer.now()).is_some() {
                     st.trace.risk_entries += 1;
                     let health = st.health.changed();
                     let listener = st.health_listener.clone();
@@ -666,7 +667,7 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
         if now + early < due {
             drop(st);
             // A plain sleep: it has the high-resolution timer a condvar timeout lacks.
-            std::thread::sleep(until(due - early, now));
+            shared.timer.sleep(until(due - early, now));
             continue;
         }
         // Drop frames whose successor is already due: showing them would only add lag.
@@ -694,6 +695,9 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
         held = (q.run, 0, 0);
         passed.depth = st.queue.len() as u32;
         let due = rate.time_of_frame(q.index);
+        if now < due + rate.frame_duration() {
+            starved = None;
+        }
         st.playhead = q.index;
         st.on_air = Some(Arc::clone(&q.slot));
         // This frame is drawn with whatever changed so far.

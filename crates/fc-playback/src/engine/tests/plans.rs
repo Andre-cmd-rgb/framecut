@@ -13,6 +13,7 @@ use fc_timeline::{
 };
 use fc_titles::{Template, TitleSpec};
 
+use super::paced::paced;
 use super::*;
 
 // ----------------------------------------------------------------------------------------
@@ -299,17 +300,18 @@ fn stills_show_every_layer_of_the_frame() {
 #[test]
 fn playback_shows_every_layer_of_every_frame() {
     let tl = everything();
-    let r = rig();
-    let watched = watch(&r);
+    let r = paced(Screen::default());
     tl.set(&r);
-    r.engine.play();
-    wait_for_state(&r.engine, PlaybackState::Paused);
+    shown_first(&r);
+    let watched = watch(&r);
+    let frames = r.engine.shared.lock().end;
+    r.play_through(frames);
     let watched = watched.lock().unwrap();
     for (n, drawn) in watched.iter() {
         assert_eq!(unsized_titles(drawn), tl.expected(*n), "frame {n}");
     }
     let s = r.engine.trace_summary();
-    assert!(s.frames >= 90, "{s:?}");
+    assert_eq!((i64::from(s.frames), s.dropped), (frames - 1, 0), "{s:?}");
     assert_eq!(s.max_layers, 2, "{s:?}");
     // The file dissolving into itself needs a decoder on each side.
     assert_eq!(s.max_runs, 2, "{s:?}");
@@ -494,18 +496,19 @@ fn deleting_the_last_clip_shows_nothing() {
 fn a_24_fps_file_is_drawn_once_per_picture() {
     let mut tl = Tl::new(1);
     tl.place(0, "a.film", 0, 0, 120);
-    let r = rig();
+    let r = paced(Screen::default());
     tl.set(&r);
     shown_first(&r);
     let watched = watch(&r);
-    r.engine.play();
-    wait_for_state(&r.engine, PlaybackState::Paused);
+    r.play_through(120);
     let s = r.engine.trace_summary();
-    // Two seconds: 48 pictures on 120 frames.
-    let drawn = draws(&r) as u32;
-    assert!((40..=49).contains(&drawn), "{drawn} draws, {s:?}");
-    assert_eq!(s.frames + s.dropped, 119, "{s:?}");
-    assert!(s.reused_frames >= 60, "{s:?}");
+    // Two seconds: 48 pictures on 120 frames, the first drawn before it plays.
+    assert_eq!(draws(&r), 48, "{s:?}");
+    assert_eq!(
+        (s.frames, s.dropped, s.reused_frames),
+        (119, 0, 72),
+        "{s:?}"
+    );
     for (n, layers) in watched.lock().unwrap().iter() {
         assert_eq!(*layers, tl.expected(*n), "frame {n}");
     }

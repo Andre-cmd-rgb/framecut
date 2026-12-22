@@ -18,7 +18,7 @@ use fc_render::OutputEncoding;
 use fc_timeline::Sequence;
 use fc_titles::TitleCache;
 
-use crate::clock::{Clock, ClockLink, EngineClock};
+use crate::clock::{Clock, ClockLink, EngineClock, Timer};
 use crate::grade::{GradeParams, LutCache};
 use crate::health::{PlaybackHealth, PreviewQuality, RiskMonitor};
 use crate::plan::{Slot, TitlePrep, wanted_frames};
@@ -304,6 +304,8 @@ struct Shared {
     decode_cv: Condvar,
     present_cv: Condvar,
     clock: Arc<EngineClock>,
+    /// What `clock`, the health and the traced durations go by.
+    timer: Timer,
     providers: ProviderRegistry,
     luts: LutCache,
     config: EngineConfig,
@@ -467,7 +469,18 @@ impl Engine {
         profile: PowerProfile,
         config: EngineConfig,
     ) -> Engine {
-        let link = Arc::new(ClockLink::default());
+        Engine::by(Timer::default(), sink, providers, profile, config)
+    }
+
+    /// An engine that goes by `timer`.
+    fn by(
+        timer: Timer,
+        sink: Arc<dyn VideoSink>,
+        providers: ProviderRegistry,
+        profile: PowerProfile,
+        config: EngineConfig,
+    ) -> Engine {
+        let link = Arc::new(ClockLink::by(timer.clone()));
         let (feed, audio_thread) = if config.audio {
             let (f, h) = crate::audio::spawn(providers.clone(), link.clone());
             (Some(f), Some(h))
@@ -525,6 +538,7 @@ impl Engine {
             decode_cv: Condvar::new(),
             present_cv: Condvar::new(),
             clock,
+            timer,
             providers,
             luts: LutCache::default(),
             config,

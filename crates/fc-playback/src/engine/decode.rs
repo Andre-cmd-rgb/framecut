@@ -562,7 +562,8 @@ impl<'a> Decoder<'a> {
         eval: &mut Evaluator<'_>,
         horizon: &mut Horizon,
     ) {
-        let start = Instant::now();
+        let timer = &self.shared.timer;
+        let start = timer.now();
         if self.run != Some(job.run) {
             self.run = Some(job.run);
             self.pool.begin(program.id(), job.run);
@@ -591,9 +592,9 @@ impl<'a> Decoder<'a> {
             }
         }
         let mut report = SlotReport::default();
-        let resolving = Instant::now();
+        let resolving = timer.now();
         let mut outcome = self.resolve(s, &*timeline.resolver, &job.control);
-        let resolve_ms = resolving.elapsed().as_secs_f64() * 1000.0;
+        let resolve_ms = (timer.now() - resolving).as_secs_f64() * 1000.0;
         if outcome.is_ok() {
             if let Some(on_air) = &job.on_air {
                 s.adopt(on_air);
@@ -613,7 +614,7 @@ impl<'a> Decoder<'a> {
         let mut q = Queued {
             run: job.run,
             index: job.index,
-            decode_ms: start.elapsed().as_secs_f64() * 1000.0,
+            decode_ms: (timer.now() - start).as_secs_f64() * 1000.0,
             resolve_ms,
             source,
             proxy,
