@@ -6,6 +6,7 @@
 //! they take the press from the edge's trim zone. A drag previews like a level's
 //! ([`Workspace::show_live`]) and becomes one undo step on release.
 
+use std::cell::Cell;
 use std::f32::consts::FRAC_PI_2;
 
 use fc_core::{ClipId, Rounding, Time};
@@ -211,9 +212,17 @@ pub struct FadeDrag {
 /// The handles between frames.
 #[derive(Debug, Default)]
 pub struct FadeHandles {
-    /// The clip under the pointer.
-    hovered: Option<ClipId>,
+    /// Whether the pointer is over the lanes, and the clip that was under it when they were
+    /// last rebuilt: a scroll moves the clips under a pointer at rest.
+    inside: Cell<bool>,
+    hovered: Cell<Option<ClipId>>,
     pub(crate) drag: Option<FadeDrag>,
+}
+
+/// The clip whose box is at `at`, in the lanes' coordinates.
+fn clip_at(clips: &[(Bounds<Pixels>, FadePaint)], at: Point<Pixels>) -> Option<ClipId> {
+    let (_, fades) = clips.iter().find(|(b, _)| b.contains(&at))?;
+    Some(fades.clip)
 }
 
 impl FadeHandles {
@@ -224,11 +233,6 @@ impl FadeHandles {
 }
 
 impl Workspace {
-    /// The pointer moved over the lanes, onto `clip`. Whether other handles show now.
-    fn fade_hover(&mut self, clip: Option<ClipId>) -> bool {
-        std::mem::replace(&mut self.levels.handles.hovered, clip) != clip
-    }
-
     /// The handles over the painted lanes: `clips` are those that take presses, with their
     /// boxes and fades.
     pub(crate) fn fade_handles(
@@ -239,6 +243,13 @@ impl Workspace {
     ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
         let state = &self.levels.handles;
+        let lanes = self.tl.lanes.get();
+        let hovered = state
+            .inside
+            .get()
+            .then(|| clip_at(&clips, window.mouse_position() - lanes.origin))
+            .flatten();
+        state.hovered.set(hovered);
         let dragged = state.drag.as_ref().map(|d| (d.clip, d.edge));
         let mut handles = Vec::new();
         for (bounds, fades) in &clips {
@@ -246,8 +257,7 @@ impl Workspace {
                 Some((clip, _)) => clip == fades.clip,
                 None => {
                     self.tl.drag.is_none()
-                        && (state.hovered == Some(fades.clip)
-                            || self.selection.contains_clip(fades.clip))
+                        && (hovered == Some(fades.clip) || self.selection.contains_clip(fades.clip))
                 }
             };
             if !shown {
@@ -277,27 +287,27 @@ impl Workspace {
         // The pointer going from clip to clip redraws only the lanes.
         let view = window.current_view();
         let lanes = self.tl.lanes.clone();
-        let over = move |at: Point<Pixels>| {
-            let at = at - lanes.get().origin;
-            clips
-                .iter()
-                .find(|(b, _)| b.contains(&at))
-                .map(|(_, f)| f.clip)
-        };
-        let lanes = self.tl.lanes.clone();
+        let origin = lanes.get().origin;
         div()
             .id("fade-handles")
             .absolute()
             .inset_0()
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button.is_none() && this.fade_hover(over(e.position)) {
+                let state = &this.levels.handles;
+                state.inside.set(true);
+                let over = clip_at(&clips, e.position - origin);
+                if e.pressed_button.is_none() && over != state.hovered.get() {
                     App::notify(cx, view);
                 }
             }))
             .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
                 // Onto a handle is not off the clip.
-                let left = !inside && !lanes.get().contains(&window.mouse_position());
-                if left && this.fade_hover(None) {
+                if *inside || lanes.get().contains(&window.mouse_position()) {
+                    return;
+                }
+                let state = &this.levels.handles;
+                state.inside.set(false);
+                if state.hovered.get().is_some() {
                     App::notify(cx, view);
                 }
             }))
@@ -356,9 +366,9 @@ impl Workspace {
             .top(at.y)
             .w(px(HIT_W))
             .h(px(LABEL_H))
-            // The clip's own trim zone and body are under it. Held, it follows the pointer and
-            // must not keep the window from seeing it move.
-            .when(!held, |d| d.occlude())
+            // The clip's own trim zone and body are under it; the wheel still scrolls the lanes.
+            // Held, it follows the pointer and must not keep the window from seeing it move.
+            .when(!held, |d| d.block_mouse_except_scroll())
             .cursor(CursorStyle::ResizeLeftRight)
             .child(
                 div()
@@ -481,6 +491,8 @@ mod tests {
     use fc_core::FrameRate;
     use fc_timeline::{Gain, NewClip, Opacity, Project, TransitionKind, TransitionSpec};
 
+    use gpui::size;
+
     use super::*;
 
     fn frames(n: i64) -> Time {
@@ -543,6 +555,24 @@ mod tests {
                 .handle
                 .is_some()
         );
+    }
+
+    #[test]
+    fn the_clip_under_the_pointer_is_found_in_the_lanes() {
+        let fades = ClipFades {
+            fade_in: Some(Time::ZERO),
+            fade_out: None,
+        };
+        let at = |left, top| Bounds::new(point(px(left), px(top)), size(px(100.), px(40.)));
+        let clip = |id| FadePaint {
+            clip: ClipId(id),
+            ..paint(&fades, TrackKind::Video, 20, 25)
+        };
+        let clips = [(at(0., 3.), clip(1)), (at(101., 3.), clip(2))];
+        let over = |x, y| clip_at(&clips, point(px(x), px(y)));
+        assert_eq!(over(50., 10.), Some(ClipId(1)));
+        assert_eq!(over(150., 10.), Some(ClipId(2)));
+        assert_eq!((over(100.5, 10.), over(50., 50.)), (None, None));
     }
 
     #[test]
