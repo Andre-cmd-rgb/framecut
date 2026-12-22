@@ -63,6 +63,14 @@ pub(crate) fn scans_for_packets(input: &Input, stream: usize) -> bool {
     }
 }
 
+/// Whether the demuxer loads a complete list of packets with the header (MOV and MP4).
+/// Others add entries as they go, or list only some packets.
+pub(crate) fn complete_index(input: &Input) -> bool {
+    // SAFETY: an open input, whose format is a static description with a name.
+    let name = unsafe { convert::cstr((*(*input.as_ptr()).iformat).name) };
+    name.is_some_and(|n| n.split(',').any(|n| n == "mov"))
+}
+
 /// What a video decoder context's `opaque` points at while it decodes a packet. FFmpeg copies
 /// the pointer to the worker thread that gets the packet, so callbacks on that thread can
 /// tell which packet they are about. Every context of this crate with a non-null `opaque`
@@ -323,11 +331,7 @@ impl PictureWatch {
 
     /// The decoder returned `f`. Damage to report before (or instead of) showing it.
     pub fn picture(&mut self, f: &ffi::AVFrame) -> Option<Found> {
-        let pts = if f.pts != NOPTS {
-            f.pts
-        } else {
-            crate::video::best_ts(f)
-        };
+        let pts = crate::video::best_ts(f);
         if f.flags & ffi::AV_FRAME_FLAG_CORRUPT != 0 || f.decode_error_flags != 0 {
             self.add(Found {
                 at: Some(pts),
@@ -491,10 +495,7 @@ impl Reading {
         // SAFETY: an open input and its streams; the entry is read before any other call.
         unsafe {
             let ctx = input.as_ptr();
-            // Only demuxers that load a complete index with the header can tell. Others add
-            // entries as they go, or only list some packets.
-            let name = convert::cstr((*(*ctx).iformat).name)?;
-            if !name.split(',').any(|n| n == "mov") || stream >= (*ctx).nb_streams as usize {
+            if !complete_index(input) || stream >= (*ctx).nb_streams as usize {
                 return None;
             }
             let st = *(*ctx).streams.add(stream);
