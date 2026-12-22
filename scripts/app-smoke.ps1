@@ -59,6 +59,7 @@ public static class FramecutSmoke {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
 }
 "@
 [void][FramecutSmoke]::SetProcessDPIAware()
@@ -215,7 +216,7 @@ function Test-Run([string]$name, [string]$shot, [string]$document = '', [switch]
             elseif ($app.MainWindowHandle -eq [IntPtr]::Zero) { 'a window' }
             elseif ($document -and -not $session.Text.Contains($opened)) { "'$opened' in the log" }
             if ($missing) {
-                Assert (-not $app.HasExited) "the app ended while waiting for $missing"
+                if ($app.HasExited) { throw "the app ended (exit code $($app.ExitCode)) while waiting for $missing" }
                 Assert ((Get-Date) -lt $deadline) "no $missing after 60 s"
                 Update-Children $parents
                 Start-Sleep -Milliseconds 250
@@ -226,8 +227,12 @@ function Test-Run([string]$name, [string]$shot, [string]$document = '', [switch]
         Write-Line "      graphics adapter: $adapter"
         Assert ($adapter -notmatch '^none') 'the viewer has no graphics adapter (the log says why)'
 
-        # Let it probe, decode and draw, and the launcher finish watching the start.
+        # Above everything else: Windows may refuse the foreground to a window nobody clicked, and
+        # another one (a runner's console) would be in the picture. -1 is HWND_TOPMOST, 3 keeps
+        # position and size.
+        [void][FramecutSmoke]::SetWindowPos($app.MainWindowHandle, [IntPtr](-1), 0, 0, 0, 0, 3)
         [void][FramecutSmoke]::SetForegroundWindow($app.MainWindowHandle)
+        # Let it probe, decode and draw, and the launcher finish watching the start.
         $deadline = (Get-Date).AddSeconds(8)
         while ((Get-Date) -lt $deadline) { Update-Children $parents; Start-Sleep -Milliseconds 250 }
         if ($launched) {
@@ -247,11 +252,19 @@ function Test-Run([string]$name, [string]$shot, [string]$document = '', [switch]
         $absent = @($shipped | Where-Object { $_ -notin $ffmpeg.ModuleName })
         Assert ($shipped.Count -gt 0 -and $absent.Count -eq 0) "shipped but not loaded: $($absent -join ', ')"
 
-        $seen = Save-Shot $shot $app.MainWindowHandle
-        Write-Line "      window $($seen.Size): $($seen.Colors) colors in the sample, $($seen.Vivid)% vivid ($shot.png)"
         # An empty window shows its background, a border and a title; Framecut's shows over 60
         # colors. The movie is a test pattern of strong colors that fills the viewer; without
-        # its picture only thumbnails have some (under 1 %).
+        # its picture only thumbnails have some (under 1 %). Without a graphics card the first
+        # picture may take a while.
+        $deadline = (Get-Date).AddSeconds(30)
+        while ($true) {
+            $seen = Save-Shot $shot $app.MainWindowHandle
+            if ($seen.Colors -ge 12 -and (-not $document -or $seen.Vivid -ge 4)) { break }
+            if ((Get-Date) -ge $deadline) { break }
+            Update-Children $parents
+            Start-Sleep -Seconds 1
+        }
+        Write-Line "      window $($seen.Size): $($seen.Colors) colors in the sample, $($seen.Vivid)% vivid ($shot.png)"
         Assert ($seen.Colors -ge 12) 'the window looks empty'
         if ($document) { Assert ($seen.Vivid -ge 4) "the viewer doesn't show the movie's picture" }
 
@@ -264,6 +277,7 @@ function Test-Run([string]$name, [string]$shot, [string]$document = '', [switch]
 
         $session = Get-Session
         Assert ($session.Text -match 'ended cleanly') 'the log does not end cleanly'
+        Assert ($session.Text -notmatch 'session: gpu: none') 'the viewer lost its graphics adapter (the log says why)'
         Assert ($session.Text -notmatch 'without a clean exit|panicked') 'the log reports a crashed session'
         $markers = @(Get-ChildItem (Join-Path $Logs 'sessions') -File -ErrorAction SilentlyContinue |
             Where-Object { $_.Extension -in '.running', '.crashed', '.panic' } | ForEach-Object { $_.Name })

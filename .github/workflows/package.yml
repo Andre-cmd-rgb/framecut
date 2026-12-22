@@ -96,7 +96,9 @@ jobs:
     name: Test the package on a fresh machine
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 25
+    # Longer than its steps together: a step that hangs fails alone, and the logs and
+    # screenshots are still uploaded.
+    timeout-minutes: 40
     # Windows PowerShell 5.1, which every Windows has, for all of it.
     defaults:
       run:
@@ -133,6 +135,7 @@ jobs:
 
       # Each test below runs with only Windows' own folders on PATH.
       - name: Installer, in a folder with accented and Chinese names
+        timeout-minutes: 12
         run: |
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           foreach ($tool in 'cargo', 'rustc', 'clang', 'cl', 'ffmpeg', 'ffprobe', 'avcodec-63.dll') {
@@ -142,6 +145,7 @@ jobs:
 
       - name: Installer and app, as a user installs it
         if: ${{ !cancelled() }}
+        timeout-minutes: 20
         run: |
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           .\package\installer-test.ps1 -Dist package -Work "$env:WORK\default" -Log "$env:OUT\installer-default.log" -Shots "$env:OUT\screenshots" -LaunchApp -DefaultDir
