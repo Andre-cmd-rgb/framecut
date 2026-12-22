@@ -248,17 +248,17 @@ impl SourceTransport {
         lock(&self.state).grid.clone()
     }
 
-    /// Goes by `pictures` from now on, if `media` is still the clip loaded. Returns whether
-    /// that is new.
-    pub fn set_pictures(&self, media: MediaId, pictures: Arc<Pictures>) -> bool {
+    /// Goes by `pictures` from now on (`None`: by the nominal grid), if `media` is still the
+    /// clip loaded. Returns whether that is new.
+    pub fn set_pictures(&self, media: MediaId, pictures: Option<Arc<Pictures>>) -> bool {
         let program = {
             let mut st = lock(&self.state);
             let loaded =
                 matches!(&st.program, Some(Program::Source { media: m, .. }) if *m == media);
-            if !loaded || st.grid.pictures.as_ref() == Some(&pictures) {
+            if !loaded || st.grid.pictures == pictures {
                 return false;
             }
-            st.grid.pictures = Some(pictures);
+            st.grid.pictures = pictures;
             st.shifted()
         };
         if let Some(p) = program {
@@ -490,8 +490,11 @@ impl Workspace {
             .want(id, source, &self.providers, move |read| {
                 let _ = tx.send(read);
             });
-        if let Some(pictures) = known {
-            self.use_pictures(id, pictures, cx);
+        let is_known = known.is_some();
+        // Not known: the file changed, or its times can't be read. Those of the file that was
+        // there before are not this one's.
+        self.use_pictures(id, known, cx);
+        if is_known {
             return;
         }
         // Ends without an answer when the read is cancelled or none was started.
@@ -500,17 +503,25 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 let id = read.media;
                 if let Some(pictures) = this.picture_times.finished(read) {
-                    this.use_pictures(id, pictures, cx);
+                    this.use_pictures(id, Some(pictures), cx);
                 }
             });
         })
         .detach();
     }
 
-    fn use_pictures(&mut self, id: MediaId, pictures: Arc<Pictures>, cx: &mut Context<Self>) {
+    fn use_pictures(
+        &mut self,
+        id: MediaId,
+        pictures: Option<Arc<Pictures>>,
+        cx: &mut Context<Self>,
+    ) {
         // What a nominal frame shows is the picture on screen in its middle.
         let shown = self.source_time + half(self.source_frame_rate().frame_duration());
-        if self.source_transport.set_pictures(id, pictures) && self.source_rate.is_zero() {
+        if !self.source_transport.set_pictures(id, pictures) {
+            return;
+        }
+        if self.source_rate.is_zero() {
             self.seek_source(shown, cx);
         }
     }
@@ -700,7 +711,7 @@ mod tests {
         let inner = Rc::new(Recorder::default());
         let transport = SourceTransport::new(Rc::clone(&inner) as _);
         transport.load(source(rate, at(ticks[ticks.len() - 1] + last)));
-        assert!(transport.set_pictures(MEDIA, pictures(ticks, last)));
+        assert!(transport.set_pictures(MEDIA, Some(pictures(ticks, last))));
         *inner.loads.borrow_mut() = 0;
         let shown = |i: usize| {
             let t = inner.source_time();
@@ -742,16 +753,27 @@ mod tests {
         let program = source(FrameRate::FPS_30, at(3066));
         transport.load(program.clone());
         let known = pictures(&PHONE, 33);
-        assert!(transport.set_pictures(MEDIA, Arc::clone(&known)));
-        assert!(!transport.set_pictures(MEDIA, Arc::clone(&known)), "known");
-        assert!(!transport.set_pictures(MediaId(8), Arc::clone(&known)));
+        let known = || Some(Arc::clone(&known));
+        assert!(transport.set_pictures(MEDIA, known()));
+        assert!(!transport.set_pictures(MEDIA, known()), "known");
+        assert!(!transport.set_pictures(MediaId(8), known()));
         // The same clip again (its proxy was verified, for one) keeps them.
         transport.load(program.clone());
         assert_eq!(transport.frame_at(at(399)), at(133));
         transport.unload();
-        transport.load(program);
+        transport.load(program.clone());
         let frame = |i| FrameRate::FPS_30.time_of_frame(i);
         assert_eq!(transport.frame_at(at(399)), frame(11));
+        // The file was replaced: its old times don't outlive the wait for the new ones, which
+        // may never come.
+        assert!(transport.set_pictures(MEDIA, known()));
+        transport.load(program);
+        assert!(transport.set_pictures(MEDIA, None));
+        assert_eq!(transport.frame_at(at(399)), frame(11));
+        assert_eq!(
+            inner.program.borrow().as_ref().unwrap().duration(),
+            frame(91)
+        );
     }
 
     /// Records when each picture shown starts, on the file's clock.
@@ -879,7 +901,7 @@ mod tests {
         );
         let transport = SourceTransport::new(Rc::new(hub.transport(Slot::Source)));
         transport.load(source(FrameRate::FPS_30, at(3066)));
-        transport.set_pictures(MEDIA, known);
+        transport.set_pictures(MEDIA, Some(known));
         let (tx, positions) = mpsc::channel();
         let tx = Mutex::new(tx);
         let _heard = transport.subscribe(Box::new(move |s| {
