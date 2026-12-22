@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fc_audio::PlaybackClock;
 use fc_core::{Rational, Time};
@@ -117,12 +117,24 @@ impl Clock for MonotonicClock {
     }
 }
 
+/// How long the audio clock may stand still, once it ran, before video goes on without it.
+/// It stands still while the sound isn't ready (a file on a drive that is asleep or no longer
+/// answers) and when the device stops asking for it.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// The same for a start or a seek, until sound is first heard. Longer: the device may have to
+/// open and every file has to be found, and playback should begin with its sound.
+const START_PATIENCE: Duration = Duration::from_secs(5);
+
 /// Which clock times video. Shared by the engine (through [`EngineClock`]) and the audio
 /// thread, which answers the engine's starts and seeks and reports a device it lost.
 ///
-/// While the audio device times video, the monotonic clock holds still; when audio can't
-/// play (no device, or the device failed and could not be reopened), the monotonic clock
-/// takes over from the audio clock's position, so video never freezes or jumps.
+/// While the audio device times video, the monotonic clock holds still. The monotonic clock
+/// takes over from the audio clock's position when audio can't play (no device, or the
+/// device failed and could not be reopened), when the audio clock stands still for too long
+/// ([`ClockLink::now`]) and when an edit removes the timeline's last sound; the audio device
+/// takes over when an edit gives a silent timeline its first sound, and again after it stood
+/// still, once its clock runs and has been set to the time shown. Video never jumps, and
+/// waits for sound only so long.
 #[derive(Default)]
 pub(crate) struct ClockLink {
     state: Mutex<LinkState>,
@@ -143,6 +155,42 @@ struct LinkState {
     /// Audio was asked to start or jump to this time and hasn't confirmed yet: the clock
     /// holds here meanwhile.
     pending: Option<Time>,
+    /// The audio thread is starting the device to take over from the running monotonic
+    /// clock.
+    joining: bool,
+    /// Where the audio clock was last seen.
+    seen: Option<Seen>,
+}
+
+/// Where the audio clock stood when it was last looked at, and since when.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    generation: u64,
+    at: Time,
+    since: Instant,
+    /// It has moved since the start or seek.
+    ran: bool,
+}
+
+impl LinkState {
+    /// Whether the audio clock, now at `t`, has stood there for longer than video waits.
+    fn stands_still(&mut self, t: Time) -> bool {
+        let before = self.seen.filter(|s| s.generation == self.generation);
+        match before {
+            Some(s) if s.at == t => {
+                s.since.elapsed() >= if s.ran { PATIENCE } else { START_PATIENCE }
+            }
+            _ => {
+                self.seen = Some(Seen {
+                    generation: self.generation,
+                    at: t,
+                    since: Instant::now(),
+                    ran: before.is_some(),
+                });
+                false
+            }
+        }
+    }
 }
 
 impl Debug for ClockLink {
@@ -176,13 +224,61 @@ impl ClockLink {
         st.mono.now()
     }
 
+    /// The time to show now. When the audio clock has stood still for too long, the monotonic
+    /// clock carries on from there, and the audio thread is to join it once the sound is
+    /// ready ([`ClockLink::went_on`]). Noticed here, as whoever waits for the clock keeps
+    /// looking at it, while the audio thread may be stuck reading a file.
+    pub fn now(&self) -> Time {
+        let mut st = self.lock();
+        let t = self.now_locked(&st);
+        if st.audio && st.stands_still(t) {
+            st.seen = None;
+            st.audio = false;
+            st.pending = None;
+            st.joining = true;
+            st.mono.start(t);
+        }
+        t
+    }
+
+    /// Whether video went on without the sound of the start or seek `generation`, so the
+    /// device has to join the running clock again.
+    pub fn went_on(&self, generation: u64) -> bool {
+        let st = self.lock();
+        st.joining && st.generation == generation
+    }
+
+    /// The audio device runs beside the monotonic clock, as [`AudioCmd::Join`] or
+    /// [`ClockLink::went_on`] asked for in `generation`, and now takes over. `align` gets the
+    /// time shown and must set the audio clock to it (or just past it). Not done, and `false`,
+    /// if the engine stopped or jumped meanwhile.
+    pub fn audio_joins(&self, generation: u64, align: impl FnOnce(Time)) -> bool {
+        let mut st = self.lock();
+        if !st.joining || st.generation != generation {
+            return false;
+        }
+        let shown = self.now_locked(&st);
+        align(shown);
+        st.joining = false;
+        st.audio = true;
+        st.pending = None;
+        st.mono.hold(shown);
+        true
+    }
+
     /// The audio thread's answer to the engine's start or seek `generation`: audio plays
     /// from there (`playing`), or it can't play, and video carries on with the monotonic
     /// clock from where it is. Answers to older generations are ignored; every newer start
     /// or seek gets its own answer.
     pub fn audio_answer(&self, generation: u64, playing: bool) {
         let mut st = self.lock();
-        if !st.audio || st.generation != generation {
+        if st.generation != generation {
+            return;
+        }
+        if !playing {
+            st.joining = false;
+        }
+        if !st.audio {
             return;
         }
         if playing {
@@ -233,10 +329,24 @@ impl EngineClock {
         seq: &std::sync::Arc<fc_timeline::Sequence>,
         resolver: &std::sync::Arc<dyn crate::SourceResolver>,
     ) {
-        let sound = !seq.audible(Time::ZERO..seq.duration()).is_empty();
-        self.has_audio.store(sound, Ordering::SeqCst);
-        if let Some(a) = &self.audio {
-            let _ = a.tx.send(AudioCmd::Timeline(seq.clone(), resolver.clone()));
+        let sound = !seq.audio_parts(Time::ZERO..seq.duration()).is_empty();
+        let mut st = self.link.lock();
+        let had_sound = self.has_audio.swap(sound, Ordering::SeqCst);
+        self.send(AudioCmd::Timeline(seq.clone(), resolver.clone()));
+        if sound && !had_sound && !st.audio && st.mono.started.is_some() {
+            // The first sound, while playing: the device starts beside the clock and takes
+            // over when it runs.
+            st.generation += 1;
+            st.joining = self.send(AudioCmd::Join(st.generation));
+        } else if !sound && (st.audio || st.joining) {
+            // The last sound is gone: the device stops, and the clock runs on from here.
+            let t = self.link.now_locked(&st);
+            st.generation += 1;
+            self.send(AudioCmd::Pause);
+            st.audio = false;
+            st.pending = None;
+            st.joining = false;
+            st.mono.start(t);
         }
     }
 
@@ -279,16 +389,13 @@ impl EngineClock {
     }
 
     pub fn audio_stats(&self) -> Option<AudioStats> {
-        self.audio
-            .as_ref()
-            .map(|a| *a.stats.lock().unwrap_or_else(|e| e.into_inner()))
+        self.audio.as_ref().map(|a| a.stats.get())
     }
 }
 
 impl Clock for EngineClock {
     fn now(&self) -> Time {
-        let st = self.link.lock();
-        self.link.now_locked(&st)
+        self.link.now()
     }
 
     fn start(&self, at: Time) {
@@ -296,6 +403,7 @@ impl Clock for EngineClock {
         st.generation += 1;
         st.mono.hold(at);
         st.pending = None;
+        st.joining = false;
         st.audio =
             self.has_audio.load(Ordering::SeqCst) && self.send(AudioCmd::Play(at, st.generation));
         if st.audio {
@@ -310,11 +418,12 @@ impl Clock for EngineClock {
         let mut st = self.link.lock();
         let t = self.link.now_locked(&st);
         st.generation += 1;
-        if st.audio {
+        if st.audio || st.joining {
             self.send(AudioCmd::Pause);
         }
         st.audio = false;
         st.pending = None;
+        st.joining = false;
         st.mono.hold(t);
         t
     }
@@ -323,15 +432,23 @@ impl Clock for EngineClock {
         let mut st = self.link.lock();
         st.generation += 1;
         st.mono.set(at);
+        let cmd = if st.audio {
+            AudioCmd::Seek(at, st.generation)
+        } else if st.joining {
+            // The device was about to take over: start it there instead.
+            AudioCmd::Play(at, st.generation)
+        } else {
+            return;
+        };
+        st.joining = false;
+        st.audio = self.send(cmd);
         if st.audio {
-            if self.send(AudioCmd::Seek(at, st.generation)) {
-                st.pending = Some(at);
-            } else {
-                // The audio thread is gone: carry on silently.
-                st.audio = false;
-                st.pending = None;
-                st.mono.start(at);
-            }
+            st.pending = Some(at);
+            st.mono.hold(at);
+        } else {
+            // The audio thread is gone: carry on silently.
+            st.pending = None;
+            st.mono.start(at);
         }
     }
 
@@ -418,7 +535,7 @@ mod tests {
         clock.start(secs(3));
         let (at, generation) = play_generation(&rx);
         assert_eq!(at, secs(3));
-        // The device is still opening: hold, however long it takes.
+        // The device is still opening: hold.
         std::thread::sleep(Duration::from_millis(15));
         assert_eq!(clock.now(), secs(3));
         assert!(clock.is_running() && clock.audio_driven());
@@ -477,6 +594,66 @@ mod tests {
         assert!(t >= secs(7) && t < secs(8), "{t:?}");
         std::thread::sleep(Duration::from_millis(20));
         assert!(clock.now() > t, "the monotonic clock runs on");
+    }
+
+    #[test]
+    fn video_waits_for_a_clock_that_stands_still_only_so_long() {
+        let (clock, link, rx, hand) = rig();
+        let ago = |d: Duration| {
+            let mut st = link.lock();
+            let seen = st.seen.as_mut().expect("the audio clock was looked at");
+            seen.since = seen.since.checked_sub(d).unwrap();
+        };
+        let almost = |d: Duration| d - Duration::from_millis(500);
+        clock.start(secs(2));
+        let (_, generation) = play_generation(&rx);
+        // The start waits longer: before the audio thread answers and after.
+        assert_eq!(clock.now(), secs(2));
+        ago(PATIENCE);
+        assert_eq!(clock.now(), secs(2));
+        *hand.0.lock().unwrap() = secs(2);
+        link.audio_answer(generation, true);
+        assert_eq!(clock.now(), secs(2));
+        ago(almost(START_PATIENCE - PATIENCE));
+        assert_eq!(clock.now(), secs(2));
+        assert!(clock.audio_driven() && !link.went_on(generation));
+        // It runs, then stands still at 3 s: video goes on from there.
+        for t in [secs(2) + Time::from_seconds(Rational::new(1, 2)), secs(3)] {
+            *hand.0.lock().unwrap() = t;
+            assert_eq!(clock.now(), t);
+        }
+        ago(almost(PATIENCE));
+        assert_eq!(clock.now(), secs(3));
+        assert!(clock.audio_driven());
+        ago(PATIENCE);
+        assert_eq!(clock.now(), secs(3));
+        assert!(!clock.audio_driven() && clock.is_running());
+        assert!(link.went_on(generation) && !link.went_on(generation - 1));
+        std::thread::sleep(Duration::from_millis(5));
+        let t = clock.now();
+        assert!(t > secs(3) && t < secs(4), "{t:?}");
+        // The audio thread's late answer to the start changes nothing; joining does.
+        link.audio_answer(generation, true);
+        assert!(!clock.audio_driven());
+        assert!(link.audio_joins(generation, |shown| *hand.0.lock().unwrap() = shown));
+        assert!(clock.audio_driven() && clock.now() >= t);
+
+        // A seek that isn't answered.
+        clock.set(secs(20));
+        assert_eq!(clock.now(), secs(20));
+        ago(PATIENCE);
+        assert_eq!(clock.now(), secs(20));
+        assert!(clock.audio_driven());
+        ago(START_PATIENCE);
+        clock.now();
+        assert!(!clock.audio_driven() && clock.now() >= secs(20));
+        // The next seek asks for the sound again, and so does the next start; a stop doesn't.
+        while rx.try_recv().is_ok() {}
+        clock.set(secs(30));
+        assert_eq!(play_generation(&rx).0, secs(30));
+        clock.stop();
+        let latest = link.lock().generation;
+        assert!(!link.went_on(latest));
     }
 
     #[test]

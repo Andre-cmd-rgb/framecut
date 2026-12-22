@@ -12,10 +12,10 @@ fc-media.workspace = true
 thiserror.workspace = true
 # Portable device output: WASAPI on Windows, Core Audio on macOS, ALSA on Linux.
 cpal = "0.18.2"
-# Wait-free single-producer, single-consumer ring for the audio callback.
-rtrb = "0.4.1"
 
 [dev-dependencies]
+# Made-up output devices.
+cpal = { version = "0.18.2", features = ["custom"] }
 fc-ffmpeg.workspace = true
 
 [lints]

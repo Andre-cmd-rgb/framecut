@@ -36,7 +36,7 @@ pub mod trace;
 pub use clock::{Clock, MonotonicClock};
 pub use engine::{Engine, EngineConfig, PlaybackState};
 pub use health::{PlaybackHealth, PreviewQuality};
-pub use resolve::{ProbeResolver, ResolvedSource, SourceResolver};
+pub use resolve::{AudioSource, ProbeResolver, ResolvedSource, SourceResolver};
 pub use rounding::RoundedTimes;
 pub use sink::{SinkError, SinkPresent, VideoSink};
 pub use sound::SoundOutput;

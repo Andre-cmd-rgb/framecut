@@ -27,8 +27,8 @@ use fc_playback::grade::GradeParams;
 use fc_playback::plan::{FramePlan, Target};
 use fc_playback::trace::SeekIntent;
 use fc_playback::{
-    Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource, SinkError,
-    SinkPresent, SourceResolver, VideoSink,
+    AudioSource, Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality,
+    ResolvedSource, SinkError, SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
 use fc_render::OutputEncoding;
@@ -234,6 +234,12 @@ impl SourceResolver for Remap {
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         (media == self.local)
             .then(|| self.inner.original(self.media))
+            .flatten()
+    }
+
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        (media == self.local)
+            .then(|| self.inner.audio(self.media, original))
             .flatten()
     }
 }
@@ -768,6 +774,15 @@ mod tests {
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
         }
+        /// More than its picture says, as for a file without one.
+        fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
+            (media == self.0).then(|| AudioSource {
+                path: "x.wav".into(),
+                stream: 1,
+                start: Time::ZERO,
+                format: Some(fc_media::AudioFormat::STEREO_48K),
+            })
+        }
     }
 
     #[test]
@@ -786,6 +801,13 @@ mod tests {
             r.preview(MediaId(7), PreviewCeiling::ProxyAtViewerSize)
                 .is_none()
         );
+        // The sound comes from the resolver itself, not from what the picture says.
+        assert_eq!(
+            r.audio(MediaId(1), false),
+            One(MediaId(7)).audio(MediaId(7), false)
+        );
+        assert!(r.audio(MediaId(1), true).is_some());
+        assert_eq!(r.audio(MediaId(7), false), None);
     }
 
     #[test]

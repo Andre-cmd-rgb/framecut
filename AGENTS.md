@@ -36,7 +36,7 @@ This PC builds nothing (see [Checking a change](#checking-a-change)): it needs G
 | `fc-platform` | OS adapters: power monitor and machine info (Windows now) | `fc-power` |
 | `fc-ffmpeg` | FFmpeg provider: probe, software and hardware decode (on the renderer's device), audio, verified encoders and the MP4/MOV writer | `fc-core`, `fc-media` |
 | `fc-catalog` | Media catalog: folder import, probe cache, proxy pairing and verification, recording days, input profile suggestion, thumbnails, relinking | `fc-media`, `fc-color`, `fc-power` |
-| `fc-audio` | Audio output (cpal), lock-free sample ring (queued audio swapped without stopping the clock), audio and monotonic clocks, mixer | `fc-media` |
+| `fc-audio` | Audio output (cpal), lock-free sample ring (queued audio swapped without stopping the clock), audio and monotonic clocks, exact resampling for speeds and sample rates, mix kernel | `fc-media` |
 | `fc-waveform` | Audio waveform summaries: multi-level min/max/RMS per channel, disk cache, prioritized background service that obeys the power profile | `fc-media`, `fc-power` |
 | `fc-titles` | Titles and lower thirds: versioned `TitleSpec`, layout in the safe area, shaping and antialiased rasterization with the bundled Inter font (OFL), premultiplied Rec.709 images, cache, fades | `fc-core` |
 | `fc-diag` | Rotating logs, panic markers, redacted diagnostic bundles | — |

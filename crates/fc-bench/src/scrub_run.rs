@@ -72,6 +72,9 @@ impl SourceResolver for Originals {
     fn original(&self, media: fc_core::MediaId) -> Option<fc_playback::ResolvedSource> {
         self.0.original(media)
     }
+    fn audio(&self, media: fc_core::MediaId, _: bool) -> Option<fc_playback::AudioSource> {
+        self.0.audio(media, true)
+    }
 }
 
 fn sleep_until(at: Instant) {
