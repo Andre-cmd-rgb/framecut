@@ -34,6 +34,8 @@ pub enum Program {
         media: MediaId,
         frame_rate: FrameRate,
         duration: Time,
+        /// Whether it has a picture: music has none.
+        has_video: bool,
         /// Play its sound too.
         has_audio: bool,
         /// The source time of the picture the program's first frame shows; its sound starts

@@ -186,7 +186,7 @@ fn import(importer: &Importer, folder: &Path, power: &PowerProfile) -> (Catalog,
         .import_folder(folder, power, ImportOptions::default())
         .wait()
     {
-        if let ImportEvent::Failed { path, error } = &event {
+        if let ImportEvent::Failed { path, error, .. } = &event {
             panic!("{}: {error}", path.display());
         }
         catalog.apply(&event, &mut ids);

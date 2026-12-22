@@ -18,6 +18,8 @@ pub enum EditError {
     NoSuchClip(ClipId),
     #[error("{0} is not in the project")]
     NoSuchMedia(MediaId),
+    #[error("{0} is used by clips on a timeline")]
+    MediaInUse(MediaId),
     #[error("the edit names no tracks or clips")]
     NoTarget,
     #[error("{0} is named more than once")]
@@ -60,6 +62,9 @@ pub enum EditError {
     Overflow,
     #[error("{0} is not a supported sequence frame rate")]
     InvalidFrameRate(FrameRate),
+    /// The frame rate can change only while the sequence has no clips.
+    #[error("the frame rate can only change while the timeline is empty")]
+    SequenceNotEmpty,
     #[error("{0} Hz is not a supported audio sample rate")]
     InvalidSampleRate(u32),
     #[error("saved IDs reach {0}, beyond the supported range")]

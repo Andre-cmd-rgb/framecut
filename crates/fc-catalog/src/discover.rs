@@ -80,15 +80,15 @@ pub(crate) struct Found {
     pub proxy_stamp: Option<FileStamp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum WalkItem {
     Clip(Found),
     /// A file in a proxy folder whose original is not here.
     OrphanProxy(PathBuf),
     /// Not a media candidate.
-    Ignored(PathBuf),
+    Ignored,
     /// A folder that could not be read.
-    Unreadable(PathBuf, String),
+    Unreadable(PathBuf, std::io::Error),
 }
 
 fn stem_key(path: &Path) -> Option<String> {
@@ -210,31 +210,77 @@ fn stem_unique(original: &Path, shared: &std::collections::HashSet<String>) -> b
     stem_key(original).is_none_or(|s| !shared.contains(&s))
 }
 
-/// The proxy for one original: `<dir>/<proxy dir>/<same name or stem>`, chosen exactly as a
-/// folder walk would.
-pub(crate) fn proxy_for(original: &Path, hints: &DiscoveryHints) -> Option<PathBuf> {
-    let (files, proxies) = list_dir_with_proxies(original.parent()?, hints);
-    let shared = shared_stems(files.iter().map(|f| f.path.as_path()));
-    let index = ProxyIndex::new(&proxies);
-    index
-        .find(original, stem_unique(original, &shared))
-        .map(|i| proxies[i].path.clone())
+/// One folder's media candidates and the candidates in its proxy folders.
+struct Folder {
+    files: Vec<DirFile>,
+    proxies: Vec<DirFile>,
+    shared: std::collections::HashSet<String>,
 }
 
-/// When `file` sits in a proxy folder, the original next to that folder that it is the
-/// proxy of. Lets an import of a proxy file import its original instead.
-pub(crate) fn original_for_proxy(file: &Path, hints: &DiscoveryHints) -> Option<PathBuf> {
-    let proxy_dir = file.parent()?;
-    if !hints.is_proxy_dir(&proxy_dir.file_name()?.to_string_lossy()) {
-        return None;
+/// Pairs single files with what lies next to them, choosing exactly as a folder walk would.
+/// Each folder is listed once however many of its files are asked about: importing a thousand
+/// files picked from one card must not list the card a thousand times.
+pub(crate) struct Neighbors<'a> {
+    hints: &'a DiscoveryHints,
+    folders: HashMap<PathBuf, Folder>,
+}
+
+impl<'a> Neighbors<'a> {
+    pub fn new(hints: &'a DiscoveryHints) -> Neighbors<'a> {
+        Neighbors {
+            hints,
+            folders: HashMap::new(),
+        }
     }
-    let (files, _) = list_dir_with_proxies(proxy_dir.parent()?, hints);
-    let stem = stem_key(file);
-    files
-        .into_iter()
-        .filter(|f| f.path.file_name() == file.file_name() || stem_key(&f.path) == stem)
-        .find(|f| proxy_for(&f.path, hints).as_deref() == Some(file))
-        .map(|f| f.path)
+
+    fn folder(&mut self, dir: &Path) -> &Folder {
+        if !self.folders.contains_key(dir) {
+            let (files, proxies) = list_dir_with_proxies(dir, self.hints);
+            let shared = shared_stems(files.iter().map(|f| f.path.as_path()));
+            self.folders.insert(
+                dir.to_path_buf(),
+                Folder {
+                    files,
+                    proxies,
+                    shared,
+                },
+            );
+        }
+        &self.folders[dir]
+    }
+
+    /// The proxy for one original: `<dir>/<proxy dir>/<same name or stem>`.
+    pub fn proxy_for(&mut self, original: &Path) -> Option<PathBuf> {
+        let folder = self.folder(original.parent()?);
+        ProxyIndex::new(&folder.proxies)
+            .find(original, stem_unique(original, &folder.shared))
+            .map(|i| folder.proxies[i].path.clone())
+    }
+
+    /// When `file` sits in a proxy folder, the original next to that folder that it is the
+    /// proxy of. Lets an import of a proxy file import its original instead.
+    pub fn original_for_proxy(&mut self, file: &Path) -> Option<PathBuf> {
+        let proxy_dir = file.parent()?;
+        if !self
+            .hints
+            .is_proxy_dir(&proxy_dir.file_name()?.to_string_lossy())
+        {
+            return None;
+        }
+        let stem = stem_key(file);
+        let folder = self.folder(proxy_dir.parent()?);
+        let index = ProxyIndex::new(&folder.proxies);
+        folder
+            .files
+            .iter()
+            .filter(|f| f.path.file_name() == file.file_name() || stem_key(&f.path) == stem)
+            .find(|f| {
+                index
+                    .find(&f.path, stem_unique(&f.path, &folder.shared))
+                    .is_some_and(|i| folder.proxies[i].path == file)
+            })
+            .map(|f| f.path.clone())
+    }
 }
 
 fn list_files(dir: &Path) -> Vec<DirFile> {
@@ -272,7 +318,7 @@ pub(crate) fn walk(
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) => {
-                emit(WalkItem::Unreadable(dir, e.to_string()));
+                emit(WalkItem::Unreadable(dir, e));
                 continue;
             }
         };
@@ -313,7 +359,7 @@ pub(crate) fn walk(
                 return;
             }
             if !is_cand {
-                emit(WalkItem::Ignored(file.path));
+                emit(WalkItem::Ignored);
                 continue;
             }
             let proxy_idx = index.find(&file.path, stem_unique(&file.path, &shared));
@@ -399,6 +445,28 @@ mod tests {
             found("/a/A001_C001.mov", false),
             Some(Path::new("/a/Proxy/A001_C001.mov"))
         );
+    }
+
+    #[test]
+    fn a_folder_is_listed_once_for_all_its_files() {
+        let dir = std::env::temp_dir().join(format!("fc-catalog-near-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Proxy")).unwrap();
+        let touch = |rel: &str| {
+            let p = dir.join(rel);
+            std::fs::write(&p, b"").unwrap();
+            p
+        };
+        let (a, b) = (touch("A.mov"), touch("B.mov"));
+        let pa = touch("Proxy/A.mov");
+        let hints = DiscoveryHints::default();
+        let mut near = Neighbors::new(&hints);
+        assert_eq!(near.proxy_for(&a), Some(pa.clone()));
+        // Written after the listing: a second listing of the folder would find it.
+        let pb = touch("Proxy/B.mov");
+        assert_eq!(near.proxy_for(&b), None);
+        assert_eq!(near.original_for_proxy(&pa), Some(a));
+        assert_eq!(Neighbors::new(&hints).proxy_for(&b), Some(pb));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -191,6 +191,8 @@ impl Workspace {
     ) {
         self.menu = Some(Menu::new(rows, click, window.viewport_size()));
         window.focus(&self.menu_focus, cx);
+        // The press that opened it would otherwise give the keyboard back to the editor.
+        window.prevent_default();
         cx.notify();
     }
 
@@ -323,6 +325,8 @@ impl Workspace {
                 .id("menu-backdrop")
                 .absolute()
                 .inset_0()
+                // What is under it neither lights up nor shows its tooltip over the menu.
+                .occlude()
                 .on_mouse_down(MouseButton::Left, close)
                 .on_mouse_down(MouseButton::Right, close_right)
                 .child(panel)

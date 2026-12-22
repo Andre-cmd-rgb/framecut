@@ -762,6 +762,7 @@ mod tests {
             media: MEDIA,
             frame_rate: rate,
             duration,
+            has_video: true,
             has_audio: false,
             offset: Time::ZERO,
         }
