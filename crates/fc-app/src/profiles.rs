@@ -25,24 +25,42 @@ fn name_of(id: &str, profiles: &ProfileRegistry) -> String {
         .map_or_else(|| id.to_string(), |p| p.name.clone())
 }
 
+/// What people call the primaries a file is tagged with.
+fn gamut_name(tag: &str) -> &str {
+    match tag {
+        "bt2020" => "BT.2020",
+        "smpte431" => "DCI-P3",
+        "smpte432" => "Display P3",
+        other => other,
+    }
+}
+
 /// What the user should know about a source's colors; `None` when they are known.
 pub fn color_note(diagnosis: &ProfileDiagnosis, profiles: &ProfileRegistry) -> Option<ColorNote> {
     match diagnosis {
         ProfileDiagnosis::Known { .. } | ProfileDiagnosis::NotVideo => None,
         ProfileDiagnosis::Assumed { profile, basis } => {
             let name = name_of(profile, profiles);
-            let why = match basis {
-                AssumedBasis::WeakMatch { rule, .. } if !rule.is_empty() => {
-                    format!(" ({})", rule.trim_end_matches('.'))
-                }
-                AssumedBasis::WeakMatch { .. } | AssumedBasis::NoMatch => String::new(),
+            let (known, why) = match basis {
+                AssumedBasis::WeakMatch { rule, .. } => (
+                    "The file doesn't fully say how its colors were recorded",
+                    match rule.trim_end_matches('.') {
+                        "" => String::new(),
+                        rule => format!(" ({rule})"),
+                    },
+                ),
+                // It may say a lot, such as BT.601 or sRGB.
+                AssumedBasis::NoMatch => (
+                    "No input profile here is made for what the file says about its colors",
+                    String::new(),
+                ),
             };
             Some(ColorNote {
                 unsupported: false,
                 label: "Color assumed",
                 text: format!(
-                    "The file doesn't say how its colors were recorded, so Framecut reads them \
-                     as {name}{why}. Choose its input profile to be sure."
+                    "{known}, so Framecut reads them as {name}{why}. Choose its input profile \
+                     to be sure."
                 ),
             })
         }
@@ -60,7 +78,10 @@ pub fn color_note(diagnosis: &ProfileDiagnosis, profiles: &ProfileRegistry) -> O
                 ),
                 UnsupportedColor::WideGamut { primaries } => (
                     "Wide gamut",
-                    format!("Its colors are {primaries}, and no profile here reads them."),
+                    format!(
+                        "Its colors are {}, and no profile here reads them.",
+                        gamut_name(primaries)
+                    ),
                 ),
                 UnsupportedColor::MissingProfile(id) => (
                     "Profile missing",
@@ -307,6 +328,16 @@ mod tests {
             "names, not ids: {}",
             note.text
         );
+        // The file may say a lot that no profile is for; it isn't said to be silent.
+        assert!(!note.text.contains("doesn't"), "{}", note.text);
+        let gamut = ProfileDiagnosis::Unsupported {
+            problem: UnsupportedColor::WideGamut {
+                primaries: "smpte432".into(),
+            },
+            chosen: None,
+        };
+        let note = color_note(&gamut, &profiles).unwrap();
+        assert!(note.text.contains("Display P3"), "{}", note.text);
         let hdr = |chosen: Option<&str>| ProfileDiagnosis::Unsupported {
             problem: UnsupportedColor::Hdr(UnhandledTransfer::Hlg),
             chosen: chosen.map(str::to_string),
