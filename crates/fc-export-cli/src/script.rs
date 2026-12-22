@@ -80,7 +80,7 @@ fn secs(v: f64) -> Time {
 /// - `single:<clip>`: one clip for `length` seconds, repeated back to back if it is shorter;
 /// - `cuts`: 3-second segments cycling through every test clip until `length` seconds.
 ///
-/// Every clip gets `grade` when one is given.
+/// Every picture gets `grade` when one is given.
 pub fn build(
     name: &str,
     rate: FrameRate,
@@ -141,8 +141,9 @@ pub fn build(
                 },
             )
             .map_err(|e| e.to_string())?;
+        // The picture's clip is the first one; a look means nothing to its sound.
         if let Some(g) = grade {
-            for clip in created.clips {
+            for clip in created.clips.into_iter().take(1) {
                 project
                     .apply(
                         seq,

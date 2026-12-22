@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fc_core::{Rounding, Time, TimeBase};
-use fc_media::{EncodePreferences, ProviderRegistry};
+use fc_media::{EncodePreferences, ProviderRegistry, WriterSpec};
 use fc_playback::SourceResolver;
 use fc_power::{DECODE_THREADS_MAX, ExportPolicy, PowerProfile};
 use fc_timeline::Sequence;
@@ -33,6 +33,9 @@ pub struct ExportJob {
     /// files the sequence uses are protected too without being listed. Compared by identity,
     /// so any spelling of one of them (another case, a short name, a link) is refused.
     pub protected: Vec<PathBuf>,
+    /// Another file description than the preset's, for measurements and tests (a small picture
+    /// exports faster). `None` for deliveries.
+    pub format: Option<WriterSpec>,
 }
 
 impl ExportJob {
@@ -49,7 +52,15 @@ impl ExportJob {
             output: output.into(),
             overwrite: false,
             protected: Vec::new(),
+            format: None,
         }
+    }
+
+    /// The file to write: the preset's at the sequence's frame rate.
+    pub fn writer_spec(&self) -> WriterSpec {
+        self.format
+            .clone()
+            .unwrap_or_else(|| self.preset.writer_spec(self.sequence.frame_rate()))
     }
 
     /// The whole sequence.
@@ -75,13 +86,18 @@ impl ExportJob {
 }
 
 /// What an export needs from the file system beyond the standard library, from the platform
-/// adapter (wired at startup: `fc_platform`'s `create_held`, `rename_checked` and `FileId`).
+/// adapter (wired at startup: `fc_platform`'s `create_held`, `release_hold`, `rename_checked`,
+/// `remove_unused`, `free_space` and `FileId`).
 #[derive(Debug, Clone, Copy)]
 pub struct ExportFiles {
     /// Creates a file that must not exist yet (`AlreadyExists` otherwise) and returns it
     /// open. While it is open nobody may rename, replace or delete it, though it can still be
     /// opened by name to read and write: the writer reopens it by name and must reach it.
     pub create_held: fn(&Path) -> io::Result<File>,
+    /// Ends the hold of a file from `create_held` at that path, so it can be renamed, and
+    /// returns a handle on the same file for `rename`. Without a moment in between where
+    /// `remove_unused` would take the file for unused.
+    pub release: fn(File, &Path) -> io::Result<File>,
     /// `rename(file, from, to, replace)` moves the file `file` is open on (with every sharing
     /// mode, so it keeps nobody from renaming it) from `from` to `to`, and only that file: if
     /// `from` names another file by now, nothing moves (`NotFound`). It replaces a file at
@@ -91,13 +107,19 @@ pub struct ExportFiles {
     /// Whether two existing paths name one file, by identity rather than spelling (case,
     /// short names, links). An error when the file system can't tell.
     pub same_file: fn(&Path, &Path) -> io::Result<bool>,
+    /// Deletes a file made by `create_held` unless some program still uses it, and returns
+    /// whether it did. `Ok(false)` when it is in use, or when the system can't tell.
+    pub remove_unused: fn(&Path) -> io::Result<bool>,
+    /// Bytes that can still be written to the volume of a folder. An error when unknown: the
+    /// export then starts without checking.
+    pub free_space: fn(&Path) -> io::Result<u64>,
 }
 
 impl ExportFiles {
     /// The standard library alone, for tests and tools: the file isn't held, renaming doesn't
     /// check which file it moves, renaming without replacing needs hard links (publishing
-    /// fails where there are none), and files are compared by the path links resolve to. The
-    /// app passes the platform's.
+    /// fails where there are none), files are compared by the path links resolve to, leftovers
+    /// are never removed and free space is unknown. The app passes the platform's.
     pub const PORTABLE: ExportFiles = ExportFiles {
         create_held: |path| {
             std::fs::OpenOptions::new()
@@ -105,6 +127,11 @@ impl ExportFiles {
                 .write(true)
                 .create_new(true)
                 .open(path)
+        },
+        release: |held, path| {
+            let file = File::open(path)?;
+            drop(held);
+            Ok(file)
         },
         rename: |_, from, to, replace| {
             if replace {
@@ -117,6 +144,8 @@ impl ExportFiles {
             Ok(())
         },
         same_file: |a, b| Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?),
+        remove_unused: |_| Ok(false),
+        free_space: |_| Err(io::ErrorKind::Unsupported.into()),
     };
 }
 

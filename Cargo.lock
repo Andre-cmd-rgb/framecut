@@ -1322,10 +1322,13 @@ dependencies = [
  "fc-ffmpeg",
  "fc-gpu-d3d11",
  "fc-media",
+ "fc-platform",
  "fc-playback",
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

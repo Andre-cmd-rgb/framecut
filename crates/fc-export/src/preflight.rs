@@ -1,0 +1,937 @@
+//! The check before an export: everything that would stop it or make the film differ from the
+//! timeline, found before any file, writer or decoder exists.
+//!
+//! It walks every frame and every sound of the range the way the export will: the same layers
+//! with both sides of transitions and their handles, the same originals, the same titles. All
+//! problems are reported at once, each with the clips, what is wrong and where on the timeline
+//! it first matters, so they can be fixed in one go. Preview shows a clip as well as it can;
+//! an export never substitutes anything.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fc_color::{CubeError, CubeLut};
+use fc_core::{ClipId, MediaId, Rational, Time};
+use fc_media::{
+    EncoderInfo, MediaError, ProResProfile, RateControl, Rect, StreamDescription, StreamKind,
+    VideoCodec, WriterSpec,
+};
+use fc_playback::grade::{GRADE_KIND, GRADE_VERSION, GradeParams, LutCache};
+use fc_playback::plan::{Evaluator, Program, Resolve, Sources};
+use fc_playback::{ResolvedSource, SourceResolver};
+use fc_render::{PlaneSetup, place, source_params};
+use fc_timeline::{
+    AudioPart, Clip, Gain, Generator, LayerContent, LinkGroup, Opacity, Sequence, TransitionKind,
+};
+use fc_titles::{Template, TitleSpec};
+
+use crate::coverage::coverage_gap;
+use crate::files::{protected_at, protected_files};
+use crate::{CancelToken, ExportContext, ExportError, ExportJob};
+
+/// How far a clip may reach past the start or end of its original's sound before that counts
+/// as missing sound. Recorders start and stop sound and picture a little apart.
+fn sound_slack() -> Time {
+    Time::from_seconds(Rational::new(1, 2))
+}
+
+/// Threads reading files' headers at once.
+const PROBES: usize = 4;
+
+/// What a [`Problem`] is about, so a UI can offer the fitting fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProblemKind {
+    /// The range holds no frames.
+    EmptyRange,
+    /// A file is at the output and may not be replaced.
+    OutputExists,
+    /// The output is a file of the project.
+    OverwritesSource,
+    /// The output can't be created where it should go.
+    OutputFolder,
+    /// The file would not fit on the disk.
+    DiskSpace,
+    /// This machine has no working encoder for the preset.
+    Encoder,
+    /// An original can't be found: relink it.
+    Offline,
+    /// An original can't be read, lacks a stream, or holds pictures that can't be drawn.
+    Source,
+    /// A clip or a transition shows time its original has no pictures for.
+    Coverage,
+    /// Colors would come out wrong: choose an input profile.
+    Color,
+    /// A LUT is missing or can't be used.
+    Lut,
+    /// An effect this version can't apply.
+    Effect,
+    /// A title or color this version can't draw.
+    Generator,
+    /// A transition this version can't draw.
+    Transition,
+    /// A clip's sound is missing.
+    Sound,
+}
+
+/// One thing that keeps a job from being exported. Displayed as one line for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub kind: ProblemKind,
+    /// The clips it affects, as the timeline reaches them; the sound linked to a picture counts
+    /// with it. Empty when it is about the job.
+    pub clips: Vec<ClipId>,
+    /// The media of the first of them.
+    pub media: Option<MediaId>,
+    /// Timeline time where it first matters.
+    pub at: Option<Time>,
+    /// What people call the first clip: its file's name, for example.
+    pub name: String,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(at) = self.at {
+            write!(f, "{}", self.name)?;
+            match self.clips.len() {
+                0 | 1 => {}
+                2 => f.write_str(" and another clip")?,
+                n => write!(f, " and {} other clips", n - 1)?,
+            }
+            write!(f, " at {}: ", timeline_time(at))?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+/// `t` for messages, such as `12.500 s on the timeline`.
+pub(crate) fn timeline_time(t: Time) -> String {
+    format!("{:.3} s on the timeline", t.as_secs_f64())
+}
+
+/// What [`preflight`] found.
+#[derive(Debug)]
+pub struct Preflight {
+    /// What keeps the job from running, the job itself first, then along the timeline. Empty
+    /// when it can.
+    pub problems: Vec<Problem>,
+    pub frames: u64,
+    pub duration: Time,
+    /// About how large the file will be.
+    pub estimated_bytes: u64,
+    /// Space left where it goes; `None` when unknown.
+    pub free_bytes: Option<u64>,
+    /// The encoder that will be used.
+    pub encoder: Option<EncoderInfo>,
+    pub(crate) ready: Ready,
+}
+
+/// What the check worked out that the export goes on with, so nothing is resolved or loaded
+/// again and nothing can change in between.
+#[derive(Debug)]
+pub(crate) struct Ready {
+    pub program: Arc<Program>,
+    /// First timeline frame.
+    pub first: i64,
+    pub sources: Sources,
+    /// Every LUT of the range, as it was when checked.
+    pub luts: LutCache,
+    /// Most sources decoding at once in any frame, and how many usually do.
+    pub peak_runs: u16,
+    pub usual_runs: u16,
+    /// Media shown in the range.
+    pub shown: Vec<MediaId>,
+    /// How long a picture of each lasts, for streams whose frames don't say.
+    pub picture_length: HashMap<MediaId, Time>,
+}
+
+/// Collects problems, one per cause.
+#[derive(Default)]
+struct Found {
+    problems: Vec<Problem>,
+    /// Link groups each problem's clips belong to, by the same index.
+    links: Vec<Vec<LinkGroup>>,
+}
+
+impl Found {
+    fn job(&mut self, kind: ProblemKind, message: impl Into<String>) {
+        self.links.push(Vec::new());
+        self.problems.push(Problem {
+            kind,
+            clips: Vec::new(),
+            media: None,
+            at: None,
+            name: String::new(),
+            message: message.into(),
+        });
+    }
+
+    /// Adds a problem of `clip`. The same one in another clip joins it: a missing file once
+    /// for all its clips, a missing LUT once for every clip that uses it.
+    fn clip(&mut self, kind: ProblemKind, clip: &Subject, at: Time, message: impl Into<String>) {
+        let message = message.into();
+        let known = self.problems.iter().position(|p| {
+            p.kind == kind
+                && p.message == message
+                && (p.media == clip.media || kind == ProblemKind::Lut)
+        });
+        let Some(i) = known else {
+            self.links.push(clip.link.into_iter().collect());
+            self.problems.push(Problem {
+                kind,
+                clips: vec![clip.id],
+                media: clip.media,
+                at: Some(at),
+                name: clip.name.clone(),
+                message,
+            });
+            return;
+        };
+        let (problem, links) = (&mut self.problems[i], &mut self.links[i]);
+        problem.at = problem.at.map(|known| known.min(at));
+        let linked = clip.link.is_some_and(|l| links.contains(&l));
+        if !linked && !problem.clips.contains(&clip.id) {
+            problem.clips.push(clip.id);
+            links.extend(clip.link);
+        }
+    }
+
+    /// What was found: the job's own problems, then the timeline's in order.
+    fn sorted(mut self) -> Vec<Problem> {
+        self.problems.sort_by_key(|p| p.at);
+        self.problems
+    }
+}
+
+/// A clip in messages.
+struct Subject {
+    id: ClipId,
+    link: Option<LinkGroup>,
+    media: Option<MediaId>,
+    name: String,
+}
+
+impl Subject {
+    fn new(clip: &Clip, resolver: &dyn SourceResolver) -> Subject {
+        let media = clip.generator.is_none().then_some(clip.media);
+        Subject {
+            id: clip.id,
+            link: clip.link,
+            media,
+            name: clip_name(clip, resolver),
+        }
+    }
+}
+
+/// What people call `clip`: its file's name, or what it draws.
+pub(crate) fn clip_name(clip: &Clip, resolver: &dyn SourceResolver) -> String {
+    match &clip.generator {
+        Some(g) if g.is_title() => "The title".into(),
+        Some(_) => "The color".into(),
+        None => resolver
+            .name(clip.media)
+            .unwrap_or_else(|| clip.media.to_string()),
+    }
+}
+
+/// Checks `job` without writing, encoding or decoding anything: every problem that would stop
+/// it or make the file differ from the timeline. Reads LUTs and the headers of the originals
+/// used, so run it off the UI thread. Fails only when cancelled.
+///
+/// [`crate::export`] does the same first and refuses the job if anything is wrong.
+pub fn preflight(
+    job: &ExportJob,
+    ctx: &ExportContext,
+    cancel: &CancelToken,
+) -> Result<Preflight, ExportError> {
+    let (first, frames) = job.frames();
+    let spec = job.writer_spec();
+    let mut found = Found::default();
+    if frames == 0 {
+        found.job(
+            ProblemKind::EmptyRange,
+            "nothing to export: the range holds no frames",
+        );
+    }
+    check_output(job, ctx, &mut found);
+
+    let probe = ctx
+        .providers
+        .probe_encoder(&spec.video, &ctx.encode_preferences());
+    let encoder = probe.chosen().cloned();
+    if encoder.is_none() {
+        found.job(ProblemKind::Encoder, probe.unavailable_reason());
+    }
+
+    let estimated_bytes = estimated_bytes(&spec, job.duration());
+    let folder = existing_folder(&job.output);
+    let free_bytes = folder.and_then(|dir| (ctx.files.free_space)(&dir).ok());
+    if let Some(free) = free_bytes
+        && free < estimated_bytes
+    {
+        found.job(
+            ProblemKind::DiskSpace,
+            format!(
+                "not enough space on the disk: the file needs about {}, {} is free",
+                size(estimated_bytes),
+                size(free)
+            ),
+        );
+    }
+
+    let ready = Timeline {
+        job,
+        ctx,
+        cancel,
+        found: &mut found,
+        clips: HashMap::new(),
+    }
+    .check(first, frames as i64)?;
+    Ok(Preflight {
+        problems: found.sorted(),
+        frames,
+        duration: job.duration(),
+        estimated_bytes,
+        free_bytes,
+        encoder,
+        ready,
+    })
+}
+
+/// Checks that the output can be made where it should go, and replaces nothing it may not.
+fn check_output(job: &ExportJob, ctx: &ExportContext, found: &mut Found) {
+    let output = &job.output;
+    // Publishing replaces the output when overwriting is allowed: it may not be any file of
+    // the project (checked again right before publishing). The temporary file is always a
+    // new file.
+    if protected_at(output, &protected_files(job, ctx), &ctx.files).is_some() {
+        found.job(
+            ProblemKind::OverwritesSource,
+            format!(
+                "{} is a file of this project and can't be replaced",
+                output.display()
+            ),
+        );
+    } else if output.is_dir() {
+        found.job(
+            ProblemKind::OutputFolder,
+            format!("{}: a folder is in the way", output.display()),
+        );
+    } else if output.exists() && !job.overwrite {
+        found.job(
+            ProblemKind::OutputExists,
+            format!("{} already exists", output.display()),
+        );
+    }
+    if output.file_name().is_none() {
+        found.job(ProblemKind::OutputFolder, "the output has no file name");
+    } else if let Some(at) = nearest_existing(output)
+        && !at.is_dir()
+    {
+        found.job(
+            ProblemKind::OutputFolder,
+            format!(
+                "the folder can't be created: {} is a file, not a folder",
+                at.display()
+            ),
+        );
+    }
+}
+
+/// The nearest parent of `output` that exists.
+fn nearest_existing(output: &Path) -> Option<PathBuf> {
+    output.ancestors().skip(1).find_map(|p| {
+        // A relative path ends in the current folder.
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        p.exists().then(|| p.to_path_buf())
+    })
+}
+
+/// The folder `output` goes to, or the nearest existing one above it (on the same volume).
+fn existing_folder(output: &Path) -> Option<PathBuf> {
+    nearest_existing(output).filter(|p| p.is_dir())
+}
+
+/// About how large a file of `duration` in `spec` gets: what its rates allow, plus a little for
+/// the container.
+fn estimated_bytes(spec: &WriterSpec, duration: Time) -> u64 {
+    let v = &spec.video;
+    let video_bps = match v.rate {
+        RateControl::Vbr { average_bps, .. } => average_bps as f64,
+        RateControl::CodecDefined => {
+            // Bits per pixel of ProRes 422's published target rates: 707, 471, 328 and
+            // 145 Mbit/s for 3840x2160 at 24 fps.
+            let bits = match v.codec {
+                VideoCodec::ProRes(ProResProfile::Hq) => 3.55,
+                VideoCodec::ProRes(ProResProfile::Standard) => 2.37,
+                VideoCodec::ProRes(ProResProfile::Lt) => 1.65,
+                VideoCodec::ProRes(ProResProfile::Proxy) => 0.73,
+                _ => 1.0,
+            };
+            bits * f64::from(v.width) * f64::from(v.height) * v.frame_rate.as_rational().to_f64()
+        }
+    };
+    let audio_bps = spec.audio.as_ref().map_or(0.0, |a| a.bitrate as f64);
+    let bytes = (video_bps + audio_bps) / 8.0 * duration.as_secs_f64();
+    // The cast saturates, and a negative or absurd length gives no size.
+    (bytes * 1.02) as u64
+}
+
+/// `bytes` for people: `1.4 GB`, `320 MB`.
+fn size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else {
+        format!("{:.0} MB", (b / 1e6).ceil())
+    }
+}
+
+/// What checking one original gave.
+struct Facts {
+    source: ResolvedSource,
+    /// How its pictures are laid out, or why they can't be drawn. `None` when none are shown.
+    layout: Option<Result<PlaneSetup, String>>,
+    /// First and last picture shown and the length of a picture, where known.
+    pictures: Option<(Time, Time, Time)>,
+    /// It has the sound it is used for.
+    has_sound: bool,
+    /// Where its sound starts and ends, in media time, where known.
+    sound: Option<(Time, Time)>,
+}
+
+/// The walk over the range.
+struct Timeline<'a> {
+    job: &'a ExportJob,
+    ctx: &'a ExportContext,
+    cancel: &'a CancelToken,
+    found: &'a mut Found,
+    /// Clips met so far, for messages.
+    clips: HashMap<ClipId, Subject>,
+}
+
+impl Timeline<'_> {
+    fn check(mut self, first: i64, frames: i64) -> Result<Ready, ExportError> {
+        let seq = Arc::clone(&self.job.sequence);
+        let program = Arc::new(Program::compile(Arc::clone(&seq), None));
+        let rate = seq.frame_rate();
+        let range = first..first + frames;
+        let mut ready = Ready {
+            program: Arc::clone(&program),
+            first,
+            sources: Sources::new(Resolve::Original),
+            luts: LutCache::default(),
+            peak_runs: 0,
+            usual_runs: 1,
+            shown: Vec::new(),
+            picture_length: HashMap::new(),
+        };
+
+        // What the range uses, in timeline order.
+        let mut order: Vec<MediaId> = Vec::new();
+        let mut met: Vec<(ClipId, Time)> = Vec::new();
+        let mut known = HashSet::new();
+        let mut transitions = HashSet::new();
+        let mut eval = Evaluator::new(&program);
+        let mut slot = program.slot();
+        let mut layers = Vec::new();
+        let (mut requests, mut busy) = (0usize, 0usize);
+        for i in range.clone() {
+            self.go_on(i)?;
+            let t = rate.time_of_frame(i);
+            // Everything the frame reaches, also what turns out to have no weight in it: a
+            // hidden problem in a transition shows a frame later.
+            seq.composite_into(t, &mut layers);
+            for layer in &layers {
+                if let LayerContent::Transition(tr) = &layer.content
+                    && transitions.insert(tr.transition)
+                    && let TransitionKind::Other(name) = tr.kind
+                {
+                    self.transition(&seq, tr.outgoing.clip, name, t);
+                }
+                for c in layer.clips() {
+                    let Some(clip) = self.meet(&seq, c.clip) else {
+                        continue;
+                    };
+                    if !known.insert(clip.id) {
+                        continue;
+                    }
+                    met.push((clip.id, t));
+                    if clip.generator.is_none() && !order.contains(&clip.media) {
+                        order.push(clip.media);
+                    }
+                }
+            }
+            eval.evaluate_into(i, 0, &mut slot);
+            let runs: HashSet<_> = slot.requests.iter().map(|r| r.run).collect();
+            ready.peak_runs = ready.peak_runs.max(runs.len() as u16);
+            requests += runs.len();
+            busy += usize::from(!runs.is_empty());
+        }
+        ready.usual_runs = ((requests + busy / 2) / busy.max(1)).clamp(1, 64) as u16;
+        ready.shown = order.clone();
+
+        let span = rate.time_of_frame(range.start)..rate.time_of_frame(range.end);
+        let parts = match self.job.writer_spec().audio {
+            Some(_) => seq.audio_parts(span.clone()),
+            None => Vec::new(),
+        };
+        for part in &parts {
+            if !order.contains(&part.media) {
+                order.push(part.media);
+            }
+        }
+
+        let facts = self.originals(&seq, &order, &met, &parts, &mut ready)?;
+        for (&media, f) in &facts {
+            if let Some((_, _, len)) = f.pictures {
+                ready.picture_length.insert(media, len);
+            }
+        }
+
+        let mut luts = HashMap::new();
+        for &(id, at) in &met {
+            let Some(clip) = seq.clip(id) else { continue };
+            self.effects(clip, true, at);
+            match &clip.generator {
+                Some(g) => self.generator(clip, g, at),
+                None => self.look(clip, facts.get(&clip.media), at, &mut luts, &ready.luts),
+            }
+        }
+
+        // Every picture shown, handles included, against what its original holds.
+        let mut uncovered = HashSet::new();
+        for i in range {
+            self.go_on(i)?;
+            let t = rate.time_of_frame(i);
+            seq.composite_into(t, &mut layers);
+            for c in layers.iter().flat_map(|l| l.clips()) {
+                let Some(clip) = seq.clip(c.clip).filter(|c| c.generator.is_none()) else {
+                    continue;
+                };
+                let Some(f) = facts.get(&clip.media) else {
+                    continue;
+                };
+                let Some((start, last, len)) = f.pictures else {
+                    continue;
+                };
+                let wanted = f.source.start + c.source_time;
+                // Between the first and last pictures only decoding can tell.
+                let gap = if wanted < start {
+                    coverage_gap(start, Some(len), None, wanted)
+                } else {
+                    coverage_gap(last, Some(len), None, wanted.max(last))
+                };
+                if let Some(gap) = gap
+                    && uncovered.insert(clip.id)
+                {
+                    let message = format!(
+                        "no picture for its source time {:.3} s: {gap}",
+                        wanted.as_secs_f64()
+                    );
+                    self.clip(ProblemKind::Coverage, clip.id, t, message);
+                }
+            }
+        }
+
+        let mut tracks = HashSet::new();
+        for part in &parts {
+            let Some(clip) = self.meet(&seq, part.clip) else {
+                continue;
+            };
+            self.effects(clip, false, part.timeline.start);
+            if let Some(f) = facts.get(&part.media) {
+                self.sound(clip, f, part);
+            }
+            tracks.insert(part.track);
+        }
+        for track in seq.tracks().filter(|t| tracks.contains(&t.id())) {
+            for tr in track.transitions() {
+                if let TransitionKind::Other(name) = &tr.kind
+                    && let Some(heard) = track.transition_span(tr)
+                    && heard.start < span.end
+                    && heard.end > span.start
+                {
+                    self.transition(&seq, tr.from, name, heard.start.max(span.start));
+                }
+            }
+        }
+
+        Ok(ready)
+    }
+
+    /// Fails once cancelled, asked now and then.
+    fn go_on(&self, i: i64) -> Result<(), ExportError> {
+        if i % 256 == 0 && self.cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Clip `id` of the timeline, known by name from now on.
+    fn meet<'s>(&mut self, seq: &'s Sequence, id: ClipId) -> Option<&'s Clip> {
+        let clip = seq.clip(id)?;
+        let resolver = &*self.ctx.resolver;
+        self.clips
+            .entry(id)
+            .or_insert_with(|| Subject::new(clip, resolver));
+        Some(clip)
+    }
+
+    fn clip(&mut self, kind: ProblemKind, id: ClipId, at: Time, message: impl Into<String>) {
+        if let Some(subject) = self.clips.get(&id) {
+            self.found.clip(kind, subject, at, message);
+        }
+    }
+
+    fn transition(&mut self, seq: &Sequence, from: ClipId, name: &str, at: Time) {
+        self.meet(seq, from);
+        let message = format!("this version can't draw its \"{name}\" transition");
+        self.clip(ProblemKind::Transition, from, at, message);
+    }
+
+    /// Resolves every media of the range once and reads the files' headers, a few at a time.
+    /// Reports what is offline, unreadable, lacks a stream or can't be drawn, at the first clip
+    /// that needs it; the rest is returned.
+    fn originals(
+        &mut self,
+        seq: &Sequence,
+        order: &[MediaId],
+        met: &[(ClipId, Time)],
+        parts: &[AudioPart],
+        ready: &mut Ready,
+    ) -> Result<HashMap<MediaId, Facts>, ExportError> {
+        let resolver = &*self.ctx.resolver;
+        let (shown, sources) = (&ready.shown, &mut ready.sources);
+        let resolved: Vec<(MediaId, Option<ResolvedSource>)> = order
+            .iter()
+            .map(|&m| (m, sources.resolve(m, resolver).map(|e| e.resolved.clone())))
+            .collect();
+        let results = in_parallel(&resolved, self.cancel, |(m, source)| {
+            match source.as_ref().filter(|s| s.path.exists()) {
+                Some(s) => read_facts(self.ctx, s, shown.contains(m)).map_err(|e| {
+                    (
+                        ProblemKind::Source,
+                        format!("the original can't be read: {e}"),
+                    )
+                }),
+                None => Err((
+                    ProblemKind::Offline,
+                    "the original can't be found; relink it".into(),
+                )),
+            }
+        });
+        if self.cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        let mut facts = HashMap::new();
+        for ((media, source), result) in resolved.iter().zip(results) {
+            let Some(result) = result else { continue };
+            let users = met
+                .iter()
+                .copied()
+                .chain(parts.iter().map(|p| (p.clip, p.timeline.start)))
+                .filter(|(id, _)| {
+                    seq.clip(*id)
+                        .is_some_and(|c| c.generator.is_none() && c.media == *media)
+                });
+            let problem = |this: &mut Self, kind, message: String| {
+                for (id, at) in users.clone() {
+                    this.meet(seq, id);
+                    this.clip(kind, id, at, message.clone());
+                }
+            };
+            let color = resolver.unsupported_color(*media);
+            let color = color.filter(|_| shown.contains(media));
+            if let Some(why) = &color {
+                problem(
+                    self,
+                    ProblemKind::Color,
+                    format!("its colors would be wrong: {why}. Choose an input profile"),
+                );
+            }
+            match result {
+                Ok(f) => {
+                    facts.insert(*media, f);
+                }
+                // Not offline: a resolver may have no source for colors it can't set up.
+                Err(_) if source.is_none() && color.is_some() => {}
+                Err((kind, message)) => problem(self, kind, message),
+            }
+        }
+        Ok(facts)
+    }
+
+    /// Every effect of `clip` is one this version applies, once, with valid settings.
+    fn effects(&mut self, clip: &Clip, picture: bool, at: Time) {
+        let mut kinds: Vec<&str> = Vec::new();
+        for op in &clip.operations {
+            let kind = op.kind.as_str();
+            let (known, label) = match kind {
+                GRADE_KIND if picture && clip.generator.is_none() => (true, "grade"),
+                Opacity::KIND if picture => (true, "opacity"),
+                Gain::KIND if !picture => (true, "volume"),
+                GRADE_KIND => (false, "grade"),
+                Opacity::KIND => (false, "opacity"),
+                Gain::KIND => (false, "volume"),
+                other => (false, other),
+            };
+            let supported = match kind {
+                GRADE_KIND => GRADE_VERSION,
+                Opacity::KIND => Opacity::VERSION,
+                _ => Gain::VERSION,
+            };
+            let message = if !known {
+                format!("this version can't apply its \"{label}\" effect")
+            } else if op.version != supported {
+                format!(
+                    "its {label} was made by another version of Framecut (format {}, this one \
+                     reads {supported})",
+                    op.version
+                )
+            } else if kinds.contains(&kind) {
+                format!("it has more than one {label}")
+            } else {
+                let valid = match kind {
+                    GRADE_KIND => serde_json::from_value::<GradeParams>(op.params.clone()).is_ok(),
+                    Opacity::KIND => Opacity::from_operation(op).is_some(),
+                    _ => Gain::from_operation(op).is_some(),
+                };
+                kinds.push(kind);
+                if valid {
+                    continue;
+                }
+                format!("its {label} can't be read")
+            };
+            self.clip(ProblemKind::Effect, clip.id, at, message);
+        }
+    }
+
+    /// A title or solid color this version draws as saved.
+    fn generator(&mut self, clip: &Clip, g: &Generator, at: Time) {
+        let message = if g.is_title() {
+            if g.version > fc_titles::FORMAT_VERSION {
+                "it was made by a newer version of Framecut".into()
+            } else {
+                match TitleSpec::from_value(g.params.clone()) {
+                    // Drawn as a centered title in the preview.
+                    Ok(TitleSpec {
+                        template: Template::Unknown(name),
+                        ..
+                    }) => format!("this version can't draw its \"{name}\" style"),
+                    Ok(_) => return,
+                    Err(e) => format!("it can't be read: {e}"),
+                }
+            }
+        } else if g.solid_rgb().is_some() {
+            return;
+        } else {
+            format!("this version can't draw \"{}\"", g.kind)
+        };
+        self.clip(ProblemKind::Generator, clip.id, at, message);
+    }
+
+    /// The clip's LUT loads and its grade can be drawn with its original's colors. Loaded LUTs
+    /// go to `pinned`; `read` remembers what reading each file gave.
+    fn look(
+        &mut self,
+        clip: &Clip,
+        facts: Option<&Facts>,
+        at: Time,
+        read: &mut HashMap<PathBuf, Option<String>>,
+        pinned: &LutCache,
+    ) {
+        let setup = match facts.and_then(|f| f.layout.as_ref()) {
+            Some(Err(why)) => {
+                self.clip(ProblemKind::Source, clip.id, at, why.clone());
+                None
+            }
+            Some(Ok(setup)) => Some(setup),
+            None => None,
+        };
+        let grade = GradeParams::from_operations(&clip.operations);
+        if let Some(g) = &grade
+            && let Some(path) = &g.lut
+            && g.lut_strength > 0.0
+        {
+            let problem = read
+                .entry(path.clone())
+                .or_insert_with(|| match load_lut(path) {
+                    Ok(lut) => {
+                        pinned.insert(path.clone(), Arc::new(lut));
+                        None
+                    }
+                    Err(e) => Some(e),
+                })
+                .clone();
+            let problem = problem.or_else(|| {
+                g.lut_input().is_none().then(|| {
+                    format!(
+                        "this version can't apply a LUT to \"{}\" pictures",
+                        g.lut_input
+                    )
+                })
+            });
+            if let Some(message) = problem {
+                self.clip(ProblemKind::Lut, clip.id, at, message);
+                return;
+            }
+        }
+        if let Some(f) = facts
+            && let Some(setup) = setup
+        {
+            // The same parameters the renderer builds: a source curve or a grade it can't
+            // draw fails here instead of in the middle of the film.
+            let settings = grade.map(|g| pinned.settings(&g)).unwrap_or_default();
+            let picture = (16, 16);
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: picture.0,
+                height: picture.1,
+            };
+            let uv = place(whole, picture, 0, (1, 1), picture).uv;
+            let chroma = setup.plane_size(1, picture.0, picture.1);
+            let drawn = source_params(setup, &f.source.color, &settings, uv, chroma);
+            if let Err(e) = drawn {
+                self.clip(ProblemKind::Color, clip.id, at, e.to_string());
+            }
+        }
+    }
+
+    /// The clip's original has sound where the clip is heard.
+    fn sound(&mut self, clip: &Clip, facts: &Facts, part: &AudioPart) {
+        let at = part.timeline.start;
+        if !facts.has_sound {
+            let message = "its original has no sound; delete the clip or mute its track";
+            self.clip(ProblemKind::Sound, clip.id, at, message);
+        }
+        let Some((start, end)) = facts.sound else {
+            return;
+        };
+        let slack = sound_slack();
+        let from = facts.source.start + part.source.start;
+        let to = facts.source.start + part.source.end;
+        let message = if from + slack < start {
+            format!("its original has sound only from {}", secs(start))
+        } else if to > end + slack {
+            format!(
+                "the clip needs sound up to {}, but its original's sound ends at {}",
+                secs(to),
+                secs(end)
+            )
+        } else {
+            return;
+        };
+        self.clip(ProblemKind::Sound, clip.id, at, message);
+    }
+}
+
+fn secs(t: Time) -> String {
+    format!("{:.3} s", t.as_secs_f64())
+}
+
+/// Reads the headers of `source`: its sound, and its pictures if they are `shown`.
+fn read_facts(
+    ctx: &ExportContext,
+    source: &ResolvedSource,
+    shown: bool,
+) -> Result<Facts, MediaError> {
+    let desc = ctx.providers.probe(&source.path)?;
+    let mut facts = Facts {
+        source: source.clone(),
+        layout: None,
+        pictures: None,
+        has_sound: false,
+        sound: None,
+    };
+    let stream = |index: u32| desc.streams.iter().find(|s| s.index == index);
+    let span = |s: &StreamDescription| {
+        let start = s.start.unwrap_or(Time::ZERO);
+        s.duration.map(|d| (start, start + d))
+    };
+    let pictures = stream(source.stream).and_then(|s| match &s.kind {
+        StreamKind::Video(v) => Some((s, v)),
+        _ => None,
+    });
+    match pictures {
+        Some((s, video)) if shown => {
+            let setup = PlaneSetup::for_layout(&video.pixel)
+                .ok_or_else(|| format!("this version can't draw {} pictures", video.pixel.format));
+            let nominal = video
+                .average_rate
+                .or(video.nominal_rate)
+                .map(|r| r.frame_duration());
+            facts.pictures = match ctx.providers.stream_times(&source.path, source.stream) {
+                Ok(t) => {
+                    let len = t.last_duration.filter(|d| *d > Time::ZERO).or(nominal);
+                    len.map(|len| (t.first, t.last, len))
+                }
+                // Not every provider reads packet times: what the file says it holds.
+                Err(MediaError::Unsupported(_)) => match (span(s), nominal) {
+                    (Some((start, end)), Some(len)) if end - len >= start => {
+                        Some((start, end - len, len))
+                    }
+                    _ => None,
+                },
+                Err(e) => return Err(e),
+            };
+            facts.layout = Some(setup);
+        }
+        None if shown => facts.layout = Some(Err("its original has no pictures".into())),
+        _ => {}
+    }
+    let heard = source
+        .audio_stream
+        .and_then(stream)
+        .filter(|s| matches!(s.kind, StreamKind::Audio(_)));
+    facts.has_sound = heard.is_some();
+    facts.sound = heard.and_then(span);
+    Ok(facts)
+}
+
+/// Loads a LUT the renderer can use, or says why not.
+fn load_lut(path: &Path) -> Result<fc_color::Lut3d, String> {
+    let name = path.display();
+    match CubeLut::load(path) {
+        Ok(CubeLut::ThreeD(lut)) => Ok(lut),
+        Ok(CubeLut::OneD(_)) => Err(format!(
+            "the LUT {name} is one-dimensional; only 3D LUTs can be used"
+        )),
+        Err(CubeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("the LUT {name} can't be found"))
+        }
+        Err(CubeError::Io { source, .. }) => Err(format!("the LUT {name} can't be read: {source}")),
+        Err(e) => Err(format!("the LUT {name} is damaged: {e}")),
+    }
+}
+
+/// `f` of every item, on up to [`PROBES`] threads, in order. Items not reached before a cancel
+/// have no answer.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    cancel: &CancelToken,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
+    let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    let work = std::sync::Mutex::new(items.iter().zip(out.iter_mut()));
+    std::thread::scope(|s| {
+        for _ in 0..PROBES.min(items.len()) {
+            s.spawn(|| {
+                while !cancel.is_cancelled() {
+                    let next = work.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((item, answer)) = next else { return };
+                    *answer = Some(f(item));
+                }
+            });
+        }
+    });
+    out
+}

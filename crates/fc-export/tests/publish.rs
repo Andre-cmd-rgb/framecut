@@ -9,18 +9,18 @@ use fc_color::ProfileRegistry;
 use fc_core::{FrameRate, Time};
 use fc_export::{
     CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, ExportThreads, FrameRenderer,
-    PARTIAL_MARKER, Preset, is_partial_of,
+    PARTIAL_MARKER, Preset, ProblemKind, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
     AudioFormat, AudioSession, DecodePreferences, EncodePreferences, EncoderProbe, GpuDevice,
     MediaError, MediaProvider, MediaWriter, ProviderRegistry, SourceDescription, StreamTimes,
-    VideoEncoding, VideoFrame, VideoSession, WriterSpec,
+    VideoEncoding, VideoSession, WriterSpec,
 };
 use fc_playback::grade::GradeParams;
+use fc_playback::plan::FramePlan;
 use fc_playback::{ProbeResolver, SourceResolver};
 use fc_power::PreviewCeiling;
-use fc_render::RenderLook;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
 const PRESET: Preset = Preset::MasterProRes422Hq;
@@ -55,7 +55,7 @@ impl FrameRenderer for NoRenderer {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         None
     }
-    fn begin(&mut self, _: &VideoFrame, _: &RenderLook, _: u32, _: u32) -> Result<(), String> {
+    fn begin_plan(&mut self, _: &FramePlan<'_>) -> Result<(), String> {
         panic!("nothing should render");
     }
     fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
@@ -678,7 +678,13 @@ fn a_clip_past_the_end_of_its_source_stops_and_says_where() {
     let job = ExportJob::new(seq, frames(24)..frames(26), PRESET, &out);
     let err = run(&job, &ctx, &CancelToken::new()).unwrap_err();
     let msg = err.to_string();
-    assert!(matches!(err, ExportError::Decode { .. }), "{msg}");
+    // Found before anything is written, so nothing rendered or decoded either.
+    let ExportError::Problems(problems) = &err else {
+        panic!("{msg}");
+    };
+    assert_eq!(problems.len(), 1, "{msg}");
+    assert_eq!(problems[0].kind, ProblemKind::Coverage);
+    assert_eq!(problems[0].at, Some(frames(24)));
     assert!(
         msg.contains("short.mov") && msg.contains("1.000 s on the timeline"),
         "names the clip and when: {msg}"

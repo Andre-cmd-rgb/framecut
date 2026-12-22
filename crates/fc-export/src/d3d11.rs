@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use fc_gpu_d3d11::{AdapterPreference, D3d11Device, Renderer};
-use fc_media::{GpuDevice, VideoFrame};
-use fc_render::RenderLook;
+use fc_media::GpuDevice;
+use fc_playback::plan::{FramePlan, Target};
 
 use crate::FrameRenderer;
 
@@ -43,15 +43,13 @@ impl FrameRenderer for D3d11FrameRenderer {
         Some(self.device.clone())
     }
 
-    fn begin(
-        &mut self,
-        frame: &VideoFrame,
-        look: &RenderLook,
-        width: u32,
-        height: u32,
-    ) -> Result<(), String> {
+    fn target(&self, width: u32, height: u32) -> Target {
+        self.renderer.export_target(width, height)
+    }
+
+    fn begin_plan(&mut self, plan: &FramePlan<'_>) -> Result<(), String> {
         self.renderer
-            .begin_rgba16(frame, look, width, height)
+            .begin_plan_rgba16(plan)
             .map_err(|e| e.to_string())
     }
 
