@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use fc_catalog::{ExportGate, Importer, SavedSource, SourceCheck, SourceIdentity};
+use fc_catalog::{ExportGate, FileStamp, Importer, SavedSource, SourceCheck, SourceIdentity};
 use fc_color::{CubeError, CubeLut};
 use fc_core::{ClipId, MediaId, Time};
 use fc_timeline::{Edit, Project, Sequence, TrackKind};
@@ -142,25 +142,49 @@ struct Look {
     name: String,
     path: PathBuf,
     identity: Option<SourceIdentity>,
+    /// Its file's size and time when it was read, if it is in use.
+    stamp: Option<FileStamp>,
     state: SourceState,
     /// What is uncertain about its colors, and whether an export must stop for it.
     color: Option<(String, bool)>,
 }
 
-fn find(
-    importer: &Importer,
-    sources: Vec<Look>,
-    luts: Vec<(PathBuf, ClipId)>,
-) -> Vec<MediaProblem> {
+/// What was found, and the state of sources that were thought to be in order.
+#[derive(Debug, Default)]
+struct Found {
+    problems: Vec<MediaProblem>,
+    states: Vec<(MediaId, SourceState)>,
+}
+
+fn find(importer: &Importer, sources: Vec<Look>, luts: Vec<(PathBuf, ClipId)>) -> Found {
     let mut out = Vec::new();
+    let mut states = Vec::new();
     for look in sources {
         let state = match look.state {
-            SourceState::Ready | SourceState::Checking => {
-                state_now(importer, &look.path, look.identity.as_ref())
+            // Its size and time say so in one look; only a file that differs is compared.
+            SourceState::Ready
+                if look.stamp.is_some() && FileStamp::read(&look.path).ok() == look.stamp =>
+            {
+                SourceState::Ready
+            }
+            SourceState::Ready => {
+                let now = state_now(importer, &look.path, look.identity.as_ref());
+                if now != SourceState::Ready {
+                    states.push((look.media, now.clone()));
+                }
+                now
             }
             known => known,
         };
-        if let Some(text) = state.explanation(&look.name) {
+        // Nothing can be exported from it yet, and its colors aren't known.
+        let text = match state {
+            SourceState::Checking => Some(format!(
+                "{} is still being read. Try again in a moment.",
+                look.name
+            )),
+            _ => state.explanation(&look.name),
+        };
+        if let Some(text) = text {
             out.push(MediaProblem {
                 kind: ProblemKind::Source,
                 media: Some(look.media),
@@ -196,7 +220,10 @@ fn find(
             });
         }
     }
-    out
+    Found {
+        problems: out,
+        states,
+    }
 }
 
 #[allow(
@@ -218,17 +245,16 @@ impl Workspace {
             .filter_map(|&(media, clip, picture)| {
                 let m = self.project.media_ref(media)?;
                 let item = self.media_item(media)?;
-                let gate = self
-                    .library
-                    .catalog
-                    .get(media)
-                    .map(|e| e.profile_diagnosis(self.library.profiles()).export_gate());
+                let entry = self.library.catalog.get(media);
+                let gate =
+                    entry.map(|e| e.profile_diagnosis(self.library.profiles()).export_gate());
                 Some(Look {
                     media,
                     clip,
                     name: item.name.clone(),
                     path: m.path.clone(),
                     identity: SavedSource::from_metadata(&m.metadata).identity,
+                    stamp: entry.map(|e| e.original.stamp),
                     state: item.state.clone(),
                     color: item
                         .color
@@ -239,8 +265,22 @@ impl Workspace {
             })
             .collect();
         let importer = self.library.importer().clone();
-        cx.background_executor()
-            .spawn(async move { find(&importer, looks, used.luts) })
+        let file = self.file.id();
+        let looking = cx
+            .background_executor()
+            .spawn(async move { find(&importer, looks, used.luts) });
+        cx.spawn(async move |this, cx| {
+            let found = looking.await;
+            if !found.states.is_empty() {
+                // The browser says so too, and nothing plays from the wrong file any more.
+                let _ = this.update(cx, |this, cx| {
+                    if this.file.id() == file {
+                        this.sources_failed(found.states, cx);
+                    }
+                });
+            }
+            found.problems
+        })
     }
 
     /// Opens what solves `problem`: the relink review, the input profile dialog or the picker
@@ -252,12 +292,26 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match (problem.kind, problem.media) {
-            (ProblemKind::Source, Some(media)) => self.relink_source(media, window, cx),
+            (ProblemKind::Source, Some(media)) => {
+                let state = self.media_item(media).map(|m| &m.state);
+                let text = match state {
+                    Some(s) if s.is_offline() => {
+                        self.relink_source(media, window, cx);
+                        return;
+                    }
+                    Some(SourceState::Checking) => "is still being read",
+                    Some(_) => "can be used again",
+                    None => "is not in the project any more",
+                };
+                self.show_message(format!("{} {text}", problem.name), false, cx);
+            }
             (ProblemKind::Color, Some(media)) => {
                 self.choose_profile_for(vec![media], window, cx);
             }
             _ => {
-                let lut = self.sequence().clip(problem.clip).and_then(lut_of);
+                let mut sequences = self.project.sequences().iter();
+                let clip = sequences.find_map(|s| s.clip(problem.clip));
+                let lut = clip.and_then(lut_of);
                 if let Some(path) = lut {
                     self.replace_lut(path, cx);
                 }
@@ -297,7 +351,10 @@ impl Workspace {
                     }
                     None => {
                         this.alerts.clear(AlertKind::MissingLut);
-                        this.bin.missing_lut = None;
+                        if this.bin.missing_lut.take().is_some() {
+                            // It is there again: the pictures are drawn with it.
+                            this.refresh_resolver(None);
+                        }
                     }
                 }
                 cx.notify();
@@ -490,10 +547,11 @@ mod tests {
             name: "Coast".into(),
             path: path.clone(),
             identity: clip.original.identity().cloned(),
+            stamp: Some(clip.original.stamp),
             state: SourceState::Ready,
             color,
         };
-        let check = |color| find(&importer(), vec![look(color)], Vec::new());
+        let check = |color| find(&importer(), vec![look(color)], Vec::new()).problems;
         assert!(check(None).is_empty());
         let guess = check(Some(("Only assumed.".to_string(), false)));
         assert!(guess[0].kind == ProblemKind::Color && !guess[0].blocks);
@@ -515,5 +573,16 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert!(check(None)[0].text.contains("not where it was"));
+        let found = find(&importer(), vec![look(None)], Vec::new());
+        assert_eq!(found.states, [(id, SourceState::Missing)], "news");
+
+        // Its colors aren't known yet, and an export has nothing to read it with.
+        let reading = Look {
+            state: SourceState::Checking,
+            ..look(None)
+        };
+        let found = find(&importer(), vec![reading], Vec::new());
+        assert!(found.states.is_empty() && found.problems[0].blocks);
+        assert!(found.problems[0].text.contains("still being read"));
     }
 }

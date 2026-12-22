@@ -35,7 +35,7 @@ use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
-use fc_timeline::{MediaRef, Project};
+use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::media::MediaItem;
@@ -71,10 +71,13 @@ pub enum Arrival {
     Copy { of: MediaId, path: PathBuf },
 }
 
-/// The project's sources by content, to recognize footage it already has. Read from the saved
-/// identities once per batch of files, not once per file.
+/// The project's sources by path and by content, to recognize footage it already has. Read
+/// from the project once per batch of files, not once per file.
 #[derive(Debug, Default)]
-pub struct Footage(HashMap<(u32, u64, String), MediaId>);
+pub struct Footage {
+    by_path: HashMap<PathBuf, Vec<MediaId>>,
+    by_content: HashMap<(u32, u64, String), MediaId>,
+}
 
 impl Footage {
     pub fn of(project: &Project) -> Footage {
@@ -82,15 +85,17 @@ impl Footage {
         for m in project.media() {
             footage.add(
                 m.id(),
+                &m.path,
                 SavedSource::from_metadata(&m.metadata).identity.as_ref(),
             );
         }
         footage
     }
 
-    fn add(&mut self, id: MediaId, identity: Option<&SourceIdentity>) {
+    fn add(&mut self, id: MediaId, path: &Path, identity: Option<&SourceIdentity>) {
+        self.by_path.entry(path.to_path_buf()).or_default().push(id);
         if let Some(i) = identity {
-            self.0
+            self.by_content
                 .entry((i.format, i.size, i.slices.clone()))
                 .or_insert(id);
         }
@@ -98,17 +103,21 @@ impl Footage {
 
     fn find(&self, identity: Option<&SourceIdentity>) -> Option<MediaId> {
         let i = identity?;
-        self.0.get(&(i.format, i.size, i.slices.clone())).copied()
+        let content = (i.format, i.size, i.slices.clone());
+        self.by_content.get(&content).copied()
     }
 }
 
-/// What an undo or a redo changed about the project's sources ([`Library::reconcile`]).
+/// What an edit, an undo or a redo changed about the project's sources
+/// ([`Library::reconcile`]).
 #[derive(Debug, Default, PartialEq)]
 pub struct Reconciled {
     /// Sources read another way now (another input profile).
     pub changed: HashSet<MediaId>,
-    /// Sources that are another file now, which has to be read.
+    /// Sources that are another file now, or are back: their files have to be read.
     pub reread: Vec<MediaId>,
+    /// Sources that left the project.
+    pub gone: Vec<MediaId>,
 }
 
 /// Pending thumbnails, shared with the slots that show them so a slot that scrolls into view
@@ -410,21 +419,24 @@ impl Library {
         adding: bool,
     ) -> Vec<Arrival> {
         let path = clip.path().to_path_buf();
-        let known: Vec<(MediaId, SavedSource)> = project
-            .media()
-            .iter()
-            .filter(|m| m.path == path)
+        let there = footage.by_path.get(&path);
+        let known: Vec<(MediaId, SavedSource)> = there
+            .into_iter()
+            .flatten()
+            .filter_map(|id| project.media_ref(*id))
             .map(|m| (m.id(), SavedSource::from_metadata(&m.metadata)))
             .collect();
         if known.is_empty() {
             if !adding {
                 return Vec::new();
             }
-            if let Some(of) = footage.find(clip.original.identity()) {
+            if let Some(of) = footage.find(clip.original.identity())
+                && self.is_copy(project, of, &clip)
+            {
                 return vec![Arrival::Copy { of, path }];
             }
             let id = project.add_media(&path);
-            footage.add(id, clip.original.identity());
+            footage.add(id, &path, clip.original.identity());
             self.place(id, clip, SavedSource::default());
             return vec![Arrival::New(id)];
         }
@@ -442,6 +454,21 @@ impl Library {
             out.push(Arrival::Known(id));
         }
         out
+    }
+
+    /// Whether `clip`, whose identity is that of the source `of`, is its footage. Files of
+    /// sound can look like each other without being the same (the stems of one mix), so one is
+    /// only taken for a source the project is missing, of the same name.
+    fn is_copy(&self, project: &Project, of: MediaId, clip: &ImportedClip) -> bool {
+        let distinctive = clip
+            .original
+            .identity()
+            .is_some_and(SourceIdentity::is_distinctive);
+        distinctive
+            || self.catalog.get(of).is_none()
+                && project
+                    .media_ref(of)
+                    .is_some_and(|m| m.path.file_name() == clip.path().file_name())
     }
 
     /// Makes `clip` the catalog's entry for the project's source `id`, read as `saved` says.
@@ -475,34 +502,30 @@ impl Library {
         self.heads.cancel_where(|k| k.0 == id);
     }
 
-    /// Follows an undo or a redo: the user's choices for the sources, and which file each one
-    /// is, come from the project. A source that is another file now is forgotten until it is
-    /// read again. `path_of`: the path each source was last looked for at.
-    pub fn reconcile(
-        &mut self,
-        project: &mut Project,
-        path_of: impl Fn(MediaId) -> Option<PathBuf>,
-    ) -> Reconciled {
+    /// Follows an edit, an undo or a redo that touched the sources `ids`: whether they are in
+    /// the project, which file each one is, and the user's choices for it. A source that is
+    /// another file now is forgotten until it is read again.
+    pub fn reconcile(&mut self, project: &mut Project, ids: &[MediaId]) -> Reconciled {
         let mut out = Reconciled::default();
-        let refs: Vec<MediaRef> = project.media().to_vec();
-        for m in refs {
-            let id = m.id();
-            let saved = SavedSource::from_metadata(&m.metadata);
-            let same_file = match self.catalog.get(id) {
-                Some(e) => {
-                    let other = saved.identity.as_ref().is_some_and(|i| {
-                        matches!(i.check(e.identity()), IdentityCheck::Changed(_))
-                    });
-                    e.path() == m.path && !other
-                }
-                None => path_of(id).is_none_or(|p| p == m.path),
+        for &id in ids {
+            let Some(m) = project.media_ref(id) else {
+                self.forget(id);
+                out.gone.push(id);
+                continue;
             };
-            if !same_file {
+            let saved = SavedSource::from_metadata(&m.metadata);
+            // Without an entry its file could not be used, or was another one than the project
+            // knew: that may be different now.
+            let entry = self.catalog.get(id).filter(|e| {
+                let other = saved
+                    .identity
+                    .as_ref()
+                    .is_some_and(|i| matches!(i.check(e.identity()), IdentityCheck::Changed(_)));
+                e.path() == m.path && !other
+            });
+            let Some(entry) = entry else {
                 self.forget(id);
                 out.reread.push(id);
-                continue;
-            }
-            let Some(entry) = self.catalog.get(id) else {
                 continue;
             };
             if entry.overrides != saved.overrides {
@@ -638,8 +661,11 @@ impl Library {
         self.thumbnailer.cancel_background();
         self.catalog = Catalog::new();
         self.verifying.clear();
-        self.jobs.clear();
         self.generation.fetch_add(1, Ordering::AcqRel);
+        // Their threads would notice at the next clip, which may be far off on a slow disk.
+        for (_, control) in self.jobs.drain() {
+            control.cancel();
+        }
     }
 }
 
@@ -989,12 +1015,8 @@ mod tests {
         let Arrival::New(id) = added(&mut library, &mut p, &mut footage, read(&a)) else {
             panic!("a new clip");
         };
-        let at = |path: &Path| {
-            let path = path.to_path_buf();
-            move |_| Some(path.clone())
-        };
         assert_eq!(
-            library.reconcile(&mut p, at(&a)),
+            library.reconcile(&mut p, &[id]),
             Reconciled::default(),
             "nothing to follow"
         );
@@ -1004,15 +1026,15 @@ mod tests {
             assert!(p.update_media("Choose input profile", vec![m]).unwrap());
         };
         profile(&mut p, Some("apple-log"));
-        let done = library.reconcile(&mut p, at(&a));
+        let done = library.reconcile(&mut p, &[id]);
         assert_eq!(done.changed, HashSet::from([id]));
         let chosen = |l: &Library| l.catalog.get(id).unwrap().overrides.input_profile.clone();
         assert_eq!(chosen(&library).as_deref(), Some("apple-log"));
         assert!(p.undo());
-        library.reconcile(&mut p, at(&a));
+        library.reconcile(&mut p, &[id]);
         assert_eq!(chosen(&library), None);
         assert!(p.redo());
-        library.reconcile(&mut p, at(&a));
+        library.reconcile(&mut p, &[id]);
         assert_eq!(chosen(&library).as_deref(), Some("apple-log"));
 
         // Relinked to b, then undone: a has to be read again.
@@ -1021,12 +1043,115 @@ mod tests {
         assert!(p.update_media("Relink media", vec![m]).unwrap());
         let saved = SavedSource::from_metadata(&p.media_ref(id).unwrap().metadata);
         library.place(id, clip, saved);
-        assert_eq!(library.reconcile(&mut p, at(&b)), Reconciled::default());
+        assert_eq!(library.reconcile(&mut p, &[id]), Reconciled::default());
         assert_eq!(chosen(&library).as_deref(), Some("apple-log"), "kept");
         assert!(p.undo());
-        let done = library.reconcile(&mut p, at(&b));
+        let done = library.reconcile(&mut p, &[id]);
         assert_eq!(done.reread, vec![id]);
         assert!(library.catalog.get(id).is_none());
+        // And so has b when that is done again, although the file at a couldn't be used.
+        assert!(p.redo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, vec![id]);
+
+        // Taken out of the project, then put back.
+        library.place(id, read(&b), SavedSource::default());
+        assert!(p.remove_media("Remove from project", &[id]).unwrap());
+        assert_eq!(library.reconcile(&mut p, &[id]).gone, vec![id]);
+        assert!(library.catalog.is_empty());
+        assert!(p.undo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, vec![id]);
+    }
+
+    /// The user accepts another file at a source's path, undoes that and does it again: the
+    /// path never changes, only which content is the source's.
+    #[test]
+    fn accepting_another_file_can_be_undone_and_done_again() {
+        let dir = TempDir::new("accept");
+        let a = dir.path().join("a.mov");
+        let one = SampleClip {
+            frames: 3,
+            ..SampleClip::default()
+        };
+        write_clip(&a, &one);
+        let (mut library, mut p) = (library(), Project::new());
+        let mut footage = Footage::of(&p);
+        let Arrival::New(id) = added(&mut library, &mut p, &mut footage, read(&a)) else {
+            panic!("a new clip");
+        };
+        write_clip(&a, &SampleClip { frames: 5, ..one });
+        let read_a = |library: &mut Library, p: &mut Project| {
+            let mut footage = Footage::of(p);
+            library.add_clip(p, &mut footage, read(&a), false).remove(0)
+        };
+        assert!(matches!(read_a(&mut library, &mut p), Arrival::Changed(..)));
+        let m = crate::relink::relinked(p.media_ref(id).unwrap(), &read(&a));
+        assert!(p.update_media("Relink media", vec![m]).unwrap());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, [id]);
+        assert_eq!(read_a(&mut library, &mut p), Arrival::Known(id));
+        assert!(p.undo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, [id]);
+        assert!(matches!(read_a(&mut library, &mut p), Arrival::Changed(..)));
+        assert!(p.redo());
+        assert_eq!(library.reconcile(&mut p, &[id]).reread, [id], "read again");
+        assert_eq!(read_a(&mut library, &mut p), Arrival::Known(id));
+    }
+
+    /// The stems of one mix are equally long and begin and end in silence, so their sizes and
+    /// ends are the same. Each is a file of its own; only a missing one is recognized, by its
+    /// name.
+    #[test]
+    fn stems_of_a_mix_are_not_copies_of_each_other() {
+        let dir = TempDir::new("stems");
+        let (drums, bass) = (dir.path().join("Drums.wav"), dir.path().join("Bass.wav"));
+        let elsewhere = dir.path().join("Backup").join("Drums.wav");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        crate::testing::write_stem(&drums, 1);
+        crate::testing::write_stem(&bass, 3);
+        std::fs::copy(&drums, &elsewhere).unwrap();
+        let (one, two) = (read(&drums), read(&bass));
+        assert_eq!(
+            one.original.identity(),
+            two.original.identity(),
+            "as far as the ends tell"
+        );
+
+        let (mut library, mut p) = (library(), Project::new());
+        let mut footage = Footage::of(&p);
+        let Arrival::New(id) = added(&mut library, &mut p, &mut footage, one) else {
+            panic!("a new clip");
+        };
+        let other = added(&mut library, &mut p, &mut footage, two);
+        assert!(matches!(other, Arrival::New(_)), "{other:?}");
+        // Missing: the file of its name is offered, not added.
+        library.forget(id);
+        let back = added(&mut library, &mut p, &mut footage, read(&elsewhere));
+        assert_eq!(
+            back,
+            Arrival::Copy {
+                of: id,
+                path: elsewhere
+            }
+        );
+        assert_eq!(p.media().len(), 2);
+    }
+
+    /// Another project is opened: what the old one was still reading stops at once.
+    #[test]
+    fn a_closed_project_stops_its_imports() {
+        let dir = TempDir::new("closing");
+        write_clip(
+            &dir.path().join("a.mov"),
+            &SampleClip {
+                frames: 2,
+                ..SampleClip::default()
+            },
+        );
+        let mut library = library();
+        let job = library.import(vec![dir.path().to_path_buf()]);
+        let control = library.jobs[&job].clone();
+        library.clear();
+        assert!(control.is_cancelled());
+        assert!(!library.is_importing());
     }
 
     fn on_battery() -> PowerProfile {

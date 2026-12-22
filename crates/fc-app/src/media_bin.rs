@@ -52,6 +52,8 @@ pub struct MediaBin {
     /// The first LUT file of the project's grades that can't be used, and the look for it.
     pub(crate) missing_lut: Option<PathBuf>,
     pub(crate) lut_task: Option<Task<()>>,
+    /// Looks whether the project's files changed on disk (`sources.rs`).
+    pub(crate) look_task: Option<Task<()>>,
 }
 
 impl MediaBin {
@@ -69,6 +71,7 @@ impl MediaBin {
             rate_chosen: None,
             missing_lut: None,
             lut_task: None,
+            look_task: None,
         }
     }
 
@@ -84,6 +87,7 @@ impl MediaBin {
         self.rate_chosen = None;
         self.missing_lut = None;
         self.lut_task = None;
+        self.look_task = None;
     }
 
     /// One clip is selected on its own again.
@@ -383,6 +387,9 @@ impl Workspace {
             ImportEvent::Finished(summary) if job != ON_DEMAND => {
                 self.library.job_finished(job);
                 if let Some(progress) = self.bin.imports.finished(job) {
+                    if progress.purpose == Purpose::Sources {
+                        self.end_checks(batch);
+                    }
                     self.import_ended(progress, &summary, cx);
                 }
             }
@@ -428,6 +435,28 @@ impl Workspace {
         }
     }
 
+    /// Sources that were in use turned out to have a problem.
+    pub(crate) fn sources_failed(
+        &mut self,
+        found: Vec<(MediaId, SourceState)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = HashSet::new();
+        for (id, state) in found {
+            // Unless it was relinked or read again meanwhile.
+            if self
+                .media_item(id)
+                .is_some_and(|m| m.state == SourceState::Ready)
+            {
+                self.source_failed(id, state);
+                changed.insert(id);
+            }
+        }
+        if !changed.is_empty() {
+            self.settle_sources(&changed, cx);
+        }
+    }
+
     /// Adds or refreshes the browser's item for a catalog entry, and has its poster made.
     pub(crate) fn catalog_changed(&mut self, id: MediaId) {
         let Some(entry) = self.library.catalog.get(id) else {
@@ -465,6 +494,40 @@ impl Workspace {
             self.reload_source_program();
         }
         cx.notify();
+    }
+
+    /// The last job that read the project's sources ended: one it said nothing about (its
+    /// thread failed, or the system knows its path by another spelling) can't be used. Without
+    /// this it would be "being read" for good.
+    fn end_checks(&mut self, batch: &mut Batch) {
+        let jobs = self.bin.imports.jobs();
+        if jobs.iter().any(|j| j.purpose == Purpose::Sources) {
+            return;
+        }
+        for id in unanswered(&self.media, &batch.changed) {
+            let why = failure_reason(Some(fc_catalog::FailureKind::Internal));
+            self.source_failed(id, SourceState::Unreadable(why.to_string()));
+            batch.changed.insert(id);
+        }
+    }
+
+    /// Takes sources that left the project out of the browser.
+    fn leave_browser(&mut self, gone: &[MediaId]) {
+        self.media.retain(|m| !gone.contains(&m.id));
+        self.bin.also.retain(|id| !gone.contains(id));
+        if self.selected_media.is_some_and(|id| gone.contains(&id)) {
+            // The next selected clip takes its place, else the browser's first one.
+            let also = &mut self.bin.also;
+            self.selected_media = (!also.is_empty()).then(|| also.remove(0));
+            self.source_transport.pause();
+            self.source_time = Time::ZERO;
+            if self.selected_media.is_none() {
+                self.bin.chosen = false;
+                self.selected_media = self.media.first().map(|m| m.id);
+            }
+            self.reload_source_program();
+            self.source_transport.seek(Time::ZERO);
+        }
     }
 
     /// Whether the user chose the clip in the source viewer, or marked or played it.
@@ -530,20 +593,29 @@ impl Workspace {
         }
     }
 
-    /// Reads `ids` again at the paths the project has for them.
+    /// Reads `ids` again at the paths the project has for them. One without a place in the
+    /// browser (its removal was undone) gets it back.
     pub(crate) fn read_again(&mut self, ids: &[MediaId], cx: &mut Context<Self>) {
         let mut files = Vec::new();
         let changed: HashSet<MediaId> = ids.iter().copied().collect();
         for id in ids {
-            let Some(path) = self.project.media_ref(*id).map(|m| m.path.clone()) else {
+            let Some(m) = self.project.media_ref(*id) else {
                 continue;
             };
-            if let Some(item) = self.media.iter_mut().find(|m| m.id == *id) {
-                item.name = crate::project_file::name_of(&path);
-                item.path.clone_from(&path);
-                item.state = SourceState::Checking;
-                item.proxy_status.clear();
-                files.push(path);
+            let (path, duration) = (m.path.clone(), m.duration);
+            files.push(path.clone());
+            match self.media.iter_mut().find(|m| m.id == *id) {
+                Some(item) => {
+                    item.name = crate::project_file::name_of(&path);
+                    item.path = path;
+                    item.state = SourceState::Checking;
+                    item.proxy_status.clear();
+                }
+                None => self.media.push(MediaItem {
+                    duration,
+                    state: SourceState::Checking,
+                    ..MediaItem::new(*id, path)
+                }),
             }
         }
         if let Some(job) = self.library.read_sources(files) {
@@ -554,14 +626,10 @@ impl Workspace {
         self.settle_sources(&changed, cx);
     }
 
-    /// The project's references to its sources changed (a new input profile, an undo or a redo
-    /// of one or of a relink): what is read from them follows.
-    pub(crate) fn sources_changed(&mut self, cx: &mut Context<Self>) {
-        let paths: HashMap<MediaId, PathBuf> =
-            self.media.iter().map(|m| (m.id, m.path.clone())).collect();
-        let done = self
-            .library
-            .reconcile(&mut self.project, |id| paths.get(&id).cloned());
+    /// The project's references to the sources `ids` changed (a new input profile, a removal,
+    /// an undo or a redo of one or of a relink): what is read from them follows.
+    pub(crate) fn sources_changed(&mut self, ids: &[MediaId], cx: &mut Context<Self>) {
+        let done = self.library.reconcile(&mut self.project, ids);
         if done == Reconciled::default() {
             return;
         }
@@ -569,11 +637,16 @@ impl Workspace {
             self.drop_pictures(*id);
             self.catalog_changed(*id);
         }
-        for id in &done.reread {
+        for id in done.reread.iter().chain(&done.gone) {
             self.drop_pictures(*id);
         }
+        if !done.gone.is_empty() {
+            self.leave_browser(&done.gone);
+        }
         if done.reread.is_empty() {
-            self.settle_sources(&done.changed, cx);
+            let mut touched = done.changed;
+            touched.extend(done.gone);
+            self.settle_sources(&touched, cx);
         } else {
             self.read_again(&done.reread, cx);
         }
@@ -584,6 +657,16 @@ impl Workspace {
     pub fn is_blank(&self) -> bool {
         self.media.is_empty() && self.project.sequences().iter().all(crate::append::is_empty)
     }
+}
+
+/// Sources still being read, except those `answered` by the reports at hand (their items are
+/// brought up to date after them).
+fn unanswered(media: &[MediaItem], answered: &HashSet<MediaId>) -> Vec<MediaId> {
+    media
+        .iter()
+        .filter(|m| m.state == SourceState::Checking && !answered.contains(&m.id))
+        .map(|m| m.id)
+        .collect()
 }
 
 /// What one batch of reports did.
@@ -599,6 +682,23 @@ struct Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sources_nothing_was_said_about_are_not_read_for_good() {
+        let item = |id, state| MediaItem {
+            state,
+            ..MediaItem::new(MediaId(id), "a.mov")
+        };
+        let media = [
+            item(1, SourceState::Ready),
+            item(2, SourceState::Checking),
+            item(3, SourceState::Missing),
+            item(4, SourceState::Checking),
+        ];
+        // 4 was read in this batch; its item isn't refreshed yet.
+        let left = unanswered(&media, &HashSet::from([MediaId(4)]));
+        assert_eq!(left, [MediaId(2)]);
+    }
 
     #[test]
     fn clicks_with_modifiers_select_ranges_and_toggle() {

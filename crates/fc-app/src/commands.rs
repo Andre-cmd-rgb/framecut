@@ -118,6 +118,7 @@ commands! {
     RelinkMedia, "Media: relink…", [], EDITOR, Workspace::relink_media;
     LookAgainForMedia, "Media: look for missing files again", [], EDITOR, Workspace::look_again_for_media;
     ShowMediaInFolder, "Media: show in folder", [], EDITOR, Workspace::show_media_in_folder;
+    RemoveMedia, "Media: remove from project", [], EDITOR, Workspace::remove_media;
     RateFps23976, "Timeline: 23.976 fps", [], EDITOR, Workspace::choose_rate_at::<0>;
     RateFps24, "Timeline: 24 fps", [], EDITOR, Workspace::choose_rate_at::<1>;
     RateFps25, "Timeline: 25 fps", [], EDITOR, Workspace::choose_rate_at::<2>;

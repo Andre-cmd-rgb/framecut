@@ -356,6 +356,12 @@ impl Workspace {
                 command_for::<commands::ShowMediaInFolder>(),
                 mac,
             )),
+            MenuRow::Separator,
+            MenuRow::Item(MenuItem::command(
+                "Remove from project",
+                command_for::<commands::RemoveMedia>(),
+                mac,
+            )),
         ]
     }
 

@@ -290,7 +290,7 @@ impl Workspace {
         match self.project.update_media("Choose input profile", refs) {
             Ok(false) => {}
             Ok(true) => {
-                self.sources_changed(cx);
+                self.sources_changed(&dialog.media, cx);
                 let text = match &option.id {
                     Some(_) => format!("{} is read as {}", dialog.subject, option.name),
                     None => format!("{}: input profile automatic", dialog.subject),

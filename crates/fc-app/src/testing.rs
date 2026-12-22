@@ -243,6 +243,20 @@ pub fn write_music(path: &Path, seconds: u32) {
     std::fs::write(path, wav).expect("write test music");
 }
 
+/// Writes a two-second stem of a mix: silence, then sound of its own (`voice`), then silence.
+pub fn write_stem(path: &Path, voice: u8) {
+    write_music(path, 2);
+    let mut wav = std::fs::read(path).expect("read a test stem");
+    let ends = 80 * 1024;
+    let len = wav.len();
+    wav[44..ends].fill(0);
+    wav[len - ends..].fill(0);
+    for b in wav[ends..len - ends].iter_mut().step_by(2) {
+        *b = b.wrapping_mul(voice);
+    }
+    std::fs::write(path, wav).expect("write a test stem");
+}
+
 /// Writes a small shoot into `FRAMECUT_SAMPLES`, to look at the app with real files:
 /// `FRAMECUT_SAMPLES=<folder> cargo nextest run -p fc-app --run-ignored only write_samples`.
 #[test]

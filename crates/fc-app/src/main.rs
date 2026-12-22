@@ -51,6 +51,7 @@ mod report;
 mod resolver;
 mod selection;
 mod settings;
+mod sources;
 mod start;
 mod stats;
 #[cfg(test)]

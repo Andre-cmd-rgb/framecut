@@ -302,6 +302,7 @@ pub struct Workspace {
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
     _visibility: Subscription,
+    _activation: Subscription,
     _value_blur: Subscription,
     _quit: Subscription,
     /// This session's diagnostics: logs, crash markers and reports (`None` without a log
@@ -473,6 +474,13 @@ impl Workspace {
             this.set_on_screen(visibility.is_visible(), cx);
         });
 
+        // Files may have been replaced or put back in another program.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.look_at_sources(cx);
+            }
+        });
+
         // A value field that loses the keyboard stops drawing as focused.
         let value_blur = cx.on_blur(&value_focus, window, |this, _, cx| {
             if this.values.focused.take().is_some() {
@@ -593,6 +601,7 @@ impl Workspace {
             _tasks: vec![transport_task, power_task, library_task, health_task],
             _appearance: appearance,
             _visibility: visibility,
+            _activation: activation,
             _value_blur: value_blur,
             _quit: quit,
             diag: init.diag,
@@ -779,7 +788,13 @@ impl Workspace {
         }
     }
 
+    /// What the viewer shows clips from: camera proxies are preferred, but a clip without a
+    /// usable one shows its original.
     pub fn quality_label(&self) -> &'static str {
+        let proxy = || {
+            self.viewed_media()
+                .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
+        };
         match self.effective_quality() {
             Quality::Proxy if proxy() != Some(false) => "Camera proxy",
             _ => "Original media",
@@ -797,13 +812,7 @@ impl Workspace {
 
     /// While playback runs with the preview stepped down (see `PlaybackHealth`): the size
     /// the viewer renders at, in pixels. `None` at full quality, and while paused: a paused
-    /// What the viewer shows clips from: camera proxies are preferred, but a clip without a
-    /// usable one shows its original.
     /// frame is always shown at full quality.
-        let proxy = || {
-            self.viewed_media()
-                .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
-        };
     pub fn reduced_preview(&self) -> Option<(u32, u32)> {
         let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
         if !playing || self.health.quality == PreviewQuality::Full {
@@ -1572,18 +1581,20 @@ impl Workspace {
 
     pub fn undo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let label = self.project.undo_label();
+        let sources = self.project.undo_sources();
         if self.project.undo() {
             self.after_project_change(cx);
-            self.sources_changed(cx);
+            self.sources_changed(&sources, cx);
             self.show_message(format!("Undo {}", label.unwrap_or("")), false, cx);
         }
     }
 
     pub fn redo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let label = self.project.redo_label();
+        let sources = self.project.redo_sources();
         if self.project.redo() {
             self.after_project_change(cx);
-            self.sources_changed(cx);
+            self.sources_changed(&sources, cx);
             self.show_message(format!("Redo {}", label.unwrap_or("")), false, cx);
         }
     }
@@ -1715,6 +1726,7 @@ impl Workspace {
         self.thumbnails.clear();
         self.head_frames.clear();
         self.bin.clear();
+        self.bin.rate_chosen = crate::append::rate_kept(self.sequence());
         self.shots_shown = None;
         self.library.clear();
         self.library_rev += 1;
@@ -1736,7 +1748,6 @@ impl Workspace {
         self.open_task = None;
         self.timeline_marks = Marks::default();
         self.selected_media = self.media.first().map(|m| m.id);
-        self.bin.rate_chosen = crate::append::rate_kept(self.sequence());
         self.viewer_mode = ViewerMode::Timeline;
         self.tl.fitted = false;
         self.tl.scale = TimeScale::new(self.rate());
