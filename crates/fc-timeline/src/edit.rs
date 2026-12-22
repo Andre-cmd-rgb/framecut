@@ -102,7 +102,10 @@ pub enum Edit {
         at: Time,
         clip: NewClip,
     },
-    /// Places `clip` at `at`, replacing whatever was underneath on `tracks`.
+    /// Places `clip` at `at`, replacing whatever was underneath on `tracks`. Where that cuts
+    /// linked clips in two, each side stays linked on its own, unless a linked clip on another
+    /// track still plays in between (replacing only the picture keeps both of its sides linked
+    /// to the sound).
     Overwrite {
         tracks: Vec<TrackId>,
         at: Time,
@@ -1174,9 +1177,11 @@ impl<'a> Placed<'a> {
         let targets = self.targets(cx, tracks)?;
         check_time(at)?;
         let end = math::add(at, self.clip.duration)?;
+        let mut groups = Vec::new();
         for &ti in &targets {
-            cx.seq.clear_range(ti, at, end, cx.ids)?;
+            groups.extend(cx.seq.clear_range(ti, at, end, cx.ids)?);
         }
+        cx.seq.part_groups(&groups, at, end, cx.ids);
         self.place(cx, &targets, at)
     }
 
@@ -1753,16 +1758,27 @@ impl Sequence {
         }
     }
 
+    /// After `a..b` was replaced, cutting clips of `groups` in two: each side stays linked on
+    /// its own, as after a split, unless a clip of the group still plays there (the sound under
+    /// a replaced picture) and holds both sides together.
+    fn part_groups(&mut self, groups: &[LinkGroup], a: Time, b: Time, ids: &mut IdAllocator) {
+        let between = |c: &Clip| c.timeline_start < b && c.try_end().is_ok_and(|end| end > a);
+        let clips = || self.tracks.iter().flat_map(|t| &t.clips);
+        let apart = |g: &LinkGroup| !clips().any(|c| c.link == Some(*g) && between(c));
+        let groups: Vec<LinkGroup> = groups.iter().copied().filter(apart).collect();
+        self.regroup(&groups, b, ids);
+    }
+
     /// Removes material in `a..b` from track `ti`, trimming or splitting clips that cross it.
     /// Edges made at `a` and `b` have no fades; a clip cut in two hands the transition at its
-    /// out point to the right piece.
+    /// out point to the right piece. Returns the link group of a clip cut in two.
     fn clear_range(
         &mut self,
         ti: usize,
         a: Time,
         b: Time,
         ids: &mut IdAllocator,
-    ) -> Result<(), EditError> {
+    ) -> Result<Option<LinkGroup>, EditError> {
         let clips = &self.tracks[ti].clips;
         let mut window: Option<(usize, usize)> = None;
         for (i, c) in clips.iter().enumerate() {
@@ -1774,10 +1790,10 @@ impl Sequence {
             }
         }
         let Some((first, last)) = window else {
-            return Ok(());
+            return Ok(None);
         };
         let mut pieces = Vec::new();
-        let mut handed = None;
+        let (mut handed, mut parted) = (None, None);
         for c in &clips[first..last] {
             let end = c.try_end()?;
             if c.timeline_start < a {
@@ -1791,6 +1807,7 @@ impl Sequence {
                 if c.timeline_start < a {
                     right.id = ids.clip();
                     handed = Some((c.id, right.id));
+                    parted = c.link;
                 }
                 right.timeline_start = b;
                 right.duration = math::sub(end, b)?;
@@ -1807,7 +1824,7 @@ impl Sequence {
         if let Some((old, new)) = handed {
             track.hand_over(old, new);
         }
-        Ok(())
+        Ok(parted)
     }
 
     /// Clears link groups that have only one member left.

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Fx, secs, t};
-use fc_core::{FrameRate, Rational, Time};
+use fc_core::{FrameRate, Rational, Time, TrackId};
 use fc_timeline::{Edge, Edit, EditError, NewClip, Operation, TrackFlags, TrackKind};
 use serde_json::json;
 
@@ -188,6 +188,38 @@ fn overwrite_trims_both_neighbours_and_removes_covered_clips() {
     assert_eq!(after[2], before[2]);
     assert!(fx.seq().clip(before[1]).is_none());
     assert_eq!(fx.clip(before[2]).source_in, secs(2));
+}
+
+/// Replacing the middle of a linked pair leaves two pairs, so deleting one side keeps the other.
+/// Replacing only its picture keeps both sides linked to the sound that plays through.
+#[test]
+fn overwrite_through_a_linked_pair_keeps_each_side_linked() {
+    let mut fx = fx();
+    fx.append_av(10, 10);
+    let over = |tracks: Vec<TrackId>, clip| Edit::Overwrite {
+        tracks,
+        at: secs(3),
+        clip,
+    };
+    let mut cutaway = fx.p.clone();
+    fx.edit(over(vec![fx.v1, fx.a1], fx.shot(50, 2)));
+    let (vs, as_) = (fx.ids(fx.v1), fx.ids(fx.a1));
+    for (&v, &a) in vs.iter().zip(&as_) {
+        assert_eq!(fx.seq().linked(v), [v, a]);
+    }
+    fx.edit(Edit::Delete {
+        clips: vec![vs[0]],
+        with_linked: true,
+    });
+    assert_eq!(
+        (fx.ids(fx.v1), fx.ids(fx.a1)),
+        (vs[1..].into(), as_[1..].into())
+    );
+
+    cutaway.apply(0, over(vec![fx.v1], fx.shot(50, 2))).unwrap();
+    fx.p = cutaway;
+    let (vs, a) = (fx.ids(fx.v1), fx.ids(fx.a1)[0]);
+    assert_eq!(fx.seq().linked(vs[0]), [vs[0], vs[2], a]);
 }
 
 #[test]
