@@ -40,7 +40,9 @@ mod transfer;
 
 pub use cache::TitleCache;
 pub use font::{BundledFont, FONT_FAMILY, FONT_LICENSE, FONT_VERSION, bundled_fonts};
-pub use layout::{LayoutGlyph, LayoutLine, MAX_TEXT_CHARS, Rect, TitleLayout, layout, safe_rect};
+pub use layout::{
+    LayoutGlyph, LayoutLine, LineDefaults, MAX_TEXT_CHARS, Rect, TitleLayout, layout, safe_rect,
+};
 pub use raster::{MAX_FRAME_SIDE, PixelFormat, Pixels, TitleImage, render, render_layout};
 pub use spec::{
     Align, Backing, Color, FORMAT_VERSION, FadeCurve, SafeArea, Shadow, SpecError, Template,

@@ -1232,6 +1232,8 @@ dependencies = [
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
+ "fc-waveform",
  "futures",
  "gpui",
  "gpui_platform",
@@ -1241,6 +1243,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "unicode-bidi",
  "unicode-segmentation",
  "windows-sys 0.101.0",
 ]

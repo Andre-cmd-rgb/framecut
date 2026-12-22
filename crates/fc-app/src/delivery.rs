@@ -685,6 +685,7 @@ impl Workspace {
         if self.deliver.press.is_some() || self.deliver.quitting {
             return;
         }
+        self.commit_title_draft(cx);
         let rate = self.rate();
         let request = self.export_request();
         let preset = request.preset;

@@ -1,10 +1,10 @@
 //! Small per-user settings: panel sizes, which panels are open, where the last export went,
-//! and whether crash dumps are written.
+//! and whether waveforms are shown and crash dumps written.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
 //! builds can share the file. Written only when the user changes one (end of a divider drag,
-//! a panel toggle, an export), never on a timer.
+//! a panel toggle, a setting, an export), never on a timer.
 
 use std::fs;
 use std::io::Write;
@@ -66,7 +66,7 @@ impl Layout {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub layout: Layout,
@@ -74,6 +74,19 @@ pub struct Settings {
     /// dumps hold parts of memory, which may include names of the user's files).
     pub crash_dumps: bool,
     pub export: ExportChoices,
+    /// The timeline shows the waveforms of its audio clips.
+    pub waveforms: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            layout: Layout::default(),
+            crash_dumps: false,
+            export: ExportChoices::default(),
+            waveforms: true,
+        }
+    }
 }
 
 impl Settings {
@@ -134,6 +147,7 @@ mod tests {
             preset: Some("share-1080p".into()),
             name: Some(("project".into(), "Trip".into())),
         };
+        s.waveforms = false;
         s.save(&path).unwrap();
         let (loaded, existed) = Settings::load(&path);
         assert!(existed);
@@ -147,6 +161,7 @@ mod tests {
             serde_json::from_str(r#"{"layout":{"timeline_height":222},"future":1}"#).unwrap();
         assert_eq!(partial.layout.timeline_height, 222.0);
         assert_eq!(partial.layout.media_width, Layout::default().media_width);
+        assert!(partial.waveforms, "on unless the user turned them off");
 
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).unwrap();
