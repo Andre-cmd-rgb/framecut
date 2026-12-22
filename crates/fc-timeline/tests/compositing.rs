@@ -7,7 +7,7 @@ use common::{Fx, secs, t};
 use fc_core::{ClipId, FrameRate, Rational, Rounding, Time, TrackId};
 use fc_timeline::{
     Alignment, ClipLayer, ClipSource, Composite, Edge, Edit, EditError, Gain, Generator,
-    LayerContent, NewClip, Opacity, Placement, TrackFlags, TrackKind, TransitionKind,
+    LayerContent, NewClip, Opacity, Operation, Placement, TrackFlags, TrackKind, TransitionKind,
     TransitionLayer, TransitionSpec,
 };
 use serde_json::json;
@@ -282,6 +282,28 @@ fn setting_the_same_level_is_no_change() {
     assert_eq!(fx.clip(a).opacity(), opacity);
     fx.apply(Edit::SetOpacity { clip: a, opacity }).unwrap();
     assert_eq!((fx.seq(), fx.p.revision()), (&before, revision));
+}
+
+/// Of two operations of a kind the first sets the level. Setting it to the default doesn't
+/// take that one out and let the second take over.
+#[test]
+fn the_default_level_holds_over_a_second_operation() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let v1 = fx.v1;
+    let a = append(&mut fx, v1, 10, 4);
+    let opacity = |id, value| Operation::new(id, Opacity::KIND, 1, json!({ "opacity": value }));
+    let operations = vec![opacity(0, 0.8), opacity(1, 0.3)];
+    fx.edit(Edit::SetOperations {
+        clip: a,
+        operations: operations.clone(),
+    });
+    let default = Opacity::default();
+    fx.edit(Edit::SetOpacity {
+        clip: a,
+        opacity: default,
+    });
+    assert_eq!(fx.clip(a).opacity(), default);
+    assert_eq!(fx.clip(a).operations[1], operations[1]);
 }
 
 #[test]
