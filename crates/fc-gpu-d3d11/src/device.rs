@@ -308,10 +308,8 @@ impl D3d11Device {
     /// being installed. Fails while there is none, so try again a little later.
     pub fn replacement(&self) -> windows::core::Result<Arc<D3d11Device>> {
         #[cfg(test)]
-        if (self.fail_replacements)
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if let n @ 1.. = self.fail_replacements.load(Ordering::Relaxed) {
+            self.fail_replacements(n - 1);
             return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.into());
         }
         match self.origin {
