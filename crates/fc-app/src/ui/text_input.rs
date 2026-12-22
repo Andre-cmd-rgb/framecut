@@ -193,11 +193,13 @@ impl TextModel {
         self.selected = end..end;
         self.reversed = false;
         self.marked = None;
+        self.refused = false;
     }
 
     /// `Enter` or focus lost: the text becomes the new original. Returns it.
     pub fn commit(&mut self) -> String {
         self.marked = None;
+        self.refused = false;
         self.original = self.text.clone();
         self.text.clone()
     }
@@ -1285,6 +1287,14 @@ mod tests {
         short.select_all();
         short.replace(None, "vwxyz");
         assert_eq!(short.text(), "vwxyz");
+        assert!(!short.refused());
+        // The refusal is about the last input: it is over with the commit and with a new text.
+        short.replace(None, "!");
+        assert!(short.refused());
+        short.commit();
+        assert!(!short.refused());
+        short.replace(None, "!");
+        short.set_text("Title");
         assert!(!short.refused());
     }
 
