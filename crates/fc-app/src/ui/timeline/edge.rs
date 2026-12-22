@@ -122,7 +122,7 @@ pub(super) fn edge_time(seq: &Sequence, clip: ClipId, edge: Edge) -> Option<Time
 }
 
 /// `origin` moved by `frames`, onto the frame grid.
-fn moved(origin: Time, frames: i64, rate: FrameRate) -> Time {
+pub(super) fn moved(origin: Time, frames: i64, rate: FrameRate) -> Time {
     if frames == 0 {
         return origin;
     }

@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use super::TimelineDrag;
-use super::edge::{EdgeKind, duration_step, edge_time};
+use super::edge::{EdgeKind, duration_step, edge_time, moved};
 use super::paint::LanesPaint;
 use super::zones::{self, Zone};
 use crate::commands::{self, Command, command_for};
@@ -84,11 +84,17 @@ fn nudge(
             if frames > 0 {
                 clips.reverse();
             }
+            let alone = clips.len() == 1;
             let moves = clips.into_iter().filter_map(|clip| {
-                let start = rate.frame_at(edge_time(seq, clip, Edge::In)?, Rounding::Nearest);
+                let start = edge_time(seq, clip, Edge::In)?;
                 Some(Edit::Move {
                     clip,
-                    to: rate.time_of_frame(start + frames),
+                    // One clip lands on the frame grid; several keep their distances.
+                    to: if alone {
+                        moved(start, frames, rate)
+                    } else {
+                        start + rate.time_of_frame(frames)
+                    },
                     track: None,
                     with_linked,
                 })
@@ -595,6 +601,41 @@ mod tests {
         // Into a clip that stays: refused.
         let one = TimelineSelection::Clips(vec![v1[1]]);
         assert!(nudged(&p, one, EditMode::Select, 1).is_err());
+    }
+
+    /// Clips between two frames keep their distances: one alone lands on the grid, several
+    /// move by whole frames.
+    #[test]
+    fn selected_clips_keep_their_distances_off_the_grid() {
+        let (mut p, v1) = demo();
+        let cents = |n| Time::from_seconds(fc_core::Rational::new(n, 100));
+        // The first starts after frame 10, and the cut after it lies before a frame.
+        for edit in [
+            Edit::Trim {
+                clip: v1[0],
+                edge: Edge::In,
+                delta: frames(10) + cents(1),
+                with_linked: true,
+            },
+            Edit::Roll {
+                clip: v1[0],
+                delta: -cents(1),
+                with_linked: true,
+            },
+        ] {
+            p.apply(0, edit).unwrap();
+        }
+        let start = |p: &Project, clip| edge_time(p.sequence(0).unwrap(), clip, Edge::In).unwrap();
+        for n in [1, -1, 5, -5] {
+            let all = TimelineSelection::Clips(v1.clone());
+            let q = nudged(&p, all, EditMode::Select, n).unwrap();
+            for id in &v1 {
+                assert_eq!(start(&q, *id), start(&p, *id) + frames(n), "{n}");
+            }
+        }
+        let head = TimelineSelection::Clips(vec![v1[0]]);
+        let q = nudged(&p, head, EditMode::Select, -1).unwrap();
+        assert_eq!(start(&q, v1[0]), frames(9));
     }
 
     #[test]
