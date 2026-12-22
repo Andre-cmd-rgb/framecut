@@ -11,6 +11,7 @@ pub mod recovery_bar;
 pub mod report_dialog;
 pub mod shots;
 pub mod text_input;
+pub mod timecode_entry;
 pub mod timeline;
 pub mod value_field;
 pub mod viewer_panel;
@@ -194,7 +195,7 @@ fn button_base(id: impl Into<ElementId>, text: Hsla, bright: Hsla, theme: &Theme
         .px_2()
         .rounded(px(4.))
         .text_size(px(TEXT_SMALL))
-        .text_color(theme.text_muted)
+        .text_color(text)
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(bright))
@@ -1061,6 +1062,7 @@ impl Render for Workspace {
             .bg(theme.app_bg)
             .text_color(theme.text)
             .text_size(px(TEXT))
+            .capture_key_up(cx.listener(Self::key_released))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {

@@ -442,12 +442,15 @@ pub fn sound_off(rate: Rational) -> bool {
     rate.is_negative() || rate > Rational::from_int(2)
 }
 
-/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops.
+/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops. L while
+/// playing backwards stops first (zero).
 pub fn shuttle(current: Rational, forward: bool) -> Rational {
     let max = Rational::from_int(8);
     if forward {
         if current.is_positive() {
             (current * Rational::from_int(2)).min(max)
+        } else if current.is_negative() {
+            Rational::ZERO
         } else {
             Rational::ONE
         }
@@ -470,7 +473,9 @@ mod tests {
         assert_eq!(shuttle(Rational::from_int(8), true), Rational::from_int(8));
         assert_eq!(shuttle(Rational::from_int(4), false), -one);
         assert_eq!(shuttle(-one, false), Rational::from_int(-2));
-        assert_eq!(shuttle(-one, true), one);
+        // From reverse, L stops; the next press plays.
+        assert_eq!(shuttle(-one, true), Rational::ZERO);
+        assert_eq!(shuttle(Rational::from_int(-8), true), Rational::ZERO);
     }
 
     #[test]

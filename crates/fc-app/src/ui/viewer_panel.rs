@@ -14,6 +14,7 @@ use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{picture_timecode, rate_label, timecode};
 use crate::transport::{rate_chip, sound_off};
+use crate::ui::timecode_entry::TimecodeBox;
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_XS, accent_button, action_tooltip, header_note, header_title, icon,
     icon_button, labeled_button, panel_header, segment, segmented, separator, tooltip,
@@ -331,11 +332,8 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font(mono_font())
-                    .text_size(px(TEXT))
-                    .text_color(theme.accent_text)
-                    .child(picture_timecode(time, rate)),
+                    .flex()
+                    .child(self.render_timecode(TimecodeBox::Viewer, TEXT, theme, cx)),
             )
             .child(
                 div()

@@ -25,6 +25,7 @@ mod edit_errors;
 mod edit_preview;
 mod grade;
 mod grading;
+mod held_keys;
 mod icons;
 mod library;
 mod media;

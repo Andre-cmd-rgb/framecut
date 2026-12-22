@@ -29,9 +29,11 @@ use gpui::{
     SharedString, Subscription, Task, Window,
 };
 
+use crate::commands;
 use crate::demo;
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
+use crate::held_keys::HeldKeys;
 use crate::library::{self, HeadKey, Library, LibraryEvent};
 use crate::media::{Marks, MediaItem};
 use crate::names;
@@ -53,6 +55,7 @@ use crate::transport::{
 };
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
+use crate::ui::timecode_entry::TimecodeEntry;
 use crate::ui::timeline::{LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
@@ -215,6 +218,10 @@ pub struct Workspace {
     /// The source viewer's latest seek, sent with the next frame, and the last one sent.
     pub(crate) source_seek: Option<Time>,
     pub(crate) source_seek_target: Option<Time>,
+    /// The transport keys that are down.
+    pub held_keys: HeldKeys,
+    /// The timecode being typed to go to, if one is.
+    pub timecode_entry: Option<TimecodeEntry>,
     /// Source trim bar bounds from the last layout, in window coordinates.
     pub scrub_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub palette: Option<PaletteState>,
@@ -299,6 +306,7 @@ pub struct Workspace {
     _appearance: Subscription,
     _visibility: Subscription,
     _value_blur: Subscription,
+    _keys: [Subscription; 2],
     _quit: Subscription,
     /// This session's diagnostics: logs, crash markers and reports (`None` without a log
     /// folder).
@@ -461,6 +469,9 @@ impl Workspace {
             this.set_on_screen(visibility.is_visible(), cx);
         });
 
+        let keys = cx.observe_keystrokes(Self::key_pressed);
+        let activation = cx.observe_window_activation(window, |this, _, _| this.forget_held_keys());
+
         // A value field that loses the keyboard stops drawing as focused.
         let value_blur = cx.on_blur(&value_focus, window, |this, _, cx| {
             if this.values.focused.take().is_some() {
@@ -530,6 +541,8 @@ impl Workspace {
             scrubbing_source: false,
             source_seek: None,
             source_seek_target: None,
+            held_keys: HeldKeys::default(),
+            timecode_entry: None,
             scrub_bounds: Rc::new(Cell::new(Bounds::default())),
             palette: None,
             inspector_tab: InspectorTab::Cut,
@@ -588,6 +601,7 @@ impl Workspace {
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
+            _keys: [keys, activation],
             _quit: quit,
             diag: init.diag,
             report: None,
@@ -977,8 +991,8 @@ impl Workspace {
 
     /// Plain words for a refused edit, naming clips and tracks as the timeline does.
     pub fn edit_error_text(&self, edit: &Edit, e: &EditError, cx: &App) -> String {
-        let keys = crate::commands::command_for::<crate::commands::ToggleLinkedSelection>()
-            .and_then(|c| crate::commands::shortcut(c, self.is_mac(cx)))
+        let keys = commands::command_for::<commands::ToggleLinkedSelection>()
+            .and_then(|c| commands::shortcut(c, self.is_mac(cx)))
             .unwrap_or_default();
         let names = ErrorNames {
             project: &self.project,
@@ -1075,8 +1089,22 @@ impl Workspace {
     /// The engine's playback health changed. Redraws only when it did.
     fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
         if self.health != health {
+            let at_risk = self.health.at_risk;
             self.health = health;
+            if at_risk != health.at_risk {
+                self.library.set_power_profile(&self.library_power());
+            }
             cx.notify();
+        }
+    }
+
+    /// What the thumbnails and imports may use: the profile, less its background work while
+    /// playback struggles to show every frame on time.
+    fn library_power(&self) -> PowerProfile {
+        if self.health.at_risk {
+            self.power.without_background()
+        } else {
+            self.power
         }
     }
 
@@ -1092,7 +1120,7 @@ impl Workspace {
         if let Some(h) = &self.hub {
             h.set_profile(profile);
         }
-        self.library.set_power_profile(&profile);
+        self.library.set_power_profile(&self.library_power());
         self.library_rev += 1;
         let paused = self.timeline_rate.is_zero() && self.source_rate.is_zero();
         if self.effective_quality() != quality && paused {
@@ -1137,11 +1165,16 @@ impl Workspace {
             ViewerMode::Source => self.seek_source(time, cx),
             ViewerMode::Timeline => {
                 self.seek_timeline(time, cx);
-                let width = f64::from(f32::from(self.tl.lanes.get().size.width));
-                if width > 0.0 {
-                    self.tl.scale.reveal(self.playhead, width);
-                }
+                self.reveal_playhead();
             }
+        }
+    }
+
+    /// Scrolls the timeline to its playhead if that is out of sight.
+    pub(crate) fn reveal_playhead(&mut self) {
+        let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+        if width > 0.0 {
+            self.tl.scale.reveal(self.playhead, width);
         }
     }
 
@@ -1385,6 +1418,13 @@ impl Workspace {
         self.transport(mode).status().time
     }
 
+    /// Pauses both programs, whichever plays.
+    pub(crate) fn pause_all(&mut self, cx: &mut Context<Self>) {
+        self.timeline_transport.pause();
+        self.source_transport.pause();
+        cx.notify();
+    }
+
     fn step_frames(&mut self, frames: i64, cx: &mut Context<Self>) {
         let mode = self.effective_viewer();
         self.transport(mode).pause();
@@ -1419,16 +1459,15 @@ impl Workspace {
         }
     }
 
-    /// Pauses both programs, whichever plays.
-    pub(crate) fn pause_all(&mut self, cx: &mut Context<Self>) {
-        self.timeline_transport.pause();
-        self.source_transport.pause();
-        cx.notify();
-    }
-
-    /// J/K/L. The engine plays forwards at 1× only for now: L plays at 1×, and J steps back
-    /// one second per press instead of playing backwards.
+    /// J/K/L. With K held, J and L step one frame. The engine plays forwards at 1× only for
+    /// now: L plays at 1×, and J steps back one second per press instead of playing backwards.
     fn shuttle_to(&mut self, forward: Option<bool>, cx: &mut Context<Self>) {
+        if let Some(f) = forward
+            && self.held_keys.holds::<commands::ShuttleStop>()
+        {
+            self.step_frames(if f { 1 } else { -1 }, cx);
+            return;
+        }
         self.flush_seek();
         let mode = self.effective_viewer();
         let transport = self.transport(mode);
@@ -1437,8 +1476,18 @@ impl Workspace {
             Some(f) => {
                 let (_, rate) = self.viewer_time();
                 let next = shuttle(rate, f);
-                if transport.supports_rate(next) {
-                    transport.play(next);
+                let repeated = if f {
+                    self.held_keys.holds::<commands::ShuttleForward>()
+                } else {
+                    self.held_keys.holds::<commands::ShuttleReverse>()
+                };
+                if next.is_zero() {
+                    transport.pause();
+                } else if transport.supports_rate(next) {
+                    // Each press changes the speed; holding the key keeps it.
+                    if !repeated {
+                        transport.play(next);
+                    }
                 } else if f {
                     if rate != Rational::ONE {
                         transport.play(Rational::ONE);
@@ -1496,6 +1545,9 @@ impl Workspace {
     }
 
     pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.held_keys.holds::<commands::PlayPause>() {
+            return;
+        }
         self.flush_seek();
         let mode = self.effective_viewer();
         let transport = self.transport(mode);

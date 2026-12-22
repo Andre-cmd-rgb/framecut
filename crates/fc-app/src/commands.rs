@@ -82,6 +82,7 @@ commands! {
     NextEdit, "Go to next edit", ["down"], EDITOR, Workspace::next_edit;
     GoToStart, "Go to start", ["home"], EDITOR, Workspace::go_to_start;
     GoToEnd, "Go to end", ["end"], EDITOR, Workspace::go_to_end;
+    GoToTimecode, "Go to timecode…", ["secondary-g"], EDITOR, Workspace::go_to_timecode;
     MarkIn, "Mark in", ["i"], EDITOR, Workspace::mark_in;
     MarkOut, "Mark out", ["o"], EDITOR, Workspace::mark_out;
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;

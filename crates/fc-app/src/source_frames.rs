@@ -130,6 +130,16 @@ impl SourceGrid {
         self.step(time, if to == at { one } else { to - at })
     }
 
+    /// The picture whose number is `frame`, counted at the nominal rate as timecodes show it
+    /// (see [`crate::timecode::picture_timecode`]); between two numbers, the one before.
+    pub fn numbered(&self, frame: i64) -> Time {
+        // Numbers go to the nearest frame, so this one's end half a frame after its start.
+        let end = self.rate.time_of_frame(frame.max(0)) + half(self.rate.frame_duration());
+        let index = self.index_at(end);
+        let next = index > 0 && self.begin(index) >= end;
+        self.begin(index - i64::from(next))
+    }
+
     /// The last picture.
     pub fn last(&self) -> Time {
         self.begin(self.count() - 1)
@@ -567,6 +577,30 @@ mod tests {
         assert_eq!(grid.jump(at(450), Time::from_secs_int(1)), at(3000));
         assert_eq!(grid.jump(at(3033), Time::from_secs_int(-1)), at(450));
         assert_eq!(grid.jump(at(3033), Time::from_secs_int(1)), at(3033));
+    }
+
+    #[test]
+    fn a_typed_timecode_finds_the_picture_that_shows_it() {
+        use crate::timecode::{picture_timecode, timecode_of_frame};
+        let rate = FrameRate::new(24_000, 1001);
+        // What a file that counts milliseconds says, and the grid before it is read.
+        let ticks: Vec<i64> = (0..200)
+            .map(|i| rate.time_of_frame(i).to_ticks(ms(), Rounding::Nearest))
+            .collect();
+        let read = SourceGrid::new(rate, at(8342), Some(pictures(&ticks, 42)));
+        let nominal = SourceGrid::new(rate, at(8342), None);
+        for grid in [read, nominal] {
+            for n in 0..200 {
+                let t = grid.numbered(n);
+                assert_eq!(t, grid.picture_at(t));
+                assert_eq!(picture_timecode(t, rate), timecode_of_frame(n, rate));
+            }
+            assert_eq!(grid.numbered(5000), grid.last());
+            assert_eq!(grid.numbered(-3), Time::ZERO);
+        }
+        // Between pictures far apart: the one on screen then.
+        let phone = SourceGrid::new(FrameRate::FPS_30, at(3066), Some(pictures(&PHONE, 33)));
+        assert_eq!(phone.numbered(30), at(450));
     }
 
     #[test]
