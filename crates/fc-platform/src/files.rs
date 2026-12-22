@@ -4,6 +4,8 @@
 //!   while its handle is open (on Windows; other systems have no such lock). Other programs,
 //!   and this one by path (a codec library opening it to write), can still open it to read
 //!   and write, so they always reach this file and never one put in its place.
+//!   [`release_hold`] ends the hold to rename the file, and [`remove_unused`] deletes one a
+//!   crashed program left behind, never one still in use.
 //! - [`rename_no_replace`] moves a file to a name that must be free, atomically: it never
 //!   replaces anything, even a file that appears at the last moment.
 //! - [`rename_checked`] moves the file a handle is open on, and only that file: if its name
@@ -76,7 +78,9 @@ impl FileId {
 /// Creates `path` as a new file, failing with [`io::ErrorKind::AlreadyExists`] if anything is
 /// there, and returns it open for reading and writing. While the handle is open nobody can
 /// delete, rename or replace the file on Windows; it can still be opened by path to read and
-/// write. Close the handle before renaming or deleting it yourself.
+/// write. Elsewhere nothing prevents that, but an exclusive advisory lock marks the file as in
+/// use for [`remove_unused`]. Close the handle before renaming or deleting it yourself, or end
+/// the hold with [`release_hold`].
 pub fn create_held(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -84,8 +88,74 @@ pub fn create_held(path: &Path) -> io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(windows::SHARE_READ_WRITE);
+        options.open(path)
     }
-    options.open(path)
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        match file.try_lock() {
+            // Between creating and locking, `remove_unused` may have taken it for a leftover:
+            // still at it, or done and the name gone.
+            Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::AlreadyExists.into()),
+            Ok(()) if !names(path, &file) => Err(io::ErrorKind::AlreadyExists.into()),
+            // A file system without locks: `remove_unused` can't lock there either and leaves
+            // the file alone.
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => Ok(file),
+        }
+    }
+}
+
+/// Whether `path` itself (not where a link there leads) is the file `file` is open on.
+#[cfg(not(windows))]
+fn names(path: &Path, file: &File) -> bool {
+    let named = std::fs::symlink_metadata(path).and_then(|m| FileId::of_metadata(&m));
+    match (named, FileId::of_file(file)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Ends the hold `held` from [`create_held`] keeps on the file at `path`, so it can be
+/// renamed, and returns a handle on the same file for [`rename_checked`]. To
+/// [`remove_unused`] the file stays in use throughout.
+pub fn release_hold(held: File, path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        // Opened while the hold still keeps the name ours. It shares everything, so it keeps
+        // nobody from renaming, but it is open.
+        let file = File::open(path)?;
+        drop(held);
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        // The handle keeps nobody from renaming here, and closing it would drop the lock.
+        let _ = path;
+        Ok(held)
+    }
+}
+
+/// Deletes `path`, a file a program made with [`create_held`], unless it is still in use:
+/// returns false, and leaves it, when any handle on it is open (Windows) or its maker still
+/// holds it (elsewhere, by its lock). A program that ended, however it ended, holds nothing.
+/// Links and folders stay too.
+pub fn remove_unused(path: &Path) -> io::Result<bool> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        windows::delete_unshared(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let file = File::open(path)?;
+        if file.try_lock().is_err() || !names(path, &file) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+        Ok(true)
+    }
 }
 
 /// Moves the file at `from` to `to`, which must not exist: fails with
@@ -183,13 +253,15 @@ mod windows {
 
     use windows_sys::Win32::Foundation::{
         ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        ERROR_SHARING_VIOLATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo,
-        FileRenameInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
-        SYNCHRONIZE, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, SYNCHRONIZE,
+        SetFileInformationByHandle,
     };
 
     use super::FileId;
@@ -282,6 +354,25 @@ mod windows {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
+    }
+
+    /// Deletes the file `path` itself names, not where a link there leads, if nobody has it
+    /// open: opening it without sharing anything fails while any handle is open, and keeps
+    /// everyone out until it is gone.
+    pub fn delete_unshared(path: &Path) -> io::Result<bool> {
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path);
+        match opened {
+            Ok(file) => {
+                drop(file);
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Renames the file `file` is open on (with delete access) to `to`, replacing a file there
@@ -400,6 +491,45 @@ mod tests {
         }
         drop(held);
         std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_files_nobody_uses_are_removed() {
+        let dir = scratch("unused");
+        let path = dir.join("partial.mov");
+        let held = create_held(&path).unwrap();
+        std::fs::write(&path, b"frames").unwrap();
+        assert!(!remove_unused(&path).unwrap(), "held");
+        // Still in use while it is being published, and under its new name.
+        let ours = release_hold(held, &path).unwrap();
+        assert!(!remove_unused(&path).unwrap(), "released to rename");
+        let out = dir.join("film.mov");
+        rename_checked(&ours, &path, &out, false).unwrap();
+        assert!(!remove_unused(&out).unwrap(), "just published");
+        assert_eq!(std::fs::read(&out).unwrap(), b"frames");
+        drop(ours);
+
+        // Its maker is gone, however it ended: a leftover.
+        drop(create_held(&path).unwrap());
+        assert!(remove_unused(&path).unwrap());
+        assert!(!path.exists());
+        assert!(remove_unused(&path).is_err(), "nothing there");
+        // The name is free again.
+        drop(create_held(&path).unwrap());
+        assert!(out.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_leftovers() {
+        let dir = scratch("unused-link");
+        let (file, link) = (dir.join("film.mov"), dir.join("partial.mov"));
+        std::fs::write(&file, b"kept").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(!remove_unused(&link).unwrap());
+        assert!(link.exists() && file.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
