@@ -28,6 +28,15 @@ pub struct ExportJob {
     /// Replace an existing file at `output` (only after the new one validated, and never a
     /// file of the project).
     pub overwrite: bool,
+    /// Asked right before `overwrite` replaces the file at `output`, which may be hours after
+    /// the start. `None` replaces whatever is there by then.
+    pub may_replace: Option<MayReplace>,
+    /// When `output` can't be had once the film is finished (another program took the name,
+    /// or the file there may not be replaced), publish it as `film (2).mp4`, `film (3).mp4`...
+    /// and say so in the report's warnings, instead of failing and losing the work. Nothing is
+    /// ever replaced under such a name. A name taken before the start is no problem then
+    /// either.
+    pub or_next_name: bool,
     /// Every file of the project, which the export must never replace: all media (used in
     /// this sequence or not) and their proxies, LUTs, the project file and its backups. The
     /// files the sequence uses are protected too without being listed. Compared by identity,
@@ -51,6 +60,8 @@ impl ExportJob {
             preset,
             output: output.into(),
             overwrite: false,
+            may_replace: None,
+            or_next_name: false,
             protected: Vec::new(),
             format: None,
         }
@@ -82,6 +93,27 @@ impl ExportJob {
         self.sequence
             .frame_rate()
             .time_of_frame(self.frames().1 as i64)
+    }
+}
+
+/// Says whether a file may still be replaced (see [`ExportJob::may_replace`]). Called on the
+/// export's thread.
+#[derive(Clone)]
+pub struct MayReplace(Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl MayReplace {
+    pub fn new(ask: impl Fn(&Path) -> bool + Send + Sync + 'static) -> MayReplace {
+        MayReplace(Arc::new(ask))
+    }
+
+    pub(crate) fn ask(&self, path: &Path) -> bool {
+        (self.0)(path)
+    }
+}
+
+impl std::fmt::Debug for MayReplace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MayReplace")
     }
 }
 

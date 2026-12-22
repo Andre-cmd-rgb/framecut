@@ -725,7 +725,8 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 
 | Condition | Line |
 |---|---|
-| File exists | (info, `text_dim`) `A file with this name exists. This export will be saved as “{Trip — Test cut (2).mp4}”.` with a checkbox `Replace it instead` (sets `ExportJob::overwrite`). |
+| File exists | (info, `text_dim`) `A file with this name exists. This export will be saved as “{Trip — Test cut (2).mp4}”.` with a checkbox `Replace it instead` (sets `ExportJob::overwrite`). It is about the file the page shows: one put at that name later, changed since or taken into a project is not replaced, and the export goes to the next free name. |
+| Name taken while exporting | The finished file goes to the next free name; the notice adds `The name {Trip.mp4} was taken meanwhile.` |
 | Folder missing or read-only | (error) `Can't write to this folder. Choose another.` |
 | Output would be a project source | (error) `That file is one of this project's sources. Choose another name.` (fc-export refuses this too; say it before the click.) |
 | Preset unavailable | (error) `This computer can't write this preset.`, with `PresetStatus::reason()` verbatim below it (two lines at most, all of it in the tooltip). |

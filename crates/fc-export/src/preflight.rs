@@ -335,7 +335,7 @@ fn check_output(job: &ExportJob, ctx: &ExportContext, found: &mut Found) {
             ProblemKind::OutputFolder,
             format!("{}: a folder is in the way", output.display()),
         );
-    } else if output.exists() && !job.overwrite {
+    } else if output.exists() && !job.overwrite && !job.or_next_name {
         found.job(
             ProblemKind::OutputExists,
             format!("{} already exists", output.display()),

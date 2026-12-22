@@ -1,10 +1,10 @@
-//! Small per-user settings: panel sizes, which panels are open, where the last export went,
-//! and whether waveforms are shown and crash dumps written.
+//! Small per-user settings: panel sizes, which panels are open, whether waveforms are shown,
+//! where the last export went, and whether crash dumps are written.
 //!
 //! Stored as JSON in the user's config directory (`<config>/Framecut/settings.json`). Missing
 //! or unreadable files fall back to defaults; unknown fields are ignored so older and newer
 //! builds can share the file. Written only when the user changes one (end of a divider drag,
-//! a panel toggle, a setting, an export), never on a timer.
+//! a panel toggle, an export), never on a timer.
 
 use std::fs;
 use std::io::Write;
@@ -73,9 +73,9 @@ pub struct Settings {
     /// Have the operating system write a crash dump when Framecut crashes (off by default:
     /// dumps hold parts of memory, which may include names of the user's files).
     pub crash_dumps: bool,
-    pub export: ExportChoices,
     /// The timeline shows the waveforms of its audio clips.
     pub waveforms: bool,
+    pub export: ExportChoices,
 }
 
 impl Default for Settings {
@@ -83,8 +83,8 @@ impl Default for Settings {
         Settings {
             layout: Layout::default(),
             crash_dumps: false,
-            export: ExportChoices::default(),
             waveforms: true,
+            export: ExportChoices::default(),
         }
     }
 }

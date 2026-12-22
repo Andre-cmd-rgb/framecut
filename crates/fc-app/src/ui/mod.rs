@@ -1246,6 +1246,7 @@ mod tests {
             let _ = icon_button("f", Icon::Folder, &theme);
             let _ = icon_toggle("g", Icon::Folder, true, &theme);
             let _ = segment("h", "H", false, &theme);
+            let _ = toggle("i", "I", true, &theme);
         }
     }
 
@@ -1266,21 +1267,5 @@ mod tests {
             fit_name("Long sunset", 20.0, w).as_deref(),
             Some("Long sunset")
         );
-    }
-
-    /// Making them is enough to panic when one sets two hover styles.
-    #[test]
-    fn every_kind_of_button_can_be_made() {
-        let theme = &Theme::dark();
-        let _ = icon_button("a", Icon::Export, theme);
-        let _ = button("b", "B", theme);
-        let _ = colored_button("c", "C", theme.accent, theme);
-        let _ = labeled_button("d", Icon::Export, "D", theme);
-        let _ = primary_button("e", Some(Icon::Export), "E", theme);
-        for on in [false, true] {
-            let _ = accent_button("f", Icon::Export, "F", on, theme);
-            let _ = toggle("g", "G", on, theme);
-            let _ = segment("h", "H", on, theme);
-        }
     }
 }
