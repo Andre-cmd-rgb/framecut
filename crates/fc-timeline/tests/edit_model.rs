@@ -674,6 +674,13 @@ impl Model {
                     named = Some(members);
                 }
             }
+            Edit::SetFrameRate { rate } => {
+                let r = rate.as_rational();
+                ensure(r.num().max(r.den()) < 1 << 31, "bad rate")?;
+                let empty = m.tracks.iter().all(|t| t.clips.is_empty());
+                ensure(empty || m.rate == *rate, "clips at the old rate")?;
+                m.rate = *rate;
+            }
             Edit::AddTrack { kind, index } => {
                 m.add_track(*kind, *index);
             }
@@ -1071,6 +1078,7 @@ fn assert_same(expected: &Model, got: &Model, old: &HashSet<u64>) {
     };
     let context = || format!("\n  expected\n{}  got\n{}", expected.show(), got.show());
     assert_eq!(shape(expected), shape(got), "{}", context());
+    assert_eq!(expected.rate, got.rate);
     for (e, g) in expected.tracks.iter().zip(&got.tracks) {
         same_id(e.id, g.id, "track");
         assert_eq!((e.kind, &e.name, e.flags), (g.kind, &g.name, g.flags));
@@ -1584,6 +1592,65 @@ fn kind(edit: &Edit) -> String {
     text.split(' ').next().unwrap_or_default().to_owned()
 }
 
+/// Points sources at other files or takes some out, sometimes ones that aren't there or that
+/// clips use, and says whether that made an undo step.
+fn change_media(rng: &mut Rng, p: &mut Project, log: &mut Vec<String>) -> bool {
+    let mut listed: Vec<MediaId> = p.media().iter().map(|m| m.id()).collect();
+    listed.push(MediaId(999));
+    let ids: Vec<MediaId> = (0..rng.below(4))
+        .map(|_| rng.pick(&listed).unwrap())
+        .collect();
+    let distinct: HashSet<MediaId> = ids.iter().copied().collect();
+    let known = ids.iter().all(|&id| p.media_ref(id).is_some());
+    let mut expected = p.media().to_vec();
+    if rng.chance(70) {
+        let new = |id: &MediaId| {
+            let mut m = p.media_ref(*id).or(p.media().first())?.clone();
+            m.path = format!("moved/{}", rng.below(3)).into();
+            Some(m)
+        };
+        let new: Vec<MediaRef> = ids.iter().filter_map(new).collect();
+        log.push(format!("update media {new:?}"));
+        let distinct: HashSet<MediaId> = new.iter().map(|m| m.id()).collect();
+        for m in &new {
+            *expected.iter_mut().find(|e| e.id() == m.id()).unwrap() = m.clone();
+        }
+        let changed = expected != p.media();
+        match p.update_media("Relink", new.clone()) {
+            Ok(done) => {
+                assert_eq!((distinct.len(), changed), (new.len(), done));
+                assert_eq!(p.media(), expected);
+                done
+            }
+            Err(e) => {
+                assert!(distinct.len() < new.len(), "{e}");
+                false
+            }
+        }
+    } else {
+        log.push(format!("remove media {ids:?}"));
+        let clips = p.sequences().iter().flat_map(|s| s.tracks());
+        let used = clips
+            .flat_map(|t| t.clips())
+            .any(|c| ids.contains(&c.media));
+        expected.retain(|m| !distinct.contains(&m.id()));
+        match p.remove_media("Remove", &ids) {
+            Ok(done) => {
+                assert!(known && !used && done != ids.is_empty(), "{ids:?}");
+                assert_eq!(p.media(), expected);
+                done
+            }
+            Err(e) => {
+                assert!(!known || used, "{e}");
+                false
+            }
+        }
+    }
+}
+
+/// Sequences and media, everything undo brings back.
+type State = (Vec<Sequence>, Vec<MediaRef>);
+
 /// Runs `steps` and counts in `seen` how often each kind of edit was applied and refused.
 fn run(seed: u64, steps: &[u64], log: &mut Vec<String>, seen: &RefCell<Seen>) {
     let mut p = fuzz::project(&mut Rng::new(seed));
@@ -1595,17 +1662,18 @@ fn run(seed: u64, steps: &[u64], log: &mut Vec<String>, seen: &RefCell<Seen>) {
     let mut ever = ids(&p);
     ever.extend(p.media().iter().map(|m| m.id().0));
     // The states undo and redo must bring back, exactly.
-    let (mut past, mut future): (Vec<Vec<Sequence>>, Vec<Vec<Sequence>>) = (vec![], vec![]);
+    let state = |p: &Project| -> State { (p.sequences().to_vec(), p.media().to_vec()) };
+    let (mut past, mut future): (Vec<State>, Vec<State>) = (vec![], vec![]);
     for &step in steps {
         let mut rng = Rng::new(step);
-        let now = p.sequences().to_vec();
+        let now = state(&p);
         let index = usize::from(rng.chance(15));
         match rng.below(100) {
             0..=5 => {
                 log.push("undo".into());
                 if let Some(before) = past.pop() {
                     assert!(p.undo());
-                    assert_eq!(p.sequences(), before);
+                    assert_eq!(state(&p), before);
                     future.push(now);
                 }
             }
@@ -1613,7 +1681,7 @@ fn run(seed: u64, steps: &[u64], log: &mut Vec<String>, seen: &RefCell<Seen>) {
                 log.push("redo".into());
                 assert_eq!(p.redo(), !future.is_empty());
                 if let Some(after) = future.pop() {
-                    assert_eq!(p.sequences(), after);
+                    assert_eq!(state(&p), after);
                     past.push(now);
                 }
             }
@@ -1626,8 +1694,16 @@ fn run(seed: u64, steps: &[u64], log: &mut Vec<String>, seen: &RefCell<Seen>) {
                 assert_eq!(loaded.sequences(), p.sequences());
                 assert_eq!(loaded.to_json().unwrap(), json);
             }
+            13 | 14 => {
+                if change_media(&mut rng, &mut p, log) {
+                    past.push(now);
+                    future.clear();
+                } else {
+                    assert_eq!(state(&p), now);
+                }
+            }
             _ => {
-                let edit = fuzz::edit(&mut rng, &p, &now[index]);
+                let edit = fuzz::edit(&mut rng, &p, &now.0[index]);
                 log.push(format!("{index}: {edit:?}"));
                 let applied = check_edit(&mut p, index, &edit).is_ok();
                 let mut seen = seen.borrow_mut();
@@ -1637,11 +1713,12 @@ fn run(seed: u64, steps: &[u64], log: &mut Vec<String>, seen: &RefCell<Seen>) {
                 } else {
                     counts.1 += 1;
                 }
-                if applied && p.sequences() != now {
+                if applied && p.sequences() != now.0 {
                     past.push(now);
                     future.clear();
                     let old = past.last().unwrap();
-                    let old: HashSet<u64> = old.iter().flat_map(|s| Model::from(s).ids()).collect();
+                    let old: HashSet<u64> =
+                        old.0.iter().flat_map(|s| Model::from(s).ids()).collect();
                     for id in &ids(&p) - &old {
                         assert!(ever.insert(id), "ID {id} was used before");
                     }
@@ -1651,14 +1728,14 @@ fn run(seed: u64, steps: &[u64], log: &mut Vec<String>, seen: &RefCell<Seen>) {
         let seq = &p.sequences()[index];
         check_queries(&mut rng, seq, &Model::from(seq));
     }
-    let last = p.sequences().to_vec();
-    for state in past.iter().rev() {
+    let last = state(&p);
+    for before in past.iter().rev() {
         assert!(p.undo());
-        assert_eq!(p.sequences(), state);
+        assert_eq!(state(&p), *before);
     }
-    for state in past.iter().skip(1).chain([&last]).take(past.len()) {
+    for after in past.iter().skip(1).chain([&last]).take(past.len()) {
         assert!(p.redo());
-        assert_eq!(p.sequences(), state);
+        assert_eq!(state(&p), *after);
     }
 }
 
@@ -1673,7 +1750,7 @@ fn random_edits_match_a_simple_model() {
     // where it can be, refused.
     let seen = seen.into_inner();
     if seeds.len() > 1 {
-        assert_eq!(seen.len(), 29, "{seen:?}");
+        assert_eq!(seen.len(), 30, "{seen:?}");
         for (kind, (applied, refused)) in &seen {
             assert!(*applied > 0, "{kind} was never applied: {seen:?}");
             let always = ["AddTrack", "RenameTrack", "SetTrackFlags"].contains(&&**kind);

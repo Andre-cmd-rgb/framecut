@@ -474,6 +474,12 @@ fn single_edit(rng: &mut Rng, p: &Project, seq: &Sequence) -> Edit {
             ripple: rng.chance(60),
             with_linked,
         },
+        74 if rng.chance(50) => Edit::SetFrameRate {
+            rate: match rng.pick(&RATES) {
+                Some((n, d)) if rng.chance(95) => FrameRate::new(n, d),
+                _ => FrameRate::new(1 << 40, 1),
+            },
+        },
         74 => Edit::AddTrack {
             kind: rng.one_of([TrackKind::Video, TrackKind::Audio]),
             index: rng.chance(50).then(|| rng.below(4) as usize),
