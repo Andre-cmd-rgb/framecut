@@ -246,9 +246,9 @@ impl ClockLink {
     }
 
     /// The audio device runs beside the monotonic clock, as [`AudioCmd::Join`] or
-    /// [`ClockLink::went_on`] asked for in `generation`, and now takes over. `align` gets the time shown and must set the audio
-    /// clock to it (or just past it). Not done, and `false`, if the engine stopped or jumped
-    /// meanwhile.
+    /// [`ClockLink::went_on`] asked for in `generation`, and now takes over. `align` gets the
+    /// time shown and must set the audio clock to it (or just past it). Not done, and `false`,
+    /// if the engine stopped or jumped meanwhile.
     pub fn audio_joins(&self, generation: u64, align: impl FnOnce(Time)) -> bool {
         let mut st = self.lock();
         if !st.joining || st.generation != generation {
