@@ -330,7 +330,8 @@ impl Workspace {
         };
         let file = ProjectFile::new(if init.demo { "Demo" } else { "Untitled" });
 
-        let power_watch = init.power;
+        let mut power_watch = init.power;
+        let sleep_task = power_watch.follow_sleep(cx);
         let power = power_watch.policy.current();
         let providers = init.providers;
 
@@ -577,7 +578,13 @@ impl Workspace {
             notice_task: None,
             _power: power_watch,
             _transport_subscriptions: subscriptions,
-            _tasks: vec![transport_task, power_task, library_task, health_task],
+            _tasks: vec![
+                transport_task,
+                power_task,
+                sleep_task,
+                library_task,
+                health_task,
+            ],
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
@@ -1410,6 +1417,13 @@ impl Workspace {
             let fps = crate::timecode::nominal_fps(self.viewer_rate());
             self.step_frames(seconds * fps, cx);
         }
+    }
+
+    /// Pauses both programs, whichever plays.
+    pub(crate) fn pause_all(&mut self, cx: &mut Context<Self>) {
+        self.timeline_transport.pause();
+        self.source_transport.pause();
+        cx.notify();
     }
 
     /// J/K/L. The engine plays forwards at 1× only for now: L plays at 1×, and J steps back

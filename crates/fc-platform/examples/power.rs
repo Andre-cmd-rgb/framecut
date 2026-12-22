@@ -18,9 +18,8 @@ fn main() {
     let (m, p) = (Arc::clone(&monitor), policy.clone());
     let _watch = monitor
         .watch(Box::new(move || {
-            let o = m.observe();
-            println!("observation: {o:?}");
-            p.observe(o);
+            p.refresh(&*m);
+            println!("observation: {:?}", p.observation());
         }))
         .expect("watch power changes");
     if std::env::args().any(|a| a == "--once") {
