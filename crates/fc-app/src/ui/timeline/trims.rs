@@ -441,8 +441,13 @@ impl Workspace {
         let kind = EdgeKind::Trim { clip, edge, ripple };
         let Some(origin) = kind.time(seq) else { return };
         let rate = seq.frame_rate();
-        let frames =
-            rate.frame_at(at, Rounding::Nearest) - rate.frame_at(origin, Rounding::Nearest);
+        // A rippled in point stays where it is, and so does the first frame it shows: that one
+        // becomes the playhead's, also when the clip starts between two frames.
+        let first = match (edge, ripple) {
+            (Edge::In, true) => Rounding::Up,
+            _ => Rounding::Nearest,
+        };
+        let frames = rate.frame_at(at, Rounding::Nearest) - rate.frame_at(origin, first);
         let Some(edit) = kind.edit(frames, origin, rate, self.tl.linked) else {
             // It starts at the playhead.
             return;

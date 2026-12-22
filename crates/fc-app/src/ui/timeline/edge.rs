@@ -63,7 +63,18 @@ impl EdgeKind {
         if frames == 0 {
             return None;
         }
-        let delta = moved(origin, frames, rate) - origin;
+        let delta = match self {
+            // The clip keeps its place on the timeline, on the grid or not, and what follows a
+            // ripple is moved by the change: whole frames.
+            EdgeKind::Slip { .. }
+            | EdgeKind::Trim {
+                edge: Edge::In,
+                ripple: true,
+                ..
+            } => rate.time_of_frame(frames),
+            // The edge itself lands on the grid.
+            _ => moved(origin, frames, rate) - origin,
+        };
         Some(match self {
             &EdgeKind::Trim { clip, edge, ripple } => {
                 if ripple {
@@ -409,6 +420,55 @@ mod tests {
             after(slip, before + 1),
             Err(EditError::OutsideMedia { .. })
         ));
+    }
+
+    /// Clips that lie between two frames (from a project with another frame rate): what shows
+    /// other frames in the same place moves them by whole ones, there and back again, and a
+    /// ripple leaves what is on the grid on it.
+    #[test]
+    fn slips_and_rippled_in_points_change_by_whole_frames() {
+        let p = off_grid();
+        let seq = p.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let (odd, after) = (&v1.clips()[0], &v1.clips()[1]);
+        let edited = |p: &Project, kind: EdgeKind, n| {
+            let seq = p.sequence(0).unwrap();
+            let edit = kind.edit(n, kind.time(seq).unwrap(), RATE, true).unwrap();
+            let mut p = p.clone();
+            p.apply(0, edit).unwrap();
+            p
+        };
+        let source_in = |p: &Project| p.sequence(0).unwrap().clip(odd.id).unwrap().source_in;
+
+        let slip = EdgeKind::Slip { clip: odd.id };
+        let slipped = edited(&p, slip.clone(), -1);
+        assert_eq!(source_in(&slipped), odd.source_in + frames(1));
+        assert_eq!(source_in(&edited(&slipped, slip, 1)), odd.source_in);
+
+        let ripple = EdgeKind::Trim {
+            clip: odd.id,
+            edge: Edge::In,
+            ripple: true,
+        };
+        let rippled = edited(&p, ripple, 5);
+        assert_eq!(source_in(&rippled), odd.source_in + frames(5));
+        let now = rippled.sequence(0).unwrap().clip(after.id).unwrap();
+        assert_eq!(now.timeline_start, after.timeline_start - frames(5));
+    }
+
+    /// The demo's first two clips of V1, the first with its in point between two frames.
+    fn off_grid() -> Project {
+        let mut p = crate::demo::demo().project;
+        let v1 = p.sequence(0).unwrap().tracks_of(TrackKind::Video).next();
+        let clip = v1.unwrap().clips()[0].id;
+        let trim = Edit::Trim {
+            clip,
+            edge: Edge::In,
+            delta: frames(10) + Time::from_seconds(fc_core::Rational::new(1, 100)),
+            with_linked: true,
+        };
+        p.apply(0, trim).unwrap();
+        p
     }
 
     #[test]
