@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use fc_catalog::CatalogEntry;
+use fc_catalog::{CatalogEntry, FileStamp};
 use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
@@ -33,11 +33,20 @@ const ZOOM_SETTLE: Duration = Duration::from_millis(120);
 /// An hour of stereo takes about 11 MB.
 const MEMORY: usize = 64 << 20;
 
-/// A clip's sound: the stream to read, and where source time zero is on its clock.
+/// A clip's sound: the stream to read, the file as it was when the catalog read it, and where
+/// source time zero is on its clock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundSource {
     spec: WaveformSpec,
+    file: FileStamp,
     zero: Time,
+}
+
+impl SoundSource {
+    /// Whether `other` is the same sound: the same stream of a file that didn't change.
+    fn same_sound(&self, other: &SoundSource) -> bool {
+        self.spec == other.spec && self.file == other.file
+    }
 }
 
 /// The sound of `entry`: always the original's, so a proxy that is paired or switched later
@@ -55,6 +64,7 @@ pub fn sound_of(entry: &CatalogEntry) -> Option<SoundSource> {
     };
     Some(SoundSource {
         spec,
+        file: entry.original.stamp,
         zero: zero.unwrap_or(Time::ZERO),
     })
 }
@@ -165,13 +175,15 @@ impl WaveformJobs {
     pub fn in_project<'a>(&mut self, all: impl IntoIterator<Item = &'a CatalogEntry>) {
         let mut here = HashSet::new();
         for entry in all {
-            here.insert(entry.id);
-            let known = self.entries.get(&entry.id);
-            if self.keeps
-                && known.is_none_or(|e| e.source.spec.path != entry.path())
-                && let Some(source) = sound_of(entry)
+            let known = self.entries.get(&entry.id).map(|e| &e.source);
+            if known.is_some_and(|s| s.spec.path == entry.path() && s.file == entry.original.stamp)
             {
-                self.want(entry.id, source, WaveformPriority::Background);
+                here.insert(entry.id);
+            } else if let Some(source) = sound_of(entry) {
+                here.insert(entry.id);
+                if self.keeps {
+                    self.want(entry.id, source, WaveformPriority::Background);
+                }
             }
         }
         self.retain(|media| here.contains(&media));
@@ -184,7 +196,7 @@ impl WaveformJobs {
             if visible {
                 entry.seen = self.clock;
             }
-            if entry.source.spec == source.spec {
+            if entry.source.same_sound(&source) {
                 entry.source.zero = source.zero;
                 if !(visible && matches!(entry.state, State::Stored)) {
                     if visible {
@@ -194,7 +206,8 @@ impl WaveformJobs {
                 }
                 serial = Some(entry.serial);
             }
-            // Read back from disk, or another file under the same media (relinked).
+            // Read back from disk, or another file under the same media (relinked, or
+            // changed in place).
             self.forget(media);
         }
         let serial = serial.unwrap_or_else(|| {
@@ -214,6 +227,15 @@ impl WaveformJobs {
                 seen: if visible { self.clock } else { 0 },
             },
         );
+    }
+
+    /// The files of `media` were just read: one whose waveform failed, because its drive was
+    /// away for instance, is worth another try.
+    pub fn file_read(&mut self, media: MediaId) {
+        let failed = |e: &Entry| matches!(e.state, State::Failed(_));
+        if self.entries.get(&media).is_some_and(failed) {
+            self.forget(media);
+        }
     }
 
     fn forget(&mut self, media: MediaId) {
@@ -412,6 +434,11 @@ impl Waveforms {
         self.jobs.retain(|_| false);
         self.library_rev = None;
         self.rev += 1;
+    }
+
+    /// See [`WaveformJobs::file_read`].
+    pub fn file_read(&mut self, media: MediaId) {
+        self.jobs.file_read(media);
     }
 
     /// The sound of `media`, for a clip on screen.
@@ -706,6 +733,57 @@ mod tests {
         // It is not tried again with every redraw.
         f.show(&[0]);
         assert!(matches!(f.jobs.sound(f.media[0]), Sound::Failed(_)));
+    }
+
+    impl Fixture {
+        /// Imports file `i` again, as importing its folder once more does.
+        fn read_again(&mut self, i: usize) {
+            let path = self.dir.path().join(format!("{i}.wav"));
+            let clip = importer().import_clip(&path, None).unwrap();
+            self.catalog.relink(self.media[i], clip).unwrap();
+            self.jobs.file_read(self.media[i]);
+        }
+    }
+
+    /// The drive was away while the waveform was worked out, and is back with the media.
+    #[test]
+    fn a_failure_is_tried_again_when_the_file_was_read_again() {
+        let mut f = Fixture::new("waves-retry", 1);
+        let path = f.dir.path().join("0.wav");
+        let away = f.dir.path().join("away.wav");
+        std::fs::rename(&path, &away).unwrap();
+        f.show(&[0]);
+        f.finish();
+        std::fs::rename(&away, &path).unwrap();
+        f.read_again(0);
+        f.show(&[0]);
+        assert!(f.finish());
+        assert!(f.ready(0).is_some());
+        // One that didn't fail stays as it is.
+        let serial = f.ready(0).unwrap().serial;
+        f.read_again(0);
+        f.show(&[0]);
+        assert_eq!(f.ready(0).unwrap().serial, serial);
+    }
+
+    /// A sound edited in place, at the same path and as long as before, is drawn as it is now.
+    #[test]
+    fn a_file_changed_in_place_is_worked_out_again() {
+        let mut f = Fixture::new("waves-changed", 1);
+        f.show(&[0]);
+        f.finish();
+        let before = f.ready(0).unwrap();
+        let path = f.dir.path().join("0.wav");
+        write_wav(&path, &[-9_000; 48_000]);
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        f.read_again(0);
+        f.jobs.in_project(f.catalog.entries());
+        f.show(&[0]);
+        assert!(f.ready(0).is_none(), "the old one is not shown for it");
+        assert!(f.finish());
+        assert_ne!(f.ready(0).unwrap().serial, before.serial);
     }
 
     /// On battery only what is on screen is worked out; the rest waits for the plug.

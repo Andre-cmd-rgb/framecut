@@ -1280,6 +1280,7 @@ impl Workspace {
                     ImportEvent::Clip { clip, .. } => {
                         let (id, added) = self.library.add_clip(&mut self.project, *clip);
                         project_changed |= added;
+                        self.waves.file_read(id);
                         changed.insert(id);
                     }
                     ImportEvent::Verified { original, pairing } => {
