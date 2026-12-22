@@ -140,11 +140,11 @@ impl Workspace {
         else {
             return;
         };
-        // Still focused: Enter or Esc. Not: a click elsewhere took the keyboard, and what was
-        // typed is dropped.
+        // Still focused: Enter or Esc. Not, or in a window that is no longer active: a click
+        // elsewhere took the keyboard, and what was typed is dropped.
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         match event {
-            TextInputEvent::Commit(text) if focused => {
+            TextInputEvent::Commit(text) if focused && window.is_window_active() => {
                 let (mode, rate) = self.timecode_target(place);
                 match parse(text, rate) {
                     Some(target) => {
@@ -154,8 +154,9 @@ impl Workspace {
                     None => input.update(cx, |i, cx| i.set_invalid(true, cx)),
                 }
             }
-            TextInputEvent::Commit(_) => self.close_timecode_entry(false, window, cx),
-            TextInputEvent::Cancel => self.close_timecode_entry(focused, window, cx),
+            TextInputEvent::Commit(_) | TextInputEvent::Cancel => {
+                self.close_timecode_entry(focused, window, cx)
+            }
             TextInputEvent::Changed => input.update(cx, |i, cx| i.set_invalid(false, cx)),
             TextInputEvent::Step(_) => {}
         }
