@@ -6,9 +6,12 @@
 # Test footage: local read-only copies, never committed. See testdata/README.md.
 /media/
 
-# Prebuilt FFmpeg: fetched by scripts/fetch-ffmpeg.ps1. See third_party/README.md.
+# Prebuilt FFmpeg: fetched by scripts/fetch-ffmpeg.ps1 or .sh. See third_party/README.md.
 /third_party/ffmpeg/
 /third_party/*.zip
+/third_party/*.tar.xz
+/third_party/*.part
+/third_party/_extract/
 
 # Packages built by scripts/package.ps1.
 /dist/

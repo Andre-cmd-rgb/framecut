@@ -6,7 +6,7 @@
 //! ```text
 //! Framecut.exe          launcher: checks app\ against manifest.txt, then starts app\framecut.exe
 //! app\                  framecut.exe and the FFmpeg DLLs it imports
-//! licenses\             FFmpeg's license, font licenses, Rust crate notices
+//! licenses\             FFmpeg's licenses, source and libraries, font licenses, Rust notices
 //! uninstall.exe         the setup without program files: uninstall, repair, modify
 //! setup\                a copy of the full setup, so Repair works offline
 //! manifest.txt          every file above with its size and SHA-256
