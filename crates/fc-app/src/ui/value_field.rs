@@ -470,11 +470,21 @@ impl Workspace {
             TextInputEvent::Commit(text) => self.commit_typing(key, text, focused, window, cx),
             TextInputEvent::Cancel => self.close_typing(focused, window, cx),
             TextInputEvent::Step(steps) => {
-                self.step_value(key, *steps, false, cx);
+                // From what is typed, once it is a value.
+                let typed = Some(input.read(cx))
+                    .filter(|i| i.model.is_changed())
+                    .and_then(|i| self.value_from_text(key, i.text()));
+                if let Some((spec, value)) = self.value_of(key) {
+                    let next = spec.stepped(spec.clamp(typed.unwrap_or(value)), *steps, false);
+                    if next != value || self.value_mixed(key) {
+                        self.set_value(key, next, cx);
+                    }
+                }
                 if let Some((_, v)) = self.value_of(key) {
                     let text = self.value_text(key, v);
                     input.update(cx, |i, cx| {
-                        i.model.set_text(text);
+                        let typed = 0..i.text().len();
+                        i.model.replace(Some(typed), &text);
                         i.model.select_all();
                         i.set_invalid(false, cx);
                         cx.notify();

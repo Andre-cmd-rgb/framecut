@@ -15,6 +15,7 @@ pub mod recovery_bar;
 pub mod report_dialog;
 pub mod shots;
 mod text_geometry;
+mod text_history;
 pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;

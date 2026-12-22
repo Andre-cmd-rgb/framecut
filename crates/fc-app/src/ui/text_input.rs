@@ -8,7 +8,8 @@
 //! `Enter` commits, `Esc` reverts, and losing focus commits. The owner hears about it through
 //! [`TextInputEvent`]. The caret is a steady line: nothing blinks and no timer runs. The key
 //! context is `TextInput`, which `Editor` key bindings exclude, so typing never edits the
-//! timeline.
+//! timeline. Undo and redo in a field go through its own [`TextHistory`]; with nothing left
+//! there they do nothing, rather than reach the project behind it.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -26,6 +27,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::theme::{Theme, mono_font};
 use crate::ui::TEXT_SMALL;
 use crate::ui::text_geometry::{LineGeometry, line_origin, reads_right_to_left};
+use crate::ui::text_history::{Kind, Selection, Step, TextHistory};
 
 /// Height of one line of text in a field.
 pub const LINE_H: f32 = 22.0;
@@ -54,6 +56,8 @@ actions!(
         Copy,
         Cut,
         Paste,
+        Undo,
+        Redo,
         Confirm,
         Cancel,
         Newline,
@@ -90,6 +94,9 @@ pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
         secondary("secondary-c", Box::new(Copy)),
         secondary("secondary-x", Box::new(Cut)),
         secondary("secondary-v", Box::new(Paste)),
+        secondary("secondary-z", Box::new(Undo)),
+        secondary("secondary-y", Box::new(Redo)),
+        secondary("secondary-shift-z", Box::new(Redo)),
         KeyBinding::new("enter", Confirm, c),
         KeyBinding::new("shift-enter", Newline, c),
         KeyBinding::new("escape", Cancel, c),
@@ -106,8 +113,11 @@ pub struct TextModel {
     reversed: bool,
     /// Text the input method is still composing.
     marked: Option<Range<usize>>,
+    /// The text and selection before the composition started, to undo it as one step.
+    composing: Option<(String, Selection)>,
     /// The text when the field was last committed, for `Esc`.
     original: String,
+    history: TextHistory,
     multiline: bool,
     max_chars: Option<usize>,
     /// Characters the field takes; others are dropped as they are typed or pasted.
@@ -126,6 +136,8 @@ impl TextModel {
             selected: end..end,
             reversed: false,
             marked: None,
+            composing: None,
+            history: TextHistory::default(),
             multiline,
             max_chars: None,
             accepts: None,
@@ -185,7 +197,8 @@ impl TextModel {
         self.text != self.original
     }
 
-    /// Replaces everything (the owner's value changed) and forgets the old original.
+    /// Replaces everything (the owner's value changed) and forgets the old original and what
+    /// could be undone: it was about another text.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.original = self.text.clone();
@@ -193,12 +206,15 @@ impl TextModel {
         self.selected = end..end;
         self.reversed = false;
         self.marked = None;
+        self.composing = None;
+        self.history.clear();
         self.refused = false;
     }
 
     /// `Enter` or focus lost: the text becomes the new original. Returns it.
     pub fn commit(&mut self) -> String {
-        self.marked = None;
+        self.unmark();
+        self.history.seal();
         self.refused = false;
         self.original = self.text.clone();
         self.text.clone()
@@ -214,6 +230,7 @@ impl TextModel {
         let offset = self.clamp(offset);
         self.selected = offset..offset;
         self.reversed = false;
+        self.history.seal();
     }
 
     /// Extends the selection so the caret is at `offset`.
@@ -228,11 +245,20 @@ impl TextModel {
             self.reversed = !self.reversed;
             self.selected = self.selected.end..self.selected.start;
         }
+        self.history.seal();
     }
 
     pub fn select_all(&mut self) {
         self.selected = 0..self.text.len();
         self.reversed = false;
+        self.history.seal();
+    }
+
+    fn selection(&self) -> Selection {
+        Selection {
+            range: self.selected.clone(),
+            reversed: self.reversed,
+        }
     }
 
     /// One character to the left: back in the text, or on in a line that reads right to left.
@@ -301,25 +327,21 @@ impl TextModel {
     }
 
     pub fn backspace(&mut self) {
-        if self.selected.is_empty() {
+        if self.selected.is_empty() && self.marked.is_none() {
             let prev = self.previous_boundary(self.cursor());
-            if prev == self.cursor() {
-                return;
-            }
-            self.select_to(prev);
+            self.edit(prev..self.cursor(), "", Kind::Erased);
+        } else {
+            self.replace(None, "");
         }
-        self.replace(None, "");
     }
 
     pub fn delete(&mut self) {
-        if self.selected.is_empty() {
+        if self.selected.is_empty() && self.marked.is_none() {
             let next = self.next_boundary(self.cursor());
-            if next == self.cursor() {
-                return;
-            }
-            self.select_to(next);
+            self.edit(self.cursor()..next, "", Kind::Erased);
+        } else {
+            self.replace(None, "");
         }
-        self.replace(None, "");
     }
 
     /// What the field keeps of `new`: line breaks become spaces in a single-line field, and
@@ -349,15 +371,64 @@ impl TextModel {
 
     /// Replaces `range` (byte offsets; else the composition, else the selection) with `new`.
     pub fn replace(&mut self, range: Option<Range<usize>>, new: &str) {
+        let kind = if is_one_character(new) {
+            Kind::Typed
+        } else {
+            Kind::Whole
+        };
+        self.edit(self.target(range), new, kind);
+    }
+
+    fn edit(&mut self, range: Range<usize>, new: &str, kind: Kind) {
         self.refused = false;
-        let range = self.target(range);
+        let before = self.selection();
         let replaced = self.text[range.clone()].chars().count();
         let new = self.sanitize(new, replaced);
+        let removed = self.text[range.clone()].to_string();
         self.text.replace_range(range.clone(), &new);
         let at = range.start + new.len();
         self.selected = at..at;
         self.reversed = false;
-        self.marked = None;
+        if self.composing.is_some() {
+            self.unmark();
+        } else {
+            self.history.record(Step {
+                at: range.start,
+                removed,
+                inserted: new,
+                before,
+                after: self.selection(),
+                kind,
+            });
+        }
+    }
+
+    /// Takes back the last step typed here. `false` when there is none.
+    pub fn undo(&mut self) -> bool {
+        self.unmark();
+        let Some(s) = self.history.undo().cloned() else {
+            return false;
+        };
+        self.restore(s.at..s.at + s.inserted.len(), &s.removed, s.before)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.unmark();
+        let Some(s) = self.history.redo().cloned() else {
+            return false;
+        };
+        self.restore(s.at..s.at + s.removed.len(), &s.inserted, s.after)
+    }
+
+    fn restore(&mut self, range: Range<usize>, text: &str, selection: Selection) -> bool {
+        self.text.replace_range(range, text);
+        self.selected = selection.range;
+        self.reversed = selection.reversed;
+        // Text always comes back whole, also when there is less room for it by now.
+        self.refused = self
+            .max_chars
+            .is_some_and(|max| self.text.chars().count() > max);
+        true
     }
 
     /// Composition: replaces like [`TextModel::replace`] and marks the new text as still being
@@ -369,6 +440,9 @@ impl TextModel {
         selected_in_new: Option<Range<usize>>,
     ) {
         self.refused = false;
+        let before = self.selection();
+        self.composing
+            .get_or_insert_with(|| (self.text.clone(), before));
         let range = self.target(range);
         let replaced = self.text[range.clone()].chars().count();
         let new = self.sanitize(new, replaced);
@@ -384,11 +458,24 @@ impl TextModel {
             None => start + new.len()..start + new.len(),
         };
         self.reversed = false;
+        if self.marked.is_none() {
+            self.unmark();
+        }
     }
 
-    /// The input method finished composing: the composed text stays as typed.
+    /// The input method finished composing: the composed text stays as typed, and is one step
+    /// to undo. A single composed character (an accent, a Hangul syllable) groups into words
+    /// like a typed one.
     pub fn unmark(&mut self) {
         self.marked = None;
+        if let Some((text, before)) = self.composing.take()
+            && let Some(mut step) = Step::between(&text, &self.text, before, self.selection())
+        {
+            if is_one_character(&step.inserted) {
+                step.kind = Kind::Typed;
+            }
+            self.history.record(step);
+        }
     }
 
     fn target(&self, range: Option<Range<usize>>) -> Range<usize> {
@@ -465,6 +552,10 @@ impl TextModel {
     pub fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(r.start)..self.offset_from_utf16(r.end)
     }
+}
+
+fn is_one_character(text: &str) -> bool {
+    text.graphemes(true).count() == 1
 }
 
 /// What a field tells its owner.
@@ -688,6 +779,18 @@ impl TextInput {
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.model.replace(None, &text);
+            self.changed(window, cx);
+        }
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.undo() {
+            self.changed(window, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.redo() {
             self.changed(window, cx);
         }
     }
@@ -927,6 +1030,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::cancel))
@@ -1296,6 +1401,129 @@ mod tests {
         short.replace(None, "!");
         short.set_text("Title");
         assert!(!short.refused());
+    }
+
+    fn type_into(m: &mut TextModel, text: &str) {
+        for c in text.graphemes(true) {
+            m.replace(None, c);
+        }
+    }
+
+    /// Every text an undo leaves, down to the last one.
+    fn undone(m: &mut TextModel) -> Vec<String> {
+        std::iter::from_fn(|| m.undo().then(|| m.text().to_string())).collect()
+    }
+
+    #[test]
+    fn typing_undoes_by_words_and_comes_back() {
+        let mut m = TextModel::new("", true);
+        type_into(&mut m, "Day one  in\nKyoto");
+        assert_eq!(undone(&mut m), ["Day one  in\n", "Day one  ", "Day ", ""]);
+        assert!(!m.undo(), "nothing is left");
+        assert_eq!(m.text(), "");
+        assert!(m.redo() && m.redo());
+        assert_eq!(m.text(), "Day one  ");
+        assert_eq!(m.cursor(), m.text().len());
+        // Typing on drops what was undone.
+        type_into(&mut m, "!");
+        assert!(!m.redo());
+        assert_eq!(undone(&mut m), ["Day one  ", "Day ", ""]);
+    }
+
+    #[test]
+    fn a_moved_caret_a_commit_and_a_new_text_end_the_step() {
+        let mut m = TextModel::new("", false);
+        type_into(&mut m, "ab");
+        m.left(false);
+        m.right(false);
+        type_into(&mut m, "cd");
+        m.commit();
+        type_into(&mut m, "ef");
+        assert_eq!(undone(&mut m), ["abcd", "ab", ""]);
+        // Another text from the owner has nothing to do with these steps.
+        m.set_text("Other");
+        assert!(!m.undo() && !m.redo());
+        type_into(&mut m, "s");
+        m.revert();
+        assert_eq!(m.text(), "Other");
+        assert!(!m.undo());
+    }
+
+    #[test]
+    fn erasing_undoes_by_runs_and_selections_come_back_selected() {
+        let mut m = TextModel::new("Kyoto night", false);
+        m.move_to(5);
+        m.backspace();
+        m.backspace();
+        m.delete();
+        m.delete();
+        assert_eq!(m.text(), "Kyoight");
+        // At the ends there is nothing to erase, and so nothing to undo.
+        m.move_to(0);
+        m.backspace();
+        assert!(m.undo());
+        assert_eq!((m.text(), m.cursor()), ("Kyoto night", 5));
+
+        // A paste over a selection is one step, apart from the typing around it.
+        type_into(&mut m, "!");
+        m.move_to(5);
+        m.select_to(0);
+        m.replace(None, "Osaka, Nara");
+        type_into(&mut m, "?");
+        assert!(m.undo() && m.undo());
+        assert_eq!((m.text(), m.selected_text()), ("Kyoto! night", "Kyoto"));
+        assert_eq!(m.cursor(), 0, "the caret is back at the end it was at");
+        assert!(m.redo());
+        assert_eq!(m.text(), "Osaka, Nara! night");
+        assert_eq!(undone(&mut m), ["Kyoto! night", "Kyoto night"]);
+        // Typing over a selection starts with that selection.
+        m.select_all();
+        type_into(&mut m, "Uji");
+        assert_eq!(undone(&mut m), ["Kyoto night"]);
+    }
+
+    #[test]
+    fn what_an_input_method_composed_undoes_as_one_step() {
+        let mut m = TextModel::new("Day ", false);
+        for partial in ["k", "か", "かn", "かんじ"] {
+            m.replace_and_mark(None, partial, None);
+        }
+        m.replace(None, "漢字");
+        m.replace(None, " ");
+        assert_eq!(undone(&mut m), ["Day 漢字", "Day "]);
+        assert!(m.redo());
+        assert_eq!(m.text(), "Day 漢字");
+
+        // Undone while still composing: the composition goes, not what was there before.
+        m.replace_and_mark(None, "さ", None);
+        m.replace_and_mark(None, "さく", None);
+        assert!(m.undo());
+        assert_eq!((m.text(), m.marked_range()), ("Day 漢字", None));
+
+        // A composition the user cancelled leaves nothing to undo.
+        m.set_text("x");
+        m.replace_and_mark(None, "か", None);
+        m.replace_and_mark(None, "", None);
+        assert!(!m.undo());
+
+        // Accented letters come through a composition too, and group into their word.
+        m.set_text("");
+        type_into(&mut m, "caf");
+        m.replace_and_mark(None, "´", None);
+        m.replace(None, "é");
+        type_into(&mut m, "s");
+        assert_eq!(undone(&mut m), [""]);
+    }
+
+    #[test]
+    fn undo_brings_text_back_whole_when_there_is_less_room() {
+        let mut m = TextModel::new("Kyoto night", false).with_max_chars(20);
+        m.select_all();
+        m.replace(None, "");
+        m.set_max_chars(5);
+        assert!(m.undo());
+        assert_eq!(m.text(), "Kyoto night");
+        assert!(m.refused(), "the field says it is too long");
     }
 
     /// The input method composes in place: marked text replaces itself until it is committed
