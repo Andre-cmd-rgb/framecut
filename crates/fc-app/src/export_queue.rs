@@ -31,6 +31,8 @@ pub struct Outcome {
     /// Output seconds per second of work.
     pub speed: f64,
     pub warnings: Vec<String>,
+    /// The name it was to have, if someone took that while it was exported.
+    pub lost_name: Option<String>,
 }
 
 impl From<&ExportReport> for Outcome {
@@ -40,6 +42,7 @@ impl From<&ExportReport> for Outcome {
             wall: r.wall,
             speed: r.speed,
             warnings: r.warnings.clone(),
+            lost_name: None,
         }
     }
 }
@@ -132,7 +135,7 @@ pub struct Job<S> {
     pub source: S,
     pub preset: Preset,
     /// Where the file goes. A name taken since it was queued moves it to the next free one
-    /// when it starts.
+    /// when it starts, and one taken while it runs when it is done.
     pub output: PathBuf,
     /// The user chose to export without waiting for power.
     pub on_battery: bool,
@@ -308,7 +311,14 @@ impl<S> ExportQueue<S> {
         let cancelling = job.state == JobState::Cancelling;
         let next = match event {
             // A cancel that came too late: the file is complete and at its place.
-            ExportEvent::Finished(report) => JobState::Done(report.as_ref().into()),
+            ExportEvent::Finished(report) => {
+                let lost_name = (job.output != report.output).then(|| job.file_name());
+                job.output = report.output.clone();
+                JobState::Done(Outcome {
+                    lost_name,
+                    ..report.as_ref().into()
+                })
+            }
             ExportEvent::Cancelled => JobState::Cancelled,
             ExportEvent::Failed(why) if cancelling => {
                 // No file either way, which is what was asked for.
@@ -519,17 +529,21 @@ pub fn activity_text(activity: Activity) -> Option<String> {
 }
 
 /// What quitting now would lose, as a question with its two answers (stay first); nothing to
-/// ask when no export runs or waits.
+/// ask when no export runs or waits, nor is `checked` before it joins them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuitQuestion {
     pub text: String,
     pub answers: [&'static str; 2],
 }
 
-pub fn quit_question<S>(queue: &ExportQueue<S>) -> Option<QuitQuestion> {
+pub fn quit_question<S>(queue: &ExportQueue<S>, checked: bool) -> Option<QuitQuestion> {
     let waiting = queue.pending().count();
     let running = queue.active().is_some();
     let (text, stay) = match (running, waiting) {
+        (false, 0) if checked => (
+            "An export is about to start. Quit without it?".to_string(),
+            "Keep exporting",
+        ),
         (false, 0) => return None,
         (true, 0) => (
             "An export is running. Quit and cancel it?".to_string(),
@@ -613,8 +627,12 @@ mod tests {
     }
 
     fn finished(warnings: &[&str]) -> ExportEvent {
+        finished_as("film.mp4", warnings)
+    }
+
+    fn finished_as(output: &str, warnings: &[&str]) -> ExportEvent {
         ExportEvent::Finished(Box::new(ExportReport {
-            output: "film.mp4".into(),
+            output: output.into(),
             preset: PRESET,
             frames: 240,
             duration: Time::from_secs_int(10),
@@ -712,6 +730,24 @@ mod tests {
             Change::Nothing
         );
         assert!(matches!(state(&q, id), JobState::Done(o) if o.warnings.is_empty()));
+    }
+
+    /// Another program took the name during the export: the row shows the file there is.
+    #[test]
+    fn a_finished_job_names_the_file_it_became() {
+        let (mut q, ids) = queue(&["Trip.mp4", "b.mp4"], PLUGGED);
+        q.start_next(PLUGGED);
+        q.apply(
+            ids[0],
+            &finished_as("Trip (2).mp4", &["the name was taken"]),
+        );
+        let job = q.get(ids[0]).unwrap();
+        assert_eq!(job.file_name(), "Trip (2).mp4");
+        assert!(matches!(&job.state, JobState::Done(o)
+            if o.lost_name.as_deref() == Some("Trip.mp4")));
+        q.start_next(PLUGGED);
+        q.apply(ids[1], &finished_as("b.mp4", &[]));
+        assert!(matches!(state(&q, ids[1]), JobState::Done(o) if o.lost_name.is_none()));
     }
 
     #[test]
@@ -877,9 +913,14 @@ mod tests {
 
     #[test]
     fn quitting_asks_about_what_would_be_lost() {
-        let ask = |q: &ExportQueue<()>| quit_question(q).map(|a| (a.text, a.answers[0]));
+        let ask = |q: &ExportQueue<()>| quit_question(q, false).map(|a| (a.text, a.answers[0]));
         let (mut q, ids) = queue(&[], PLUGGED);
         assert!(ids.is_empty() && ask(&q).is_none());
+        // Export was pressed, and the timeline is still being checked.
+        assert_eq!(
+            quit_question(&q, true).unwrap().text,
+            "An export is about to start. Quit without it?"
+        );
         let first = q.add((), PRESET, "a.mp4".into(), false, BATTERY);
         assert_eq!(
             ask(&q).unwrap(),

@@ -7,18 +7,22 @@
 //! wait a moment for it when Framecut has to end.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fc_core::MediaId;
-use fc_export::{CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob};
+use fc_export::{
+    CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, MayReplace,
+};
 use fc_media::ProviderRegistry;
 use fc_platform::FileId;
 use fc_playback::{ResolvedSource, SourceResolver};
 use fc_power::{PowerProfile, PreviewCeiling};
 
-use crate::export_checks::{CheckCache, Known, MediaFacts, Problem, Request, Snapshot, check};
+use crate::export_checks::{
+    CheckCache, Checked, Known, MediaFacts, Problem, Request, Snapshot, check, is_protected,
+};
 
 /// Creating, naming, comparing and removing files the way this platform does it safely.
 const PLATFORM_FILES: ExportFiles = ExportFiles {
@@ -40,12 +44,33 @@ pub struct Current {
     pub media: Arc<HashMap<MediaId, MediaFacts>>,
 }
 
+/// Files that became part of a project while exports wait and run: none of them is replaced,
+/// not even one the user said to replace before it was footage. Clones share the list.
+#[derive(Debug, Clone, Default)]
+pub struct NewFiles(Arc<Mutex<HashSet<PathBuf>>>);
+
+impl NewFiles {
+    fn files(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn add(&self, files: &[PathBuf]) {
+        self.files().extend(files.iter().cloned());
+    }
+
+    fn list(&self) -> Vec<PathBuf> {
+        self.files().iter().cloned().collect()
+    }
+}
+
 /// An export whose turn has come.
 #[derive(Debug, Clone)]
 pub struct Start {
     pub request: Request,
     /// The files of the project that is open now, whichever it is: never written either.
     pub protected: Arc<[PathBuf]>,
+    /// Those a project got since the export was asked for, or gets while it runs.
+    pub new_files: NewFiles,
     pub current: Option<Current>,
     pub providers: ProviderRegistry,
     pub profile: PowerProfile,
@@ -58,6 +83,14 @@ pub enum RunEvent {
     /// The file it writes, decided now that it starts.
     Output(PathBuf),
     Export(ExportEvent),
+}
+
+impl RunEvent {
+    /// It ended: nothing is reported after this.
+    pub fn is_last(&self) -> bool {
+        use ExportEvent::{Cancelled, Failed, Finished};
+        matches!(self, RunEvent::Export(Finished(_) | Failed(_) | Cancelled))
+    }
 }
 
 /// Sources that were offline when the snapshot was taken and are back (relinked, or their
@@ -218,10 +251,12 @@ pub fn start(start: Start, report: impl Fn(RunEvent) + Send + 'static) -> Runnin
     running
 }
 
-/// `request` for `fc-export`, writing `output`.
+/// `request` for `fc-export`, writing `output`. `new_files`: see [`Start`].
 fn job(
     request: &Request,
     output: PathBuf,
+    replaces: bool,
+    new_files: NewFiles,
     providers: ProviderRegistry,
     profile: PowerProfile,
 ) -> (ExportJob, ExportContext) {
@@ -232,7 +267,15 @@ fn job(
         request.preset,
         output,
     );
-    job.overwrite = request.replace;
+    // The film may take hours: whoever takes the name meanwhile keeps it, and the film goes
+    // next to it.
+    job.or_next_name = true;
+    job.overwrite = replaces;
+    job.may_replace = request.replace.clone().map(|found| {
+        MayReplace::new(move |path: &Path| {
+            found.is_at(path) && !is_protected(path, &new_files.list())
+        })
+    });
     job.protected = snapshot.protected.to_vec();
     let context = ExportContext {
         providers,
@@ -252,10 +295,12 @@ fn job(
 pub fn refusals(
     request: &Request,
     output: PathBuf,
+    replaces: bool,
     providers: ProviderRegistry,
     profile: PowerProfile,
 ) -> Vec<Problem> {
-    let (job, context) = job(request, output, providers, profile);
+    let new = NewFiles::default();
+    let (job, context) = job(request, output, replaces, new, providers, profile);
     match fc_export::preflight(&job, &context, &CancelToken::new()) {
         Ok(found) => {
             let text = |p: &fc_export::Problem| Problem::Refused(p.to_string());
@@ -271,6 +316,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     let Start {
         mut request,
         protected,
+        new_files,
         current,
         providers,
         profile,
@@ -278,6 +324,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     } = start;
     let mut files: Vec<PathBuf> = request.snapshot.protected.to_vec();
     files.extend(protected.iter().cloned());
+    files.extend(new_files.list());
     files.sort();
     files.dedup();
     request.snapshot.protected = files.into();
@@ -286,17 +333,23 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     }
 
     let checked = check(&request, &mut CheckCache::default(), true);
-    let output = match (checked.problems.first(), checked.output) {
-        (None, Some(output)) => output,
-        (problem, _) => {
-            let texts: Vec<String> = checked.problems.iter().map(Problem::text).collect();
+    let (output, replaces) = match checked {
+        Checked {
+            output: Some(output),
+            replaces,
+            ref problems,
+            ..
+        } if problems.is_empty() => (output, replaces),
+        Checked { problems, .. } => {
+            let texts: Vec<String> = problems.iter().map(Problem::text).collect();
             log::warn!("the export did not start: {}", texts.join(" "));
-            return ExportEvent::Failed(problem.unwrap_or(&Problem::Folder).text());
+            let first = problems.first().unwrap_or(&Problem::Folder);
+            return ExportEvent::Failed(first.text());
         }
     };
     tell(RunEvent::Output(output.clone()));
 
-    let (job, context) = job(&request, output, providers, profile);
+    let (job, context) = job(&request, output, replaces, new_files, providers, profile);
     let handle = {
         // Held while the job starts, so a cancel comes either before it or reaches it.
         let mut control = shared.control();
@@ -330,6 +383,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export_checks::Found;
     use crate::testing::{TempDir, registry};
     use fc_core::{FrameRate, Time};
     use fc_export::{FrameRenderer, PARTIAL_MARKER, Preset};
@@ -379,7 +433,7 @@ mod tests {
             preset: Preset::MasterProRes422Hq,
             folder: folder.to_path_buf(),
             name: "Trip".into(),
-            replace: false,
+            replace: None,
             reserved: Vec::new(),
         }
     }
@@ -394,6 +448,7 @@ mod tests {
         let start_ = Start {
             request,
             protected: Arc::new([]),
+            new_files: NewFiles::default(),
             current: None,
             providers: registry(),
             profile: profile(),
@@ -424,6 +479,11 @@ mod tests {
         (output, n, end.expect("the end is always reported"))
     }
 
+    /// What "Replace it instead" would be about.
+    fn there(request: &Request) -> Option<Found> {
+        check(request, &mut CheckCache::default(), true).there
+    }
+
     fn files(folder: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(folder)
             .unwrap()
@@ -450,9 +510,49 @@ mod tests {
         }
         // Replacing on purpose.
         let mut again = request(dir.path(), 2);
-        again.replace = true;
+        again.replace = there(&again);
         let (_, events) = begin(again, LAUNCH);
         assert!(matches!(finish(&events).2, ExportEvent::Finished(r) if r.frames == 2));
+        assert_eq!(files(dir.path()), ["Trip (2).mov", "Trip.mov"]);
+    }
+
+    /// The user said to replace a film, then took that film into a project while the export ran.
+    /// It is footage now: the export goes next to it.
+    #[test]
+    fn a_file_that_became_footage_meanwhile_is_not_replaced() {
+        let dir = TempDir::new("run-new-files");
+        let film = dir.path().join("Trip.mov");
+        std::fs::write(&film, b"the last cut").unwrap();
+        let mut again = request(dir.path(), 3);
+        again.replace = there(&again);
+        assert!(again.replace.is_some());
+        let new_files = NewFiles::default();
+        let (tx, events) = channel();
+        let start_ = Start {
+            request: again,
+            protected: Arc::new([]),
+            new_files: new_files.clone(),
+            current: None,
+            providers: registry(),
+            profile: profile(),
+            launch: LAUNCH,
+        };
+        let _running = start(start_, move |e| {
+            if matches!(e, RunEvent::Export(ExportEvent::Started { .. })) {
+                new_files.add(std::slice::from_ref(&film));
+            }
+            let _ = tx.send(e);
+        });
+        let (output, _, end) = finish(&events);
+        assert_eq!(output, Some(dir.path().join("Trip.mov")), "as asked for");
+        let ExportEvent::Finished(report) = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(report.output, dir.path().join("Trip (2).mov"));
+        assert_eq!(
+            std::fs::read(dir.path().join("Trip.mov")).unwrap(),
+            b"the last cut"
+        );
         assert_eq!(files(dir.path()), ["Trip (2).mov", "Trip.mov"]);
     }
 
@@ -465,23 +565,14 @@ mod tests {
         let mut request = request(dir.path(), 2);
         let output = dir.path().join("Trip.mov");
         let ask = |request: &Request| {
-            let found = refusals(request, output.clone(), registry(), profile());
+            let found = refusals(request, output.clone(), false, registry(), profile());
             found.iter().map(Problem::text).collect::<Vec<_>>()
         };
         assert_eq!(ask(&request), [""; 0]);
         assert_eq!(files(dir.path()), [""; 0], "it only looks");
 
         let music = dir.path().join("theme.wav");
-        let data = 48_000u32 * 4;
-        let mut wav = Vec::from(*b"RIFF");
-        wav.extend((36 + data).to_le_bytes());
-        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-        wav.extend(48_000u32.to_le_bytes());
-        wav.extend((48_000u32 * 4).to_le_bytes());
-        wav.extend(b"\x04\0\x10\0data");
-        wav.extend(data.to_le_bytes());
-        wav.resize(wav.len() + data as usize, 0);
-        std::fs::write(&music, wav).unwrap();
+        crate::testing::write_silence(&music, 1);
         let mut project = Project::new();
         let media = project.add_media(&music);
         let seq = crate::demo::add_default_sequence(&mut project);
@@ -534,6 +625,7 @@ mod tests {
         let start = Start {
             request: request(dir.path(), 1),
             protected: Arc::new([]),
+            new_files: NewFiles::default(),
             current: None,
             providers: ProviderRegistry::new(),
             profile: profile(),
@@ -561,10 +653,11 @@ mod tests {
         let film = dir.path().join("Trip.mov");
         std::fs::write(&film, b"footage").unwrap();
         let mut over = request(dir.path(), 1);
-        over.replace = true;
+        over.replace = there(&over);
         let start = Start {
             request: over,
             protected: [film.clone()].into(),
+            new_files: NewFiles::default(),
             current: None,
             providers: ProviderRegistry::new(),
             profile: profile(),

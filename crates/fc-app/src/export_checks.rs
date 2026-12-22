@@ -5,11 +5,12 @@
 //! all problems at once, in the words the page shows. The same function answers for the page
 //! as the user types, again when they press Export, and once more when a queued export's
 //! turn comes. A press also has `fc-export` go through the whole range
-//! ([`refusals`](crate::export_run::refusals)), which costs more: it opens every original. It opens files and folders, so it runs on a background thread, always.
+//! ([`refusals`](crate::export_run::refusals)), which costs more: it opens every original. All of
+//! this opens files and folders, so it runs on a background thread, always.
 //!
 //! An export never lands on another file by itself: a taken name moves to `name (2)`
-//! ([`free_name`]) unless the user ticked "Replace it instead", and a file of the project is
-//! refused either way.
+//! ([`free_name`]) unless the user ticked "Replace it instead" for the file that has it
+//! ([`Found`]), and a file of the project is refused either way.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -85,10 +86,41 @@ pub struct Request {
     pub folder: PathBuf,
     /// Without the extension, as typed.
     pub name: String,
-    /// The user ticked "Replace it instead".
-    pub replace: bool,
+    /// The file the user ticked "Replace it instead" for.
+    pub replace: Option<Found>,
     /// Files exports in the queue are going to write.
     pub reserved: Vec<PathBuf>,
+}
+
+/// A file as it was when the user saw it: consent to replace it is for that file only, not for
+/// one another program or another export puts at its name later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    path: PathBuf,
+    /// Nothing on file systems without file numbers.
+    id: Option<FileId>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Found {
+    /// The file at `path`; nothing for folders and links, which are never replaced.
+    fn at(path: &Path) -> Option<Found> {
+        let meta = fs::symlink_metadata(path)
+            .ok()
+            .filter(fs::Metadata::is_file)?;
+        Some(Found {
+            path: path.to_path_buf(),
+            id: FileId::of_path(path).ok(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    /// Whether `path` still is that file, unchanged. Asks the disk.
+    pub fn is_at(&self, path: &Path) -> bool {
+        self.path == path && Found::at(path).as_ref() == Some(self)
+    }
 }
 
 /// Why an export can't go ahead.
@@ -106,8 +138,6 @@ pub enum Problem {
     Folder,
     /// The output is one of the project's own files.
     Source,
-    /// A folder has the name the file should replace.
-    FolderInTheWay,
     Space {
         need: u64,
         free: u64,
@@ -182,7 +212,6 @@ impl Problem {
             Problem::Source => {
                 "That file is one of this project's sources. Choose another name.".to_string()
             }
-            Problem::FolderInTheWay => "A folder has this name. Choose another name.".to_string(),
             Problem::Space { need, free } => format!(
                 "Not enough space there: the export needs about {}, and {} is free.",
                 size_label(*need),
@@ -228,6 +257,10 @@ pub struct Checked {
     pub output: Option<PathBuf>,
     /// The name is taken, by a file or by an export in the queue.
     pub taken: Option<Taken>,
+    /// The file that has the name, if it is one that can be replaced.
+    pub there: Option<Found>,
+    /// `output` is that file: the user said to replace it.
+    pub replaces: bool,
     /// Everything that stops the export.
     pub problems: Vec<Problem>,
     /// Clips whose colors are an assumption: worth saying, no reason to stop.
@@ -239,7 +272,7 @@ pub struct Checked {
 /// Who has the name the user chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
-    /// A file, which can be replaced.
+    /// Something in the folder: a file, which can be replaced ([`Checked::there`]), or a folder.
     File,
     /// An export that didn't write its file yet.
     Queue,
@@ -375,7 +408,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Whether `path` is one of the project's files: the same file by any name if it is there,
 /// else the place of one that is offline.
-fn is_protected(path: &Path, protected: &[PathBuf]) -> bool {
+pub fn is_protected(path: &Path, protected: &[PathBuf]) -> bool {
     protected.iter().any(|p| same_place(p, path))
         || (path.exists() && protected.iter().any(|p| same_file(p, path)))
 }
@@ -504,7 +537,7 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
     let length = rate.time_of_frame((frames.end - frames.start).max(0));
     let size = estimated_bytes(&request.preset.writer_spec(rate), length);
 
-    let (mut output, mut taken) = (None, None);
+    let mut at = Place::default();
     let name = typed_name(&request.name, request.preset.extension());
     let writable = cache.can_write(&request.folder, fresh);
     match name {
@@ -512,7 +545,7 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
         // Nothing to look for in a folder that isn't there.
         Ok(_) if !writable => {}
         Ok(name) => match place(request, &name) {
-            Ok((path, t)) => (output, taken) = (Some(path), t),
+            Ok(place) => at = place,
             Err(problem) => problems.push(problem),
         },
     }
@@ -585,16 +618,27 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
         problems.push(Problem::Reading(reading));
     }
     Checked {
-        output,
-        taken,
+        output: at.output,
+        taken: at.taken,
+        there: at.there,
+        replaces: at.replaces,
         problems,
         assumed,
         size,
     }
 }
 
+/// Where an export's file goes (see the fields of [`Checked`]).
+#[derive(Default)]
+struct Place {
+    output: Option<PathBuf>,
+    taken: Option<Taken>,
+    there: Option<Found>,
+    replaces: bool,
+}
+
 /// The file `request` writes under `name`, and who has that name.
-fn place(request: &Request, name: &str) -> Result<(PathBuf, Option<Taken>), Problem> {
+fn place(request: &Request, name: &str) -> Result<Place, Problem> {
     let extension = request.preset.extension();
     let protected = &request.snapshot.protected;
     let wanted = request.folder.join(format!("{name}.{extension}"));
@@ -613,19 +657,31 @@ fn place(request: &Request, name: &str) -> Result<(PathBuf, Option<Taken>), Prob
     } else if there(&wanted)? {
         Some(Taken::File)
     } else {
-        return Ok((wanted, None));
+        return Ok(Place {
+            output: Some(wanted),
+            ..Place::default()
+        });
     };
-    if request.replace && taken == Some(Taken::File) {
-        if wanted.is_dir() {
-            return Err(Problem::FolderInTheWay);
-        }
-        return Ok((wanted, taken));
+    let there = Found::at(&wanted).filter(|_| taken == Some(Taken::File));
+    // Another file by now, or changed since: the user didn't say to replace that.
+    if there.is_some() && there == request.replace {
+        return Ok(Place {
+            output: Some(wanted),
+            taken,
+            there,
+            replaces: true,
+        });
     }
     let free = free_name(&request.folder, name, extension, |path| {
         Ok(reserved(path) || exists(path)? || is_protected(path, protected))
     });
     match free {
-        Ok(path) => Ok((path, taken)),
+        Ok(path) => Ok(Place {
+            output: Some(path),
+            taken,
+            there,
+            replaces: false,
+        }),
         Err(e) => {
             log::warn!("no free name for {}: {e}", wanted.display());
             Err(Problem::Folder)
@@ -769,7 +825,7 @@ mod tests {
                 preset: PRESET,
                 folder: self.dir.path().join("out"),
                 name: name.into(),
-                replace: false,
+                replace: None,
                 reserved: Vec::new(),
             }
         }
@@ -845,12 +901,15 @@ mod tests {
         assert!(checked.problems.is_empty());
 
         // Replacing takes the name itself, but never one a queued export writes.
-        request.replace = true;
-        assert_eq!(run(&request).output, Some(out.join("Trip.mp4")));
+        request.replace = checked.there;
+        let replacing = run(&request);
+        assert_eq!(replacing.output, Some(out.join("Trip.mp4")));
+        assert!(replacing.replaces);
         request.reserved.push(out.join("Trip.mp4"));
         let checked = run(&request);
         assert_eq!(checked.output, Some(out.join("Trip (4).mp4")));
-        assert_eq!(checked.taken, Some(Taken::Queue));
+        assert_eq!((checked.taken, checked.there), (Some(Taken::Queue), None));
+        assert!(!checked.replaces);
 
         // Another preset writes another file.
         request.preset = Preset::MasterProRes422Hq;
@@ -859,17 +918,52 @@ mod tests {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
     }
 
+    /// "Replace it instead" is about the file on the page, not about its name.
+    #[test]
+    fn only_the_file_the_user_saw_is_replaced() {
+        let fx = Fixture::new("replace-found", &[&["a.mov"]]);
+        let out = fx.dir.path().join("out");
+        let mut request = fx.request("Trip");
+        let film = out.join("Trip.mp4");
+        fs::write(&film, b"an earlier export").unwrap();
+        request.replace = run(&request).there;
+        assert!(run(&request).replaces);
+        let refused = |request: &Request| {
+            let checked = run(request);
+            assert!(
+                !checked.replaces && checked.problems.is_empty(),
+                "{checked:?}"
+            );
+            assert_eq!(checked.taken, Some(Taken::File));
+            checked.output.unwrap()
+        };
+        // Another export was published there meanwhile, as long as the first.
+        fs::write(out.join("new"), b"a newer export...").unwrap();
+        fs::rename(out.join("new"), &film).unwrap();
+        assert_eq!(refused(&request), out.join("Trip (2).mp4"));
+        // Written over in place.
+        request.replace = run(&request).there;
+        fs::write(&film, b"something else altogether").unwrap();
+        assert_eq!(refused(&request), out.join("Trip (2).mp4"));
+        // Another name or another preset: a file the user said nothing about.
+        request.replace = run(&request).there;
+        fs::write(out.join("Trip.mov"), b"a master").unwrap();
+        fs::write(out.join("Film.mp4"), b"a film").unwrap();
+        let mut other = request.clone();
+        other.preset = Preset::MasterProRes422Hq;
+        assert_eq!(refused(&other), out.join("Trip (2).mov"));
+        request.name = "Film".into();
+        assert_eq!(refused(&request), out.join("Film (2).mp4"));
+    }
+
     #[test]
     fn a_folder_with_the_name_is_never_replaced() {
         let fx = Fixture::new("folder-name", &[&["a.mov"]]);
-        let mut request = fx.request("Trip");
+        let request = fx.request("Trip");
         fs::create_dir(fx.dir.path().join("out").join("Trip.mp4")).unwrap();
         let checked = run(&request);
         assert!(checked.output.unwrap().ends_with("Trip (2).mp4"));
-        request.replace = true;
-        let checked = run(&request);
-        assert_eq!(checked.problems, [Problem::FolderInTheWay]);
-        assert_eq!(checked.output, None);
+        assert_eq!(checked.there, None, "nothing to offer to replace");
     }
 
     #[test]
@@ -877,12 +971,12 @@ mod tests {
         let mut fx = Fixture::new("own-files", &[&["a.mp4", "b.mov"]]);
         let mut request = fx.request("a");
         request.folder = fx.dir.path().join("");
-        for replace in [false, true] {
-            request.replace = replace;
+        for replace in [None, Found::at(&fx.dir.path().join("a.mp4"))] {
+            request.replace = replace.clone();
             for name in ["a", "A", "a.mp4"] {
                 request.name = name.into();
                 let checked = run(&request);
-                assert_eq!(checked.problems, [Problem::Source], "{name} {replace}");
+                assert_eq!(checked.problems, [Problem::Source], "{name} {replace:?}");
                 assert_eq!(checked.output, None);
             }
         }

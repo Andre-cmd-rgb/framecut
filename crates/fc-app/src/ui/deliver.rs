@@ -103,11 +103,7 @@ impl Line {
 
 /// What the page says about the export it describes. `unavailable` is why this machine can't
 /// write the preset, `Some(None)` while that isn't known yet.
-fn lines(
-    checked: Option<&Checked>,
-    replace: bool,
-    unavailable: Option<Option<String>>,
-) -> Vec<Line> {
+fn lines(checked: Option<&Checked>, unavailable: Option<Option<String>>) -> Vec<Line> {
     let mut lines = Vec::new();
     match unavailable {
         Some(Some(reason)) => lines.push(Line {
@@ -130,7 +126,7 @@ fn lines(
     if let (Some(output), Some(taken)) = (&checked.output, checked.taken) {
         let file = crate::export_queue::name_of(output);
         lines.push(Line::info(match taken {
-            Taken::File if replace => {
+            Taken::File if checked.replaces => {
                 format!("This export will replace the file \u{201c}{file}\u{201d}.")
             }
             Taken::File => format!(
@@ -200,11 +196,7 @@ impl Workspace {
             Some(s) if !s.is_available() => Some(Some(s.reason())),
             Some(_) => None,
         };
-        let lines = lines(
-            self.deliver.checked.as_ref(),
-            self.deliver.replace,
-            unavailable,
-        );
+        let lines = lines(self.deliver.checked.as_ref(), unavailable);
         let pressed = self.deliver.is_checking_press();
         let why = if pressed {
             Some(Line::wait("Checking the timeline\u{2026}"))
@@ -453,11 +445,7 @@ impl Workspace {
             c.problems.iter().any(|p| {
                 matches!(
                     p,
-                    Problem::NoName
-                        | Problem::LongName
-                        | Problem::DeviceName(_)
-                        | Problem::Source
-                        | Problem::FolderInTheWay
+                    Problem::NoName | Problem::LongName | Problem::DeviceName(_) | Problem::Source
                 )
             })
         });
@@ -527,12 +515,8 @@ impl Workspace {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let exists = self
-            .deliver
-            .checked
-            .as_ref()
-            .is_some_and(|c| c.taken == Some(Taken::File));
-        let replace = self.deliver.replace;
+        let there = self.deliver.checked.as_ref().and_then(|c| c.there.clone());
+        let replace = self.deliver.replace.is_some();
         let accent = theme.accent;
         div()
             .flex()
@@ -556,7 +540,7 @@ impl Workspace {
                         .tooltip(tooltip(detail, None)),
                 )
             }))
-            .when(exists || replace, |d| {
+            .when_some(there, |d, there| {
                 d.child(
                     div()
                         .id("replace-file")
@@ -579,8 +563,9 @@ impl Workspace {
                                 }),
                         )
                         .child("Replace it instead")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.deliver.replace = !this.deliver.replace;
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let ticked = this.deliver.replace.is_none();
+                            this.deliver.replace = ticked.then(|| there.clone());
                             cx.notify();
                         })),
                 )
@@ -804,6 +789,8 @@ mod tests {
         Checked {
             output: Some("out/Trip.mp4".into()),
             taken: None,
+            there: None,
+            replaces: false,
             problems: Vec::new(),
             assumed: Vec::new(),
             size: 1,
@@ -812,8 +799,8 @@ mod tests {
 
     #[test]
     fn a_clean_check_says_nothing() {
-        assert!(lines(Some(&checked()), false, None).is_empty());
-        assert!(lines(None, false, None).is_empty());
+        assert!(lines(Some(&checked()), None).is_empty());
+        assert!(lines(None, None).is_empty());
     }
 
     #[test]
@@ -821,7 +808,7 @@ mod tests {
         let mut c = checked();
         c.problems = vec![Problem::Offline(vec!["a.mov".into()]), Problem::Reading(2)];
         c.assumed = vec!["b.mov".into(), "c.mov".into()];
-        let all = lines(Some(&c), false, Some(Some("no encoder".into())));
+        let all = lines(Some(&c), Some(Some("no encoder".into())));
         let blocks: Vec<bool> = all.iter().map(|l| l.blocks).collect();
         let errors: Vec<bool> = all.iter().map(|l| l.error).collect();
         assert_eq!(blocks, [true, true, true, false]);
@@ -829,7 +816,7 @@ mod tests {
         assert_eq!(all[0].detail.as_deref(), Some("no encoder"));
         assert_eq!(all[3].text, "The colors of 2 clips are a guess.");
         // Not known yet: no error, but no export either.
-        let all = lines(Some(&checked()), false, Some(None));
+        let all = lines(Some(&checked()), Some(None));
         assert_eq!(all, [Line::wait("Checking encoders\u{2026}")]);
     }
 
@@ -838,21 +825,22 @@ mod tests {
         let mut c = checked();
         c.output = Some("out/Trip (2).mp4".into());
         c.taken = Some(Taken::File);
-        let text = |c: &Checked, replace| {
-            let all = lines(Some(c), replace, None);
+        let text = |c: &Checked| {
+            let all = lines(Some(c), None);
             assert!(all.len() == 1 && !all[0].blocks, "{all:?}");
             all[0].text.clone()
         };
         assert_eq!(
-            text(&c, false),
+            text(&c),
             "A file with this name exists. This export will be saved as \u{201c}Trip (2).mp4\u{201d}."
         );
         c.taken = Some(Taken::Queue);
-        assert!(text(&c, true).contains("in the queue"));
+        assert!(text(&c).contains("in the queue"));
         c.output = Some("out/Trip.mp4".into());
         c.taken = Some(Taken::File);
+        c.replaces = true;
         assert_eq!(
-            text(&c, true),
+            text(&c),
             "This export will replace the file \u{201c}Trip.mp4\u{201d}."
         );
     }

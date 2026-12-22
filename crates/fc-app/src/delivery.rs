@@ -34,13 +34,13 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use crate::export_checks::{
-    self, CheckCache, Checked, Known, MediaFacts, Problem, Request, Snapshot,
+    self, CheckCache, Checked, Found, Known, MediaFacts, Problem, Request, Snapshot,
 };
 use crate::export_queue::{
-    Activity, Change, ExportQueue, JobId, JobState, Outcome, RowAction, clock, quit_question,
+    Activity, Change, ExportQueue, Job, JobId, JobState, Outcome, RowAction, clock, quit_question,
     size_label,
 };
-use crate::export_run::{self, Current, RunEvent, Running, Start};
+use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
 use crate::media::Marks;
 use crate::notice::Notice;
 use crate::project_commands::Then;
@@ -184,7 +184,7 @@ struct CheckKey {
     preset: Preset,
     folder: PathBuf,
     name: String,
-    replace: bool,
+    replace: Option<Found>,
     queue: u64,
     window: u64,
 }
@@ -213,8 +213,8 @@ pub struct Deliver {
     /// The field, once drawn, and what it was last filled with.
     pub name_field: Option<Entity<TextInput>>,
     name_events: Option<Subscription>,
-    /// "Replace it instead": for this name in this folder only.
-    pub replace: bool,
+    /// "Replace it instead": the file it was ticked for.
+    pub replace: Option<Found>,
     /// What the last check found.
     pub checked: Option<Checked>,
     /// What the page needs an answer for: `checked`'s question, unless a check runs.
@@ -225,6 +225,10 @@ pub struct Deliver {
     /// The press of an export button that is being checked.
     press: Option<Task<()>>,
     pub queue: ExportQueue<Request>,
+    /// The files projects got while an export that replaces one waits or runs.
+    new_files: NewFiles,
+    /// The last [`Workspace::project_files`] added to them.
+    followed: Option<Arc<[PathBuf]>>,
     /// Bumped when an export is added, starts, ends or goes.
     queue_rev: u64,
     /// Bumped when the window becomes active: files may have changed meanwhile.
@@ -260,6 +264,9 @@ impl Deliver {
         cx: &mut Context<Workspace>,
     ) -> Deliver {
         let preset = choices.preset.as_deref().and_then(Preset::from_id);
+        // Whatever changes a project's files also redraws.
+        cx.observe_self(|this, _| this.exports_follow_files())
+            .detach();
         Deliver {
             preset: Preset::ALL
                 .iter()
@@ -273,7 +280,7 @@ impl Deliver {
             last_name: choices.name.clone(),
             name_field: None,
             name_events: None,
-            replace: false,
+            replace: None,
             checked: None,
             wanted: None,
             check_task: None,
@@ -281,6 +288,8 @@ impl Deliver {
             own_files: None,
             press: None,
             queue: ExportQueue::default(),
+            new_files: NewFiles::default(),
+            followed: None,
             queue_rev: 0,
             window_rev: 0,
             running: None,
@@ -337,11 +346,15 @@ fn own_files(project: &Project, more: Vec<PathBuf>, file: Option<&Path>) -> Arc<
 }
 
 fn done_notice(file: &str, outcome: &Outcome) -> String {
-    format!(
+    let mut text = format!(
         "Exported {file} ({}) in {}.",
         size_label(outcome.bytes),
         clock(outcome.wall)
-    )
+    );
+    if let Some(name) = &outcome.lost_name {
+        text.push_str(&format!(" The name {name} was taken meanwhile."));
+    }
+    text
 }
 
 impl Workspace {
@@ -495,7 +508,7 @@ impl Workspace {
     fn set_export_name(&mut self, name: String, cx: &mut Context<Self>) {
         if name != self.export_name() {
             self.deliver.typed = Some((self.file.id(), name));
-            self.deliver.replace = false;
+            self.deliver.replace = None;
             cx.notify();
         }
     }
@@ -523,7 +536,7 @@ impl Workspace {
             if let Some(folder) = folder {
                 let _ = this.update(cx, |this, cx| {
                     this.deliver.folder = Some(folder);
-                    this.deliver.replace = false;
+                    this.deliver.replace = None;
                     this.save_settings();
                     cx.notify();
                 });
@@ -579,6 +592,24 @@ impl Workspace {
         files
     }
 
+    /// While an export that replaces a file waits or runs, remembers every file a project gets:
+    /// it may be that very file. Costs nothing otherwise.
+    fn exports_follow_files(&mut self) {
+        let replacing = |j: &Job<Request>| !j.state.is_over() && j.source.replace.is_some();
+        if !self.deliver.queue.jobs().iter().any(replacing) {
+            if self.deliver.followed.take().is_some() {
+                self.deliver.new_files = NewFiles::default();
+            }
+            return;
+        }
+        let files = self.project_files();
+        let followed = self.deliver.followed.as_ref();
+        if !followed.is_some_and(|f| Arc::ptr_eq(f, &files)) {
+            self.deliver.new_files.add(&files);
+            self.deliver.followed = Some(files);
+        }
+    }
+
     /// The export the page describes, of the project as it is now.
     fn export_request(&mut self) -> Request {
         let (range, marked) = self.export_range();
@@ -598,7 +629,7 @@ impl Workspace {
             preset: self.deliver.preset(),
             folder: self.export_folder(),
             name: self.export_name(),
-            replace: self.deliver.replace,
+            replace: self.deliver.replace.clone(),
             reserved: self.deliver.queue.reserved(None),
         }
     }
@@ -614,7 +645,7 @@ impl Workspace {
             preset: self.deliver.preset(),
             folder: self.export_folder(),
             name: self.export_name(),
-            replace: self.deliver.replace,
+            replace: self.deliver.replace.clone(),
             queue: self.deliver.queue_rev,
             window: self.deliver.window_rev,
         }
@@ -641,6 +672,10 @@ impl Workspace {
             let checked = checking.await;
             let _ = this.update(cx, |this, cx| {
                 this.deliver.check_task = None;
+                // The file it was ticked for is gone, changed or not the one with the name.
+                if !checked.replaces && this.deliver.replace == key.replace {
+                    this.deliver.replace = None;
+                }
                 this.deliver.checked = Some(checked);
                 if this.deliver.wanted.as_ref() != Some(&key) {
                     // Asked for something else since: the next drawing starts that.
@@ -697,14 +732,20 @@ impl Workspace {
         let cache = Arc::clone(&self.deliver.cache);
         let on_battery = when.on_battery(self.exports_on_battery());
         let (providers, profile) = (self.deliver.providers.clone(), self.power);
+        let asked = self.check_key();
         let checking = cx.background_executor().spawn(async move {
             let mut checked = {
                 let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 export_checks::check(&request, &mut cache, true)
             };
             if let (true, Some(output)) = (checked.problems.is_empty(), &checked.output) {
-                checked.problems =
-                    export_run::refusals(&request, output.clone(), providers, profile);
+                checked.problems = export_run::refusals(
+                    &request,
+                    output.clone(),
+                    checked.replaces,
+                    providers,
+                    profile,
+                );
             }
             (request, checked)
         });
@@ -716,7 +757,7 @@ impl Workspace {
                     (None, Some(output)) => this.add_export(request, output, on_battery, cx),
                     (problem, _) => {
                         let text = problem.unwrap_or(&Problem::Folder).text();
-                        this.export_refused(checked, &text, cx);
+                        this.export_refused(asked, checked, &text, cx);
                     }
                 }
             });
@@ -724,9 +765,19 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The press found a problem: the page shows it. On another page, a notice does.
-    fn export_refused(&mut self, checked: Checked, why: &str, cx: &mut Context<Self>) {
-        self.deliver.checked = Some(checked);
+    /// The press found a problem: a notice says so, and the page, if it still describes the
+    /// export that was `asked` for.
+    fn export_refused(
+        &mut self,
+        asked: CheckKey,
+        checked: Checked,
+        why: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.check_key() == asked {
+            self.deliver.checked = Some(checked);
+            self.deliver.wanted = Some(asked);
+        }
         self.show_export_notice(Notice::error(why.to_string()), cx);
     }
 
@@ -753,12 +804,12 @@ impl Workspace {
         if deliver
             .typed
             .as_ref()
-            .is_some_and(|(file, _)| *file == self.file.id())
+            .is_some_and(|(file, _)| [self.file.id(), request.snapshot.file] == [*file; 2])
         {
             deliver.last_name = Some((self.project.id().to_string(), request.name.clone()));
         }
         // The next export must not replace this one's file without being told to.
-        deliver.replace = false;
+        deliver.replace = None;
         let preset = request.preset;
         deliver
             .queue
@@ -800,9 +851,11 @@ impl Workspace {
             resolver: self.resolver.clone(),
             media: self.media_facts(),
         });
+        self.exports_follow_files();
         let start = Start {
             request,
             protected: self.project_files(),
+            new_files: self.deliver.new_files.clone(),
             current,
             providers: self.deliver.providers.clone(),
             profile: self.power,
@@ -815,10 +868,11 @@ impl Workspace {
         });
         let events = cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
-                if this
-                    .update(cx, |this, cx| this.export_event(id, event, cx))
-                    .is_err()
-                {
+                // Nothing comes after it, and a retry has the same id: this task must not
+                // tell that one that its thread is gone.
+                let last = event.is_last();
+                let told = this.update(cx, |this, cx| this.export_event(id, event, cx));
+                if last || told.is_err() {
                     return;
                 }
             }
@@ -1090,7 +1144,8 @@ impl Workspace {
         let leave: Then = Box::new(|this, window, cx| {
             this.confirm_discard(window, cx, Box::new(|this, _, cx| this.quit_exports(cx)));
         });
-        let Some(question) = quit_question(&self.deliver.queue) else {
+        let checked = self.deliver.is_checking_press();
+        let Some(question) = quit_question(&self.deliver.queue, checked) else {
             leave(self, window, cx);
             return;
         };
@@ -1111,7 +1166,7 @@ impl Workspace {
 
     /// Whether the window's close button has to ask, or wait, before it closes.
     pub(crate) fn exports_keep_open(&self) -> bool {
-        self.deliver.queue.is_busy()
+        self.deliver.queue.is_busy() || self.deliver.is_checking_press()
     }
 
     /// Everything is decided: cancels the running export and quits when it stopped (or
@@ -1291,8 +1346,17 @@ mod tests {
             wall: Duration::from_secs(431),
             speed: 2.0,
             warnings: Vec::new(),
+            lost_name: None,
         };
         let text = done_notice("Trip.mp4", &outcome);
         assert_eq!(text, "Exported Trip.mp4 (1.3 GB) in 7:11.");
+        let outcome = Outcome {
+            lost_name: Some("Trip.mp4".into()),
+            ..outcome
+        };
+        assert_eq!(
+            done_notice("Trip (2).mp4", &outcome),
+            "Exported Trip (2).mp4 (1.3 GB) in 7:11. The name Trip.mp4 was taken meanwhile."
+        );
     }
 }
