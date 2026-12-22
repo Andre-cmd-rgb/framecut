@@ -361,7 +361,7 @@ fn existing_folder(output: &Path) -> Option<PathBuf> {
 
 /// About how large a file of `duration` in `spec` gets: what its rates allow, plus a little for
 /// the container.
-fn estimated_bytes(spec: &WriterSpec, duration: Time) -> u64 {
+pub fn estimated_bytes(spec: &WriterSpec, duration: Time) -> u64 {
     let v = &spec.video;
     let video_bps = match v.rate {
         RateControl::Vbr { average_bps, .. } => average_bps as f64,

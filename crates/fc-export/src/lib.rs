@@ -46,7 +46,7 @@ pub use job::{
     CancelToken, ExportContext, ExportFiles, ExportJob, ExportThreads, ExportWork, export_threads,
     suggests_queueing,
 };
-pub use preflight::{Preflight, Problem, ProblemKind, preflight};
+pub use preflight::{Preflight, Problem, ProblemKind, estimated_bytes, preflight};
 pub use preset::{Preset, PresetStatus, REC709_LIMITED, available_presets};
 pub use render::FrameRenderer;
 pub use run::{ExportEvent, ExportHandle, ExportProgress, ExportReport, StageTimes, export};

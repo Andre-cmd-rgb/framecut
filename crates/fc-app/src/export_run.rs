@@ -218,6 +218,54 @@ pub fn start(start: Start, report: impl Fn(RunEvent) + Send + 'static) -> Runnin
     running
 }
 
+/// `request` for `fc-export`, writing `output`.
+fn job(
+    request: &Request,
+    output: PathBuf,
+    providers: ProviderRegistry,
+    profile: PowerProfile,
+) -> (ExportJob, ExportContext) {
+    let snapshot = &request.snapshot;
+    let mut job = ExportJob::new(
+        Arc::clone(&snapshot.sequence),
+        snapshot.range.clone(),
+        request.preset,
+        output,
+    );
+    job.overwrite = request.replace;
+    job.protected = snapshot.protected.to_vec();
+    let context = ExportContext {
+        providers,
+        resolver: Arc::clone(&snapshot.resolver),
+        files: PLATFORM_FILES,
+        profile,
+        excluded_encoders: Vec::new(),
+        threads: None,
+    };
+    (job, context)
+}
+
+/// What else would stop `request` when [`check`] found nothing: `fc-export` goes through the
+/// whole range the way the export will and finds clips longer than their file, effects this
+/// version can't apply, or that no encoder works. It opens every original the range uses, so
+/// this is for a press of the button, off the UI thread.
+pub fn refusals(
+    request: &Request,
+    output: PathBuf,
+    providers: ProviderRegistry,
+    profile: PowerProfile,
+) -> Vec<Problem> {
+    let (job, context) = job(request, output, providers, profile);
+    match fc_export::preflight(&job, &context, &CancelToken::new()) {
+        Ok(found) => {
+            let text = |p: &fc_export::Problem| Problem::Refused(p.to_string());
+            found.problems.iter().map(text).collect()
+        }
+        // Only a cancel ends it early, and nobody has this token.
+        Err(e) => vec![Problem::Refused(e.to_string())],
+    }
+}
+
 /// Checks and runs the export; returns how it ended.
 fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     let Start {
@@ -248,24 +296,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     };
     tell(RunEvent::Output(output.clone()));
 
-    let snapshot = &request.snapshot;
-    let mut job = ExportJob::new(
-        Arc::clone(&snapshot.sequence),
-        snapshot.range.clone(),
-        request.preset,
-        output,
-    );
-    job.overwrite = request.replace;
-    job.protected = snapshot.protected.to_vec();
-    let context = ExportContext {
-        providers,
-        resolver: Arc::clone(&snapshot.resolver),
-        files: PLATFORM_FILES,
-        profile,
-        excluded_encoders: Vec::new(),
-        threads: None,
-    };
-
+    let (job, context) = job(&request, output, providers, profile);
     let handle = {
         // Held while the job starts, so a cancel comes either before it or reaches it.
         let mut control = shared.control();
@@ -353,6 +384,11 @@ mod tests {
         }
     }
 
+    fn profile() -> PowerProfile {
+        let machine = MachineInfo::detect();
+        decide(&PowerObservation::DESKTOP, UserOverride::Automatic, machine)
+    }
+
     fn begin(request: Request, launch: Launch) -> (Running, Receiver<RunEvent>) {
         let (tx, rx) = channel();
         let start_ = Start {
@@ -360,11 +396,7 @@ mod tests {
             protected: Arc::new([]),
             current: None,
             providers: registry(),
-            profile: decide(
-                &PowerObservation::DESKTOP,
-                UserOverride::Automatic,
-                MachineInfo::detect(),
-            ),
+            profile: profile(),
             launch,
         };
         let running = start(start_, move |e| {
@@ -424,6 +456,57 @@ mod tests {
         assert_eq!(files(dir.path()), ["Trip (2).mov", "Trip.mov"]);
     }
 
+    /// Music on a picture track: only going through the timeline finds that it shows nothing.
+    #[test]
+    fn a_press_says_what_the_whole_range_would_fail_on() {
+        use fc_color::ProfileRegistry;
+        use fc_timeline::{Edit, NewClip, TrackKind};
+        let dir = TempDir::new("run-refusals");
+        let mut request = request(dir.path(), 2);
+        let output = dir.path().join("Trip.mov");
+        let ask = |request: &Request| {
+            let found = refusals(request, output.clone(), registry(), profile());
+            found.iter().map(Problem::text).collect::<Vec<_>>()
+        };
+        assert_eq!(ask(&request), [""; 0]);
+        assert_eq!(files(dir.path()), [""; 0], "it only looks");
+
+        let music = dir.path().join("theme.wav");
+        let data = 48_000u32 * 4;
+        let mut wav = Vec::from(*b"RIFF");
+        wav.extend((36 + data).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend((48_000u32 * 4).to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend(data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        std::fs::write(&music, wav).unwrap();
+        let mut project = Project::new();
+        let media = project.add_media(&music);
+        let seq = crate::demo::add_default_sequence(&mut project);
+        let sequence = |p: &Project| p.sequence(seq).unwrap().clone();
+        let track = sequence(&project)
+            .tracks_of(TrackKind::Video)
+            .next()
+            .unwrap()
+            .id();
+        let clip = NewClip::new(media, Time::ZERO, Time::from_secs_int(1));
+        let tracks = vec![track];
+        project.apply(seq, Edit::Append { tracks, clip }).unwrap();
+        let mut resolver =
+            fc_playback::ProbeResolver::new(registry(), ProfileRegistry::with_builtins());
+        resolver.insert(media, &music);
+        request.snapshot.sequence = Arc::new(sequence(&project));
+        request.snapshot.resolver = Arc::new(resolver);
+        let found = ask(&request);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("theme.wav") && found[0].ends_with('.'),
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn a_cancelled_export_leaves_nothing() {
         let dir = TempDir::new("run-cancel");
@@ -453,11 +536,7 @@ mod tests {
             protected: Arc::new([]),
             current: None,
             providers: ProviderRegistry::new(),
-            profile: decide(
-                &PowerObservation::DESKTOP,
-                UserOverride::Automatic,
-                MachineInfo::detect(),
-            ),
+            profile: profile(),
             launch: NEVER,
         };
         assert!(matches!(
@@ -488,11 +567,7 @@ mod tests {
             protected: [film.clone()].into(),
             current: None,
             providers: ProviderRegistry::new(),
-            profile: decide(
-                &PowerObservation::DESKTOP,
-                UserOverride::Automatic,
-                MachineInfo::detect(),
-            ),
+            profile: profile(),
             launch: NEVER,
         };
         let end = run(start, &Shared::default(), &|_| {});
