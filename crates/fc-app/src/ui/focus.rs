@@ -260,8 +260,8 @@ fn find_stop<T: PartialEq>(mut step: impl FnMut() -> Option<(T, bool)>) -> bool 
 impl Workspace {
     /// What is open over the page and has the keyboard to itself.
     pub fn overlay_focus(&self) -> Option<&FocusHandle> {
-        if self.palette.is_some() {
-            Some(&self.palette_focus)
+        if let Some(palette) = &self.palette {
+            Some(palette.focus())
         } else if self.menu.is_some() {
             Some(&self.menu_focus)
         } else if self.report.is_some() {
@@ -300,7 +300,10 @@ impl Workspace {
             Some((at, allowed))
         });
         if found {
-            show_focused(window, cx);
+            // The only stop there is has nothing to show, nor text to select once more.
+            if window.focused(cx) != before {
+                show_focused(window, cx);
+            }
         } else if let Some(before) = before {
             window.focus(&before, cx);
         }

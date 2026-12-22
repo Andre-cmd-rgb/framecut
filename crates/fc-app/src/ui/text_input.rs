@@ -579,7 +579,10 @@ pub struct TextInput {
     placeholder: SharedString,
     /// What the field is for, to screen readers.
     name: SharedString,
+    description: Option<SharedString>,
     mono: bool,
+    /// Without a box of its own, in the text size around it.
+    bare: bool,
     /// Drawn with an error border (the owner's validation said no).
     invalid: bool,
     /// Lines placed at the last paint, and where, for the mouse and the IME.
@@ -619,7 +622,9 @@ impl TextInput {
             model,
             placeholder: SharedString::default(),
             name: SharedString::default(),
+            description: None,
             mono: false,
+            bare: false,
             invalid: false,
             layout: Vec::new(),
             scroll: 0.0,
@@ -648,6 +653,17 @@ impl TextInput {
 
     pub fn set_name(&mut self, name: impl Into<SharedString>) {
         self.name = name.into();
+    }
+
+    /// What more there is to say about it: the list entry that `Enter` takes.
+    pub fn set_description(&mut self, description: Option<SharedString>) {
+        self.description = description;
+    }
+
+    /// Draws no box, for a field that is part of something larger.
+    pub fn bare(mut self) -> TextInput {
+        self.bare = true;
+        self
     }
 
     /// Monospace digits, for timecode.
@@ -1035,6 +1051,7 @@ impl Render for TextInput {
             .aria_label(self.name.clone())
             .aria_value(self.model.text().to_string())
             .aria_placeholder(self.placeholder.clone())
+            .when_some(self.description.clone(), |d, text| d.aria_description(text))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|this, show: &ShowControl, window, cx| {
                 // Tab came here: typing replaces the text, as in other apps.
@@ -1072,13 +1089,19 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(LINE_H * lines))
-            .px(px(PAD_X))
-            .rounded(px(3.))
-            .bg(theme.sunken)
-            .border_1()
-            .border_color(border)
             .overflow_hidden()
-            .text_size(px(TEXT_SMALL))
+            .border_1()
+            .map(|d| {
+                if self.bare {
+                    d.border_color(gpui::transparent_black())
+                } else {
+                    d.px(px(PAD_X))
+                        .rounded(px(3.))
+                        .bg(theme.sunken)
+                        .border_color(border)
+                        .text_size(px(TEXT_SMALL))
+                }
+            })
             .child(TextElement { input: cx.entity() })
     }
 }
@@ -1148,7 +1171,7 @@ impl Element for TextElement {
         } else {
             style.font()
         };
-        let font_size = px(TEXT_SMALL);
+        let font_size = style.font_size.to_pixels(window.rem_size());
         let empty = model.text().is_empty();
         let focused = input.focus.is_focused(window);
         let top = bounds.top() + px(TEXT_TOP);

@@ -58,6 +58,7 @@ use crate::transport::{
 };
 use crate::ui::inspector::InspectorUi;
 use crate::ui::menu::Menu;
+use crate::ui::palette::PaletteState;
 use crate::ui::panel::Panels;
 use crate::ui::timecode_entry::TimecodeEntry;
 use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
@@ -172,11 +173,6 @@ pub struct TimelineUi {
     pub edit: EditUi,
 }
 
-pub struct PaletteState {
-    pub query: String,
-    pub selected: usize,
-}
-
 pub struct WorkspaceInit {
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
@@ -194,7 +190,6 @@ pub struct WorkspaceInit {
 
 pub struct Workspace {
     pub editor_focus: FocusHandle,
-    pub palette_focus: FocusHandle,
     pub project: Project,
     /// Where the project is saved and whether it has unsaved changes.
     pub file: ProjectFile,
@@ -343,7 +338,6 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, init: WorkspaceInit) -> Workspace {
         let editor_focus = cx.focus_handle();
-        let palette_focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
         let report_focus = cx.focus_handle();
         window.focus(&editor_focus, cx);
@@ -506,7 +500,6 @@ impl Workspace {
             .map_or(FrameRate::FPS_24, Sequence::frame_rate);
         let mut ws = Workspace {
             editor_focus,
-            palette_focus,
             project,
             file,
             seq: 0,
@@ -1566,19 +1559,6 @@ impl Workspace {
     }
 
     // ----- Commands (see commands.rs for keys) ----------------------------------------------
-
-    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() {
-            window.focus(&self.editor_focus, cx);
-        } else {
-            self.palette = Some(PaletteState {
-                query: String::new(),
-                selected: 0,
-            });
-            window.focus(&self.palette_focus, cx);
-        }
-        cx.notify();
-    }
 
     pub fn show_media_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_page(Page::Media, window, cx);
