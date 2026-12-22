@@ -5,7 +5,8 @@
 //! rates, and cameras drift below the rate on the label. Stepping, marks and the scrub bar go
 //! by the times in the file ([`fc_media::FrameTimes`]), read once per clip on a thread
 //! ([`PictureTimes`]). Until they are known, or when no provider can read them, the clip's
-//! nominal frame grid stands in, and a mark set then is as good as the nominal rate is.
+//! nominal frame grid stands in; marks set on it move to the pictures they were set on once
+//! those are known ([`SourceGrid::settle`]).
 //!
 //! The engine plays the clip as a one-clip sequence on a nominal grid, one tick a frame. Each
 //! tick shows the picture on screen half a frame into it, so rounded or drifting timestamps
@@ -24,6 +25,7 @@ use fc_media::{DecodeControl, FrameTimes, ProviderRegistry};
 use futures::channel::oneshot;
 use gpui::Context;
 
+use crate::media::Marks;
 use crate::transport::{Listener, Program, Transport, TransportStatus, TransportSubscription};
 use crate::workspace::{ViewerMode, Workspace};
 
@@ -143,6 +145,37 @@ impl SourceGrid {
     /// The last picture.
     pub fn last(&self) -> Time {
         self.begin(self.count() - 1)
+    }
+
+    /// `marks`, with those set on the nominal grid moved to the pictures that were on screen
+    /// then: each nominal frame shows the one in its middle. A mark where a picture starts
+    /// stays: it was most likely set on that one.
+    pub fn settle(&self, marks: Marks) -> Marks {
+        let half = half(self.rate.frame_duration());
+        let settled = |t: Time| self.picture_at(t) == t || t == self.begin(self.count());
+        let mark_in = |t: Time| {
+            if settled(t) {
+                t
+            } else {
+                self.picture_at(t + half)
+            }
+        };
+        let mark_out = |t: Time| {
+            if settled(t) {
+                return t;
+            }
+            let end = self.picture_end(t - half);
+            // Not past the clip's length, as when it was set.
+            if t <= self.duration {
+                end.min(self.duration)
+            } else {
+                end
+            }
+        };
+        Marks {
+            mark_in: marks.mark_in.map(mark_in),
+            mark_out: marks.mark_out.map(mark_out),
+        }
     }
 
     /// The source time a program tick shows when the program starts nowhere special.
@@ -518,8 +551,17 @@ impl Workspace {
     ) {
         // What a nominal frame shows is the picture on screen in its middle.
         let shown = self.source_time + half(self.source_frame_rate().frame_duration());
+        let known = pictures.is_some();
         if !self.source_transport.set_pictures(id, pictures) {
             return;
+        }
+        if known && let Some(marks) = self.marks.get_mut(&id) {
+            let settled = self.source_transport.grid().settle(*marks);
+            if *marks != settled {
+                *marks = settled;
+                self.marks_rev += 1;
+                cx.notify();
+            }
         }
         if self.source_rate.is_zero() {
             self.seek_source(shown, cx);
@@ -774,6 +816,38 @@ mod tests {
             inner.program.borrow().as_ref().unwrap().duration(),
             frame(91)
         );
+    }
+
+    #[test]
+    fn marks_set_before_the_times_are_known_move_to_their_pictures() {
+        let rate = FrameRate::FPS_30;
+        let duration = at(3066);
+        let nominal = SourceGrid::new(rate, duration, None);
+        let read = SourceGrid::new(rate, duration, Some(pictures(&PHONE, 33)));
+        let marks = |i, o| Marks {
+            mark_in: Some(i),
+            mark_out: Some(o),
+        };
+        let shown = |n| rate.time_of_frame(n) + half(rate.frame_duration());
+        for (a, b) in [(1, 2), (4, 11), (11, 13), (0, 90)] {
+            // Marked while frame `a` and then `b` of the nominal grid were on screen.
+            let set = marks(
+                rate.time_of_frame(a),
+                nominal.picture_end(rate.time_of_frame(b)),
+            );
+            let moved = read.settle(set);
+            assert_eq!(moved.mark_in, Some(read.picture_at(shown(a))), "{a}");
+            let end = read.picture_end(shown(b)).min(duration);
+            assert_eq!(moved.mark_out, Some(end), "{b}");
+            assert!(moved.range(None).is_some());
+            assert_eq!(read.settle(moved), moved, "moves once");
+        }
+        // Marks on pictures stay, on the shortest and at the end too.
+        for (i, o) in [(441, 450), (100, 108), (3033, 3066)] {
+            let m = marks(at(i), at(o));
+            assert_eq!(read.settle(m), m);
+        }
+        assert_eq!(read.settle(Marks::default()), Marks::default());
     }
 
     /// Records when each picture shown starts, on the file's clock.
