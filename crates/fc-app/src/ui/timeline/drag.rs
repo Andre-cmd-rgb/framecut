@@ -326,11 +326,7 @@ impl Workspace {
                 snapped = Some(to);
             }
         }
-        if drag.active && asked == drag.asked && snapped == self.tl.edit.snapped {
-            return;
-        }
         let first = !drag.active;
-        (drag.active, drag.asked) = (true, asked);
         // Asked of the model with the drag set aside, as both belong to the workspace.
         let (kind, origin) = (drag.kind.clone(), drag.origin);
         let mut limits = std::mem::take(&mut drag.limits);
@@ -355,16 +351,23 @@ impl Workspace {
         );
         let why = why.map(str::to_string);
         self.tl.edit.preview = preview;
-        self.tl.edit.snapped = snapped.filter(|_| frames == asked);
+        let snapped = snapped.filter(|_| frames == asked);
+        let mut moves = first;
         if let Some(TimelineDrag::Edge(drag)) = &mut self.tl.drag {
-            (drag.limits, drag.frames) = (limits, frames);
+            drag.limits = limits;
+            moves = drag.reached(asked, frames);
         }
         if first {
             self.timeline_transport.pause();
         }
-        self.preview_edit(edit(frames).as_ref(), cx);
-        self.tl.edit.limit = why;
-        self.show_dragged_edge();
+        if moves {
+            self.preview_edit(edit(frames).as_ref(), cx);
+            self.show_dragged_edge();
+        } else if self.tl.edit.limit != why || self.tl.edit.snapped != snapped {
+            self.tl.edit.revision += 1;
+            cx.notify();
+        }
+        (self.tl.edit.limit, self.tl.edit.snapped) = (why, snapped);
     }
 
     pub fn timeline_drag_end(&mut self, cx: &mut Context<Self>) {

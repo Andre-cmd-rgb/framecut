@@ -234,6 +234,14 @@ impl EdgeDrag {
         })
     }
 
+    /// The pointer asks for `asked` frames and the model allows `frames`. Returns whether that
+    /// is anything new to show: past its limit the edge stays, however far the pointer goes on.
+    pub fn reached(&mut self, asked: i64, frames: i64) -> bool {
+        let moves = !self.active || frames != self.frames || asked.signum() != self.asked.signum();
+        (self.active, self.asked, self.frames) = (true, asked, frames);
+        moves
+    }
+
     /// Where the edge is `frames` further.
     pub fn at(&self, frames: i64, rate: FrameRate) -> Time {
         moved(self.origin, frames, rate)
@@ -295,6 +303,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Only another frame is worth a preview: a pointer that goes on past the limit moves
+    /// nothing.
+    #[test]
+    fn an_edge_at_its_limit_stays_there() {
+        let p = crate::demo::demo().project;
+        let seq = p.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let roll = EdgeKind::Roll {
+            clip: v1.clips()[0].id,
+        };
+        let mut drag = EdgeDrag::new(roll, Pixels::ZERO, seq).unwrap();
+        assert!(drag.reached(0, 0), "the drag begins");
+        assert!(drag.reached(5, 5));
+        assert!(drag.reached(9, 7), "stopped at 7");
+        for asked in [10, 500, 8, 7] {
+            assert!(!drag.reached(asked, 7), "{asked}");
+        }
+        assert!(drag.reached(6, 6));
+        assert_eq!((drag.asked, drag.frames), (6, 6));
+        // Held on both sides: it stops on the other one.
+        assert!(drag.reached(3, 0));
+        assert!(drag.reached(-3, 0));
+        assert!(!drag.reached(-9, 0));
     }
 
     /// The demo's first cut with a transition of `spec` on it: the project, the transition and
