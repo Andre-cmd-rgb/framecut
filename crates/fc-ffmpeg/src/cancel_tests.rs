@@ -439,3 +439,17 @@ fn frames_of_one_time_are_counted_from_before_the_first() {
     assert!(!Goal::At(at(8)).is_late(at(8)));
     assert!(Goal::At(at(8)).is_late(at(9)));
 }
+
+#[test]
+fn a_seek_turns_back_only_as_far_as_it_landed() {
+    let Some(f) = Clip::new(Encoder::H264).write("turns-back") else {
+        return;
+    };
+    let mut s = open(&f, 1);
+    s.start_seek(Goal::At(at(44)));
+    s.restore(&DecodeControl::none()).unwrap();
+    // At the keyframe before, picture 36, with nothing decoded: what is ahead starts there.
+    assert!(!s.go_on_toward(at(35)));
+    assert!(s.go_on_toward(at(36)));
+    assert_eq!(s.next_frame().unwrap().unwrap().pts, at(36));
+}
