@@ -17,10 +17,10 @@ use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::grade::LutCache;
-use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
+use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
-    Clip, Created, Edit, EditError, NewClip, Project, Sequence, TrackFlags, TrackKind,
+    Clip, Created, Edit, EditError, NO_MEDIA, NewClip, Project, Sequence, TrackFlags, TrackKind,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
@@ -29,11 +29,16 @@ use gpui::{
     SharedString, Subscription, Task, Window,
 };
 
+use crate::commands;
 use crate::demo;
+use crate::devices::{DeviceReport, Devices, Playback, PlaybackEvents};
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
+use crate::held_keys::HeldKeys;
+use crate::levels::LevelEditor;
 use crate::library::{self, HeadKey, Library, LibraryEvent};
-use crate::media::{Marks, MediaItem};
+use crate::live_edit::LiveEdit;
+use crate::media::{Marks, MediaItem, whole_frames};
 use crate::names;
 use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
@@ -44,17 +49,20 @@ use crate::recovery::RecoveryBar;
 use crate::resolver::CatalogResolver;
 use crate::selection::TimelineSelection;
 use crate::settings::{Layout, Settings};
+use crate::source_frames::{PictureTimes, SourceTransport};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
+use crate::title_editor::TitleEditor;
 use crate::transport::{
-    Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, judge,
-    pump_updates, shuttle,
+    Program, Slot, Transport, TransportStatus, TransportSubscription, judge, pump_updates, shuttle,
 };
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
-use crate::ui::timeline::{LaneCache, TimelineDrag};
+use crate::ui::timecode_entry::TimecodeEntry;
+use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
+use crate::waveforms::Waveforms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -160,6 +168,7 @@ pub struct TimelineUi {
     /// Scrolls while a scrub is held past the lanes' edge, by how far past.
     pub autoscroll: Option<Task<()>>,
     pub autoscroll_over: f64,
+    pub edit: EditUi,
 }
 
 pub struct PaletteState {
@@ -214,6 +223,10 @@ pub struct Workspace {
     /// The source viewer's latest seek, sent with the next frame, and the last one sent.
     pub(crate) source_seek: Option<Time>,
     pub(crate) source_seek_target: Option<Time>,
+    /// The transport keys that are down.
+    pub held_keys: HeldKeys,
+    /// The timecode being typed to go to, if one is.
+    pub timecode_entry: Option<TimecodeEntry>,
     /// Source trim bar bounds from the last layout, in window coordinates.
     pub scrub_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub palette: Option<PaletteState>,
@@ -256,6 +269,14 @@ pub struct Workspace {
     pub grade: GradeEditor,
     /// Grade slider tracks from the last layout, in window coordinates.
     pub grade_sliders: Rc<RefCell<HashMap<GradeField, Bounds<Pixels>>>>,
+    /// The inspector's opacity, gain and fade controls.
+    pub levels: LevelEditor,
+    /// The uncommitted change shown on the clips and in the viewer.
+    pub live: LiveEdit,
+    /// The inspector's text and color fields for the selected title or solid color.
+    pub title: TitleEditor,
+    /// The waveforms of the project's sound.
+    pub waves: Waveforms,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -286,17 +307,23 @@ pub struct Workspace {
     pub(crate) after_saves: Option<Then>,
     pub(crate) window_title: String,
     pub(crate) settings_path: Option<PathBuf>,
+    /// What is known of the graphics device and the sound output.
+    pub(crate) devices: Devices,
+    pub(crate) playback_events: PlaybackEvents,
     pub(crate) timeline_transport: Rc<dyn Transport>,
-    pub(crate) source_transport: Rc<dyn Transport>,
+    pub(crate) source_transport: Rc<SourceTransport>,
+    pub(crate) picture_times: PictureTimes,
     shuttle_hint_shown: bool,
     /// Clears the notice when its time is up; replaced (so cancelled) with the notice.
     notice_task: Option<Task<()>>,
     _power: PowerWatch,
-    _transport_subscriptions: Vec<TransportSubscription>,
+    pub(crate) transport_subscriptions: Vec<TransportSubscription>,
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
     _visibility: Subscription,
     _value_blur: Subscription,
+    _focus_lost: Subscription,
+    _keys: [Subscription; 2],
     _quit: Subscription,
     /// This session's diagnostics: logs, crash markers and reports (`None` without a log
     /// folder).
@@ -328,7 +355,8 @@ impl Workspace {
         };
         let file = ProjectFile::new(if init.demo { "Demo" } else { "Untitled" });
 
-        let power_watch = init.power;
+        let mut power_watch = init.power;
+        let sleep_task = power_watch.follow_sleep(cx);
         let power = power_watch.policy.current();
         let providers = init.providers;
 
@@ -355,47 +383,35 @@ impl Workspace {
             }
         });
 
-        // The engine presents into the platform surface. Without one, a stub clock stands in.
+        let waves = Waveforms::new(
+            providers.clone(),
+            library::cache_dir(),
+            &power,
+            init.settings.waveforms,
+            cx,
+        );
+
+        // The engine presents into the platform surface (see `devices.rs` for none).
         let surface = SurfaceLink::new(init.surface);
         let resolver = Arc::new(CatalogResolver::default());
-        let hub = surface.sink().map(|sink| {
-            PlaybackHub::new(
-                sink,
-                providers.clone(),
-                power,
-                Arc::clone(&resolver) as _,
-                EngineConfig::default(),
-            )
-        });
-        let (timeline_transport, source_transport): (Rc<dyn Transport>, Rc<dyn Transport>) =
-            match &hub {
-                Some(h) => (
-                    Rc::new(h.transport(Slot::Timeline)),
-                    Rc::new(h.transport(Slot::Source)),
-                ),
-                None => {
-                    let make = |cx: &App| -> Rc<dyn Transport> {
-                        Rc::new(StubTransport::new(
-                            cx.foreground_executor().clone(),
-                            cx.background_executor().clone(),
-                        ))
-                    };
-                    (make(cx), make(cx))
-                }
-            };
 
-        // Transport updates may come from any thread; forward them to the UI.
+        // Playback reports from its own threads; these forward to the UI.
         let (status_tx, status_rx) = mpsc::unbounded::<(Slot, TransportStatus)>();
-        let mut subscriptions = Vec::new();
-        for (slot, transport) in [
-            (Slot::Timeline, &timeline_transport),
-            (Slot::Source, &source_transport),
-        ] {
-            let tx = status_tx.clone();
-            subscriptions.push(transport.subscribe(Box::new(move |status| {
-                let _ = tx.unbounded_send((slot, status));
-            })));
-        }
+        let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
+        let (devices_tx, mut devices_rx) = mpsc::unbounded::<DeviceReport>();
+        let playback_events = PlaybackEvents {
+            status: status_tx,
+            health: health_tx,
+            devices: devices_tx,
+        };
+        let playback = Playback::new(
+            &surface,
+            providers.clone(),
+            power,
+            Arc::clone(&resolver) as _,
+            &playback_events,
+            cx,
+        );
         let transport_task = cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             pump_updates(
@@ -409,14 +425,6 @@ impl Workspace {
             .await;
         });
 
-        // Health changes come from the engine's present thread, rarely (the engine holds a state
-        // for seconds before leaving it), never per frame.
-        let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
-        if let Some(h) = &hub {
-            h.on_health(move |health| {
-                let _ = health_tx.unbounded_send(health);
-            });
-        }
         let health_task = cx.spawn(async move |this, cx| {
             while let Some(mut health) = health_rx.next().await {
                 while let Ok(next) = health_rx.try_recv() {
@@ -424,6 +432,17 @@ impl Workspace {
                 }
                 if this
                     .update(cx, |this, cx| this.set_health(health, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let devices_task = cx.spawn(async move |this, cx| {
+            while let Some(report) = devices_rx.next().await {
+                if this
+                    .update(cx, |this, cx| this.device_report(report, cx))
                     .is_err()
                 {
                     break;
@@ -456,18 +475,27 @@ impl Workspace {
             this.set_on_screen(visibility.is_visible(), cx);
         });
 
-        // A value field that loses the keyboard stops drawing as focused.
-        let value_blur = cx.on_blur(&value_focus, window, |this, _, cx| {
+        let keys = cx.observe_keystrokes(Self::key_pressed);
+        let activation = cx.observe_window_activation(window, |this, _, _| this.forget_held_keys());
+
+        // A value field that loses the keyboard stops drawing as focused. When it is gone with
+        // what it edited, nothing took the keyboard: it goes back to the editor.
+        let value_blur = cx.on_blur(&value_focus, window, |this, window, cx| {
+            if this.value_focus.is_focused(window) {
+                window.focus(&this.editor_focus, cx);
+            }
             if this.values.focused.take().is_some() {
                 cx.notify();
             }
         });
+        let focus_lost = cx.on_focus_lost(window, Self::focus_lost);
         let panels = Panels::new(cx);
 
         // Quitting without the user having decided about unsaved changes (the operating
         // system ends the session) writes them to the recovery copy first, on this thread:
         // GPUI calls this before it closes the window, and nothing may run after it.
-        let quit = cx.on_app_quit(|this, _| {
+        let quit = cx.on_app_quit(|this, cx| {
+            this.commit_title_draft(cx);
             this.write_recovery_at_quit();
             async {}
         });
@@ -519,12 +547,15 @@ impl Workspace {
                 scrub_targets: Vec::new(),
                 autoscroll: None,
                 autoscroll_over: 0.0,
+                edit: EditUi::default(),
             },
             layout: init.settings.layout,
             divider_drag: None,
             scrubbing_source: false,
             source_seek: None,
             source_seek_target: None,
+            held_keys: HeldKeys::default(),
+            timecode_entry: None,
             scrub_bounds: Rc::new(Cell::new(Bounds::default())),
             palette: None,
             inspector_tab: InspectorTab::Cut,
@@ -550,10 +581,14 @@ impl Workspace {
             library,
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
+            levels: LevelEditor::default(),
+            live: LiveEdit::default(),
+            title: TitleEditor::default(),
+            waves,
             shown: None,
             resolver,
             luts: LutCache::default(),
-            hub,
+            hub: playback.hub,
             health: PlaybackHealth::default(),
             alerts: Default::default(),
             recovery: RecoveryBar::default(),
@@ -566,16 +601,28 @@ impl Workspace {
             after_saves: None,
             window_title: String::new(),
             settings_path: init.settings_path,
-            timeline_transport,
-            source_transport,
+            devices: Devices::default(),
+            playback_events,
+            timeline_transport: playback.timeline,
+            source_transport: playback.source,
+            picture_times: PictureTimes::default(),
             shuttle_hint_shown: false,
             notice_task: None,
             _power: power_watch,
-            _transport_subscriptions: subscriptions,
-            _tasks: vec![transport_task, power_task, library_task, health_task],
+            transport_subscriptions: playback.subscriptions,
+            _tasks: vec![
+                transport_task,
+                power_task,
+                sleep_task,
+                library_task,
+                health_task,
+                devices_task,
+            ],
             _appearance: appearance,
             _visibility: visibility,
             _value_blur: value_blur,
+            _focus_lost: focus_lost,
+            _keys: [keys, activation],
             _quit: quit,
             diag: init.diag,
             report: None,
@@ -584,9 +631,10 @@ impl Workspace {
             crash_dumps: init.settings.crash_dumps,
             decode_detail: None,
         };
+        ws.note_surface();
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
-        ws.reload_source_program();
+        ws.reload_source_program(cx);
         ws.sync_viewer();
         if let Some(path) = init.open {
             ws.open_project_at(path, window, cx);
@@ -646,10 +694,10 @@ impl Workspace {
         }
     }
 
-    fn transport(&self, which: ViewerMode) -> &Rc<dyn Transport> {
+    fn transport(&self, which: ViewerMode) -> Rc<dyn Transport> {
         match which {
-            ViewerMode::Source => &self.source_transport,
-            ViewerMode::Timeline => &self.timeline_transport,
+            ViewerMode::Source => Rc::clone(&self.source_transport) as _,
+            ViewerMode::Timeline => Rc::clone(&self.timeline_transport),
         }
     }
 
@@ -701,6 +749,10 @@ impl Workspace {
         source_in: Time,
         request: bool,
     ) -> Option<Arc<RenderImage>> {
+        // Titles and solid colors have no file to take a frame from.
+        if media == NO_MEDIA {
+            return None;
+        }
         if source_in <= Time::ZERO {
             return self.thumbnail_image(media);
         }
@@ -739,8 +791,8 @@ impl Workspace {
     }
 
     /// `V1`, `V2`, `A1`...
-    pub fn track_label(&self, track: TrackId) -> String {
-        names::track_label(self.sequence(), track)
+    pub fn track_title(&self, track: TrackId) -> String {
+        names::track_title(self.sequence(), track)
     }
 
     fn first_track(&self, kind: TrackKind) -> Option<TrackId> {
@@ -856,7 +908,8 @@ impl Workspace {
             // While a scrub or a seek is on its way, the playhead already shows where it
             // goes; positions of frames asked for before it are stale.
             let scrubbing = matches!(self.tl.drag, Some(TimelineDrag::Playhead))
-                || self.tl.pending_seek.is_some();
+                || self.tl.pending_seek.is_some()
+                || self.tl.edit.view.is_away();
             // The frame the last seek shows: the transport clamps a seek to its program
             // (after an append the playhead asks for the end, and gets the last frame).
             let awaited = self
@@ -917,12 +970,15 @@ impl Workspace {
             .flatten()
             .unwrap_or_else(|| self.sequence().clone());
         self.timeline_transport.load(Program::Timeline(seq));
+        self.tl.edit.view.reloaded();
+        self.live.reloaded();
     }
 
-    fn reload_source_program(&mut self) {
+    pub(crate) fn reload_source_program(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.selected_item() else {
             // Nothing selected (an empty project): show nothing, not the last clip.
             self.source_transport.unload();
+            self.picture_times.cancel();
             return;
         };
         let program = Program::Source {
@@ -934,8 +990,11 @@ impl Workspace {
                 .catalog
                 .get(m.id)
                 .is_some_and(|e| e.original.description.audio().is_some()),
+            // The transport picks it.
+            offset: Time::ZERO,
         };
         self.source_transport.load(program);
+        self.read_picture_times(cx);
     }
 
     /// Puts the program the viewer shows into the engine.
@@ -946,9 +1005,13 @@ impl Workspace {
     /// Applies one edit as one undo step. Says why in the status bar and returns `None` if
     /// refused.
     pub fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) -> Option<Created> {
+        self.commit_title_draft(cx);
         match self.project.apply(self.seq, edit.clone()) {
             Ok(created) => {
                 self.after_project_change(cx);
+                if let Some(text) = crate::transitions::removed_notice(&edit, &created) {
+                    self.show_notice(Notice::info(text).with_action("Undo", Workspace::undo), cx);
+                }
                 Some(created)
             }
             Err(e) => {
@@ -961,16 +1024,20 @@ impl Workspace {
 
     /// Plain words for a refused edit, naming clips and tracks as the timeline does.
     pub fn edit_error_text(&self, edit: &Edit, e: &EditError, cx: &App) -> String {
-        let keys = crate::commands::command_for::<crate::commands::ToggleLinkedSelection>()
-            .and_then(|c| crate::commands::shortcut(c, self.is_mac(cx)))
+        self.with_names(cx, |names| edit_error_text(edit, e, names))
+    }
+
+    /// Runs `f` with the names messages use for clips and tracks.
+    pub fn with_names<R>(&self, cx: &App, f: impl FnOnce(&ErrorNames) -> R) -> R {
+        let keys = commands::command_for::<commands::ToggleLinkedSelection>()
+            .and_then(|c| commands::shortcut(c, self.is_mac(cx)))
             .unwrap_or_default();
-        let names = ErrorNames {
+        f(&ErrorNames {
             project: &self.project,
             seq: self.seq,
             media: &self.media,
             linked_keys: &keys,
-        };
-        edit_error_text(edit, e, &names)
+        })
     }
 
     fn after_project_change(&mut self, cx: &mut Context<Self>) {
@@ -979,11 +1046,22 @@ impl Workspace {
             .sequence(self.seq)
             .expect("the open sequence exists");
         self.selection.retain_existing(seq);
+        // What a drag in progress, of a clip or of a value, would do was worked out for the
+        // project before this.
+        if self.tl.drag != Some(TimelineDrag::Playhead) && !self.cancel_drag(cx) {
+            self.end_preview(cx);
+        }
+        // So was the edge a keyboard trim still shows in the viewer.
+        self.end_trim_view();
         // A notice describes the state before this change; its Undo would undo this one.
         if self.notices.clear() {
             self.notice_task = None;
         }
         self.prune_head_frames();
+        // A change still being dragged was worked out for the project before this one.
+        self.levels.drop_drags();
+        self.values.drop_scrub();
+        self.live = LiveEdit::default();
         self.reload_timeline_program();
         self.project_changed(cx);
         cx.notify();
@@ -1034,7 +1112,7 @@ impl Workspace {
 
     /// The window became visible or was minimized or covered. Hidden, the viewer skips
     /// frames and regrades (playback and sound go on); visible again, it catches up.
-    fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
         self.surface.set_on_screen(on_screen);
         if let Some(h) = &self.hub {
             h.set_on_screen(on_screen);
@@ -1049,6 +1127,7 @@ impl Workspace {
             let settings = Settings {
                 layout: self.layout,
                 crash_dumps: self.crash_dumps,
+                waveforms: self.waves.on,
             };
             if let Err(e) = settings.save(path) {
                 log::warn!("cannot save settings to {}: {e}", path.display());
@@ -1057,10 +1136,25 @@ impl Workspace {
     }
 
     /// The engine's playback health changed. Redraws only when it did.
-    fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
+    pub(crate) fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
         if self.health != health {
+            let at_risk = self.health.at_risk;
+            self.waves.hold(health.at_risk);
             self.health = health;
+            if at_risk != health.at_risk {
+                self.library.set_power_profile(&self.library_power());
+            }
             cx.notify();
+        }
+    }
+
+    /// What the thumbnails and imports may use: the profile, less its background work while
+    /// playback struggles to show every frame on time.
+    fn library_power(&self) -> PowerProfile {
+        if self.health.at_risk {
+            self.power.without_background()
+        } else {
+            self.power
         }
     }
 
@@ -1076,7 +1170,8 @@ impl Workspace {
         if let Some(h) = &self.hub {
             h.set_profile(profile);
         }
-        self.library.set_power_profile(&profile);
+        self.library.set_power_profile(&self.library_power());
+        self.waves.set_power_profile(&profile);
         self.library_rev += 1;
         let paused = self.timeline_rate.is_zero() && self.source_rate.is_zero();
         if self.effective_quality() != quality && paused {
@@ -1110,23 +1205,30 @@ impl Workspace {
     }
 
     pub fn seek_source(&mut self, time: Time, cx: &mut Context<Self>) {
-        let rate = self.source_frame_rate();
-        let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
+        let t = self.source_transport.frame_at(time);
         self.source_time = t;
         self.source_seek = Some(t);
         cx.notify();
     }
 
-    fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+    pub(crate) fn seek_viewer(&mut self, time: Time, cx: &mut Context<Self>) {
+        if self.trim_held() {
+            return;
+        }
         match self.effective_viewer() {
             ViewerMode::Source => self.seek_source(time, cx),
             ViewerMode::Timeline => {
                 self.seek_timeline(time, cx);
-                let width = f64::from(f32::from(self.tl.lanes.get().size.width));
-                if width > 0.0 {
-                    self.tl.scale.reveal(self.playhead, width);
-                }
+                self.reveal_playhead();
             }
+        }
+    }
+
+    /// Scrolls the timeline to its playhead if that is out of sight.
+    pub(crate) fn reveal_playhead(&mut self) {
+        let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+        if width > 0.0 {
+            self.tl.scale.reveal(self.playhead, width);
         }
     }
 
@@ -1136,6 +1238,7 @@ impl Workspace {
             self.transport(self.viewer_mode).pause();
             self.viewer_mode = mode;
             self.sync_viewer();
+            self.read_picture_times(cx);
             cx.notify();
         }
     }
@@ -1149,6 +1252,7 @@ impl Workspace {
         if self.effective_viewer() != before {
             self.transport(before).pause();
             self.sync_viewer();
+            self.read_picture_times(cx);
         }
         if page == Page::Color {
             self.inspector_tab = InspectorTab::Color;
@@ -1169,7 +1273,7 @@ impl Workspace {
             self.source_time = Time::ZERO;
             self.source_seek = None;
             self.source_seek_target = None;
-            self.reload_source_program();
+            self.reload_source_program(cx);
             self.source_transport.seek(Time::ZERO);
         }
         self.verify_when_opened(id);
@@ -1198,6 +1302,7 @@ impl Workspace {
         } else if !self.selection.contains_clip(id) {
             self.selection = TimelineSelection::clips_from(group);
         }
+        self.focus_track_of(id, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         cx.notify();
     }
@@ -1242,6 +1347,7 @@ impl Workspace {
                     ImportEvent::Clip { clip, .. } => {
                         let (id, added) = self.library.add_clip(&mut self.project, *clip);
                         project_changed |= added;
+                        self.waves.file_read(id);
                         changed.insert(id);
                     }
                     ImportEvent::Verified { original, pairing } => {
@@ -1309,7 +1415,7 @@ impl Workspace {
         self.refresh_resolver(Some(&changed));
         self.library_rev += 1;
         if self.selected_media.is_some_and(|id| changed.contains(&id)) {
-            self.reload_source_program();
+            self.reload_source_program(cx);
         }
         cx.notify();
     }
@@ -1359,7 +1465,7 @@ impl Workspace {
     /// The time on screen. While playing it comes from the transport itself (the UI's copy
     /// trails it by up to a redraw); paused, the UI's copy is already where the last seek goes,
     /// ahead of the engine.
-    fn live_time(&self, mode: ViewerMode) -> Time {
+    pub(crate) fn live_time(&self, mode: ViewerMode) -> Time {
         match mode {
             ViewerMode::Timeline if self.timeline_rate.is_zero() => return self.playhead,
             ViewerMode::Source if self.source_rate.is_zero() => return self.source_time,
@@ -1368,11 +1474,23 @@ impl Workspace {
         self.transport(mode).status().time
     }
 
+    /// Pauses both programs, whichever plays.
+    pub(crate) fn pause_all(&mut self, cx: &mut Context<Self>) {
+        self.timeline_transport.pause();
+        self.source_transport.pause();
+        cx.notify();
+    }
+
     fn step_frames(&mut self, frames: i64, cx: &mut Context<Self>) {
         let mode = self.effective_viewer();
         self.transport(mode).pause();
         let rate = self.viewer_rate();
         let t = self.live_time(mode);
+        if mode == ViewerMode::Source {
+            let target = self.source_transport.grid().step(t, frames);
+            self.seek_source(target, cx);
+            return;
+        }
         let index = rate.frame_at(t, Rounding::Down) + frames;
         let mut target = rate.time_of_frame(index.max(0));
         let end = self.viewer_duration();
@@ -1383,27 +1501,58 @@ impl Workspace {
         self.seek_viewer(target, cx);
     }
 
-    /// J/K/L. The engine plays forwards at 1× only for now: L plays at 1×, and J steps back
-    /// one second per press instead of playing backwards.
+    /// One second on, or back with `seconds` negative.
+    fn step_seconds(&mut self, seconds: i64, cx: &mut Context<Self>) {
+        if self.effective_viewer() == ViewerMode::Source {
+            self.source_transport.pause();
+            let t = self.live_time(ViewerMode::Source);
+            let by = Time::from_secs_int(seconds);
+            let target = self.source_transport.grid().jump(t, by);
+            self.seek_source(target, cx);
+        } else {
+            let fps = crate::timecode::nominal_fps(self.viewer_rate());
+            self.step_frames(seconds * fps, cx);
+        }
+    }
+
+    /// J/K/L. With K held, J and L step one frame. The engine plays forwards at 1× only for
+    /// now: L plays at 1×, and J steps back one second per press instead of playing backwards.
     fn shuttle_to(&mut self, forward: Option<bool>, cx: &mut Context<Self>) {
-        self.flush_seek();
+        if let Some(f) = forward
+            && self.held_keys.holds::<commands::ShuttleStop>()
+        {
+            self.step_frames(if f { 1 } else { -1 }, cx);
+            return;
+        }
+        if !self.can_play(cx) || !self.ready_transport() {
+            return;
+        }
         let mode = self.effective_viewer();
-        let transport = Rc::clone(self.transport(mode));
+        let transport = self.transport(mode);
         match forward {
             None => transport.pause(),
             Some(f) => {
                 let (_, rate) = self.viewer_time();
                 let next = shuttle(rate, f);
-                if transport.supports_rate(next) {
-                    transport.play(next);
+                let repeated = if f {
+                    self.held_keys.holds::<commands::ShuttleForward>()
+                } else {
+                    self.held_keys.holds::<commands::ShuttleReverse>()
+                };
+                if next.is_zero() {
+                    transport.pause();
+                } else if transport.supports_rate(next) {
+                    // Each press changes the speed; holding the key keeps it.
+                    if !repeated {
+                        transport.play(next);
+                    }
                 } else if f {
                     if rate != Rational::ONE {
                         transport.play(Rational::ONE);
                     }
                     self.shuttle_hint(cx);
                 } else {
-                    let second = crate::timecode::nominal_fps(self.viewer_rate());
-                    self.step_frames(-second, cx);
+                    self.step_seconds(-1, cx);
                     self.shuttle_hint(cx);
                 }
             }
@@ -1454,9 +1603,14 @@ impl Workspace {
     }
 
     pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.flush_seek();
+        if self.held_keys.holds::<commands::PlayPause>()
+            || !self.can_play(cx)
+            || !self.ready_transport()
+        {
+            return;
+        }
         let mode = self.effective_viewer();
-        let transport = Rc::clone(self.transport(mode));
+        let transport = self.transport(mode);
         if transport.status().rate.is_zero() {
             transport.play(Rational::ONE);
         } else {
@@ -1486,13 +1640,11 @@ impl Workspace {
     }
 
     pub fn step_back_second(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let fps = crate::timecode::nominal_fps(self.viewer_rate());
-        self.step_frames(-fps, cx);
+        self.step_seconds(-1, cx);
     }
 
     pub fn step_forward_second(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let fps = crate::timecode::nominal_fps(self.viewer_rate());
-        self.step_frames(fps, cx);
+        self.step_seconds(1, cx);
     }
 
     fn jump_points(&self) -> Vec<Time> {
@@ -1520,6 +1672,7 @@ impl Workspace {
         if let Some(p) = self.jump_points().into_iter().rev().find(|p| *p < t) {
             self.transport(self.effective_viewer()).pause();
             self.seek_viewer(p, cx);
+            self.follow_edit_point(cx);
         }
     }
 
@@ -1529,6 +1682,7 @@ impl Workspace {
         if let Some(p) = self.jump_points().into_iter().find(|p| *p > t && *p < end) {
             self.transport(self.effective_viewer()).pause();
             self.seek_viewer(p, cx);
+            self.follow_edit_point(cx);
         }
     }
 
@@ -1539,6 +1693,11 @@ impl Workspace {
 
     pub fn go_to_end(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.transport(self.effective_viewer()).pause();
+        if self.effective_viewer() == ViewerMode::Source {
+            let last = self.source_transport.grid().last();
+            self.seek_source(last, cx);
+            return;
+        }
         let end = self.viewer_duration();
         let rate = self.viewer_rate();
         let last = rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0));
@@ -1565,6 +1724,11 @@ impl Workspace {
                     self.show_message("Select a clip in the media browser first", true, cx);
                     return;
                 };
+                // Out is exclusive: it marks the end of the picture under the playhead, which
+                // is not after the clip's.
+                let end = self.source_transport.grid().picture_end(t);
+                let length = self.viewer_duration();
+                let out = if t < length { end.min(length) } else { end };
                 let marks = self.marks.entry(id).or_default();
                 if is_in {
                     marks.mark_in = Some(t);
@@ -1572,8 +1736,6 @@ impl Workspace {
                         marks.mark_out = None;
                     }
                 } else {
-                    // Out is exclusive: it marks the end of the frame under the playhead.
-                    let out = t + rate.frame_duration();
                     marks.mark_out = Some(out);
                     if marks.mark_in.is_some_and(|i| i >= out) {
                         marks.mark_in = None;
@@ -1620,7 +1782,7 @@ impl Workspace {
             return;
         };
         let marks = self.marks.get(&item.id).copied().unwrap_or_default();
-        let Some((start, end)) = marks.range(item.duration) else {
+        let Some(range) = marks.range(item.duration) else {
             let why = if item.duration.is_none() {
                 "its length is not known yet; mark in and out first"
             } else {
@@ -1632,15 +1794,14 @@ impl Workspace {
         self.verify_when_opened(item.id);
         let rate = self.rate();
         // Whole sequence frames, so later edits stay on the grid.
-        let frames = rate.frame_at(end - start, Rounding::Down).max(1);
-        let duration = rate.time_of_frame(frames);
+        let duration = rate.time_of_frame(whole_frames(range, item.duration, rate));
         let tracks: Vec<TrackId> = [TrackKind::Video, TrackKind::Audio]
             .into_iter()
             .filter_map(|k| self.first_track(k))
             .collect();
         let edit = Edit::Append {
             tracks,
-            clip: NewClip::new(item.id, start, duration),
+            clip: NewClip::new(item.id, range.0, duration),
         };
         if let Some(created) = self.apply_edit(edit, cx)
             && let Some(first) = created
@@ -1745,6 +1906,7 @@ impl Workspace {
     }
 
     pub fn undo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         let label = self.project.undo_label();
         if self.project.undo() {
             self.after_project_change(cx);
@@ -1753,6 +1915,7 @@ impl Workspace {
     }
 
     pub fn redo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         let label = self.project.redo_label();
         if self.project.redo() {
             self.after_project_change(cx);
@@ -1773,8 +1936,7 @@ impl Workspace {
 
     /// Esc: cancels a drag without applying it, else clears the selection.
     pub fn deselect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tl.drag.take().is_some() {
-            cx.notify();
+        if self.cancel_drag(cx) || self.cancel_level(cx) {
             return;
         }
         if self.selection.clear() {
@@ -1903,7 +2065,9 @@ impl Workspace {
             hub.clear();
         }
         self.timeline_transport.pause();
-        self.source_transport.pause();
+        // Media ids restart: nothing known about the old clip is about the new one.
+        self.source_transport.unload();
+        self.picture_times.clear();
         self.project = project;
         self.file = file;
         self.media = media;
@@ -1914,15 +2078,22 @@ impl Workspace {
         self.head_frames.clear();
         self.shots_shown = None;
         self.library.clear();
+        self.waves.clear();
         self.library_rev += 1;
         self.marks_rev += 1;
         self.menu = None;
         self.tl.scroll_y = 0.0;
+        self.tl.drag = None;
+        self.tl.edit.reset();
         self.tl.pending_seek = None;
         self.tl.seek_target = None;
         self.source_seek = None;
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
+        self.levels.drop_drags();
+        self.values = ValueEdit::default();
+        self.live = LiveEdit::default();
+        self.drop_title_fields(window);
         self.autosave_task = None;
         // The old project's autosave trouble is not this one's (yet).
         self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);
@@ -1939,7 +2110,7 @@ impl Workspace {
         // before the new programs, so no id ever resolves to the old project's files.
         self.refresh_resolver(None);
         self.reload_timeline_program();
-        self.reload_source_program();
+        self.reload_source_program(cx);
         self.timeline_transport.seek(Time::ZERO);
         self.source_transport.seek(Time::ZERO);
         self.set_page(Page::Edit, window, cx);

@@ -38,10 +38,11 @@ use crate::{
 };
 
 /// What FFmpeg's I/O interrupt callback checks during a cancellable call: the generation
-/// counter of that call's control and the value it must keep. Shared by the session and,
-/// through a raw pointer, its inputs, which it must outlive; only atomics are read.
+/// counter of that call's control and the value it must keep. Shared by whoever opens the
+/// inputs and, through a raw pointer, the inputs, which it must outlive; only atomics are
+/// read.
 #[derive(Debug, Default)]
-struct Interrupt {
+pub(crate) struct Interrupt {
     /// Null outside cancellable calls.
     generation: AtomicPtr<AtomicU64>,
     expected: AtomicU64,
@@ -54,7 +55,7 @@ struct Interrupt {
 
 impl Interrupt {
     /// The callback for an input that `this` outlives.
-    fn callback(this: &Arc<Interrupt>) -> ffi::AVIOInterruptCB {
+    pub(crate) fn callback(this: &Arc<Interrupt>) -> ffi::AVIOInterruptCB {
         ffi::AVIOInterruptCB {
             callback: Some(interrupted),
             opaque: Arc::as_ptr(this) as *mut c_void,
@@ -87,13 +88,13 @@ unsafe extern "C" fn interrupted(opaque: *mut c_void) -> c_int {
 
 /// Lets `control` interrupt FFmpeg's I/O until dropped. Borrows both, so that neither the
 /// callback's state nor the counter it reads can go away meanwhile.
-struct Armed<'a> {
+pub(crate) struct Armed<'a> {
     interrupt: &'a Interrupt,
     _control: PhantomData<&'a DecodeControl>,
 }
 
 impl<'a> Armed<'a> {
-    fn new(interrupt: &'a Interrupt, control: &'a DecodeControl) -> Armed<'a> {
+    pub(crate) fn new(interrupt: &'a Interrupt, control: &'a DecodeControl) -> Armed<'a> {
         interrupt.fired.store(false, Ordering::Release);
         if let Some((generation, expected)) = control.watch() {
             interrupt.expected.store(expected, Ordering::Release);
@@ -552,8 +553,8 @@ fn decode_device(
 fn log_unshared_once(why: &str) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "framecut: hardware decoders can't use the renderer's GPU device ({why}); \
+        ::log::warn!(
+            "hardware decoders can't use the renderer's GPU device ({why}); \
              they decode on a separate device with frames copied to memory, or in software"
         );
     }

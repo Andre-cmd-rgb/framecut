@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use fc_core::Time;
 use fc_media::{
-    AudioFormat, DamagePolicy, DecodePreferences, FrameData, MediaError, MediaProvider, StreamKind,
-    VideoFrame,
+    AudioFormat, DamagePolicy, DecodeControl, DecodePreferences, FrameData, MediaError,
+    MediaProvider, StreamKind, VideoFrame,
 };
 
 use crate::testutil::*;
@@ -155,6 +155,11 @@ impl Got {
             }
             if let Some(times) = self.check(provider.stream_times(path, stream.index)) {
                 let _ = times.end();
+            }
+            let control = DecodeControl::none();
+            if let Some(times) = self.check(provider.frame_times(path, stream.index, &control)) {
+                let end = times.index_at(times.end());
+                assert!(times.time(end) <= times.end() && end < times.len());
             }
         }
     }

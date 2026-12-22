@@ -22,6 +22,7 @@ use crate::cursor::{Cursor, CursorStats};
 use crate::grade::{GradeParams, LutCache};
 use crate::health::{self, PlaybackHealth, PreviewQuality, RiskMonitor};
 use crate::resolve::{ResolvedSource, SourceResolver};
+use crate::sound::SoundOutput;
 use crate::trace::{
     DecoderUse, Fate, Interaction, InteractionLog, Names, Recorder, SeekIntent, TraceEvent,
     TraceSummary,
@@ -769,6 +770,19 @@ impl Engine {
     /// waveforms, proxy jobs) while `at_risk`. Called only on changes, never per frame.
     pub fn on_health(&self, listener: impl Fn(PlaybackHealth) + Send + Sync + 'static) {
         self.shared.lock().health_listener = Some(Arc::new(listener));
+    }
+
+    /// Called from the audio thread with every try to open a sound output: when a timeline
+    /// with sound starts, when the output in use is lost, and after [`Engine::try_sound`].
+    /// Playback goes on silently without one.
+    pub fn on_sound(&self, listener: impl Fn(SoundOutput) + Send + Sync + 'static) {
+        self.shared.clock.on_sound(listener);
+    }
+
+    /// Opens a sound output now if none works, and tells the listener of
+    /// [`Engine::on_sound`]. Playback under way stays silent until it is started again.
+    pub fn try_sound(&self) {
+        self.shared.clock.try_sound();
     }
 
     /// Whether frames are at risk now and the preview quality, for the status bar.

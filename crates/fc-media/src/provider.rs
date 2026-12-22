@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fc_core::Time;
 
-use crate::{AudioFormat, AudioSession, GpuDevice, MediaError, SourceDescription, VideoFrame};
+use crate::{
+    AudioFormat, AudioSession, FrameTimes, GpuDevice, MediaError, SourceDescription, VideoFrame,
+};
 
 /// Whether to try the GPU decoder. The power policy and playback planner set this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,6 +297,23 @@ pub trait MediaProvider: Send + Sync + Debug {
             self.name()
         )))
     }
+    /// The presentation time of every picture video stream `stream` shows, without decoding,
+    /// in the file's own time ([`VideoFrame::pts`]). Quick when the file's index holds them;
+    /// otherwise the whole stream is read, so call it off the UI thread and cancel it with
+    /// `control` when nobody wants the answer any more. Providers that can't do this report
+    /// [`MediaError::Unsupported`].
+    fn frame_times(
+        &self,
+        path: &Path,
+        stream: u32,
+        control: &DecodeControl,
+    ) -> Result<FrameTimes, MediaError> {
+        let _ = (path, stream, control);
+        Err(MediaError::Unsupported(format!(
+            "{} does not read picture times",
+            self.name()
+        )))
+    }
     /// This provider's encoder candidates for `video` in preference order, each verified by
     /// opening it and encoding a test picture. Providers that don't encode report none.
     fn probe_encoder(
@@ -377,13 +396,36 @@ impl ProviderRegistry {
 
     /// See [`MediaProvider::stream_times`]. Providers that don't support it are skipped.
     pub fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
+        self.first_supported(|p| p.stream_times(path, stream))
+    }
+
+    /// See [`MediaProvider::frame_times`]. Providers that don't support it are skipped, and
+    /// none is asked once `control` is cancelled.
+    pub fn frame_times(
+        &self,
+        path: &Path,
+        stream: u32,
+        control: &DecodeControl,
+    ) -> Result<FrameTimes, MediaError> {
+        let times = self.first_supported(|p| {
+            control.check()?;
+            p.frame_times(path, stream, control)
+        });
+        // Whatever the first provider said, being cancelled is why there is no answer.
+        times.map_err(|e| control.check().err().unwrap_or(e))
+    }
+
+    /// The first success. If all fail, the first error, except that a provider that tried
+    /// explains more than one without the feature.
+    fn first_supported<T>(
+        &self,
+        f: impl Fn(&dyn MediaProvider) -> Result<T, MediaError>,
+    ) -> Result<T, MediaError> {
         let unsupported = |e: &MediaError| matches!(e, MediaError::Unsupported(_));
         let mut first_err: Option<MediaError> = None;
         for p in &self.providers {
-            match p.stream_times(path, stream) {
+            match f(p.as_ref()) {
                 Ok(t) => return Ok(t),
-                // The first error, except that a provider that tried explains more than one
-                // without the feature.
                 Err(e) => {
                     if first_err
                         .as_ref()
@@ -526,6 +568,35 @@ mod tests {
             }
             Err(MediaError::NotFound(path.into()))
         }
+        fn frame_times(
+            &self,
+            _: &Path,
+            _: u32,
+            control: &DecodeControl,
+        ) -> Result<FrameTimes, MediaError> {
+            control.check()?;
+            FrameTimes::new(fc_core::TimeBase::new(1, 10), vec![0, 3, 4], None)
+                .ok_or_else(|| MediaError::Unsupported("no times".into()))
+        }
+    }
+
+    #[test]
+    fn frame_times_skip_providers_without_the_feature_and_stop_when_cancelled() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(Arc::new(Fake {
+            name: "a",
+            accepts: "mov",
+        }));
+        let read =
+            |reg: &ProviderRegistry, c: &DecodeControl| reg.frame_times(Path::new("x.mov"), 0, c);
+        let err = read(&reg, &DecodeControl::none()).unwrap_err();
+        assert!(matches!(err, MediaError::Unsupported(_)), "{err}");
+        reg.register(Arc::new(Timed));
+        assert_eq!(read(&reg, &DecodeControl::none()).unwrap().len(), 3);
+        let g = Arc::new(AtomicU64::new(0));
+        let c = DecodeControl::current(&g);
+        g.fetch_add(1, Ordering::AcqRel);
+        assert!(read(&reg, &c).unwrap_err().is_cancelled());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::media::{Marks, Thumbnail, day_label, group_by_day};
 use crate::theme::{Theme, mono_font};
-use crate::timecode::{out_timecode, short_duration, timecode};
+use crate::timecode::{picture_out_timecode, picture_timecode, short_duration};
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, fit_name, header_note, header_title,
     icon, keycap, labeled_button, panel_header, tooltip,
@@ -297,10 +297,12 @@ impl Workspace {
                 let marks = self.marks.get(&id).copied().unwrap_or_default();
                 let rate = self.media_frame_rate(id);
                 let marked = marks.mark_in.or(marks.mark_out).map(|_| {
-                    let a = marks.mark_in.map_or("start".into(), |t| timecode(t, rate));
+                    let a = marks
+                        .mark_in
+                        .map_or("start".into(), |t| picture_timecode(t, rate));
                     let b = marks
                         .mark_out
-                        .map_or("end".into(), |t| out_timecode(t, rate));
+                        .map_or("end".into(), |t| picture_out_timecode(t, rate));
                     format!("{a} – {b}")
                 });
                 let hover = theme.hover;

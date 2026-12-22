@@ -1,0 +1,510 @@
+//! Drags of clips and edges. A drag shows what it would do and applies exactly one edit when
+//! it ends, so it is one undo step; cancelled, it leaves no trace.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use fc_core::{ClipId, Rounding, Time, TrackId};
+use fc_timeline::{Edit, Sequence, TransitionId};
+use gpui::{Context, Modifiers, MouseDownEvent, Pixels, Point, Window};
+
+use super::DRAG_START_PX;
+use super::edge::{EdgeDrag, EdgeKind};
+use super::headers::Renaming;
+use super::lanes::LaneTrack;
+use super::scrub::Scrub;
+use super::trim_view::TrimView;
+use super::trims::EditMode;
+use crate::edit_preview::PreviewCache;
+use crate::timescale::{snap_range, snap_to, snap_to_frame};
+use crate::workspace::Workspace;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimelineDrag {
+    /// Scrubbing the playhead on the ruler or in empty lane space.
+    Playhead,
+    Move {
+        clip: ClipId,
+        start: Point<Pixels>,
+        orig_start: Time,
+        delta: Time,
+        track: TrackId,
+        target: TrackId,
+        /// The clip and, with linked selection, its partners.
+        moving: Vec<ClipId>,
+        active: bool,
+    },
+    Edge(EdgeDrag),
+}
+
+impl TimelineDrag {
+    /// A clip or an edge is held (not the playhead).
+    pub(super) fn edits(&self) -> bool {
+        *self != TimelineDrag::Playhead
+    }
+}
+
+/// Where a clip is drawn while a drag previews a change.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Placement {
+    pub track: TrackId,
+    pub start: Time,
+    pub duration: Time,
+}
+
+/// The sequence as an edit in progress would leave it: what the lanes draw until it ends.
+#[derive(Debug)]
+pub(super) struct Shown {
+    pub seq: Sequence,
+    pub tracks: Vec<Rc<LaneTrack>>,
+}
+
+/// What editing on the timeline keeps besides the drag itself.
+#[derive(Debug, Default)]
+pub struct EditUi {
+    /// What the edit in progress would do, worked out once per frame-snapped change.
+    preview: PreviewCache,
+    /// Its result, for edges and transitions (a moved clip is drawn over the project's).
+    pub(super) shown: Option<Shown>,
+    /// Transitions it would remove, drawn as going.
+    pub(super) removing: Vec<TransitionId>,
+    /// Why it goes no further, while the pointer is past the limit.
+    limit: Option<String>,
+    /// What the dragged edge or clip snapped to.
+    pub(super) snapped: Option<Time>,
+    /// Counts changes of the above, for the lanes' key.
+    pub(super) revision: u64,
+    /// What the drag snaps to, collected when it starts.
+    targets: Vec<Time>,
+    /// Linked clips follow the drag: linked selection as it was when it started, so that it
+    /// ends as it was shown.
+    linked: bool,
+    /// Cuts the last command could not use, by the clip before each, marked while its notice
+    /// (this number) shows.
+    pub(super) refused: Option<(u64, Vec<ClipId>)>,
+    /// The track commands without a selection work on.
+    pub(super) focus: Option<TrackId>,
+    /// The track whose name is being typed.
+    pub(super) renaming: Option<Renaming>,
+    pub(super) mode: EditMode,
+    /// Ctrl (Cmd) is held: an edge ripples in Select mode and only trims in Trim mode.
+    pub(super) swap: bool,
+    /// The playhead or the source viewer's position, while the mouse holds it.
+    pub(super) scrub: Scrub,
+    /// The trim the viewer shows.
+    pub(crate) view: TrimView,
+}
+
+impl EditUi {
+    /// Another project was opened: nothing kept here is about it.
+    pub fn reset(&mut self) {
+        *self = EditUi {
+            revision: self.revision + 1,
+            mode: self.mode,
+            swap: self.swap,
+            ..EditUi::default()
+        };
+    }
+
+    /// Forgets the edit in progress: it ended.
+    fn end(&mut self) {
+        self.preview.clear();
+        self.shown = None;
+        self.removing.clear();
+        self.limit = None;
+        self.snapped = None;
+        self.targets.clear();
+        self.revision += 1;
+    }
+
+    /// Counts changes of what is shown, for the panels that show it.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether taking hold of an edge now would ripple.
+    pub(super) fn ripples(&self) -> bool {
+        (self.mode == EditMode::Trim) != self.swap
+    }
+
+    pub(super) fn set_limit(&mut self, limit: Option<String>) {
+        self.limit = limit;
+    }
+
+    /// Why the edit in progress goes no further, for the status bar.
+    pub fn limit(&self) -> Option<&str> {
+        self.limit.as_deref()
+    }
+}
+
+impl Workspace {
+    /// What a dragged clip or edge snaps to: the edges of clips not in `except`, transitions
+    /// not on them, the playhead, the timeline's marks and zero.
+    fn snap_targets(&self, except: &[ClipId]) -> Vec<Time> {
+        let mut v = vec![Time::ZERO, self.playhead];
+        v.extend(self.timeline_marks.mark_in);
+        v.extend(self.timeline_marks.mark_out);
+        for track in self.sequence().tracks() {
+            for c in track.clips().iter().filter(|c| !except.contains(&c.id)) {
+                v.extend([c.timeline_start, c.timeline_end()]);
+            }
+            for tr in track.transitions() {
+                if !except.contains(&tr.from)
+                    && !except.contains(&tr.to)
+                    && let Some(span) = track.transition_span(tr)
+                {
+                    v.extend([span.start, span.end]);
+                }
+            }
+        }
+        v
+    }
+
+    /// `clip` and, with linked selection, its partners.
+    pub(super) fn group(&self, clip: ClipId) -> Vec<ClipId> {
+        if self.tl.linked {
+            self.sequence().linked(clip)
+        } else {
+            vec![clip]
+        }
+    }
+
+    pub(super) fn start_clip_drag(
+        &mut self,
+        clip: ClipId,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.sequence();
+        let (Some(c), Some(track)) = (seq.clip(clip), seq.track_of(clip)) else {
+            return;
+        };
+        if track.flags().locked {
+            return;
+        }
+        let toggle = e.modifiers.shift || e.modifiers.control || e.modifiers.platform;
+        // The first click of a double click selected the title.
+        if e.click_count == 2 && !toggle && c.generator.as_ref().is_some_and(|g| g.is_title()) {
+            self.edit_title_text(window, cx);
+            return;
+        }
+        let moving = self.group(clip);
+        let (orig_start, track_id) = (c.timeline_start, track.id());
+        self.select_clip(clip, toggle, cx);
+        if !toggle && self.tl.edit.mode == EditMode::Trim {
+            self.start_edge(EdgeKind::Slip { clip }, moving, e, cx);
+        } else if !toggle {
+            self.tl.edit.targets = self.snap_targets(&moving);
+            self.tl.edit.linked = self.tl.linked;
+            self.tl.drag = Some(TimelineDrag::Move {
+                clip,
+                start: e.position,
+                orig_start,
+                delta: Time::ZERO,
+                track: track_id,
+                target: track_id,
+                moving,
+                active: false,
+            });
+        }
+    }
+
+    /// Takes hold of an edge; `moving` are the clips it changes, whose own edges it does not
+    /// snap to.
+    pub(super) fn start_edge(
+        &mut self,
+        kind: EdgeKind,
+        moving: Vec<ClipId>,
+        e: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = EdgeDrag::new(kind, e.position.x, self.sequence()) else {
+            return;
+        };
+        self.tl.edit.targets = self.snap_targets(&moving);
+        self.tl.edit.linked = self.tl.linked;
+        self.tl.drag = Some(TimelineDrag::Edge(drag));
+        cx.notify();
+    }
+
+    pub fn timeline_drag_move(
+        &mut self,
+        pos: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        match self.tl.drag {
+            None => {}
+            Some(TimelineDrag::Playhead) => self.scrub_move(pos.x, modifiers, cx),
+            Some(TimelineDrag::Move { .. }) => self.clip_drag_move(pos, modifiers, cx),
+            Some(TimelineDrag::Edge(_)) => self.edge_drag_move(pos.x, modifiers, cx),
+        }
+    }
+
+    fn clip_drag_move(&mut self, pos: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let Some(TimelineDrag::Move {
+            clip,
+            start,
+            orig_start,
+            track,
+            target,
+            moving,
+            active,
+            ..
+        }) = &self.tl.drag
+        else {
+            return;
+        };
+        let rate = self.rate();
+        let d = pos - *start;
+        if !active && f32::from(d.x).abs() < DRAG_START_PX && f32::from(d.y).abs() < DRAG_START_PX {
+            return;
+        }
+        let seq = self.sequence();
+        let Some(c) = seq.clip(*clip) else { return };
+        let earliest = moving
+            .iter()
+            .filter_map(|id| seq.clip(*id))
+            .map(|c| c.timeline_start)
+            .min()
+            .unwrap_or(*orig_start);
+        let frames = self.tl.scale.frames_for_dx(f64::from(f32::from(d.x)));
+        let mut new_start = *orig_start + rate.time_of_frame(frames);
+        let mut snapped = None;
+        // Alt flips snapping while it is held.
+        if self.tl.snapping != modifiers.alt {
+            let (to, hit) = snap_range(
+                new_start,
+                c.duration,
+                &self.tl.edit.targets,
+                self.snap_threshold(),
+            );
+            new_start = snap_to_frame(to, rate, Rounding::Nearest);
+            snapped = hit;
+        }
+        // Nothing that moves may start before zero.
+        let min_delta = -(earliest - Time::ZERO);
+        let mut delta = new_start - *orig_start;
+        if delta < min_delta {
+            (delta, snapped) = (min_delta, None);
+        }
+        let kind = seq.track(*track).map(|t| t.kind());
+        let new_target = match self.row_at_y(pos.y) {
+            Some((id, k))
+                if Some(k) == kind && !seq.track(id).is_some_and(|t| t.flags().locked) =>
+            {
+                id
+            }
+            _ => *target,
+        };
+        let Some(TimelineDrag::Move {
+            delta: dl,
+            target: tg,
+            active: ac,
+            ..
+        }) = &mut self.tl.drag
+        else {
+            return;
+        };
+        let changed = *dl != delta || *tg != new_target || !*ac || self.tl.edit.snapped != snapped;
+        (*dl, *tg, *ac) = (delta, new_target, true);
+        if changed {
+            self.tl.edit.snapped = snapped;
+            let edit = self.drag_edit();
+            self.preview_edit(edit.as_ref(), cx);
+        }
+    }
+
+    /// The edge follows the pointer as far as the model allows; past that it stays, and the
+    /// status bar says why.
+    fn edge_drag_move(&mut self, x: Pixels, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let rate = self.rate();
+        let threshold = self.snap_threshold();
+        let Some(TimelineDrag::Edge(drag)) = &mut self.tl.drag else {
+            return;
+        };
+        let dx = f32::from(x - drag.start_x);
+        if !drag.active && dx.abs() < DRAG_START_PX {
+            return;
+        }
+        let mut asked = self.tl.scale.frames_for_dx(f64::from(dx));
+        let mut snapped = None;
+        if drag.kind.snaps() && self.tl.snapping != modifiers.alt {
+            let (to, hit) = snap_to(drag.at(asked, rate), &self.tl.edit.targets, threshold);
+            if hit {
+                asked = drag.frames_to(to, rate);
+                snapped = Some(to);
+            }
+        }
+        let first = !drag.active;
+        // Asked of the model with the drag set aside, as both belong to the workspace.
+        let (kind, origin) = (drag.kind.clone(), drag.origin);
+        let mut limits = std::mem::take(&mut drag.limits);
+        let mut preview = std::mem::take(&mut self.tl.edit.preview);
+        let with_linked = self.tl.edit.linked;
+        let edit = |n| kind.edit(n, origin, rate, with_linked);
+        let (frames, why) = limits.reach(
+            asked,
+            |n| match edit(n) {
+                Some(e) => preview
+                    .get(&self.project, self.file.generation(), self.seq, &e)
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(Clone::clone),
+                None => Ok(()),
+            },
+            |n, e| {
+                edit(n)
+                    .map(|edit| self.edit_error_text(&edit, &e, cx))
+                    .unwrap_or_default()
+            },
+        );
+        let why = why.map(str::to_string);
+        self.tl.edit.preview = preview;
+        let snapped = snapped.filter(|_| frames == asked);
+        let mut moves = first;
+        if let Some(TimelineDrag::Edge(drag)) = &mut self.tl.drag {
+            drag.limits = limits;
+            moves = drag.reached(asked, frames);
+        }
+        if first {
+            self.timeline_transport.pause();
+        }
+        if moves {
+            self.preview_edit(edit(frames).as_ref(), cx);
+            self.show_dragged_edge();
+        } else if self.tl.edit.limit != why || self.tl.edit.snapped != snapped {
+            self.tl.edit.revision += 1;
+            cx.notify();
+        }
+        (self.tl.edit.limit, self.tl.edit.snapped) = (why, snapped);
+    }
+
+    pub fn timeline_drag_end(&mut self, cx: &mut Context<Self>) {
+        let edit = self.drag_edit();
+        let Some(drag) = self.tl.drag.take() else {
+            return;
+        };
+        self.release_drag(&drag);
+        if let Some(edit) = edit {
+            self.apply_edit(edit, cx);
+        }
+        self.restore_program();
+        cx.notify();
+    }
+
+    /// Stops the drag in progress without applying it. Returns whether there was one.
+    pub fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.tl.drag.take() else {
+            return false;
+        };
+        // The playhead stays where it was taken.
+        self.release_drag(&drag);
+        self.restore_program();
+        cx.notify();
+        true
+    }
+
+    /// Puts away what `drag` was using.
+    fn release_drag(&mut self, drag: &TimelineDrag) {
+        if drag.edits() {
+            self.tl.edit.end();
+            self.end_trim_view();
+        } else {
+            self.end_scrub();
+        }
+    }
+
+    /// The edit the drag would apply if it ended now; `None` when that changes nothing.
+    pub(super) fn drag_edit(&self) -> Option<Edit> {
+        let with_linked = self.tl.edit.linked;
+        match self.tl.drag.as_ref()? {
+            TimelineDrag::Playhead => None,
+            &TimelineDrag::Move {
+                clip,
+                orig_start,
+                delta,
+                track,
+                target,
+                active,
+                ..
+            } => (active && (delta != Time::ZERO || target != track)).then(|| Edit::Move {
+                clip,
+                to: orig_start + delta,
+                track: (target != track).then_some(target),
+                with_linked,
+            }),
+            TimelineDrag::Edge(drag) => drag.edit(self.rate(), with_linked),
+        }
+    }
+
+    /// Shows what `edit` would do, before it is done: the lanes draw its result (a moved clip
+    /// aside, which is drawn over the project's), the transitions it would remove fade, and
+    /// the status bar says why it can't be. `None`: the project as it is.
+    pub(super) fn preview_edit(&mut self, edit: Option<&Edit>, cx: &mut Context<Self>) {
+        self.refresh_lane_cache();
+        let ui = &mut self.tl.edit;
+        (ui.shown, ui.limit) = (None, None);
+        ui.removing.clear();
+        ui.revision += 1;
+        cx.notify();
+        let Some(edit) = edit else { return };
+        let generation = self.file.generation();
+        let result = ui
+            .preview
+            .get(&self.project, generation, self.seq, edit)
+            .clone();
+        match result {
+            Ok((seq, created)) => {
+                self.tl.edit.removing = created.removed_transitions;
+                if !matches!(edit, Edit::Move { .. }) {
+                    let tracks = self.tl.cache.preview(self.sequence(), &seq);
+                    self.tl.edit.shown = Some(Shown { seq, tracks });
+                }
+            }
+            Err(e) => self.tl.edit.limit = Some(self.edit_error_text(edit, &e, cx)),
+        }
+    }
+
+    /// The sequence on screen: as the edit in progress would leave it, else the project's.
+    pub(crate) fn shown_sequence(&self) -> &Sequence {
+        let shown = self.tl.edit.shown.as_ref();
+        shown.map_or(self.sequence(), |s| &s.seq)
+    }
+
+    /// Ends the preview of an edit made without a drag (a value field's).
+    pub(crate) fn end_preview(&mut self, cx: &mut Context<Self>) {
+        self.tl.edit.end();
+        cx.notify();
+    }
+
+    /// Clips drawn away from their place because they are being moved.
+    pub(super) fn drag_placements(&self) -> HashMap<ClipId, Placement> {
+        let mut out = HashMap::new();
+        let seq = self.sequence();
+        if let Some(TimelineDrag::Move {
+            clip,
+            delta,
+            target,
+            moving,
+            active: true,
+            ..
+        }) = &self.tl.drag
+        {
+            for id in moving {
+                if let (Some(c), Some(t)) = (seq.clip(*id), seq.track_of(*id)) {
+                    out.insert(
+                        *id,
+                        Placement {
+                            track: if id == clip { *target } else { t.id() },
+                            start: c.timeline_start + *delta,
+                            duration: c.duration,
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+}

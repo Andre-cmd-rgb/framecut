@@ -176,7 +176,7 @@ impl Shared {
             .collect();
         for f in listeners {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).is_err() {
-                eprintln!("framecut: a power change listener panicked");
+                log::error!("a power change listener panicked");
             }
         }
     }
@@ -290,8 +290,8 @@ fn watch(
             if errno() == EINTR {
                 continue;
             }
-            eprintln!(
-                "framecut: power watch poll failed ({}); no longer watching",
+            log::warn!(
+                "waiting for power changes failed ({}); no longer watching",
                 errno()
             );
             return;
@@ -318,8 +318,8 @@ fn watch(
                 false
             };
             if failed {
-                eprintln!(
-                    "framecut: uevent socket failed ({}); no longer watching",
+                log::warn!(
+                    "the kernel event socket failed ({}); power changes no longer watched",
                     errno()
                 );
                 return;
@@ -334,7 +334,7 @@ fn watch(
             // re-arms it, so stop watching it rather than spin; the mode is unknown now.
             let now = read_profile(p);
             if now.is_none() {
-                eprintln!("framecut: platform profile unreadable; no longer watching it");
+                log::warn!("platform profile unreadable; no longer watching it");
                 profile = None;
             }
             changed |= now != last_profile;
@@ -360,8 +360,8 @@ impl LinuxPowerMonitor {
         });
         let uevents = uevent_socket();
         if uevents.is_none() {
-            eprintln!(
-                "framecut: no kernel uevents ({}); power changes won't be noticed",
+            log::warn!(
+                "no kernel events ({}); power changes won't be noticed",
                 errno()
             );
         }

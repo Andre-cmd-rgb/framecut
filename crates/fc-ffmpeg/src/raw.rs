@@ -118,6 +118,12 @@ fn descriptor(id: i32) -> Option<*const ffi::AVCodecDescriptor> {
     }
 }
 
+/// Whether every picture of a codec stands alone, so that none is reordered.
+pub fn is_intra_only(id: i32) -> bool {
+    // SAFETY: an entry of the static table.
+    descriptor(id).is_some_and(|d| unsafe { (*d).props } & ffi::AV_CODEC_PROP_INTRA_ONLY != 0)
+}
+
 /// `avcodec_get_name`: the codec's name, whatever the number.
 pub fn codec_name(id: i32) -> String {
     if id == ffi::AVCodecID::AV_CODEC_ID_NONE as i32 {

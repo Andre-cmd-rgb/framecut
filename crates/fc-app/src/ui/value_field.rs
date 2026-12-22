@@ -5,14 +5,17 @@
 //! [`ValueScrub`] holds the drag arithmetic, which tests drive; the workspace owns which field
 //! is scrubbed, typed into or focused, and what a value means (see `grading.rs`).
 
+use fc_timeline::TransitionId;
 use gpui::{
     AnyElement, Context, CursorStyle, Div, Entity, Focusable, KeyBinding, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Styled, Subscription, Window, actions, div, prelude::*,
-    px,
+    MouseDownEvent, Pixels, Point, SharedString, Styled, Subscription, Window, actions, div,
+    prelude::*, px,
 };
 
 use crate::grade::GradeField;
+use crate::levels::LevelField;
 use crate::theme::{Theme, mono_font};
+use crate::timecode::{copy_frames, parse_frames};
 use crate::ui::TEXT_XS;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::workspace::Workspace;
@@ -22,9 +25,6 @@ pub const VALUE_W: f32 = 52.0;
 pub const VALUE_H: f32 = 20.0;
 /// Pointer travel per step while scrubbing.
 pub const PX_PER_STEP: f32 = 2.0;
-/// Shift scrubs and steps in tenths.
-pub const FINE: f64 = 0.1;
-
 actions!(value_field, [StepUp, StepDown, StepUpFine, StepDownFine]);
 
 pub const CONTEXT: &str = "ValueField";
@@ -48,6 +48,8 @@ pub struct ValueSpec {
     pub min: f64,
     pub max: f64,
     pub step: f64,
+    /// The step with Shift: usually a tenth.
+    pub fine: f64,
 }
 
 impl ValueSpec {
@@ -66,14 +68,14 @@ impl ValueSpec {
         (steps * unit * 1e9).round() / 1e9
     }
 
-    /// `value` moved by `steps` steps (fine: tenths), on the grid and in range.
+    /// `value` moved by `steps` steps (fine: small ones), on the grid and in range.
     pub fn stepped(&self, value: f64, steps: i32, fine: bool) -> f64 {
-        let unit = self.step * if fine { FINE } else { 1.0 };
+        let unit = if fine { self.fine } else { self.step };
         self.clamp(Self::on_grid(value + f64::from(steps) * unit, unit))
     }
 
     pub fn is_default(&self, value: f64) -> bool {
-        (value - self.default).abs() < self.step * FINE * 0.5
+        (value - self.default).abs() < self.fine * 0.5
     }
 }
 
@@ -185,12 +187,29 @@ pub fn value_box(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueKey {
     Grade(GradeField),
+    Level(LevelField),
+    /// The text size of a title's row.
+    TitleSize(usize),
+    /// A transition's duration, in frames. It names the transition: a typed value is applied
+    /// when a click elsewhere takes the keyboard, and that click may select another one.
+    TransitionDuration(TransitionId),
 }
 
 impl ValueKey {
     fn id(self) -> usize {
         match self {
             ValueKey::Grade(f) => f as usize,
+            ValueKey::Level(f) => 100 + f as usize,
+            ValueKey::TitleSize(row) => 200 + row,
+            ValueKey::TransitionDuration(_) => 300,
+        }
+    }
+
+    /// The box's width: gains need room for their sign, decimals and unit.
+    pub fn width(self) -> f32 {
+        match self {
+            ValueKey::Level(LevelField::Gain) => 70.0,
+            _ => VALUE_W,
         }
     }
 }
@@ -211,24 +230,54 @@ pub struct ValueEdit {
     pub typing: Option<Typing>,
 }
 
+impl ValueEdit {
+    /// Forgets a scrub: the project changed under it, which ends its preview. A grade's
+    /// preview is its own drag, which goes on.
+    pub fn drop_scrub(&mut self) {
+        self.scrub
+            .take_if(|(key, _)| !matches!(key, ValueKey::Grade(_)));
+    }
+}
+
 impl Workspace {
     /// The value's range and its value now (the live one while it is scrubbed), or `None`
     /// when there is nothing to edit (no clip to grade).
     pub fn value_of(&self, key: ValueKey) -> Option<(ValueSpec, f64)> {
         match key {
             ValueKey::Grade(field) => self.grade_value(field),
+            ValueKey::Level(field) => self
+                .level(field)
+                .filter(|l| l.blocked.is_none())
+                .map(|l| (l.spec, l.value)),
+            ValueKey::TitleSize(row) => self.title_size(row),
+            ValueKey::TransitionDuration(id) => self.transition_duration(id),
+        }
+    }
+
+    /// Several clips are selected and their values differ: setting any value, also the one
+    /// `value_of` reports, changes something.
+    fn value_mixed(&self, key: ValueKey) -> bool {
+        match key {
+            ValueKey::Grade(_) | ValueKey::TitleSize(_) | ValueKey::TransitionDuration(_) => false,
+            ValueKey::Level(field) => self.level(field).is_some_and(|l| l.mixed),
         }
     }
 
     fn value_text(&self, key: ValueKey, value: f64) -> String {
         match key {
             ValueKey::Grade(field) => field.display(value),
+            ValueKey::Level(field) => field.text(value, self.rate()),
+            ValueKey::TitleSize(_) => format!("{value:.1}%"),
+            ValueKey::TransitionDuration(_) => copy_frames(value as i64, self.rate()),
         }
     }
 
     fn value_from_text(&self, key: ValueKey, text: &str) -> Option<f64> {
         match key {
             ValueKey::Grade(field) => field.parse_display(text),
+            ValueKey::Level(field) => field.parse(text, self.rate()),
+            ValueKey::TitleSize(_) => parse_number(text),
+            ValueKey::TransitionDuration(_) => parse_frames(text, self.rate()).map(|n| n as f64),
         }
     }
 
@@ -236,19 +285,58 @@ impl Workspace {
     pub fn set_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
+            ValueKey::Level(field) => self.set_level_value(field, value, cx),
+            ValueKey::TitleSize(row) => self.set_title_size(row, value, cx),
+            ValueKey::TransitionDuration(id) => self.set_transition_duration(id, value, cx),
         }
+    }
+
+    /// A mouse button went down at `at`: anywhere but in the field being typed into, that
+    /// commits what is typed, to the clips it was typed for: the click may select others.
+    pub(crate) fn end_value_typing_unless_at(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = &self.values.typing else {
+            return;
+        };
+        let (key, input) = (t.key, t.input.read(cx));
+        if !input.contains(at) {
+            let text = input.text().to_string();
+            self.commit_typing(key, &text, false, window, cx);
+        }
+    }
+
+    /// Esc: drops the value being scrubbed. Returns whether there was one.
+    pub(crate) fn cancel_scrub(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((key, scrub)) = self.values.scrub.take() else {
+            return false;
+        };
+        // A grade's picture is regraded only by its preview.
+        self.preview_value(key, scrub.start, cx);
+        self.end_value_preview(key, false, cx);
+        cx.notify();
+        true
     }
 
     /// Starts the live preview of a scrub. Returns false when there is nothing to scrub.
     fn begin_value_preview(&mut self, key: ValueKey, cx: &mut Context<Self>) -> bool {
         match key {
             ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
+            ValueKey::Level(field) => self.begin_level(field, cx),
+            ValueKey::TitleSize(_) => true,
+            ValueKey::TransitionDuration(id) => self.sequence().transition(id).is_some(),
         }
     }
 
-    fn preview_value(&mut self, key: ValueKey, value: f64) {
+    fn preview_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(_) => self.grade_scrub_to(value),
+            ValueKey::Level(_) => self.level_to(value, cx),
+            ValueKey::TitleSize(row) => self.preview_title_size(row, value, cx),
+            ValueKey::TransitionDuration(id) => self.preview_transition_duration(id, value, cx),
         }
     }
 
@@ -262,6 +350,10 @@ impl Workspace {
                     self.grade.drag = None;
                 }
             }
+            ValueKey::Level(_) => self.end_level(apply, cx),
+            ValueKey::TitleSize(_) if apply => self.commit_title_draft(cx),
+            ValueKey::TitleSize(_) => self.drop_title_draft(cx),
+            ValueKey::TransitionDuration(id) => self.end_transition_duration(id, apply, cx),
         }
     }
 
@@ -295,7 +387,7 @@ impl Workspace {
         };
         let key = *key;
         if let Some(v) = scrub.update(f32::from(x), shift) {
-            self.preview_value(key, v);
+            self.preview_value(key, v, cx);
             cx.notify();
         }
     }
@@ -321,16 +413,26 @@ impl Workspace {
             return;
         };
         let next = spec.stepped(value, steps, fine);
-        if next != value {
+        if next != value || self.value_mixed(key) {
             self.set_value(key, next, cx);
         }
     }
 
-    fn start_typing(&mut self, key: ValueKey, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_typing(
+        &mut self,
+        key: ValueKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, value)) = self.value_of(key) else {
             return;
         };
-        let text = self.value_text(key, value);
+        // Different values have no one text to start from.
+        let text = if self.value_mixed(key) {
+            String::new()
+        } else {
+            self.value_text(key, value)
+        };
         let input =
             cx.new(|cx| TextInput::new(TextModel::new(text, false), window, cx).with_mono());
         let events = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
@@ -365,21 +467,7 @@ impl Workspace {
         // Still focused: Enter or Esc. Not: a click elsewhere took the keyboard.
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         match event {
-            TextInputEvent::Commit(text) => match self.value_from_text(key, text) {
-                Some(v) => {
-                    self.close_typing(focused, window, cx);
-                    if let Some((spec, old)) = self.value_of(key) {
-                        let v = spec.clamp(v);
-                        if v != old {
-                            self.set_value(key, v, cx);
-                        }
-                    }
-                }
-                // Not a number: say so with the border and keep the field, or drop the text
-                // when the user went elsewhere.
-                None if focused => input.update(cx, |i, cx| i.set_invalid(true, cx)),
-                None => self.close_typing(false, window, cx),
-            },
+            TextInputEvent::Commit(text) => self.commit_typing(key, text, focused, window, cx),
             TextInputEvent::Cancel => self.close_typing(focused, window, cx),
             TextInputEvent::Step(steps) => {
                 self.step_value(key, *steps, false, cx);
@@ -394,6 +482,41 @@ impl Workspace {
                 }
             }
             TextInputEvent::Changed => input.update(cx, |i, cx| i.set_invalid(false, cx)),
+        }
+    }
+
+    /// Sets what is typed into `key`'s field. `focused`: the field still has the keyboard.
+    fn commit_typing(
+        &mut self,
+        key: ValueKey,
+        text: &str,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Nothing typed over differing values: they stay.
+        if text.trim().is_empty() && self.value_mixed(key) {
+            self.close_typing(focused, window, cx);
+            return;
+        }
+        match self.value_from_text(key, text) {
+            Some(v) => {
+                self.close_typing(focused, window, cx);
+                if let Some((spec, old)) = self.value_of(key) {
+                    let v = spec.clamp(v);
+                    if v != old || self.value_mixed(key) {
+                        self.set_value(key, v, cx);
+                    }
+                }
+            }
+            // Not a number: say so with the border and keep the field, or drop the text when
+            // the user went elsewhere.
+            None if focused => {
+                if let Some(t) = &self.values.typing {
+                    t.input.update(cx, |i, cx| i.set_invalid(true, cx));
+                }
+            }
+            None => self.close_typing(false, window, cx),
         }
     }
 
@@ -416,26 +539,34 @@ impl Workspace {
     ) -> AnyElement {
         if let Some(t) = self.values.typing.as_ref().filter(|t| t.key == key) {
             return div()
-                .w(px(VALUE_W + 8.))
+                .w(px(key.width() + 8.))
                 .flex_none()
                 .child(t.input.clone())
                 .into_any_element();
         }
         let Some((spec, value)) = self.value_of(key) else {
             return value_box("\u{2014}", false, false, false, theme)
+                .w(px(key.width()))
                 .opacity(0.6)
                 .into_any_element();
         };
         let has_focus = self.values.focused == Some(key);
         let focused = has_focus && self.value_focus.is_focused(window);
         let active = self.values.scrub.as_ref().is_some_and(|(k, _)| *k == key);
+        let mixed = self.value_mixed(key);
+        let text = if mixed {
+            "Mixed".to_string()
+        } else {
+            self.value_text(key, value)
+        };
         let el = value_box(
-            self.value_text(key, value),
-            !spec.is_default(value),
+            text,
+            mixed || !spec.is_default(value),
             focused,
             active,
             theme,
         )
+        .w(px(key.width()))
         .id(("value-field", key.id()))
         .cursor(CursorStyle::ResizeLeftRight)
         .tooltip(crate::ui::tooltip(
@@ -481,6 +612,7 @@ mod tests {
         min: 0.0,
         max: 2.0,
         step: 0.01,
+        fine: 0.001,
     };
 
     #[test]
@@ -501,6 +633,26 @@ mod tests {
         }
         assert_eq!(s.value(), 2.0, "clamped at the top");
         assert_eq!(s.finish(), Some(2.0));
+    }
+
+    /// An undo in the middle of a scrub ends it: the next move must not start changing the
+    /// clip again.
+    #[test]
+    fn a_change_to_the_project_ends_a_scrub() {
+        let scrub = |key| ValueEdit {
+            scrub: Some((key, ValueScrub::begin(PERCENT, 1.0, 0.0, false))),
+            ..ValueEdit::default()
+        };
+        for (key, stays) in [
+            (ValueKey::TitleSize(0), false),
+            (ValueKey::Level(LevelField::Gain), false),
+            (ValueKey::TransitionDuration(TransitionId(7)), false),
+            (ValueKey::Grade(GradeField::Exposure), true),
+        ] {
+            let mut values = scrub(key);
+            values.drop_scrub();
+            assert_eq!(values.scrub.is_some(), stays, "{key:?}");
+        }
     }
 
     #[test]
