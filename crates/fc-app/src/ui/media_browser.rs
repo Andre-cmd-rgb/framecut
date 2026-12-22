@@ -1,22 +1,30 @@
 //! Media browser: clips grouped by recording day, as a list (Edit page) or a grid of
-//! thumbnails (Media page). Folders can be dropped anywhere on the window.
+//! thumbnails (Media page), and music after them. Files and folders can be dropped anywhere on
+//! the window.
+//!
+//! Only the lines on screen are built, so a project with thousands of clips scrolls like one
+//! with ten, and only their posters are asked for ahead of the others.
 
-use std::sync::Arc;
+use std::ops::Range;
 
 use fc_core::{MediaId, Time};
 use gpui::{
-    Context, Div, FontWeight, ImageSource, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    RenderImage, Styled, canvas, div, img, prelude::*, px,
+    AnyElement, Context, Div, FontWeight, Hsla, ImageSource, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Role, SharedString, Stateful, Styled, canvas, div, img,
+    prelude::*, px,
 };
 
-use crate::commands;
+use crate::commands::{self, command_for};
 use crate::icons::Icon;
-use crate::media::{Marks, Thumbnail, day_label, group_by_day};
+use crate::media::{
+    Marks, MediaItem, SOUND_DAY, SourceState, UNKNOWN_DAY, day_label, group_by_day,
+};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{picture_out_timecode, picture_timecode, short_duration};
+use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::{
-    TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, fit_name, header_note, header_title,
-    icon, keycap, labeled_button, panel_header, tooltip,
+    TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, accent_text_button, action_tooltip, button, fit_name,
+    header_note, header_title, icon, icon_button, labeled_button, panel_header, tooltip,
 };
 use crate::workspace::Workspace;
 
@@ -24,18 +32,17 @@ use crate::workspace::Workspace;
 const GRID_MIN_CELL: f32 = 156.0;
 const GRID_GAP: f32 = 8.0;
 const GRID_PAD: f32 = 10.0;
+/// The line under a grid thumbnail.
+const CAPTION_H: f32 = 20.0;
+/// A day's heading and a clip's row in the list.
+const DAY_H: f32 = 32.0;
+const ROW_H: f32 = 47.0;
 /// Average glyph width of captions, for choosing a name that fits.
 const NAME_CHAR_W: f64 = 6.7;
-
-/// Converts an RGBA8 thumbnail to the BGRA image GPUI draws.
-pub fn render_image(t: &Thumbnail) -> Option<Arc<RenderImage>> {
-    let mut bgra = t.rgba.to_vec();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(t.width, t.height, bgra)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
-}
+/// Behind the badge of a clip with a problem, dark enough for white text in both themes.
+const PROBLEM_BADGE: u32 = 0x00b3_2d26;
+/// Below this width the import buttons are icons only.
+const LABELS_FROM: f32 = 236.0;
 
 /// Columns and cell width of the media grid in a panel `width` pixels wide.
 pub fn grid_columns(width: f32) -> (usize, f32) {
@@ -43,6 +50,71 @@ pub fn grid_columns(width: f32) -> (usize, f32) {
     let cols = (((inner + GRID_GAP) / (GRID_MIN_CELL + GRID_GAP)).floor() as usize).max(1);
     let cell = ((inner - GRID_GAP * (cols - 1) as f32) / cols as f32).floor();
     (cols, cell)
+}
+
+/// One line of the browser, by the indices of its clips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Line {
+    /// A day's heading and how many clips it has.
+    Day(String, usize),
+    /// A clip in the list, or a row of the grid.
+    Clips(Vec<usize>),
+}
+
+/// The browser's lines. The list puts a heading over each day; the grid runs on through the
+/// days (each cell names its day), so days with one or two clips leave no gaps.
+fn lines(media: &[MediaItem], columns: Option<usize>) -> Vec<Line> {
+    let groups = group_by_day(media);
+    match columns {
+        Some(n) => {
+            let order: Vec<usize> = groups.into_iter().flat_map(|(_, i)| i).collect();
+            order
+                .chunks(n.max(1))
+                .map(|c| Line::Clips(c.to_vec()))
+                .collect()
+        }
+        None => groups
+            .into_iter()
+            .flat_map(|(day, clips)| {
+                std::iter::once(Line::Day(day, clips.len()))
+                    .chain(clips.into_iter().map(|i| Line::Clips(vec![i])))
+            })
+            .collect(),
+    }
+}
+
+/// The lines on screen, and the room the ones above and below take.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    lines: Range<usize>,
+    above: f32,
+    below: f32,
+}
+
+/// Which of the lines with these heights a list scrolled down by `from` shows in `view` pixels,
+/// with a little more on both sides so a wheel step never shows a gap.
+fn shown(heights: &[f32], from: f32, view: f32) -> Shown {
+    let margin = view / 4.0;
+    let (from, to) = (from - margin, from + view + margin);
+    let (mut y, mut above, mut below) = (0.0, 0.0, 0.0);
+    let (mut first, mut last) = (0, 0);
+    for (i, h) in heights.iter().enumerate() {
+        if y + h <= from {
+            above += h;
+            first = i + 1;
+            last = first;
+        } else if y < to {
+            last = i + 1;
+        } else {
+            below += h;
+        }
+        y += h;
+    }
+    Shown {
+        lines: first..last,
+        above,
+        below,
+    }
 }
 
 /// A thin bar showing the marked part of a clip, or nothing when it has no marks.
@@ -75,7 +147,7 @@ fn marks_bar(marks: Marks, duration: Option<Time>, theme: &Theme) -> Option<Div>
 }
 
 /// A small label over a thumbnail.
-fn badge(text: impl Into<gpui::SharedString>) -> Div {
+fn badge(text: impl Into<SharedString>) -> Div {
     div()
         .absolute()
         .px(px(4.))
@@ -86,28 +158,66 @@ fn badge(text: impl Into<gpui::SharedString>) -> Div {
         .child(text.into())
 }
 
-impl Workspace {
-    /// The media's poster frame as a GPUI image: converted once and cached; the catalog sends
-    /// a new thumbnail when it changes.
-    pub fn thumbnail_image(&mut self, id: MediaId) -> Option<Arc<RenderImage>> {
-        if let Some(cached) = self.thumbnails.get(&id) {
-            return Some(cached.clone());
-        }
-        let image = self
-            .media_item(id)
-            .and_then(|m| m.thumbnail.as_ref())
-            .and_then(render_image)?;
-        self.thumbnails.insert(id, image.clone());
-        Some(image)
+/// What a grid cell says over its picture: a problem with the file or its colors before how it
+/// is previewed. The flag says it is a problem.
+fn cell_badge(item: &MediaItem) -> Option<(String, bool)> {
+    if let Some(label) = item.state.label() {
+        return Some((label.to_string(), item.state.is_offline()));
     }
+    if let Some(c) = &item.color {
+        return Some((c.label.to_string(), c.unsupported));
+    }
+    let status = item.proxy_status.as_str();
+    (!matches!(status, "" | "Camera proxy" | "Audio")).then(|| (status.to_string(), false))
+}
 
-    fn thumbnail(&mut self, id: MediaId, w: f32, h: f32, theme: &Theme) -> Div {
-        let item = self.media_item(id);
-        let duration = item.and_then(|m| m.duration);
+/// The marked range of a clip as timecode: `00:00:01:00 – end`.
+fn marked_text(marks: Marks, rate: fc_core::FrameRate) -> Option<String> {
+    marks.mark_in.or(marks.mark_out)?;
+    let a = marks
+        .mark_in
+        .map_or("start".into(), |t| picture_timecode(t, rate));
+    let b = marks
+        .mark_out
+        .map_or("end".into(), |t| picture_out_timecode(t, rate));
+    Some(format!("{a} \u{2013} {b}"))
+}
+
+/// A clip's tooltip: its path, its day, and what its state, colors and proxy mean.
+fn clip_tip(item: &MediaItem, marked: Option<&str>) -> String {
+    let mut tip = item.path.display().to_string();
+    let mut facts: Vec<String> = Vec::new();
+    if !matches!(item.day.as_str(), UNKNOWN_DAY | SOUND_DAY) {
+        facts.push(day_label(&item.day));
+    }
+    if !item.proxy_status.is_empty() {
+        facts.push(item.proxy_status.clone());
+    }
+    if let Some(m) = marked {
+        facts.push(format!("marked {m}"));
+    }
+    if !facts.is_empty() {
+        tip.push('\n');
+        tip.push_str(&facts.join(" \u{b7} "));
+    }
+    let more = [
+        item.state.explanation(&item.name),
+        item.color.as_ref().map(|c| c.text.clone()),
+        crate::library::proxy_status_help(&item.proxy_status).map(str::to_string),
+    ];
+    for text in more.into_iter().flatten() {
+        tip.push('\n');
+        tip.push_str(&text);
+    }
+    tip
+}
+
+impl Workspace {
+    /// A clip's picture, `w` by `h`: its poster, a note for music, a warning for a file that
+    /// can't be used.
+    fn thumbnail(&mut self, item: &MediaItem, w: f32, h: f32, theme: &Theme) -> Div {
+        let id = item.id;
         let marks = self.marks.get(&id).copied().unwrap_or_default();
-        let status = item
-            .map(|m| m.proxy_status.clone())
-            .filter(|s| s != "Camera proxy" && s != "Audio");
         let base = div()
             .w(px(w))
             .h(px(h))
@@ -116,41 +226,170 @@ impl Workspace {
             .bg(theme.sunken)
             .rounded(px(3.))
             .overflow_hidden();
-        let base = match self.thumbnail_image(id) {
-            Some(i) => base.child(img(ImageSource::Render(i)).size_full()),
-            None => {
-                // A slot on screen moves its pending thumbnail to the front of the queue
-                // (visible thumbnails render in every power profile).
-                let queue = self.library.thumbnails().clone();
-                base.child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(
-                            Icon::Film,
-                            (h * 0.32).clamp(12.0, 28.0),
-                            theme.text_dim,
-                        )),
-                )
-                .child(
-                    canvas(
-                        move |b, window, _| {
-                            if b.intersects(&window.content_mask().bounds) {
-                                queue.on_screen(id);
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-            }
+        let glyph = |glyph: Icon, color: Hsla| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph, (h * 0.36).clamp(14.0, 30.0), color))
         };
-        let large = w > 90.0;
-        base.when(large, |d| {
-            d.when_some(duration, |d, t| {
+        let base = if item.state.is_offline() {
+            base.child(glyph(Icon::Warning, theme.error))
+        } else if item.is_audio_only() {
+            base.bg(theme.clip_audio)
+                .child(glyph(Icon::Music, theme.clip_audio_wave))
+        } else if let Some(i) = self.thumbnail_image(id) {
+            base.child(img(ImageSource::Render(i)).size_full())
+        } else {
+            // A slot on screen moves its pending thumbnail to the front of the queue
+            // (visible thumbnails render in every power profile).
+            let queue = self.library.thumbnails().clone();
+            base.child(glyph(Icon::Film, theme.text_dim)).child(
+                canvas(
+                    move |b, window, _| {
+                        if b.intersects(&window.content_mask().bounds) {
+                            queue.on_screen(id);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                // Over the glyph: without a place of its own it would lie below it, clipped.
+                .inset_0(),
+            )
+        };
+        base.children(marks_bar(marks, item.duration, theme))
+    }
+
+    /// Handlers a clip has in the list and in the grid.
+    fn clip_handlers(
+        &self,
+        el: Stateful<Div>,
+        item: &MediaItem,
+        tip: String,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = item.id;
+        el.cursor_pointer()
+            .role(Role::ListItem)
+            .aria_label(item.name.clone())
+            .aria_selected(selected)
+            // Its menu opens beside it, and the tooltip would cover the first rows.
+            .when(self.menu.is_none(), |d| d.tooltip(tooltip(tip, None)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.click_media(id, e.modifiers, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if !selected {
+                        this.select_media(id, cx);
+                    }
+                    let rows = this.media_menu(cx);
+                    this.open_menu(rows, e.position, window, cx);
+                }),
+            )
+    }
+
+    /// What a right-click on the selected clips offers.
+    fn media_menu(&self, cx: &Context<Self>) -> Vec<MenuRow> {
+        let mac = self.is_mac(cx);
+        let chosen = self.chosen_media();
+        let items: Vec<&MediaItem> = chosen
+            .iter()
+            .filter_map(|id| self.media_item(*id))
+            .collect();
+        let offline = items.iter().any(|m| m.state.is_offline());
+        let picture = items.iter().any(|m| m.has_video);
+        let place = |label: &'static str, command| {
+            let item = MenuItem::command(label, command, mac);
+            MenuRow::Item(if offline {
+                item.disabled("The file can't be used. Relink it first.")
+            } else {
+                item
+            })
+        };
+        let mut profile = MenuItem::command(
+            "Input profile\u{2026}",
+            command_for::<commands::ChooseInputProfile>(),
+            mac,
+        );
+        if offline || !picture {
+            profile = profile.disabled(if picture {
+                "The file can't be used. Relink it first."
+            } else {
+                "It has no picture"
+            });
+        }
+        let relink = MenuItem {
+            run: Some(Workspace::relink_selected),
+            ..MenuItem::command(
+                if offline {
+                    "Relink\u{2026}"
+                } else {
+                    "Use another file\u{2026}"
+                },
+                command_for::<commands::RelinkMedia>(),
+                mac,
+            )
+        };
+        vec![
+            place(
+                "Append to timeline",
+                command_for::<commands::AppendToTimeline>(),
+            ),
+            place(
+                "Insert at playhead",
+                command_for::<commands::InsertAtPlayhead>(),
+            ),
+            place(
+                "Overwrite at playhead",
+                command_for::<commands::OverwriteAtPlayhead>(),
+            ),
+            MenuRow::Separator,
+            MenuRow::Item(profile),
+            MenuRow::Item(relink),
+            MenuRow::Item(MenuItem::command(
+                "Show in folder",
+                command_for::<commands::ShowMediaInFolder>(),
+                mac,
+            )),
+            MenuRow::Separator,
+            MenuRow::Item(MenuItem::command(
+                "Remove from project",
+                command_for::<commands::RemoveMedia>(),
+                mac,
+            )),
+        ]
+    }
+
+    /// Whether `id` is selected, and whether it is the clip in the source viewer.
+    fn selection_of(&self, id: MediaId) -> (bool, bool) {
+        let first = self.selected_media == Some(id);
+        (first || self.bin.is_also_selected(id), first)
+    }
+
+    fn grid_cell(
+        &mut self,
+        item: &MediaItem,
+        cell: f32,
+        thumb_h: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = item.id;
+        let (selected, first) = self.selection_of(id);
+        let marks = self.marks.get(&id).copied().unwrap_or_default();
+        let marked = marked_text(marks, self.media_frame_rate(id));
+        let tip = clip_tip(item, marked.as_deref());
+        let thumb = self
+            .thumbnail(item, cell, thumb_h, theme)
+            .when_some(item.duration, |d, t| {
                 d.child(
                     badge(short_duration(t))
                         .right(px(4.))
@@ -158,334 +397,422 @@ impl Workspace {
                         .font(mono_font()),
                 )
             })
-            .when_some(status, |d, s| d.child(badge(s).left(px(4.)).top(px(4.))))
-        })
-        .children(marks_bar(marks, duration, theme))
+            .when_some(cell_badge(item), |d, (text, problem)| {
+                d.child(
+                    badge(text)
+                        .left(px(4.))
+                        .top(px(4.))
+                        .when(problem, |d| d.bg(gpui::rgb(PROBLEM_BADGE))),
+                )
+            });
+        // The grid shows the day without its year.
+        let day = match item.day.as_str() {
+            SOUND_DAY => "Sound".to_string(),
+            UNKNOWN_DAY => String::new(),
+            day => day_label(day)
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        };
+        let el = div()
+            .id(("media", id.0))
+            .group("media-cell")
+            .w(px(cell))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .relative()
+                    .rounded(px(4.))
+                    .child(thumb)
+                    // The frame around a thumbnail: accent when selected.
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(3.))
+                            .border_1()
+                            .map(|d| match (selected, first) {
+                                (true, true) => d.border_2().border_color(theme.accent),
+                                (true, false) => {
+                                    d.border_2().border_color(theme.accent.opacity(0.6))
+                                }
+                                _ => d
+                                    .border_color(theme.border_soft)
+                                    .group_hover("media-cell", |s| s.border_color(theme.text_dim)),
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(CAPTION_H - 4.0))
+                    .px(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(TEXT_SMALL))
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .map(|d| {
+                                if selected {
+                                    d.text_color(theme.accent_text)
+                                        .font_weight(FontWeight::MEDIUM)
+                                } else {
+                                    d.text_color(theme.text)
+                                }
+                            })
+                            .children(fit_name(&item.name, f64::from(cell) - 56.0, NAME_CHAR_W)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(TEXT_XS))
+                            .text_color(theme.text_dim)
+                            .child(day),
+                    ),
+            );
+        self.clip_handlers(el, item, tip, selected, cx)
+            .into_any_element()
     }
 
+    fn list_row(&mut self, item: &MediaItem, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = item.id;
+        let (selected, first) = self.selection_of(id);
+        let marks = self.marks.get(&id).copied().unwrap_or_default();
+        let marked = marked_text(marks, self.media_frame_rate(id));
+        let tip = clip_tip(item, marked.as_deref());
+        let thumb = self.thumbnail(item, 64.0, 36.0, theme);
+        let hover = theme.hover;
+        let offline = item.state.is_offline();
+        // Marks take the place of the length and proxy: they are what is appended.
+        let detail = match &marked {
+            Some(m) if !offline => div()
+                .font(mono_font())
+                .text_size(px(TEXT_TINY))
+                .text_color(theme.accent_text)
+                .child(m.clone()),
+            _ => div()
+                .text_size(px(TEXT_XS))
+                .text_color(if offline { theme.error } else { theme.text_dim })
+                .child(item.detail()),
+        };
+        let color = item.color.as_ref().filter(|_| !offline).map(|c| {
+            if c.unsupported {
+                div()
+                    .flex_none()
+                    .text_size(px(TEXT_XS))
+                    .text_color(theme.error)
+                    .child(c.label)
+            } else {
+                div()
+                    .flex_none()
+                    .child(icon(Icon::Palette, 12., theme.text_dim))
+            }
+        });
+        let el = div()
+            .id(("media", id.0))
+            .relative()
+            .h(px(ROW_H - 1.0))
+            .mb(px(1.))
+            .mx_1()
+            .px_1p5()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(4.))
+            .map(|d| {
+                if selected {
+                    d.bg(theme.accent_soft)
+                } else {
+                    d.hover(move |s| s.bg(hover))
+                }
+            })
+            .when(first, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(8.))
+                        .bottom(px(8.))
+                        .w(px(2.))
+                        .rounded(px(1.))
+                        .bg(theme.accent),
+                )
+            })
+            .child(thumb)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(TEXT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(selected, |d| d.text_color(theme.accent_text))
+                            .child(item.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .whitespace_nowrap()
+                            .child(detail.min_w_0().overflow_hidden().text_ellipsis())
+                            .children(color),
+                    ),
+            );
+        self.clip_handlers(el, item, tip, selected, cx)
+            .into_any_element()
+    }
+
+    fn day_heading(day: &str, count: usize, theme: &Theme) -> AnyElement {
+        div()
+            .h(px(DAY_H))
+            .flex_none()
+            .flex()
+            .items_end()
+            .justify_between()
+            .px(px(10.))
+            .pb(px(6.))
+            .text_size(px(TEXT_XS))
+            .text_color(theme.text_dim)
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child(day_label(day)),
+            )
+            .child(count.to_string())
+            .into_any_element()
+    }
+
+    fn import_buttons(&self, width: f32, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let mac = self.is_mac(cx);
+        let make = |id: &'static str, glyph: Icon, label: &'static str| {
+            if width < LABELS_FROM {
+                icon_button(id, glyph, theme)
+            } else {
+                labeled_button(id, glyph, label, theme)
+            }
+        };
+        div()
+            .flex()
+            .flex_none()
+            .child(
+                make("import-files", Icon::Plus, "Files")
+                    .role(Role::Button)
+                    .aria_label("Import files")
+                    .tooltip(action_tooltip::<commands::ImportFiles>(mac))
+                    .on_click(cx.listener(|this, _, w, cx| this.import_files(w, cx))),
+            )
+            .child(
+                make("import-folder", Icon::FolderPlus, "Folder")
+                    .role(Role::Button)
+                    .aria_label("Import a folder")
+                    .tooltip(action_tooltip::<commands::ImportFolder>(mac))
+                    .on_click(cx.listener(|this, _, w, cx| this.import_folder(w, cx))),
+            )
+    }
+
+    fn empty_browser(theme: &Theme) -> Div {
+        div()
+            .flex_1()
+            .m_3()
+            .p_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .rounded(px(6.))
+            .child(icon(Icon::FolderPlus, 28., theme.text_dim))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_muted)
+                    .child("No media yet"),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(theme.text_dim)
+                    .text_center()
+                    .child("Drop clips, music or folders here."),
+            )
+    }
+
+    /// What is wrong with the clip in the source viewer, and the button that solves it.
+    fn media_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let item = self.selected_item()?;
+        let (text, problem) = match (item.state.explanation(&item.name), &item.color) {
+            (Some(text), _) => (text, true),
+            (None, Some(c)) => (c.text.clone(), c.unsupported),
+            (None, None) => return None,
+        };
+        let offline = item.state.is_offline();
+        let missing = item.state == SourceState::Missing;
+        let actions = if offline {
+            div()
+                .when(missing, |d| {
+                    d.child(
+                        button("footer-look-again", "Look again", theme)
+                            .role(Role::Button)
+                            .aria_label("Look for the missing files again")
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.look_again_for_media(w, cx)),
+                            ),
+                    )
+                })
+                .child(
+                    accent_text_button("footer-relink", "Relink\u{2026}", theme)
+                        .role(Role::Button)
+                        .on_click(cx.listener(|this, _, w, cx| this.relink_selected(w, cx))),
+                )
+        } else {
+            div().child(
+                accent_text_button("footer-profile", "Input profile\u{2026}", theme)
+                    .role(Role::Button)
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_input_profile(w, cx))),
+            )
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pl_3()
+                .pr_1p5()
+                .pt_2()
+                .pb_1()
+                .bg(theme.bar)
+                .border_t_1()
+                .border_color(theme.border)
+                .text_size(px(TEXT_XS))
+                .text_color(theme.text_muted)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .pr_1p5()
+                        .child(
+                            icon(
+                                if offline {
+                                    Icon::Warning
+                                } else {
+                                    Icon::Palette
+                                },
+                                13.,
+                                if problem { theme.error } else { theme.text_dim },
+                            )
+                            .mt(px(1.)),
+                        )
+                        .child(div().flex_1().min_w_0().child(text)),
+                )
+                .child(actions.flex().justify_end().gap_1()),
+        )
+    }
+
+    /// The browser, `width` wide, in a window `window_h` high (it is never taller than that).
     pub fn render_media_browser(
         &mut self,
         grid: bool,
         width: f32,
+        window_h: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let mac = self.is_mac(cx);
-        let groups = group_by_day(&self.media);
         let count = self.media.len();
-        let import_keys = commands::command_for::<commands::ImportFolder>()
-            .and_then(|c| commands::shortcut(c, mac))
-            .unwrap_or_default();
-
         let header = panel_header(theme)
             .child(header_title("Media"))
-            .when(count > 0, |d| {
-                d.child(header_note(
-                    format!("{count} {}", if count == 1 { "clip" } else { "clips" }),
-                    theme,
-                ))
+            .when(count > 0 && width >= 210.0, |d| {
+                // Beside the import buttons a list has room for the number alone.
+                let text = match count {
+                    _ if !grid => count.to_string(),
+                    1 => "1 clip".to_string(),
+                    n => format!("{n} clips"),
+                };
+                d.child(header_note(text, theme))
             })
             .child(div().flex_1())
-            .child(
-                labeled_button("import", Icon::FolderPlus, "Import", theme)
-                    .tooltip(action_tooltip::<commands::ImportFolder>(mac))
-                    .on_click(cx.listener(|this, _, w, cx| this.import_folder(w, cx))),
-            );
+            .child(self.import_buttons(width, theme, cx));
 
         let mut body = div()
             .id(if grid { "media-grid" } else { "media-list" })
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.bin.scroll)
             .flex()
             .flex_col();
 
-        if self.media.is_empty() {
-            let hover = theme.hover;
-            body = body.child(
-                div()
-                    .flex_1()
-                    .m_3()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .border_1()
-                    .border_dashed()
-                    .border_color(theme.border)
-                    .rounded(px(6.))
-                    .child(icon(Icon::FolderPlus, 28., theme.text_dim))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child("No media yet"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(theme.text_dim)
-                            .text_center()
-                            .child("Drop a folder of clips anywhere in the window."),
-                    )
-                    .child(
-                        div()
-                            .id("import-empty")
-                            .mt_1()
-                            .h(px(28.))
-                            .px_3()
+        if count == 0 {
+            body = body.child(Self::empty_browser(theme));
+        } else {
+            let (cols, cell) = grid_columns(width);
+            let thumb_h = (cell * 9.0 / 16.0).round();
+            let lines = lines(&self.media, grid.then_some(cols));
+            let heights: Vec<f32> = lines
+                .iter()
+                .map(|l| match l {
+                    Line::Day(..) => DAY_H,
+                    Line::Clips(_) if grid => thumb_h + CAPTION_H + GRID_GAP,
+                    Line::Clips(_) => ROW_H,
+                })
+                .collect();
+            let from = -f32::from(self.bin.scroll.offset().y);
+            let visible = shown(&heights, from, window_h);
+            // The room above also holds the grid's own margin.
+            let margin = if grid { GRID_PAD } else { 0.0 };
+            body = body.child(div().h(px(visible.above + margin)).flex_none());
+            for line in &lines[visible.lines.clone()] {
+                body = body.child(match line {
+                    Line::Day(day, n) => Self::day_heading(day, *n, theme),
+                    Line::Clips(indices) if grid => {
+                        let mut row = div()
+                            .flex_none()
+                            .h(px(thumb_h + CAPTION_H + GRID_GAP))
+                            .px(px(GRID_PAD))
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.bar)
-                            .text_size(px(TEXT_SMALL))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .child("Import folder…")
-                            .child(keycap(import_keys, theme))
-                            .on_click(cx.listener(|this, _, w, cx| this.import_folder(w, cx))),
-                    ),
-            );
-        }
-
-        let (cols, cell) = grid_columns(width);
-        let thumb_h = (cell * 9.0 / 16.0).round();
-        // The grid runs on through the days (each cell names its day), so days with one or
-        // two clips leave no gaps; the list puts a heading over each day.
-        let mut grid_cells = div()
-            .p(px(GRID_PAD))
-            .grid()
-            .grid_cols(cols as u16)
-            .gap(px(GRID_GAP));
-        for (day, indices) in groups {
-            let n = indices.len();
-            let short_day = day_label(&day)
-                .split(',')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if !grid {
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(px(10.))
-                        .pt_3()
-                        .pb_1p5()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_dim)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_muted)
-                                .child(day_label(&day)),
-                        )
-                        .child(n.to_string()),
-                );
-            }
-            let mut group = div().px_1().flex().flex_col().gap(px(1.));
-            for i in indices {
-                let item = self.media[i].clone();
-                let id = item.id;
-                let selected = self.selected_media == Some(id);
-                let marks = self.marks.get(&id).copied().unwrap_or_default();
-                let rate = self.media_frame_rate(id);
-                let marked = marks.mark_in.or(marks.mark_out).map(|_| {
-                    let a = marks
-                        .mark_in
-                        .map_or("start".into(), |t| picture_timecode(t, rate));
-                    let b = marks
-                        .mark_out
-                        .map_or("end".into(), |t| picture_out_timecode(t, rate));
-                    format!("{a} – {b}")
+                            .gap(px(GRID_GAP));
+                        for &i in indices {
+                            let item = self.media[i].clone();
+                            row = row.child(self.grid_cell(&item, cell, thumb_h, theme, cx));
+                        }
+                        row.into_any_element()
+                    }
+                    Line::Clips(indices) => {
+                        // One clip to a line of the list.
+                        let mut row = div().flex_none().flex().flex_col();
+                        for &i in indices {
+                            let item = self.media[i].clone();
+                            row = row.child(self.list_row(&item, theme, cx));
+                        }
+                        row.into_any_element()
+                    }
                 });
-                let hover = theme.hover;
-                let select = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.select_media(id, cx);
-                });
-                // The path, the day (the grid shows it without the year) and what the proxy
-                // state means for preview.
-                let mut tip = format!(
-                    "{}\n{} \u{00b7} {}",
-                    item.path.display(),
-                    day_label(&day),
-                    item.proxy_status
-                );
-                if let Some(m) = &marked {
-                    tip.push_str(" \u{00b7} marked ");
-                    tip.push_str(m);
-                }
-                if let Some(help) = crate::library::proxy_status_help(&item.proxy_status) {
-                    tip.push('\n');
-                    tip.push_str(help);
-                }
-                let el = if grid {
-                    let thumb = self.thumbnail(id, cell, thumb_h, theme);
-                    div()
-                        .id(("media", id.0))
-                        .group("media-cell")
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .relative()
-                                .rounded(px(4.))
-                                .child(thumb)
-                                // The frame around a thumbnail: accent when selected.
-                                .child(div().absolute().inset_0().rounded(px(3.)).border_1().map(
-                                    |d| {
-                                        if selected {
-                                            d.border_2().border_color(theme.accent)
-                                        } else {
-                                            d.border_color(theme.border_soft)
-                                                .group_hover("media-cell", |s| {
-                                                    s.border_color(theme.text_dim)
-                                                })
-                                        }
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .px(px(2.))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(TEXT_SMALL))
-                                .whitespace_nowrap()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .map(|d| {
-                                            if selected {
-                                                d.text_color(theme.accent_text)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                            } else {
-                                                d.text_color(theme.text)
-                                            }
-                                        })
-                                        .children(fit_name(
-                                            &item.name,
-                                            f64::from(cell) - 56.0,
-                                            NAME_CHAR_W,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(TEXT_XS))
-                                        .text_color(theme.text_dim)
-                                        .child(short_day.clone()),
-                                ),
-                        )
-                        .tooltip(tooltip(tip, None))
-                        .on_mouse_down(MouseButton::Left, select)
-                        .into_any_element()
-                } else {
-                    let thumb = self.thumbnail(id, 64.0, 36.0, theme);
-                    let detail = format!(
-                        "{} · {}",
-                        item.duration.map_or("--:--".into(), short_duration),
-                        item.proxy_status
-                    );
-                    div()
-                        .id(("media", id.0))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .py(px(5.))
-                        .px_1p5()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .map(|d| {
-                            if selected {
-                                d.bg(theme.accent_soft)
-                            } else {
-                                d.hover(move |s| s.bg(hover))
-                            }
-                        })
-                        .when(selected, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(8.))
-                                    .bottom(px(8.))
-                                    .w(px(2.))
-                                    .rounded(px(1.))
-                                    .bg(theme.accent),
-                            )
-                        })
-                        .child(thumb)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(px(TEXT))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .when(selected, |d| d.text_color(theme.accent_text))
-                                        .child(item.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(px(TEXT_XS))
-                                        .text_color(theme.text_dim)
-                                        .child(detail),
-                                )
-                                .when_some(marked, |d, m| {
-                                    d.child(
-                                        div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .font(mono_font())
-                                            .text_size(px(TEXT_TINY))
-                                            .text_color(theme.accent_text)
-                                            .child(m),
-                                    )
-                                }),
-                        )
-                        .tooltip(tooltip(tip, None))
-                        .on_mouse_down(MouseButton::Left, select)
-                        .into_any_element()
-                };
-                if grid {
-                    grid_cells = grid_cells.child(el);
-                } else {
-                    group = group.child(el);
-                }
             }
-            if !grid {
-                body = body.child(group);
-            }
+            body = body.child(div().h(px(visible.below + 12.0)).flex_none());
         }
-        if grid && count > 0 {
-            body = body.child(grid_cells);
-        }
-        body = body.child(div().h_3().flex_none());
 
         div()
             .flex_1()
@@ -495,12 +822,15 @@ impl Workspace {
             .bg(theme.panel)
             .child(header)
             .child(body)
+            .children(self.media_footer(theme, cx))
+            .children(self.render_import_strip(theme, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::grid_columns;
+    use super::*;
+    use crate::media::ColorNote;
 
     #[test]
     fn the_grid_fills_its_panel() {
@@ -509,5 +839,75 @@ mod tests {
         assert!(cell >= 156.0 && cell * 4.0 + 8.0 * 3.0 + 20.0 <= 760.0);
         assert_eq!(grid_columns(100.0).0, 1);
         assert_eq!(grid_columns(1600.0).0, 9);
+    }
+
+    fn item(id: u64, day: &str) -> MediaItem {
+        MediaItem {
+            day: day.into(),
+            ..MediaItem::new(MediaId(id), format!("{id}.mov"))
+        }
+    }
+
+    #[test]
+    fn lines_follow_the_days() {
+        let media = [
+            item(1, "2026-08-05"),
+            item(2, "2026-08-05"),
+            item(3, "2026-08-06"),
+        ];
+        let clip = |i| Line::Clips(vec![i]);
+        assert_eq!(
+            lines(&media, None),
+            [
+                Line::Day("2026-08-05".into(), 2),
+                clip(0),
+                clip(1),
+                Line::Day("2026-08-06".into(), 1),
+                clip(2)
+            ]
+        );
+        assert_eq!(
+            lines(&media, Some(2)),
+            [Line::Clips(vec![0, 1]), Line::Clips(vec![2])]
+        );
+    }
+
+    /// However long the list, only what fits is built, and the whole keeps its height.
+    #[test]
+    fn only_the_lines_on_screen_are_built() {
+        let heights = vec![50.0; 5000];
+        let total: f32 = heights.iter().sum();
+        for from in [0.0, 1234.0, 120_000.0, total - 600.0] {
+            let s = shown(&heights, from, 600.0);
+            assert!(s.lines.len() <= 20, "{s:?}");
+            let built = s.lines.len() as f32 * 50.0;
+            assert_eq!(s.above + built + s.below, total);
+            // What is on screen is among them.
+            assert!(s.above <= from.max(0.0));
+            assert!(s.above + built >= (from + 600.0).min(total));
+        }
+        // A list that got shorter while scrolled down.
+        let past = shown(&heights[..3], 9_000.0, 600.0);
+        assert_eq!((past.lines, past.above, past.below), (3..3, 150.0, 0.0));
+        assert_eq!(shown(&[], 0.0, 600.0).lines, 0..0);
+    }
+
+    #[test]
+    fn a_problem_shows_before_the_proxy_state() {
+        let mut m = item(1, "2026-08-05");
+        m.proxy_status = "Camera proxy".into();
+        assert_eq!(cell_badge(&m), None);
+        m.proxy_status = "No proxy".into();
+        assert_eq!(cell_badge(&m), Some(("No proxy".into(), false)));
+        m.color = Some(ColorNote {
+            unsupported: true,
+            label: "HDR",
+            text: "It is HDR.".into(),
+        });
+        assert_eq!(cell_badge(&m), Some(("HDR".into(), true)));
+        assert!(clip_tip(&m, None).contains("It is HDR."));
+        m.state = SourceState::Missing;
+        assert_eq!(cell_badge(&m), Some(("Missing".into(), true)));
+        assert!(clip_tip(&m, None).contains("not where it was"));
     }
 }

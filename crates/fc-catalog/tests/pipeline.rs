@@ -7,9 +7,10 @@ use std::sync::atomic::AtomicBool;
 
 use common::{Fake, TempDir, fake_registry, on_battery, plugged_in, rec709_tags};
 use fc_catalog::{
-    CalendarDate, Catalog, DaySource, ImportEvent, ImportOptions, ImportSummary, Importer,
-    MatchQuality, PairingIssue, PairingStatus, PictureShape, ProbeCache, SkipReason, SourceRole,
-    ThumbnailColor, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, Thumbnailer, VerifyPolicy,
+    CalendarDate, Catalog, DaySource, FailureKind, ImportEvent, ImportOptions, ImportSummary,
+    Importer, MatchQuality, PairingIssue, PairingStatus, PictureShape, ProbeCache, SkipReason,
+    SourceRole, ThumbnailColor, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, Thumbnailer,
+    VerifyPolicy,
 };
 use fc_color::ProfileRegistry;
 use fc_core::{IdAllocator, MediaId};
@@ -624,7 +625,7 @@ fn a_panicking_provider_fails_one_file_and_the_import_still_finishes() {
     assert_eq!((summary.clips, summary.failed), (1, 1), "{summary:?}");
     assert!(events.iter().any(|e| matches!(
         e,
-        ImportEvent::Failed { path, error }
+        ImportEvent::Failed { path, error, .. }
             if path.ends_with("A001_06101310_C002.mov") && error.contains("internal error")
     )));
 
@@ -678,6 +679,95 @@ fn import_files_skips_repeats_and_maps_a_proxy_to_its_original() {
     assert!(clips[0].path().ends_with("A001_06101310_C053.mov"));
     assert!(!clips[0].path().parent().unwrap().ends_with("Proxy"));
     assert!(clips[0].proxy.is_some());
+}
+
+#[test]
+fn a_drop_of_files_and_folders_is_one_import() {
+    let (folder, cache) = (TempDir::new("mixed"), TempDir::new("cache"));
+    let (card, loose) = (folder.join("card"), folder.join("song.wav"));
+    let original = card.join("A001_06101310_C001.mov");
+    Fake::video(64, 36, 4).write(&original);
+    Fake::video(32, 18, 4).write(&card.join("Proxy/A001_06101310_C001.mov"));
+    Fake::video(64, 36, 4).write(&card.join("day 2/A001_06111310_C001.mov"));
+    Fake::audio_only().write(&loose);
+    let gone = folder.join("gone.mov");
+    let text = folder.join("notes.txt");
+    std::fs::write(&text, b"day one").unwrap();
+    let s = setup(&cache);
+    let events = s
+        .importer
+        .import_paths(
+            // The original is listed on its own and is in the folder too.
+            vec![
+                original.clone(),
+                card.clone(),
+                loose.clone(),
+                gone.clone(),
+                text.clone(),
+            ],
+            &plugged_in(),
+            ImportOptions::default(),
+        )
+        .wait();
+    let mut clips: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ImportEvent::Clip { clip, .. } => Some((clip.path(), clip.proxy.is_some())),
+            _ => None,
+        })
+        .collect();
+    clips.sort();
+    let day2 = card.join("day 2/A001_06111310_C001.mov");
+    let mut want = vec![
+        (original.as_path(), true),
+        (day2.as_path(), false),
+        (loose.as_path(), false),
+    ];
+    want.sort();
+    assert_eq!(clips, want);
+    let mut failed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ImportEvent::Failed { path, kind, .. } => Some((path.as_path(), *kind)),
+            _ => None,
+        })
+        .collect();
+    failed.sort_by_key(|f| f.0);
+    assert_eq!(
+        failed,
+        [
+            (gone.as_path(), FailureKind::NotFound),
+            (text.as_path(), FailureKind::Unsupported),
+        ]
+    );
+    let Some(ImportEvent::Finished(summary)) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!((summary.clips, summary.failed), (3, 2), "{summary:?}");
+}
+
+#[test]
+fn a_control_cancels_the_import_whose_events_another_thread_reads() {
+    let (folder, cache) = (TempDir::new("control"), TempDir::new("cache"));
+    let files: Vec<_> = (0..200)
+        .map(|i| {
+            let p = folder.join(&format!("A001_06101310_C{i:03}.mov"));
+            Fake::video(64, 36, 4).write(&p);
+            p
+        })
+        .collect();
+    let s = setup(&cache);
+    let job = s
+        .importer
+        .import_files(files, &on_battery(), ImportOptions::default());
+    let control = job.control();
+    control.cancel();
+    let events = std::thread::spawn(move || job.wait()).join().unwrap();
+    assert!(control.is_cancelled());
+    let Some(ImportEvent::Finished(summary)) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert!(summary.cancelled && summary.clips < 200, "{summary:?}");
 }
 
 #[test]

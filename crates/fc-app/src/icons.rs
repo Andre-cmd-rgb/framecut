@@ -57,6 +57,7 @@ pub enum Icon {
     More,
     FolderOpen,
     Warning,
+    Music,
 }
 
 impl Icon {
@@ -115,6 +116,7 @@ impl Icon {
             Icon::More => "icons/more.svg",
             Icon::FolderOpen => "icons/folder-open.svg",
             Icon::Warning => "icons/warning.svg",
+            Icon::Music => "icons/music.svg",
         }
     }
 
@@ -237,13 +239,16 @@ impl Icon {
             Icon::FolderOpen => {
                 r##"<path d="M1.5 12.5v-8h4.5L7.5 6h5v1.5"/><path d="M1.5 12.5 3.5 7.5h11l-2 5z"/>"##
             }
+            Icon::Music => {
+                r##"<path d="M6 12V4l7-1.5v8"/><circle cx="4.25" cy="12" r="1.75"/><circle cx="11.25" cy="10.5" r="1.75"/>"##
+            }
             Icon::Warning => {
                 r##"<path d="M8 2.2 14.5 13.5h-13z"/><path d="M8 6.5v3.2"/><circle cx="8" cy="11.6" r=".7" fill="#000" stroke="none"/>"##
             }
         }
     }
 
-    pub const ALL: [Icon; 48] = [
+    pub const ALL: [Icon; 49] = [
         Icon::Play,
         Icon::Pause,
         Icon::GoStart,
@@ -292,6 +297,7 @@ impl Icon {
         Icon::More,
         Icon::FolderOpen,
         Icon::Warning,
+        Icon::Music,
     ];
 
     fn svg(self) -> String {
