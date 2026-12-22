@@ -1,6 +1,8 @@
 //! Shared test fixtures.
 #![allow(dead_code)]
 
+pub mod fuzz;
+
 use std::collections::HashMap;
 use std::ops::Range;
 
