@@ -1,13 +1,16 @@
-//! Renderer caches against synthetic decoder-like textures. Needs a Direct3D 11 GPU (skips
-//! otherwise), no footage. Offscreen only.
+//! Renderer caches against synthetic decoder-like textures. Needs a Direct3D 11
+//! device (WARP will do), no footage. Offscreen only.
 #![cfg(windows)]
+
+mod common;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::Time;
-use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, RenderLook, Renderer};
+use fc_gpu_d3d11::{D3d11Device, OffscreenSink, RenderLook, Renderer};
 use fc_media::{
     ChromaSubsampling, ColorTags, FrameData, GpuApi, GpuSurface, NativeTexture, PixelLayout, Rect,
     VideoFrame,
@@ -17,17 +20,9 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown_Vtbl, Interface};
 
-const SIZE: u32 = 64;
+use common::{device, skipped};
 
-fn device() -> Option<Arc<D3d11Device>> {
-    match D3d11Device::new(AdapterPreference::MinimumPower) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            eprintln!("skipping: no Direct3D 11 device ({e})");
-            None
-        }
-    }
-}
+const SIZE: u32 = 64;
 
 /// A shader-readable NV12 texture array, like a decoder's surface pool.
 #[derive(Debug)]
@@ -77,7 +72,9 @@ fn pool(dev: &D3d11Device) -> Option<ID3D11Texture2D> {
     } {
         Ok(()) => tex,
         Err(e) => {
-            eprintln!("skipping: NV12 textures are not shader-readable here ({e})");
+            skipped(format_args!(
+                "NV12 textures: not shader-readable here ({e})"
+            ));
             None
         }
     }
@@ -175,7 +172,7 @@ fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
     use fc_playback::VideoSink;
     let Some(dev) = device() else { return };
     let Some(texture) = pool(&dev) else { return };
-    let sink = OffscreenSink::new(dev, (SIZE, SIZE)).unwrap();
+    let sink = OffscreenSink::new(dev.clone(), (SIZE, SIZE)).unwrap();
     let before = refs(&texture);
     sink.show(frame(&texture), look(GradeSettings::default()))
         .unwrap();
@@ -184,11 +181,16 @@ fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
         refs(&texture) > before,
         "the cache holds the texture it views"
     );
-    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool,
-    // with no further draws needed.
+    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool once
+    // the GPU is done with the draw, with no further draws needed.
     sink.show_gap().unwrap();
     assert_eq!(sink.cached_decoder_views(), 0);
-    assert_eq!(refs(&texture), before, "the pool is no longer pinned");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refs(&texture) != before {
+        assert!(Instant::now() < deadline, "the pool is still pinned");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(dev.frames_held(), 0);
 }
 
 #[test]

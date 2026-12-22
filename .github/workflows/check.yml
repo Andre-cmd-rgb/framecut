@@ -105,6 +105,9 @@ jobs:
     if: "${{ !github.event.deleted && contains(github.event.head_commit.message, 'Check-Windows: yes') }}"
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      # As in ci.yml: GPU tests run on WARP, and fail without a Direct3D 11 device.
+      FRAMECUT_REQUIRE_D3D11: 1
     steps:
       - uses: actions/checkout@v7
       - name: Crates
@@ -138,7 +141,7 @@ jobs:
           prefix-key: v1-rust
           shared-key: windows # ci.yml's Windows job
           save-if: false
-      # Tests that need footage (media/) or a Direct3D 11 GPU skip themselves.
+      # Tests that need footage (media/) or a hardware decoder skip themselves.
       - name: Test
         shell: bash
         run: cargo nextest run --locked --profile ci --no-tests=pass ${{ steps.crates.outputs.args }}
@@ -147,11 +150,6 @@ jobs:
         shell: bash
         run: cargo test --locked --doc ${{ steps.crates.outputs.lib_args }}
       - name: Clippy
-        if: ${{ !cancelled() && steps.crates.outputs.strict_args != '' }}
+        if: ${{ !cancelled() }}
         shell: bash
-        run: cargo clippy --locked --no-deps --all-targets ${{ steps.crates.outputs.strict_args }} -- -D warnings
-      # Same TODO as ci.yml: fc-gpu-d3d11 joins the strict step once its warnings are fixed.
-      - name: Clippy (warnings allowed, TODO)
-        if: ${{ !cancelled() && contains(steps.crates.outputs.args, 'fc-gpu-d3d11') }}
-        shell: bash
-        run: cargo clippy --locked --no-deps --all-targets -p fc-gpu-d3d11
+        run: cargo clippy --locked --no-deps --all-targets ${{ steps.crates.outputs.args }} -- -D warnings
