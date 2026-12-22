@@ -3,6 +3,7 @@
 //! platform: Windows presents through Direct3D 11, other platforms keep the stub surface (and
 //! the placeholder transport) until their adapter exists.
 
+use crate::export_run::Launch;
 use crate::viewer::VideoSurfaceFactory;
 
 /// The video surface factory for this platform.
@@ -10,6 +11,45 @@ use crate::viewer::VideoSurfaceFactory;
 pub const VIDEO_SURFACE: VideoSurfaceFactory = d3d11::surface;
 #[cfg(not(windows))]
 pub const VIDEO_SURFACE: VideoSurfaceFactory = crate::viewer::stub_surface;
+
+/// Starts an export with this platform's renderer.
+#[cfg(windows)]
+pub const LAUNCH_EXPORT: Launch = |job, context| {
+    fc_export::ExportHandle::spawn(job, context, fc_export::d3d11::D3d11FrameRenderer::new)
+};
+
+#[cfg(not(windows))]
+pub const LAUNCH_EXPORT: Launch = |job, context| {
+    fc_export::ExportHandle::spawn(job, context, || {
+        Err::<NoRenderer, _>("Framecut can't render exports on this system yet".into())
+    })
+};
+
+/// There is none until this platform has one.
+#[cfg(not(windows))]
+enum NoRenderer {}
+
+#[cfg(not(windows))]
+impl fc_export::FrameRenderer for NoRenderer {
+    fn device(&self) -> Option<std::sync::Arc<dyn fc_media::GpuDevice>> {
+        match *self {}
+    }
+    fn begin(
+        &mut self,
+        _: &fc_media::VideoFrame,
+        _: &fc_render::RenderLook,
+        _: u32,
+        _: u32,
+    ) -> Result<(), String> {
+        match *self {}
+    }
+    fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
+        match *self {}
+    }
+    fn describe(&self) -> String {
+        match *self {}
+    }
+}
 
 /// The operating system and its version, for logs and diagnostic reports:
 /// `Windows 10.0.26300 (Windows 11)`.

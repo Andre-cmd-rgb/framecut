@@ -61,10 +61,6 @@ impl Notice {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "recovery and transition notices (chunks 4, 12) use it"
-    )]
     pub fn with_action(mut self, label: &'static str, run: Run) -> Notice {
         self.action = Some(NoticeAction { label, run });
         self
