@@ -27,6 +27,7 @@ mod devices;
 mod history;
 mod paced;
 mod plans;
+mod quitting;
 
 const RATE: FrameRate = FrameRate::FPS_60;
 
@@ -112,6 +113,8 @@ struct Counts {
     gate: Gate,
     /// How long opening a decoder takes, in milliseconds.
     open_ms: AtomicU64,
+    /// Which decoders can open, by the number opened before.
+    open_gate: Gate,
     /// Frames from one keyframe to the next: a seek decodes from the keyframe at or before
     /// its target (1: every frame is one).
     gop: AtomicI64,
@@ -129,6 +132,7 @@ impl Default for Counts {
             delay_us: AtomicU64::new(0),
             gate: Gate::default(),
             open_ms: AtomicU64::new(0),
+            open_gate: Gate::default(),
             gop: AtomicI64::new(1),
         }
     }
@@ -317,7 +321,8 @@ impl MediaProvider for Files {
         _: u32,
         _: &DecodePreferences,
     ) -> Result<Box<dyn VideoSession>, MediaError> {
-        self.counts.opens.fetch_add(1, Ordering::SeqCst);
+        let before = self.counts.opens.fetch_add(1, Ordering::SeqCst);
+        self.counts.open_gate.pass(before as i64);
         let open_ms = self.counts.open_ms.load(Ordering::SeqCst);
         if open_ms > 0 {
             std::thread::sleep(Duration::from_millis(open_ms));

@@ -443,7 +443,9 @@ pub struct Engine {
     /// Dropped (and its worker joined) before `shared`, which the worker calls back into.
     _titles: Arc<TitlePrep>,
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    present_thread: Option<JoinHandle<()>>,
+    /// The threads that read files: decode (which ends after its opener) and audio.
+    readers: Vec<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -569,21 +571,19 @@ impl Engine {
         ));
         let (d, dt) = (Arc::clone(&shared), Arc::clone(&titles));
         let (p, pt) = (Arc::clone(&shared), Arc::clone(&titles));
-        let mut threads = vec![
-            std::thread::Builder::new()
-                .name("framecut-decode".into())
-                .spawn(move || decode::decode_loop(&d, &dt))
-                .expect("spawn"),
-            std::thread::Builder::new()
-                .name("framecut-present".into())
-                .spawn(move || present::present_loop(&p, &pt))
-                .expect("spawn"),
-        ];
-        threads.extend(audio_thread);
+        let decode_thread = std::thread::Builder::new()
+            .name("framecut-decode".into())
+            .spawn(move || decode::decode_loop(&d, &dt))
+            .expect("spawn");
+        let present_thread = std::thread::Builder::new()
+            .name("framecut-present".into())
+            .spawn(move || present::present_loop(&p, &pt))
+            .expect("spawn");
         Engine {
             _titles: titles,
             shared,
-            threads,
+            present_thread: Some(present_thread),
+            readers: std::iter::once(decode_thread).chain(audio_thread).collect(),
         }
     }
 
@@ -1100,11 +1100,17 @@ fn listen(shared: &Arc<Shared>, sink: &dyn VideoSink) {
     engine.target_changed();
 }
 
+/// How long the end of an engine waits for the threads that read files. Work in flight is
+/// cancelled, so they end within a call into a decoder, unless the system holds up a read.
+const LEAVE_AFTER: Duration = Duration::from_secs(2);
+
 impl Drop for Engine {
-    /// Waits for the threads. Work in flight is cancelled, so what is left to wait for is the
-    /// draw (at most one refresh of the display) and the call into a decoder they are in. The
-    /// app does this when it quits, on its UI thread, and it has to: a process that ends while
-    /// its threads are inside a graphics driver or a codec library can hang or crash.
+    /// Waits for the threads. The app does this when it quits, on its UI thread, and it has to:
+    /// a process that ends while its threads are inside a graphics driver or a codec library
+    /// can hang or crash. The present thread is in a draw at most (one refresh of the
+    /// display). The others may be reading from a network drive that is gone, which nothing
+    /// can interrupt and may take minutes: they are left behind after [`LEAVE_AFTER`], and
+    /// clean up on their own if the read ever ends.
     fn drop(&mut self) {
         {
             let mut st = self.shared.lock();
@@ -1114,10 +1120,27 @@ impl Drop for Engine {
         }
         self.shared.wake_all();
         self.shared.clock.shutdown();
-        for t in self.threads.drain(..) {
+        if let Some(t) = self.present_thread.take() {
             let _ = t.join();
         }
+        if !ended_within(std::mem::take(&mut self.readers), LEAVE_AFTER) {
+            log::warn!("playback ends while a file is still being read (is its drive gone?)");
+        }
     }
+}
+
+/// Waits until all of `threads` have ended, or for `limit`. Returns whether they have.
+fn ended_within(threads: Vec<JoinHandle<()>>, limit: Duration) -> bool {
+    let (ended, all_ended) = std::sync::mpsc::channel();
+    let waiting = std::thread::Builder::new()
+        .name("framecut-farewell".into())
+        .spawn(move || {
+            for t in threads {
+                let _ = t.join();
+            }
+            let _ = ended.send(());
+        });
+    waiting.is_ok() && all_ended.recv_timeout(limit).is_ok()
 }
 
 #[cfg(test)]
