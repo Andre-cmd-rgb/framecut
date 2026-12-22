@@ -57,7 +57,6 @@ impl MenuItem {
         }
     }
 
-    #[allow(dead_code, reason = "the cut and track header menus (chunks 5, 6)")]
     pub fn checked(mut self, checked: bool) -> MenuItem {
         self.checked = checked;
         self

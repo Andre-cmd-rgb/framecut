@@ -92,7 +92,6 @@ impl TimelineSelection {
         }
     }
 
-    #[allow(dead_code, reason = "the trim tools (chunks 9, 10)")]
     pub fn edit_point(&self) -> Option<(ClipId, EditSide)> {
         match self {
             TimelineSelection::EditPoint { clip, side } => Some((*clip, *side)),
@@ -124,7 +123,6 @@ impl TimelineSelection {
 
     /// The outgoing clip of the selected edit point's cut, if there is a cut there: the clip
     /// itself for `Out` and `Both`, the clip ending where it starts for `In`.
-    #[allow(dead_code, reason = "Ctrl+T and the roll drag (chunks 5, 9)")]
     pub fn cut(&self, seq: &Sequence) -> Option<ClipId> {
         let (clip, side) = self.edit_point()?;
         match side {
@@ -187,7 +185,6 @@ pub fn next_clip(seq: &Sequence, clip: ClipId) -> Option<&Clip> {
 }
 
 /// The clip that ends exactly where `clip` starts on its track.
-#[allow(dead_code, reason = "the trim tools (chunks 9, 10)")]
 pub fn previous_clip(seq: &Sequence, clip: ClipId) -> Option<&Clip> {
     let (track, i) = track_and_index(seq, clip)?;
     let c = &track.clips()[i];

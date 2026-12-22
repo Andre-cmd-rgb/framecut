@@ -87,6 +87,13 @@ commands! {
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
     AppendToTimeline, "Append to timeline", ["e"], EDITOR, Workspace::append_to_timeline;
     SplitAtPlayhead, "Split at playhead", ["s"], EDITOR, Workspace::split_at_playhead;
+    AddCrossDissolve, "Transition: add cross-dissolve", ["secondary-t"], EDITOR, Workspace::add_cross_dissolve;
+    AddDipToBlack, "Transition: add dip to black", [], EDITOR, Workspace::add_dip_to_black;
+    AddDipToWhite, "Transition: add dip to white", [], EDITOR, Workspace::add_dip_to_white;
+    CenterTransition, "Transition: center on cut", [], EDITOR, Workspace::center_transition;
+    EndTransitionAtCut, "Transition: end at cut", [], EDITOR, Workspace::end_transition_at_cut;
+    StartTransitionAtCut, "Transition: start at cut", [], EDITOR, Workspace::start_transition_at_cut;
+    RemoveTransition, "Transition: remove", [], EDITOR, Workspace::remove_transition;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
     Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;

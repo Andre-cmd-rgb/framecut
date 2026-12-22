@@ -100,6 +100,11 @@ impl Notices {
         self.current.as_ref()
     }
 
+    /// The number of the notice on screen.
+    pub fn number(&self) -> Option<u64> {
+        self.current.as_ref().map(|_| self.generation)
+    }
+
     /// Shows `notice` in place of the one before. Returns its number for [`Notices::expire`].
     pub fn show(&mut self, notice: Notice) -> u64 {
         self.generation += 1;
@@ -163,12 +168,14 @@ mod tests {
         let first = n.show(Notice::info("Saved Trip"));
         let second = n.show(Notice::error("Cannot open x"));
         assert_eq!(n.current().map(|c| c.text.as_ref()), Some("Cannot open x"));
+        assert_eq!(n.number(), Some(second));
         // The first notice's timer fires late: the second stays.
         assert!(!n.expire(first));
         assert!(n.current().is_some());
         assert!(n.expire(second));
         assert!(n.current().is_none());
         assert!(!n.expire(second), "cleared once");
+        assert_eq!(n.number(), None);
 
         // An edit clears it, and its timer then finds nothing to clear.
         let third = n.show(Notice::info("Split").with_action("Undo", undo));

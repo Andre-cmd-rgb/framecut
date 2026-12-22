@@ -12,6 +12,7 @@ pub mod report_dialog;
 pub mod shots;
 pub mod text_input;
 pub mod timeline;
+mod transition_panel;
 pub mod value_field;
 pub mod viewer_panel;
 
@@ -23,6 +24,7 @@ use gpui::{
 
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
+use crate::notice::Notice;
 use crate::settings::Layout;
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
@@ -662,7 +664,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let battery = self.power.kind == fc_power::ProfileKind::Battery;
-        let notice = self.notices.current().cloned();
+        // What stops the drag in progress comes before what happened earlier.
+        let notice = match self.tl.edit.limit() {
+            Some(limit) => Some(Notice::error(limit.to_string())),
+            None => self.notices.current().cloned(),
+        };
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
         // A status item: icon and text, clickable when it has a handler.
@@ -798,7 +804,8 @@ impl Workspace {
                     .add(self.grade.bypass)
                     .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
-                    .add(self.values.scrub.as_ref().map(|s| s.0));
+                    .add(self.values.scrub.as_ref().map(|s| s.0))
+                    .add(self.tl.edit.revision());
                 if let Some(d) = &self.grade.drag {
                     h.add(d.clip).add(d.field).add_f64(d.field.get(&d.live));
                 }

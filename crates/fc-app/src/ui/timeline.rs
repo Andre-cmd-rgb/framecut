@@ -17,7 +17,9 @@
 
 mod chips;
 mod drag;
+mod edge;
 mod lanes;
+mod marks;
 mod paint;
 mod transitions;
 
@@ -26,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fc_core::{ClipId, MediaId, Rounding, Time, TrackId};
-use fc_timeline::{Edge, TrackFlags, TrackKind};
+use fc_timeline::{TrackFlags, TrackKind};
 use gpui::{
     AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, FontWeight, IntoElement,
     Modifiers, MouseButton, MouseDownEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage,
@@ -413,10 +415,16 @@ impl Workspace {
             (MouseButton::Left, Some(Target::Clip(id, Zone::Body))) => {
                 self.start_clip_drag(id, e, cx)
             }
-            (MouseButton::Right, Some(Target::Clip(id, _))) => {
-                self.clip_menu(id, e.position, window, cx)
+            (MouseButton::Right, Some(Target::Clip(id, zone))) => match self.cut_at(id, zone) {
+                Some(cut) => self.cut_menu(cut, e.position, window, cx),
+                None => self.clip_menu(id, e.position, window, cx),
+            },
+            (MouseButton::Left, Some(Target::Chip(id, end))) => {
+                self.transition_pressed(id, end, e, window, cx)
             }
-            (MouseButton::Left, Some(Target::Chip(id))) => self.select_transition(id, cx),
+            (MouseButton::Right, Some(Target::Chip(id, _))) => {
+                self.transition_menu(id, e.position, window, cx)
+            }
             (MouseButton::Left, None) => {
                 self.selection.clear();
                 self.start_scrub(e, cx);
@@ -699,20 +707,10 @@ impl Workspace {
             .add(self.page as u8)
             // Frames at clips' heads are asked for only while nothing plays.
             .add(self.timeline_rate.is_zero() && self.source_rate.is_zero());
-        h.add(&self.tl.edit.removing);
-        match &self.tl.drag {
-            None | Some(TimelineDrag::Playhead) => h.add(0u8),
-            Some(TimelineDrag::Move {
-                clip,
-                delta,
-                target,
-                active,
-                ..
-            }) => h.add(1u8).add(clip).add(delta).add(target).add(active),
-            Some(TimelineDrag::Trim {
-                clip, edge, delta, ..
-            }) => h.add(2u8).add(clip).add(*edge == Edge::In).add(delta),
-        };
+        // An edit in progress counts its changes itself.
+        h.add(self.tl.drag.as_ref().is_some_and(TimelineDrag::edits))
+            .add(self.tl.edit.revision)
+            .add(self.refused_cuts());
     }
 
     /// Track headers and clip lanes: the timeline's cached panel. The lanes are one painted
@@ -729,25 +727,20 @@ impl Workspace {
         let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let placements = self.drag_placements();
-        let moving = matches!(self.tl.drag, Some(TimelineDrag::Move { .. }));
-        // A trim at the head changes the in point: its preview shows no frame until it lands.
-        let head_trim = matches!(
-            self.tl.drag,
-            Some(TimelineDrag::Trim { edge: Edge::In, .. })
-        );
         let margin = CULL_MARGIN_PX / scale.px_per_frame;
         let from = scale.scroll_frames - margin;
         let to = scale.scroll_frames + width / scale.px_per_frame + margin;
-        let tracks = std::mem::take(&mut self.tl.cache.tracks);
+        let known = std::mem::take(&mut self.tl.cache.tracks);
+        // An edge being dragged shows the tracks as it would leave them.
+        let previewed = self.tl.edit.shown.as_ref().map(|s| s.tracks.clone());
+        let previewing = previewed.is_some();
+        let tracks = previewed.unwrap_or_else(|| known.clone());
         let mut headers = Vec::with_capacity(tracks.len());
         let mut rows = Vec::with_capacity(tracks.len());
         let mut clips = Vec::new();
         let mut chips = Vec::new();
         let selected_chip = self.selection.transition();
-        let dragging = matches!(
-            self.tl.drag,
-            Some(TimelineDrag::Move { .. } | TimelineDrag::Trim { .. })
-        );
+        let dragging = self.tl.drag.as_ref().is_some_and(TimelineDrag::edits);
         let mut top = 0.0f32;
         for track in &tracks {
             let h = self.row_height(track.kind);
@@ -758,17 +751,21 @@ impl Workspace {
             let flags = track.flags;
             let dim = if flags.muted { 0.45 } else { 1.0 };
             for c in &track.clips[visible(&track.clips, from, to)] {
-                let moved = placements.contains_key(&c.id);
-                let ghost = moved && moving;
-                if moved && !ghost {
-                    continue; // trims draw only the preview
-                }
+                let ghost = placements.contains_key(&c.id);
                 let p = Placement {
                     track: track.id,
                     start: c.start,
                     duration: c.duration,
                 };
                 let head = match clip_box(&scale, c.start, c.duration, track.kind, width, h) {
+                    // A new in point's frame is asked for when it is one: until then the
+                    // clip keeps the frame it has.
+                    Some(ClipBox { thumb: Some(_), .. }) if previewing => {
+                        let was = self.lane_clip_in(&known, c.id).map(|k| k.source_in);
+                        self.head_frame(c.media, c.source_in, false)
+                            .or_else(|| self.head_frame(c.media, was?, false))
+                            .map_or(Head::None, Head::Image)
+                    }
                     Some(ClipBox { thumb: Some(_), .. }) => self.head(c.media, c.source_in),
                     _ => Head::None,
                 };
@@ -797,12 +794,9 @@ impl Workspace {
                 };
                 // A moved clip keeps its frame (looked up by its in point, which a move does
                 // not change); requests wait for the drop.
-                let head = if head_trim {
-                    Head::None
-                } else {
-                    self.head_frame(c.media, c.source_in, false)
-                        .map_or(Head::None, Head::Image)
-                };
+                let head = self
+                    .head_frame(c.media, c.source_in, false)
+                    .map_or(Head::None, Head::Image);
                 clips.extend(
                     self.clip_paint(&c, *p, track.kind, top, h, width, head, dim, false, &theme),
                 );
@@ -833,6 +827,7 @@ impl Workspace {
                     }),
             );
             rows.push(RowPaint {
+                track: track.id,
                 top,
                 height: h,
                 locked: flags.locked,
@@ -840,7 +835,8 @@ impl Workspace {
             top += h;
         }
         let empty = tracks.iter().all(|t| t.clips.is_empty());
-        self.tl.cache.tracks = tracks;
+        self.tl.cache.tracks = known;
+        let marks = self.lane_marks(&rows, &chips, width, &theme);
         // Its time counts with the timeline's prepaint (`stats::timed`), where GPUI builds it.
         stats::lanes_built((clips.len() + chips.len() + headers.len()) as u32);
 
@@ -882,7 +878,10 @@ impl Workspace {
             chips,
             colors: LaneColors::new(&theme),
             chip_colors: ChipColors::new(&theme),
+            marks,
             hover: !dragging,
+            holding: matches!(self.tl.drag, Some(TimelineDrag::Edge(_)))
+                .then_some(CursorStyle::ResizeLeftRight),
         });
         let lanes = self.lanes_element(painted, top, cx);
         let content = div()
@@ -926,18 +925,23 @@ impl Workspace {
             heads: self.library.head_frames().clone(),
             posters: self.library.thumbnails().clone(),
         };
-        div().flex_1().min_w_0().h(px(height)).child(
-            canvas(
-                move |bounds, window, _| {
-                    lanes_cell.set(bounds);
-                    prepaint_lanes(bounds, window)
-                },
-                move |bounds, hits, window, cx| {
-                    paint_lanes(&painted, bounds, hits, &ws, &promote, window, cx)
-                },
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(height))
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        lanes_cell.set(bounds);
+                        prepaint_lanes(bounds, window)
+                    },
+                    move |bounds, hits, window, cx| {
+                        paint_lanes(&painted, bounds, hits, &ws, &promote, window, cx)
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
     }
 
     /// The ruler panel's key: its zoom, scroll and the timeline's marks.

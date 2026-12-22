@@ -966,16 +966,20 @@ impl Workspace {
 
     /// Plain words for a refused edit, naming clips and tracks as the timeline does.
     pub fn edit_error_text(&self, edit: &Edit, e: &EditError, cx: &App) -> String {
+        self.with_names(cx, |names| edit_error_text(edit, e, names))
+    }
+
+    /// Runs `f` with the names messages use for clips and tracks.
+    pub fn with_names<R>(&self, cx: &App, f: impl FnOnce(&ErrorNames) -> R) -> R {
         let keys = crate::commands::command_for::<crate::commands::ToggleLinkedSelection>()
             .and_then(|c| crate::commands::shortcut(c, self.is_mac(cx)))
             .unwrap_or_default();
-        let names = ErrorNames {
+        f(&ErrorNames {
             project: &self.project,
             seq: self.seq,
             media: &self.media,
             linked_keys: &keys,
-        };
-        edit_error_text(edit, e, &names)
+        })
     }
 
     fn after_project_change(&mut self, cx: &mut Context<Self>) {
@@ -1368,7 +1372,7 @@ impl Workspace {
     /// The time on screen. While playing it comes from the transport itself (the UI's copy
     /// trails it by up to a redraw); paused, the UI's copy is already where the last seek goes,
     /// ahead of the engine.
-    fn live_time(&self, mode: ViewerMode) -> Time {
+    pub(crate) fn live_time(&self, mode: ViewerMode) -> Time {
         match mode {
             ViewerMode::Timeline if self.timeline_rate.is_zero() => return self.playhead,
             ViewerMode::Source if self.source_rate.is_zero() => return self.source_time,

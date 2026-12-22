@@ -66,7 +66,7 @@ fn tc_row(label: &str, value: String, theme: &Theme) -> Div {
 }
 
 /// A titled group of rows, divided from the next by a soft line.
-fn section(title: &str, theme: &Theme) -> Div {
+pub(super) fn section(title: &str, theme: &Theme) -> Div {
     section_with(title, None, theme)
 }
 
@@ -276,6 +276,9 @@ impl Workspace {
                 .when_some(clip.as_ref(), |d, c| {
                     d.child(header_note(self.clip_name(c), theme))
                 })
+                .when_some(self.transition_title(), |d, kind| {
+                    d.child(header_note(kind, theme))
+                })
         };
 
         let tabs = (!color_page).then(|| {
@@ -368,7 +371,11 @@ impl Workspace {
                         )
                         .into_any_element()
                 }
-                None => self.render_sequence_overview(theme, mac).into_any_element(),
+                None => self
+                    .render_transition_panel(theme, window, cx)
+                    .unwrap_or_else(|| {
+                        self.render_sequence_overview(theme, mac).into_any_element()
+                    }),
             },
             InspectorTab::Color => self.render_color_tab(theme, window, cx).into_any_element(),
             InspectorTab::Audio => div()

@@ -13,6 +13,7 @@ use gpui::{
 
 use crate::grade::GradeField;
 use crate::theme::{Theme, mono_font};
+use crate::timecode::{copy_frames, parse_frames};
 use crate::ui::TEXT_XS;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::workspace::Workspace;
@@ -185,12 +186,15 @@ pub fn value_box(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueKey {
     Grade(GradeField),
+    /// The selected transition's duration, in frames.
+    TransitionDuration,
 }
 
 impl ValueKey {
     fn id(self) -> usize {
         match self {
             ValueKey::Grade(f) => f as usize,
+            ValueKey::TransitionDuration => 200,
         }
     }
 }
@@ -217,18 +221,21 @@ impl Workspace {
     pub fn value_of(&self, key: ValueKey) -> Option<(ValueSpec, f64)> {
         match key {
             ValueKey::Grade(field) => self.grade_value(field),
+            ValueKey::TransitionDuration => self.transition_duration(),
         }
     }
 
     fn value_text(&self, key: ValueKey, value: f64) -> String {
         match key {
             ValueKey::Grade(field) => field.display(value),
+            ValueKey::TransitionDuration => copy_frames(value as i64, self.rate()),
         }
     }
 
     fn value_from_text(&self, key: ValueKey, text: &str) -> Option<f64> {
         match key {
             ValueKey::Grade(field) => field.parse_display(text),
+            ValueKey::TransitionDuration => parse_frames(text, self.rate()).map(|n| n as f64),
         }
     }
 
@@ -236,6 +243,7 @@ impl Workspace {
     pub fn set_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
+            ValueKey::TransitionDuration => self.set_transition_duration(value, cx),
         }
     }
 
@@ -243,12 +251,14 @@ impl Workspace {
     fn begin_value_preview(&mut self, key: ValueKey, cx: &mut Context<Self>) -> bool {
         match key {
             ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
+            ValueKey::TransitionDuration => self.selected_transition().is_some(),
         }
     }
 
-    fn preview_value(&mut self, key: ValueKey, value: f64) {
+    fn preview_value(&mut self, key: ValueKey, value: f64, cx: &mut Context<Self>) {
         match key {
             ValueKey::Grade(_) => self.grade_scrub_to(value),
+            ValueKey::TransitionDuration => self.preview_transition_duration(value, cx),
         }
     }
 
@@ -262,6 +272,7 @@ impl Workspace {
                     self.grade.drag = None;
                 }
             }
+            ValueKey::TransitionDuration => self.end_transition_duration(apply, cx),
         }
     }
 
@@ -295,7 +306,7 @@ impl Workspace {
         };
         let key = *key;
         if let Some(v) = scrub.update(f32::from(x), shift) {
-            self.preview_value(key, v);
+            self.preview_value(key, v, cx);
             cx.notify();
         }
     }
@@ -326,7 +337,12 @@ impl Workspace {
         }
     }
 
-    fn start_typing(&mut self, key: ValueKey, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_typing(
+        &mut self,
+        key: ValueKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, value)) = self.value_of(key) else {
             return;
         };

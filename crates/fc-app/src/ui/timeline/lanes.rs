@@ -241,7 +241,30 @@ impl LaneCache {
         cache
     }
 
-    #[cfg(test)]
+    /// The tracks as an edit of `base` (the sequence this was built from) would leave them in
+    /// `edited`. An edit copies only the tracks it changes, so the others are taken as they
+    /// are, and names come from here.
+    pub(super) fn preview(&self, base: &Sequence, edited: &Sequence) -> Vec<Rc<LaneTrack>> {
+        top_to_bottom(edited)
+            .enumerate()
+            .map(|(i, track)| {
+                if let Some(lane) = self.tracks.get(i).filter(|l| l.id == track.id())
+                    && base
+                        .track(track.id())
+                        .is_some_and(|t| std::ptr::eq(t, track))
+                {
+                    return Rc::clone(lane);
+                }
+                Rc::new(lane_track(edited, track, |c| {
+                    self.clip(c.id).map_or_else(
+                        || name_forms(""),
+                        |known| (known.names.clone(), known.name_chars),
+                    )
+                }))
+            })
+            .collect()
+    }
+
     pub(crate) fn clip(&self, id: ClipId) -> Option<&LaneClip> {
         let &(t, i) = self.index.get(&id)?;
         self.tracks.get(t)?.clips.get(i)
@@ -295,6 +318,36 @@ mod tests {
                 crate::ui::fit_name("A001_06150832_C075", width - 10.0, LABEL_CHAR_W),
                 "{width}"
             );
+        }
+    }
+
+    /// A preview of an edit rebuilds only the tracks it changes and keeps every clip's name.
+    #[test]
+    fn a_preview_rebuilds_only_changed_tracks() {
+        let d = crate::demo::demo();
+        let seq = d.project.sequence(0).unwrap();
+        let cache = LaneCache::build(seq, |c| crate::names::clip_name(c, &d.media, &d.project));
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let clip = v1.clips()[1].id;
+        let one = seq.frame_rate().frame_duration();
+        let edit = fc_timeline::Edit::Trim {
+            clip,
+            edge: fc_timeline::Edge::Out,
+            delta: -one,
+            with_linked: false,
+        };
+        let (edited, _) = d.project.preview(0, &edit).unwrap();
+        let shown = cache.preview(seq, &edited);
+        assert_eq!(shown.len(), cache.tracks.len());
+        for (new, old) in shown.iter().zip(&cache.tracks) {
+            assert_eq!(new.id, old.id);
+            assert_eq!(Rc::ptr_eq(new, old), old.id != v1.id(), "{}", old.label);
+        }
+        let new = shown.iter().find(|t| t.id == v1.id()).unwrap();
+        let old = cache.tracks.iter().find(|t| t.id == v1.id()).unwrap();
+        assert_eq!(new.clips[1].duration, old.clips[1].duration - one);
+        for (a, b) in new.clips.iter().zip(&old.clips) {
+            assert_eq!((a.id, &a.names), (b.id, &b.names));
         }
     }
 }

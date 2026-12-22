@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use fc_core::{ClipId, Time};
+use fc_core::{ClipId, Time, TrackId};
 use fc_timeline::{Edge, TrackKind, TransitionId};
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, CursorStyle, DispatchPhase, FontWeight, Hitbox,
@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use super::chips::{ChipColors, ChipPaint, paint_chip};
+use super::marks::Marks;
 use super::{EDGE_GRAB, Head, LABEL_H};
 use crate::library::HeadKey;
 use crate::theme::{Theme, mono_font};
@@ -109,6 +110,7 @@ pub(super) struct ClipPaint {
 
 /// One lane, top to bottom, in the lanes' coordinates.
 pub(super) struct RowPaint {
+    pub track: TrackId,
     pub top: f32,
     pub height: f32,
     pub locked: bool,
@@ -139,6 +141,13 @@ impl LaneColors {
     }
 }
 
+impl RowPaint {
+    /// The top and the height of the clips on it (see `clip_box`).
+    pub fn clips(&self) -> (f32, f32) {
+        (self.top + 3.0, self.height - 6.0)
+    }
+}
+
 /// Everything the lanes paint, built once per rebuild and painted as it is.
 pub(super) struct LanesPaint {
     pub rows: Vec<RowPaint>,
@@ -147,8 +156,12 @@ pub(super) struct LanesPaint {
     pub chips: Vec<ChipPaint>,
     pub colors: LaneColors,
     pub chip_colors: ChipColors,
+    /// Drawn over everything else.
+    pub marks: Marks,
     /// Things light up under the pointer (not during a drag).
     pub hover: bool,
+    /// The pointer while something is held.
+    pub holding: Option<CursorStyle>,
 }
 
 /// What a press lands on.
@@ -162,7 +175,8 @@ pub(super) enum Zone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     Clip(ClipId, Zone),
-    Chip(TransitionId),
+    /// A transition, or the end of it that can be dragged there.
+    Chip(TransitionId, Option<Edge>),
 }
 
 impl LanesPaint {
@@ -175,9 +189,9 @@ impl LanesPaint {
             .chips
             .iter()
             .filter(|c| c.interactive)
-            .find(|c| c.at.hit(at, c.grabs).is_some());
-        if let Some(c) = chip {
-            return Some(Target::Chip(c.id));
+            .find_map(|c| Some(Target::Chip(c.id, c.at.hit(at, c.grabs)?)));
+        if chip.is_some() {
+            return chip;
         }
         let clip = self
             .clips
@@ -339,18 +353,25 @@ pub(super) fn paint_lanes(
         }
     }
     for chip in &painted.chips {
-        let hovered = hovered == Some(Target::Chip(chip.id));
+        let hovered = matches!(hovered, Some(Target::Chip(id, _)) if id == chip.id);
         paint_chip(chip, hovered, &painted.chip_colors, o, window, cx);
     }
     for row in painted.rows.iter().filter(|r| r.locked) {
         window.paint_quad(fill(row_bounds(row), colors.veil));
     }
+    painted.marks.paint(bounds, window, cx);
 
     if let Some(target) = hovered {
         let cursor = match target {
-            Target::Clip(_, Zone::Edge(_)) => CursorStyle::ResizeLeftRight,
-            Target::Clip(_, Zone::Body) | Target::Chip(_) => CursorStyle::PointingHand,
+            Target::Clip(_, Zone::Edge(_)) | Target::Chip(_, Some(_)) => {
+                CursorStyle::ResizeLeftRight
+            }
+            Target::Clip(_, Zone::Body) | Target::Chip(_, None) => CursorStyle::PointingHand,
         };
+        window.set_cursor_style(cursor, &hits.area);
+    }
+
+    if let Some(cursor) = painted.holding {
         window.set_cursor_style(cursor, &hits.area);
     }
 
