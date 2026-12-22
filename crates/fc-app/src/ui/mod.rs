@@ -180,8 +180,14 @@ pub fn command_tooltip(
     )
 }
 
-fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+/// A flat button whose text is `color`, and `bright` under the pointer. An element takes one
+/// hover style, so both are chosen here.
+fn button_base(
+    id: impl Into<ElementId>,
+    (color, bright): (Hsla, Hsla),
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = theme.hover;
     div()
         .id(id)
         .flex()
@@ -194,7 +200,7 @@ fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .px_2()
         .rounded(px(4.))
         .text_size(px(TEXT_SMALL))
-        .text_color(theme.text_muted)
+        .text_color(color)
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(bright))
@@ -206,7 +212,16 @@ pub fn button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    button_base(id, theme).child(label.into())
+    button_base(id, (theme.text_muted, theme.text), theme).child(label.into())
+}
+
+/// A [`button`] with its text in the accent: what a notice offers to do.
+pub fn accent_text_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    button_base(id, (theme.accent_text, theme.accent_text), theme).child(label.into())
 }
 
 /// A text button with a leading icon.
@@ -217,7 +232,7 @@ pub fn labeled_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let bright = theme.text;
-    button_base(id, theme)
+    button_base(id, (theme.text_muted, theme.text), theme)
         .group("labeled-button")
         .pl(px(6.))
         .child(
@@ -236,10 +251,8 @@ pub fn accent_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let accent = theme.accent_text;
-    button_base(id, theme)
+    button_base(id, (accent, accent), theme)
         .pl(px(6.))
-        .text_color(accent)
-        .hover(move |s| s.text_color(accent))
         .when(lit, |d| d.bg(theme.accent_soft))
         .child(icon(glyph, 14., accent))
         .child(label.into())
@@ -744,7 +757,6 @@ impl Workspace {
                     .gap_1()
                     .overflow_hidden()
                     .when_some(notice, |d, n| {
-                        let accent = theme.accent_text;
                         d.child(
                             div()
                                 .min_w_0()
@@ -760,10 +772,8 @@ impl Workspace {
                         )
                         .when_some(n.action, |d, action| {
                             d.child(
-                                button("notice-action", action.label, theme)
+                                accent_text_button("notice-action", action.label, theme)
                                     .h(px(20.))
-                                    .text_color(accent)
-                                    .hover(move |s| s.text_color(accent))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         (action.run)(this, window, cx)
                                     })),
@@ -1091,7 +1101,23 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_name;
+    use super::*;
+
+    /// GPUI refuses a second hover style on an element, in debug builds with a panic: every
+    /// button can be made.
+    #[test]
+    fn buttons_have_one_hover_style() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let _ = button("a", "A", &theme);
+            let _ = accent_text_button("b", "B", &theme);
+            let _ = labeled_button("c", Icon::Folder, "C", &theme);
+            let _ = accent_button("d", Icon::Folder, "D", true, &theme);
+            let _ = primary_button("e", Some(Icon::Folder), "E", &theme);
+            let _ = icon_button("f", Icon::Folder, &theme);
+            let _ = icon_toggle("g", Icon::Folder, true, &theme);
+            let _ = segment("h", "H", false, &theme);
+        }
+    }
 
     #[test]
     fn names_keep_what_tells_clips_apart() {
