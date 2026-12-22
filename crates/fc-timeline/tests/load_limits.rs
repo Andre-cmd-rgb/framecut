@@ -111,7 +111,9 @@ fn the_worst_files_within_the_limits_open_quickly_in_bounded_memory() {
         let took = start.elapsed();
         let used = PEAK.load(Ordering::Relaxed) - before;
         assert!(opened.is_ok(), "{what}: {}", opened.unwrap_err());
-        let most = (800 << 20) / PART as usize;
+        // Up to 920 MB built with the app, whose crates have serde_json keep the order of keys;
+        // 640 MB alone.
+        let most = 1_000_000_000 / PART as usize;
         assert!(used < most, "{what}: {} MiB in use", used >> 20);
         // The others take up to three times as long as the numbers, but fifty times if their
         // work grows with the square of the file.

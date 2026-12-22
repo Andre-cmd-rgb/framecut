@@ -43,8 +43,8 @@ pub struct DroppedTransition {
 pub struct LoadLimits {
     /// Largest file read: 64 MiB by default. A feature film's edit (20,000 clips with grades
     /// and catalog metadata for 2,000 files) is about 20 MB of the pretty-printed JSON
-    /// Framecut writes, so this leaves three times that, while parsing the largest file
-    /// allowed costs at most a few hundred megabytes.
+    /// Framecut writes, so this leaves three times that. With the limits below, the worst
+    /// file allowed takes under 1 GB of memory while it opens.
     pub max_bytes: u64,
     /// Most JSON values (objects, arrays, strings, numbers, ...): 4 million by default, about
     /// twice the feature film above. Counted before parsing, so a file of millions of tiny
