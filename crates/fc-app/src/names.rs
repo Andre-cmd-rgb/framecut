@@ -4,9 +4,14 @@ use fc_core::TrackId;
 use fc_timeline::{Clip, Project, Sequence, TrackKind};
 
 use crate::media::MediaItem;
+use crate::titles;
 
-/// Display name of a clip: its media's name in the browser, else the file name.
+/// Display name of a clip: a title's text or a solid color's value, else its media's name in
+/// the browser, else the file name.
 pub fn clip_name(clip: &Clip, media: &[MediaItem], project: &Project) -> String {
+    if let Some(generator) = &clip.generator {
+        return titles::generator_name(generator);
+    }
     if let Some(item) = media.iter().find(|m| m.id == clip.media) {
         return item.name.clone();
     }

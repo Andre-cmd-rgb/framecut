@@ -38,8 +38,11 @@ use crate::stats;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{ruler_label, timecode};
 use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
+use crate::ui::clip_decor::{ClipDecor, ClipExtras};
+use crate::ui::fades::FadePaint;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
+use crate::ui::wave_tiles::{WavePaint, failure_tip};
 use crate::ui::{
     HEADER, TEXT_SMALL, TEXT_TINY, TEXT_XS, action_tooltip, header_note, header_title, icon_button,
     icon_toggle, keycap, panel_header, separator, tooltip,
@@ -55,7 +58,7 @@ const ROW_FILL_MAX: f32 = 1.8;
 /// Track header width: ID, name and the track's buttons.
 pub const HEADER_W: f32 = 164.0;
 /// Clip label strip.
-const LABEL_H: f32 = 16.0;
+pub(crate) const LABEL_H: f32 = 16.0;
 /// Average glyph width of the clip label font, for choosing a label that fits.
 const LABEL_CHAR_W: f64 = 6.2;
 const EDGE_GRAB: f32 = 6.0;
@@ -172,6 +175,8 @@ pub(crate) struct LaneClip {
     pub media: MediaId,
     pub source_in: Time,
     pub generator: bool,
+    /// What it shows besides its name and head picture.
+    pub extras: ClipExtras,
     /// The name, then shorter forms for narrow clips (`A001…C075`, `C075`), with their
     /// lengths in characters.
     pub names: [SharedString; 3],
@@ -226,6 +231,14 @@ fn name_forms(name: &str) -> ([SharedString; 3], [usize; 3]) {
     (forms, chars)
 }
 
+/// `name` in every form: what a title says is cut with an ellipsis, not shortened like a
+/// camera's file name.
+fn whole_name(name: &str) -> ([SharedString; 3], [usize; 3]) {
+    let full: SharedString = name.to_string().into();
+    let chars = full.chars().count();
+    ([full.clone(), full.clone(), full], [chars; 3])
+}
+
 impl LaneClip {
     /// The label that fits `width` pixels: the name, else a shorter form, else the name for
     /// the label to cut with an ellipsis. `None` when there is no room for text.
@@ -271,7 +284,11 @@ impl LaneCache {
                 .clips()
                 .iter()
                 .map(|c| {
-                    let (names, name_chars) = name_forms(&name(c));
+                    let (names, name_chars) = if c.is_generator() {
+                        whole_name(&name(c))
+                    } else {
+                        name_forms(&name(c))
+                    };
                     edges.extend([c.timeline_start, c.timeline_end()]);
                     LaneClip {
                         id: c.id,
@@ -282,6 +299,7 @@ impl LaneCache {
                         media: c.media,
                         source_in: c.source_in,
                         generator: c.is_generator(),
+                        extras: ClipExtras::of(c, track),
                         names,
                         name_chars,
                     }
@@ -502,7 +520,7 @@ impl Workspace {
         f64::from(f32::from(self.tl.lanes.get().size.width))
     }
 
-    fn snap_threshold(&self) -> Time {
+    pub(crate) fn snap_threshold(&self) -> Time {
         let rate = self.rate();
         let frames = (SNAP_PX / self.tl.scale.px_per_frame).ceil().max(1.0) as i64;
         rate.time_of_frame(frames)
@@ -659,7 +677,13 @@ impl Workspace {
         true
     }
 
-    fn start_clip_drag(&mut self, clip: ClipId, e: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn start_clip_drag(
+        &mut self,
+        clip: ClipId,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let seq = self.sequence();
         let (Some(c), Some(track)) = (seq.clip(clip), seq.track_of(clip)) else {
             return;
@@ -668,6 +692,11 @@ impl Workspace {
             return;
         }
         let toggle = e.modifiers.shift || e.modifiers.control || e.modifiers.platform;
+        // The first click of a double click selected the title.
+        if e.click_count == 2 && !toggle && c.generator.as_ref().is_some_and(|g| g.is_title()) {
+            self.edit_title_text(window, cx);
+            return;
+        }
         let moving = if self.tl.linked {
             seq.linked(clip)
         } else {
@@ -850,9 +879,14 @@ impl Workspace {
                         let prev_end = idx
                             .checked_sub(1)
                             .map_or(Time::ZERO, |i| t.clips()[i].timeline_end());
-                        // Source available before the in point, in timeline time.
-                        let head = Time::from_seconds(c.source_in.seconds() / speed);
-                        let max_ext = as_frames_down((c.timeline_start - prev_end).min(head));
+                        let mut max_ext = c.timeline_start - prev_end;
+                        // Source available before the in point, in timeline time. Titles and
+                        // colors have no source to run out of.
+                        if !c.is_generator() {
+                            max_ext =
+                                max_ext.min(Time::from_seconds(c.source_in.seconds() / speed));
+                        }
+                        let max_ext = as_frames_down(max_ext);
                         delta = delta.max(-max_ext).min(c.duration - one);
                     }
                     Edge::Out => {
@@ -1179,6 +1213,36 @@ impl Workspace {
             row_h,
         )?;
         let selected = self.selection.contains_clip(clip.id);
+        // A level being dragged shows on its clips too.
+        let live = self.live_clip(clip.id).map(|(c, t)| ClipExtras::of(c, t));
+        let extras = live.as_ref().unwrap_or(&clip.extras);
+        let span = (placement.start, placement.duration);
+        let fades = |extras: &ClipExtras| {
+            let fades = extras.fades.as_ref()?;
+            Some(FadePaint::new(
+                clip.id,
+                fades,
+                kind,
+                span,
+                &self.tl.scale,
+                theme,
+            ))
+        };
+        // The name keeps its place while a fade is dragged.
+        let handle = fades(&clip.extras).and_then(|f| f.first_handle());
+        let decor = ClipDecor::new(extras, b.width, theme).clear_of(handle.map(|x| x - b.left));
+        let fades = fades(extras);
+        let (left, right) = (b.left + 1.0, b.left + b.width - 1.0);
+        let wave = extras.sound.and_then(|sound| {
+            let height = b.height - 2.0 - LABEL_H;
+            self.clip_wave(
+                clip.media,
+                &sound,
+                placement.start,
+                (left, right, height),
+                theme,
+            )
+        });
         let color = match (kind, clip.generator, selected) {
             (TrackKind::Video, true, false) => theme.clip_title,
             (TrackKind::Video, true, true) => theme.clip_title_selected,
@@ -1207,9 +1271,11 @@ impl Workspace {
             bounds,
             color,
             selected,
-            label: clip.label(f64::from(b.width)),
+            label: clip.label(f64::from(b.width - decor.label_inset())),
+            decor,
             thumb,
-            wave: kind == TrackKind::Audio && b.width > 24.0,
+            wave,
+            fades,
             opacity,
             interactive,
             edges: (!b.cut_left, !b.cut_right),
@@ -1229,6 +1295,9 @@ impl Workspace {
             .add(&self.selection)
             .add(cx.global::<Theme>().dark)
             .add(self.page as u8)
+            .add(self.live.key())
+            .add(self.waves.key())
+            .add(self.levels.handles.key())
             // Frames at clips' heads are asked for only while nothing plays.
             .add(self.timeline_rate.is_zero() && self.source_rate.is_zero());
         match &self.tl.drag {
@@ -1257,6 +1326,7 @@ impl Workspace {
         let theme = cx.global::<Theme>().clone();
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
+        self.begin_waves();
         let width = (f32::from(window.viewport_size().width) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let placements = self.drag_placements();
@@ -1317,9 +1387,17 @@ impl Workspace {
                 if p.track != track.id {
                     continue;
                 }
-                let Some(c) = self.lane_clip_in(&tracks, id) else {
+                let Some(mut c) = self.lane_clip_in(&tracks, id) else {
                     continue;
                 };
+                if !moving {
+                    let by = if head_trim {
+                        p.start - c.start
+                    } else {
+                        Time::ZERO
+                    };
+                    c.extras.trim(by, p.duration);
+                }
                 // A moved clip keeps its frame (looked up by its in point, which a move does
                 // not change); requests wait for the drop.
                 let head = if head_trim {
@@ -1341,6 +1419,7 @@ impl Workspace {
         }
         let empty = tracks.iter().all(|t| t.clips.is_empty());
         self.tl.cache.tracks = tracks;
+        self.finish_waves(window, cx);
         // Its time counts with the timeline's prepaint (`stats::timed`), where GPUI builds it.
         stats::lanes_built((clips.len() + headers.len()) as u32);
 
@@ -1385,7 +1464,7 @@ impl Workspace {
                 Some(TimelineDrag::Move { .. } | TimelineDrag::Trim { .. })
             ),
         });
-        let lanes = self.lanes_element(painted, top, cx);
+        let lanes = self.lanes_element(painted, top, window, cx);
         let content = div()
             .absolute()
             .left_0()
@@ -1419,6 +1498,7 @@ impl Workspace {
         &self,
         painted: Rc<LanesPaint>,
         height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let ws = cx.entity().downgrade();
@@ -1428,18 +1508,33 @@ impl Workspace {
             posters: self.library.thumbnails().clone(),
         };
         let for_prepaint = Rc::clone(&painted);
-        div().flex_1().min_w_0().h(px(height)).child(
-            canvas(
-                move |bounds, window, _| {
-                    lanes_cell.set(bounds);
-                    prepaint_lanes(&for_prepaint, bounds, window)
-                },
-                move |bounds, hits, window, cx| {
-                    paint_lanes(&painted, bounds, hits, &ws, &promote, window, cx)
-                },
+        let silent = painted.clips.iter().filter_map(|c| {
+            let why = c.wave.as_ref()?.failure()?.clone();
+            Some(failure_tip(c.id, c.bounds, why))
+        });
+        let silent: Vec<_> = silent.collect();
+        let fades = painted.clips.iter().filter(|c| c.interactive);
+        let fades = fades.filter_map(|c| Some((c.bounds, c.fades.clone()?)));
+        let handles = self.fade_handles(fades.collect(), window, cx);
+        div()
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .h(px(height))
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        lanes_cell.set(bounds);
+                        prepaint_lanes(&for_prepaint, bounds, window)
+                    },
+                    move |bounds, hits, window, cx| {
+                        paint_lanes(&painted, bounds, hits, &ws, &promote, window, cx)
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
+            .children(silent)
+            .child(handles)
     }
 
     /// The ruler panel's key: its zoom, scroll and the timeline's marks.
@@ -1719,10 +1814,12 @@ struct ClipPaint {
     color: Hsla,
     selected: bool,
     label: Option<SharedString>,
+    decor: ClipDecor,
     /// Where the frame at its head goes, and what shows there.
     thumb: Option<(Bounds<Pixels>, Head)>,
-    /// An audio clip's center line.
-    wave: bool,
+    /// An audio clip's sound.
+    wave: Option<WavePaint>,
+    fades: Option<FadePaint>,
     /// Below 1 for a muted track or a moved clip's ghost.
     opacity: f32,
     /// Takes presses: not on a locked track, not a ghost or a drag's preview.
@@ -1746,7 +1843,6 @@ struct LaneColors {
     accent: Hsla,
     hover: Hsla,
     text: Hsla,
-    wave: Hsla,
 }
 
 impl LaneColors {
@@ -1758,7 +1854,6 @@ impl LaneColors {
             accent: theme.accent,
             hover: theme.overlay_line,
             text: theme.clip_text,
-            wave: theme.clip_audio_wave.opacity(0.55),
         }
     }
 }
@@ -1912,11 +2007,15 @@ fn paint_lanes(
             size(b.size.width - px(2.), b.size.height - px(2.)),
         );
         window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
+            clip.decor.paint(inner, window, cx);
             if let Some(label) = &clip.label {
-                let room = inner.size.width - px(12.);
+                let room = inner.size.width - px(12. + clip.decor.label_inset());
                 paint_label(
                     label,
-                    point(inner.origin.x + px(6.), inner.origin.y),
+                    point(
+                        inner.origin.x + px(6. + clip.decor.before_label()),
+                        inner.origin.y,
+                    ),
                     room,
                     &font,
                     colors.text,
@@ -1938,16 +2037,11 @@ fn paint_lanes(
                     _ => {}
                 }
             }
-            if clip.wave {
-                // A quiet center line until waveforms arrive from the audio crate.
-                let y = inner.origin.y + px(LABEL_H) + (inner.size.height - px(LABEL_H)) * 0.5;
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(inner.origin.x, y - px(1.)),
-                        size(inner.size.width, px(1.)),
-                    ),
-                    colors.wave,
-                ));
+            if let Some(wave) = &clip.wave {
+                wave.paint(inner, o.x, window);
+            }
+            if let Some(fades) = &clip.fades {
+                fades.paint(inner, o.x, window);
             }
         });
         if clip.opacity < 1.0 {
@@ -1992,7 +2086,7 @@ fn paint_lanes(
                         true
                     }
                     (MouseButton::Left, Some((id, Zone::Body))) => {
-                        this.start_clip_drag(id, e, cx);
+                        this.start_clip_drag(id, e, window, cx);
                         true
                     }
                     (MouseButton::Right, Some((id, _))) => {
