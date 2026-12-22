@@ -547,6 +547,10 @@ impl Workspace {
                         .id("replace-file")
                         .control(Role::CheckBox, "Replace it instead", theme.accent_text)
                         .aria_toggled(Toggled::from(replace))
+                        // Room for the focus ring, with the box in line with the text above.
+                        .mx(px(-4.))
+                        .px_1()
+                        .rounded(px(3.))
                         .flex()
                         .items_center()
                         .gap_1p5()
