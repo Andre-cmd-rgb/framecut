@@ -225,6 +225,9 @@ impl Workspace {
                 .when_some(clip.as_ref(), |d, c| {
                     d.child(header_note(self.clip_name(c), theme))
                 })
+                .when_some(self.transition_title(), |d, kind| {
+                    d.child(header_note(kind, theme))
+                })
         };
 
         let tabs = (!color_page).then(|| {
@@ -273,13 +276,13 @@ impl Workspace {
                 Some(c) => {
                     let track = seq
                         .track_of(c.id)
-                        .map(|t| self.track_label(t.id()))
+                        .map(|t| self.track_title(t.id()))
                         .unwrap_or_default();
                     let linked: Vec<String> = seq
                         .linked(c.id)
                         .into_iter()
                         .filter(|id| *id != c.id)
-                        .filter_map(|id| seq.track_of(id).map(|t| self.track_label(t.id())))
+                        .filter_map(|id| seq.track_of(id).map(|t| self.track_title(t.id())))
                         .collect();
                     let speed = format!("{:.0}%", c.speed.to_f64() * 100.0);
                     let selected = self.selection.clips().len();
@@ -324,7 +327,11 @@ impl Workspace {
                         })
                         .into_any_element()
                 }
-                None => self.render_sequence_overview(theme, mac).into_any_element(),
+                None => self
+                    .render_transition_panel(theme, window, cx)
+                    .unwrap_or_else(|| {
+                        self.render_sequence_overview(theme, mac).into_any_element()
+                    }),
             },
             InspectorTab::Color => self.render_color_tab(theme, window, cx).into_any_element(),
             InspectorTab::Audio => self.render_audio_tab(theme, window, cx),

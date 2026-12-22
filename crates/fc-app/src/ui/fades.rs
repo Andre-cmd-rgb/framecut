@@ -51,13 +51,6 @@ impl ClipFades {
             fade_out: track.transition_from(clip.id).is_none().then_some(fade_out),
         })
     }
-
-    /// Previews a trim to `duration`.
-    pub fn trim(&mut self, duration: Time) {
-        for fade in [&mut self.fade_in, &mut self.fade_out] {
-            *fade = fade.map(|f| f.min(duration));
-        }
-    }
 }
 
 /// One edge's fade in the lanes.
@@ -231,6 +224,11 @@ fn clip_at(clips: &[(Bounds<Pixels>, FadePaint)], at: Point<Pixels>) -> Option<C
 }
 
 impl FadeHandles {
+    /// A handle is being dragged.
+    pub fn is_held(&self) -> bool {
+        self.drag.is_some()
+    }
+
     /// What the lanes show of a drag. The pointer going from clip to clip redraws them itself.
     pub fn key(&self) -> Option<(ClipId, bool)> {
         self.drag.as_ref().map(|d| (d.clip, d.edge == Edge::In))
@@ -667,15 +665,5 @@ mod tests {
             let want = (frames(want.0), frames(want.1));
             assert_eq!((o.value, (o.fade_in, o.fade_out)), (0.5, want));
         }
-    }
-
-    #[test]
-    fn a_trim_preview_shortens_the_fades() {
-        let mut fades = ClipFades {
-            fade_in: Some(frames(20)),
-            fade_out: None,
-        };
-        fades.trim(frames(12));
-        assert_eq!((fades.fade_in, fades.fade_out), (Some(frames(12)), None));
     }
 }

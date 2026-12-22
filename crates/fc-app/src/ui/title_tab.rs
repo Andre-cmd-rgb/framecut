@@ -5,7 +5,7 @@ use fc_core::ClipId;
 use fc_timeline::Clip;
 use fc_titles::{Align, Color, FadeCurve, SafeArea, Template, TitleSpec};
 use gpui::{
-    AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window, div, img, prelude::*, px,
+    AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window, div, prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
@@ -80,24 +80,16 @@ impl Workspace {
         };
         let track = self.sequence().track_of(clip.id);
         if let Some(track) = track.filter(|t| t.flags().locked) {
-            let label = self.track_label(track.id());
+            let label = crate::names::track_label(self.sequence(), track.id());
             return note(
                 &format!("{label} is locked. Unlock it to change this title."),
                 theme,
             )
             .into_any_element();
         }
-        let tile = self.title.tile().map(|t| {
-            div()
-                .px_3()
-                .pt_1()
-                .pb_1()
-                .child(img(t.image.clone()).w(px(t.width)).h(px(t.height)))
-        });
         div()
             .flex()
             .flex_col()
-            .children(tile)
             .child(self.render_template(&spec, theme, cx))
             .child(self.render_text(clip.id, &spec, theme, window, cx))
             .child(self.render_style(&spec, theme, cx))

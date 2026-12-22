@@ -19,7 +19,7 @@ pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
-pub(crate) mod title_tile;
+mod transition_panel;
 pub mod value_field;
 pub mod viewer_panel;
 pub(crate) mod wave_tiles;
@@ -33,6 +33,7 @@ use gpui::{
 
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
+use crate::notice::Notice;
 use crate::settings::Layout;
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
@@ -559,7 +560,7 @@ impl Workspace {
         } else if self.tl.drag.is_some() {
             self.timeline_drag_move(e.position, e.modifiers, cx);
         } else if self.scrubbing_source {
-            self.source_scrub_to(e.position.x, cx);
+            self.source_scrub_move(e.position.x, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_move(e.position.x, cx);
         } else if self.levels.drag.is_some() {
@@ -582,9 +583,8 @@ impl Workspace {
             self.timeline_drag_end(cx);
         }
         self.end_fade(true, cx);
-        if std::mem::take(&mut self.scrubbing_source) {
-            // The exact final frame, at once.
-            self.flush_seek();
+        if self.scrubbing_source {
+            self.end_source_scrub();
         }
         // A value field's scrub previews through the grade drag; it ends both.
         if self.values.scrub.is_some() {
@@ -740,7 +740,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let battery = self.power.kind == fc_power::ProfileKind::Battery;
-        let notice = self.notices.current().cloned();
+        // What stops the drag in progress comes before what happened earlier.
+        let notice = match self.tl.edit.limit() {
+            Some(limit) => Some(Notice::error(limit.to_string())),
+            None => self.notices.current().cloned(),
+        };
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
         // A status item: icon and text, clickable when it has a handler.
@@ -816,7 +820,6 @@ impl Workspace {
                     .gap_1()
                     .overflow_hidden()
                     .when_some(notice, |d, n| {
-                        let accent = theme.accent_text;
                         d.child(
                             div()
                                 .min_w_0()
@@ -832,11 +835,16 @@ impl Workspace {
                         )
                         .when_some(n.action, |d, action| {
                             d.child(
-                                colored_button("notice-action", action.label, accent, theme)
-                                    .h(px(20.))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        (action.run)(this, window, cx)
-                                    })),
+                                colored_button(
+                                    "notice-action",
+                                    action.label,
+                                    theme.accent_text,
+                                    theme,
+                                )
+                                .h(px(20.))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| (action.run)(this, window, cx),
+                                )),
                             )
                         })
                     }),
@@ -875,6 +883,7 @@ impl Workspace {
                     .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
+                    .add(self.tl.edit.revision())
                     .add(self.live.key())
                     .add(self.title.key());
                 if let Some(d) = &self.levels.drag {
@@ -1147,6 +1156,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::previous_control))
             .on_action(cx.listener(Self::leave_control))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
+            .on_modifiers_changed(cx.listener(Self::trim_modifiers_changed))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.import_paths(paths.paths(), cx)
@@ -1173,7 +1183,23 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_name;
+    use super::*;
+
+    /// GPUI refuses a second hover style on an element, in debug builds with a panic: every
+    /// button can be made.
+    #[test]
+    fn buttons_have_one_hover_style() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let _ = button("a", "A", &theme);
+            let _ = colored_button("b", "B", theme.accent_text, &theme);
+            let _ = labeled_button("c", Icon::Folder, "C", &theme);
+            let _ = accent_button("d", Icon::Folder, "D", true, &theme);
+            let _ = primary_button("e", Some(Icon::Folder), "E", &theme);
+            let _ = icon_button("f", Icon::Folder, &theme);
+            let _ = icon_toggle("g", Icon::Folder, true, &theme);
+            let _ = segment("h", "H", false, &theme);
+        }
+    }
 
     #[test]
     fn names_keep_what_tells_clips_apart() {

@@ -55,6 +55,7 @@ mod timecode;
 mod timescale;
 mod title_editor;
 mod titles;
+mod transitions;
 mod transport;
 mod ui;
 mod ui_bench;

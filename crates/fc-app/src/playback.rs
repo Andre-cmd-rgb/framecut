@@ -25,6 +25,7 @@ use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time};
 use fc_media::{GpuDevice, ProviderRegistry};
 use fc_playback::grade::GradeParams;
 use fc_playback::plan::{FramePlan, Target};
+use fc_playback::trace::SeekIntent;
 use fc_playback::{
     Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality, ResolvedSource, SinkError,
     SinkPresent, SourceResolver, VideoSink,
@@ -631,6 +632,10 @@ impl Transport for EngineTransport {
     }
 
     fn seek(&self, time: Time) {
+        self.scrub(time, SeekIntent::Exact);
+    }
+
+    fn scrub(&self, time: Time, intent: SeekIntent) {
         let hub = &self.hub;
         let (active, loaded) = {
             let mut st = hub.state.borrow_mut();
@@ -650,7 +655,7 @@ impl Transport for EngineTransport {
                     r.expect = Some(still_time(&l.seq, time));
                 }
             }
-            hub.engine.seek(time);
+            hub.engine.scrub(time, intent);
         }
     }
 
@@ -1214,6 +1219,16 @@ mod tests {
         timeline.seek(past);
         wait_for(Slot::Timeline, last);
         timeline.seek(rate.time_of_frame(48));
+        wait_for(Slot::Timeline, rate.time_of_frame(48));
+
+        // A drag of the playhead ends on the frame it was let go at, also when that is the
+        // frame the last move asked for.
+        for frame in [60, 90, 30] {
+            timeline.scrub(rate.time_of_frame(frame), SeekIntent::Dragging);
+        }
+        timeline.scrub(rate.time_of_frame(30), SeekIntent::Settle);
+        wait_for(Slot::Timeline, rate.time_of_frame(30));
+        timeline.scrub(rate.time_of_frame(48), SeekIntent::Dragging);
         wait_for(Slot::Timeline, rate.time_of_frame(48));
 
         // The same program again keeps it; unloading leaves nothing to show or play, and the

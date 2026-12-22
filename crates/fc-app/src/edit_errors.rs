@@ -3,7 +3,7 @@
 //! what to do about it.
 
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, TrackId};
-use fc_timeline::{Edge, Edit, EditError, Project, Sequence, TrackKind};
+use fc_timeline::{Edit, EditError, Project, Sequence, TrackKind};
 
 use crate::media::MediaItem;
 use crate::names;
@@ -34,6 +34,11 @@ impl ErrorNames<'_> {
         Some(names::clip_name(clip, self.media, self.project))
     }
 
+    /// The clip's name, or `fallback` for one that is not on the timeline.
+    pub fn clip_or(&self, id: ClipId, fallback: &str) -> String {
+        self.clip(id).unwrap_or_else(|| fallback.into())
+    }
+
     fn media(&self, id: MediaId) -> Option<String> {
         if let Some(item) = self.media.iter().find(|m| m.id == id) {
             return Some(item.name.clone());
@@ -45,7 +50,7 @@ impl ErrorNames<'_> {
     fn track(&self, id: TrackId) -> String {
         let label = self
             .sequence()
-            .map(|s| names::track_label(s, id))
+            .map(|s| names::track_title(s, id))
             .unwrap_or_default();
         if label.is_empty() {
             "That track".to_string()
@@ -65,6 +70,9 @@ fn named(edit: &Edit, seq: Option<&Sequence>, clips: &mut Vec<ClipId>, tracks: &
         Edit::Split { clip, .. }
         | Edit::Trim { clip, .. }
         | Edit::Roll { clip, .. }
+        | Edit::RippleTrim { clip, .. }
+        | Edit::Slip { clip, .. }
+        | Edit::Slide { clip, .. }
         | Edit::RippleDelete { clip, .. }
         | Edit::SetSpeed { clip, .. }
         | Edit::SetOperations { clip, .. }
@@ -88,7 +96,9 @@ fn named(edit: &Edit, seq: Option<&Sequence>, clips: &mut Vec<ClipId>, tracks: &
         | Edit::Insert { tracks: t, .. }
         | Edit::Overwrite { tracks: t, .. }
         | Edit::PlaceGenerator { tracks: t, .. } => tracks.extend(t),
-        Edit::RemoveTrack { track } | Edit::SetTrackFlags { track, .. } => tracks.push(*track),
+        Edit::RemoveTrack { track }
+        | Edit::SetTrackFlags { track, .. }
+        | Edit::RenameTrack { track, .. } => tracks.push(*track),
         Edit::Batch { edits } => {
             for e in edits {
                 named(e, seq, clips, tracks);
@@ -104,7 +114,7 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
     let mut clips = Vec::new();
     let mut tracks = Vec::new();
     named(edit, seq, &mut clips, &mut tracks);
-    let clip_or = |id: ClipId, fallback: &str| names.clip(id).unwrap_or_else(|| fallback.into());
+    let clip_or = |id: ClipId, fallback: &str| names.clip_or(id, fallback);
     let rate = names.rate();
     match e {
         EditError::TrackLocked(t) => {
@@ -159,14 +169,11 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             available,
             ..
         } => {
-            let side = match edge {
-                Edge::In => "before its in point",
-                Edge::Out => "after its out point",
-            };
             format!(
-                "{} has {} of spare frames {side}; the transition needs {}.",
+                "{} has {} of spare frames {}; the transition needs {}.",
                 clip_or(*clip, "The clip"),
                 copy_time(*available, rate),
+                crate::transitions::side_of(*edge),
                 copy_frames(rate.frame_at(*needed, Rounding::Up), rate)
             )
         }
@@ -180,6 +187,13 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             clip_or(*clip, "the clip")
         ),
         EditError::EmptyClip => "A clip must keep at least one frame.".to_string(),
+        EditError::EmptyTransition => "A transition must last at least one frame.".to_string(),
+        EditError::NegativeTime(_) => "Nothing can start before the timeline does.".to_string(),
+        EditError::RippleConflict(track) => format!(
+            "This ripple can't keep the linked clips on {} together. Trim without ripple, or \
+             unlink them first.",
+            names.track(*track)
+        ),
         EditError::BreaksSync { moved, partner } => format!(
             "This ripple would move {} out of sync with its linked {}. Trim without ripple, or \
              unlink them first.",
@@ -214,7 +228,7 @@ fn longest_hours() -> String {
 mod tests {
     use super::*;
     use fc_core::Time;
-    use fc_timeline::{Alignment, NewClip, Opacity, TrackFlags, TransitionSpec};
+    use fc_timeline::{Alignment, Edge, NewClip, Opacity, TrackFlags, TransitionSpec};
 
     struct Fixture {
         project: Project,

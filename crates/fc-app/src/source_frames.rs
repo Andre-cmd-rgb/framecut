@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
 use fc_media::{DecodeControl, FrameTimes, ProviderRegistry};
+use fc_playback::trace::SeekIntent;
 use futures::channel::oneshot;
 use gpui::Context;
 
@@ -299,6 +300,23 @@ impl SourceTransport {
         }
         true
     }
+
+    /// Makes the program one that can show the picture at `time`, and returns where the picture
+    /// is in it.
+    fn ready_for(&self, time: Time) -> Time {
+        let (moved, to) = {
+            let mut st = lock(&self.state);
+            let (tick, offset) = st.grid.place(st.grid.index_at(time), st.offset);
+            let moved = offset != st.offset;
+            st.offset = offset;
+            let program = if moved { st.shifted() } else { None };
+            (program, st.grid.rate.time_of_frame(tick))
+        };
+        if let Some(p) = moved {
+            self.inner.load(p);
+        }
+        to
+    }
 }
 
 impl Transport for SourceTransport {
@@ -345,18 +363,13 @@ impl Transport for SourceTransport {
     }
 
     fn seek(&self, time: Time) {
-        let (moved, to) = {
-            let mut st = lock(&self.state);
-            let (tick, offset) = st.grid.place(st.grid.index_at(time), st.offset);
-            let moved = offset != st.offset;
-            st.offset = offset;
-            let program = if moved { st.shifted() } else { None };
-            (program, st.grid.rate.time_of_frame(tick))
-        };
-        if let Some(p) = moved {
-            self.inner.load(p);
-        }
+        let to = self.ready_for(time);
         self.inner.seek(to);
+    }
+
+    fn scrub(&self, time: Time, intent: SeekIntent) {
+        let to = self.ready_for(time);
+        self.inner.scrub(to, intent);
     }
 
     fn frame_at(&self, time: Time) -> Time {
@@ -693,6 +706,7 @@ mod tests {
         program: RefCell<Option<Program>>,
         time: RefCell<Time>,
         loads: RefCell<usize>,
+        intents: RefCell<Vec<SeekIntent>>,
     }
 
     impl Transport for Recorder {
@@ -707,6 +721,10 @@ mod tests {
         fn pause(&self) {}
         fn seek(&self, time: Time) {
             *self.time.borrow_mut() = time;
+        }
+        fn scrub(&self, time: Time, intent: SeekIntent) {
+            self.seek(time);
+            self.intents.borrow_mut().push(intent);
         }
         fn frame_at(&self, time: Time) -> Time {
             time
@@ -789,6 +807,24 @@ mod tests {
             .map(|i| rate.time_of_frame(i).to_ticks(ms(), Rounding::Nearest))
             .collect();
         assert_eq!(check_every_picture(rate, &rounded, 42), 0);
+    }
+
+    /// The engine hears that the pointer still moves, and of the picture under it.
+    #[test]
+    fn a_scrub_reaches_the_engine_as_one() {
+        let inner = Rc::new(Recorder::default());
+        let transport = SourceTransport::new(Rc::clone(&inner) as _);
+        let ticks = [0, 40, 90, 120];
+        transport.load(source(FrameRate::FPS_25, at(160)));
+        assert!(transport.set_pictures(MEDIA, Some(pictures(&ticks, 40))));
+        for intent in [SeekIntent::Dragging, SeekIntent::Settle] {
+            transport.scrub(at(100), intent);
+            assert_eq!(transport.status().time, at(90));
+        }
+        assert_eq!(
+            *inner.intents.borrow(),
+            [SeekIntent::Dragging, SeekIntent::Settle]
+        );
     }
 
     #[test]
