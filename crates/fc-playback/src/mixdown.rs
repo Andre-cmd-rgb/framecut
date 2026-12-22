@@ -38,6 +38,7 @@ use fc_timeline::Sequence;
 
 use ahead::{Ahead, Opened};
 pub(crate) use program::Program;
+pub use program::too_fast_to_hear;
 use program::{Part, Source};
 use reader::Reader;
 

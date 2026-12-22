@@ -295,7 +295,16 @@ fn everything_wrong_with_a_film_is_reported_at_once() {
     // Colors nobody chose a profile for, sound that isn't there, sound that ends too early.
     e.place(&[v1], hdr, 0, 110, 10);
     e.place(&[a1], mute, 0, 110, 10);
-    e.place(&[a1], short, 0, 120, 48);
+    e.place(&[a1], short, 0, 120, 38);
+    // More than 64 samples of a source for each one of the film are silent: at 44.1 kHz in a
+    // film at 48 kHz that is from 70 times its speed on.
+    for (speed, at) in [(69, 158), (70, 160)] {
+        e.edit(Edit::Overwrite {
+            tracks: vec![a1],
+            at: f(at),
+            clip: NewClip::new(music, Time::ZERO, f(1)).with_speed(speed.into()),
+        });
+    }
     // Titles and generators from newer versions.
     let spec = TitleSpec::new(Template::Unknown("credits_roll".into()), ["The end"]);
     let title = |version| Generator::title(version, spec.to_value());
@@ -355,6 +364,7 @@ fn everything_wrong_with_a_film_is_reported_at_once() {
         (K::Generator, "The color", 140, 1, "particles"),
         (K::Source, "music.wav", 150, 1, "no pictures"),
         (K::Offline, "lost.wav", 150, 1, "relink"),
+        (K::Sound, "music.wav", 160, 1, "70 times its speed"),
     ];
     let named: Vec<_> = expected.iter().map(|e| (e.0, e.1, e.2, e.3)).collect();
     assert_eq!(found, named);

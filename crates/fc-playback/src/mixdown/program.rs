@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_audio::{Envelope, MAX_RATIO, Ramp, SourceMap};
-use fc_core::{MediaId, Time};
+use fc_core::{MediaId, Rational, Time};
 use fc_media::{AudioFormat, DamagePolicy};
 use fc_timeline::{AudioPart, Sequence, TrackKind};
 
@@ -35,16 +35,11 @@ impl Source {
     /// decoder, which knows which speaker each is for. Damage in `originals`, which are for
     /// export, is an error: a film must not get silence where there was sound.
     fn new(source: AudioSource, originals: bool, rate: u32) -> Source {
-        let own = source
-            .format
-            .filter(|f| NATIVE_RATES.contains(&f.sample_rate) && f.channels > 0);
+        let format = decoded_format(&source, rate);
         Source {
             path: source.path,
             stream: source.stream,
-            format: AudioFormat {
-                sample_rate: own.map_or(rate, |f| f.sample_rate),
-                channels: own.map_or(2, |f| f.channels.min(2)),
-            },
+            format,
             damage: if originals {
                 DamagePolicy::Report
             } else {
@@ -52,6 +47,28 @@ impl Source {
             },
         }
     }
+}
+
+/// The format `source` is decoded to for a mix at `rate`.
+fn decoded_format(source: &AudioSource, rate: u32) -> AudioFormat {
+    let own = source
+        .format
+        .filter(|f| NATIVE_RATES.contains(&f.sample_rate) && f.channels > 0);
+    AudioFormat {
+        sample_rate: own.map_or(rate, |f| f.sample_rate),
+        channels: own.map_or(2, |f| f.channels.min(2)),
+    }
+}
+
+/// Whether a clip of `source` at `speed` is silent in a mix at `rate`: so fast that nothing
+/// recognizable is left (more than [`MAX_RATIO`] source samples per output sample).
+pub fn too_fast_to_hear(source: &AudioSource, speed: Rational, rate: u32) -> bool {
+    let own = decoded_format(source, rate).sample_rate;
+    inaudible(&SourceMap::new(Time::ZERO, Time::ZERO, speed, own), rate)
+}
+
+fn inaudible(map: &SourceMap, rate: u32) -> bool {
+    map.ratio(rate) > MAX_RATIO
 }
 
 /// Every source the audio tracks of `seq` have clips of, heard or not (a muted track may be
@@ -172,8 +189,7 @@ pub(crate) struct Program {
 impl Program {
     /// What is heard of `seq` within `range`, mixed at `rate`. A part's samples and levels
     /// don't depend on the range, only which parts are listed. Media without sound, or that
-    /// can't be found, is silent; so is a clip so fast that nothing recognizable is left
-    /// (more than [`MAX_RATIO`] source samples per output sample).
+    /// can't be found, is silent; so is a clip that is [`too_fast_to_hear`].
     pub fn compile(
         seq: &Sequence,
         range: Range<Time>,
@@ -193,7 +209,7 @@ impl Program {
             let Some(compiled) = source
                 .as_ref()
                 .and_then(|(source, start)| compile_part(&part, source, *start))
-                .filter(|p| p.map.ratio(rate) <= MAX_RATIO)
+                .filter(|p| !inaudible(&p.map, rate))
             else {
                 continue;
             };

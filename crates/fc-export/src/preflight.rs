@@ -19,6 +19,7 @@ use fc_media::{
     StreamDescription, StreamKind, VideoCodec, WriterSpec,
 };
 use fc_playback::grade::{GRADE_KIND, GRADE_VERSION, GradeParams, LutCache};
+use fc_playback::mixdown::too_fast_to_hear;
 use fc_playback::plan::{Evaluator, Program, Resolve, Sources};
 use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_render::{PlaneSetup, place, source_params};
@@ -500,7 +501,8 @@ impl Timeline<'_> {
         ready.usual_runs = ((requests + busy / 2) / busy.max(1)).clamp(1, 64) as u16;
 
         let span = rate.time_of_frame(range.start)..rate.time_of_frame(range.end);
-        let parts = match self.job.writer_spec().audio {
+        let audio = self.job.writer_spec().audio.map(|a| a.format);
+        let parts = match audio {
             Some(_) => seq.audio_parts(span.clone()),
             None => Vec::new(),
         };
@@ -569,8 +571,10 @@ impl Timeline<'_> {
                 continue;
             };
             self.effects(clip, false, part.timeline.start);
-            if let Some(s) = facts.get(&part.media).and_then(|f| f.sound.as_ref()) {
-                self.sound(clip, s, part);
+            if let Some(s) = facts.get(&part.media).and_then(|f| f.sound.as_ref())
+                && let Some(format) = audio
+            {
+                self.sound(clip, s, part, format.sample_rate);
             }
             tracks.insert(part.track);
         }
@@ -820,9 +824,19 @@ impl Timeline<'_> {
         }
     }
 
-    /// The clip's original has sound where the clip is heard.
-    fn sound(&mut self, clip: &Clip, sound: &Sound, part: &AudioPart) {
+    /// The clip's original has sound where the clip is heard, slow enough to be heard in a
+    /// film at `rate` samples per second.
+    fn sound(&mut self, clip: &Clip, sound: &Sound, part: &AudioPart, rate: u32) {
         let at = part.timeline.start;
+        if too_fast_to_hear(&sound.source, part.speed, rate) {
+            let message = format!(
+                "at {:.0} times its speed its sound is too fast to be heard; delete the sound or \
+                 mute its track",
+                part.speed.to_f64()
+            );
+            self.clip(ProblemKind::Sound, clip.id, at, message);
+            return;
+        }
         let Some((start, end)) = sound.span else {
             return;
         };
