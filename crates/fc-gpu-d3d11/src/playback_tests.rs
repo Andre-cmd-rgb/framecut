@@ -111,3 +111,24 @@ fn the_offscreen_sink_shows_video_again_after_a_lost_device() {
     assert_ne!(sink.target(OutputEncoding::Rec709).device, old.id());
     is_let_go(old);
 }
+
+#[test]
+fn an_offscreen_sink_without_a_device_says_so_until_it_is_asked_again() {
+    let Some(old) = warp() else { return };
+    let sink = OffscreenSink::new(Arc::clone(&old), (64, 48)).unwrap();
+    let engine = engine(Arc::clone(&sink) as Arc<dyn VideoSink>);
+    shows(&engine, 10);
+    sink.fail_replacements(1);
+    old.watch().pretend_lost(DXGI_ERROR_DEVICE_RESET);
+    engine.seek(FrameRate::FPS_24.time_of_frame(20));
+    wait_until("the loss reported", || engine.device_loss().is_some());
+    // Nobody draws, so nobody finds another device by chance.
+    std::thread::sleep(Duration::from_millis(50));
+    let loss = old.lost().expect("the reason").to_string();
+    assert_eq!(engine.device_loss().as_deref(), Some(loss.as_str()));
+    engine.try_device();
+    wait_until("another device", || engine.device_loss().is_none());
+    assert_ne!(sink.target(OutputEncoding::Rec709).device, old.id());
+    shows(&engine, 30);
+    is_let_go(old);
+}

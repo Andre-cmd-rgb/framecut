@@ -65,6 +65,9 @@ struct State {
     /// Counts changes of the size frames render at and of the device
     /// ([`PlanTarget::surface`]).
     surface: u64,
+    /// Replacements of a lost device to fail, for tests.
+    #[cfg(test)]
+    fail_replacements: u32,
 }
 
 impl State {
@@ -113,6 +116,11 @@ impl State {
 
     /// Moves to a new device, once the one it has is lost.
     fn replace_device(&mut self) -> Result<(), RenderError> {
+        #[cfg(test)]
+        if let Some(left) = self.fail_replacements.checked_sub(1) {
+            self.fail_replacements = left;
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL).into());
+        }
         let device = self.renderer.device().replacement()?;
         let full = Target::new(&device, self.full.size)?;
         self.renderer = Renderer::new(device)?;
@@ -128,7 +136,10 @@ impl State {
 /// scaling is done by the compositor, so it has no counterpart here).
 ///
 /// A lost device is replaced by the show that finds it: that show fails with
-/// [`RenderError::DeviceLost`], and the listener is called as [`crate::Viewer`] does.
+/// [`RenderError::DeviceLost`], and the listener is called as [`crate::Viewer`] does. Unlike the
+/// viewer it has no thread that keeps trying: when that fails too, only the next show tries
+/// again. The playback engine shows nothing without a device; it asks for one when it plays or
+/// seeks and in `Engine::try_device`.
 pub struct OffscreenSink {
     state: Mutex<State>,
     /// The device generation, for the decode thread while `state` is held for a draw. Taken
@@ -164,6 +175,8 @@ impl OffscreenSink {
                 reduced: None,
                 quality: PreviewQuality::Full,
                 surface: 0,
+                #[cfg(test)]
+                fail_replacements: 0,
             }),
             on_target_change: TargetListener::default(),
         }))
@@ -194,10 +207,15 @@ impl OffscreenSink {
                 drop(s);
                 self.on_target_change.notify();
             }
-            // The next show finds the device lost again and tries again.
             Err(e) => log::warn!("cannot replace the lost graphics device: {e}"),
         }
         result
+    }
+
+    /// Fails the next `n` replacements of a lost device.
+    #[cfg(test)]
+    pub(crate) fn fail_replacements(&self, n: u32) {
+        self.lock().fail_replacements = n;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {

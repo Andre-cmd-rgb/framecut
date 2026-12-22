@@ -359,6 +359,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
         let mut editor = editor;
         let edits = edits.clone();
         let recorder = recorder.clone();
+        let device = device.clone();
         let mut rail = rail;
         let idle_seconds = args.idle_seconds;
         std::thread::spawn(move || {
@@ -386,6 +387,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
             let mut next_edit = editor.as_ref().map(|e| e.every);
             while t0.elapsed().as_secs_f64() < seconds - 0.5
                 && engine.state() == PlaybackState::Playing
+                && device.lost().is_none()
             {
                 let end = Duration::from_secs_f64(seconds);
                 let wake = next_sample.min(next_edit.unwrap_or(end)).min(end);
@@ -447,6 +449,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
     if !finished.load(Ordering::SeqCst) {
         return Err("window closed before the run finished".into());
     }
+    device_held(&device)?;
 
     // Saved with the summary once the run is judged (a failed run must not replace the
     // baseline's trace).
@@ -547,6 +550,16 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
         checks: Some(checks),
     };
     Ok((report, events))
+}
+
+/// Fails when the graphics device was lost since the run began. Also when the sink has another
+/// one by now: what the run measured includes the change, and is no use to compare.
+pub(crate) fn device_held(device: &D3d11Device) -> Result<(), String> {
+    device.lost().map_or(Ok(()), |loss| {
+        Err(format!(
+            "the graphics device was lost during the run ({loss}); measure again"
+        ))
+    })
 }
 
 /// Edits the timeline during playback: a grade change on the clip under the playhead (it
