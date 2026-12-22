@@ -180,23 +180,20 @@ impl FadePaint {
     }
 }
 
-/// How long the fade at `edge` of a clip becomes when its handle is at `at`: inside the clip,
-/// up to the other fade.
-fn length_at(clip: &Clip, edge: Edge, other: Time, at: Time) -> Time {
-    let length = match edge {
+/// How long the fade at `edge` of a clip is with its handle at `at`; below zero outside it.
+fn length_at(clip: &Clip, edge: Edge, at: Time) -> Time {
+    match edge {
         Edge::In => at - clip.timeline_start,
         Edge::Out => clip.timeline_end() - at,
-    };
-    length.min(clip.duration - other).max(Time::ZERO)
+    }
 }
 
-/// The edit that makes the fade at `edge` of `clip` `length` long, up to the other one.
+/// The edit that makes the fade at `edge` of `clip` `length` long, inside the clip and up to
+/// the other one.
 fn set_fade(clip: &Clip, kind: TrackKind, edge: Edge, length: Time) -> Option<Edit> {
-    let (fade_in, fade_out) = levels::fades(clip, kind)?;
-    match edge {
-        Edge::In => levels::set_fades(clip, kind, length.min(clip.duration - fade_out), fade_out),
-        Edge::Out => levels::set_fades(clip, kind, fade_in, length.min(clip.duration - fade_in)),
-    }
+    let now = levels::fades(clip, kind)?;
+    let (fade_in, fade_out) = levels::with_fade(now, edge, length, clip.duration);
+    levels::set_fades(clip, kind, fade_in, fade_out)
 }
 
 /// A handle being dragged.
@@ -449,13 +446,6 @@ impl Workspace {
             self.end_fade(false, cx);
             return;
         };
-        let Some((fade_in, fade_out)) = levels::fades(clip, track.kind()) else {
-            return;
-        };
-        let other = match d.edge {
-            Edge::In => fade_out,
-            Edge::Out => fade_in,
-        };
         let mut at = self
             .tl
             .scale
@@ -463,12 +453,7 @@ impl Workspace {
         if self.tl.snapping && !alt {
             at = snap_to(at, &[self.playhead], self.snap_threshold()).0;
         }
-        let edit = set_fade(
-            clip,
-            track.kind(),
-            d.edge,
-            length_at(clip, d.edge, other, at),
-        );
+        let edit = set_fade(clip, track.kind(), d.edge, length_at(clip, d.edge, at));
         if let Some(drag) = &mut self.levels.handles.drag {
             drag.edit = edit.clone();
         }
@@ -619,7 +604,15 @@ mod tests {
     fn a_handle_stops_at_the_clip_and_at_the_other_fade() {
         let (project, [_, b]) = project(TrackKind::Video);
         let (clip, _) = of(&project, b);
-        let at = |edge, n| length_at(clip, edge, frames(30), frames(n));
+        let at = |edge, n| {
+            let fades = (frames(30), frames(30));
+            let length = length_at(clip, edge, frames(n));
+            let (fade_in, fade_out) = levels::with_fade(fades, edge, length, clip.duration);
+            match edge {
+                Edge::In => fade_in,
+                Edge::Out => fade_out,
+            }
+        };
         assert_eq!(at(Edge::In, 112), frames(12));
         assert_eq!(at(Edge::In, 90), Time::ZERO);
         assert_eq!(at(Edge::In, 199), frames(70));

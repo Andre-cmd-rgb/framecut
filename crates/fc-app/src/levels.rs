@@ -220,8 +220,9 @@ pub fn targets(seq: &Sequence, selected: &[ClipId], kind: TrackKind) -> Vec<Clip
     out
 }
 
-/// A clip's fades as they are played: shortened to fit it, as its trims may have left them.
-/// `None` for a title this build can't read.
+/// A clip's fades as they are played: neither is longer than the clip. Trims shorten the clip
+/// and leave its fades, so the two may overlap; both play then, as they show here. `None` for a
+/// title this build can't read.
 pub fn fades(clip: &Clip, kind: TrackKind) -> Option<(Time, Time)> {
     let (fade_in, fade_out) = match (kind, &clip.generator) {
         (TrackKind::Audio, _) => {
@@ -237,9 +238,32 @@ pub fn fades(clip: &Clip, kind: TrackKind) -> Option<(Time, Time)> {
             (o.fade_in, o.fade_out)
         }
     };
-    let fade_in = fade_in.max(Time::ZERO).min(clip.duration);
-    let fade_out = fade_out.max(Time::ZERO).min(clip.duration - fade_in);
-    Some((fade_in, fade_out))
+    let fit = |fade: Time| fade.max(Time::ZERO).min(clip.duration);
+    Some((fit(fade_in), fit(fade_out)))
+}
+
+/// How long the fade at `edge` can get in a clip of `duration` with these fades: up to the
+/// other one. Where a trim made them overlap, the other gives way, so up to the whole clip.
+fn longest_fade((fade_in, fade_out): (Time, Time), edge: Edge, duration: Time) -> Time {
+    if fade_in > duration - fade_out {
+        return duration;
+    }
+    match edge {
+        Edge::In => duration - fade_out,
+        Edge::Out => duration - fade_in,
+    }
+}
+
+/// `fades` of a clip of `duration` with the one at `edge` made `length` long, as far as it can
+/// get. The two fit the clip, as the model asks of fades it saves.
+pub fn with_fade(fades: (Time, Time), edge: Edge, length: Time, duration: Time) -> (Time, Time) {
+    let length = length
+        .max(Time::ZERO)
+        .min(longest_fade(fades, edge, duration));
+    match edge {
+        Edge::In => (length, fades.1.min(duration - length)),
+        Edge::Out => (fades.0.min(duration - length), length),
+    }
 }
 
 /// The fades a new clip of this sort has: titles fade, everything else cuts.
@@ -318,6 +342,7 @@ fn with_gain(clip: &Clip, db: f64) -> Option<Edit> {
         return None;
     }
     let (fade_in, fade_out) = fades(clip, TrackKind::Audio)?;
+    let fade_out = fade_out.min(clip.duration - fade_in);
     gain_edit(clip, Gain::new(db).with_fades(fade_in, fade_out))
 }
 
@@ -409,16 +434,16 @@ pub fn level(seq: &Sequence, targets: &[ClipId], field: LevelField) -> Option<Le
             None if field == LevelField::Opacity => (percent(c.opacity().value), 100.0, 100.0),
             None => (c.gain().db, 0.0, Gain::MAX_DB),
             Some(edge) => {
-                let Some((fade_in, fade_out)) = fades(c, field.kind()) else {
+                let Some(fades) = fades(c, field.kind()) else {
                     return blocked_with(Blocked::Title);
                 };
-                let (default_in, default_out) = default_fades(c);
-                let (this, other, default) = match edge {
-                    Edge::In => (fade_in, fade_out, default_in),
-                    Edge::Out => (fade_out, fade_in, default_out),
+                let default = default_fades(c);
+                let (this, default) = match edge {
+                    Edge::In => (fades.0, default.0),
+                    Edge::Out => (fades.1, default.1),
                 };
                 let frames = |t| time_to_frames(t, rate);
-                let most = rate.frame_at(c.duration - other, Rounding::Down);
+                let most = rate.frame_at(longest_fade(fades, edge, c.duration), Rounding::Down);
                 (frames(this), frames(default), most as f64)
             }
         });
@@ -463,12 +488,9 @@ pub fn set_level(
             }
             None => with_gain(c, value.clamp(GAIN_MIN, Gain::MAX_DB)),
             Some(edge) => {
-                let (fade_in, fade_out) = fades(c, field.kind())?;
                 let wanted = frames_to_time(value.max(0.0), rate);
-                let (fade_in, fade_out) = match edge {
-                    Edge::In => (wanted.min(c.duration - fade_out), fade_out),
-                    Edge::Out => (fade_in, wanted.min(c.duration - fade_in)),
-                };
+                let now = fades(c, field.kind())?;
+                let (fade_in, fade_out) = with_fade(now, edge, wanted, c.duration);
                 set_fades(c, field.kind(), fade_in, fade_out)
             }
         })
@@ -982,6 +1004,70 @@ mod tests {
         assert_eq!(f.clip(v).opacity().value, 0.5);
         assert_eq!(fades(f.clip(v), TrackKind::Video), Some((secs(2), secs(0))));
         assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(0), secs(2))));
+    }
+
+    /// A trim can leave two fades that overlap: both play, so both show, and either can be
+    /// changed, the other giving way.
+    #[test]
+    fn fades_a_trim_left_overlapping_show_as_they_play() {
+        let mut f = Fixture::new();
+        let (_, a) = f.shots[0];
+        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeIn, 96.0));
+        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeOut, 96.0));
+        f.apply(Some(Edit::Trim {
+            clip: a,
+            edge: Edge::Out,
+            delta: -secs(5),
+            with_linked: false,
+        }));
+        let fade = |f: &Fixture, field| level(f.seq(), &[a], field).unwrap();
+        for field in [LevelField::AudioFadeIn, LevelField::AudioFadeOut] {
+            let l = fade(&f, field);
+            assert_eq!((l.value, l.spec.max), (96.0, 120.0), "{field:?}");
+        }
+        // Trimmed further, each is as long as the clip.
+        f.apply(Some(Edit::Trim {
+            clip: a,
+            edge: Edge::Out,
+            delta: -secs(2),
+            with_linked: false,
+        }));
+        assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(3), secs(3))));
+        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeIn, 24.0));
+        assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(1), secs(2))));
+        assert_eq!(fade(&f, LevelField::AudioFadeIn).spec.max, 24.0);
+    }
+
+    /// A trim can leave two fades that overlap: both play, so both show, and either can be
+    /// changed, the other giving way.
+    #[test]
+    fn fades_a_trim_left_overlapping_show_as_they_play() {
+        let mut f = Fixture::new();
+        let (_, a) = f.shots[0];
+        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeIn, 96.0));
+        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeOut, 96.0));
+        f.apply(Some(Edit::Trim {
+            clip: a,
+            edge: Edge::Out,
+            delta: -secs(5),
+            with_linked: false,
+        }));
+        let fade = |f: &Fixture, field| level(f.seq(), &[a], field).unwrap();
+        for field in [LevelField::AudioFadeIn, LevelField::AudioFadeOut] {
+            let l = fade(&f, field);
+            assert_eq!((l.value, l.spec.max), (96.0, 120.0), "{field:?}");
+        }
+        // Trimmed further, each is as long as the clip.
+        f.apply(Some(Edit::Trim {
+            clip: a,
+            edge: Edge::Out,
+            delta: -secs(2),
+            with_linked: false,
+        }));
+        assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(3), secs(3))));
+        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeIn, 24.0));
+        assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(1), secs(2))));
+        assert_eq!(fade(&f, LevelField::AudioFadeIn).spec.max, 24.0);
     }
 
     /// A title fades by its own description; its opacity is the clip's.
