@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
 use fc_media::{
-    AudioFormat, DecodePath, DecodePreferences, EncodePreferences, EncoderInfo, HardwarePreference,
-    MediaError, MediaWriter, Rgba16Picture, VideoSession, VideoSessionInfo, WriteSummary,
-    WriterTimes,
+    AudioFormat, DamagePolicy, DecodePath, DecodePreferences, EncodePreferences, EncoderInfo,
+    HardwarePreference, MediaError, MediaWriter, Rgba16Picture, VideoSession, VideoSessionInfo,
+    WriteSummary, WriterTimes,
 };
 use fc_playback::TimelineAudio;
 use fc_playback::plan::{
@@ -265,9 +265,10 @@ fn fill_black(buf: &mut Vec<u16>, w: u32, h: u32) {
 /// Whether any original the range shows decodes in software. Each is opened the way the export
 /// will open it (on the renderer's device) and, unless it already says it decodes in software,
 /// decodes its first frame, since a hardware decoder can still give up on the first frame.
-/// Stops at the first software one. One that can't be opened or decoded fails the export now
-/// instead of when it gets there.
+/// Stops at the first software one. One that can't be opened fails the export now instead of
+/// when it gets there. A damaged first frame doesn't: no clip may show it.
 fn decodes_in_software(
+    job: &ExportJob,
     ctx: &ExportContext,
     renderer: &dyn FrameRenderer,
     ready: &Ready,
@@ -275,7 +276,7 @@ fn decodes_in_software(
     let prefs = decode_preferences(renderer, 1);
     let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
     let mut opened = Vec::new();
-    for &media in &ready.shown {
+    for &(media, clip, at) in &ready.shown {
         let Some(Some(source)) = ready.sources.known(media) else {
             continue;
         };
@@ -284,26 +285,35 @@ fn decodes_in_software(
         }
         opened.push(source.id);
         let src = &source.resolved;
-        let failed = |e: MediaError| ExportError::Decode {
-            path: src.path.clone(),
-            message: e.to_string(),
-        };
         let mut session = ctx
             .providers
             .open_video(&src.path, src.stream, &prefs)
-            .map_err(failed)?;
-        if software(session.as_ref()) {
-            return Ok(true);
-        }
-        session.next_frame().map_err(failed)?;
-        if software(session.as_ref()) {
+            .map_err(|e| ExportError::Decode {
+                path: src.path.clone(),
+                message: format!(
+                    "{} at {} can't be opened: {e}",
+                    name_of(job, ctx, clip),
+                    timeline_time(at)
+                ),
+            })?;
+        let failed = !software(session.as_ref()) && session.next_frame().is_err();
+        if failed || software(session.as_ref()) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// How originals are decoded for `renderer`. `frames_held` is set per session by the pool.
+/// What people call `clip`.
+fn name_of(job: &ExportJob, ctx: &ExportContext, clip: ClipId) -> String {
+    match job.sequence.clip(clip) {
+        Some(c) => clip_name(c, &*ctx.resolver),
+        None => clip.to_string(),
+    }
+}
+
+/// How originals are decoded for `renderer`: damage is an error, never a held picture.
+/// `frames_held` is set per session by the pool.
 fn decode_preferences(renderer: &dyn FrameRenderer, threads: u16) -> DecodePreferences {
     let device = renderer.device();
     DecodePreferences {
@@ -312,7 +322,7 @@ fn decode_preferences(renderer: &dyn FrameRenderer, threads: u16) -> DecodePrefe
         keep_on_gpu: device.is_some(),
         device,
         frames_held: renderer.depth().max(1) as u16 + 1,
-        ..Default::default()
+        damage: DamagePolicy::Report,
     }
 }
 
@@ -350,7 +360,7 @@ pub fn export(
         Some(threads) => threads,
         None => {
             let work = ExportWork {
-                software_decode: decodes_in_software(ctx, &*renderer, &ready)?,
+                software_decode: decodes_in_software(job, ctx, &*renderer, &ready)?,
                 software_encode: !check.encoder.is_some_and(|e| e.hardware),
             };
             ExportThreads::split(export_threads(&ctx.profile), work)
@@ -657,9 +667,8 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Fails when the mixer couldn't open or decode sound of `range`, naming the clips heard
-    /// there. (Its providers decide what counts: one that skips damaged packets reports none
-    /// for them.)
+    /// Fails when the mixer couldn't open or decode sound of `range` (damage included), naming
+    /// the clips heard there.
     fn audio_errors(&self, range: Range<Time>) -> Result<(), ExportError> {
         if self.mixer.decode_errors == 0 {
             return Ok(());
@@ -746,18 +755,14 @@ impl<'a> Decoders<'a> {
             .map_err(|e| ExportError::Render(e.to_string()))?;
         for i in 0..slot.requests.len() {
             let request = slot.requests[i];
-            let fail = |path: &Path, what: &str, why: String| {
-                let clip = self.run.job.sequence.clip(request.clip);
-                let name = clip.map(|c| clip_name(c, &*self.run.ctx.resolver));
-                ExportError::Decode {
-                    path: path.to_path_buf(),
-                    message: format!(
-                        "{} at {} {what} its source time {:.3} s: {why}",
-                        name.unwrap_or_else(|| request.clip.to_string()),
-                        timeline_time(slot.time),
-                        request.wanted_pts.as_secs_f64()
-                    ),
-                }
+            let fail = |path: &Path, what: &str, why: String| ExportError::Decode {
+                path: path.to_path_buf(),
+                message: format!(
+                    "{} at {} {what} its source time {:.3} s: {why}",
+                    name_of(self.run.job, self.run.ctx, request.clip),
+                    timeline_time(slot.time),
+                    request.wanted_pts.as_secs_f64()
+                ),
             };
             let missing = |path: &Path, why: String| fail(path, "has no picture for", why);
             let source = request.source.and_then(|id| sources.get(id));

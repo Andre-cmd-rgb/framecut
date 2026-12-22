@@ -11,9 +11,9 @@ use fc_export::{
 };
 use fc_ffmpeg::FfmpegProvider;
 use fc_media::{
-    AudioBlock, AudioFormat, AudioSession, DecodePreferences, EncodePreferences, MediaError,
-    MediaProvider, MediaWriter, ProviderRegistry, VideoFrame, VideoSession, VideoSessionInfo,
-    WriterSpec,
+    AudioBlock, AudioFormat, AudioSession, DamagePolicy, DecodePreferences, EncodePreferences,
+    MediaError, MediaProvider, MediaWriter, ProviderRegistry, VideoFrame, VideoSession,
+    VideoSessionInfo, WriterSpec,
 };
 use fc_playback::ProbeResolver;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
@@ -117,6 +117,7 @@ impl MediaProvider for Breaking {
         stream: u32,
         prefs: &DecodePreferences,
     ) -> Result<Box<dyn VideoSession>, MediaError> {
+        assert_eq!(prefs.damage, DamagePolicy::Report);
         let session = self.inner.open_video(path, stream, prefs)?;
         let breaks = self.breaks(path) && self.how != Break::SoundFails;
         Ok(Box::new(Pictures(session, breaks.then_some(self.how))))
@@ -124,10 +125,20 @@ impl MediaProvider for Breaking {
     fn open_audio(
         &self,
         path: &Path,
+        _: u32,
+        _: AudioFormat,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
+        panic!("sound of {} that may skip damage", path.display());
+    }
+    fn open_audio_with(
+        &self,
+        path: &Path,
         stream: u32,
         format: AudioFormat,
+        damage: DamagePolicy,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
-        let session = self.inner.open_audio(path, stream, format)?;
+        assert_eq!(damage, DamagePolicy::Report);
+        let session = self.inner.open_audio_with(path, stream, format, damage)?;
         if self.breaks(path) && self.how == Break::SoundFails {
             return Ok(Box::new(BreakingSound(session)));
         }
@@ -224,6 +235,7 @@ fn a_source_that_breaks_on_the_way_stops_the_export() {
         let err = result.expect_err(&format!("{how:?}"));
         assert!(matches!(err, ExportError::Decode { .. }), "{how:?}: {err}");
         let text = err.to_string();
+        eprintln!("{how:?}: {text}");
         let exact = format!("{:.3} s on the timeline", f(at).as_secs_f64());
         // Reading goes ahead, one picture or one block of sound.
         let early = format!("{:.3} s on the timeline", f(at - 1).as_secs_f64());
@@ -249,10 +261,37 @@ fn a_file_cut_short_stops_the_export() {
     std::fs::write(&bad, &whole[..whole.len() * 6 / 10]).unwrap();
     let (seq, ctx) = two_shots(&dir, "good.mov", "bad.mov");
     let text = export(&dir, seq, &ctx).unwrap_err().to_string();
+    eprintln!("{text}");
     assert!(
         text.contains("bad.mov") && text.contains("on the timeline"),
         "{text}"
     );
     assert_eq!(names(&dir), ["bad.mov", "good.mov"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn damage_inside_a_file_stops_the_export() {
+    let dir = scratch("damage");
+    small("good.mov").write(&dir);
+    let bad = small("bad.mov").write(&dir);
+    let whole = std::fs::read(&bad).unwrap();
+    let (seq, ctx) = two_shots(&dir, "good.mov", "bad.mov");
+    // Wherever it is, in a picture or in the sound: a few hundred bytes of nothing.
+    for tenth in 3..9 {
+        let mut data = whole.clone();
+        let from = data.len() * tenth / 10;
+        data[from..from + 700].fill(0);
+        std::fs::write(&bad, &data).unwrap();
+        let text = export(&dir, seq.clone(), &ctx).unwrap_err().to_string();
+        eprintln!("{text}");
+        assert!(
+            text.contains("bad.mov") && text.contains("on the timeline"),
+            "{tenth}: {text}"
+        );
+        assert_eq!(names(&dir), ["bad.mov", "good.mov"]);
+    }
+    std::fs::write(&bad, &whole).unwrap();
+    assert_eq!(export(&dir, seq, &ctx).unwrap(), 48);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use fc_core::{FrameRate, MediaId, Rational, Time};
 use fc_export::{ExportContext, ExportFiles, REC709_LIMITED};
-use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
+use fc_ffmpeg::FfmpegProvider;
 use fc_media::{
-    AudioCodec, AudioEncoding, AudioFormat, ChromaSubsampling, ColorTags, Container,
+    AudioCodec, AudioEncoding, AudioFormat, ChromaSubsampling, ColorTags, Container, DamagePolicy,
     DecodePreferences, EncodePreferences, HardwarePreference, MediaProvider, ProResProfile,
     ProviderRegistry, RateControl, Rgba16Picture, VideoCodec, VideoEncoding, VideoFrame,
     WriterSpec,
@@ -202,9 +202,7 @@ pub fn prores(width: u32, height: u32, rate: FrameRate, color: ColorTags) -> Wri
 
 pub fn providers() -> ProviderRegistry {
     let mut p = ProviderRegistry::new();
-    p.register(Arc::new(
-        FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail),
-    ));
+    p.register(Arc::new(FfmpegProvider::new()));
     p
 }
 
@@ -253,6 +251,15 @@ macro_rules! pass_on {
             format: AudioFormat,
         ) -> Result<Box<dyn AudioSession>, MediaError> {
             self.inner.open_audio(path, stream, format)
+        }
+        fn open_audio_with(
+            &self,
+            path: &Path,
+            stream: u32,
+            format: AudioFormat,
+            damage: fc_media::DamagePolicy,
+        ) -> Result<Box<dyn AudioSession>, MediaError> {
+            self.inner.open_audio_with(path, stream, format, damage)
         }
     };
 }
@@ -324,6 +331,7 @@ pub fn pictures(path: &Path) -> Vec<VideoFrame> {
     let prefs = DecodePreferences {
         hardware: HardwarePreference::Avoid,
         max_threads: 2,
+        damage: DamagePolicy::Report,
         ..Default::default()
     };
     let provider = FfmpegProvider::new();
@@ -334,9 +342,11 @@ pub fn pictures(path: &Path) -> Vec<VideoFrame> {
 
 /// The left channel of `path` from time zero.
 pub fn sound(path: &Path) -> Vec<f32> {
-    let provider = FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail);
+    let provider = FfmpegProvider::new();
     let stream = provider.probe(path).unwrap().audio().unwrap().0.index;
-    let mut session = provider.open_audio(path, stream, SOUND).unwrap();
+    let mut session = provider
+        .open_audio_with(path, stream, SOUND, DamagePolicy::Report)
+        .unwrap();
     let mut out: Vec<f32> = Vec::new();
     while let Some(b) = session.next_block().unwrap() {
         let at = sample_at(b.start);

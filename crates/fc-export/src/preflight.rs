@@ -142,8 +142,8 @@ pub(crate) struct Ready {
     /// Most sources decoding at once in any frame, and how many usually do.
     pub peak_runs: u16,
     pub usual_runs: u16,
-    /// Media shown in the range.
-    pub shown: Vec<MediaId>,
+    /// Media shown in the range, each with its first clip and when that shows.
+    pub shown: Vec<(MediaId, ClipId, Time)>,
     /// How long a picture of each lasts, for streams whose frames don't say.
     pub picture_length: HashMap<MediaId, Time>,
 }
@@ -466,6 +466,7 @@ impl Timeline<'_> {
                     met.push((clip.id, t));
                     if clip.generator.is_none() && !order.contains(&clip.media) {
                         order.push(clip.media);
+                        ready.shown.push((clip.media, clip.id, t));
                     }
                 }
             }
@@ -476,7 +477,6 @@ impl Timeline<'_> {
             busy += usize::from(!runs.is_empty());
         }
         ready.usual_runs = ((requests + busy / 2) / busy.max(1)).clamp(1, 64) as u16;
-        ready.shown = order.clone();
 
         let span = rate.time_of_frame(range.start)..rate.time_of_frame(range.end);
         let parts = match self.job.writer_spec().audio {
@@ -610,13 +610,14 @@ impl Timeline<'_> {
     ) -> Result<HashMap<MediaId, Facts>, ExportError> {
         let resolver = &*self.ctx.resolver;
         let (shown, sources) = (&ready.shown, &mut ready.sources);
+        let shown = |media: MediaId| shown.iter().any(|s| s.0 == media);
         let resolved: Vec<(MediaId, Option<ResolvedSource>)> = order
             .iter()
             .map(|&m| (m, sources.resolve(m, resolver).map(|e| e.resolved.clone())))
             .collect();
         let results = in_parallel(&resolved, self.cancel, |(m, source)| {
             match source.as_ref().filter(|s| s.path.exists()) {
-                Some(s) => read_facts(self.ctx, s, shown.contains(m)).map_err(|e| {
+                Some(s) => read_facts(self.ctx, s, shown(*m)).map_err(|e| {
                     (
                         ProblemKind::Source,
                         format!("the original can't be read: {e}"),
@@ -649,7 +650,7 @@ impl Timeline<'_> {
                 }
             };
             let color = resolver.unsupported_color(*media);
-            let color = color.filter(|_| shown.contains(media));
+            let color = color.filter(|_| shown(*media));
             if let Some(why) = &color {
                 problem(
                     self,

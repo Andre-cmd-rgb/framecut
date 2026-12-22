@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use fc_audio::MixInput;
 use fc_core::{MediaId, Rational, Rounding, Time, TimeBase};
-use fc_media::{AudioBlock, AudioFormat, AudioSession, ProviderRegistry};
+use fc_media::{AudioBlock, AudioFormat, AudioSession, DamagePolicy, ProviderRegistry};
 use fc_power::PreviewCeiling;
 use fc_timeline::{Sequence, TrackKind};
 
@@ -246,7 +246,15 @@ impl TimelineAudio {
             let cursor = match self.cursors.get_mut(&src.path) {
                 Some(c) => c,
                 None => {
-                    let Ok(session) = self.providers.open_audio(&src.path, stream, format) else {
+                    // An export must not turn damage into silence.
+                    let damage = match self.originals {
+                        true => DamagePolicy::Report,
+                        false => DamagePolicy::Tolerate,
+                    };
+                    let opened = self
+                        .providers
+                        .open_audio_with(&src.path, stream, format, damage);
+                    let Ok(session) = opened else {
                         self.decode_errors += 1;
                         self.failed.insert(src.path.clone());
                         continue;
