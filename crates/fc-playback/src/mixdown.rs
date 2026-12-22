@@ -26,6 +26,7 @@ mod ahead;
 mod program;
 mod reader;
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -134,8 +135,8 @@ pub struct TimelineAudio {
     pieces: Vec<Piece>,
     /// Parts of the block being prepared that have no reader yet.
     waiting: Vec<Waiting>,
-    /// Clips that come up without a reader, and the first samples they need.
-    missing: Vec<(Arc<Source>, Range<i64>)>,
+    /// Clips that come up without a reader: when, and the first samples they need.
+    missing: Vec<(Time, Arc<Source>, Range<i64>)>,
     /// Filter coefficients for one sample.
     row: Vec<f32>,
     /// One piece's samples.
@@ -387,10 +388,14 @@ impl TimelineAudio {
                 r.used = self.turn;
                 ready += 1;
             } else if !self.ahead.expects(&part.source, needs.start) {
-                self.missing.push((Arc::clone(&part.source), needs));
+                let missing = (part.timeline.start, Arc::clone(&part.source), needs);
+                self.missing.push(missing);
             }
         }
-        while let Some((source, needs)) = self.missing.pop() {
+        // The first to be heard first, whatever its track.
+        self.missing
+            .sort_unstable_by_key(|(start, ..)| Reverse(*start));
+        while let Some((_, source, needs)) = self.missing.pop() {
             if ready + self.ahead.asked() < MAX_AHEAD {
                 let spare = self.idle_reader(&source).map(|i| self.take_reader(i));
                 self.ahead.ask(&self.providers, &source, spare, needs);

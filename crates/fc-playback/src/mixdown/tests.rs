@@ -1010,6 +1010,30 @@ fn jump_cuts_in_one_file_take_turns_between_two_decoders() {
 }
 
 #[test]
+fn what_comes_first_is_opened_first() {
+    let names: Vec<&'static str> = (0..12)
+        .map(|i| &*Box::leak(format!("quick{i}").into_boxed_str()))
+        .collect();
+    let mut rig = tones(&names.iter().map(|n| (*n, 0, 4800)).collect::<Vec<_>>());
+    let track = rig.track();
+    rig.append(track, "a", Time::ZERO, samples(12_000));
+    rig.append(track, "b", Time::ZERO, samples(12_000));
+    let (mut m, counts) = rig.mixer();
+    let program = rig.program();
+    m.prepare_program(&program, STEREO, Time::ZERO, 960);
+    m.look_ahead(&program, STEREO, samples(960));
+    let started = std::time::Instant::now();
+    while counts.lock().unwrap().ahead.len() < MAX_AHEAD {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        counts.lock().unwrap().ahead,
+        ["quick1", "quick2", "b", "quick3", "quick4", "quick5"]
+    );
+}
+
+#[test]
 fn a_decoder_being_opened_when_its_clip_starts_is_waited_for() {
     // Opening takes longer than the first clip lasts.
     let mut rig = tones(&[("a", 0, 1920), ("b", 0, 9600), ("broken", 0, 960)]);
