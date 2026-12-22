@@ -2,9 +2,10 @@
 //! single groups straight into the target, layered frames through the accumulator, the
 //! viewer's finish, the direct path, upload rotation, the LUT and title caches, export
 //! readback holding and releasing frames, device checks, and a frame plan built by
-//! fc-playback. Needs a Direct3D 11 device (a WARP-based adapter counts); skips otherwise.
-//! Offscreen only.
+//! fc-playback. Needs a Direct3D 11 device (WARP will do). Offscreen only.
 #![cfg(windows)]
+
+mod common;
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -12,9 +13,7 @@ use std::sync::Arc;
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{FrameRate, MediaId, Time};
-use fc_gpu_d3d11::{
-    AdapterPreference, Composition, D3d11Device, FileInput, Renderer, Resources, SideInput,
-};
+use fc_gpu_d3d11::{Composition, D3d11Device, FileInput, Renderer, Resources, SideInput};
 use fc_media::{
     ChromaSubsampling, ColorTags, CpuPlanes, FrameData, GpuApi, GpuSurface, NativeTexture,
     PixelLayout, Rect, VideoFrame,
@@ -31,6 +30,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown_Vtbl, Interface};
 
+use common::{device, skipped};
+
 const W: u32 = 64;
 const H: u32 = 36;
 
@@ -38,19 +39,6 @@ const VIEWER: Finish = Finish {
     output: OutputEncoding::Rec709OnSrgbDisplay,
     dither_bits: Some(8),
 };
-
-fn device() -> Option<Arc<D3d11Device>> {
-    match D3d11Device::new(AdapterPreference::MinimumPower) {
-        Ok(d) => {
-            eprintln!("adapter: {}", d.adapter_name());
-            Some(d)
-        }
-        Err(e) => {
-            eprintln!("skipping: no Direct3D 11 device ({e})");
-            None
-        }
-    }
-}
 
 // ----------------------------------------------------------------------------------------
 // Synthetic frames, titles and looks
@@ -94,13 +82,6 @@ impl Layout {
             chroma,
             planar: true,
             alpha: false,
-        }
-    }
-
-    fn depth(self) -> BitDepth {
-        match self {
-            Layout::Yuv420p => BitDepth::EIGHT,
-            _ => BitDepth::TEN,
         }
     }
 }
@@ -827,7 +808,7 @@ fn the_viewer_finish_converts_after_blending_and_dithers_once() {
     let shown = want[0].unwrap()[0];
     assert!((shown - 0.5).abs() > 0.02, "{shown}");
     // The dither is there: a flat signal between two codes shows both.
-    let mut values: Vec<u8> = image.pixels.chunks_exact(4).map(|p| p[0]).collect();
+    let mut values: Vec<u8> = image.pixels.iter().step_by(4).copied().collect();
     values.sort_unstable();
     values.dedup();
     assert!(values.len() >= 2, "no dither: {values:?}");
@@ -886,7 +867,9 @@ fn nv12_pool(dev: &D3d11Device) -> Option<ID3D11Texture2D> {
     } {
         Ok(()) => tex,
         Err(e) => {
-            eprintln!("skipping the decoder texture cases: NV12 is not shader-readable here ({e})");
+            skipped(format_args!(
+                "the decoder texture cases: NV12 is not shader-readable here ({e})"
+            ));
             None
         }
     }
@@ -1328,6 +1311,38 @@ fn export_pictures_hold_their_frames_until_read_or_cancelled() {
 }
 
 #[test]
+fn a_composite_without_files_lets_decoder_pools_go() {
+    let Some(dev) = device() else { return };
+    let Some(texture) = nv12_pool(&dev) else {
+        return;
+    };
+    let mut r = Renderer::new(dev).unwrap();
+    let look = RenderLook {
+        color: color("rec709", BitDepth::EIGHT),
+        grade: GradeSettings::default(),
+        rotation: 0,
+        pixel_aspect: (1, 1),
+        output: OutputEncoding::Rec709,
+    };
+    r.render_to_image(&gpu_frame(&texture), &look, W, H)
+        .unwrap();
+    assert_eq!(r.cached_decoder_views(), 1);
+    // The film ends on a title card and pauses there: no later draw would age the view out.
+    let case = Case::new([0.0; 3], Finish::DELIVERY).single(Src::Solid([0.5; 3]), 0.5);
+    let inputs = case.inputs();
+    r.render_composition_to_image(&Composition {
+        groups: &case.groups,
+        inputs: &inputs,
+        width: W,
+        height: H,
+        finish: Finish::DELIVERY,
+        matte: [0.0; 3],
+    })
+    .unwrap();
+    assert_eq!(r.cached_decoder_views(), 0);
+}
+
+#[test]
 fn another_devices_texture_is_refused_in_a_composite() {
     let (Some(ours), Some(theirs)) = (device(), device()) else {
         return;
@@ -1554,6 +1569,13 @@ fn a_frame_plan_draws_as_its_composition() {
         from_plan == by_hand,
         "the plan drew something else than its composition"
     );
+
+    // Another renderer (the next window, a new device) has its shaders made ahead of its
+    // first composite, now that they are compiled.
+    let next = Renderer::new(r.device().clone()).unwrap();
+    assert!(!next.compositing_ready());
+    next.prepare_plan(&plan).unwrap();
+    assert!(next.compositing_ready());
 
     // And that is the dissolve itself where the title doesn't reach.
     let ka = always(codes_a);

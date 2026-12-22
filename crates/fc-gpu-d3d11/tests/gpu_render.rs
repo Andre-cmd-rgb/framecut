@@ -2,6 +2,8 @@
 //! `media/`; skips otherwise.
 #![cfg(windows)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +19,8 @@ use fc_render::{
     build_params, cpu,
 };
 
+use common::{device, opened, skipped};
+
 fn media(rel: &str) -> Option<PathBuf> {
     // The run-time value first: tests run from a prebuilt archive (scripts/run-tests.sh)
     // get this checkout, while env! holds the build machine's path.
@@ -26,18 +30,8 @@ fn media(rel: &str) -> Option<PathBuf> {
     if p.exists() {
         Some(p)
     } else {
-        eprintln!("skipping: {} missing", p.display());
+        skipped(format_args!("the whole test: {} missing", p.display()));
         None
-    }
-}
-
-fn device() -> Option<Arc<D3d11Device>> {
-    match D3d11Device::new(AdapterPreference::MinimumPower) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            eprintln!("skipping: no Direct3D 11 device ({e})");
-            None
-        }
     }
 }
 
@@ -393,10 +387,8 @@ fn device_without_video_gets_cpu_frames_gpu() {
     let Some(proxy) = media("iphone/Proxy/A001_06150832_C075.mov") else {
         return;
     };
-    let dev = match D3d11Device::without_video(AdapterPreference::MinimumPower) {
-        Ok(d) => d,
-        Err(e) => return eprintln!("skipping: no Direct3D 11 device ({e})"),
-    };
+    let made = D3d11Device::without_video(AdapterPreference::MinimumPower);
+    let Some(dev) = opened(made) else { return };
     assert!(!dev.supports_video());
     let prefs = DecodePreferences {
         hardware: HardwarePreference::Prefer,
@@ -451,7 +443,7 @@ fn frames_of_a_decoders_own_device_are_refused_gpu() {
     };
     let frame = first_frame(&proxy, &own_device, 0);
     if !frame.is_gpu() {
-        return eprintln!("skipping: no hardware decoder here");
+        return skipped("the whole test: no hardware decoder here");
     }
     let mut renderer = Renderer::new(dev).unwrap();
     let look = RenderLook {

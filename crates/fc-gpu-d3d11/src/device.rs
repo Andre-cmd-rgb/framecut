@@ -158,7 +158,7 @@ impl D3d11Device {
     }
 
     /// A device on WARP, Direct3D's CPU rasterizer, which every Windows machine has: for
-    /// tests that need real Direct3D objects but no GPU.
+    /// tests that need real Direct3D objects but no GPU (see [`testing::warp`]).
     #[cfg(test)]
     pub(crate) fn warp() -> windows::core::Result<Arc<D3d11Device>> {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -231,8 +231,8 @@ impl D3d11Device {
 fn log_no_video_once(adapter: &str, error: &windows::core::Error) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "framecut: {adapter} has no Direct3D 11 video support ({error}); \
+        log::warn!(
+            "{adapter} has no Direct3D 11 video support ({error}); \
              video decodes on a separate device or in software, with frames copied to memory"
         );
     }
@@ -246,5 +246,32 @@ unsafe impl GpuDevice for D3d11Device {
 
     fn native_handle(&self) -> *mut std::ffi::c_void {
         self.device.as_raw()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A WARP device, or `None` with a note. With `FRAMECUT_REQUIRE_D3D11=1` (CI's Windows
+    /// jobs) a missing device fails the test instead, as in the integration tests.
+    pub(crate) fn warp() -> Option<Arc<D3d11Device>> {
+        match D3d11Device::warp() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("FRAMECUT_REQUIRE_D3D11").is_none_or(|v| v != "1"),
+                    "FRAMECUT_REQUIRE_D3D11=1, but there is no WARP device: {e}"
+                );
+                skipped(format_args!("the whole test: no WARP device ({e})"));
+                None
+            }
+        }
+    }
+
+    /// Says what this test didn't check. CI shows it for passing tests too.
+    pub(crate) fn skipped(what: impl fmt::Display) {
+        let test = std::thread::current();
+        eprintln!("SKIPPED in {}: {what}", test.name().unwrap_or("?"));
     }
 }

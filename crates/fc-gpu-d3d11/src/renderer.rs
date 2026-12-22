@@ -17,6 +17,7 @@ use fc_render::{
     OutputEncoding, ParamsError, PixelRect, PlaneFormat, PlaneSetup, RenderLook, ShaderParams,
     build_params, place, source_params,
 };
+use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -515,6 +516,12 @@ impl Renderer {
     /// Decoder texture slices with cached views, for tests.
     pub fn cached_decoder_views(&self) -> usize {
         self.srvs.len()
+    }
+
+    /// The compositing shaders are compiled and made on this device, so the next composite
+    /// waits for neither ([`Renderer::prepare_plan`] gets there ahead of time).
+    pub fn compositing_ready(&self) -> bool {
+        self.compositor.is_some() || self.assets.has_pipeline()
     }
 
     /// Releases every GPU resource the renderer holds beyond its shaders and states: decoder
@@ -1052,7 +1059,11 @@ impl Renderer {
             .as_ref()
             .is_some_and(|t| t.size == size && t.format == format);
         if !reuse {
-            self.readback_targets = Some(ReadbackTargets::new(&self.dev.device, size, format)?);
+            // The old size first, so two never exist at once.
+            self.readback_targets = None;
+            let made = ReadbackTargets::new(&self.dev.device, size, format)
+                .map_err(|e| self.on_error(e))?;
+            self.readback_targets = Some(made);
         }
         let t = self.readback_targets.as_ref().unwrap();
         let (target, rtv, staging) = (t.target.clone(), t.rtv.clone(), t.staging.clone());
@@ -1119,7 +1130,10 @@ impl Renderer {
                 .map_err(|e| self.on_error(e))?,
         };
         if let Err(e) = draw(self, &slot.rtv) {
-            self.spare_targets.push(slot);
+            // After a device loss everything was released: the slot goes too.
+            if !matches!(e, RenderError::DeviceLost(_)) {
+                self.spare_targets.push(slot);
+            }
             return Err(e);
         }
         {
@@ -1195,6 +1209,10 @@ unsafe fn read_staging(
     // SAFETY: the caller's contract; rows are read within the mapped pitch.
     unsafe {
         ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        // A device lost during the call can succeed with nothing mapped.
+        if mapped.pData.is_null() {
+            return Err(E_POINTER.into());
+        }
         for (row, dst) in out.chunks_exact_mut(row_bytes).enumerate() {
             let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
             dst.copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
@@ -1231,6 +1249,10 @@ pub(crate) unsafe fn write_constants(
     // SAFETY: the caller's contract; exactly `bytes.len()` bytes are written.
     unsafe {
         ctx.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        // A device lost during the call can succeed with nothing mapped.
+        if mapped.pData.is_null() {
+            return Err(windows::core::Error::from(E_POINTER).into());
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData as *mut u8, bytes.len());
         ctx.Unmap(buffer, 0);
     }
@@ -1316,18 +1338,9 @@ mod tests {
     use fc_render::{ColorSetup, GradeSettings};
 
     use super::*;
+    use crate::device::testing::{skipped, warp};
 
     const SIZE: u32 = 64;
-
-    fn warp() -> Option<Arc<D3d11Device>> {
-        match D3d11Device::warp() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                eprintln!("skipping: no WARP device ({e})");
-                None
-            }
-        }
-    }
 
     /// A slice of a texture array, like a decoder's surface.
     #[derive(Debug)]
@@ -1491,14 +1504,14 @@ mod tests {
         refused(&mut renderer, &frame(&r8), "doesn't hold");
         assert_eq!(renderer.cached_decoder_views(), 0);
         let Some(nv12) = texture(&dev, DXGI_FORMAT_NV12) else {
-            return eprintln!("skipping the NV12 cases: WARP can't sample NV12 here");
+            return skipped("the NV12 cases: WARP can't sample NV12 here");
         };
         refused(&mut renderer, &frame_on(&nv12, 2, SIZE), "slice 2");
         // A decoder pool made without shader access (as FFmpeg makes them on its own
         // devices): refused by the check, not left to view creation.
         match texture_bound(&dev, DXGI_FORMAT_NV12, 0) {
             Some(unbound) => refused(&mut renderer, &frame(&unbound), "not shader-readable"),
-            None => eprintln!("skipping the unbound case: WARP can't make that NV12 texture"),
+            None => skipped("the unbound case: WARP can't make that NV12 texture"),
         }
         refused(
             &mut renderer,

@@ -1,13 +1,15 @@
-//! Renderer caches against synthetic decoder-like textures. Needs a Direct3D 11 GPU (skips
-//! otherwise), no footage. Offscreen only.
+//! Renderer caches against synthetic decoder-like textures. Needs a Direct3D 11
+//! device (WARP will do), no footage. Offscreen only.
 #![cfg(windows)]
+
+mod common;
 
 use std::any::Any;
 use std::sync::Arc;
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::Time;
-use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, RenderLook, Renderer};
+use fc_gpu_d3d11::{D3d11Device, OffscreenSink, RenderLook, Renderer};
 use fc_media::{
     ChromaSubsampling, ColorTags, FrameData, GpuApi, GpuSurface, NativeTexture, PixelLayout, Rect,
     VideoFrame,
@@ -17,17 +19,9 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown_Vtbl, Interface};
 
-const SIZE: u32 = 64;
+use common::{device, skipped};
 
-fn device() -> Option<Arc<D3d11Device>> {
-    match D3d11Device::new(AdapterPreference::MinimumPower) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            eprintln!("skipping: no Direct3D 11 device ({e})");
-            None
-        }
-    }
-}
+const SIZE: u32 = 64;
 
 /// A shader-readable NV12 texture array, like a decoder's surface pool.
 #[derive(Debug)]
@@ -77,7 +71,9 @@ fn pool(dev: &D3d11Device) -> Option<ID3D11Texture2D> {
     } {
         Ok(()) => tex,
         Err(e) => {
-            eprintln!("skipping: NV12 textures are not shader-readable here ({e})");
+            skipped(format_args!(
+                "NV12 textures: not shader-readable here ({e})"
+            ));
             None
         }
     }

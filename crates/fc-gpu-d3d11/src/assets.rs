@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::D3d11Device;
+use crate::composite::Pipeline;
 use crate::renderer::RenderError;
 
 /// LUTs resident at most, beyond the pinned ones: a 65³ LUT takes 4.4 MB, a 33³ one 0.6 MB.
@@ -129,9 +130,11 @@ struct State {
     luts: ByteCache<Lut3d>,
     titles: ByteCache<TitleImage>,
     clock: u64,
+    /// The compositing shaders and states, once something composites.
+    pipeline: Option<Arc<Pipeline>>,
 }
 
-/// A renderer's LUT and title textures. Shared (`Arc`) with the sink that owns the renderer.
+/// A renderer's LUT and title textures and its compositing pipeline. Shared (`Arc`) with the sink that owns the renderer.
 pub(crate) struct Assets {
     device: Arc<D3d11Device>,
     state: Mutex<State>,
@@ -166,6 +169,7 @@ impl Assets {
                 luts: ByteCache::new(LUT_BUDGET),
                 titles: ByteCache::new(TITLE_BUDGET),
                 clock: 0,
+                pipeline: None,
             }),
         }
     }
@@ -180,6 +184,20 @@ impl Assets {
         s.clock += 1;
         s.luts.purge();
         s.titles.purge();
+    }
+
+    /// The compositing pipeline, made on first use (kept from then on: it is small).
+    pub(crate) fn pipeline(&self) -> Result<Arc<Pipeline>, RenderError> {
+        if let Some(p) = &self.lock().pipeline {
+            return Ok(Arc::clone(p));
+        }
+        let made = Arc::new(Pipeline::new(&self.device.device)?);
+        // Two threads may make it at once; the first one's is kept.
+        Ok(Arc::clone(self.lock().pipeline.get_or_insert(made)))
+    }
+
+    pub(crate) fn has_pipeline(&self) -> bool {
+        self.lock().pipeline.is_some()
     }
 
     /// The texture of `lut` (RGBA32F, n³), uploaded on first use.
