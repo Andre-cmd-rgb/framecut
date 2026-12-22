@@ -36,7 +36,7 @@ use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
 use crate::held_keys::HeldKeys;
 use crate::library::{self, HeadKey, Library, LibraryEvent};
-use crate::media::{Marks, MediaItem};
+use crate::media::{Marks, MediaItem, whole_frames};
 use crate::names;
 use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
@@ -1714,7 +1714,7 @@ impl Workspace {
             return;
         };
         let marks = self.marks.get(&item.id).copied().unwrap_or_default();
-        let Some((start, end)) = marks.range(item.duration) else {
+        let Some(range) = marks.range(item.duration) else {
             let why = if item.duration.is_none() {
                 "its length is not known yet; mark in and out first"
             } else {
@@ -1726,15 +1726,14 @@ impl Workspace {
         self.verify_when_opened(item.id);
         let rate = self.rate();
         // Whole sequence frames, so later edits stay on the grid.
-        let frames = rate.frame_at(end - start, Rounding::Down).max(1);
-        let duration = rate.time_of_frame(frames);
+        let duration = rate.time_of_frame(whole_frames(range, item.duration, rate));
         let tracks: Vec<TrackId> = [TrackKind::Video, TrackKind::Audio]
             .into_iter()
             .filter_map(|k| self.first_track(k))
             .collect();
         let edit = Edit::Append {
             tracks,
-            clip: NewClip::new(item.id, start, duration),
+            clip: NewClip::new(item.id, range.0, duration),
         };
         if let Some(created) = self.apply_edit(edit, cx)
             && let Some(first) = created
