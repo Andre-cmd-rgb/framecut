@@ -24,7 +24,7 @@ use crate::workspace::{Page, ViewerMode, Workspace};
 
 /// Below this width the transport leaves Go to start and Go to end to Home and End.
 const COMPACT_VIEWER: f32 = 480.0;
-/// Room for the rate chip and the sound-off mark (`{2212}4{d7} 🔇`).
+/// Room for the rate chip and the sound-off mark (`−4× 🔇`).
 const RATE_SLOT: f32 = 40.0;
 
 impl Workspace {
