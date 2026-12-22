@@ -1355,6 +1355,7 @@ dependencies = [
  "fc-core",
  "fc-media",
  "ffmpeg-next",
+ "log",
  "serde_json",
 ]
 
@@ -1402,6 +1403,7 @@ name = "fc-platform"
 version = "0.1.0"
 dependencies = [
  "fc-power",
+ "log",
  "windows-sys 0.101.0",
 ]
 
@@ -1418,6 +1420,7 @@ dependencies = [
  "fc-render",
  "fc-timeline",
  "fc-titles",
+ "log",
  "serde",
  "serde_json",
 ]

@@ -4,6 +4,7 @@ pub mod alert_bar;
 pub(crate) mod clip_decor;
 pub mod deliver;
 pub(crate) mod fades;
+pub mod focus;
 pub mod inspector;
 mod level_rows;
 pub mod media_browser;
@@ -15,6 +16,7 @@ pub mod report_dialog;
 pub mod shots;
 mod text_geometry;
 pub mod text_input;
+pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
 pub(crate) mod title_tile;
@@ -25,7 +27,8 @@ pub(crate) mod wave_tiles;
 use gpui::{
     Action, AnyElement, AnyView, App, Context, CursorStyle, Div, ElementId, ExternalPaths,
     FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, Stateful, Styled, Svg, Window, div, prelude::*, px, svg,
+    ParentElement, Render, Role, SharedString, Stateful, Styled, Svg, Toggled, Window, div,
+    prelude::*, px, svg,
 };
 
 use crate::commands::{self, command_for};
@@ -33,6 +36,7 @@ use crate::icons::Icon;
 use crate::settings::Layout;
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
+use focus::{Control, icon_name};
 use panel::{KeyHasher, PanelKind, Panels};
 
 pub const TOP_BAR: f32 = 40.0;
@@ -127,6 +131,7 @@ pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, theme: &Theme) -> Stat
         .size(px(26.))
         .rounded(px(4.))
         .cursor_pointer()
+        .control(Role::Button, icon_name(glyph), theme.accent_text)
         .hover(move |s| s.bg(hover))
         .child(
             icon(glyph, 15., theme.text_muted)
@@ -142,7 +147,7 @@ pub fn icon_toggle(
     theme: &Theme,
 ) -> Stateful<Div> {
     if !on {
-        return icon_button(id, glyph, theme);
+        return icon_button(id, glyph, theme).aria_toggled(Toggled::False);
     }
     div()
         .id(id)
@@ -153,6 +158,8 @@ pub fn icon_toggle(
         .size(px(26.))
         .rounded(px(4.))
         .cursor_pointer()
+        .control(Role::Button, icon_name(glyph), theme.accent_text)
+        .aria_toggled(Toggled::True)
         .bg(theme.accent_soft)
         .child(icon(glyph, 15., theme.accent_text))
 }
@@ -185,8 +192,16 @@ pub fn command_tooltip(
     )
 }
 
-fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+/// `text` colors the label, `bright` under the pointer. An element takes one hover style only
+/// (a second one panics in debug builds), so buttons that keep their color come from here.
+fn button_base(
+    id: impl Into<ElementId>,
+    name: &SharedString,
+    text: Hsla,
+    bright: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = theme.hover;
     div()
         .id(id)
         .flex()
@@ -199,9 +214,10 @@ fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .px_2()
         .rounded(px(4.))
         .text_size(px(TEXT_SMALL))
-        .text_color(theme.text_muted)
+        .text_color(text)
         .whitespace_nowrap()
         .cursor_pointer()
+        .control(Role::Button, name.clone(), theme.accent_text)
         .hover(move |s| s.bg(hover).text_color(bright))
 }
 
@@ -211,7 +227,19 @@ pub fn button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    button_base(id, theme).child(label.into())
+    let label = label.into();
+    button_base(id, &label, theme.text_muted, theme.text, theme).child(label)
+}
+
+/// A text button in a color of its own, such as the accent.
+pub fn colored_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label = label.into();
+    button_base(id, &label, color, color, theme).child(label)
 }
 
 /// A text button with a leading icon.
@@ -221,15 +249,15 @@ pub fn labeled_button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let bright = theme.text;
-    button_base(id, theme)
+    let (label, bright) = (label.into(), theme.text);
+    button_base(id, &label, theme.text_muted, bright, theme)
         .group("labeled-button")
         .pl(px(6.))
         .child(
             icon(glyph, 14., theme.text_muted)
                 .group_hover("labeled-button", move |s| s.text_color(bright)),
         )
-        .child(label.into())
+        .child(label)
 }
 
 /// A labeled button drawn in the accent: a lit toggle (with `lit`) or a panel's main action.
@@ -240,14 +268,12 @@ pub fn accent_button(
     lit: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let accent = theme.accent_text;
-    button_base(id, theme)
+    let (label, accent) = (label.into(), theme.accent_text);
+    button_base(id, &label, accent, accent, theme)
         .pl(px(6.))
-        .text_color(accent)
-        .hover(move |s| s.text_color(accent))
         .when(lit, |d| d.bg(theme.accent_soft))
         .child(icon(glyph, 14., accent))
-        .child(label.into())
+        .child(label)
 }
 
 /// The one strong button of a panel: accent fill.
@@ -257,7 +283,7 @@ pub fn primary_button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let accent = theme.accent;
+    let (label, accent) = (label.into(), theme.accent);
     div()
         .id(id)
         .flex()
@@ -274,9 +300,10 @@ pub fn primary_button(
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .cursor_pointer()
+        .control(Role::Button, label.clone(), theme.on_accent)
         .hover(move |s| s.bg(accent.opacity(0.88)))
         .when_some(glyph, |d, g| d.child(icon(g, 14., theme.on_accent)))
-        .child(label.into())
+        .child(label)
 }
 
 /// A toggle button: accent text when on.
@@ -286,15 +313,12 @@ pub fn toggle(
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let b = button(id, label, theme);
     if on {
-        let accent = theme.accent_text;
-        b.text_color(accent)
-            .bg(theme.accent_soft)
-            .hover(move |s| s.text_color(accent))
+        colored_button(id, label, theme.accent_text, theme).bg(theme.accent_soft)
     } else {
-        b
+        button(id, label, theme)
     }
+    .aria_toggled(Toggled::from(on))
 }
 
 /// A box to tick, with its label.
@@ -350,7 +374,7 @@ pub fn segment(
     active: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+    let (label, hover, bright) = (label.into(), theme.hover, theme.text);
     div()
         .id(id)
         .h(px(20.))
@@ -362,6 +386,8 @@ pub fn segment(
         .text_size(px(TEXT_SMALL))
         .whitespace_nowrap()
         .cursor_pointer()
+        .control(Role::RadioButton, label.clone(), theme.accent_text)
+        .aria_toggled(Toggled::from(active))
         .map(|d| {
             if active {
                 d.bg(theme.active).text_color(theme.text)
@@ -370,7 +396,7 @@ pub fn segment(
                     .hover(move |s| s.bg(hover).text_color(bright))
             }
         })
-        .child(label.into())
+        .child(label)
 }
 
 pub fn panel_header(theme: &Theme) -> Div {
@@ -613,6 +639,8 @@ impl Workspace {
                         }),
                 )
                 .child(page.label())
+                .control(Role::Tab, page.label(), theme.accent_text)
+                .aria_selected(active)
                 .tooltip(command_tooltip(tip, mac))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_page(page, window, cx)))
         });
@@ -668,6 +696,8 @@ impl Workspace {
                                         .size(px(6.))
                                         .rounded_full()
                                         .bg(theme.text_dim)
+                                        .role(Role::Status)
+                                        .aria_label("Unsaved changes")
                                         .tooltip(tooltip(
                                             "Unsaved changes",
                                             command_for::<commands::SaveProject>()
@@ -802,10 +832,8 @@ impl Workspace {
                         )
                         .when_some(n.action, |d, action| {
                             d.child(
-                                button("notice-action", action.label, theme)
+                                colored_button("notice-action", action.label, accent, theme)
                                     .h(px(20.))
-                                    .text_color(accent)
-                                    .hover(move |s| s.text_color(accent))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         (action.run)(this, window, cx)
                                     })),
@@ -1083,7 +1111,7 @@ impl Render for Workspace {
         let recovery_bar = self.render_recovery_bar(&theme, cx);
         let body = self.render_body(layout, &theme, window, cx);
         let status = self.render_status_bar(&theme, cx);
-        let palette = self.render_palette(&theme, cx);
+        let palette = self.render_palette(f32::from(size.height), &theme, cx);
         let report = self.render_report_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
 
@@ -1098,7 +1126,7 @@ impl Render for Workspace {
             .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 this.end_typing_unless_at(e.position, cx);
                 this.end_value_typing_unless_at(e.position, window, cx);
-                if this.palette.is_none() && this.menu.is_none() {
+                if this.overlay_focus().is_none() {
                     window.focus(&this.editor_focus, cx);
                 }
             }))
@@ -1114,6 +1142,10 @@ impl Render for Workspace {
             .bg(theme.app_bg)
             .text_color(theme.text)
             .text_size(px(TEXT))
+            .capture_key_up(cx.listener(Self::key_released))
+            .on_action(cx.listener(Self::next_control))
+            .on_action(cx.listener(Self::previous_control))
+            .on_action(cx.listener(Self::leave_control))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {

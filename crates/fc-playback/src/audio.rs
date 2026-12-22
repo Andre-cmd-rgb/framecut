@@ -40,6 +40,7 @@ use fc_timeline::Sequence;
 use crate::clock::ClockLink;
 use crate::mixdown::{Program, TimelineAudio, playback_history};
 use crate::resolve::SourceResolver;
+use crate::sound::SoundOutput;
 
 pub(crate) enum AudioCmd {
     Timeline(Arc<Sequence>, Arc<dyn SourceResolver>),
@@ -53,6 +54,8 @@ pub(crate) enum AudioCmd {
     Pause,
     /// Jumps while playing, for the engine clock's generation.
     Seek(Time, u64),
+    /// Opens an output if none works, for the user who asked to try again.
+    Try,
     Shutdown,
 }
 
@@ -296,10 +299,22 @@ impl Feeder {
     }
 
     fn unavailable(&mut self, e: &AudioError) {
+        self.missing(e.to_string());
+    }
+
+    /// Playback goes on silently. Why.
+    fn missing(&mut self, why: String) {
         if !self.unavailable {
-            eprintln!("framecut: no audio output ({e}); playing silently");
+            log::warn!("no audio output ({why}); playing silently");
         }
         self.unavailable = true;
+        self.link.sound.found(SoundOutput::Missing(why));
+    }
+
+    /// The output opened, or plays.
+    fn works(&mut self) {
+        self.unavailable = false;
+        self.link.sound.found(SoundOutput::Works);
     }
 
     /// Opens the device's default replacement, if any works right now.
@@ -426,15 +441,24 @@ impl Feeder {
     fn start_at(&mut self, at: Time) -> bool {
         // A stream that was fine when playback paused may not start any more: the second try
         // opens another.
+        let mut refused = None;
         for _ in 0..2 {
             if self.output().is_none() {
                 return false;
             }
             self.seek(at);
             self.fill();
-            if self.output.as_mut().is_some_and(|o| o.play().is_ok()) {
-                return true;
+            match self.output.as_mut().map(|o| o.play()) {
+                Some(Ok(())) => {
+                    self.works();
+                    return true;
+                }
+                Some(Err(e)) => refused = Some(e),
+                None => {}
             }
+        }
+        if let Some(e) = refused {
+            self.unavailable(&e);
         }
         false
     }
@@ -555,10 +579,28 @@ impl Feeder {
                 self.trust_device();
                 self.mixer.jump();
                 if !self.start_joining() {
-                    self.give_up();
+                    self.output_failed();
                 }
             }
             AudioCmd::Pause => self.pause(),
+            AudioCmd::Try => {
+                let asks = self.mode == Mode::Stopped;
+                let Some(o) = self.output() else {
+                    return;
+                };
+                let mut answer = Ok(());
+                if asks {
+                    // One that opened may still refuse to play. Emptied, it makes no sound.
+                    let at = o.clock().now();
+                    o.flush_to(at);
+                    answer = o.play();
+                    let _ = o.pause();
+                }
+                match answer {
+                    Ok(()) => self.works(),
+                    Err(e) => self.unavailable(&e),
+                }
+            }
             AudioCmd::Shutdown => {}
             AudioCmd::Seek(at, generation) => {
                 self.generation = generation;
@@ -570,6 +612,15 @@ impl Feeder {
                 self.link.audio_answer(generation, playing);
             }
         }
+    }
+
+    /// No output plays: video goes on without sound until the next start. Says so, unless
+    /// why was reported already.
+    fn output_failed(&mut self) {
+        if !self.unavailable {
+            self.missing("the sound output opens but doesn't play".to_string());
+        }
+        self.give_up();
     }
 
     /// Video goes on without sound until the next start.
@@ -593,7 +644,17 @@ impl Feeder {
         let from = Time::from_ticks(self.link.now().to_ticks(grid, Rounding::Down), grid);
         self.seek(from);
         self.mode = Mode::Joining { from, wakes: 0 };
-        self.push_silence() && self.output.as_mut().is_some_and(|o| o.play().is_ok())
+        if !self.push_silence() {
+            return false;
+        }
+        match self.output.as_mut().map(|o| o.play()) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                self.unavailable(&e);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Tops up what is queued with silence, for a device that is joining: one with a long way
@@ -631,7 +692,7 @@ impl Feeder {
             self.failures += 1;
             let again = self.failures <= MAX_FAILURES && self.stalls <= 1;
             if !(again && self.reopen() && self.start_joining()) {
-                self.give_up();
+                self.output_failed();
             }
             return;
         }
@@ -654,6 +715,7 @@ impl Feeder {
             return;
         }
         self.next += by;
+        self.works();
         self.set_playing(true);
         // The queue holds silence so far.
         self.follow_edit(Some(&Program::default()));
@@ -673,7 +735,7 @@ impl Feeder {
         if playing {
             self.set_playing(true);
         } else {
-            self.give_up();
+            self.output_failed();
         }
     }
 
@@ -682,10 +744,11 @@ impl Feeder {
         self.failures += 1;
         self.steady_wakes = 0;
         if self.failures > MAX_FAILURES {
-            eprintln!("framecut: the sound isn't ready in time again and again; playing silently");
+            // The output is fine, so it isn't reported missing.
+            log::warn!("the sound isn't ready in time again and again; playing silently");
             self.give_up();
         } else if !self.start_joining() {
-            self.give_up();
+            self.output_failed();
         }
     }
 
@@ -877,6 +940,7 @@ mod tests {
         finished: bool,
         broken: bool,
         reopen_works: bool,
+        play_works: bool,
         reopen_format: AudioFormat,
         reopens: u32,
         /// Calls to play that fail from now on, breaking the stream.
@@ -904,6 +968,7 @@ mod tests {
                 finished: false,
                 broken: false,
                 reopen_works: true,
+                play_works: true,
                 reopen_format: STEREO,
                 reopens: 0,
                 refuse_plays: 0,
@@ -981,7 +1046,7 @@ mod tests {
                 s.refuse_plays -= 1;
                 s.broken = true;
             }
-            if s.broken {
+            if s.broken || !s.play_works {
                 return Err(AudioError::NoDevice);
             }
             s.playing = true;
@@ -1174,6 +1239,80 @@ mod tests {
         clock.start(Time::ZERO);
         deliver(&mut feeder, &rx);
         assert_eq!(*opens.lock().unwrap(), 2, "a device may appear later");
+    }
+
+    /// What the listener heard since the last call.
+    fn heard(clock: &EngineClock) -> impl FnMut() -> Vec<SoundOutput> + use<> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        clock.on_sound(move |s| tx.send(s).unwrap());
+        move || rx.try_iter().collect()
+    }
+
+    fn missing() -> SoundOutput {
+        SoundOutput::Missing(AudioError::NoDevice.to_string())
+    }
+
+    #[test]
+    fn a_missing_output_is_reported_and_so_is_every_try_again() {
+        let (mut feeder, clock, opens, rx) = rig(None);
+        let mut heard = heard(&clock);
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [missing()]);
+        // Trying again says so also when it didn't help.
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [missing()]);
+        assert_eq!(*opens.lock().unwrap(), 2);
+        // With the audio thread gone, there is still an answer.
+        drop(rx);
+        clock.try_sound();
+        assert!(matches!(&heard()[..], [SoundOutput::Missing(_)]));
+    }
+
+    #[test]
+    fn a_lost_output_is_reported_until_one_works_again() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        let mut heard = heard(&clock);
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        {
+            let mut s = device.st();
+            s.broken = true;
+            s.reopen_works = false;
+        }
+        feeder.tick(true);
+        assert_eq!(heard(), [missing()]);
+        // Back, and asked for: it opens without playing by itself.
+        device.st().reopen_works = true;
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        assert!(!device.st().playing && feeder.mode == Mode::Stopped);
+    }
+
+    #[test]
+    fn an_output_that_opens_but_will_not_play_is_reported() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        let mut heard = heard(&clock);
+        device.st().play_works = false;
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [missing()]);
+        assert!(!clock.audio_driven() && clock.is_running());
+        // Still there, still refusing: trying again doesn't call that working.
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [missing()]);
+        device.st().play_works = true;
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        let s = device.st();
+        assert!(!s.playing && s.queued == 0, "a try makes no sound");
     }
 
     #[test]
@@ -1513,25 +1652,29 @@ mod tests {
         // when its replacement doesn't play either.
         let device = Device::new();
         let (mut feeder, clock, _, _rx) = joining(Some(device.clone()), Time::ZERO);
+        let mut told = heard(&clock);
         for reopens in [0, 1] {
             for _ in 0..=JOIN_WAKES {
-                assert!(device.st().playing);
+                assert!(device.st().playing && told().is_empty());
                 assert_eq!(device.st().reopens, reopens);
                 feeder.tick(true);
             }
         }
         assert!(!device.st().playing && feeder.mode == Mode::Stopped);
         assert!(clock.is_running() && !clock.audio_driven());
+        assert!(matches!(&told()[..], [SoundOutput::Missing(_)]));
 
         // One that goes away before it joins: the next takes its place.
         let device = Device::new();
         let (mut feeder, clock, _, _rx) = joining(Some(device.clone()), Time::ZERO);
+        let mut told = heard(&clock);
         device.st().broken = true;
         feeder.tick(true);
         assert!(device.st().playing && device.st().reopens == 1);
         device.st().clock += ms(10);
         feeder.tick(true);
         assert!(clock.audio_driven());
+        assert_eq!(told(), [SoundOutput::Works]);
     }
 
     #[test]
@@ -1607,11 +1750,13 @@ mod tests {
             feeder.tick(true);
         }
         assert_eq!(device.st().reopens, 2);
-        // This one never runs: video goes on without sound.
+        // This one never runs: video goes on without sound, and the user hears why.
+        let mut heard = heard(&clock);
         for _ in 0..STALLED_WAKES {
-            assert!(clock.audio_driven());
+            assert!(clock.audio_driven() && heard().is_empty());
             feeder.tick(true);
         }
+        assert!(matches!(&heard()[..], [SoundOutput::Missing(_)]));
         assert_eq!(device.st().reopens, 2);
         assert!(!clock.audio_driven() && clock.is_running());
         assert!(clock.now() >= ms(900) && feeder.mode == Mode::Stopped);

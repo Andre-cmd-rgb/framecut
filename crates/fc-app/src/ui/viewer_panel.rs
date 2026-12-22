@@ -3,17 +3,19 @@
 
 use std::rc::Rc;
 
-use fc_core::{Rounding, Time};
+use fc_core::{Time, TimeBase};
 use gpui::{
-    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled, canvas,
-    div, prelude::*, px,
+    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled,
+    Toggled, canvas, div, prelude::*, px,
 };
 
 use crate::commands;
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
-use crate::timecode::{rate_label, timecode};
+use crate::timecode::{picture_timecode, rate_label, timecode};
 use crate::transport::{rate_chip, sound_off};
+use crate::ui::focus::Control;
+use crate::ui::timecode_entry::TimecodeBox;
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_XS, accent_button, action_tooltip, header_note, header_title, icon,
     icon_button, labeled_button, panel_header, segment, segmented, separator, tooltip,
@@ -22,7 +24,7 @@ use crate::workspace::{Page, ViewerMode, Workspace};
 
 /// Below this width the transport leaves Go to start and Go to end to Home and End.
 const COMPACT_VIEWER: f32 = 480.0;
-/// Room for the rate chip and the sound-off mark (`{2212}4{d7} 🔇`).
+/// Room for the rate chip and the sound-off mark (`−4× 🔇`).
 const RATE_SLOT: f32 = 40.0;
 
 impl Workspace {
@@ -35,11 +37,11 @@ impl Workspace {
         if width <= 0.0 {
             return;
         }
-        let rate = self.source_frame_rate();
-        let frames = rate.frame_at(duration, Rounding::Up).max(1);
-        let fraction = (f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0) as f64;
-        let index = ((fraction * frames as f64).floor() as i64).min(frames - 1);
-        self.seek_source(rate.time_of_frame(index), cx);
+        let fraction = f64::from(f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0);
+        // The pointer is only so exact; the seek lands on a picture's own time.
+        let micros = (duration.as_secs_f64() * fraction * 1e6) as i64;
+        let at = Time::from_ticks(micros, TimeBase::new(1, 1_000_000));
+        self.seek_source(at, cx);
     }
 
     fn render_source_scrub(
@@ -102,6 +104,10 @@ impl Workspace {
                     .border_color(theme.border_soft)
                     .rounded(px(2.))
                     .cursor_pointer()
+                    // The mouse's way through the clip; the keyboard has the step keys.
+                    .role(Role::Slider)
+                    .aria_label("Position in the clip")
+                    .aria_value(picture_timecode(self.source_time, self.viewer_rate()))
                     .child(
                         canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
                             .absolute()
@@ -209,7 +215,8 @@ impl Workspace {
             };
             header = header.child(
                 compare
-                    .tooltip(action_tooltip::<commands::ToggleGradeBypass>(mac))
+                    .runs::<commands::ToggleGradeBypass>(mac)
+                    .aria_toggled(Toggled::from(self.grade.bypass))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_grade_bypass(w, cx))),
             );
         }
@@ -264,12 +271,12 @@ impl Workspace {
                     .to_string(),
             ),
             _ => (
-                Some(timecode(time, rate)),
+                Some(picture_timecode(time, rate)),
                 format!(
                     "{} \u{00b7} {} \u{00b7} {}",
                     rate_label(rate),
                     self.quality_label(),
-                    if playing { "Playing" } else { "Paused" }
+                    self.playing_label(playing)
                 ),
             ),
         };
@@ -331,11 +338,8 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font(mono_font())
-                    .text_size(px(TEXT))
-                    .text_color(theme.accent_text)
-                    .child(timecode(time, rate)),
+                    .flex()
+                    .child(self.render_timecode(TimecodeBox::Viewer, TEXT, theme, cx)),
             )
             .child(
                 div()
@@ -347,7 +351,7 @@ impl Workspace {
                     .when(source, |d| {
                         d.child(
                             transport_button("mark-in", Icon::MarkIn)
-                                .tooltip(action_tooltip::<commands::MarkIn>(mac))
+                                .runs::<commands::MarkIn>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.mark_in(w, cx))),
                         )
                         .child(separator(theme))
@@ -355,13 +359,13 @@ impl Workspace {
                     .when(!compact, |d| {
                         d.child(
                             transport_button("go-start", Icon::GoStart)
-                                .tooltip(action_tooltip::<commands::GoToStart>(mac))
+                                .runs::<commands::GoToStart>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.go_to_start(w, cx))),
                         )
                     })
                     .child(
                         transport_button("step-back", Icon::StepBack)
-                            .tooltip(action_tooltip::<commands::StepBack>(mac))
+                            .runs::<commands::StepBack>(mac)
                             .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
                     )
                     .child(
@@ -377,31 +381,32 @@ impl Workspace {
                             .rounded(px(4.))
                             .bg(theme.hover)
                             .cursor_pointer()
+                            .control(Role::Button, "Play / pause", theme.accent_text)
                             .hover(move |s| s.bg(active))
                             .child(icon(
                                 if playing { Icon::Pause } else { Icon::Play },
                                 16.,
                                 theme.text,
                             ))
-                            .tooltip(action_tooltip::<commands::PlayPause>(mac))
+                            .runs::<commands::PlayPause>(mac)
                             .on_click(cx.listener(|this, _, w, cx| this.play_pause(w, cx))),
                     )
                     .child(
                         transport_button("step-forward", Icon::StepForward)
-                            .tooltip(action_tooltip::<commands::StepForward>(mac))
+                            .runs::<commands::StepForward>(mac)
                             .on_click(cx.listener(|this, _, w, cx| this.step_forward(w, cx))),
                     )
                     .when(!compact, |d| {
                         d.child(
                             transport_button("go-end", Icon::GoEnd)
-                                .tooltip(action_tooltip::<commands::GoToEnd>(mac))
+                                .runs::<commands::GoToEnd>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.go_to_end(w, cx))),
                         )
                     })
                     .when(source, |d| {
                         d.child(separator(theme)).child(
                             transport_button("mark-out", Icon::MarkOut)
-                                .tooltip(action_tooltip::<commands::MarkOut>(mac))
+                                .runs::<commands::MarkOut>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
                         )
                     }),
@@ -443,7 +448,7 @@ impl Workspace {
                         if source {
                             d.child(
                                 accent_button("append", Icon::Append, "Append", false, theme)
-                                    .tooltip(action_tooltip::<commands::AppendToTimeline>(mac))
+                                    .runs::<commands::AppendToTimeline>(mac)
                                     .on_click(
                                         cx.listener(|this, _, w, cx| {
                                             this.append_to_timeline(w, cx)

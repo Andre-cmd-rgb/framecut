@@ -15,6 +15,7 @@ fc-power.workspace = true
 fc-render.workspace = true
 fc-timeline.workspace = true
 fc-titles.workspace = true
+log.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 

@@ -10,6 +10,7 @@ use fc_audio::PlaybackClock;
 use fc_core::{Rational, Time};
 
 use crate::audio::{AudioCmd, AudioFeed, AudioStats};
+use crate::sound::{SoundOutput, SoundReport};
 
 /// Timeline time as the viewer should show it right now.
 pub trait Clock: Send + Sync + Debug {
@@ -139,6 +140,8 @@ pub(crate) struct ClockLink {
     state: Mutex<LinkState>,
     /// The device's clock, set once a device has opened. It survives reopens.
     audio_clock: OnceLock<Arc<dyn PlaybackClock>>,
+    /// Hears whether the audio thread found a working output.
+    pub sound: SoundReport,
 }
 
 #[derive(Debug, Default)]
@@ -291,6 +294,10 @@ impl ClockLink {
 
     /// The audio thread stopped (shutdown or a panic): never wait for it again.
     pub fn audio_gone(&self) {
+        if std::thread::panicking() {
+            self.sound
+                .found(SoundOutput::Missing("an internal error".to_string()));
+        }
         let generation = self.lock().generation;
         self.audio_answer(generation, false);
     }
@@ -365,6 +372,20 @@ impl EngineClock {
 
     fn send(&self, cmd: AudioCmd) -> bool {
         self.audio.as_ref().is_some_and(|a| a.tx.send(cmd).is_ok())
+    }
+
+    /// Hears about every try to open a sound output, from the audio thread.
+    pub fn on_sound(&self, listener: impl Fn(SoundOutput) + Send + Sync + 'static) {
+        self.link.sound.listen(listener);
+    }
+
+    /// Asks the audio thread to open a sound output now; its listener hears the answer.
+    pub fn try_sound(&self) {
+        if self.audio.is_some() && !self.send(AudioCmd::Try) {
+            self.link.sound.found(SoundOutput::Missing(
+                "sound stopped after an internal error".to_string(),
+            ));
+        }
     }
 
     pub fn audio_stats(&self) -> Option<AudioStats> {
