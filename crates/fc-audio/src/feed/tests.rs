@@ -1020,3 +1020,191 @@ fn the_callback_and_the_feeder_allocate_nothing() {
     assert_eq!((allocs, frees), (0, 0));
     assert_eq!(rig.feeder.shared.contended(), 0);
 }
+
+/// A device in simulated time, a little off the clock's idea of its rate. Paused, it keeps
+/// what it had taken and plays that first when it goes on.
+struct Simulated {
+    now: u64,
+    /// When the end of what it took is heard, while it runs; how long that is, while paused.
+    end: u64,
+    /// The periods taken and not yet over: when they are heard, what they hold, and the
+    /// flushes before them.
+    taken: std::collections::VecDeque<(u64, Vec<f32>, u32)>,
+    running: bool,
+}
+
+/// Plays, pauses, seeks, edits, renames, starves and drifts at random for `periods` periods of
+/// a device, and checks after each step that what it is given is the right sound, without a
+/// gap or a repeat, and that the clock names the sound that is heard.
+fn play_at_random(mut seed: u64, periods: u32) {
+    /// 480 frames, on a device whose clock is 200 ppm slow.
+    const PERIOD_NS: u64 = 10 * MS + 2_000;
+    /// Frame numbers fit an `f32` exactly.
+    const WRAP: i64 = 8_000_000;
+    let mut rand = move |range: u64| xorshift(&mut seed) % range;
+    let mut rig = Rig::new(24_000);
+    let mut device = Simulated {
+        now: 0,
+        end: 0,
+        taken: Default::default(),
+        running: false,
+    };
+    // Every sample holds its place in the sound and which edit it belongs to. `renamed`: how
+    // much later than its place it is heard by now.
+    let (mut renamed, mut version, mut flushes) = (0i64, 1u32, 0u32);
+    // The place after the last real sample of `out`.
+    let last_place = |out: &[f32]| {
+        let (frames, _) = out.as_chunks::<2>();
+        let last = frames.iter().rfind(|f| f[0] != 0.0)?;
+        Some(i64::from(last[0] as i32))
+    };
+    let sound = |start: i64, n: usize, renamed: i64, version: u32| -> Vec<f32> {
+        (0..n as i64)
+            .flat_map(|i| {
+                let place = (start + i - renamed).rem_euclid(WRAP) + 1;
+                [place as f32, version as f32]
+            })
+            .collect()
+    };
+    // The next frame to push, and the next the device must get.
+    let (mut next, mut due) = (0i64, 0i64);
+    let mut since_play = 0u32;
+    // The place after the last real sample heard since the flush, for the hold after it.
+    let mut heard_to: Option<i64> = None;
+    let mut feeding = true;
+    let mut worst = Time::ZERO;
+    let mut done = 0;
+    let hours = 3 * 3600 * i64::from(RATE);
+    while done < periods {
+        match rand(400) {
+            0 | 1 if device.running => {
+                rig.at(device.now);
+                rig.feeder.set_playing(false);
+                device.end -= device.now;
+                for p in &mut device.taken {
+                    p.0 = p.0.wrapping_sub(device.now);
+                }
+                device.running = false;
+            }
+            2 => {
+                let to = rand(hours as u64) as i64;
+                rig.at(device.now);
+                rig.feeder.flush_to(frames(to));
+                (next, due) = (to, to);
+                (flushes, version) = (flushes + 1, version + 1);
+                heard_to = None;
+                rig.last = frames(to);
+                assert_eq!(rig.now(device.now), frames(to));
+            }
+            3 => {
+                let by = rand(20_000) as i64;
+                rig.at(device.now);
+                rig.feeder.shift(frames(by));
+                (renamed, next, due) = (renamed + by, next + by, due + by);
+            }
+            4..12 => {
+                // An edit: from the speaker on, as the player does it.
+                let heard = rig
+                    .now(device.now)
+                    .to_ticks(TimeBase::new(1, i64::from(RATE)), Rounding::Down);
+                if heard < next {
+                    let new = sound(heard, (next - heard) as usize, renamed, version + 1);
+                    let n = rig.feeder.replace_queued(frames(heard), &new).unwrap();
+                    if n > 0 {
+                        version += 1;
+                        next = heard + n as i64;
+                    }
+                }
+            }
+            12..16 => feeding = !feeding,
+            _ => {}
+        }
+        if !device.running && rand(3) == 0 {
+            device.now += rand(2000) * MS;
+            rig.at(device.now);
+            rig.feeder.set_playing(true);
+            device.end += device.now;
+            for p in &mut device.taken {
+                p.0 = p.0.wrapping_add(device.now);
+            }
+            device.running = true;
+            since_play = 0;
+        }
+        if feeding && rig.feeder.buffered_frames() < 6000 {
+            let n = 960 + rand(2000) as usize;
+            let new = sound(next, n, renamed, version);
+            next += rig.feeder.push(frames(next), &new).unwrap() as i64;
+        }
+        if !device.running {
+            continue;
+        }
+        // The next period, up to 3 ms late, taken while 20 to 30 ms are still to be heard.
+        done += 1;
+        since_play += 1;
+        device.now = device
+            .now
+            .max((device.end + rand(3 * MS)).saturating_sub(30 * MS));
+        let heard_ns = device.end.max(device.now);
+        let noise = rand(40_000);
+        let out = rig.period(device.now, PERIOD, heard_ns - device.now + noise);
+        let mut dry = false;
+        for frame in out.as_chunks::<2>().0 {
+            if frame[0] == 0.0 {
+                dry = true;
+                continue;
+            }
+            assert!(!dry, "sound after silence within a period");
+            assert_eq!(frame[0], ((due - renamed).rem_euclid(WRAP) + 1) as f32);
+            assert_eq!(
+                frame[1], version as f32,
+                "sound from before an edit or a seek"
+            );
+            due += 1;
+        }
+        device.taken.push_back((heard_ns, out, flushes));
+        device.end = heard_ns + PERIOD_NS;
+        // Look at the clock a few times before the next one.
+        for _ in 0..3 {
+            device.now += rand(2 * MS);
+            let now = device.now;
+            let clock = rig.now(now);
+            while device.taken.front().is_some_and(|p| p.0 + PERIOD_NS <= now) {
+                let (_, out, of) = device.taken.pop_front().unwrap();
+                if of == flushes {
+                    heard_to = last_place(&out).or(heard_to);
+                }
+            }
+            // What is at the speaker: a place in the sound, or silence after one.
+            let Some((from, out, of)) = device.taken.front().filter(|p| p.0 <= now) else {
+                continue;
+            };
+            if *of != flushes {
+                continue;
+            }
+            let at = ((now - from) as usize * PERIOD / PERIOD_NS as usize).min(PERIOD - 1);
+            let place = match out[2 * at] {
+                0.0 => last_place(&out[..2 * at]).or(heard_to),
+                p => Some(i64::from(p as i32) - 1),
+            };
+            let Some(place) = place else { continue };
+            // The clock's own idea of the turn of the frame numbers.
+            let clock_frame = clock.to_ticks(TimeBase::new(1, i64::from(RATE)), Rounding::Down);
+            let off = (place + renamed - clock_frame + WRAP / 2).rem_euclid(WRAP) - WRAP / 2;
+            // Never ahead of the sound; behind only until the device's timing has settled.
+            assert!(off >= -4, "{off} frames ahead at {now}");
+            if since_play > MAX_SETTLE_PERIODS + 4 {
+                assert!(off <= 4, "{off} frames behind at {now}");
+                worst = worst.max(frames(off.abs()));
+            }
+        }
+    }
+    assert_eq!(rig.feeder.shared.contended(), 0);
+    assert!(worst <= frames(4));
+}
+
+#[test]
+fn whatever_happens_the_clock_names_the_sound_that_is_heard() {
+    for seed in 1..=20 {
+        play_at_random(seed * 0x9e37_79b9, 2_000);
+    }
+}
