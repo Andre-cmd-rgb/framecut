@@ -1,8 +1,8 @@
 //! Transport: play, pause, shuttle and seek one program (the timeline or a source clip).
 //!
 //! The playback engine implements [`Transport`] (see `playback.rs`). Where no video surface
-//! exists, [`StubTransport`] advances a clock with a GPUI timer while playing and does nothing
-//! at all while paused. Listeners may be called from any thread; [`pump_updates`] forwards them
+//! exists, [`StubTransport`] moves the playhead for editing and doesn't play (see
+//! `devices.rs`). Listeners may be called from any thread; [`pump_updates`] forwards them
 //! to the UI and redraws at most 30 times a second while playing, and only on change otherwise.
 
 use std::cell::RefCell;
@@ -177,7 +177,9 @@ impl std::fmt::Debug for TransportSubscription {
     }
 }
 
-/// Stand-in for the playback engine: moves the playhead with a GPUI timer while playing.
+/// Stand-in for the playback engine where there is no video surface. It seeks and steps, for
+/// editing; it doesn't play, unless it was asked to simulate playback (`devices::simulated`):
+/// then it moves the playhead with a GPUI timer.
 ///
 /// Time comes from a monotonic clock measured from the moment playback started, converted
 /// exactly to a frame of the program, so it does not drift with timer jitter. It ticks once
@@ -187,6 +189,7 @@ pub struct StubTransport {
     state: Rc<RefCell<StubState>>,
     foreground: ForegroundExecutor,
     background: BackgroundExecutor,
+    simulate: bool,
 }
 
 struct StubState {
@@ -205,7 +208,11 @@ struct StubState {
 const MIN_TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 impl StubTransport {
-    pub fn new(foreground: ForegroundExecutor, background: BackgroundExecutor) -> StubTransport {
+    pub fn new(
+        foreground: ForegroundExecutor,
+        background: BackgroundExecutor,
+        simulate: bool,
+    ) -> StubTransport {
         StubTransport {
             state: Rc::new(RefCell::new(StubState {
                 rate_grid: FrameRate::FPS_24,
@@ -219,6 +226,7 @@ impl StubTransport {
             })),
             foreground,
             background,
+            simulate,
         }
     }
 
@@ -342,7 +350,7 @@ impl Transport for StubTransport {
     }
 
     fn play(&self, rate: Rational) {
-        if rate.is_zero() {
+        if rate.is_zero() || !self.simulate {
             self.pause();
             return;
         }

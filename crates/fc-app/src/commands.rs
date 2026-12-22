@@ -118,6 +118,7 @@ commands! {
     DiscardRecovery, "Recovery: discard autosaved copy", [], WORKSPACE, Workspace::discard_recovery;
     ShowRecoveries, "Recovery: show autosaved copies", [], WORKSPACE, Workspace::show_recoveries;
     LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
+    RestartViewer, "Help: Restart the viewer", [], WORKSPACE, Workspace::retry_video;
     SaveDiagnosticReport, "Help: Save diagnostic report…", [], WORKSPACE, Workspace::open_report_dialog;
     ToggleCrashDumps, "Help: Write crash dumps (on / off)", [], WORKSPACE, Workspace::toggle_crash_dumps;
     Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;

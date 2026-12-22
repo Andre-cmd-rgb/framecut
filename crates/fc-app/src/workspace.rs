@@ -17,7 +17,7 @@ use fc_catalog::{ImportEvent, ImportSummary, ThumbnailEvent};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::grade::LutCache;
-use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
+use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
     Clip, Created, Edit, EditError, NewClip, Project, Sequence, TrackFlags, TrackKind,
@@ -31,6 +31,7 @@ use gpui::{
 
 use crate::commands;
 use crate::demo;
+use crate::devices::{DeviceReport, Devices, Playback, PlaybackEvents};
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
 use crate::held_keys::HeldKeys;
@@ -50,8 +51,7 @@ use crate::source_frames::{PictureTimes, SourceTransport};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
 use crate::transport::{
-    Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, judge,
-    pump_updates, shuttle,
+    Program, Slot, Transport, TransportStatus, TransportSubscription, judge, pump_updates, shuttle,
 };
 use crate::ui::menu::Menu;
 use crate::ui::panel::Panels;
@@ -294,6 +294,9 @@ pub struct Workspace {
     pub(crate) after_saves: Option<Then>,
     pub(crate) window_title: String,
     pub(crate) settings_path: Option<PathBuf>,
+    /// What is known of the graphics device and the sound output.
+    pub(crate) devices: Devices,
+    pub(crate) playback_events: PlaybackEvents,
     pub(crate) timeline_transport: Rc<dyn Transport>,
     pub(crate) source_transport: Rc<SourceTransport>,
     pub(crate) picture_times: PictureTimes,
@@ -301,7 +304,7 @@ pub struct Workspace {
     /// Clears the notice when its time is up; replaced (so cancelled) with the notice.
     notice_task: Option<Task<()>>,
     _power: PowerWatch,
-    _transport_subscriptions: Vec<TransportSubscription>,
+    pub(crate) transport_subscriptions: Vec<TransportSubscription>,
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
     _visibility: Subscription,
@@ -366,49 +369,27 @@ impl Workspace {
             }
         });
 
-        // The engine presents into the platform surface. Without one, a stub clock stands in.
+        // The engine presents into the platform surface (see `devices.rs` for none).
         let surface = SurfaceLink::new(init.surface);
         let resolver = Arc::new(CatalogResolver::default());
-        let hub = surface.sink().map(|sink| {
-            PlaybackHub::new(
-                sink,
-                providers.clone(),
-                power,
-                Arc::clone(&resolver) as _,
-                EngineConfig::default(),
-            )
-        });
-        let (timeline_transport, source_program): (Rc<dyn Transport>, Rc<dyn Transport>) =
-            match &hub {
-                Some(h) => (
-                    Rc::new(h.transport(Slot::Timeline)),
-                    Rc::new(h.transport(Slot::Source)),
-                ),
-                None => {
-                    let make = |cx: &App| -> Rc<dyn Transport> {
-                        Rc::new(StubTransport::new(
-                            cx.foreground_executor().clone(),
-                            cx.background_executor().clone(),
-                        ))
-                    };
-                    (make(cx), make(cx))
-                }
-            };
 
-        let source_transport = Rc::new(SourceTransport::new(source_program));
-
-        // Transport updates may come from any thread; forward them to the UI.
+        // Playback reports from its own threads; these forward to the UI.
         let (status_tx, status_rx) = mpsc::unbounded::<(Slot, TransportStatus)>();
-        let mut subscriptions = Vec::new();
-        for (slot, transport) in [
-            (Slot::Timeline, &*timeline_transport),
-            (Slot::Source, &*source_transport as &dyn Transport),
-        ] {
-            let tx = status_tx.clone();
-            subscriptions.push(transport.subscribe(Box::new(move |status| {
-                let _ = tx.unbounded_send((slot, status));
-            })));
-        }
+        let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
+        let (devices_tx, mut devices_rx) = mpsc::unbounded::<DeviceReport>();
+        let playback_events = PlaybackEvents {
+            status: status_tx,
+            health: health_tx,
+            devices: devices_tx,
+        };
+        let playback = Playback::new(
+            &surface,
+            providers.clone(),
+            power,
+            Arc::clone(&resolver) as _,
+            &playback_events,
+            cx,
+        );
         let transport_task = cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             pump_updates(
@@ -422,14 +403,6 @@ impl Workspace {
             .await;
         });
 
-        // Health changes come from the engine's present thread, rarely (the engine holds a state
-        // for seconds before leaving it), never per frame.
-        let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
-        if let Some(h) = &hub {
-            h.on_health(move |health| {
-                let _ = health_tx.unbounded_send(health);
-            });
-        }
         let health_task = cx.spawn(async move |this, cx| {
             while let Some(mut health) = health_rx.next().await {
                 while let Ok(next) = health_rx.try_recv() {
@@ -437,6 +410,17 @@ impl Workspace {
                 }
                 if this
                     .update(cx, |this, cx| this.set_health(health, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let devices_task = cx.spawn(async move |this, cx| {
+            while let Some(report) = devices_rx.next().await {
+                if this
+                    .update(cx, |this, cx| this.device_report(report, cx))
                     .is_err()
                 {
                     break;
@@ -571,7 +555,7 @@ impl Workspace {
             shown: None,
             resolver,
             luts: LutCache::default(),
-            hub,
+            hub: playback.hub,
             health: PlaybackHealth::default(),
             alerts: Default::default(),
             recovery: RecoveryBar::default(),
@@ -584,19 +568,22 @@ impl Workspace {
             after_saves: None,
             window_title: String::new(),
             settings_path: init.settings_path,
-            timeline_transport,
-            source_transport,
+            devices: Devices::default(),
+            playback_events,
+            timeline_transport: playback.timeline,
+            source_transport: playback.source,
             picture_times: PictureTimes::default(),
             shuttle_hint_shown: false,
             notice_task: None,
             _power: power_watch,
-            _transport_subscriptions: subscriptions,
+            transport_subscriptions: playback.subscriptions,
             _tasks: vec![
                 transport_task,
                 power_task,
                 sleep_task,
                 library_task,
                 health_task,
+                devices_task,
             ],
             _appearance: appearance,
             _visibility: visibility,
@@ -610,6 +597,7 @@ impl Workspace {
             crash_dumps: init.settings.crash_dumps,
             decode_detail: None,
         };
+        ws.note_surface();
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
         ws.reload_source_program(cx);
@@ -945,7 +933,7 @@ impl Workspace {
         self.timeline_transport.load(Program::Timeline(seq));
     }
 
-    fn reload_source_program(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_source_program(&mut self, cx: &mut Context<Self>) {
         let Some(m) = self.selected_item() else {
             // Nothing selected (an empty project): show nothing, not the last clip.
             self.source_transport.unload();
@@ -1064,7 +1052,7 @@ impl Workspace {
 
     /// The window became visible or was minimized or covered. Hidden, the viewer skips
     /// frames and regrades (playback and sound go on); visible again, it catches up.
-    fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
         self.surface.set_on_screen(on_screen);
         if let Some(h) = &self.hub {
             h.set_on_screen(on_screen);
@@ -1087,7 +1075,7 @@ impl Workspace {
     }
 
     /// The engine's playback health changed. Redraws only when it did.
-    fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
+    pub(crate) fn set_health(&mut self, health: PlaybackHealth, cx: &mut Context<Self>) {
         if self.health != health {
             let at_risk = self.health.at_risk;
             self.health = health;
@@ -1468,6 +1456,9 @@ impl Workspace {
             self.step_frames(if f { 1 } else { -1 }, cx);
             return;
         }
+        if !self.can_play(cx) {
+            return;
+        }
         self.flush_seek();
         let mode = self.effective_viewer();
         let transport = self.transport(mode);
@@ -1545,7 +1536,7 @@ impl Workspace {
     }
 
     pub fn play_pause(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.held_keys.holds::<commands::PlayPause>() {
+        if self.held_keys.holds::<commands::PlayPause>() || !self.can_play(cx) {
             return;
         }
         self.flush_seek();

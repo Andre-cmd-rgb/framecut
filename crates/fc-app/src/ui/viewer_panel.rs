@@ -270,7 +270,7 @@ impl Workspace {
                     "{} \u{00b7} {} \u{00b7} {}",
                     rate_label(rate),
                     self.quality_label(),
-                    if playing { "Playing" } else { "Paused" }
+                    self.playing_label(playing)
                 ),
             ),
         };

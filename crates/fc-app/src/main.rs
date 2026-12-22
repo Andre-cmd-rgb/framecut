@@ -20,6 +20,7 @@ mod alerts;
 mod commands;
 mod delivery;
 mod demo;
+mod devices;
 mod diagnostics;
 mod edit_errors;
 mod edit_preview;
@@ -64,11 +65,9 @@ use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
 use futures::channel::mpsc;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use raw_window_handle::HasWindowHandle;
 
 use crate::settings::Settings;
 use crate::theme::Theme;
-use crate::viewer::{StubSurface, VideoSurface};
 use crate::workspace::{Workspace, WorkspaceInit};
 
 /// How long the watcher for the end of the Windows session leaves the app's quit handlers to
@@ -173,19 +172,7 @@ fn main() {
             };
             let opening = cx.open_window(options, move |window, cx| {
                 cx.set_global(Theme::for_appearance(window.appearance()));
-                let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
-                    Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
-                    Err(e) => {
-                        log::error!("no native window handle ({e}); video surface disabled");
-                        Box::new(StubSurface)
-                    }
-                };
-                if let Some(d) = &app_diag {
-                    let gpu = surface
-                        .adapter_name()
-                        .unwrap_or_else(|| "none (no video surface)".to_string());
-                    d.set_detail("gpu", &gpu);
-                }
+                let surface = devices::video_surface(window, &profile);
                 let init = WorkspaceInit {
                     settings,
                     settings_path,

@@ -31,6 +31,7 @@ use fc_power::{PowerProfile, PreviewCeiling};
 use fc_render::RenderLook;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
+use crate::devices::DeviceReport;
 use crate::transport::{
     Listener, Program, Slot, Transport, TransportStatus, TransportSubscription,
 };
@@ -48,10 +49,16 @@ pub enum Shown {
     },
 }
 
+type OnDevices = Box<dyn Fn(DeviceReport) + Send + Sync>;
+
 /// What the sink knows, shared by the engine's present thread and the UI.
 #[derive(Default)]
 struct SinkState {
     shown: Mutex<Option<Shown>>,
+    /// The last picture couldn't be shown.
+    failing: AtomicBool,
+    /// Hears when that changes.
+    on_devices: Mutex<Option<Arc<OnDevices>>>,
     /// The window is minimized or covered: frames are not drawn.
     hidden: AtomicBool,
     /// A frame was skipped while hidden, so the viewer's picture is out of date.
@@ -77,6 +84,21 @@ impl StatusSink {
     }
 }
 
+impl SinkState {
+    /// Reports the viewer when it starts or stops failing, not for every picture.
+    fn note(&self, result: &Result<SinkPresent, String>) {
+        let failed = result.is_err();
+        if self.failing.swap(failed, Ordering::AcqRel) != failed
+            && let Some(tell) = lock(&self.on_devices).clone()
+        {
+            tell(DeviceReport::Video(match result {
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.clone()),
+            }));
+        }
+    }
+}
+
 impl VideoSink for StatusSink {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         self.inner.device()
@@ -93,6 +115,7 @@ impl VideoSink for StatusSink {
             return Ok(SinkPresent::default());
         }
         let result = self.inner.show(frame, look);
+        self.state.note(&result);
         *lock(&self.state.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
         result
     }
@@ -102,7 +125,9 @@ impl VideoSink for StatusSink {
         if self.skip() {
             return Ok(SinkPresent::default());
         }
-        self.inner.show_gap()
+        let result = self.inner.show_gap();
+        self.state.note(&result);
+        result
     }
 
     /// The engine steps preview quality down while frames are at risk; the viewer does the
@@ -332,12 +357,42 @@ impl PlaybackHub {
     pub fn set_on_screen(&self, on_screen: bool) {
         self.sink.hidden.store(!on_screen, Ordering::Release);
         self.engine.set_video_visible(on_screen);
-        if on_screen
-            && self.sink.missed.swap(false, Ordering::AcqRel)
-            && self.active_has_program()
-            && self.engine.state() == PlaybackState::Paused
-        {
+        if on_screen && self.sink.missed.swap(false, Ordering::AcqRel) {
+            self.redraw();
+        }
+    }
+
+    /// Asks for the frame on screen again while paused; playing, the next one is on its way.
+    pub fn redraw(&self) {
+        if self.active_has_program() && self.engine.state() == PlaybackState::Paused {
             self.engine.seek(self.engine.position());
+        }
+    }
+
+    /// Calls `listener` when the viewer starts or stops failing, from the engine's present
+    /// thread, and with every try to open a sound output, from the audio thread.
+    pub fn on_devices(&self, listener: impl Fn(DeviceReport) + Send + Sync + 'static) {
+        let listener: Arc<OnDevices> = Arc::new(Box::new(listener));
+        *lock(&self.sink.on_devices) = Some(Arc::clone(&listener));
+        self.engine
+            .on_sound(move |sound| listener(DeviceReport::Sound(sound)));
+    }
+
+    /// Whether the viewer failed to show the last picture.
+    pub fn viewer_fails(&self) -> bool {
+        self.sink.failing.load(Ordering::Acquire)
+    }
+
+    /// Looks for a sound output now; the answer goes to [`PlaybackHub::on_devices`].
+    pub fn try_sound(&self) {
+        self.engine.try_sound();
+    }
+
+    /// Gives playback that runs without sound its sound back, now that an output works.
+    pub fn join_sound(&self) {
+        if self.engine.state() == PlaybackState::Playing && !self.engine.audio_driven() {
+            self.engine.pause();
+            self.engine.play();
         }
     }
 
@@ -785,6 +840,84 @@ mod tests {
         assert_eq!(inner.gaps.load(SeqCst), 1, "nothing is drawn while hidden");
         assert!(state.missed.load(SeqCst));
         assert_eq!(*lock(&state.shown), Some(Shown::Gap));
+    }
+
+    /// A viewer whose device can be taken away.
+    #[derive(Default)]
+    struct FragileSink {
+        broken: AtomicBool,
+    }
+    impl VideoSink for FragileSink {
+        fn show(&self, _: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
+            self.show_gap()
+        }
+        fn show_gap(&self) -> Result<SinkPresent, String> {
+            if self.broken.load(Ordering::SeqCst) {
+                Err("the graphics card was reset".to_string())
+            } else {
+                Ok(SinkPresent::default())
+            }
+        }
+    }
+
+    /// The viewer says once that it fails and once that it works again, and asking for the
+    /// picture again is what finds out while paused.
+    #[test]
+    fn a_failing_viewer_is_reported_until_a_picture_shows_again() {
+        let profile = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let sink = Arc::new(FragileSink::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            profile,
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let (tx, reports) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        hub.on_devices(move |r| {
+            let _ = lock(&tx).send(r);
+        });
+        let shown = |t: Time| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while hub.engine.position() != t && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let rate = FrameRate::FPS_24;
+        let (seq, _) = source_sequence(rate, Time::from_secs_int(10), false, Time::ZERO).unwrap();
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(seq));
+        timeline.activate();
+        shown(Time::ZERO);
+        assert!(!hub.viewer_fails());
+
+        sink.broken.store(true, Ordering::SeqCst);
+        timeline.seek(rate.time_of_frame(5));
+        let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            report,
+            DeviceReport::Video(Err("the graphics card was reset".to_string()))
+        );
+        assert!(hub.viewer_fails());
+        // Failing again is nothing new.
+        timeline.seek(rate.time_of_frame(6));
+        shown(rate.time_of_frame(6));
+
+        // It works again, but nobody asked it for a picture yet.
+        sink.broken.store(false, Ordering::SeqCst);
+        hub.redraw();
+        let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(report, DeviceReport::Video(Ok(())));
+        assert!(!hub.viewer_fails());
+        assert!(reports.try_recv().is_err());
     }
 
     #[test]
