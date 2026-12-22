@@ -238,7 +238,7 @@ impl TryFrom<RawTitleSpec> for TitleSpec {
         if raw.version == 0 {
             return Err(SpecError::UnsupportedVersion(raw.version));
         }
-        Ok(TitleSpec {
+        let mut spec = TitleSpec {
             version: FORMAT_VERSION,
             template: raw.template,
             lines: raw.lines,
@@ -251,7 +251,33 @@ impl TryFrom<RawTitleSpec> for TitleSpec {
             fade_out: raw.fade_out,
             fade_curve: raw.fade_curve,
             extra: raw.extra,
-        })
+        };
+        spec.keep_finite();
+        Ok(spec)
+    }
+}
+
+impl TitleSpec {
+    /// Brings numbers beyond the range of `f32`, which JSON can hold, back to its ends. Kept
+    /// as infinite they would be written as `null`, and the title could not be read again.
+    fn keep_finite(&mut self) {
+        let sa = &mut self.safe_area;
+        let mut numbers = vec![&mut sa.left, &mut sa.top, &mut sa.right, &mut sa.bottom];
+        for line in &mut self.lines {
+            numbers.extend(line.size.as_mut());
+            numbers.extend(line.tracking.as_mut());
+        }
+        if let Some(b) = &mut self.backing {
+            numbers.extend([&mut b.opacity, &mut b.padding_x, &mut b.padding_y]);
+            numbers.push(&mut b.corner_radius);
+        }
+        if let Some(s) = &mut self.shadow {
+            numbers.extend([&mut s.opacity, &mut s.offset_x, &mut s.offset_y]);
+            numbers.push(&mut s.blur);
+        }
+        for number in numbers {
+            *number = number.clamp(f32::MIN, f32::MAX);
+        }
     }
 }
 
@@ -613,6 +639,23 @@ mod tests {
         assert!(TitleSpec::from_json(r##"{"color": "#12345"}"##).is_err());
     }
 
+    /// A number too large for the title's fields is read as the largest, and the title can
+    /// still be saved and read again.
+    #[test]
+    fn huge_numbers_survive_a_round_trip() {
+        let json = r#"{
+            "lines": [{"text": "a", "size": 1e300, "tracking": -1e300}],
+            "safe_area": {"left": 1e300, "top": -1e300},
+            "backing": {"padding_x": 1e300, "opacity": 1e300},
+            "shadow": {"blur": 1e300, "offset_y": -1e300}
+        }"#;
+        let spec = TitleSpec::from_json(json).unwrap();
+        assert_eq!(spec.safe_area.left, f32::MAX);
+        assert_eq!(spec.lines[0].tracking, Some(f32::MIN));
+        assert_eq!(TitleSpec::from_json(&spec.to_json()).unwrap(), spec);
+        assert_eq!(TitleSpec::from_value(spec.to_value()).unwrap(), spec);
+    }
+
     #[test]
     fn colors_parse_and_print() {
         assert_eq!(Color::from_hex("#ff8000"), Some(Color::rgb(255, 128, 0)));
@@ -677,8 +720,8 @@ mod tests {
         let spec = TitleSpec::from_json(json).unwrap();
         assert_eq!(spec.lines[0].text, "");
         assert_eq!(spec.lines[0].weight, Some(700));
-        // Out-of-range numbers are kept as written and clamped at layout time.
-        assert_eq!(spec.lines[1].size, Some(f32::NEG_INFINITY));
+        // Out-of-range numbers are kept as far as `f32` goes and clamped at layout time.
+        assert_eq!(spec.lines[1].size, Some(f32::MIN));
         let image = crate::render(&spec, 640, 360, crate::PixelFormat::Rgba8);
         assert!(!image.is_empty());
         // Wrong types are refused rather than guessed.
