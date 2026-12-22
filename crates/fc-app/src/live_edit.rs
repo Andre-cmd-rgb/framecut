@@ -43,6 +43,11 @@ impl LiveEdit {
         (self.result.is_some(), self.rev)
     }
 
+    /// Whether a change is shown now.
+    pub fn is_shown(&self) -> bool {
+        self.edit.is_some()
+    }
+
     /// The project's own timeline went to the engine: a change still shown follows again.
     pub fn reloaded(&mut self) {
         self.in_viewer = false;

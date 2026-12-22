@@ -50,6 +50,7 @@ mod testing;
 mod theme;
 mod timecode;
 mod timescale;
+mod title_editor;
 mod titles;
 mod transport;
 mod ui;

@@ -90,6 +90,8 @@ commands! {
     AddTitle, "Title: add title", [], EDITOR, Workspace::add_title;
     AddLowerThird, "Title: add lower third", [], EDITOR, Workspace::add_lower_third;
     AddPlaceAndDate, "Title: add place and date", [], EDITOR, Workspace::add_place_and_date;
+    EditTitleText, "Title: edit text", ["enter"], EDITOR, Workspace::edit_title_text;
+    RefillTitle, "Title: fill again from the clip underneath", [], EDITOR, Workspace::refill_title;
     AddSolidColor, "Clip: add solid color", [], EDITOR, Workspace::add_solid_color;
     GainUp, "Clip: raise gain 1 dB", ["secondary-alt-="], EDITOR, Workspace::gain_up;
     GainDown, "Clip: lower gain 1 dB", ["secondary-alt--"], EDITOR, Workspace::gain_down;

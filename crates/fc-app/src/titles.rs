@@ -22,7 +22,6 @@ const NEW_COLOR: fc_titles::Color = fc_titles::Color::rgb(0x1a, 0x1a, 0x1a);
 const NAME_CHARS: usize = 120;
 
 /// The templates offered, in order.
-#[cfg(test)]
 pub const TEMPLATES: [Template; 3] = [
     Template::CenteredTitle,
     Template::LowerThird,
@@ -323,6 +322,7 @@ impl Workspace {
         let added = self.add_generator(title_generator(&spec), TITLE_SECONDS, window, cx);
         if added.is_some() {
             self.inspector_tab = InspectorTab::Title;
+            self.title.focus_text();
         }
     }
 

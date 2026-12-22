@@ -48,6 +48,7 @@ use crate::selection::TimelineSelection;
 use crate::settings::{Layout, Settings};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
+use crate::title_editor::TitleEditor;
 use crate::transport::{
     Program, Slot, StubTransport, Transport, TransportStatus, TransportSubscription, judge,
     pump_updates, shuttle,
@@ -262,6 +263,8 @@ pub struct Workspace {
     pub levels: LevelEditor,
     /// The uncommitted change shown on the clips and in the viewer.
     pub live: LiveEdit,
+    /// The inspector's text and color fields for the selected title or solid color.
+    pub title: TitleEditor,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -558,6 +561,7 @@ impl Workspace {
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
             levels: LevelEditor::default(),
             live: LiveEdit::default(),
+            title: TitleEditor::default(),
             shown: None,
             resolver,
             luts: LutCache::default(),
@@ -959,6 +963,7 @@ impl Workspace {
     /// Applies one edit as one undo step. Says why in the status bar and returns `None` if
     /// refused.
     pub fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) -> Option<Created> {
+        self.commit_title_draft(cx);
         match self.project.apply(self.seq, edit.clone()) {
             Ok(created) => {
                 self.after_project_change(cx);
@@ -1761,6 +1766,7 @@ impl Workspace {
     }
 
     pub fn undo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         let label = self.project.undo_label();
         if self.project.undo() {
             self.after_project_change(cx);
@@ -1769,6 +1775,7 @@ impl Workspace {
     }
 
     pub fn redo(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         let label = self.project.redo_label();
         if self.project.redo() {
             self.after_project_change(cx);
@@ -1944,6 +1951,7 @@ impl Workspace {
         self.grade = GradeEditor::default();
         self.levels.drag = None;
         self.live = LiveEdit::default();
+        self.drop_title_fields(window);
         self.autosave_task = None;
         // The old project's autosave trouble is not this one's (yet).
         self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);

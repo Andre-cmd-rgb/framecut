@@ -237,13 +237,11 @@ Depends on the engine drawing titles in the viewer ("Compositing in playback" in
 
 Commands (palette and Toolbox rows): `Title: add title`, `Title: add lower third`, `Title: add place and date`, `Clip: add solid color`.
 
-- **Where:** at the playhead, on the lowest video track above V1 that is empty over `[playhead, playhead + duration)` and not locked. None: add a track on top first.
-- **Edit:** `Edit::PlaceGenerator { tracks: vec![track], placement: Placement::Overwrite(playhead), generator, duration }`. Duration 4 s for titles, 5 s for a solid color, snapped to frames.
+- **Where:** at the playhead, on the lowest video track above V1 that is empty over `[playhead, playhead + duration)`, shown and not locked. None: a new track on top.
+- **Edit:** `Edit::PlaceGenerator { tracks: vec![track], placement: Placement::Overwrite(playhead), generator, duration }`, or `Edit::PlaceGeneratorOnNewTrack` when no track is free: one undo step either way. Duration 4 s for titles, 5 s for a solid color, snapped to frames.
 - **Spec:** `TitleSpec::new(template, lines)` (it sets the template's backing or shadow and half-second fades). Starting lines: Title `["Title"]`; Lower third `["Name", "Role"]`; Place and date: filled from the clip underneath (2.5).
 - **Then:** select the new clip, switch the inspector to the Title tab (open the inspector if closed), focus the first text field with all text selected. Typing replaces the placeholder at once.
 - **Drag from the Toolbox:** dropping on a video lane places the clip at the drop time (snapped) on that track with `Placement::Overwrite`. A 6 px strip above the top video lane lights up `accent_soft` with the text `New video track` (10 px) and takes a drop that adds a track.
-
-**Gap:** adding a track and placing the clip are two applies (`Edit::AddTrack` returns its `TrackId` in `Created::track`, and a `Batch` can't name a track made earlier in the same batch), so two undo steps. **Missing:** a way for `PlaceGenerator` to target a new track in one edit. Until then accept two steps; undo once removes the title, twice the track.
 
 ### 2.2 On the timeline
 
@@ -272,11 +270,11 @@ Shown when the first selected clip is a title. Otherwise the tab says `Select a 
 │ STYLE                                         │
 │ Color  ● ● ● ● ● ● ● ●           [ #FFFFFF ]  │  8 swatches 16 px, hex TextInput 72 px
 │ Align  [ Auto | Left | Center | Right ]       │
-│ Weight [ Regular | Medium | Bold ]            │  should
+│ Weight [ Auto | Regular | Medium | Bold ]     │  should
 │ Box behind text                          [✓]  │
 │ Shadow                                   [ ]  │
 │ SAFE AREA                                     │
-│ Margins [ Title safe 5% | Action safe 3.5% ]  │
+│ Margins              [ Title safe | Action safe ] │
 │ Show guides in viewer                    [✓]  │
 │ FADES                                         │
 │ Fade in                              [ 0:12 ] │
@@ -294,10 +292,10 @@ Field by field:
 | Size | `spec.lines[i].size: Option<f32>` (fraction of frame height) | Shown as percent of frame height, one decimal. `None` shows the template's size (read from `fc_titles::layout(&spec, w, h).lines`, matching on `LayoutLine::source`) in `text_muted`; a set value in `accent_text`. Range 1.0–25.0, step 0.1. Double-click the row label: back to `None`. |
 | Color | `spec.color` | Swatches: `#FFFFFF`, `#F4EFE6`, `#C9CCD1`, `#000000`, `#FFB12D`, `#E5484D`, `#6FB59E`, `#5B8DEF`. The current one has a 1 px `accent` ring 2 px out. Hex field parses with `Color::from_hex`; invalid text gets an `error` border and is not applied. A color picker is **later**. |
 | Align | `spec.align: Option<Align>` | `Auto` is `None` (the template's side, mirrored for right-to-left text). |
-| Weight | `lines[i].weight` for all lines | 400 / 500 / 700; `None` when it matches the template. **should** |
+| Weight | `lines[i].weight` for all lines | `Auto` is `None` (the template's weights); 400 / 500 / 700. Lines that differ light no segment. **should** |
 | Box behind text | `spec.backing` | On: `Backing::default()`. Off: `None`. |
 | Shadow | `spec.shadow` | On: `Shadow::default()`. Off: `None`. |
-| Margins | `spec.safe_area` | `SafeArea::TITLE_SAFE` / `SafeArea::ACTION_SAFE`. Other saved values light neither segment. |
+| Margins | `spec.safe_area` | `SafeArea::TITLE_SAFE` / `SafeArea::ACTION_SAFE`. The tooltips give the margins (5%, 3.5%). Other saved values light neither segment. |
 | Fade in / out | `spec.fade_in`, `spec.fade_out` | Step 1 frame, 0 to clip length; the two together can't exceed the clip (clamp). See the rule below. |
 | Curve | `spec.fade_curve` | `FadeCurve::Linear` / `Smooth`. **should** |
 
@@ -305,7 +303,7 @@ Field by field:
 
 **Undo.** Each committed field is one `Edit::SetGenerator { clip, generator: Generator::title(FORMAT_VERSION, spec.to_value()) }`. While typing, the uncommitted spec is shown through the edit preview (0.3 C) loaded into the timeline transport (`Transport::load(Program::Timeline(preview))`), at most once per keystroke. Toggles, segments and swatches commit at once.
 
-**Preview tile.** `fc_titles::render(&spec, w, h, PixelFormat::Rgba8)` at the tile's pixel size, on `viewer_bg`, re-rendered only when `spec.appearance_key()` changes. Remove the tile when the viewer draws titles.
+**Preview tile.** `fc_titles::render(&spec, w, h, PixelFormat::Rgba8)` at the tile's pixel size, on `viewer_bg`, re-rendered only when `spec.appearance_key()` changes; left out when the page is lower than 380 px, so the text fields stay in sight. Remove the tile (`ui/title_tile.rs`) when the viewer draws titles.
 
 **Errors.** `TitleSpec::from_value` fails (`SpecError::NewerVersion`): the tab shows `This title was made by a newer Framecut and can't be edited here. It is kept as it is.` and no controls. Text beyond `fc_titles::MAX_TEXT_CHARS` (4000): the field stops accepting input and its border turns `error` with the tooltip `Titles show the first 4,000 characters.`
 
@@ -922,7 +920,6 @@ Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors
 | fc-timeline | `Edit::Slip` | 4 | slip |
 | fc-timeline | `Edit::Slide` | 4 | slide (later) |
 | fc-timeline | `Track::name()`, `Edit::RenameTrack` | 6 | track names |
-| fc-timeline | `PlaceGenerator` onto a new track in one edit | 2.1 | one-step undo of "add title" when a track is needed |
 | fc-catalog | `CatalogEntry::location` from the ISO 6709 tag | 2.5 | coordinates helper only |
 | fc-playback / fc-gpu-d3d11 | title, transition and opacity compositing in the viewer (already in `TODO.md`) | 1, 2, 3 | seeing results in the viewer; the UI ships before it |
 | fc-playback | mixer gain envelopes and crossfades (already in `TODO.md`) | 3 | hearing gain and fades |

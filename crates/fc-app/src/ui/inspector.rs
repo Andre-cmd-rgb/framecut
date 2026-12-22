@@ -1,9 +1,8 @@
 //! Inspector: properties of the selected clip, in tabs Cut, Color, Audio and Title. On the
 //! Color page it is the grade alone.
 //!
-//! Cut and Color are live: Color edits the clip's grade (see `grading.rs`). Audio and Title
-//! show their layout with neutral values until the audio engine and compositor provide the
-//! operations behind them.
+//! Color edits the clip's grade (see `grading.rs`), the levels in Cut and Audio are in
+//! `level_rows.rs`, and the Title tab is in `title_tab.rs`.
 
 use std::rc::Rc;
 
@@ -285,6 +284,7 @@ impl Workspace {
                     let speed = format!("{:.0}%", c.speed.to_f64() * 100.0);
                     let selected = self.selection.clips().len();
                     let composite = self.render_composite(theme, window, cx);
+                    let color = self.render_solid_color(c, theme, cx);
                     div()
                         .flex()
                         .flex_col()
@@ -305,6 +305,7 @@ impl Workspace {
                                     d.child(row("Selected", format!("{selected} clips"), theme))
                                 }),
                         )
+                        .children(color)
                         .children(composite)
                         .child(
                             section("Timeline", theme)
@@ -327,16 +328,7 @@ impl Workspace {
             },
             InspectorTab::Color => self.render_color_tab(theme, window, cx).into_any_element(),
             InspectorTab::Audio => self.render_audio_tab(theme, window, cx),
-            InspectorTab::Title => div()
-                .flex()
-                .flex_col()
-                .child(
-                    section("Title", theme)
-                        .child(row("Text", "\u{2014}", theme))
-                        .child(row("Style", "Lower third", theme)),
-                )
-                .child(note("Titles arrive with the compositor.", theme))
-                .into_any_element(),
+            InspectorTab::Title => self.render_title_tab(clip.as_ref(), theme, window, cx),
         };
 
         div()

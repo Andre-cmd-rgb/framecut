@@ -675,7 +675,13 @@ impl Workspace {
         true
     }
 
-    fn start_clip_drag(&mut self, clip: ClipId, e: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn start_clip_drag(
+        &mut self,
+        clip: ClipId,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let seq = self.sequence();
         let (Some(c), Some(track)) = (seq.clip(clip), seq.track_of(clip)) else {
             return;
@@ -684,6 +690,11 @@ impl Workspace {
             return;
         }
         let toggle = e.modifiers.shift || e.modifiers.control || e.modifiers.platform;
+        // The first click of a double click selected the title.
+        if e.click_count == 2 && !toggle && c.generator.as_ref().is_some_and(|g| g.is_title()) {
+            self.edit_title_text(window, cx);
+            return;
+        }
         let moving = if self.tl.linked {
             seq.linked(clip)
         } else {
@@ -2023,7 +2034,7 @@ fn paint_lanes(
                         true
                     }
                     (MouseButton::Left, Some((id, Zone::Body))) => {
-                        this.start_clip_drag(id, e, cx);
+                        this.start_clip_drag(id, e, window, cx);
                         true
                     }
                     (MouseButton::Right, Some((id, _))) => {

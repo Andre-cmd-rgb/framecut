@@ -12,8 +12,11 @@ pub mod panel;
 pub mod recovery_bar;
 pub mod report_dialog;
 pub mod shots;
+mod text_geometry;
 pub mod text_input;
 pub mod timeline;
+mod title_tab;
+pub(crate) mod title_tile;
 pub mod value_field;
 pub mod viewer_panel;
 
@@ -290,6 +293,38 @@ pub fn toggle(
     } else {
         b
     }
+}
+
+/// A box to tick, with its label.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(TEXT_SMALL))
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(14.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if on { theme.accent } else { theme.text_dim })
+                .when(on, |d| {
+                    d.bg(theme.accent)
+                        .child(icon(Icon::Check, 11., theme.on_accent))
+                }),
+        )
+        .child(label.into())
 }
 
 /// Mutually exclusive choices drawn as one control: `[ Source | Timeline ]`.
@@ -806,7 +841,8 @@ impl Workspace {
                     .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
-                    .add(self.live.key());
+                    .add(self.live.key())
+                    .add(self.title.key());
                 if let Some(d) = &self.levels.drag {
                     h.add(d.field).add_f64(d.value);
                 }
@@ -1016,6 +1052,7 @@ impl Render for Workspace {
             f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
         );
         self.frame_layout = layout;
+        self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
         let viewer = self.viewer_bounds.get();
@@ -1052,7 +1089,8 @@ impl Render for Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+            .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                this.end_typing_unless_at(e.position, cx);
                 if this.palette.is_none() && this.menu.is_none() {
                     window.focus(&this.editor_focus, cx);
                 }

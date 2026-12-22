@@ -186,6 +186,8 @@ pub fn value_box(
 pub enum ValueKey {
     Grade(GradeField),
     Level(LevelField),
+    /// The text size of a title's row.
+    TitleSize(usize),
 }
 
 impl ValueKey {
@@ -193,6 +195,7 @@ impl ValueKey {
         match self {
             ValueKey::Grade(f) => f as usize,
             ValueKey::Level(f) => 100 + f as usize,
+            ValueKey::TitleSize(row) => 200 + row,
         }
     }
 
@@ -231,6 +234,7 @@ impl Workspace {
                 .level(field)
                 .filter(|l| l.blocked.is_none())
                 .map(|l| (l.spec, l.value)),
+            ValueKey::TitleSize(row) => self.title_size(row),
         }
     }
 
@@ -238,7 +242,7 @@ impl Workspace {
     /// `value_of` reports, changes something.
     fn value_mixed(&self, key: ValueKey) -> bool {
         match key {
-            ValueKey::Grade(_) => false,
+            ValueKey::Grade(_) | ValueKey::TitleSize(_) => false,
             ValueKey::Level(field) => self.level(field).is_some_and(|l| l.mixed),
         }
     }
@@ -247,6 +251,7 @@ impl Workspace {
         match key {
             ValueKey::Grade(field) => field.display(value),
             ValueKey::Level(field) => field.text(value, self.rate()),
+            ValueKey::TitleSize(_) => format!("{value:.1}%"),
         }
     }
 
@@ -254,6 +259,7 @@ impl Workspace {
         match key {
             ValueKey::Grade(field) => field.parse_display(text),
             ValueKey::Level(field) => field.parse(text, self.rate()),
+            ValueKey::TitleSize(_) => parse_number(text),
         }
     }
 
@@ -262,6 +268,7 @@ impl Workspace {
         match key {
             ValueKey::Grade(field) => self.change_grade(cx, |g| field.set(g, value)),
             ValueKey::Level(field) => self.set_level_value(field, value, cx),
+            ValueKey::TitleSize(row) => self.set_title_size(row, value, cx),
         }
     }
 
@@ -270,6 +277,7 @@ impl Workspace {
         match key {
             ValueKey::Grade(field) => self.begin_grade_scrub(field, cx),
             ValueKey::Level(field) => self.begin_level(field, cx),
+            ValueKey::TitleSize(_) => true,
         }
     }
 
@@ -277,6 +285,7 @@ impl Workspace {
         match key {
             ValueKey::Grade(_) => self.grade_scrub_to(value),
             ValueKey::Level(_) => self.level_to(value, cx),
+            ValueKey::TitleSize(row) => self.preview_title_size(row, value, cx),
         }
     }
 
@@ -291,6 +300,8 @@ impl Workspace {
                 }
             }
             ValueKey::Level(_) => self.end_level(apply, cx),
+            ValueKey::TitleSize(_) if apply => self.commit_title_draft(cx),
+            ValueKey::TitleSize(_) => self.drop_title_draft(cx),
         }
     }
 
