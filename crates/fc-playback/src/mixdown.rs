@@ -405,7 +405,7 @@ impl TimelineAudio {
 
     /// Takes in the decoders that were opened ahead.
     fn collect_opened(&mut self) {
-        while let Some(opened) = self.ahead.next(false) {
+        while let Some(opened) = self.ahead.next() {
             self.take_opened(opened);
         }
     }
@@ -474,10 +474,8 @@ impl TimelineAudio {
                 Some((_, w, i)) => (w, Some(i)),
                 None => {
                     let first = &self.waiting[0];
-                    if self.ahead.expects(&first.source, first.needs.start)
-                        && let Some(opened) = self.ahead.next(true)
-                    {
-                        // Being opened already: further along than starting now.
+                    let waited = self.ahead.wait_for(&first.source, first.needs.start);
+                    if let Some(opened) = waited {
                         self.take_opened(opened);
                         continue;
                     }

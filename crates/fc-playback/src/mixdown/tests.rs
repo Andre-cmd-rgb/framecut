@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, TrackId};
@@ -81,13 +82,14 @@ impl File {
 
 type Files = HashMap<&'static str, File>;
 
-/// Decodes [`File`]s by name. "broken" files don't open.
+/// Decodes [`File`]s by name. "broken" files don't open, "asleep" ones not while they are.
 #[derive(Debug)]
 struct Tones {
     files: Files,
     counts: Arc<Mutex<Counts>>,
     /// How long opening and seeking take.
     slow: Duration,
+    asleep: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -180,6 +182,13 @@ impl MediaProvider for Tones {
         let file = self.files.get(name).cloned().unwrap_or_default();
         assert_eq!(format.sample_rate, file.rate, "{name} at its own rate");
         std::thread::sleep(self.slow);
+        let started = std::time::Instant::now();
+        while name == "asleep"
+            && self.asleep.load(Ordering::Relaxed)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.counts.lock().unwrap().open(name);
         Ok(Box::new(Tone {
             next: file.first,
@@ -230,6 +239,7 @@ struct Rig {
     files: Files,
     names: Names,
     slow: Duration,
+    asleep: Arc<AtomicBool>,
 }
 
 impl Rig {
@@ -252,6 +262,7 @@ impl Rig {
             seq,
             files,
             slow: Duration::ZERO,
+            asleep: Arc::default(),
             names: Names {
                 media: Vec::new(),
                 formats,
@@ -322,6 +333,7 @@ impl Rig {
             files: self.files.clone(),
             counts: counts.clone(),
             slow: self.slow,
+            asleep: self.asleep.clone(),
         }));
         (TimelineAudio::new(providers, false), counts)
     }
@@ -1047,6 +1059,41 @@ fn a_decoder_being_opened_when_its_clip_starts_is_waited_for() {
     );
     assert_eq!(m.decode_errors, 1);
     assert_eq!(m.failure().unwrap().path, Path::new("broken"));
+}
+
+#[test]
+fn a_file_that_never_opens_holds_up_no_other() {
+    let second = 48_000;
+    let rig = tones(&[
+        ("a", 0, second),
+        ("asleep", 0, second),
+        ("b", 0, 3 * second),
+        ("c", 0, second),
+    ]);
+    rig.asleep.store(true, Ordering::Relaxed);
+    let (mut m, counts) = rig.mixer();
+    let program = rig.program();
+    m.prepare_program(&program, STEREO, samples(second / 2), 960);
+    m.look_ahead(&program, STEREO, samples(second / 2 + 960));
+    assert_eq!(m.ahead.asked(), 2, "asleep, then b");
+    // b is needed while the thread is still at the other.
+    m.prepare_program(&program, STEREO, samples(2 * second), 960);
+    let mut out = vec![0.0; 960 * 2];
+    m.mix(&mut out);
+    assert!(out.iter().all(|&s| s != 0.0));
+    assert!(counts.lock().unwrap().ahead.is_empty(), "b didn't wait");
+    assert_eq!(m.ahead.asked(), 1);
+    // The thread goes on where it was, without opening b again.
+    rig.asleep.store(false, Ordering::Relaxed);
+    m.look_ahead(&program, STEREO, samples(4 * second));
+    let started = std::time::Instant::now();
+    while counts.lock().unwrap().ahead.len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let counts = counts.lock().unwrap();
+    assert_eq!(counts.ahead, ["asleep", "c"]);
+    assert_eq!(counts.opens, 4, "each once");
 }
 
 #[test]
