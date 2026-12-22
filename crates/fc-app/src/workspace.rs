@@ -457,8 +457,12 @@ impl Workspace {
             this.set_on_screen(visibility.is_visible(), cx);
         });
 
-        // A value field that loses the keyboard stops drawing as focused.
-        let value_blur = cx.on_blur(&value_focus, window, |this, _, cx| {
+        // A value field that loses the keyboard stops drawing as focused. When it is gone with
+        // what it edited, nothing took the keyboard: it goes back to the editor.
+        let value_blur = cx.on_blur(&value_focus, window, |this, window, cx| {
+            if this.value_focus.is_focused(window) {
+                window.focus(&this.editor_focus, cx);
+            }
             if this.values.focused.take().is_some() {
                 cx.notify();
             }
