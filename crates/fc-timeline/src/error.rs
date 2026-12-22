@@ -60,6 +60,9 @@ pub enum EditError {
     Overflow,
     #[error("{0} is not a supported sequence frame rate")]
     InvalidFrameRate(FrameRate),
+    /// The frame rate can change only while the sequence has no clips.
+    #[error("the frame rate can only change while the timeline is empty")]
+    SequenceNotEmpty,
     #[error("{0} Hz is not a supported audio sample rate")]
     InvalidSampleRate(u32),
     #[error("saved IDs reach {0}, beyond the supported range")]

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use fc_core::{ClipId, IdAllocator, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
 
 use crate::generator::{Generator, NO_MEDIA};
 use crate::levels::{
@@ -30,7 +30,8 @@ use crate::levels::{
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionSpec};
 use crate::validate::{
-    check_clip_shape, check_handles, check_locks, check_operations, check_sequence, check_sync,
+    check_clip_shape, check_frame_rate, check_handles, check_locks, check_operations,
+    check_sequence, check_sync,
 };
 use crate::{EditError, math};
 
@@ -330,6 +331,13 @@ pub enum Edit {
         clip: ClipId,
         gain: Gain,
     },
+    /// Changes the frame rate of a sequence that has no clips: a new timeline takes the rate
+    /// of the first clip placed on it. In a [`Edit::Batch`] with that placement it is one undo
+    /// step, labelled as the placement. Refused once there are clips
+    /// ([`EditError::SequenceNotEmpty`]): their cuts lie on the old rate's frames.
+    SetFrameRate {
+        rate: FrameRate,
+    },
     /// Applies `edits` in order as one undo step, for example ripple-deleting every selected
     /// clip or splitting every track at the playhead. Each edit sees the result of the ones
     /// before it and is checked as if applied alone. If any edit is refused, the whole batch
@@ -374,13 +382,20 @@ impl Edit {
             Edit::SetGenerator { .. } => "Change generator",
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
-            // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
-            Edit::Batch { edits } => match edits.split_first() {
-                Some((first, rest)) if rest.iter().all(|e| e.label() == first.label()) => {
-                    first.label()
+            Edit::SetFrameRate { .. } => "Change frame rate",
+            // A batch of one kind keeps that kind's label ("Ripple delete", "Split"). The
+            // frame rate a first placement sets is part of that placement.
+            Edit::Batch { edits } => {
+                let mut labels = edits
+                    .iter()
+                    .filter(|e| !matches!(e, Edit::SetFrameRate { .. }))
+                    .map(Edit::label);
+                match labels.next() {
+                    Some(first) if labels.all(|l| l == first) => first,
+                    None if !edits.is_empty() => "Change frame rate",
+                    _ => "Edits",
                 }
-                _ => "Edits",
-            },
+            }
         }
     }
 }
@@ -781,6 +796,16 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             if cx.seq.tracks[ti].flags() != *flags {
                 let t = cx.seq.track_mut(ti);
                 (t.muted, t.solo, t.locked) = (flags.muted, flags.solo, flags.locked);
+            }
+            Ok(Created::default())
+        }
+        Edit::SetFrameRate { rate } => {
+            check_frame_rate(*rate)?;
+            if cx.seq.frame_rate != *rate {
+                if cx.seq.tracks.iter().any(|t| !t.clips.is_empty()) {
+                    return Err(EditError::SequenceNotEmpty);
+                }
+                cx.seq.frame_rate = *rate;
             }
             Ok(Created::default())
         }
