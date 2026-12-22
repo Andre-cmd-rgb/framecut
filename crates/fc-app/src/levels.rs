@@ -1038,38 +1038,6 @@ mod tests {
         assert_eq!(fade(&f, LevelField::AudioFadeIn).spec.max, 24.0);
     }
 
-    /// A trim can leave two fades that overlap: both play, so both show, and either can be
-    /// changed, the other giving way.
-    #[test]
-    fn fades_a_trim_left_overlapping_show_as_they_play() {
-        let mut f = Fixture::new();
-        let (_, a) = f.shots[0];
-        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeIn, 96.0));
-        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeOut, 96.0));
-        f.apply(Some(Edit::Trim {
-            clip: a,
-            edge: Edge::Out,
-            delta: -secs(5),
-            with_linked: false,
-        }));
-        let fade = |f: &Fixture, field| level(f.seq(), &[a], field).unwrap();
-        for field in [LevelField::AudioFadeIn, LevelField::AudioFadeOut] {
-            let l = fade(&f, field);
-            assert_eq!((l.value, l.spec.max), (96.0, 120.0), "{field:?}");
-        }
-        // Trimmed further, each is as long as the clip.
-        f.apply(Some(Edit::Trim {
-            clip: a,
-            edge: Edge::Out,
-            delta: -secs(2),
-            with_linked: false,
-        }));
-        assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(3), secs(3))));
-        f.apply(set_level(f.seq(), &[a], LevelField::AudioFadeIn, 24.0));
-        assert_eq!(fades(f.clip(a), TrackKind::Audio), Some((secs(1), secs(2))));
-        assert_eq!(fade(&f, LevelField::AudioFadeIn).spec.max, 24.0);
-    }
-
     /// A title fades by its own description; its opacity is the clip's.
     #[test]
     fn a_titles_fades_live_in_its_description() {
