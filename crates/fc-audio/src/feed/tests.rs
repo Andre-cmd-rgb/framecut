@@ -360,6 +360,44 @@ fn replacing_queued_audio_keeps_the_clock_running() {
 }
 
 #[test]
+fn shifting_renames_times_and_disturbs_nothing() {
+    // Silence from 1 s while another clock runs; once this one moves, it is set to the other
+    // and the queue gets real sound for the new times.
+    let mut rig = Rig::new(RATE as usize);
+    rig.feeder.flush_to(ms(1000));
+    rig.last = ms(1000);
+    rig.push(ms(1000), 12_000, 0.0);
+    rig.feeder.set_playing(true);
+    let latency = 20 * MS;
+    for p in 0..4u64 {
+        rig.period(p * 10 * MS, PERIOD, latency);
+    }
+    assert_eq!(rig.now(35 * MS), ms(1015));
+    rig.feeder.shift(ms(500));
+    assert_eq!(rig.now(35 * MS), ms(1515), "the same instant, renamed");
+    assert_eq!(rig.now(38 * MS), ms(1518), "still running");
+    assert_eq!(rig.feeder.next_time(), ms(1750));
+    assert_eq!(rig.feeder.buffered_frames(), 12_000 - 4 * PERIOD);
+    // The callback goes on updating the clock in the same generation.
+    let out = rig.period(40 * MS, PERIOD, latency);
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert_eq!(rig.now(59 * MS), ms(1539));
+    assert_eq!(rig.now(65 * MS), ms(1545));
+    // Replaced from the time heard, and pushed on at the new times.
+    let from = ms(1530);
+    let n = rig
+        .feeder
+        .replace_queued(from, &vec![0.5; 220 * 48 * 2])
+        .unwrap();
+    assert_eq!(n, 220 * 48);
+    assert_eq!(rig.push(ms(1750), PERIOD, 0.25), PERIOD);
+    let out = rig.period(66 * MS, PERIOD, 4 * MS);
+    assert!(out.iter().all(|&s| s == 0.5));
+    assert_eq!(rig.now(71 * MS), ms(1551));
+    assert_eq!(rig.feeder.shared.underruns(), (0, 0));
+}
+
+#[test]
 fn a_replacement_that_does_not_fit_continues_with_push() {
     // A 300 ms ring, nearly full of old audio when the new arrives.
     let mut rig = Rig::new(14_400);
