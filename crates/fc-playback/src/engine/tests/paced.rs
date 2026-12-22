@@ -218,6 +218,22 @@ fn seeking_while_playing_continues_from_the_target() {
 }
 
 #[test]
+fn resuming_continues_after_the_frame_on_screen() {
+    let r = paced(Screen::default());
+    let (seq, resolver) = timeline(&[("a.mov", 600)]);
+    r.engine.set_timeline(seq, resolver);
+    shown_first(&r);
+    r.engine.play();
+    r.step(1..=6);
+    r.engine.pause();
+    assert_eq!(r.engine.position(), RATE.time_of_frame(6));
+    r.engine.play();
+    r.step(7..=9);
+    let frames: Vec<i64> = r.screen.shown().iter().map(|s| s.unwrap().1).collect();
+    assert_eq!(frames, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
 fn after_a_stall_the_decoder_skips_frames_it_would_only_drop() {
     let r = paced(Screen::default());
     let (seq, resolver) = timeline(&[("a.mov", 6000)]);

@@ -143,6 +143,14 @@ impl LutCache {
         lut
     }
 
+    /// Keeps the file at `path` from being loaded until the answer is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold<'a>(&'a self, path: &'a Path) -> impl Drop + 'a {
+        let mut loading = self.loading.lock().unwrap();
+        assert!(loading.insert(path.to_path_buf()), "loading already");
+        Loading { cache: self, path }
+    }
+
     fn luts(&self) -> MutexGuard<'_, HashMap<PathBuf, Loaded>> {
         self.luts.lock().unwrap_or_else(|e| e.into_inner())
     }

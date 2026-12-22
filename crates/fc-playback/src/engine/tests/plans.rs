@@ -668,10 +668,10 @@ fn bypass_shows_every_clip_ungraded_until_switched_off() {
     assert_eq!(r.counts.decoded.load(Ordering::SeqCst), decoded);
 }
 
-/// A `.cube` file big enough to take a moment to load.
+/// A small `.cube` file.
 fn lut_file(name: &str) -> PathBuf {
     use std::fmt::Write;
-    let size = 33;
+    let size = 2;
     let mut text = format!("LUT_3D_SIZE {size}\n");
     let v = |i: i32| f64::from(i) / f64::from(size - 1);
     for b in 0..size {
@@ -703,7 +703,8 @@ fn a_grade_whose_lut_is_loading_leaves_the_look_until_it_is_there() {
     let lut = lut_file("live.cube");
     let mut tl = Tl::new(1);
     let clip = tl.place(0, "a.mov", 0, 0, 6000);
-    let r = rig();
+    let r = paced(Screen::default());
+    let shared = &r.engine.shared;
     tl.set(&r);
     shown_first(&r);
     let graded = GradeParams {
@@ -711,7 +712,10 @@ fn a_grade_whose_lut_is_loading_leaves_the_look_until_it_is_there() {
         ..exposed(1.0)
     };
     // Paused, the frame is drawn again once the LUT is there.
+    let loading = shared.luts.hold(&lut);
     r.engine.preview_grades(&[(clip, graded.clone())]);
+    wait_until("the opener on the LUT", || shared.opener.loads_lut(&lut));
+    drop(loading);
     r.screen.wait(|s| s.len() == 2);
     assert_eq!(has_lut(&last_drawn(&r).1), Some((1.0, true)));
 
@@ -721,11 +725,15 @@ fn a_grade_whose_lut_is_loading_leaves_the_look_until_it_is_there() {
     });
     tl.set(&r);
     r.engine.end_grade_preview();
+    wait_until("the saved grade", || {
+        let st = shared.lock();
+        !st.still_pending && !st.drawing
+    });
 
     // Playing, a committed one: frames go on with the look before, then the whole new one.
     let other = lut_file("commit.cube");
     r.engine.play();
-    r.screen.wait(|s| s.len() >= 20);
+    r.step(1..=5);
     let committed = GradeParams {
         lut: Some(other.clone()),
         ..exposed(2.0)
@@ -734,22 +742,36 @@ fn a_grade_whose_lut_is_loading_leaves_the_look_until_it_is_there() {
         clip,
         operations: vec![committed.to_operation(1)],
     });
+    let loading = shared.luts.hold(&other);
     tl.set(&r);
-    wait_until("the committed look", || {
-        has_lut(&last_drawn(&r).1) == Some((2.0, true))
-    });
+    // The clip's look in the timeline taken over last.
+    let look = || {
+        let st = shared.lock();
+        let stage = st
+            .stage
+            .as_ref()
+            .filter(|s| s.timeline == st.timeline_gen)?;
+        let look = stage.looks.get(stage.program.look_of(clip)?)?;
+        Some((look.grade.exposure_stops, look.grade.lut.is_some()))
+    };
+    wait_until("the edit taken over", || look().is_some());
+    r.step(6..=10);
+    drop(loading);
+    wait_until("the committed look", || look() == Some((2.0, true)));
+    r.step(11..=15);
     r.engine.pause();
     let looks: Vec<_> = {
         let drawn = r.screen.drawn.lock().unwrap();
         drawn.iter().filter_map(|(_, l)| has_lut(l)).collect()
     };
+    let first = looks.iter().position(|l| *l == (2.0, true)).unwrap();
     assert_eq!(looks[0], (0.0, false));
     assert!(
-        looks[1..]
-            .iter()
-            .all(|l| [(1.0, true), (2.0, true)].contains(l)),
+        looks[1..first].iter().all(|l| *l == (1.0, true))
+            && looks[first..].iter().all(|l| *l == (2.0, true)),
         "never a half-applied grade: {looks:?}"
     );
+    assert!(first >= 11, "frames went on while it loaded: {looks:?}");
     let events = r.engine.trace_events();
     assert_eq!(events.iter().filter(|e| e.starts_run).count(), 1);
     let _ = std::fs::remove_file(lut);
@@ -761,6 +783,8 @@ fn a_lut_that_comes_back_is_used_from_the_next_seek_or_edit() {
     let mut tl = Tl::new(1);
     let clip = tl.place(0, "a.mov", 0, 0, 6000);
     let r = rig();
+    tl.set(&r);
+    shown_first(&r);
     let shows = |look| {
         wait_until("the look", || has_lut(&last_drawn(&r).1) == Some(look));
     };

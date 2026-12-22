@@ -1353,25 +1353,6 @@ fn plays_every_frame_in_order_then_stops_on_the_last() {
 }
 
 #[test]
-fn resuming_continues_after_the_frame_on_screen() {
-    let r = rig();
-    let (seq, resolver) = timeline(&[("a.mov", 600)]);
-    r.engine.set_timeline(seq, resolver);
-    r.screen.wait(|s| s.len() == 1);
-    r.engine.play();
-    r.screen.wait(|s| s.len() >= 6);
-    r.engine.pause();
-    std::thread::sleep(Duration::from_millis(30));
-    let shown = r.screen.shown();
-    let on_screen = shown.last().unwrap().unwrap().1;
-    assert_eq!(r.engine.position(), RATE.time_of_frame(on_screen));
-    r.engine.play();
-    let after = r.screen.wait(|s| s.len() > shown.len());
-    r.engine.pause();
-    assert_eq!(after[shown.len()].unwrap().1, on_screen + 1);
-}
-
-#[test]
 fn pausing_releases_decoded_frames() {
     let r = rig();
     let (seq, resolver) = timeline(&[("a.mov", 6000)]);

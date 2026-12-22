@@ -77,6 +77,12 @@ pub(super) enum Waited {
 }
 
 impl Opener {
+    /// Whether `path` is still to be loaded.
+    #[cfg(test)]
+    pub fn loads_lut(&self, path: &std::path::Path) -> bool {
+        self.desk().luts.iter().any(|p| p == path)
+    }
+
     fn desk(&self) -> MutexGuard<'_, Desk> {
         self.desk.lock().unwrap_or_else(|e| e.into_inner())
     }
