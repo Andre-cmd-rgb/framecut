@@ -24,6 +24,8 @@ impl Workspace {
         let is_video = |id: &ClipId| {
             seq.track_of(*id)
                 .is_some_and(|t| t.kind() == TrackKind::Video)
+                // Titles and colors are drawn over the graded picture, never graded.
+                && seq.clip(*id).is_some_and(|c| !c.is_generator())
         };
         self.selection
             .clips()

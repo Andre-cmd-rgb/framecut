@@ -87,6 +87,10 @@ commands! {
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
     AppendToTimeline, "Append to timeline", ["e"], EDITOR, Workspace::append_to_timeline;
     SplitAtPlayhead, "Split at playhead", ["s"], EDITOR, Workspace::split_at_playhead;
+    AddTitle, "Title: add title", [], EDITOR, Workspace::add_title;
+    AddLowerThird, "Title: add lower third", [], EDITOR, Workspace::add_lower_third;
+    AddPlaceAndDate, "Title: add place and date", [], EDITOR, Workspace::add_place_and_date;
+    AddSolidColor, "Clip: add solid color", [], EDITOR, Workspace::add_solid_color;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
     Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;

@@ -1232,6 +1232,7 @@ dependencies = [
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
  "futures",
  "gpui",
  "gpui_platform",

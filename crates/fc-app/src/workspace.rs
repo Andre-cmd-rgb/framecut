@@ -20,7 +20,7 @@ use fc_playback::grade::LutCache;
 use fc_playback::{EngineConfig, PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
-    Clip, Created, Edit, EditError, NewClip, Project, Sequence, TrackFlags, TrackKind,
+    Clip, Created, Edit, EditError, NO_MEDIA, NewClip, Project, Sequence, TrackFlags, TrackKind,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
@@ -701,6 +701,10 @@ impl Workspace {
         source_in: Time,
         request: bool,
     ) -> Option<Arc<RenderImage>> {
+        // Titles and solid colors have no file to take a frame from.
+        if media == NO_MEDIA {
+            return None;
+        }
         if source_in <= Time::ZERO {
             return self.thumbnail_image(media);
         }
@@ -1359,7 +1363,7 @@ impl Workspace {
     /// The time on screen. While playing it comes from the transport itself (the UI's copy
     /// trails it by up to a redraw); paused, the UI's copy is already where the last seek goes,
     /// ahead of the engine.
-    fn live_time(&self, mode: ViewerMode) -> Time {
+    pub(crate) fn live_time(&self, mode: ViewerMode) -> Time {
         match mode {
             ViewerMode::Timeline if self.timeline_rate.is_zero() => return self.playhead,
             ViewerMode::Source if self.source_rate.is_zero() => return self.source_time,

@@ -48,6 +48,7 @@ mod testing;
 mod theme;
 mod timecode;
 mod timescale;
+mod titles;
 mod transport;
 mod ui;
 mod ui_bench;

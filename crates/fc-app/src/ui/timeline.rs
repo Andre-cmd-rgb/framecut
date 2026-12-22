@@ -226,6 +226,14 @@ fn name_forms(name: &str) -> ([SharedString; 3], [usize; 3]) {
     (forms, chars)
 }
 
+/// `name` in every form: what a title says is cut with an ellipsis, not shortened like a
+/// camera's file name.
+fn whole_name(name: &str) -> ([SharedString; 3], [usize; 3]) {
+    let full: SharedString = name.to_string().into();
+    let chars = full.chars().count();
+    ([full.clone(), full.clone(), full], [chars; 3])
+}
+
 impl LaneClip {
     /// The label that fits `width` pixels: the name, else a shorter form, else the name for
     /// the label to cut with an ellipsis. `None` when there is no room for text.
@@ -271,7 +279,11 @@ impl LaneCache {
                 .clips()
                 .iter()
                 .map(|c| {
-                    let (names, name_chars) = name_forms(&name(c));
+                    let (names, name_chars) = if c.is_generator() {
+                        whole_name(&name(c))
+                    } else {
+                        name_forms(&name(c))
+                    };
                     edges.extend([c.timeline_start, c.timeline_end()]);
                     LaneClip {
                         id: c.id,
@@ -850,9 +862,14 @@ impl Workspace {
                         let prev_end = idx
                             .checked_sub(1)
                             .map_or(Time::ZERO, |i| t.clips()[i].timeline_end());
-                        // Source available before the in point, in timeline time.
-                        let head = Time::from_seconds(c.source_in.seconds() / speed);
-                        let max_ext = as_frames_down((c.timeline_start - prev_end).min(head));
+                        let mut max_ext = c.timeline_start - prev_end;
+                        // Source available before the in point, in timeline time. Titles and
+                        // colors have no source to run out of.
+                        if !c.is_generator() {
+                            max_ext =
+                                max_ext.min(Time::from_seconds(c.source_in.seconds() / speed));
+                        }
+                        let max_ext = as_frames_down(max_ext);
                         delta = delta.max(-max_ext).min(c.duration - one);
                     }
                     Edge::Out => {

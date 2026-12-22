@@ -25,6 +25,8 @@ fc-catalog.workspace = true
 fc-ffmpeg.workspace = true
 # Export presets and which of them this machine can encode, for the Deliver page.
 fc-export.workspace = true
+# Reading, changing and previewing titles in the inspector.
+fc-titles.workspace = true
 # Rotating logs, crash markers and the diagnostic report.
 fc-diag.workspace = true
 log.workspace = true
