@@ -126,7 +126,9 @@ impl TitleSpec {
 
     /// Reads a stored title. Refuses newer format versions; keeps unknown fields.
     pub fn from_json(json: &str) -> Result<TitleSpec, SpecError> {
-        Ok(serde_json::from_str(json)?)
+        // Through a value, as parameters are read: read straight into an `f32`, a number beyond
+        // its range is infinite or refused depending on serde_json's features.
+        TitleSpec::from_value(serde_json::from_str(json)?)
     }
 
     /// Reads a title from an already parsed JSON value, such as a generator clip's
