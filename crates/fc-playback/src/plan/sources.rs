@@ -65,6 +65,12 @@ impl Sources {
         self.entries.clear();
     }
 
+    /// Asks again for every media from now on, but keeps the IDs of answers that come out the
+    /// same: for a resolver replaced with a newer snapshot of the same library.
+    pub fn refresh(&mut self) {
+        self.media.clear();
+    }
+
     /// The source `media` plays from, resolving it the first time it is asked for (which may
     /// probe files). `None` when it is offline.
     pub fn resolve(

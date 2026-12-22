@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fc_core::{Rational, Time};
-use fc_media::{DecodeControl, DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession};
+use fc_media::{
+    DecodeControl, DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession,
+    VideoSessionInfo,
+};
 
 /// How far ahead a forward jump may be before seeking beats decoding through.
 const MAX_DECODE_THROUGH: Rational = Rational::from_int(2);
@@ -110,12 +113,9 @@ impl Cursor {
     ///
     /// After an error the cursor forgets its position, so the next call seeks instead of
     /// answering with the frame it held when decoding failed.
-    pub fn frame_at(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
-        self.frame_at_with(t, &DecodeControl::none())
-    }
-
-    /// [`Cursor::frame_at`] that stops with [`MediaError::Cancelled`] once `control` is
-    /// cancelled, keeping what it decoded: the next call goes on from there.
+    ///
+    /// Stops with [`MediaError::Cancelled`] once `control` is cancelled, keeping what it
+    /// decoded: the next call goes on from there.
     pub fn frame_at_with(
         &mut self,
         t: Time,
@@ -161,6 +161,11 @@ impl Cursor {
             self.need_next = true;
         }
         Ok(self.current.clone())
+    }
+
+    /// How the session decodes.
+    pub fn info(&self) -> &VideoSessionInfo {
+        self.session.info()
     }
 
     /// The presentation time of the frame after the current one: with the current frame's,

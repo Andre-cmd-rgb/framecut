@@ -299,6 +299,14 @@ impl Program {
         }
     }
 
+    /// The look slot of a file clip.
+    pub fn look_of(&self, clip: ClipId) -> Option<LookIx> {
+        match self.clips.get(&clip)? {
+            ClipKind::File { look, .. } => Some(*look),
+            _ => None,
+        }
+    }
+
     pub fn titles(&self) -> &[TitleAsset] {
         &self.titles
     }

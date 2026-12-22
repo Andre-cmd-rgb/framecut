@@ -55,7 +55,7 @@ pub use horizon::{Horizon, Prewarm, TitleNeed};
 pub use looks::{Appearance, LookTable, LutId};
 pub use program::{Program, Run, TitleAsset};
 pub use sources::{Resolve, SourceEntry, Sources};
-pub use titles::{TitleBindings, TitleKey, TitlePrep, TitleView};
+pub use titles::{TitleBindings, TitleHolder, TitleKey, TitlePrep, TitleView};
 
 /// One compiled [`Program`]. Never reused within a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -177,6 +177,38 @@ impl Slot {
         self.pictures
             .iter()
             .all(|p| !matches!(p, PictureState::Pending))
+    }
+
+    /// The titles it shows, one per side showing one.
+    pub fn titles(&self) -> impl Iterator<Item = TitleId> + '_ {
+        self.layers
+            .iter()
+            .flat_map(Layer::sides)
+            .filter_map(|side| match side.input {
+                Input::Title(id) => Some(id),
+                _ => None,
+            })
+    }
+
+    /// Takes over every picture `held` has that this slot still misses: the same source at the
+    /// same wanted time is the same picture, whatever the edit in between did to the layers.
+    /// Call it after [`Sources::resolve_slot`]. Returns whether the slot is sealed now.
+    pub fn adopt(&mut self, held: &Slot) -> bool {
+        for (request, picture) in self.requests.iter().zip(&mut self.pictures) {
+            if !matches!(picture, PictureState::Pending) {
+                continue;
+            }
+            let found = held.requests.iter().zip(&held.pictures).find(|(r, p)| {
+                r.source.is_some()
+                    && r.source == request.source
+                    && r.wanted_pts == request.wanted_pts
+                    && matches!(p, PictureState::Ready(_))
+            });
+            if let Some((_, held)) = found {
+                *picture = held.clone();
+            }
+        }
+        self.is_sealed()
     }
 
     /// The decoded picture for `ix`, if it has one.

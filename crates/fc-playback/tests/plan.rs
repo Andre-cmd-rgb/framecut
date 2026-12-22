@@ -22,8 +22,8 @@ use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::plan::Resolve;
 use fc_playback::plan::{
     Accepted, CursorPool, Evaluator, Horizon, Input, LookTable, Mix, PictureState, Prewarm,
-    Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleNeed, TitlePrep, bind,
-    decode_slot, open_run, wanted_frames,
+    Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleHolder, TitleId,
+    TitleNeed, TitlePrep, bind, decode_slot, open_run, wanted_frames,
 };
 use fc_playback::{ResolvedSource, SourceResolver};
 use fc_power::{CompositionLimits, PreviewCeiling};
@@ -1433,18 +1433,29 @@ fn opener_cancellation_is_stale_even_without_an_epoch_change() {
     assert_eq!(pool.sessions(), 0);
     let reply = open_run(job(&mut pool), &providers, &|_| false);
     assert_eq!(pool.accept(reply), Accepted::Ready);
+    // Cancelled after its session opened, a job gives the session back idle: opening is the
+    // expensive part, and it is positioned again when used.
     pool.release(run);
     let reused = job(&mut pool);
     assert_eq!(
         pool.accept(open_run(reused, &providers, &|_| true)),
         Accepted::Stale
     );
+    assert!(!pool.is_ready(run) && !pool.is_opening(run));
+    assert_eq!(pool.sessions(), 1);
     let file = tl.fake("a.mov");
+    let opens = file.opens();
+    let again = open_run(job(&mut pool), &providers, &|_| false);
+    assert_eq!(pool.accept(again), Accepted::Ready);
+    assert_eq!(file.opens(), opens);
+    pool.clear();
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0);
     let before = file.seeks();
     let primed = open_run(job(&mut pool), &providers, &|_| file.seeks() > before);
     assert_eq!(pool.accept(primed), Accepted::Stale);
+    assert!(!pool.is_ready(run));
     assert_eq!(pool.stats().failures, 0);
-    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 1);
     // Even if transport revisits an earlier epoch number, its old reply stays stale.
     let stale = open_run(job(&mut pool), &providers, &|_| false);
     pool.begin(program.id(), 2);
@@ -1848,8 +1859,12 @@ fn the_ledger_stays_within_its_ceilings() {
         );
         assert!(lib.sessions.load(Ordering::SeqCst) <= usize::from(limits.max_sessions));
     }
-    assert_eq!(pool.stats().opens, 1, "later files switch the idle decoder");
-    assert_eq!(pool.stats().switches, 3);
+    assert_eq!(
+        pool.stats().opens,
+        2,
+        "the file just left stays open while there is room"
+    );
+    assert_eq!(pool.stats().switches, 2, "later files switch the older one");
 
     // Two live runs fill the ledger: a speculative open waits.
     let source = sources.resolve(files[3], &tl.names).unwrap().clone();
@@ -1976,9 +1991,107 @@ fn a_failing_run_is_retried_once_per_epoch() {
     assert_eq!(file.opens(), 3);
 }
 
+#[test]
+fn an_edit_that_keeps_playing_keeps_what_is_prepared_and_the_pictures() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 2);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    let c = tl.file("c.mov", Time::ZERO);
+    tl.append(0, a, 0, 48);
+    let y = tl.append(0, b, 100, 48);
+    let z = tl.append(0, c, 40, 48);
+    let program = tl.program();
+    let (run_b, run_c) = (program.run_of(y).unwrap(), program.run_of(z).unwrap());
+    let (providers, _) = tl.providers();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 7, prefs());
+    let mut sources = Sources::new(Resolve::Original);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        5,
+        1,
+    );
+    let source = |s: &mut Sources, m| s.resolve(m, &tl.names).unwrap().clone();
+    let (sb, sc) = (source(&mut sources, b), source(&mut sources, c));
+    let ready = pool.prepare(run_b, &sb, tl.f(100), 48).unwrap();
+    assert_eq!(
+        pool.accept(open_run(ready, &providers, &|_| false)),
+        Accepted::Ready
+    );
+    let pending = pool.prepare(run_c, &sc, tl.f(40), 96).unwrap();
+
+    // A title goes over the picture while c is still opening.
+    tl.generator(1, title("Amina", Time::ZERO, Time::ZERO), 0, 48);
+    let edited = Program::compile(tl.seq(), Some(&program));
+    sources.refresh();
+    pool.rebase(edited.id());
+    assert!(pool.is_ready(run_b), "prepared for the same run");
+    assert_eq!(
+        pool.accept(open_run(pending, &providers, &|_| false)),
+        Accepted::Ready,
+        "and so is one that was still opening"
+    );
+    // The queued picture serves the edited frame: the same file at the same time.
+    let mut again = edited.slot();
+    Evaluator::new(&edited).evaluate_into(5, 1, &mut again);
+    sources.resolve_slot(&mut again, &tl.names);
+    assert!(!again.is_sealed());
+    assert!(again.adopt(&slot));
+    assert_eq!(again.layers.len(), 2);
+    assert_eq!(shown(&again, &again.layers[1].a), Some((1, 5)));
+    // Another frame's picture doesn't.
+    let mut next = edited.slot();
+    Evaluator::new(&edited).evaluate_into(6, 1, &mut next);
+    sources.resolve_slot(&mut next, &tl.names);
+    assert!(!next.adopt(&slot));
+}
+
 // ----------------------------------------------------------------------------------------
 // Titles
 // ----------------------------------------------------------------------------------------
+
+#[test]
+fn titles_in_view_stay_resident_whatever_else_is_rasterized() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    for i in 0..8 {
+        tl.generator(0, title(&format!("Name {i}"), Time::ZERO, Time::ZERO), i, 1);
+    }
+    let program = tl.program();
+    let ids: Vec<TitleId> = (0..8).map(TitleId).collect();
+    // A budget no image fits in: only pinned ones (and the newest) stay.
+    let prep = TitlePrep::new(Arc::new(TitleCache::new(1)), 1, || {});
+    let bind_ready = |holder, ids: &[TitleId]| {
+        prep.bind_titles(holder, &program, ids, 192, 108);
+        prep.wait_idle();
+        prep.bind_titles(holder, &program, ids, 192, 108)
+    };
+    let screen = bind_ready(TitleHolder::Screen, &ids[..2]);
+    assert!(ids[..2].iter().all(|&id| screen.is_ready(id)));
+    assert!(!screen.is_ready(ids[2]) && screen.get(ids[2]).is_none());
+    // The titles ahead come and go without taking the ones on screen.
+    for pair in ids[2..].chunks(2) {
+        let ahead = bind_ready(TitleHolder::Ahead, pair);
+        assert!(pair.iter().all(|&id| ahead.is_ready(id)));
+        let again = prep.bind_titles(TitleHolder::Screen, &program, &ids[..2], 192, 108);
+        assert!(ids[..2].iter().all(|&id| again.is_ready(id)));
+        assert!(Arc::ptr_eq(
+            again.get(ids[0]).unwrap().image,
+            screen.get(ids[0]).unwrap().image
+        ));
+    }
+    // Another set of the same holder lets the earlier one go.
+    let last = bind_ready(TitleHolder::Screen, &ids[7..]);
+    assert!(last.is_ready(ids[7]) && !last.is_ready(ids[0]));
+    assert!(!prep.request(&program, ids[0], 192, 108), "evicted");
+    prep.wait_idle();
+}
 
 #[test]
 fn title_batches_finish_beyond_queue_capacity_and_unpin_old_sizes() {

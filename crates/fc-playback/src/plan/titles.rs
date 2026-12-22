@@ -76,10 +76,24 @@ impl TitleBindings {
         })
     }
 
+    /// Whether `id` has its image (an empty one counts, though it has no view).
+    pub fn is_ready(&self, id: TitleId) -> bool {
+        self.images.get(id.0 as usize).is_some_and(Option::is_some)
+    }
+
     /// Whether every title of the program has its image (empty ones count).
     pub fn is_complete(&self) -> bool {
         self.images.iter().all(Option::is_some)
     }
+}
+
+/// Whose titles must stay resident while others are asked for: each holder pins its own set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleHolder {
+    /// The worker that asks ahead: playback's decode thread, or an export.
+    Ahead,
+    /// The present thread, for the picture on screen.
+    Screen,
 }
 
 #[derive(Debug)]
@@ -122,15 +136,39 @@ struct State {
     queued: HashSet<TitleKey>,
     batch: Option<Batch>,
     resident: HashMap<TitleKey, Resident>,
-    /// Keys the newest bindings use: never evicted.
-    pinned: HashSet<TitleKey>,
+    /// Keys the newest bindings of each [`TitleHolder`] use: never evicted.
+    pinned: [HashSet<TitleKey>; 2],
     bytes: usize,
     clock: u64,
     generation: u64,
     shutdown: bool,
 }
 
+/// What asking for one title found.
+enum Asked {
+    Ready,
+    /// Asked for now: wake the worker.
+    Queued,
+    /// Asked for before, or the queue is full (ask again once an image is ready).
+    Waiting,
+}
+
 impl State {
+    fn ask(&mut self, key: TitleKey, asset: &TitleAsset) -> Asked {
+        if self.resident.contains_key(&key) {
+            return Asked::Ready;
+        }
+        if self.queued.contains(&key) || self.queue.len() >= MAX_QUEUED {
+            return Asked::Waiting;
+        }
+        self.queued.insert(key.clone());
+        self.queue.push_back(Job {
+            key,
+            spec: Arc::clone(&asset.spec),
+        });
+        Asked::Queued
+    }
+
     fn next_job(&mut self) -> Option<Job> {
         // A specific deadline takes priority over the rest of a batch.
         if let Some(job) = self.queue.pop_front() {
@@ -231,20 +269,64 @@ impl TitlePrep {
         };
         let key = TitleKey::new(asset, width, height, self.font);
         let mut st = self.shared.lock();
-        if st.resident.contains_key(&key) {
-            return true;
-        }
-        if st.queued.contains(&key) || st.queue.len() >= MAX_QUEUED {
-            return false;
-        }
-        st.queued.insert(key.clone());
-        st.queue.push_back(Job {
-            key,
-            spec: Arc::clone(&asset.spec),
-        });
+        let queued = match st.ask(key, asset) {
+            Asked::Ready => return true,
+            Asked::Queued => true,
+            Asked::Waiting => false,
+        };
         drop(st);
-        self.shared.work.notify_one();
+        if queued {
+            self.shared.work.notify_one();
+        }
         false
+    }
+
+    /// Asks for `titles` of `program` at `width` × `height` and binds the ones that are ready.
+    /// They replace the set `holder` keeps resident, the ones still to come included, however
+    /// many others are rasterized meanwhile. For playback, whose programs may hold more titles
+    /// than fit in memory at once: bind only those in view.
+    pub fn bind_titles(
+        &self,
+        holder: TitleHolder,
+        program: &Program,
+        titles: &[TitleId],
+        width: u32,
+        height: u32,
+    ) -> TitleBindings {
+        let mut images = vec![None; program.titles().len()];
+        let mut pinned = HashSet::with_capacity(titles.len());
+        let mut queued = false;
+        let mut st = self.shared.lock();
+        st.clock += 1;
+        let now = st.clock;
+        for &title in titles {
+            let Some(asset) = program.title(title) else {
+                continue;
+            };
+            let key = TitleKey::new(asset, width, height, self.font);
+            pinned.insert(key.clone());
+            match st.resident.get_mut(&key) {
+                Some(r) => {
+                    r.last_used = now;
+                    images[title.0 as usize] = Some(Arc::clone(&r.image));
+                }
+                None => queued |= matches!(st.ask(key, asset), Asked::Queued),
+            }
+        }
+        st.pinned[holder as usize] = pinned;
+        evict(&mut st, self.shared.budget, None);
+        let generation = st.generation;
+        drop(st);
+        if queued {
+            self.shared.work.notify_one();
+        }
+        TitleBindings {
+            program: program.id(),
+            width,
+            height,
+            generation,
+            images,
+        }
     }
 
     /// Asks for every title at this size. Supersedes any earlier batch and pins this
@@ -263,7 +345,7 @@ impl TitlePrep {
             .map(|asset| TitleKey::new(asset, width, height, self.font))
             .collect();
         let mut st = self.shared.lock();
-        st.pinned = pinned;
+        st.pinned[TitleHolder::Ahead as usize] = pinned;
         st.batch = Some(batch);
         evict(&mut st, self.shared.budget, None);
         drop(st);
@@ -282,7 +364,7 @@ impl TitlePrep {
         let mut st = self.shared.lock();
         st.clock += 1;
         let now = st.clock;
-        st.pinned = pinned;
+        st.pinned[TitleHolder::Ahead as usize] = pinned;
         evict(&mut st, self.shared.budget, None);
         let images = keys
             .iter()
@@ -390,7 +472,9 @@ fn evict(st: &mut State, budget: usize, newest: Option<u64>) {
         let oldest = st
             .resident
             .iter()
-            .filter(|(k, r)| Some(r.last_used) != newest && !st.pinned.contains(*k))
+            .filter(|(k, r)| {
+                Some(r.last_used) != newest && !st.pinned.iter().any(|p| p.contains(*k))
+            })
             .min_by_key(|(_, r)| r.last_used)
             .map(|(k, _)| k.clone());
         let Some(key) = oldest else { break };

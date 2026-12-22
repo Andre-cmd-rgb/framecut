@@ -7,7 +7,7 @@ use fc_color::Lut3d;
 use fc_render::{ColorSetup, GradeSettings};
 
 use super::{Input, LookIx, Program, ProgramId, Slot, SourceId, Sources};
-use crate::grade::LutCache;
+use crate::grade::{GradeParams, LutCache};
 
 /// Identity of a loaded 3D LUT's contents, for a backend's LUT cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,24 +31,30 @@ impl Appearance {
     /// the LUT at the same path can change pixels without changing the saved grade.
     pub(super) fn same_look(&self, other: &Self) -> bool {
         let (a, b) = (&self.grade, &other.grade);
+        let lut = match (&a.lut, &b.lut) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                Arc::ptr_eq(&x.lut, &y.lut) && x.input == y.input && x.strength == y.strength
+            }
+            _ => false,
+        };
         self.source == other.source
-            && self.lut_id == other.lut_id
-            && (self.rev == other.rev
-                || (a.exposure_stops == b.exposure_stops
-                    && a.temperature == b.temperature
-                    && a.tint == b.tint
-                    && a.look == b.look
-                    && a.lut.as_ref().map(|l| (l.input, l.strength))
-                        == b.lut.as_ref().map(|l| (l.input, l.strength))))
+            && lut
+            && a.exposure_stops == b.exposure_stops
+            && a.temperature == b.temperature
+            && a.tint == b.tint
+            && a.look == b.look
     }
 }
 
 /// The appearances of a program's look slots, built as slots first need them (loading LUTs
 /// through the [`LutCache`]), on the decode or render worker.
+///
+/// Cloning shares the appearances, so a snapshot for the present thread costs little.
 #[derive(Debug, Clone, Default)]
 pub struct LookTable {
     program: ProgramId,
-    entries: Vec<Option<Appearance>>,
+    entries: Vec<Option<Arc<Appearance>>>,
     luts: Vec<(Weak<Lut3d>, LutId)>,
 }
 
@@ -73,7 +79,7 @@ impl LookTable {
     }
 
     pub fn get(&self, look: LookIx) -> Option<&Appearance> {
-        self.entries.get(look.0 as usize)?.as_ref()
+        self.entries.get(look.0 as usize)?.as_deref()
     }
 
     /// Builds the appearances `slot` needs that are missing or out of date (another source,
@@ -85,6 +91,21 @@ impl LookTable {
         program: &Program,
         sources: &Sources,
         luts: &LutCache,
+    ) -> bool {
+        self.update(slot, program, sources, None, |grade, _| {
+            Some(luts.settings(grade))
+        })
+    }
+
+    /// `settings` turns a grade into settings, or says `None` to keep the look the clip has
+    /// (told by its second argument).
+    fn update(
+        &mut self,
+        slot: &Slot,
+        program: &Program,
+        sources: &Sources,
+        before: Option<(&Program, &LookTable)>,
+        mut settings: impl FnMut(&GradeParams, bool) -> Option<GradeSettings>,
     ) -> bool {
         if slot.program != self.program || program.id() != self.program {
             return false;
@@ -105,21 +126,39 @@ impl LookTable {
             let Some((grade, rev)) = program.grade(look) else {
                 continue;
             };
-            let current = self.entries[look.0 as usize]
-                .as_ref()
-                .is_some_and(|a| a.rev == rev && a.source == source.id);
-            if current {
+            let ix = look.0 as usize;
+            let on_source = |a: &Arc<Appearance>| a.source == source.id;
+            let own = self.entries[ix].clone().filter(on_source);
+            if own.as_ref().is_some_and(|a| a.rev == rev) {
                 continue;
             }
-            let grade = grade.map(|g| luts.settings(g)).unwrap_or_default();
+            let grade = match grade {
+                None => GradeSettings::default(),
+                Some(grade) => {
+                    let look = own.or_else(|| {
+                        let (program, looks) = before?;
+                        let look = program.look_of(side.clip)?;
+                        let entry = looks.entries.get(look.0 as usize)?;
+                        entry.clone().filter(on_source)
+                    });
+                    match settings(grade, look.is_some()) {
+                        Some(settings) => settings,
+                        None => {
+                            changed |= self.entries[ix].is_none();
+                            self.entries[ix] = look;
+                            continue;
+                        }
+                    }
+                }
+            };
             let lut_id = grade.lut.as_ref().map(|l| self.lut_id(&l.lut));
-            self.entries[look.0 as usize] = Some(Appearance {
+            self.entries[ix] = Some(Arc::new(Appearance {
                 rev,
                 source: source.id,
                 color: source.resolved.color.clone(),
                 grade,
                 lut_id,
-            });
+            }));
             changed = true;
         }
         changed
