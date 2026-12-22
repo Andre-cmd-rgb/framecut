@@ -58,19 +58,36 @@ pub trait VideoSurface {
     fn adapter_name(&self) -> Option<String> {
         None
     }
+    /// Why there is no [`VideoSurface::sink`], for telling the user.
+    fn problem(&self) -> Option<NoVideo> {
+        None
+    }
 }
 
 /// Creates the surface for a window, on the GPU the power profile prefers. Chosen once at
 /// startup (see `platform.rs`).
 pub type VideoSurfaceFactory = fn(RawWindowHandle, &PowerProfile) -> Box<dyn VideoSurface>;
 
+/// Why a window has no surface that shows video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoVideo {
+    /// Framecut has no presentation adapter for this system.
+    Unsupported,
+    /// It couldn't be made: no usable graphics device, for example. The reason, for the user
+    /// and the log.
+    Failed(String),
+}
+
 /// Draws nothing: GPUI's placeholder stays visible.
-#[derive(Debug, Default)]
-pub struct StubSurface;
+#[derive(Debug)]
+pub struct StubSurface(pub NoVideo);
 
 impl VideoSurface for StubSurface {
     fn set_bounds(&self, _x: i32, _y: i32, _width: u32, _height: u32) {}
     fn set_visible(&self, _visible: bool) {}
+    fn problem(&self) -> Option<NoVideo> {
+        Some(self.0.clone())
+    }
 }
 
 #[cfg_attr(
@@ -78,7 +95,7 @@ impl VideoSurface for StubSurface {
     allow(dead_code, reason = "the factory for platforms without an adapter")
 )]
 pub fn stub_surface(_window: RawWindowHandle, _power: &PowerProfile) -> Box<dyn VideoSurface> {
-    Box::new(StubSurface)
+    Box::new(StubSurface(NoVideo::Unsupported))
 }
 
 /// Keeps the surface in step with the viewer element, calling it only when something changed.
@@ -130,6 +147,10 @@ impl SurfaceLink {
 
     pub fn adapter_name(&self) -> Option<String> {
         self.surface.adapter_name()
+    }
+
+    pub fn problem(&self) -> Option<NoVideo> {
+        self.surface.problem()
     }
 }
 

@@ -28,6 +28,7 @@ pub mod plan;
 pub mod resolve;
 mod rounding;
 mod sink;
+mod sound;
 #[cfg(test)]
 mod test_support;
 pub mod trace;
@@ -38,4 +39,5 @@ pub use health::{PlaybackHealth, PreviewQuality};
 pub use resolve::{ProbeResolver, ResolvedSource, SourceResolver};
 pub use rounding::RoundedTimes;
 pub use sink::{SinkError, SinkPresent, VideoSink};
+pub use sound::SoundOutput;
 pub use trace::{TraceEvent, TraceSummary};

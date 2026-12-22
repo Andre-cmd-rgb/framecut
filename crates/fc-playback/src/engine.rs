@@ -24,6 +24,7 @@ use crate::health::{PlaybackHealth, PreviewQuality, RiskMonitor};
 use crate::plan::{Slot, TitlePrep, wanted_frames};
 use crate::resolve::SourceResolver;
 use crate::sink::VideoSink;
+use crate::sound::SoundOutput;
 use crate::trace::{
     Fate, Interaction, InteractionLog, Recorder, SeekIntent, TraceEvent, TraceSummary,
 };
@@ -978,9 +979,9 @@ impl Engine {
 
     /// Called when the graphics device stops working, with the reason, and with `None` once
     /// there is another one (the sink replaced it, or [`Engine::set_sink`]). In between
-    /// nothing is decoded or drawn; the clock and sound go on. Playing, seeking and showing
-    /// the video again have the sink look for a device once more. Not called when the sink
-    /// replaces the device at once.
+    /// nothing is decoded or drawn; the clock and sound go on. Playing, seeking, showing the
+    /// video again and [`Engine::try_device`] have the sink look for a device once more. Not
+    /// called when the sink replaces the device at once.
     pub fn on_device_loss(&self, listener: impl Fn(Option<&str>) + Send + Sync + 'static) {
         self.shared.lock().device_listener = Some(Arc::new(listener));
     }
@@ -988,6 +989,25 @@ impl Engine {
     /// Why the graphics device doesn't work, while there is none that does.
     pub fn device_loss(&self) -> Option<Arc<str>> {
         self.shared.lock().lost.clone()
+    }
+
+    /// Has the sink look for a graphics device again, if the one it had stopped working. The
+    /// listener of [`Engine::on_device_loss`] hears when there is one.
+    pub fn try_device(&self) {
+        self.shared.lock().want_device(&self.shared);
+    }
+
+    /// Called from the audio thread with every try to open a sound output: when a timeline
+    /// with sound starts, when the output in use is lost, and after [`Engine::try_sound`].
+    /// Playback goes on silently without one.
+    pub fn on_sound(&self, listener: impl Fn(SoundOutput) + Send + Sync + 'static) {
+        self.shared.clock.on_sound(listener);
+    }
+
+    /// Opens a sound output now if none works, and tells the listener of
+    /// [`Engine::on_sound`]. Playback under way stays silent until it is started again.
+    pub fn try_sound(&self) {
+        self.shared.clock.try_sound();
     }
 
     /// Whether frames are at risk now and the preview quality, for the status bar.

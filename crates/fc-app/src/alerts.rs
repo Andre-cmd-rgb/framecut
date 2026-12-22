@@ -1,6 +1,6 @@
 //! Problems that stay on screen until they are solved or the user hides them: autosave
-//! failing (the user's changes are then only in memory) and, at startup, an earlier session
-//! that ended in a crash. Unlike the status bar's notice, which a later message or an edit
+//! failing (the user's changes are then only in memory), no video or no sound (`devices.rs`)
+//! and, at startup, an earlier session that ended in a crash. Unlike the status bar's notice, which a later message or an edit
 //! replaces, an alert stays. Each shows as one line under the top bar (`ui/alert_bar.rs`).
 
 /// What an alert is about. At most one alert of each kind shows.
@@ -12,9 +12,10 @@ pub enum AlertKind {
     /// An earlier session ended without a clean quit (a crash, a forced quit, a power loss).
     /// Shown at startup until the user saves a diagnostic report or dismisses it.
     PreviousCrash,
-    /// The graphics device stopped working and the viewer has none that does. Cleared when it
-    /// has one.
-    VideoStopped,
+    /// The viewer can't show video. Cleared when it does (`devices.rs`).
+    NoVideo,
+    /// No sound output works. Cleared when one does (`devices.rs`).
+    NoSound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

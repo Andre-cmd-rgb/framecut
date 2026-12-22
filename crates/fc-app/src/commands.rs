@@ -82,6 +82,7 @@ commands! {
     NextEdit, "Go to next edit", ["down"], EDITOR, Workspace::next_edit;
     GoToStart, "Go to start", ["home"], EDITOR, Workspace::go_to_start;
     GoToEnd, "Go to end", ["end"], EDITOR, Workspace::go_to_end;
+    GoToTimecode, "Go to timecode…", ["secondary-g"], EDITOR, Workspace::go_to_timecode;
     MarkIn, "Mark in", ["i"], EDITOR, Workspace::mark_in;
     MarkOut, "Mark out", ["o"], EDITOR, Workspace::mark_out;
     ClearMarks, "Clear in and out", ["alt-x"], EDITOR, Workspace::clear_marks;
@@ -131,6 +132,7 @@ commands! {
     DiscardRecovery, "Recovery: discard autosaved copy", [], WORKSPACE, Workspace::discard_recovery;
     ShowRecoveries, "Recovery: show autosaved copies", [], WORKSPACE, Workspace::show_recoveries;
     LoadDemoProject, "Load demo project", [], EDITOR, Workspace::load_demo_project;
+    RestartViewer, "Help: Restart the viewer", [], WORKSPACE, Workspace::retry_video;
     SaveDiagnosticReport, "Help: Save diagnostic report…", [], WORKSPACE, Workspace::open_report_dialog;
     ToggleCrashDumps, "Help: Write crash dumps (on / off)", [], WORKSPACE, Workspace::toggle_crash_dumps;
     Quit, "Quit Framecut", ["secondary-q"], WORKSPACE, Workspace::quit;

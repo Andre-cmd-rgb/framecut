@@ -489,12 +489,18 @@ fn whoever_uses_the_viewer_makes_it_look_for_a_device_again() {
     wait_until("the question", || asked() > before);
     a_moment();
     assert_eq!(asked(), before + 1, "once");
+    r.engine.try_device();
+    wait_until("the question", || asked() > before + 1);
     assert!(r.engine.device_loss().is_some());
 
     r.viewer.ready.store(true, Ordering::SeqCst);
     r.engine.seek(RATE.time_of_frame(30));
     let shots = r.viewer.wait(|s| s.len() == 2);
     assert_eq!(shots[1].frame, 30);
+    let before = asked();
+    r.engine.try_device();
+    a_moment();
+    assert_eq!(asked(), before, "it has one");
     r.moved_on(1);
 }
 

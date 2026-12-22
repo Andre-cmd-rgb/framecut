@@ -12,7 +12,7 @@ use crate::alerts::{Alert, AlertKind};
 use crate::commands;
 use crate::icons::Icon;
 use crate::theme::Theme;
-use crate::ui::{TEXT_SMALL, accent_button, button, icon, icon_button, tooltip};
+use crate::ui::{TEXT_SMALL, accent_button, button, colored_button, icon, icon_button, tooltip};
 use crate::workspace::Workspace;
 
 /// One alert's line.
@@ -41,6 +41,22 @@ impl Workspace {
                     .tooltip(crate::ui::action_tooltip::<commands::SaveProject>(mac))
                     .on_click(cx.listener(|this, _, window, cx| this.save_project(window, cx))),
             ),
+            // Without an adapter for this system, trying again can't help.
+            AlertKind::NoVideo if !self.can_retry_video() => actions,
+            AlertKind::NoVideo => actions.child(
+                colored_button("alert-video", "Try again", theme.accent_text, theme)
+                    .role(Role::Button)
+                    .aria_label("Try to show video again")
+                    .tooltip(tooltip("Start the viewer again", None))
+                    .on_click(cx.listener(|this, _, window, cx| this.retry_video(window, cx))),
+            ),
+            AlertKind::NoSound => actions.child(
+                colored_button("alert-sound", "Try again", theme.accent_text, theme)
+                    .role(Role::Button)
+                    .aria_label("Look for a sound output again")
+                    .tooltip(tooltip("Look for speakers or headphones again", None))
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_sound(cx))),
+            ),
             AlertKind::PreviousCrash => actions
                 .child(
                     accent_button(
@@ -66,8 +82,6 @@ impl Workspace {
                         .tooltip(tooltip("Don't report this crash again", None))
                         .on_click(cx.listener(|this, _, _, cx| this.dismiss_previous_crashes(cx))),
                 ),
-            // It ends by itself; restarting is up to the user.
-            AlertKind::VideoStopped => actions,
         }
     }
 
@@ -83,10 +97,8 @@ impl Workspace {
                 "Hide the autosave warning",
                 "Hide until autosave works again",
             ),
-            AlertKind::VideoStopped => (
-                "Hide the video warning",
-                "Hide until video has worked again",
-            ),
+            AlertKind::NoVideo => ("Hide the video warning", "Hide until video works again"),
+            AlertKind::NoSound => ("Hide the sound warning", "Hide until sound works again"),
             // Dismiss says what ✕ would.
             AlertKind::PreviousCrash => return None,
         };
