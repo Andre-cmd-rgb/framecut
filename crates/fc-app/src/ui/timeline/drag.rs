@@ -10,6 +10,7 @@ use gpui::{Context, Modifiers, MouseDownEvent, Pixels, Point};
 
 use super::DRAG_START_PX;
 use super::edge::{EdgeDrag, EdgeKind};
+use super::headers::Renaming;
 use super::lanes::LaneTrack;
 use crate::edit_preview::PreviewCache;
 use crate::timescale::{snap_range, snap_to, snap_to_frame};
@@ -77,9 +78,19 @@ pub struct EditUi {
     pub(super) refused: Option<(u64, Vec<ClipId>)>,
     /// The track commands without a selection work on.
     pub(super) focus: Option<TrackId>,
+    /// The track whose name is being typed.
+    pub(super) renaming: Option<Renaming>,
 }
 
 impl EditUi {
+    /// Another project was opened: nothing kept here is about it.
+    pub fn reset(&mut self) {
+        *self = EditUi {
+            revision: self.revision + 1,
+            ..EditUi::default()
+        };
+    }
+
     /// Forgets the edit in progress: it ended.
     fn end(&mut self) {
         self.preview.clear();

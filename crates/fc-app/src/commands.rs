@@ -103,6 +103,16 @@ commands! {
     ZoomIn, "Zoom in", ["=", "secondary-="], EDITOR, Workspace::zoom_in;
     ZoomOut, "Zoom out", ["-", "secondary--"], EDITOR, Workspace::zoom_out;
     ZoomToFit, "Zoom to fit", ["shift-z"], EDITOR, Workspace::zoom_to_fit;
+    FocusTrackAbove, "Focus track above", ["secondary-up"], EDITOR, Workspace::focus_track_above;
+    FocusTrackBelow, "Focus track below", ["secondary-down"], EDITOR, Workspace::focus_track_below;
+    RenameTrack, "Track: rename", ["f2"], EDITOR, Workspace::rename_track;
+    AddVideoTrack, "Track: add video track", [], EDITOR, Workspace::add_video_track;
+    AddAudioTrack, "Track: add audio track", [], EDITOR, Workspace::add_audio_track;
+    DeleteTrack, "Track: delete", [], EDITOR, Workspace::delete_track;
+    DeleteEmptyTracks, "Track: delete empty tracks", [], EDITOR, Workspace::delete_empty_tracks;
+    ToggleTrackLock, "Track: lock / unlock", [], EDITOR, Workspace::toggle_track_lock;
+    ToggleTrackMute, "Track: mute / unmute", [], EDITOR, Workspace::toggle_track_mute;
+    ToggleTrackSolo, "Track: solo", [], EDITOR, Workspace::toggle_track_solo;
     ToggleSnapping, "Toggle snapping", ["n"], EDITOR, Workspace::toggle_snapping;
     ToggleLinkedSelection, "Toggle linked selection", ["secondary-shift-l"], EDITOR, Workspace::toggle_linked_selection;
     ToggleMediaBrowser, "Toggle media browser", ["secondary-b"], EDITOR, Workspace::toggle_media_browser;

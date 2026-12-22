@@ -205,7 +205,7 @@ fn frames_f64(time: Time, rate: FrameRate) -> f64 {
 }
 
 /// The tracks of `seq` top to bottom: the highest video track first, then A1, A2...
-fn top_to_bottom(seq: &Sequence) -> impl Iterator<Item = &Track> {
+pub(super) fn top_to_bottom(seq: &Sequence) -> impl Iterator<Item = &Track> {
     let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
     video
         .into_iter()

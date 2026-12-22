@@ -62,7 +62,6 @@ impl MenuItem {
         self
     }
 
-    #[allow(dead_code, reason = "the track header menu (chunk 6)")]
     pub fn disabled(mut self, why: impl Into<SharedString>) -> MenuItem {
         self.disabled = Some(why.into());
         self

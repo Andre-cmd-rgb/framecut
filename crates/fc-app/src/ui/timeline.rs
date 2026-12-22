@@ -18,6 +18,7 @@
 mod chips;
 mod drag;
 mod edge;
+mod headers;
 mod lanes;
 mod marks;
 mod paint;
@@ -28,10 +29,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fc_core::{ClipId, MediaId, Rounding, Time, TrackId};
-use fc_timeline::{TrackFlags, TrackKind};
+use fc_timeline::TrackKind;
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, FontWeight, IntoElement,
-    Modifiers, MouseButton, MouseDownEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage,
+    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage,
     ScrollDelta, ScrollEvent, Styled, Window, canvas, div, fill, point, prelude::*, px, quad, size,
     transparent_black,
 };
@@ -46,14 +47,15 @@ use crate::timescale::{snap_to, snap_to_frame};
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::panel::{self, Panels};
 use crate::ui::{
-    HEADER, TEXT_SMALL, TEXT_XS, action_tooltip, header_note, header_title, icon_button,
-    icon_toggle, keycap, panel_header, separator, tooltip,
+    HEADER, TEXT_SMALL, action_tooltip, header_note, header_title, icon_button, icon_toggle,
+    keycap, panel_header, separator,
 };
 use crate::workspace::{ViewerMode, Workspace};
 
 use chips::{ChipColors, ChipLook, ChipPaint};
 use drag::Placement;
 pub use drag::{EditUi, TimelineDrag};
+use headers::{OFF, is_off};
 pub use lanes::LaneCache;
 use lanes::{LaneClip, LaneTrack, visible, visible_transitions};
 use paint::{
@@ -530,106 +532,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_track_header(
-        &self,
-        track: &LaneTrack,
-        height: f32,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let (id, kind, flags) = (track.id, track.kind, track.flags);
-        let flag_button = move |name: &'static str,
-                                glyph: Icon,
-                                on: bool,
-                                tip: &'static str,
-                                set: fn(&mut TrackFlags),
-                                theme: &Theme,
-                                cx: &mut Context<Self>| {
-            icon_toggle((name, id.0), glyph, on, theme)
-                .size(px(22.))
-                .tooltip(tooltip(tip, None))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut f = flags;
-                    set(&mut f);
-                    this.set_track_flags(id, f, cx);
-                }))
-        };
-        let (mute_glyph, mute_tip) = match (kind, flags.muted) {
-            (TrackKind::Video, false) => (Icon::Eye, "Hide track"),
-            (TrackKind::Video, true) => (Icon::EyeOff, "Show track"),
-            (TrackKind::Audio, false) => (Icon::Speaker, "Mute track"),
-            (TrackKind::Audio, true) => (Icon::SpeakerOff, "Unmute track"),
-        };
-        // Solo is an audio habit; a video track shows it only while it is on, to turn it off.
-        let solo = kind == TrackKind::Audio || flags.solo;
-        div()
-            .h(px(height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(1.))
-            .pl(px(10.))
-            .pr_1()
-            .border_b_1()
-            .border_color(theme.border_soft)
-            .bg(theme.panel)
-            .child(
-                div()
-                    .w(px(22.))
-                    .flex_none()
-                    .font(mono_font())
-                    .text_size(px(TEXT_XS))
-                    .text_color(theme.text_dim)
-                    .child(track.label.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .ml_1()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.text_muted)
-                    .children(track.name.clone()),
-            )
-            .child(flag_button(
-                "lock",
-                Icon::Lock,
-                flags.locked,
-                if flags.locked {
-                    "Unlock track"
-                } else {
-                    "Lock track"
-                },
-                |f| f.locked = !f.locked,
-                theme,
-                cx,
-            ))
-            .child(flag_button(
-                "mute",
-                mute_glyph,
-                flags.muted,
-                mute_tip,
-                |f| f.muted = !f.muted,
-                theme,
-                cx,
-            ))
-            .when(solo, |d| {
-                d.child(flag_button(
-                    "solo",
-                    Icon::Headphones,
-                    flags.solo,
-                    "Solo track",
-                    |f| f.solo = !f.solo,
-                    theme,
-                    cx,
-                ))
-            })
-    }
-
     /// How a clip is painted, or `None` when it is off screen. `top` is its lane's top in the
     /// lanes, `head` what shows at its head, `opacity` below 1 for a dimmed clip.
     #[allow(clippy::too_many_arguments)]
@@ -711,6 +613,9 @@ impl Workspace {
         h.add(self.tl.drag.as_ref().is_some_and(TimelineDrag::edits))
             .add(self.tl.edit.revision)
             .add(self.refused_cuts());
+        h.add(self.focus_track())
+            .add(self.tl.edit.renaming.as_ref().map(|r| r.track))
+            .add(self.menu.is_some());
     }
 
     /// Track headers and clip lanes: the timeline's cached panel. The lanes are one painted
@@ -749,7 +654,8 @@ impl Workspace {
                     .into_any_element(),
             );
             let flags = track.flags;
-            let dim = if flags.muted { 0.45 } else { 1.0 };
+            let any_solo = tracks.iter().any(|t| t.kind == track.kind && t.flags.solo);
+            let dim = if is_off(flags, any_solo) { OFF } else { 1.0 };
             for c in &track.clips[visible(&track.clips, from, to)] {
                 let ghost = placements.contains_key(&c.id);
                 let p = Placement {

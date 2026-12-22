@@ -327,13 +327,13 @@ impl Workspace {
                 Some(c) => {
                     let track = seq
                         .track_of(c.id)
-                        .map(|t| self.track_label(t.id()))
+                        .map(|t| self.track_title(t.id()))
                         .unwrap_or_default();
                     let linked: Vec<String> = seq
                         .linked(c.id)
                         .into_iter()
                         .filter(|id| *id != c.id)
-                        .filter_map(|id| seq.track_of(id).map(|t| self.track_label(t.id())))
+                        .filter_map(|id| seq.track_of(id).map(|t| self.track_title(t.id())))
                         .collect();
                     let speed = format!("{:.0}%", c.speed.to_f64() * 100.0);
                     let selected = self.selection.clips().len();

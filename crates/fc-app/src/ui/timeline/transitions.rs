@@ -1,8 +1,8 @@
 //! Transitions on the timeline: selecting, adding and changing them. What fits where is worked
 //! out in [`crate::transitions`]; here it becomes edits, notices and marks.
 
-use fc_core::{ClipId, Rounding, TrackId};
-use fc_timeline::{Alignment, Edge, Edit, TrackKind, TransitionId, TransitionKind, TransitionSpec};
+use fc_core::{ClipId, Rounding};
+use fc_timeline::{Alignment, Edge, Edit, TransitionId, TransitionKind, TransitionSpec};
 use gpui::{Context, MouseDownEvent, Pixels, Point, Window};
 
 use super::edge::EdgeKind;
@@ -19,17 +19,6 @@ use crate::workspace::{InspectorTab, ViewerMode, Workspace};
 const MAX_SECONDS: i64 = 3600;
 
 impl Workspace {
-    /// The track commands without a selection work on: the one the user last worked on, else
-    /// V1.
-    pub(crate) fn focus_track(&self) -> Option<TrackId> {
-        let seq = self.sequence();
-        self.tl
-            .edit
-            .focus
-            .filter(|t| seq.track(*t).is_some())
-            .or_else(|| seq.tracks_of(TrackKind::Video).next().map(|t| t.id()))
-    }
-
     /// The cuts the last command could not use, while its notice says so.
     pub(super) fn refused_cuts(&self) -> &[ClipId] {
         match &self.tl.edit.refused {
@@ -41,6 +30,9 @@ impl Workspace {
     /// Selects one transition; the inspector shows it.
     pub(super) fn select_transition(&mut self, id: TransitionId, cx: &mut Context<Self>) {
         self.selection = TimelineSelection::Transition(id);
+        if let Some(from) = self.sequence().transition(id).map(|tr| tr.from) {
+            self.focus_track_of(from, cx);
+        }
         self.inspector_tab = InspectorTab::Cut;
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         cx.notify();
@@ -107,6 +99,7 @@ impl Workspace {
             clip: cut,
             side: EditSide::Both,
         };
+        self.focus_track_of(cut, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         let mac = self.is_mac(cx);
         let row = |label: &'static str, cmd| MenuRow::Item(MenuItem::command(label, cmd, mac));

@@ -741,8 +741,8 @@ impl Workspace {
     }
 
     /// `V1`, `V2`, `A1`...
-    pub fn track_label(&self, track: TrackId) -> String {
-        names::track_label(self.sequence(), track)
+    pub fn track_title(&self, track: TrackId) -> String {
+        names::track_title(self.sequence(), track)
     }
 
     fn first_track(&self, kind: TrackKind) -> Option<TrackId> {
@@ -1211,6 +1211,7 @@ impl Workspace {
         } else if !self.selection.contains_clip(id) {
             self.selection = TimelineSelection::clips_from(group);
         }
+        self.focus_track_of(id, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         cx.notify();
     }
@@ -1930,6 +1931,8 @@ impl Workspace {
         self.marks_rev += 1;
         self.menu = None;
         self.tl.scroll_y = 0.0;
+        self.tl.drag = None;
+        self.tl.edit.reset();
         self.tl.pending_seek = None;
         self.tl.seek_target = None;
         self.source_seek = None;

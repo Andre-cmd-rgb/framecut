@@ -50,7 +50,7 @@ impl ErrorNames<'_> {
     fn track(&self, id: TrackId) -> String {
         let label = self
             .sequence()
-            .map(|s| names::track_label(s, id))
+            .map(|s| names::track_title(s, id))
             .unwrap_or_default();
         if label.is_empty() {
             "That track".to_string()
