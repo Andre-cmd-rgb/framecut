@@ -39,9 +39,9 @@ mod imports;
 mod levels;
 mod library;
 mod live_edit;
+mod lut_files;
 mod media;
 mod media_bin;
-mod media_problems;
 mod names;
 mod notice;
 mod paths;
@@ -180,8 +180,9 @@ fn main() {
             let quit_diag = app_diag.clone();
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
-            cx.bind_keys(ui::value_field::key_bindings());
             cx.bind_keys(ui::focus::key_bindings());
+            cx.bind_keys(ui::value_keys::key_bindings());
+            cx.bind_keys(ui::media_keys::key_bindings());
             cx.bind_keys(ui::deliver::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 

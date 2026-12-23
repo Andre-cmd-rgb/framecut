@@ -47,6 +47,8 @@ pub struct MediaBin {
     pub scroll: ScrollHandle,
     /// The browser's lines as they were last drawn.
     pub(crate) lines: Option<crate::ui::media_browser::BrowserLines>,
+    /// The keyboard's place in the browser (`ui/media_keys.rs`).
+    pub focus: FocusHandle,
     /// Projects opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
     /// The frame rate the user chose for the empty timeline, which the first clip then doesn't
@@ -71,6 +73,7 @@ impl MediaBin {
             found: HashMap::new(),
             scroll: ScrollHandle::new(),
             lines: None,
+            focus: cx.focus_handle().tab_stop(true),
             recent,
             rate_chosen: None,
             missing_lut: None,
@@ -194,7 +197,7 @@ impl Workspace {
     }
 
     /// Clips as the browser shows them: day by day.
-    fn browser_order(&self) -> Vec<MediaId> {
+    pub(crate) fn browser_order(&self) -> Vec<MediaId> {
         crate::media::group_by_day(&self.media)
             .into_iter()
             .flat_map(|(_, indices)| indices)
@@ -435,28 +438,6 @@ impl Workspace {
             item.state = state;
             item.proxy_status.clear();
             item.color = None;
-        }
-    }
-
-    /// Sources that were in use turned out to have a problem.
-    pub(crate) fn sources_failed(
-        &mut self,
-        found: Vec<(MediaId, SourceState)>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = HashSet::new();
-        for (id, state) in found {
-            // Unless it was relinked or read again meanwhile.
-            if self
-                .media_item(id)
-                .is_some_and(|m| m.state == SourceState::Ready)
-            {
-                self.source_failed(id, state);
-                changed.insert(id);
-            }
-        }
-        if !changed.is_empty() {
-            self.settle_sources(&changed, cx);
         }
     }
 

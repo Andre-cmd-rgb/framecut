@@ -16,12 +16,15 @@ struct Counting;
 
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    /// Bytes allocated, freed or not.
+    static BYTES: Cell<u64> = const { Cell::new(0) };
     /// Bytes allocated and not freed yet.
     static LIVE: Cell<i64> = const { Cell::new(0) };
 }
 
 fn note(allocs: u64, bytes: i64) {
     let _ = ALLOCS.try_with(|c| c.set(c.get() + allocs));
+    let _ = BYTES.try_with(|c| c.set(c.get() + bytes.max(0) as u64));
     let _ = LIVE.try_with(|c| c.set(c.get() + bytes));
 }
 
@@ -273,4 +276,30 @@ fn an_undo_step_stays_small() {
     assert!(mean < 8 << 10, "{mean} bytes a step");
     while film.p.undo() {}
     assert_eq!(film.p.sequence(0).unwrap(), &before);
+}
+
+/// Hundreds of values set at once (a grade pasted on every shot) and hundreds of clips
+/// appended at once are made in one copy of the tracks, not in one copy per step.
+#[test]
+fn a_batch_copies_the_tracks_once() {
+    let step_bytes = |clips: usize| {
+        let mut film = film(clips);
+        let media = film.p.media()[0].id();
+        let v1 = film.v1;
+        let values = film.pictures.iter().map(|&clip| Edit::SetOpacity {
+            clip,
+            opacity: fc_timeline::Opacity::new(0.5),
+        });
+        let appends = film.pictures.iter().map(|_| Edit::Append {
+            tracks: vec![v1],
+            clip: NewClip::new(media, f(24), f(24)),
+        });
+        let edits: Vec<Edit> = values.chain(appends).collect();
+        let steps = edits.len() as u64;
+        let before = BYTES.with(Cell::get);
+        film.p.apply(0, Edit::Batch { edits }).unwrap();
+        (BYTES.with(Cell::get) - before) / steps
+    };
+    let (short, long) = (step_bytes(200), step_bytes(2000));
+    assert!(long < 2 * short, "{short}, then {long} bytes a step");
 }

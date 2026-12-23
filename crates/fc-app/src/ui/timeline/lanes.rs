@@ -274,7 +274,7 @@ fn lane_track(
                 start: span.start,
                 end: span.end,
                 cut,
-                turn: tr.turn_at(cut, rate).unwrap_or(cut),
+                turn: tr.turn_at(cut, rate),
                 length: crate::timecode::copy_time(tr.duration, rate).into(),
             })
         }));

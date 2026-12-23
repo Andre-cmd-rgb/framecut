@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// The numerator is never `i64::MIN`, so negation and `abs` never overflow.
 ///
+/// The `checked_*` operations are exact or refuse. The operators `+ - * /` are exact wherever
+/// the result fits in 64 bits, as every time of a real project does. A fraction too fine for
+/// that (from times with huge, unrelated denominators, in a damaged file say) becomes the
+/// nearest one that fits, at most 2^-37 off for results below 2^26. They panic only for a
+/// result beyond the range of `i64` and for a division by zero.
+///
 /// Serialized as a two-element array `[num, den]`, which keeps saved projects readable.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "[i64; 2]", into = "[i64; 2]")]
@@ -128,6 +134,29 @@ impl Rational {
         }
     }
 
+    /// `num / den`, exactly or, if that is too fine for 64 bits, the nearest fraction with a
+    /// power of two below the line and at most 62 bits above it.
+    fn nearest(num: i128, den: i128) -> Result<Rational, RationalError> {
+        match Rational::from_i128(num, den) {
+            Err(RationalError::Overflow) => {}
+            exact => return exact,
+        }
+        let (n, d) = (num.unsigned_abs(), den.unsigned_abs());
+        let (mut value, mut rest) = (n / d, n % d);
+        let bits = 62_u32.saturating_sub(u128::BITS - value.leading_zeros());
+        // Long division, a bit at a time. The remainder is below `d`, itself at most 2^127, so
+        // doubling it fits.
+        for _ in 0..bits {
+            rest *= 2;
+            value = value * 2 + u128::from(rest >= d);
+            rest %= d;
+        }
+        value += u128::from(rest >= d - rest);
+        let value = i128::try_from(value).map_err(|_| RationalError::Overflow)?;
+        let negative = (num < 0) != (den < 0);
+        Rational::from_i128(if negative { -value } else { value }, 1 << bits)
+    }
+
     pub const fn num(self) -> i64 {
         self.num
     }
@@ -187,34 +216,45 @@ impl Rational {
     }
 
     pub fn checked_add(self, rhs: Rational) -> Result<Rational, RationalError> {
+        let (num, den) = self.sum(rhs);
+        Rational::from_i128(num, den)
+    }
+
+    pub fn checked_sub(self, rhs: Rational) -> Result<Rational, RationalError> {
+        self.checked_add(-rhs)
+    }
+
+    pub fn checked_mul(self, rhs: Rational) -> Result<Rational, RationalError> {
+        let (num, den) = self.product(rhs);
+        Rational::from_i128(num, den)
+    }
+
+    pub fn checked_div(self, rhs: Rational) -> Result<Rational, RationalError> {
+        let (num, den) = self.quotient(rhs);
+        Rational::from_i128(num, den)
+    }
+
+    // Results before reducing. They always fit: the product of two parts is below 2^126.
+
+    fn sum(self, rhs: Rational) -> (i128, i128) {
         if self.den == rhs.den {
-            return Rational::from_i128(self.num as i128 + rhs.num as i128, self.den as i128);
+            return (self.num as i128 + rhs.num as i128, self.den as i128);
         }
-        Rational::from_i128(
+        (
             self.num as i128 * rhs.den as i128 + rhs.num as i128 * self.den as i128,
             self.den as i128 * rhs.den as i128,
         )
     }
 
-    pub fn checked_sub(self, rhs: Rational) -> Result<Rational, RationalError> {
-        if self.den == rhs.den {
-            return Rational::from_i128(self.num as i128 - rhs.num as i128, self.den as i128);
-        }
-        Rational::from_i128(
-            self.num as i128 * rhs.den as i128 - rhs.num as i128 * self.den as i128,
-            self.den as i128 * rhs.den as i128,
-        )
-    }
-
-    pub fn checked_mul(self, rhs: Rational) -> Result<Rational, RationalError> {
-        Rational::from_i128(
+    fn product(self, rhs: Rational) -> (i128, i128) {
+        (
             self.num as i128 * rhs.num as i128,
             self.den as i128 * rhs.den as i128,
         )
     }
 
-    pub fn checked_div(self, rhs: Rational) -> Result<Rational, RationalError> {
-        Rational::from_i128(
+    fn quotient(self, rhs: Rational) -> (i128, i128) {
+        (
             self.num as i128 * rhs.den as i128,
             self.den as i128 * rhs.num as i128,
         )
@@ -312,12 +352,13 @@ impl Neg for Rational {
 }
 
 macro_rules! impl_op {
-    ($trait:ident, $method:ident, $checked:ident) => {
+    ($trait:ident, $method:ident, $parts:expr) => {
         impl $trait for Rational {
             type Output = Rational;
             #[track_caller]
             fn $method(self, rhs: Rational) -> Rational {
-                match self.$checked(rhs) {
+                let (num, den) = $parts(self, rhs);
+                match Rational::nearest(num, den) {
                     Ok(r) => r,
                     Err(e) => panic!(
                         "rational {} failed: {self} and {rhs}: {e}",
@@ -329,10 +370,10 @@ macro_rules! impl_op {
     };
 }
 
-impl_op!(Add, add, checked_add);
-impl_op!(Sub, sub, checked_sub);
-impl_op!(Mul, mul, checked_mul);
-impl_op!(Div, div, checked_div);
+impl_op!(Add, add, Rational::sum);
+impl_op!(Sub, sub, |a: Rational, b: Rational| a.sum(-b));
+impl_op!(Mul, mul, Rational::product);
+impl_op!(Div, div, Rational::quotient);
 
 impl fmt::Display for Rational {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -425,6 +466,34 @@ mod tests {
         );
     }
 
+    /// The operators give the nearest fraction that fits where the exact one is too fine, and
+    /// panic only beyond the range of `i64`.
+    #[test]
+    fn operators_round_fractions_too_fine_for_64_bits() {
+        let (a, b) = (Rational::new(1, i64::MAX), Rational::new(1, i64::MAX - 1));
+        assert_eq!(a.checked_add(b), Err(RationalError::Overflow));
+        // Twice a step of 2^-63 is one of 2^-62.
+        assert_eq!(a + b, Rational::new(1, 1 << 62));
+        assert_eq!(a - b, Rational::ZERO);
+        // Two hours and a bit, over unrelated denominators.
+        let x = Rational::new(7200 * 1_000_000_007 + 1, 1_000_000_007);
+        let y = Rational::new(1, 998_244_353 * 3);
+        assert!(x.checked_add(y).is_err());
+        assert!(x + y > x && x - y < x);
+        assert!((x + y - x - y).abs() <= Rational::new(1, 1 << 47));
+        assert_eq!(-x - y, -(x + y));
+
+        let big = Rational::from_int(i64::MAX);
+        assert_eq!(big - a, big);
+        for beyond in [
+            || Rational::from_int(i64::MAX) + Rational::ONE,
+            || Rational::from_int(i64::MAX) * Rational::new(3, 2),
+            || Rational::ONE / Rational::ZERO,
+        ] {
+            assert!(std::panic::catch_unwind(beyond).is_err());
+        }
+    }
+
     #[test]
     fn i64_min_is_never_a_numerator() {
         // It has no positive counterpart, so negation and `abs` would overflow.
@@ -438,7 +507,6 @@ mod tests {
         assert_eq!(low.checked_sub(Rational::ONE), Err(RationalError::Overflow));
         assert_eq!(-low, Rational::new(i64::MAX, 1));
         assert_eq!(low.abs(), Rational::new(i64::MAX, 1));
-        // Subtraction does not negate first.
         assert_eq!(
             Rational::new(-1, 1).checked_sub(low),
             Ok(Rational::new(i64::MAX - 1, 1))

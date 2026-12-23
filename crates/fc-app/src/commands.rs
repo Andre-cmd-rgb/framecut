@@ -100,8 +100,8 @@ commands! {
     NudgeRightMany, "Nudge five frames right", ["shift-."], EDITOR, Workspace::nudge_right_many;
     TrimStartToPlayhead, "Trim start to playhead", ["shift-["], EDITOR, Workspace::trim_start_to_playhead;
     TrimEndToPlayhead, "Trim end to playhead", ["shift-]"], EDITOR, Workspace::trim_end_to_playhead;
-    RippleStartToPlayhead, "Ripple start to playhead", ["secondary-shift-["], EDITOR, Workspace::ripple_start_to_playhead;
-    RippleEndToPlayhead, "Ripple end to playhead", ["secondary-shift-]"], EDITOR, Workspace::ripple_end_to_playhead;
+    RippleStartToPlayhead, "Ripple start to playhead", ["shift-q", "secondary-shift-["], EDITOR, Workspace::ripple_start_to_playhead;
+    RippleEndToPlayhead, "Ripple end to playhead", ["shift-w", "secondary-shift-]"], EDITOR, Workspace::ripple_end_to_playhead;
     AddCrossDissolve, "Transition: add cross-dissolve", ["secondary-t"], EDITOR, Workspace::add_cross_dissolve;
     AddDipToBlack, "Transition: add dip to black", [], EDITOR, Workspace::add_dip_to_black;
     AddDipToWhite, "Transition: add dip to white", [], EDITOR, Workspace::add_dip_to_white;

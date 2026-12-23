@@ -1,19 +1,22 @@
 //! The Color page's shot strip: every video clip in timeline order, as the frame at its in
 //! point with its number and name. The shot being graded is framed in the accent and kept in
 //! view, graded shots carry a dot, and a click moves to a shot (as do Up and Down, the previous
-//! and next edit).
+//! and next edit). The strip is one stop for Tab, on that shot; Left and Right move on.
 
 use fc_core::{ClipId, MediaId, Time};
 use fc_timeline::TrackKind;
 use gpui::{
-    Context, FontWeight, ImageSource, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, div, img, prelude::*, px,
+    Context, FontWeight, ImageSource, IntoElement, ParentElement, Role, Styled, div, img,
+    prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
 use crate::grade::is_graded;
 use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::focus::{
+    self, Control, FirstInRow, LastInRow, NextInRow, PreviousInRow, ROW, Scrolls,
+};
 use crate::ui::timeline::Head;
 use crate::ui::{
     HEADER, TEXT_TINY, TEXT_XS, fit_name, header_note, header_title, icon, keycap, panel_header,
@@ -22,6 +25,8 @@ use crate::workspace::Workspace;
 
 const THUMB_H: f32 = 68.0;
 const THUMB_W: f32 = 121.0;
+/// Around a card, for the focus ring: inside, the picture would cover it.
+const RIM: f32 = 2.0;
 /// The strip's height: its header and one row of shots.
 pub const SHOTS_H: f32 = HEADER + THUMB_H + 22.0;
 
@@ -88,6 +93,23 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The shot the keyboard goes to on the strip, from the one it is on.
+    fn move_on_shots(
+        &mut self,
+        to: impl FnOnce(Option<usize>, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let shots = self.shots();
+        let current = self.grade_target();
+        let at = current.and_then(|c| shots.iter().position(|s| s.id == c));
+        let last = shots.len().saturating_sub(1);
+        if let Some(shot) = shots.get(to(at, last).min(last))
+            && Some(shot.id) != current
+        {
+            self.go_to_shot(shot.id, cx);
+        }
+    }
+
     pub fn render_shots(
         &mut self,
         theme: &Theme,
@@ -117,6 +139,12 @@ impl Workspace {
             let active = Some(id) == current;
             let head = self.head(shot.media, shot.source_in);
             let label = fit_name(&shot.name, f64::from(THUMB_W) - 34.0, 6.0).unwrap_or_default();
+            let name = format!(
+                "Shot {}: {}{}",
+                n + 1,
+                shot.name,
+                if shot.graded { " (graded)" } else { "" }
+            );
             let picture = match &head {
                 Head::Image(image) => img(ImageSource::Render(image.clone()))
                     .size_full()
@@ -135,87 +163,89 @@ impl Workspace {
                     )
                     .into_any_element(),
             };
+            let card = div()
+                .relative()
+                .w(px(THUMB_W))
+                .h(px(THUMB_H))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(theme.sunken)
+                .child(picture)
+                // Number and name over the picture.
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(18.))
+                        .px_1p5()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .bg(gpui::black().opacity(0.6))
+                        .text_size(px(TEXT_TINY))
+                        .text_color(gpui::white().opacity(0.92))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{:02}", n + 1)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(label),
+                        ),
+                )
+                .when(shot.graded, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .size(px(7.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(gpui::black().opacity(0.5))
+                            .bg(theme.accent),
+                    )
+                })
+                .child(div().absolute().inset_0().rounded(px(4.)).map(|d| {
+                    if active {
+                        d.border_2().border_color(theme.accent)
+                    } else {
+                        let hover = theme.text_dim;
+                        d.border_1()
+                            .border_color(theme.border_soft)
+                            .group_hover("shot", move |s| s.border_color(hover))
+                    }
+                }));
             cards.push(
                 div()
                     .id(("shot", id.0))
+                    .map(|d| {
+                        if n == position.unwrap_or(0) {
+                            d.control(Role::ListBoxOption, name.clone(), theme.accent_text)
+                                .key_context(format!("{} {ROW}", focus::CONTEXT).as_str())
+                                .track_focus(&self.shots_focus)
+                        } else {
+                            d.role(Role::ListBoxOption).aria_label(name.clone())
+                        }
+                    })
+                    .aria_selected(active)
+                    .aria_position_in_set(n + 1)
+                    .aria_size_of_set(shots.len())
                     .group("shot")
                     .flex_none()
-                    .relative()
-                    .w(px(THUMB_W))
-                    .h(px(THUMB_H))
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .bg(theme.sunken)
+                    .p(px(RIM))
+                    .rounded(px(4. + RIM))
                     .cursor_pointer()
-                    .child(picture)
-                    // Number and name over the picture.
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(18.))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .bg(gpui::black().opacity(0.6))
-                            .text_size(px(TEXT_TINY))
-                            .text_color(gpui::white().opacity(0.92))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{:02}", n + 1)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(label),
-                            ),
-                    )
-                    .when(shot.graded, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(5.))
-                                .right(px(5.))
-                                .size(px(7.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(gpui::black().opacity(0.5))
-                                .bg(theme.accent),
-                        )
-                    })
-                    .child(div().absolute().inset_0().rounded(px(4.)).map(|d| {
-                        if active {
-                            d.border_2().border_color(theme.accent)
-                        } else {
-                            let hover = theme.text_dim;
-                            d.border_1()
-                                .border_color(theme.border_soft)
-                                .group_hover("shot", move |s| s.border_color(hover))
-                        }
-                    }))
-                    .tooltip(crate::ui::tooltip(
-                        format!(
-                            "Shot {}: {}{}",
-                            n + 1,
-                            shot.name,
-                            if shot.graded { " (graded)" } else { "" }
-                        ),
-                        None,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.go_to_shot(id, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .child(card)
+                    .tooltip(crate::ui::tooltip(name, None))
+                    .on_click(cx.listener(move |this, _, _, cx| this.go_to_shot(id, cx)))
                     .into_any_element(),
             );
         }
@@ -257,14 +287,28 @@ impl Workspace {
             .child(
                 div()
                     .id("shots")
+                    .role(Role::ListBox)
+                    .aria_label("Shots")
+                    .on_action(cx.listener(|this, _: &PreviousInRow, _, cx| {
+                        this.move_on_shots(|at, _| at.unwrap_or(0).saturating_sub(1), cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &NextInRow, _, cx| {
+                        this.move_on_shots(|at, _| at.map_or(0, |n| n + 1), cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &FirstInRow, _, cx| this.move_on_shots(|_, _| 0, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &LastInRow, _, cx| {
+                        this.move_on_shots(|_, last| last, cx)
+                    }))
                     .flex_1()
                     .min_h_0()
                     .overflow_x_scroll()
-                    .track_scroll(&self.shots_scroll)
+                    .scrolls_to_controls(&self.shots_scroll)
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
+                    .gap(px(8. - 2. * RIM))
+                    .px(px(12. - RIM))
                     .children(cards)
                     .when(shots.is_empty(), |d| {
                         d.text_color(theme.text_dim)

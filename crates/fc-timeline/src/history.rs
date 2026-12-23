@@ -124,9 +124,10 @@ impl Project {
         media: Vec<MediaRef>,
     ) -> Result<bool, EditError> {
         let mut changed: Vec<MediaRef> = Vec::new();
+        let mut named = HashSet::new();
         for m in media {
             let old = self.media_ref(m.id).ok_or(EditError::NoSuchMedia(m.id))?;
-            if changed.iter().any(|c| c.id == m.id) {
+            if !named.insert(m.id) {
                 return Err(EditError::DuplicateId(m.id.to_string()));
             }
             if *old != m {
@@ -260,6 +261,11 @@ impl Project {
         self.revision += 1;
         self.history.undo.push_back(step);
         true
+    }
+
+    /// Forgets the undone edits, as applying another one does: nothing is left to redo.
+    pub fn clear_redo(&mut self) {
+        self.history.redo.clear();
     }
 
     /// Label of the edit [`Project::undo`] would revert.

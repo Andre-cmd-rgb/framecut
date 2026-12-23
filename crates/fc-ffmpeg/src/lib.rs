@@ -351,21 +351,22 @@ pub(crate) fn open_input_for_decoding_with(
     interrupt: Option<ffi::AVIOInterruptCB>,
 ) -> Result<ffmpeg_next::format::context::Input, MediaError> {
     let input = open_container_with(path, interrupt)?;
-    // Containers without codec parameters in their headers (raw streams, some MPEG-TS)
-    // still need the probe.
-    let complete = input.streams().all(|s| {
-        // SAFETY: parameters of a stream of an open input.
-        let par = unsafe { &*s.parameters().as_ptr() };
-        // SAFETY: the same parameters.
-        let (id, medium) = unsafe { (raw::codec_id(par), raw::media_type(par)) };
-        let known = id != ffi::AVCodecID::AV_CODEC_ID_NONE as i32;
-        match medium {
-            raw::VIDEO => known && par.width > 0 && par.height > 0,
-            raw::AUDIO => known && par.sample_rate > 0,
-            // Timecode and metadata tracks are never decoded.
-            _ => true,
-        }
-    });
+    // Containers without codec parameters in their headers (raw streams, some MPEG-TS), or
+    // without headers (MPEG program streams), still need the probe.
+    let complete = input.nb_streams() > 0
+        && input.streams().all(|s| {
+            // SAFETY: parameters of a stream of an open input.
+            let par = unsafe { &*s.parameters().as_ptr() };
+            // SAFETY: the same parameters.
+            let (id, medium) = unsafe { (raw::codec_id(par), raw::media_type(par)) };
+            let known = id != ffi::AVCodecID::AV_CODEC_ID_NONE as i32;
+            match medium {
+                raw::VIDEO => known && par.width > 0 && par.height > 0,
+                raw::AUDIO => known && par.sample_rate > 0,
+                // Timecode and metadata tracks are never decoded.
+                _ => true,
+            }
+        });
     if complete {
         Ok(input)
     } else {

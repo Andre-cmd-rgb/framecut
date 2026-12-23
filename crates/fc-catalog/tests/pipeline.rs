@@ -591,6 +591,42 @@ fn thumbnails_follow_priority_power_and_cancellation() {
     assert_eq!(events.try_iter().count(), 1);
 }
 
+/// Another file is at a source's path for a while, and pictures are asked for before the
+/// catalog knows. They must not come back as the source's own once it is there again.
+#[test]
+fn a_picture_of_another_file_is_not_kept_as_the_source_s() {
+    let (folder, cache) = (TempDir::new("replaced"), TempDir::new("cache"));
+    let path = folder.join("shot.mov");
+    let shot = |luma| Fake {
+        color: rec709_tags(),
+        yuv: [luma, 128, 128],
+        ..Fake::video(64, 36, 4)
+    };
+    shot(235).write(&path);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    let id = by_name(&catalog, "shot.mov");
+    let (registry, _) = fake_registry();
+    let (thumbs, events) = Thumbnailer::new(registry, Some(cache.path()), &on_battery());
+    let first_pixel = || {
+        let spec = catalog.thumbnail_spec(id, &s.profiles, None, ThumbnailSize::DEFAULT);
+        let _ticket = thumbs.request(spec.unwrap(), ThumbnailPriority::Visible);
+        thumbs.wait_idle();
+        match events.try_iter().last() {
+            Some(ThumbnailEvent::Ready { thumbnail, .. }) => thumbnail.rgba[0],
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let own = folder.join("elsewhere.mov");
+    std::fs::rename(&path, &own).unwrap();
+    shot(16).write(&path);
+    assert_eq!(first_pixel(), 0, "what is there now");
+    std::fs::rename(&own, &path).unwrap();
+    assert_eq!(first_pixel(), 255, "the source is back");
+}
+
 #[test]
 fn cancelling_an_import_finishes_promptly() {
     let (folder, cache) = (TempDir::new("cancel"), TempDir::new("cache"));
@@ -744,6 +780,42 @@ fn a_drop_of_files_and_folders_is_one_import() {
         panic!("{events:?}")
     };
     assert_eq!((summary.clips, summary.failed), (3, 2), "{summary:?}");
+}
+
+/// A project can't hold a path that isn't valid Unicode, so such a file is refused by name, on
+/// its own and in a folder, and the rest is imported.
+#[cfg(unix)]
+#[test]
+fn files_named_outside_unicode_are_refused_for_their_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let (folder, cache) = (TempDir::new("names"), TempDir::new("cache"));
+    let good = folder.join("caf\u{e9}.mov");
+    let bad = folder
+        .join("")
+        .join(std::ffi::OsStr::from_bytes(b"caf\xe9.mov"));
+    for path in [&good, &bad] {
+        Fake::video(64, 36, 4).write(path);
+    }
+    let s = setup(&cache);
+    for paths in [
+        vec![folder.path().to_path_buf()],
+        vec![bad.clone(), good.clone()],
+    ] {
+        let events = s
+            .importer
+            .import_paths(paths, &plugged_in(), ImportOptions::default())
+            .wait();
+        let failed = events.iter().filter_map(|e| match e {
+            ImportEvent::Failed { path, kind, .. } => Some((path, *kind)),
+            _ => None,
+        });
+        assert_eq!(failed.collect::<Vec<_>>(), [(&bad, FailureKind::Name)]);
+        let clips = events.iter().filter_map(|e| match e {
+            ImportEvent::Clip { clip, .. } => Some(clip.path()),
+            _ => None,
+        });
+        assert_eq!(clips.collect::<Vec<_>>(), [good.as_path()]);
+    }
 }
 
 #[test]

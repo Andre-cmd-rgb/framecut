@@ -6,11 +6,11 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::file::DroppedTransition;
@@ -266,20 +266,22 @@ impl Project {
                 if stale.is_empty() {
                     continue;
                 }
+                // Both are in cut order, so one pass takes the stale ones out.
+                let mut stale = stale.into_iter().peekable();
                 let track = Arc::make_mut(track);
-                for (id, reason) in stale {
-                    let Some(i) = track.transitions.iter().position(|tr| tr.id == id) else {
-                        continue;
-                    };
-                    dropped.push(DroppedTransition {
-                        sequence: index,
-                        track: track.id,
-                        transition: track.transitions.remove(i),
-                        reason,
-                    });
+                for transition in std::mem::take(&mut track.transitions) {
+                    match stale.next_if(|(id, _)| *id == transition.id) {
+                        Some((_, reason)) => dropped.push(DroppedTransition {
+                            sequence: index,
+                            track: track.id,
+                            transition,
+                            reason,
+                        }),
+                        None => track.transitions.push(transition),
+                    }
                 }
             }
-            crate::validate::check_sequence(None, seq, &self.media)?;
+            crate::validate::check_sequence(None, seq, |id| seen_media.contains(id))?;
         }
         self.dropped = dropped;
         self.ids.observe(max);
@@ -302,10 +304,13 @@ fn default_sample_rate() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRef {
     pub(crate) id: MediaId,
-    /// The original file.
+    /// The original file. JSON holds only Unicode: any other part of a path is saved as
+    /// U+FFFD, so the file is missing when the project is opened again and can be relinked,
+    /// rather than the whole project being impossible to save.
+    #[serde(serialize_with = "path_text")]
     pub path: PathBuf,
     /// A proxy paired with the original by the media catalog.
-    #[serde(default)]
+    #[serde(default, serialize_with = "proxy_text")]
     pub proxy: Option<PathBuf>,
     /// Length from the first presentation time, when known. Edits keep the source ranges
     /// they create or extend inside it.
@@ -316,6 +321,14 @@ pub struct MediaRef {
     pub metadata: Value,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
+}
+
+fn path_text<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
+}
+
+fn proxy_text<S: Serializer>(proxy: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    proxy.as_deref().map(Path::to_string_lossy).serialize(s)
 }
 
 impl MediaRef {
@@ -522,9 +535,7 @@ impl Track {
     /// The timeline range `transition` covers, if it belongs to this track.
     pub fn transition_span(&self, transition: &Transition) -> Option<Range<Time>> {
         let from = self.clips.iter().find(|c| c.id == transition.from)?;
-        let (before, after) = transition.try_around_cut().ok()?;
-        let cut = from.try_end().ok()?;
-        Some(math::sub(cut, before).ok()?..math::add(cut, after).ok()?)
+        Some(transition.span(from.timeline_end()))
     }
 
     pub fn id(&self) -> TrackId {
@@ -691,17 +702,12 @@ impl Clip {
 
     /// The exact source time shown at timeline time `t`, or `None` outside the clip.
     pub fn source_time_at(&self, t: Time) -> Option<Time> {
-        if self.contains(t) {
-            self.map_to_source(t)
-        } else {
-            None
-        }
+        self.contains(t).then(|| self.map_to_source(t))
     }
 
-    /// Source time for timeline time `t`, without a range check. `None` only on overflow.
-    pub(crate) fn map_to_source(&self, t: Time) -> Option<Time> {
-        let offset = math::sub(t, self.timeline_start).ok()?;
-        math::add(self.source_in, math::mul(offset, self.speed).ok()?).ok()
+    /// Source time for timeline time `t`, without a range check.
+    pub(crate) fn map_to_source(&self, t: Time) -> Time {
+        self.source_in + (t - self.timeline_start).scale(self.speed)
     }
 
     /// Equal in everything but where it is on the timeline. Destructures so a new field cannot

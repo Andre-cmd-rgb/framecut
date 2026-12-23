@@ -91,6 +91,9 @@ pub fn failure_reason(kind: Option<FailureKind>) -> &'static str {
         }
         Some(FailureKind::Unsupported) => "Framecut doesn't read this kind of file.",
         Some(FailureKind::Damaged) => "It is damaged or incomplete.",
+        Some(FailureKind::Name) => {
+            "Its name or a folder's has characters that can't be saved. Rename it and try again."
+        }
         Some(FailureKind::Internal) => "Something went wrong while reading it. Try again.",
         None => "It has no picture or sound.",
     }
@@ -259,7 +262,7 @@ pub fn import_message(job: &ImportProgress, s: &ImportSummary) -> (String, bool)
                 n => format!(" \u{b7} {n} camera proxies"),
             });
             if s.deferred > 0 && checked < s.proxies {
-                text.push_str(", checked when opened or plugged in");
+                text.push_str(", checked when opened");
             }
         }
     }
@@ -513,7 +516,7 @@ mod tests {
         };
         assert_eq!(
             import_message(&job(9, 0), &s).0,
-            "Imported 9 clips from iphone \u{b7} 9 camera proxies, checked when opened or plugged in"
+            "Imported 9 clips from iphone \u{b7} 9 camera proxies, checked when opened"
         );
         let plain = ImportSummary::default();
         assert_eq!(

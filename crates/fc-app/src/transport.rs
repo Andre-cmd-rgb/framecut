@@ -87,9 +87,10 @@ pub trait Transport {
     /// [`Transport::seek`] for a drag of the playhead: `intent` says whether the pointer still
     /// moves, so that pictures keep coming while it does, or came to rest. Pause once when the
     /// drag starts, and settle once when it ends.
-    fn scrub(&self, time: Time, _intent: SeekIntent) {
-        self.seek(time);
-    }
+    ///
+    /// Like the rest of this trait it has no default, so that a transport around another one
+    /// can't forget to pass it on.
+    fn scrub(&self, time: Time, intent: SeekIntent);
     /// The time of the frame a seek to `time` shows: on the program's frame grid and inside
     /// the program. The position reported once that frame is on screen carries this time, so
     /// a caller that waits for its seek waits for this, not for `time`.
@@ -100,12 +101,10 @@ pub trait Transport {
     fn subscribe(&self, listener: Listener) -> TransportSubscription;
     /// Whether [`Transport::play`] can run at `rate` natively. Callers map other shuttle
     /// speeds to what is supported.
-    fn supports_rate(&self, _rate: Rational) -> bool {
-        true
-    }
+    fn supports_rate(&self, rate: Rational) -> bool;
     /// The viewer now shows this program. Transports that share one output (the engine)
     /// switch to it; others need nothing.
-    fn activate(&self) {}
+    fn activate(&self);
 }
 
 /// What a position the transport reports means for the playhead the UI shows.
@@ -404,6 +403,11 @@ impl Transport for StubTransport {
         StubTransport::emit(&self.state);
     }
 
+    /// Every seek shows its frame at once.
+    fn scrub(&self, time: Time, _: SeekIntent) {
+        self.seek(time);
+    }
+
     fn frame_at(&self, time: Time) -> Time {
         self.state.borrow().frame_at(time)
     }
@@ -415,6 +419,12 @@ impl Transport for StubTransport {
             rate: s.rate,
         }
     }
+
+    fn supports_rate(&self, _: Rational) -> bool {
+        true
+    }
+
+    fn activate(&self) {}
 
     fn subscribe(&self, listener: Listener) -> TransportSubscription {
         let id = {

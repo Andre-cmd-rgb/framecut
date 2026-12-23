@@ -341,6 +341,41 @@ fn intact_sound_is_never_damaged() {
     assert_eq!(listen(&mut s), (None, vec![], vec![]));
 }
 
+/// Seeks that a container refuses (FLAC's into its last frames), or that land after what was
+/// asked for (MPEG program streams, where a packet starts inside a frame), and those to the
+/// start of sound that is primed: the same samples come out as without a seek. (All but the
+/// program stream, whose times are off by a frame or two until its next packet.)
+#[test]
+fn seeks_find_their_sound() {
+    let files = [
+        (tone(c"flac", c"flac", "seek.flac"), 0, true),
+        (tone(c"mp2", c"mpeg", "seek.mpg"), 0, false),
+        (tone(c"mp2", c"mpegts", "seek.ts"), 0, true),
+        (movie("seek"), 1, true),
+    ];
+    for (file, stream, exact) in files {
+        let Some(f) = file else { continue };
+        let what = f.display();
+        let mut s = open_audio(&f, stream, DamagePolicy::Report);
+        let (start, all, reports) = listen(&mut s);
+        assert_eq!(reports, [], "{what}");
+        let (start, len) = (start.unwrap(), all.len() / 2);
+        for from in [0, 1, 700, 20_000, 33_333, 50_000, len - 3000, len - 100] {
+            s.seek(start + samples(from as i64)).unwrap();
+            let (at, heard, reports) = listen(&mut s);
+            assert_eq!(reports, [], "{what}, from {from}");
+            assert_eq!(at, Some(start + samples(from as i64)), "{what}");
+            if !exact {
+                continue;
+            }
+            assert_eq!(heard.len(), all.len() - from * 2, "{what}, from {from}");
+            let off = |(a, b): (&f32, &f32)| (a - b).abs() > 0.01;
+            let wrong = heard.iter().zip(&all[from * 2..]).position(off);
+            assert_eq!(wrong, None, "{what}, from {from}");
+        }
+    }
+}
+
 #[test]
 fn damaged_sound_is_reported_where_it_is() {
     let Some(f) = movie("bad-sound") else { return };

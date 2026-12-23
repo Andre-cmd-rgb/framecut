@@ -24,26 +24,28 @@ use fc_export::{
 };
 use fc_media::{ChromaSubsampling, EncodePreferences, ProviderRegistry};
 use fc_playback::SourceResolver;
+use fc_power::PowerProfile;
 use fc_timeline::Project;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, PathPromptOptions, PromptLevel,
-    Subscription, Task, Window,
+    ScrollHandle, Subscription, Task, Window,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::export_checks::{
-    self, CheckCache, Checked, Found, Known, MediaFacts, Problem, Request, Snapshot,
+    self, CheckCache, Checked, Found, MediaFacts, Problem, Request, Snapshot,
 };
 use crate::export_queue::{
     Activity, Change, ExportQueue, Job, JobId, JobState, Outcome, RowAction, clock, quit_question,
     size_label,
 };
 use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
-use crate::media::Marks;
+use crate::media::{Marks, MediaItem, SourceState};
 use crate::notice::Notice;
 use crate::project_commands::Then;
+use crate::ui::focus::show_focused_next;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::workspace::{Page, Workspace};
 
@@ -102,6 +104,40 @@ pub fn preset_summary(preset: Preset, rate: FrameRate) -> String {
     )
 }
 
+fn encode_preferences(profile: &PowerProfile) -> EncodePreferences {
+    EncodePreferences {
+        max_threads: export_threads(profile),
+        ..Default::default()
+    }
+}
+
+/// The index in [`Preset::ALL`] of the first preset this machine can write, or the first of all.
+fn first_writable(statuses: &[PresetStatus]) -> usize {
+    let writable = |p: &Preset| statuses.iter().any(|s| s.preset == *p && s.is_available());
+    Preset::ALL.iter().position(writable).unwrap_or_default()
+}
+
+/// Why this machine can't write the preset of `status`, in words for the user. What each
+/// encoder said ([`PresetStatus::reason`]) goes to the log and the tooltip.
+pub fn cannot_write(status: &PresetStatus, rate: FrameRate) -> String {
+    let video = status.preset.writer_spec(rate).video;
+    let what = match video.bit_depth {
+        8 => video.codec.to_string(),
+        bits => format!("{bits}-bit {}", video.codec),
+    };
+    let tried = &status.probe.tried;
+    if tried.is_empty() {
+        format!("This version of Framecut has no encoder for {what}.")
+    } else if tried.iter().any(|c| c.encoder.hardware) {
+        format!(
+            "It takes a graphics card that can write {what}, and this computer's can't. A newer \
+             driver may help."
+        )
+    } else {
+        format!("None of Framecut's encoders for {what} works on this computer.")
+    }
+}
+
 pub fn chroma_label(chroma: ChromaSubsampling) -> &'static str {
     match chroma {
         ChromaSubsampling::Cs420 => "4:2:0",
@@ -117,7 +153,7 @@ pub fn chroma_label(chroma: ChromaSubsampling) -> &'static str {
 pub struct ExportChoices {
     /// The folder of the last export.
     pub folder: Option<PathBuf>,
-    /// [`Preset::id`] of the chosen preset.
+    /// [`Preset::id`] of the chosen preset; none until the user chose one.
     pub preset: Option<String>,
     /// The last name typed, and the project (its id) it was for.
     pub name: Option<(String, String)>,
@@ -179,7 +215,6 @@ struct CheckKey {
     generation: u64,
     seq: usize,
     library: u64,
-    importing: bool,
     range: Range<Time>,
     preset: Preset,
     folder: PathBuf,
@@ -196,6 +231,9 @@ type OwnFiles = ((u64, u64, u64), Arc<[PathBuf]>);
 pub struct Deliver {
     /// Index into [`Preset::ALL`].
     preset: usize,
+    /// The user chose it, now or in an earlier session. Until then it is the first one this
+    /// machine can write, once that is known.
+    preset_chosen: bool,
     /// Which presets this machine can export, checked when the page opens.
     pub presets: PresetCheck,
     preset_task: Option<Task<()>>,
@@ -231,7 +269,7 @@ pub struct Deliver {
     followed: Option<Arc<[PathBuf]>>,
     /// Bumped when an export is added, starts, ends or goes.
     queue_rev: u64,
-    /// Bumped when the window becomes active: files may have changed meanwhile.
+    /// Bumped when files may have changed meanwhile, as when the window becomes active.
     window_rev: u64,
     running: Option<Active>,
     paint: Paint,
@@ -245,6 +283,8 @@ pub struct Deliver {
     pub row: Option<JobId>,
     pub queue_focus: FocusHandle,
     pub preset_focus: FocusHandle,
+    /// The page's settings and queue.
+    pub scroll: ScrollHandle,
 }
 
 /// The export that runs.
@@ -272,6 +312,7 @@ impl Deliver {
                 .iter()
                 .position(|p| Some(*p) == preset)
                 .unwrap_or_default(),
+            preset_chosen: preset.is_some(),
             presets: PresetCheck::default(),
             preset_task: None,
             entire_for: None,
@@ -300,12 +341,24 @@ impl Deliver {
             row: None,
             queue_focus: cx.focus_handle().tab_stop(true),
             preset_focus: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
         }
     }
 
     /// A press of an export button is being checked: a second one would add it twice.
     pub fn is_checking_press(&self) -> bool {
         self.press.is_some()
+    }
+
+    /// Another project is open. What the user said about the film on the page was about the one
+    /// before: which file it may replace, and to export all of it in spite of the marks. The
+    /// queue is every project's, and stays.
+    pub(crate) fn project_replaced(&mut self) {
+        self.replace = None;
+        self.entire_for = None;
+        self.checked = None;
+        self.wanted = None;
+        self.check_task = None;
     }
 
     /// The preset the page has chosen.
@@ -317,7 +370,7 @@ impl Deliver {
         ExportChoices {
             // JSON holds text only: a folder whose name isn't text is not remembered.
             folder: self.folder.clone().filter(|f| f.to_str().is_some()),
-            preset: Some(self.preset().id().to_string()),
+            preset: self.preset_chosen.then(|| self.preset().id().to_string()),
             name: self.last_name.clone(),
         }
     }
@@ -374,6 +427,12 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 // A newer check for another rate replaces this one.
                 if matches!(this.deliver.presets, PresetCheck::Checking(r) if r == rate) {
+                    for s in statuses.iter().filter(|s| !s.is_available()) {
+                        log::info!("{} can't be exported here: {}", s.preset, s.reason());
+                    }
+                    if !this.deliver.preset_chosen {
+                        this.deliver.preset = first_writable(&statuses);
+                    }
                     this.deliver.presets = PresetCheck::Done { rate, statuses };
                     cx.notify();
                 }
@@ -383,10 +442,7 @@ impl Workspace {
 
     fn probe_presets(&self, rate: FrameRate, cx: &Context<Self>) -> Task<Vec<PresetStatus>> {
         let providers = self.deliver.providers.clone();
-        let prefs = EncodePreferences {
-            max_threads: export_threads(&self.power),
-            ..Default::default()
-        };
+        let prefs = encode_preferences(&self.power);
         cx.background_executor()
             .spawn(async move { available_presets(&providers, rate, &prefs) })
     }
@@ -402,8 +458,8 @@ impl Workspace {
     /// Chooses the preset at `index` of [`Preset::ALL`]; past an end, that end.
     pub fn set_export_preset(&mut self, index: usize, cx: &mut Context<Self>) {
         let index = index.min(Preset::ALL.len() - 1);
-        if self.deliver.preset != index {
-            self.deliver.preset = index;
+        if self.deliver.preset != index || !self.deliver.preset_chosen {
+            (self.deliver.preset, self.deliver.preset_chosen) = (index, true);
             self.save_settings();
             cx.notify();
         }
@@ -481,7 +537,7 @@ impl Workspace {
         }
         let field = cx.new(|cx| {
             let model = TextModel::new(name, false).with_filter(export_checks::allowed_in_name);
-            TextInput::new(model, window, cx)
+            TextInput::new(model, window, cx).named("File name")
         });
         let events = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
             match event {
@@ -549,28 +605,14 @@ impl Workspace {
 
     /// What the app knows about the project's sources now.
     fn media_facts(&self) -> Arc<HashMap<MediaId, MediaFacts>> {
-        let reading = self.library.is_importing();
-        let profiles = self.library.profiles();
+        let states: HashMap<MediaId, &SourceState> =
+            self.media.iter().map(|m| (m.id, &m.state)).collect();
         let facts = self.project.media().iter().map(|m| {
-            let known = match self.library.catalog.get(m.id()) {
-                Some(entry) => {
-                    let diagnosis = entry.profile_diagnosis(profiles);
-                    let why = diagnosis.explanation();
-                    Known::Colors {
-                        gate: diagnosis.export_gate(),
-                        // What the preview does about it is not what matters here.
-                        why: why.split(';').next().unwrap_or_default().to_string(),
-                    }
-                }
-                None if reading => Known::Reading,
-                None => Known::Nothing,
-            };
-            let facts = MediaFacts {
-                name: crate::project_file::name_of(&m.path),
-                path: m.path.clone(),
-                known,
-            };
-            (m.id(), facts)
+            let id = m.id();
+            let state = states.get(&id).copied();
+            let entry = self.library.catalog.get(id);
+            let facts = MediaFacts::of(m, state, entry, self.library.profiles());
+            (id, facts)
         });
         Arc::new(facts.collect())
     }
@@ -634,13 +676,29 @@ impl Workspace {
         }
     }
 
+    /// The button beside "clips are offline": the review of what the media browser misses,
+    /// which looked at the files when the check found them gone.
+    pub fn relink_for_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reading = |m: &MediaItem| m.state == SourceState::Checking;
+        if self.media.iter().any(|m| m.state.is_offline()) {
+            self.relink_missing(window, cx);
+        } else if self.bin.look_task.is_some() || self.media.iter().any(reading) {
+            self.show_message("Still looking for the files\u{2026}", false, cx);
+        } else {
+            self.show_message("The files are there again.", false, cx);
+        }
+        // Looks at the files again.
+        self.look_at_sources(cx);
+        self.deliver.window_rev += 1;
+        cx.notify();
+    }
+
     fn check_key(&self) -> CheckKey {
         CheckKey {
             file: self.file.id(),
             generation: self.file.generation(),
             seq: self.seq,
             library: self.library_rev,
-            importing: self.library.is_importing(),
             range: self.export_range().0,
             preset: self.deliver.preset(),
             folder: self.export_folder(),
@@ -675,6 +733,10 @@ impl Workspace {
                 // The file it was ticked for is gone, changed or not the one with the name.
                 if !checked.replaces && this.deliver.replace == key.replace {
                     this.deliver.replace = None;
+                }
+                if checked.misses_sources() {
+                    // The browser says so too, and offers to relink them.
+                    this.look_at_sources(cx);
                 }
                 this.deliver.checked = Some(checked);
                 if this.deliver.wanted.as_ref() != Some(&key) {
@@ -723,19 +785,26 @@ impl Workspace {
         // A title being typed is in the film as it is on the screen.
         self.commit_title_draft(cx);
         let rate = self.rate();
-        let request = self.export_request();
+        let mut request = self.export_request();
         let preset = request.preset;
         let unavailable = self.deliver.presets.status(preset, rate);
         if let Some(status) = unavailable.filter(|s| !s.is_available()) {
-            let why = status.reason();
+            let why = cannot_write(status, rate);
             self.show_export_notice(Notice::error(why), cx);
             return;
         }
+        // Asked for from another page, before the presets were ever looked at.
+        let pick = !self.deliver.preset_chosen && unavailable.is_none();
         let cache = Arc::clone(&self.deliver.cache);
         let on_battery = when.on_battery(self.exports_on_battery());
         let (providers, profile) = (self.deliver.providers.clone(), self.power);
         let asked = self.check_key();
         let checking = cx.background_executor().spawn(async move {
+            if pick {
+                let prefs = encode_preferences(&profile);
+                let found = available_presets(&providers, rate, &prefs);
+                request.preset = Preset::ALL[first_writable(&found)];
+            }
             let mut checked = {
                 let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 export_checks::check(&request, &mut cache, true)
@@ -776,6 +845,9 @@ impl Workspace {
         why: &str,
         cx: &mut Context<Self>,
     ) {
+        if checked.misses_sources() {
+            self.look_at_sources(cx);
+        }
         if self.check_key() == asked {
             self.deliver.checked = Some(checked);
             self.deliver.wanted = Some(asked);
@@ -1057,37 +1129,53 @@ impl Workspace {
             .or_else(|| jobs.first().map(|j| j.id))
     }
 
-    /// `↑` and `↓` in the queue.
-    pub fn step_export_row(&mut self, down: bool, cx: &mut Context<Self>) {
+    /// Gives the keyboard to the queue's row `id`.
+    pub fn focus_export_row(
+        &mut self,
+        id: Option<JobId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deliver.row = id;
+        window.focus(&self.deliver.queue_focus, cx);
+        show_focused_next(window);
+        cx.notify();
+    }
+
+    /// `↑` and `↓` on the row `id` of the queue.
+    pub fn step_export_row(
+        &mut self,
+        id: JobId,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let jobs = self.deliver.queue.jobs();
-        let at = self
-            .export_row()
-            .and_then(|id| jobs.iter().position(|j| j.id == id))
-            .unwrap_or_default();
+        let at = jobs.iter().position(|j| j.id == id).unwrap_or_default();
         let next = if down {
             (at + 1).min(jobs.len().saturating_sub(1))
         } else {
             at.saturating_sub(1)
         };
-        self.deliver.row = jobs.get(next).map(|j| j.id);
-        cx.notify();
+        let next = jobs.get(next).map(|j| j.id);
+        self.focus_export_row(next, window, cx);
     }
 
-    /// `Enter` on a row: its first button. `Del`: Remove, or Cancel while it runs.
-    pub fn export_row_key(&mut self, remove: bool, cx: &mut Context<Self>) {
-        let Some(job) = self.export_row().and_then(|id| self.deliver.queue.get(id)) else {
+    /// `Enter` on the row `id`: its first button. `Del`: Remove, or Cancel while it runs.
+    pub fn export_row_key(
+        &mut self,
+        id: JobId,
+        remove: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.deliver.queue.get(id) else {
             return;
         };
-        let actions = job.state.actions();
-        let action = if remove {
-            actions
-                .iter()
-                .find(|a| matches!(a, RowAction::Remove | RowAction::Cancel))
-        } else {
-            actions.first()
-        };
-        let id = job.id;
-        if let Some(&action) = action {
+        let action = job.state.key_action(remove);
+        // From one of its buttons too, which may go with what the key does.
+        self.focus_export_row(Some(id), window, cx);
+        if let Some(action) = action {
             self.export_action(id, action, cx);
         }
     }
@@ -1208,6 +1296,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fc_media::{EncoderCheck, EncoderInfo, EncoderProbe};
 
     #[test]
     fn preset_summaries_name_size_codec_and_container() {
@@ -1216,6 +1305,70 @@ mod tests {
         let s = preset_summary(Preset::MasterProRes422Hq, FrameRate::FPS_24);
         assert!(s.ends_with("ProRes 422 HQ \u{00b7} MOV"), "{s}");
         assert_eq!(chroma_label(ChromaSubsampling::Cs422), "4:2:2");
+    }
+
+    #[test]
+    fn the_first_preset_this_machine_can_write_is_the_first_choice() {
+        let status = |preset, works: bool| PresetStatus {
+            preset,
+            probe: EncoderProbe {
+                tried: vec![check(true, works)],
+            },
+        };
+        let at = |works: &[usize]| {
+            let all = Preset::ALL.iter().enumerate();
+            let statuses: Vec<_> = all.map(|(i, p)| status(*p, works.contains(&i))).collect();
+            first_writable(&statuses)
+        };
+        assert_eq!(at(&[0, 1, 2]), 0);
+        assert_eq!(at(&[2, 3]), 2);
+        assert_eq!(at(&[]), 0);
+        assert_eq!(first_writable(&[]), 0);
+    }
+
+    fn check(hardware: bool, works: bool) -> EncoderCheck {
+        EncoderCheck {
+            encoder: EncoderInfo {
+                provider: "test",
+                name: "hevc_card".into(),
+                hardware,
+            },
+            result: if works {
+                Ok(())
+            } else {
+                Err("could not open: Unknown error occurred".into())
+            },
+        }
+    }
+
+    #[test]
+    fn why_a_preset_cant_be_written_is_said_in_plain_words() {
+        let why = |tried: Vec<EncoderCheck>| {
+            let status = PresetStatus {
+                preset: Preset::Master4kHevc10,
+                probe: EncoderProbe { tried },
+            };
+            cannot_write(&status, FrameRate::FPS_24)
+        };
+        let none = why(Vec::new());
+        assert_eq!(
+            none,
+            "This version of Framecut has no encoder for 10-bit HEVC."
+        );
+        // A card would do, whatever a software encoder made of it.
+        let cards = why(vec![check(true, false), check(false, false)]);
+        assert!(
+            cards.contains("graphics card that can write 10-bit HEVC"),
+            "{cards}"
+        );
+        let all = why(vec![check(false, false)]);
+        assert!(all.starts_with("None of Framecut's encoders"), "{all}");
+        for text in [none, cards, all] {
+            assert!(
+                !text.contains("hevc_card") && !text.contains("error"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
