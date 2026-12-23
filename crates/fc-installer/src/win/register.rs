@@ -16,6 +16,10 @@ use crate::layout::{self, APP_USER_MODEL_ID, PRODUCT, PROJECT_EXTENSION, PROJECT
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Framecut";
 
+/// Made by Framecut, not by setup, while its crash dumps are on (again at every start).
+const CRASH_DUMPS_KEY: &str =
+    r"Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\framecut.exe";
+
 fn classes(sub: &str) -> String {
     format!(r"Software\Classes\{sub}")
 }
@@ -104,8 +108,9 @@ pub fn register(dir: &Path, version: &str, size_bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes what [`register`] wrote for the installation in `dir`, leaving anything that now
-/// belongs to another installation alone. Returns what couldn't be removed.
+/// Removes what [`register`] wrote for the installation in `dir`, and Framecut's crash dump
+/// setting, leaving anything that now belongs to another installation alone. Returns what
+/// couldn't be removed.
 pub fn unregister(dir: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let mut note = |what: &str, r: io::Result<()>| {
@@ -168,6 +173,7 @@ pub fn unregister(dir: &Path) -> Vec<String> {
             "Add/Remove Programs entry",
             registry::delete_tree(UNINSTALL_KEY),
         );
+        note("crash dump setting", registry::delete_tree(CRASH_DUMPS_KEY));
     }
 
     // The shortcut. It is ours by name and removed together with the registration it belongs

@@ -528,14 +528,25 @@ impl PlaybackHub {
     }
 
     /// The project closed: playback stops, every decoder closes and the viewer lets go of
-    /// its frame. Both programs are forgotten; loading new ones starts afresh.
+    /// its frame. Both programs are forgotten; loading new ones starts afresh. Their listeners
+    /// hear that nothing plays: the engine says nothing about a program it no longer has.
     pub fn clear(&self) {
         self.engine.clear();
         self.engine.set_grade_bypass(false);
         let mut st = self.state.borrow_mut();
+        st.active = None;
         st.programs = [None, None];
         st.times = [Time::ZERO; 2];
-        lock(&self.routing).expect = None;
+        let mut r = lock(&self.routing);
+        r.active = None;
+        r.expect = None;
+        let stopped = TransportStatus {
+            time: Time::ZERO,
+            rate: Rational::ZERO,
+        };
+        for (_, l) in r.listeners.iter().flatten() {
+            l(stopped);
+        }
     }
 
     pub fn transport(self: &Rc<Self>, slot: Slot) -> EngineTransport {
@@ -1416,6 +1427,59 @@ mod tests {
                 video(Ok(()))
             ]
         );
+    }
+
+    /// A project closed while it plays: the UI hears that nothing plays any more, also when the
+    /// next project is empty and no picture of it ever comes.
+    #[test]
+    fn a_closed_project_no_longer_plays() {
+        let profile = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let config = EngineConfig {
+            audio: false,
+            ..EngineConfig::default()
+        };
+        let hub = PlaybackHub::new(
+            Arc::new(CountingSink::default()),
+            ProviderRegistry::new(),
+            profile,
+            Arc::new(One(MediaId(999))),
+            config,
+        );
+        let rate = FrameRate::FPS_24;
+        let source = Program::Source {
+            media: MediaId(3),
+            frame_rate: rate,
+            duration: Time::from_secs_int(60),
+            has_video: true,
+            has_audio: false,
+            offset: Time::ZERO,
+        };
+        let programs = [Program::Timeline(color(rate, 0, 1440)), source];
+        for (slot, program) in [Slot::Timeline, Slot::Source].into_iter().zip(programs) {
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let transport = hub.transport(slot);
+            let _sub = transport.subscribe(Box::new(move |s| {
+                let _ = lock(&tx).send(s);
+            }));
+            transport.load(program);
+            transport.activate();
+            transport.play(Rational::ONE);
+            let playing = |s: TransportStatus| !s.rate.is_zero() && s.time > Time::ZERO;
+            while !playing(rx.recv_timeout(Duration::from_secs(10)).expect("it plays")) {}
+            hub.clear();
+            let last = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(200)).ok());
+            let stopped = TransportStatus {
+                time: Time::ZERO,
+                rate: Rational::ZERO,
+            };
+            assert_eq!(last.last(), Some(stopped));
+            assert_eq!(transport.status(), stopped);
+        }
     }
 
     #[test]

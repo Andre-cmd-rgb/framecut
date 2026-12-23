@@ -38,7 +38,8 @@ mod app {
     use fc_installer::manifest::{Depth, Manifest};
     use fc_installer::payload::Payload;
     use fc_installer::win::dialog::{self, Answer, Dialog, Dismiss, Icon, ProgressSink};
-    use fc_installer::win::{self, register};
+    use fc_installer::win::register::{self, Installed};
+    use fc_installer::win::{self, OnlyOne};
     use fc_installer::{exit, version};
 
     const TITLE: &str = "Framecut Setup";
@@ -144,8 +145,33 @@ mod app {
             }
         }
 
+        /// Waits until no other setup or uninstaller is open. `None` when the user gives up (or,
+        /// quiet, right away).
+        fn claim(&mut self) -> Option<OnlyOne> {
+            loop {
+                if let Some(alone) = OnlyOne::claim() {
+                    return Some(alone);
+                }
+                self.log("another setup is running");
+                if self.quiet {
+                    return None;
+                }
+                let a = self.ask(Dialog {
+                    instruction: "Framecut Setup is already open",
+                    content: "Finish or close the other window of Framecut Setup, then choose Retry.",
+                    buttons: &[(RETRY, "Retry")],
+                    default_button: RETRY,
+                    icon: Icon::Warning,
+                    ..Dialog::default()
+                });
+                if a.button != RETRY {
+                    return None;
+                }
+            }
+        }
+
         /// Waits until Framecut in `dir` isn't running. False when the user gives up (or, quiet,
-        /// right away).
+        /// after a moment).
         fn wait_until_closed(&mut self, dir: &Path) -> bool {
             loop {
                 let running = [APP_EXE, LAUNCHER]
@@ -175,7 +201,7 @@ mod app {
 
     pub fn main() -> i32 {
         win::init_process();
-        let opts = match parse(std::env::args_os().skip(1)) {
+        let mut opts = match parse(std::env::args_os().skip(1)) {
             Ok(o) => o,
             Err(e) => {
                 dialog::error(TITLE, "Unknown option", &e, Some(USAGE));
@@ -190,10 +216,31 @@ mod app {
             quiet: opts.quiet,
             log,
         };
+        // Started by a double click in the installation's folder, that is the current folder,
+        // and Windows deletes no folder that is somebody's current one: uninstalling would
+        // leave it. So be somewhere else, once `--dir` no longer depends on it.
+        opts.dir = opts.dir.map(|d| abs(&d));
+        let _ = std::env::set_current_dir(win::system_dir());
         ui.log(&format!(
             "framecut-setup {} {opts:?}",
             env!("CARGO_PKG_VERSION"),
         ));
+        // Verifying only reads. Anything else has the installation to itself, from the first look
+        // at what is installed on.
+        let _alone = if opts.mode == Mode::Verify {
+            None
+        } else {
+            match ui.claim() {
+                Some(alone) => Some(alone),
+                None => {
+                    return if ui.quiet {
+                        exit::RUNNING
+                    } else {
+                        cancelled(&mut ui)
+                    };
+                }
+            }
+        };
         remove_old_uninstallers();
         let code = match opts.mode {
             Mode::Install => install(&opts, &mut ui),
@@ -324,6 +371,22 @@ mod app {
         Ok(())
     }
 
+    /// Where to install: the folder asked for (`--dir`), else where Framecut is installed, else
+    /// (`None`) the default folder. There is one installation for each user, so asking for
+    /// another folder is an error, with the one there is; unless that one is gone (its folder
+    /// was deleted, or its drive isn't connected), or nobody could install or uninstall any more.
+    fn choose_dir(
+        asked: Option<PathBuf>,
+        registered: Option<&Installed>,
+    ) -> Result<Option<PathBuf>, &Installed> {
+        match (asked, registered) {
+            (Some(d), Some(r)) if !win::same_path(&d, &r.dir) && !win::is_gone(&r.dir) => Err(r),
+            (Some(d), _) => Ok(Some(d)),
+            (None, Some(r)) if !win::is_drive_missing(&r.dir) => Ok(Some(r.dir.clone())),
+            (None, _) => Ok(None),
+        }
+    }
+
     enum Kind {
         Install,
         Update(String),
@@ -358,10 +421,15 @@ mod app {
         };
         let manifest = payload.manifest();
         let registered = register::installed();
-        let dir = match (&opts.dir, &registered) {
-            (Some(d), Some(r))
-                if !win::is_within(&abs(d), &r.dir) || !win::is_within(&r.dir, &abs(d)) =>
-            {
+        let dir = match choose_dir(opts.dir.as_deref().map(abs), registered.as_ref()) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => match win::default_install_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    return ui.fail(exit::FAILED, "No folder for programs", &e.to_string(), None);
+                }
+            },
+            Err(r) => {
                 return ui.fail(
                     exit::BAD_FOLDER,
                     "Framecut is already installed",
@@ -373,15 +441,14 @@ mod app {
                     None,
                 );
             }
-            (Some(d), _) => abs(d),
-            (None, Some(r)) => r.dir.clone(),
-            (None, None) => match win::default_install_dir() {
-                Ok(d) => d,
-                Err(e) => {
-                    return ui.fail(exit::FAILED, "No folder for programs", &e.to_string(), None);
-                }
-            },
         };
+        let (registered, elsewhere) = match registered {
+            Some(r) if win::same_path(&r.dir, &dir) => (Some(r), None),
+            other => (None, other),
+        };
+        if let Some(r) = &elsewhere {
+            ui.log(&format!("{} is registered, but not there", r.dir.display()));
+        }
         if let Err(why) = check_folder(&dir, &manifest) {
             return ui.fail(
                 exit::BAD_FOLDER,
@@ -424,10 +491,18 @@ mod app {
         let place = dir.display().to_string();
         let verb = match &kind {
             Kind::Install => {
-                let content = format!(
+                let mut content = format!(
                     "Framecut will be installed for your account in:\n{place}\n\n\
                      No administrator rights are needed. Setup never changes your projects or media."
                 );
+                if let Some(r) = elsewhere.filter(|r| win::is_drive_missing(&r.dir)) {
+                    content.push_str(&format!(
+                        "\n\nThe Framecut {} in {} can't be reached: its drive isn't connected. To update \
+                         that one instead, connect the drive and start this setup again.",
+                        r.version,
+                        r.dir.display()
+                    ));
+                }
                 let a = ui.ask(Dialog {
                     instruction: &format!("Install Framecut {v}"),
                     content: &content,
@@ -906,6 +981,51 @@ mod app {
             let mut bad = OsString::from(r"C:\Users\x");
             bad.push(OsString::from_wide(&[0xD800]));
             assert!(check_folder(Path::new(&bad), &m).is_err());
+        }
+
+        /// An installation on a USB disk that isn't plugged in, or whose folder was deleted,
+        /// can't be uninstalled: it holds up no other.
+        #[test]
+        fn an_installation_out_of_reach_holds_up_no_other() {
+            let dir = std::env::temp_dir().join(format!("fc-setup-place-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let at = |dir: &Path| Installed {
+                dir: dir.to_path_buf(),
+                version: "1.0.0".into(),
+            };
+            let new = PathBuf::from(r"C:\Somewhere else\Framecut");
+            assert_eq!(choose_dir(None, None), Ok(None));
+            assert_eq!(choose_dir(Some(new.clone()), None), Ok(Some(new.clone())));
+
+            let here = at(&dir);
+            assert_eq!(choose_dir(None, Some(&here)), Ok(Some(dir.clone())));
+            assert_eq!(
+                choose_dir(Some(dir.clone()), Some(&here)),
+                Ok(Some(dir.clone()))
+            );
+            assert_eq!(choose_dir(Some(new.clone()), Some(&here)), Err(&here));
+
+            let deleted = at(&dir.join("deleted"));
+            assert_eq!(
+                choose_dir(None, Some(&deleted)),
+                Ok(Some(dir.join("deleted")))
+            );
+            assert_eq!(
+                choose_dir(Some(new.clone()), Some(&deleted)),
+                Ok(Some(new.clone()))
+            );
+
+            let missing = ('D'..='Z')
+                .map(|letter| PathBuf::from(format!(r"{letter}:\Framecut")))
+                .find(|p| win::is_drive_missing(p))
+                .expect("a free drive letter");
+            let unplugged = at(&missing);
+            assert_eq!(choose_dir(None, Some(&unplugged)), Ok(None));
+            assert_eq!(
+                choose_dir(Some(new.clone()), Some(&unplugged)),
+                Ok(Some(new))
+            );
+            fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]
