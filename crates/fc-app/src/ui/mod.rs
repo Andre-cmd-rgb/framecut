@@ -820,20 +820,20 @@ impl Workspace {
                 )),
             )
             // The viewer's header shows and switches the preview quality.
-            .when_some(self.decode_label(), |d, label| {
-                let gpu = self
-                    .surface
-                    .adapter_name()
-                    .map_or_else(String::new, |a| format!(" on {a}"));
+            .when_some(self.decode_status(), |d, status| {
                 d.child(
                     div()
                         .id("decode-status")
                         .px_1p5()
                         .whitespace_nowrap()
-                        .text_color(theme.text_dim)
-                        .child(label)
+                        .text_color(if status.dropping {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        })
+                        .child(status.text())
                         .tooltip(tooltip(
-                            format!("The frame on screen: its source and how it was decoded{gpu}"),
+                            status.help(self.surface.adapter_name().as_deref()),
                             None,
                         )),
                 )

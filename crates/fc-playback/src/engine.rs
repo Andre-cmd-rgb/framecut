@@ -116,6 +116,7 @@ impl Health {
         PlaybackHealth {
             at_risk: self.monitor.at_risk(),
             quality: self.quality,
+            dropping: self.monitor.dropping(),
         }
     }
 

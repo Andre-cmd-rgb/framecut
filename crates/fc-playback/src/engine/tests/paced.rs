@@ -312,7 +312,11 @@ fn at_risk_steps_quality_down_and_back_without_flapping() {
     let last = r.engine.shared.lock().next_decode - 1;
     r.counts.gate.hold_from(last + 1);
     r.step(31..=last);
-    let health = |at_risk, quality| PlaybackHealth { at_risk, quality };
+    let health = |at_risk, quality| PlaybackHealth {
+        at_risk,
+        quality,
+        dropping: false,
+    };
     let down = [
         health(true, PreviewQuality::Full),
         health(true, PreviewQuality::Reduced),
@@ -350,6 +354,41 @@ fn at_risk_steps_quality_down_and_back_without_flapping() {
     let events = r.engine.trace_events();
     let first = events.iter().find(|e| e.reduced).expect("a reduced frame");
     assert!(first.at_risk, "{first:?}");
+}
+
+#[test]
+fn frames_dropped_at_reduced_quality_are_reported() {
+    let r = paced(Screen {
+        scales: true,
+        ..Screen::default()
+    });
+    let changes = healthy_changes(&r);
+    let (seq, resolver) = timeline(&[("a.mov", 100_000)]);
+    r.engine.set_timeline(seq, resolver);
+    shown_first(&r);
+    r.engine.play();
+    let mut at = 30;
+    r.step(1..=at);
+    // Every other frame is passed over, twice at full quality and once more.
+    for _ in 0..3 {
+        r.filled();
+        at += 2;
+        r.move_to(at);
+        r.shown(at);
+    }
+    let last = *changes.lock().unwrap().last().unwrap();
+    assert_eq!(
+        last,
+        PlaybackHealth {
+            at_risk: true,
+            quality: PreviewQuality::Reduced,
+            dropping: true
+        }
+    );
+    r.engine.pause();
+    wait_until("nothing is wrong while paused", || {
+        changes.lock().unwrap().last() == Some(&PlaybackHealth::default())
+    });
 }
 
 #[test]
