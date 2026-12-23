@@ -909,7 +909,10 @@ impl Workspace {
     pub fn panel_key(&self, kind: PanelKind, cx: &App) -> u64 {
         let mut h = KeyHasher::new(kind);
         let dark = cx.global::<Theme>().dark;
-        h.add(dark).add(self.page as u8);
+        h.add(dark)
+            .add(self.page as u8)
+            .add(self.thumbnails.arrivals(kind))
+            .add(self.head_frames.arrivals(kind));
         match kind {
             PanelKind::Lanes => self.lanes_key(&mut h, cx),
             PanelKind::Ruler => self.ruler_key(&mut h),
@@ -981,7 +984,10 @@ impl Workspace {
                     .into_any_element()
             }
             PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),
-            PanelKind::Shots => self.render_shots(&theme, cx).into_any_element(),
+            PanelKind::Shots => {
+                let width = window.viewport_size().width;
+                self.render_shots(width, &theme, cx).into_any_element()
+            }
         }
     }
 

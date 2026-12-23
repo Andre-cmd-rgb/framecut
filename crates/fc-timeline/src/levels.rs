@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::model::Operation;
+use crate::operations::Operations;
 use crate::{Edge, EditError};
 
 /// A video clip's opacity and fades, saved as its `video.opacity` operation (version 1).
@@ -334,17 +335,26 @@ impl LevelKind {
         }
     }
 
+    /// Whether the operation this build reads holds a fade at `edge`.
+    fn has_fade(&self, operations: &[Operation], edge: Edge) -> bool {
+        self.position(operations)
+            .is_some_and(|i| operations[i].params.get(fade_key(edge)).is_some())
+    }
+
     /// Removes the fade at `edge`, for an edge made by cutting the clip.
-    pub(crate) fn drop_fade(&self, operations: &mut [Operation], edge: Edge) {
-        let key = match edge {
-            Edge::In => FADE_IN,
-            Edge::Out => FADE_OUT,
-        };
+    fn drop_fade(&self, operations: &mut [Operation], edge: Edge) {
         if let Some(i) = self.position(operations)
             && let Some(map) = operations[i].params.as_object_mut()
         {
-            map.remove(key);
+            map.remove(fade_key(edge));
         }
+    }
+}
+
+fn fade_key(edge: Edge) -> &'static str {
+    match edge {
+        Edge::In => FADE_IN,
+        Edge::Out => FADE_OUT,
     }
 }
 
@@ -364,10 +374,17 @@ fn set(map: &mut Map<String, Value>, key: &str, value: Option<Value>) {
 }
 
 /// Removes the fades at the edges a cut made: `Edge::Out` on a left piece, `Edge::In` on a
-/// right one.
-pub(crate) fn drop_fades(operations: &mut [Operation], edge: Edge) {
-    OPACITY.drop_fade(operations, edge);
-    GAIN.drop_fade(operations, edge);
+/// right one. A clip without fades keeps sharing its operations.
+pub(crate) fn drop_fades(operations: &mut Operations, edge: Edge) {
+    if [&OPACITY, &GAIN]
+        .iter()
+        .any(|k| k.has_fade(operations, edge))
+    {
+        operations.edit(|list| {
+            OPACITY.drop_fade(list, edge);
+            GAIN.drop_fade(list, edge);
+        });
+    }
 }
 
 /// Checks the opacity and gain operations this build reads.

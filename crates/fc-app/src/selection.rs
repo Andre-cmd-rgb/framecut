@@ -144,13 +144,10 @@ impl TimelineSelection {
     pub fn retain_existing(&mut self, seq: &Sequence) -> bool {
         let next = match &*self {
             TimelineSelection::None => TimelineSelection::None,
-            TimelineSelection::Clips(clips) => TimelineSelection::clips_from(
-                clips
-                    .iter()
-                    .copied()
-                    .filter(|id| seq.clip(*id).is_some())
-                    .collect(),
-            ),
+            TimelineSelection::Clips(clips) => {
+                let there = seq.clips_of(clips);
+                TimelineSelection::clips_from(there.into_iter().map(|(_, c)| c.id).collect())
+            }
             TimelineSelection::Transition(t) => {
                 if seq.transition(*t).is_some() {
                     TimelineSelection::Transition(*t)

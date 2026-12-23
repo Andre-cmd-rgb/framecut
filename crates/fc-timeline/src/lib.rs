@@ -34,6 +34,8 @@ mod identity;
 mod levels;
 mod math;
 mod model;
+mod operations;
+mod patch;
 mod query;
 mod rate;
 mod save;
@@ -54,6 +56,7 @@ pub use model::{
     Clip, FormatVersion, LinkGroup, MediaRef, Operation, Project, Sequence, Track, TrackFlags,
     TrackKind,
 };
+pub use operations::Operations;
 pub use query::{AudibleRange, Layer, Moment};
 pub use save::{DiskVersion, Expect, PortableFs, SaveFs, SaveOptions, Saved};
 pub use transition::{Alignment, Transition, TransitionId, TransitionKind, TransitionSpec};

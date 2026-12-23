@@ -18,6 +18,7 @@ use crate::generator::{ClipSource, Generator, is_no_media, no_media};
 use crate::history::History;
 use crate::identity::ProjectId;
 use crate::levels::{Gain, Opacity};
+use crate::operations::Operations;
 use crate::transition::{Transition, TransitionId};
 use crate::{EditError, NewClip, math};
 
@@ -284,7 +285,7 @@ impl Project {
                     }
                 }
             }
-            crate::validate::check_sequence(seq, &seen_media)?;
+            crate::validate::check_sequence(None, seq, |id| seen_media.contains(id))?;
         }
         self.dropped = dropped;
         self.ids.observe(max);
@@ -397,6 +398,33 @@ impl Sequence {
     /// The track holding clip `id`.
     pub fn track_of(&self, id: ClipId) -> Option<&Track> {
         self.tracks().find(|t| t.clips.iter().any(|c| c.id == id))
+    }
+
+    /// The clips `ids` with their tracks, in that order, without those that don't exist. One
+    /// pass over the timeline however many there are: for more than a few, looking each up with
+    /// [`Sequence::clip`] would read the whole timeline for every one.
+    pub fn clips_of(&self, ids: &[ClipId]) -> Vec<(&Track, &Clip)> {
+        let mut wanted: Vec<(ClipId, Option<(&Track, &Clip)>)> =
+            ids.iter().map(|id| (*id, None)).collect();
+        wanted.sort_unstable_by_key(|(id, _)| *id);
+        wanted.dedup_by_key(|(id, _)| *id);
+        let mut left = wanted.len();
+        for track in self.tracks() {
+            for clip in &track.clips {
+                if left == 0 {
+                    break;
+                }
+                if let Ok(i) = wanted.binary_search_by_key(&clip.id, |(id, _)| *id) {
+                    wanted[i].1 = Some((track, clip));
+                    left -= 1;
+                }
+            }
+        }
+        let found = |id: &ClipId| {
+            let i = wanted.binary_search_by_key(id, |(id, _)| *id).ok()?;
+            wanted[i].1
+        };
+        ids.iter().filter_map(found).collect()
     }
 
     pub fn transition(&self, id: TransitionId) -> Option<&Transition> {
@@ -535,6 +563,14 @@ impl Track {
         self.transitions.iter().find(|tr| tr.to == id)
     }
 
+    /// Whether a transition is at the in point of clip `id`, and at its out point.
+    pub fn joined(&self, id: ClipId) -> (bool, bool) {
+        (
+            self.transition_to(id).is_some(),
+            self.transition_from(id).is_some(),
+        )
+    }
+
     /// The timeline range `transition` covers, if it belongs to this track.
     pub fn transition_span(&self, transition: &Transition) -> Option<Range<Time>> {
         let from = self.clips.iter().find(|c| c.id == transition.from)?;
@@ -624,8 +660,8 @@ pub struct Clip {
     pub link: Option<LinkGroup>,
     /// Effects and grades in order, including the clip's opacity ([`Opacity`]) and gain
     /// ([`Gain`]). Unknown kinds are kept unchanged.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "no_operations")]
+    pub operations: Operations,
     /// What a generator clip draws instead of decoding `media`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generator: Option<Generator>,
@@ -635,6 +671,10 @@ pub struct Clip {
 
 fn one() -> Rational {
     Rational::ONE
+}
+
+fn no_operations(operations: &Operations) -> bool {
+    operations.is_empty()
 }
 
 impl Clip {
@@ -653,7 +693,7 @@ impl Clip {
             source_in: spec.source_in,
             speed: spec.speed,
             link,
-            operations: Vec::new(),
+            operations: Operations::default(),
             generator: generator.cloned(),
             extra: Map::new(),
         }
@@ -707,6 +747,32 @@ impl Clip {
     /// Source time for timeline time `t`, without a range check.
     pub(crate) fn map_to_source(&self, t: Time) -> Time {
         self.source_in + (t - self.timeline_start).scale(self.speed)
+    }
+
+    /// Equal in everything but where it is on the timeline. Destructures so a new field cannot
+    /// be missed.
+    pub fn eq_ignoring_start(&self, other: &Clip) -> bool {
+        let Clip {
+            id,
+            media,
+            timeline_start: _,
+            duration,
+            source_in,
+            speed,
+            link,
+            operations,
+            generator,
+            extra,
+        } = self;
+        *id == other.id
+            && *media == other.media
+            && *duration == other.duration
+            && *source_in == other.source_in
+            && *speed == other.speed
+            && *link == other.link
+            && *operations == other.operations
+            && *generator == other.generator
+            && *extra == other.extra
     }
 
     /// Equal in everything but the link group. Destructures so a new field cannot be missed.

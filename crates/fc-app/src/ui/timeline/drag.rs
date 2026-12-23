@@ -482,7 +482,6 @@ impl Workspace {
     /// Clips drawn away from their place because they are being moved.
     pub(super) fn drag_placements(&self) -> HashMap<ClipId, Placement> {
         let mut out = HashMap::new();
-        let seq = self.sequence();
         if let Some(TimelineDrag::Move {
             clip,
             delta,
@@ -493,12 +492,12 @@ impl Workspace {
         }) = &self.tl.drag
         {
             for id in moving {
-                if let (Some(c), Some(t)) = (seq.clip(*id), seq.track_of(*id)) {
+                if let Some((on, c)) = self.tl.cache.place(*id) {
                     out.insert(
                         *id,
                         Placement {
-                            track: if id == clip { *target } else { t.id() },
-                            start: c.timeline_start + *delta,
+                            track: if id == clip { *target } else { on.id },
+                            start: c.start + *delta,
                             duration: c.duration,
                         },
                     );

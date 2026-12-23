@@ -17,7 +17,8 @@
 //! one batch, leaves a gap between the trims (which removes the transition) or an overlap
 //! (which is refused).
 
-use std::collections::HashMap;
+use std::cell::LazyCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -30,8 +31,9 @@ use crate::levels::{
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionSpec};
 use crate::validate::{
-    AROUND_GENERATOR, AROUND_OPERATION, check_clip_shape, check_frame_rate, check_handles,
-    check_locks, check_nesting, check_operations, check_range, check_sequence, check_sync,
+    AROUND_GENERATOR, AROUND_OPERATION, check_clip_shape, check_content, check_frame_rate,
+    check_handles, check_last_clip, check_locks, check_nesting, check_operations, check_range,
+    check_sequence, check_sync,
 };
 use crate::{EditError, math};
 
@@ -510,15 +512,74 @@ pub(crate) fn apply_checked(
         created
             .removed_transitions
             .extend(work.reconcile_transitions());
-        work.normalize_links();
+        if links_changed(old, &work) {
+            work.normalize_links();
+        }
         check_locks(old, &work)?;
-        check_sequence(&work, &media.iter().map(|m| m.id).collect())?;
+        let known = LazyCell::new(|| media.iter().map(|m| m.id).collect::<HashSet<_>>());
+        check_sequence(Some(old), &work, |id| known.contains(id))?;
         check_handles(old, &work, media)?;
         if let Some(named) = rippled(old, edit)? {
             check_sync(old, &work, &named)?;
         }
     }
     Ok((work, created))
+}
+
+/// What [`apply_checked`] does, for a step of a batch that only sets values of one clip or puts
+/// clips after all others on their tracks: made in `cx.seq` itself, and only those clips need a
+/// look, so thousands of such steps don't copy and check the film thousands of times. `None`
+/// for any other edit, and where a locked or missing track may refuse it. On an error `cx.seq` may have
+/// changed; the batch discards it.
+fn apply_in_place(cx: &mut Cx<'_>, edit: &Edit) -> Result<Option<Created>, EditError> {
+    match edit {
+        Edit::SetOperations { clip, .. }
+        | Edit::SetGenerator { clip, .. }
+        | Edit::SetOpacity { clip, .. }
+        | Edit::SetGain { clip, .. } => {
+            let Ok((ti, ci)) = cx.seq.locate(*clip) else {
+                return Ok(None);
+            };
+            if cx.seq.tracks[ti].locked {
+                return Ok(None);
+            }
+            let created = apply(cx, edit)?;
+            let track = &cx.seq.tracks[ti];
+            check_content(track, &track.clips[ci], |id| {
+                find_media(cx.media, *id).is_ok()
+            })?;
+            Ok(Some(created))
+        }
+        Edit::Append { tracks, .. }
+        | Edit::PlaceGenerator {
+            tracks,
+            placement: Placement::Append,
+            ..
+        } => {
+            let Ok(targets) = cx.seq.target_tracks(tracks) else {
+                return Ok(None);
+            };
+            if targets.iter().any(|&ti| cx.seq.tracks[ti].locked) {
+                return Ok(None);
+            }
+            let created = apply(cx, edit)?;
+            for ti in targets {
+                check_last_clip(&cx.seq.tracks[ti], |id| find_media(cx.media, *id).is_ok())?;
+            }
+            Ok(Some(created))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a clip was added, removed, reordered or linked otherwise. A link group can only
+/// have become lonely if so: every edit and loading leave none.
+fn links_changed(old: &Sequence, new: &Sequence) -> bool {
+    old.tracks.len() != new.tracks.len()
+        || old.tracks.iter().zip(&new.tracks).any(|(a, b)| {
+            !Arc::ptr_eq(a, b)
+                && !(a.clips.iter().map(|c| c.link)).eq(b.clips.iter().map(|c| c.link))
+        })
 }
 
 /// For an edit that ripples later material, the clips it changes on purpose (which may move
@@ -899,7 +960,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             let (ti, ci) = cx.seq.locate(*clip)?;
             if cx.seq.tracks[ti].clips[ci].operations != *operations {
-                cx.seq.track_mut(ti).clips[ci].operations = operations.clone();
+                cx.seq.track_mut(ti).clips[ci].operations = operations.clone().into();
             }
             Ok(Created::default())
         }
@@ -995,8 +1056,14 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             let mut created = Created::default();
             for edit in edits {
-                let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
-                *cx.seq = next;
+                let step = match apply_in_place(cx, edit)? {
+                    Some(step) => step,
+                    None => {
+                        let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
+                        *cx.seq = next;
+                        step
+                    }
+                };
                 created.extend(step);
             }
             Ok(created)
@@ -1533,7 +1600,7 @@ impl Sequence {
             return Err(EditError::InvalidFade { clip: id });
         }
         let mut operations = clip.operations.clone();
-        level_kind.write(&mut operations, level);
+        operations.edit(|list| level_kind.write(list, level));
         if operations != clip.operations {
             self.track_mut(ti).clips[ci].operations = operations;
         }

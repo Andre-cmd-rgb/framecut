@@ -4,7 +4,11 @@ mod common;
 
 use common::{Fx, secs};
 use fc_core::FrameRate;
-use fc_timeline::{Edge, Edit, EditError, Gain, NewClip, Opacity, TrackFlags, TrackKind};
+use fc_timeline::{
+    Edge, Edit, EditError, Gain, Generator, NewClip, Opacity, Operation, Placement, TrackFlags,
+    TrackKind,
+};
+use serde_json::json;
 
 fn fx() -> Fx {
     Fx::new(FrameRate::FPS_24)
@@ -224,6 +228,118 @@ fn batches_report_what_they_created() {
     });
     assert_eq!(nested.clips.len(), 2);
     assert_eq!(fx.p.undo_label(), Some("Split"));
+}
+
+/// Steps that a batch makes in place do what they do on their own, and are refused for the
+/// same reasons, alone or after another step.
+#[test]
+fn a_batch_does_what_its_steps_do() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let title = |text: &str| Generator::title(1, json!({ "lines": [text] }));
+    let t = fx
+        .edit(Edit::PlaceGenerator {
+            tracks: vec![fx.v2],
+            placement: Placement::Append,
+            generator: title("One"),
+            duration: secs(3),
+        })
+        .clips[0];
+    let grade = |clip, ids: &[u64]| Edit::SetOperations {
+        clip,
+        operations: ids
+            .iter()
+            .map(|&id| Operation::new(id, "color.grade", 2, json!({ "exposure": 0.5 })))
+            .collect(),
+    };
+    let opacity = |clip, value, fade| Edit::SetOpacity {
+        clip,
+        opacity: Opacity::new(value).with_fades(secs(fade), secs(0)),
+    };
+    let gain = |clip, db| Edit::SetGain {
+        clip,
+        gain: Gain::new(db),
+    };
+    let append = |tracks: &[_], clip| Edit::Append {
+        tracks: tracks.to_vec(),
+        clip,
+    };
+    let titled = |tracks: &[_], generator| Edit::PlaceGenerator {
+        tracks: tracks.to_vec(),
+        placement: Placement::Append,
+        generator,
+        duration: secs(1),
+    };
+    let lock = |track, locked| Edit::SetTrackFlags {
+        track,
+        flags: TrackFlags {
+            locked,
+            ..TrackFlags::default()
+        },
+    };
+    let gone = fc_core::ClipId(999);
+    let edits = [
+        grade(v, &[1, 2]),
+        grade(v, &[1, 1]),
+        grade(gone, &[1]),
+        grade(gone, &[1, 1]),
+        opacity(v, 0.5, 1),
+        opacity(v, 1.0, 0), // no change
+        opacity(v, 0.5, 9),
+        opacity(v, f64::NAN, 0),
+        opacity(a, 0.5, 0),
+        gain(a, -6.0),
+        gain(v, -6.0),
+        Edit::SetGenerator {
+            clip: t,
+            generator: title("Two"),
+        },
+        Edit::SetGenerator {
+            clip: v,
+            generator: title("Two"),
+        },
+        append(&[fx.v1, fx.a1], fx.shot(10, 2)),
+        append(&[fx.v2], fx.shot(10, 2)),
+        append(&[fx.v1, fx.v1], fx.shot(10, 2)),
+        append(&[], fx.shot(10, 2)),
+        append(&[fx.v1], fx.shot(10, 0)),
+        append(
+            &[fx.v1],
+            NewClip::new(fc_core::MediaId(999), secs(0), secs(1)),
+        ),
+        append(&[fc_core::TrackId(999)], fx.shot(10, 2)),
+        titled(&[fx.v1], title("Three")),
+        titled(&[fx.a1], title("Three")),
+        lock(fx.v1, true),
+        lock(fx.v1, false),
+    ];
+    let mut refused = 0;
+    for first in &edits {
+        for second in &edits {
+            let mut one = fx.p.clone();
+            let alone = [first, second].map(|e| one.apply(0, e.clone()));
+            let mut both = fx.p.clone();
+            let edits = vec![first.clone(), second.clone()];
+            let batch = both.apply(0, Edit::Batch { edits });
+            match alone {
+                [Ok(a), Ok(b)] => {
+                    let batch = batch.unwrap_or_else(|e| panic!("{first:?}, {second:?}: {e}"));
+                    assert_eq!(batch.clips, [a.clips, b.clips].concat());
+                    assert_eq!(both.sequence(0), one.sequence(0), "{first:?}, {second:?}");
+                    // Two that change nothing leave nothing to undo.
+                    if both.sequence(0) != fx.p.sequence(0) {
+                        assert!(both.undo());
+                    }
+                }
+                [Err(e), _] | [Ok(_), Err(e)] => {
+                    assert_eq!(batch.unwrap_err(), e, "{first:?}, {second:?}");
+                    refused += 1;
+                }
+            }
+            assert_eq!(both.sequence(0), fx.p.sequence(0));
+        }
+    }
+    assert!(refused > 100, "{refused}");
 }
 
 /// Undo says what was changed, also where the edit writes a level and its fades together.

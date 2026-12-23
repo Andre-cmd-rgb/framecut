@@ -3,7 +3,7 @@
 //! and handlers run as for real input), several events before each drawn frame as a fast mouse
 //! or trackpad sends them, then prints one summary line per scenario on stdout and quits.
 //!
-//! It opens a window and drives it for about 20 seconds: run it only through
+//! It opens a window and drives it for about 50 seconds: run it only through
 //! `scripts/screen.sh`, on a release build, for example
 //! `FRAMECUT_UI_BENCH=1 target/release/framecut.exe stress.framecut` with a project from
 //! `examples/stress_project.rs`. `FRAMECUT_UI_BENCH=scrub,zoom` runs only those scenarios.
@@ -12,6 +12,12 @@
 //! - `scroll`: zoomed in, trackpad swipes along the timeline (pixel deltas).
 //! - `zoom`: Ctrl + trackpad zooming in and out around the pointer.
 //! - `scrub-zoomed`: the scrub zoomed in, with most clips off screen.
+//! - `drag`: zoomed in, a clip of V1 dragged back and forth.
+//! - `trim`: zoomed in, a cut of V1 dragged back and forth.
+//! - `selected`: the scroll with every clip selected.
+//! - `media`: trackpad swipes through the media browser.
+//! - `shots`: trackpad swipes along the Color page's shots.
+//! - `title`: typing into the first title that can be edited.
 //!
 //! ```text
 //! framecut-ui-bench: scenario=scrub frames=241 input_ms_p50=1.90 input_ms_p95=2.60 ...
@@ -24,13 +30,17 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, ScrollDelta, ScrollEvent, Window, WindowHandle, point, px,
+    Action, App, Bounds, Context, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, ScrollDelta, ScrollEvent, Window,
+    WindowHandle, point, px,
 };
 
 use crate::commands;
 use crate::stats::{self, Record};
-use crate::ui::timeline::RULER_H;
+use crate::titles::editable_title;
+use crate::ui::HEADER;
+use crate::ui::shots::SHOTS_H;
+use crate::ui::timeline::{RULER_H, VIDEO_ROW};
 use crate::workspace::Workspace;
 
 /// Time for the window to settle (probes, first thumbnails) before measuring.
@@ -41,8 +51,8 @@ const FRAMES: u32 = 240;
 const EVENTS_PER_FRAME: u32 = 4;
 /// Frames for one sweep of a scrub across the lanes and back.
 const SWEEP: u32 = 120;
-/// Zoom steps (×1.5 each) for the zoomed scenarios.
-const ZOOM_STEPS: u32 = 5;
+/// Seconds of film the zoomed scenarios show at most, however long the film is.
+const IN_VIEW: f64 = 20.0;
 
 pub fn requested() -> bool {
     std::env::var_os("FRAMECUT_UI_BENCH").is_some()
@@ -54,14 +64,26 @@ enum Scenario {
     Scroll,
     Zoom,
     ScrubZoomed,
+    Drag,
+    Trim,
+    Selected,
+    Media,
+    Shots,
+    Title,
 }
 
 impl Scenario {
-    const ALL: [Scenario; 4] = [
+    const ALL: [Scenario; 10] = [
         Scenario::Scrub,
         Scenario::Scroll,
         Scenario::Zoom,
         Scenario::ScrubZoomed,
+        Scenario::Drag,
+        Scenario::Trim,
+        Scenario::Selected,
+        Scenario::Media,
+        Scenario::Shots,
+        Scenario::Title,
     ];
 
     fn name(self) -> &'static str {
@@ -70,15 +92,32 @@ impl Scenario {
             Scenario::Scroll => "scroll",
             Scenario::Zoom => "zoom",
             Scenario::ScrubZoomed => "scrub-zoomed",
+            Scenario::Drag => "drag",
+            Scenario::Trim => "trim",
+            Scenario::Selected => "selected",
+            Scenario::Media => "media",
+            Scenario::Shots => "shots",
+            Scenario::Title => "title",
         }
     }
 
     fn zoomed(self) -> bool {
-        matches!(self, Scenario::Scroll | Scenario::ScrubZoomed)
+        matches!(
+            self,
+            Scenario::Scroll
+                | Scenario::ScrubZoomed
+                | Scenario::Drag
+                | Scenario::Trim
+                | Scenario::Selected
+        )
     }
 
-    fn scrubs(self) -> bool {
-        matches!(self, Scenario::Scrub | Scenario::ScrubZoomed)
+    /// Whether the button is held from its first frame to its last.
+    fn holds(self) -> bool {
+        matches!(
+            self,
+            Scenario::Scrub | Scenario::ScrubZoomed | Scenario::Drag | Scenario::Trim
+        )
     }
 }
 
@@ -86,7 +125,11 @@ struct Bench {
     scenarios: Vec<Scenario>,
     index: usize,
     frame: u32,
+    /// The timeline was zoomed for this scenario, and drawn so.
+    zoomed: bool,
     started: Instant,
+    /// Where the button went down, for the scenarios that hold a clip.
+    grab: gpui::Point<Pixels>,
 }
 
 /// Starts the bench on `window` if `FRAMECUT_UI_BENCH` asks for it.
@@ -106,7 +149,9 @@ pub fn start(window: WindowHandle<Workspace>, cx: &mut App) {
         scenarios,
         index: 0,
         frame: 0,
+        zoomed: false,
         started: Instant::now(),
+        grab: point(px(0.), px(0.)),
     };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SETTLE).await;
@@ -133,26 +178,65 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
         window.on_next_frame(move |window, cx| step(b, window, cx));
         return;
     }
-    if b.frame == 0 {
+    if !b.zoomed {
+        // Snapped to one edge after another, a clip would stand still for most frames.
+        let snaps = !matches!(scenario, Scenario::Drag | Scenario::Trim);
+        ws.update(cx, |ws, _| ws.tl.snapping = snaps);
+        let page: Box<dyn Action> = match scenario {
+            Scenario::Shots => Box::new(commands::ShowColorPage),
+            _ => Box::new(commands::ShowEditPage),
+        };
+        window.dispatch_action(page, cx);
         window.dispatch_action(Box::new(commands::ZoomToFit), cx);
         if scenario.zoomed() {
-            for _ in 0..ZOOM_STEPS {
+            let film = ws.read(cx).sequence().duration();
+            for _ in 0..zoom_steps(film.as_secs_f64()) {
                 window.dispatch_action(Box::new(commands::ZoomIn), cx);
             }
         }
+        if scenario == Scenario::Selected {
+            window.dispatch_action(Box::new(commands::SelectAll), cx);
+        }
+        // They run after this step: what is to be held is where the next frame draws it.
+        b.zoomed = true;
+        window.on_next_frame(move |window, cx| step(b, window, cx));
+        return;
+    }
+    if b.frame == 0 {
+        // Not before its page is drawn: changing pages takes the caret away.
+        let ready = scenario != Scenario::Title
+            || ws.update(cx, |ws, cx| type_into_a_title(ws, window, cx));
+        let Some(grab) = grab(scenario, ws.read(cx), lanes).filter(|_| ready) else {
+            b.index += 1;
+            b.zoomed = false;
+            window.on_next_frame(move |window, cx| step(b, window, cx));
+            return;
+        };
+        b.grab = grab;
         stats::collect(true);
         b.started = Instant::now();
     }
     stats::begin_input();
-    for e in events(scenario, b.frame, lanes) {
+    for e in events(scenario, b.frame, lanes, b.grab) {
         window.dispatch_event(e, cx);
+    }
+    if scenario == Scenario::Title {
+        // A line typed, then taken back.
+        let key = if (b.frame / 20).is_multiple_of(2) {
+            "a"
+        } else {
+            "backspace"
+        };
+        if let Ok(key) = Keystroke::parse(key) {
+            window.dispatch_keystroke(key, cx);
+        }
     }
     b.frame += 1;
     if b.frame > FRAMES {
-        if scenario.scrubs() {
+        if scenario.holds() {
             let up = MouseUpEvent {
                 button: MouseButton::Left,
-                position: scrub_point(b.frame, EVENTS_PER_FRAME, lanes),
+                position: held_point(scenario, FRAMES, 0, lanes, b.grab),
                 modifiers: Modifiers::default(),
                 click_count: 1,
             };
@@ -166,8 +250,26 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
         let _ = writeln!(std::io::stdout(), "{line}");
         b.index += 1;
         b.frame = 0;
+        b.zoomed = false;
     }
     window.on_next_frame(move |window, cx| step(b, window, cx));
+}
+
+/// How often to zoom in, from a film of `secs` seconds that fits, by 1.5 each time.
+fn zoom_steps(secs: f64) -> u32 {
+    (secs / IN_VIEW).log(1.5).ceil().max(0.0) as u32
+}
+
+/// Puts the caret into the first title on the timeline, if there is one.
+fn type_into_a_title(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> bool {
+    let mut clips = ws.sequence().tracks().flat_map(|t| t.clips());
+    let title = clips.find(|c| editable_title(c).is_some()).map(|c| c.id);
+    drop(clips);
+    if let Some(title) = title {
+        ws.select_clip(title, false, cx);
+        ws.edit_title_text(window, cx);
+    }
+    title.is_some()
 }
 
 /// Where the scrub is after `frame` frames and `event` events of the next: a triangle wave
@@ -184,18 +286,70 @@ fn ruler_y(lanes: Bounds<Pixels>) -> Pixels {
     lanes.origin.y - px(RULER_H / 2.0 + 1.0)
 }
 
-fn events(scenario: Scenario, frame: u32, lanes: Bounds<Pixels>) -> Vec<PlatformInput> {
+/// Where the pointer that holds the playhead or a clip is.
+fn held_point(
+    scenario: Scenario,
+    frame: u32,
+    event: u32,
+    lanes: Bounds<Pixels>,
+    grab: gpui::Point<Pixels>,
+) -> gpui::Point<Pixels> {
+    if !matches!(scenario, Scenario::Drag | Scenario::Trim) {
+        return scrub_point(frame, event, lanes);
+    }
+    // Back and forth over 10% of the lanes, which no clip's handles run out in.
+    let from = scrub_point(0, 0, lanes).x;
+    point(
+        grab.x + (scrub_point(frame, event, lanes).x - from) * 0.125,
+        grab.y,
+    )
+}
+
+/// Where to press for `scenario`: on a clip of V1 or its end, a third into the lanes. `None`
+/// when there is none.
+fn grab(scenario: Scenario, ws: &Workspace, lanes: Bounds<Pixels>) -> Option<gpui::Point<Pixels>> {
+    if !matches!(scenario, Scenario::Drag | Scenario::Trim) {
+        return Some(lanes.origin);
+    }
+    let video = |kind| kind == fc_timeline::TrackKind::Video;
+    let tracks = &ws.tl.cache.tracks;
+    let above = tracks
+        .iter()
+        .filter(|t| video(t.kind))
+        .count()
+        .checked_sub(1)?;
+    let row = (VIDEO_ROW * ws.tl.row_fill).floor();
+    let from = ws.tl.scale.scroll_frames;
+    let x = from + f64::from(f32::from(lanes.size.width)) / 3.0 / ws.tl.scale.px_per_frame;
+    let clip = tracks[above].clips.iter().find(|c| c.end_f > x)?;
+    let at = match scenario {
+        Scenario::Trim => clip.end_f,
+        _ => (clip.start_f + clip.end_f) / 2.0,
+    };
+    Some(point(
+        lanes.origin.x + px(((at - from) * ws.tl.scale.px_per_frame) as f32),
+        lanes.origin.y + px(row * (above as f32 + 0.75)),
+    ))
+}
+
+fn events(
+    scenario: Scenario,
+    frame: u32,
+    lanes: Bounds<Pixels>,
+    grab: gpui::Point<Pixels>,
+) -> Vec<PlatformInput> {
     let mut out = Vec::new();
     let middle = point(
         lanes.origin.x + lanes.size.width * 0.5,
         lanes.origin.y + px(20.),
     );
     match scenario {
-        Scenario::Scrub | Scenario::ScrubZoomed => {
+        Scenario::Scrub | Scenario::ScrubZoomed | Scenario::Drag | Scenario::Trim => {
+            let at = |frame, event| held_point(scenario, frame, event, lanes, grab);
             if frame == 0 {
                 out.push(PlatformInput::MouseDown(MouseDownEvent {
                     button: MouseButton::Left,
-                    position: scrub_point(0, 0, lanes),
+                    position: at(0, 0),
                     modifiers: Modifiers::default(),
                     click_count: 1,
                     first_mouse: false,
@@ -203,13 +357,46 @@ fn events(scenario: Scenario, frame: u32, lanes: Bounds<Pixels>) -> Vec<Platform
             }
             for e in 1..=EVENTS_PER_FRAME {
                 out.push(PlatformInput::MouseMove(MouseMoveEvent {
-                    position: scrub_point(frame, e, lanes),
+                    position: at(frame, e),
                     pressed_button: Some(MouseButton::Left),
                     modifiers: Modifiers::default(),
                 }));
             }
         }
-        Scenario::Scroll => {
+        // Typed instead.
+        Scenario::Title => {}
+        Scenario::Shots => {
+            // Swipes of 2 s each way, over the strip above the timeline's toolbar.
+            let sign = if (frame / 120).is_multiple_of(2) {
+                -1.0
+            } else {
+                1.0
+            };
+            let above = RULER_H + HEADER + SHOTS_H / 2.0;
+            for _ in 0..EVENTS_PER_FRAME {
+                out.push(PlatformInput::Scroll(ScrollEvent {
+                    position: point(middle.x, lanes.origin.y - px(above)),
+                    delta: ScrollDelta::Pixels(point(px(20.0 * sign), px(0.))),
+                    ..ScrollEvent::default()
+                }));
+            }
+        }
+        Scenario::Media => {
+            // Swipes of 2 s down and up, over the browser left of the viewer.
+            let sign = if (frame / 120).is_multiple_of(2) {
+                -1.0
+            } else {
+                1.0
+            };
+            for _ in 0..EVENTS_PER_FRAME {
+                out.push(PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(100.), lanes.origin.y * 0.5),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(20.0 * sign))),
+                    ..ScrollEvent::default()
+                }));
+            }
+        }
+        Scenario::Scroll | Scenario::Selected => {
             // Swipes of 2 s each way, 10 px per event (600 px a second).
             let sign = if (frame / 120).is_multiple_of(2) {
                 1.0
@@ -303,6 +490,15 @@ mod tests {
     use gpui::size;
 
     #[test]
+    fn zoomed_scenarios_show_as_much_of_a_long_film_as_of_a_short_one() {
+        for secs in [30.0, 160.0, 800.0, 4000.0, 7200.0] {
+            let shown = secs / 1.5f64.powi(zoom_steps(secs) as i32);
+            assert!(shown <= IN_VIEW && shown > IN_VIEW / 1.5, "{secs}: {shown}");
+        }
+        assert_eq!((zoom_steps(5.0), zoom_steps(0.0)), (0, 0), "all in view");
+    }
+
+    #[test]
     fn scrubs_sweep_the_middle_of_the_lanes_and_percentiles_pick_ranks() {
         let lanes = Bounds::new(point(px(100.), px(500.)), size(px(1000.), px(200.)));
         let x = |frame, event| f32::from(scrub_point(frame, event, lanes).x);
@@ -318,6 +514,15 @@ mod tests {
         assert_eq!(percentiles(&mut v), (3.0, 5.0, 5.0));
         assert_eq!(percentiles(&mut []), (0.0, 0.0, 0.0));
         let names: Vec<_> = Scenario::ALL.iter().map(|s| s.name()).collect();
-        assert_eq!(names, ["scrub", "scroll", "zoom", "scrub-zoomed"]);
+        assert_eq!(names[..4], ["scrub", "scroll", "zoom", "scrub-zoomed"]);
+        assert_eq!(names[4..8], ["drag", "trim", "selected", "media"]);
+        assert_eq!(names[8..], ["shots", "title"]);
+
+        // A held clip moves by an eighth of a scrub, and is let go where it was taken.
+        let grab = point(px(450.), px(600.));
+        let held = |frame| held_point(Scenario::Trim, frame, 0, lanes, grab);
+        assert_eq!(held(0), grab);
+        assert!(near(f32::from(held(SWEEP / 2).x), 550.0));
+        assert!(near(f32::from(held(FRAMES).x), 450.0));
     }
 }

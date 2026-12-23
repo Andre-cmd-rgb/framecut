@@ -27,7 +27,8 @@ pub fn data_dir() -> Option<PathBuf> {
     overridden().or_else(|| dirs::data_local_dir().map(|d| d.join("Framecut")))
 }
 
-/// `<cache dir>/Framecut`: probe and thumbnail caches. Safe to delete.
+/// `<cache dir>/Framecut`: probe, thumbnail and waveform caches (`cache_limits.rs` keeps them
+/// small). Safe to delete.
 pub fn cache_dir() -> Option<PathBuf> {
     match overridden() {
         Some(dir) => Some(dir.join("Cache")),

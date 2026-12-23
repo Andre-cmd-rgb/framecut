@@ -63,6 +63,7 @@ use crate::ui::inspector::InspectorUi;
 use crate::ui::menu::Menu;
 use crate::ui::palette::PaletteState;
 use crate::ui::panel::Panels;
+use crate::ui::shots::ShotList;
 use crate::ui::timecode_entry::TimecodeEntry;
 use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
@@ -220,7 +221,9 @@ pub struct Workspace {
     pub head_frames: ImageCache<HeadKey>,
     /// Imports, the browser's selection and its dialogs.
     pub bin: MediaBin,
-    /// The Color page's shot strip: its scroll, and the shot it last brought into view.
+    /// The Color page's shot strip: its shots, its scroll, and the shot it last brought into
+    /// view.
+    pub shots: ShotList,
     pub shots_scroll: ScrollHandle,
     /// The keyboard's place on the strip, which the current shot has.
     pub shots_focus: FocusHandle,
@@ -558,6 +561,7 @@ impl Workspace {
             thumbnails: ImageCache::new(POSTER_BYTES),
             head_frames: ImageCache::new(HEAD_FRAME_BYTES),
             bin,
+            shots: ShotList::default(),
             shots_scroll: ScrollHandle::new(),
             shots_focus: cx.focus_handle().tab_stop(true),
             shots_shown: None,
@@ -1312,7 +1316,6 @@ impl Workspace {
             self.source_transport.seek(Time::ZERO);
         }
         self.verify_when_opened(id);
-        self.library_rev += 1;
         self.set_viewer_mode(ViewerMode::Source, cx);
         cx.notify();
     }
@@ -1652,12 +1655,11 @@ impl Workspace {
         let at = self.live_time(ViewerMode::Timeline);
         let seq = self.sequence();
         let inside = |c: &Clip| c.timeline_start < at && at < c.timeline_end();
-        let selected: Vec<ClipId> = self
-            .selection
-            .clips()
-            .iter()
-            .copied()
-            .filter(|id| seq.clip(*id).is_some_and(inside))
+        let selected: Vec<ClipId> = seq
+            .clips_of(self.selection.clips())
+            .into_iter()
+            .filter(|(_, c)| inside(c))
+            .map(|(_, c)| c.id)
             .collect();
         let targets = if selected.is_empty() {
             let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();

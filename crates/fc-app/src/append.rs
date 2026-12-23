@@ -13,7 +13,7 @@
 //! and the marks, and the timeline keeps the same time in view.
 
 use fc_core::{FrameRate, Rounding, Time, TrackId};
-use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
+use fc_timeline::{Edit, NewClip, Sequence, Track, TrackKind};
 use gpui::{ClickEvent, Context, Window};
 
 use crate::commands;
@@ -329,12 +329,8 @@ impl Workspace {
         let Some(created) = self.apply_edit(edit, cx) else {
             return;
         };
-        let end = created
-            .clips
-            .iter()
-            .filter_map(|id| self.sequence().clip(*id))
-            .map(Clip::timeline_end)
-            .max();
+        let made = self.sequence().clips_of(&created.clips);
+        let end = made.iter().map(|(_, c)| c.timeline_end()).max();
         self.selection = TimelineSelection::clips_from(created.clips);
         if let Some(end) = end {
             self.seek_timeline(end, cx);

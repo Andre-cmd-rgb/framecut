@@ -395,6 +395,9 @@ fn record(
     if st.health.monitor.shown(shown) == Some(true) {
         st.trace.risk_entries += 1;
     }
+    if !st.trace.keeps_frames {
+        return st.health.changed();
+    }
     let runs = q.slot.requests.iter().enumerate();
     let runs = runs.filter(|(i, r)| !q.slot.requests[..*i].iter().any(|o| o.run == r.run));
     let event = TraceEvent {
