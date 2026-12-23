@@ -514,9 +514,10 @@ impl Shared {
 
 /// Plays a timeline into a [`VideoSink`]. Dropping it stops every thread.
 ///
-/// Control calls never wait for the decoder, the viewer or the audio device. The position
-/// and health listeners are called without engine locks held, so they may call back into the
-/// engine, but they must not drop the last handle to it.
+/// Control calls never wait for the decoder, the viewer or the audio device. The health and
+/// device listeners are called without engine locks held, so they may call back into the
+/// engine, but they must not drop the last handle to it. The position listener must do neither
+/// ([`Engine::on_position`]).
 pub struct Engine {
     /// Dropped (and its worker joined) before `shared`, which the worker calls back into.
     _titles: Arc<TitlePrep>,
