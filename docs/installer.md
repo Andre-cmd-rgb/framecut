@@ -53,7 +53,8 @@ is replaced last, in one step: when the power fails or someone ends setup halfwa
 of any setup, or the uninstaller, still knows every file either version put there. Files that
 already match are left alone (a repair of an intact installation writes nothing; an update
 rewrites only what changed). Files of the old version the new one lacks are removed. Setup asks
-to close Framecut first and retries.
+to close Framecut first and retries. Only one setup or uninstaller works at a time; a second one
+asks to finish the first.
 
 **What setup never touches.** It replaces or removes only files the installation's
 `manifest.txt` lists (plus the manifest and the cached setup), checked before anything is
@@ -107,9 +108,9 @@ uninstall.exe --uninstall | --repair | --maintain | --verify [--quiet] [--log <f
 ```
 
 `--quiet` (or `/S`) shows no dialogs; the exit code tells the result (`fc_installer::exit`:
-0 done, 3 cancelled, 4 Framecut is running, 5 a newer version is installed, 6 damaged files
-found by `--verify`, 7 incomplete, 8 unusable folder). For the setup, `--dir` chooses the
-folder of a new installation; for `uninstall.exe` it names the installation to act on, which
+0 done, 3 cancelled, 4 Framecut or another setup is running, 5 a newer version is installed,
+6 damaged files found by `--verify`, 7 incomplete, 8 unusable folder). For the setup, `--dir`
+chooses the folder of a new installation; for `uninstall.exe` it names the installation to act on, which
 must hold a readable `manifest.txt` or be the registered one (else exit 1, nothing changed).
 For support: `uninstall.exe --verify` checks every file's SHA-256.
 

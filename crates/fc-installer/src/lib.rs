@@ -39,7 +39,7 @@ pub mod exit {
     pub const FAILED: i32 = 1;
     pub const USAGE: i32 = 2;
     pub const CANCELLED: i32 = 3;
-    /// Framecut is running; close it and try again.
+    /// Framecut, or another setup, is running; close it and try again.
     pub const RUNNING: i32 = 4;
     /// A newer version is installed and `--allow-downgrade` wasn't given.
     pub const NEWER_INSTALLED: i32 = 5;

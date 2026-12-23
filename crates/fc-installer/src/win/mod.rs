@@ -14,15 +14,18 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, SYSTEMTIME,
+};
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
     FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramFiles,
@@ -198,6 +201,40 @@ pub fn is_in_use(path: &Path) -> bool {
     }
 }
 
+/// Kept by the one setup or uninstaller at work in this Windows session, until it is dropped or
+/// the process ends. Two at once would delete each other's unpacked and replaced files.
+#[derive(Debug)]
+pub struct OnlyOne(HANDLE);
+
+impl OnlyOne {
+    /// `None` while another process (or another part of this one) has it.
+    pub fn claim() -> Option<OnlyOne> {
+        OnlyOne::claim_as(r"Local\Framecut-Setup")
+    }
+
+    fn claim_as(name: &str) -> Option<OnlyOne> {
+        let name = wide(name);
+        // SAFETY: a NUL-terminated name; the last error is read right after the call.
+        let (handle, existed) = unsafe {
+            let handle = CreateMutexW(null(), 0, name.as_ptr());
+            (handle, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
+        // Its existence is the claim: whoever opens it first has it. Should Windows not create it
+        // at all, setup works without.
+        let claim = OnlyOne(handle);
+        (handle.is_null() || !existed).then_some(claim)
+    }
+}
+
+impl Drop for OnlyOne {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a handle this value owns.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 /// Today as `YYYYMMDD` (Add/Remove Programs' install date).
 pub fn today() -> String {
     // SAFETY: GetLocalTime fills the struct.
@@ -255,6 +292,19 @@ mod tests {
         assert!(!resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"));
         assert!(!same_path(&real, &dir.join("Real")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_setup_at_a_time() {
+        let name = format!(r"Local\fc-installer-test-{}", std::process::id());
+        let first = OnlyOne::claim_as(&name).expect("nobody has it");
+        assert!(OnlyOne::claim_as(&name).is_none());
+        assert!(
+            OnlyOne::claim_as(&name).is_none(),
+            "a refused claim leaves it"
+        );
+        drop(first);
+        assert!(OnlyOne::claim_as(&name).is_some());
     }
 
     #[test]

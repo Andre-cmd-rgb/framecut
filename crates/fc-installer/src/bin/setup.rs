@@ -38,7 +38,7 @@ mod app {
     use fc_installer::manifest::{Depth, Manifest};
     use fc_installer::payload::Payload;
     use fc_installer::win::dialog::{self, Answer, Dialog, Dismiss, Icon, ProgressSink};
-    use fc_installer::win::{self, register};
+    use fc_installer::win::{self, OnlyOne, register};
     use fc_installer::{exit, version};
 
     const TITLE: &str = "Framecut Setup";
@@ -144,6 +144,31 @@ mod app {
             }
         }
 
+        /// Waits until no other setup or uninstaller is open. `None` when the user gives up (or,
+        /// quiet, right away).
+        fn claim(&mut self) -> Option<OnlyOne> {
+            loop {
+                if let Some(alone) = OnlyOne::claim() {
+                    return Some(alone);
+                }
+                self.log("another setup is running");
+                if self.quiet {
+                    return None;
+                }
+                let a = self.ask(Dialog {
+                    instruction: "Framecut Setup is already open",
+                    content: "Finish or close the other window of Framecut Setup, then choose Retry.",
+                    buttons: &[(RETRY, "Retry")],
+                    default_button: RETRY,
+                    icon: Icon::Warning,
+                    ..Dialog::default()
+                });
+                if a.button != RETRY {
+                    return None;
+                }
+            }
+        }
+
         /// Waits until Framecut in `dir` isn't running. False when the user gives up (or, quiet,
         /// after a moment).
         fn wait_until_closed(&mut self, dir: &Path) -> bool {
@@ -194,6 +219,22 @@ mod app {
             "framecut-setup {} {opts:?}",
             env!("CARGO_PKG_VERSION"),
         ));
+        // Verifying only reads. Anything else has the installation to itself, from the first look
+        // at what is installed on.
+        let _alone = if opts.mode == Mode::Verify {
+            None
+        } else {
+            match ui.claim() {
+                Some(alone) => Some(alone),
+                None => {
+                    return if ui.quiet {
+                        exit::RUNNING
+                    } else {
+                        cancelled(&mut ui)
+                    };
+                }
+            }
+        };
         remove_old_uninstallers();
         let code = match opts.mode {
             Mode::Install => install(&opts, &mut ui),
