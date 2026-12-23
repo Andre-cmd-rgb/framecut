@@ -471,6 +471,8 @@ Two modes, shown as a `segmented` control with icons at the left of the timeline
 | Drag a clip edge | trim, leaving a gap or filling one (as today) | ripple trim |
 | `Ctrl`+drag a clip edge | ripple trim | trim without ripple |
 | Drag the middle of a cut | roll | roll |
+| Drag media onto the lanes (4.2) | place it over what is there | same |
+| `Ctrl` while dragging media | insert it; later clips move right | same |
 | `Alt` during any drag | snapping off (as today) | same |
 
 Resolve users get `A`, `T`, and the same zones; Final Cut users get slip on the body in the trim tool. Tooltips: `Select mode` `A`; `Trim mode: edges ripple, clip bodies slip` `T`.
@@ -513,6 +515,15 @@ TimelineDrag::Slip { clip, start_x, delta, limit: Option<EditError> }
 5. Release: apply the edit with the kept delta. Zero delta: nothing, no undo step.
 
 **Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. Pressing on a selected clip without dragging keeps the selection.
+
+**Media onto the timeline** (`ui/timeline/media_drag.rs`). A row or tile of the media browser, or the picture in the source viewer, dragged onto the lanes does what Append, Insert and Overwrite do (`append.rs`: the marked range, linked sound, the timeline's rate from the first shot), for the place under the pointer. It starts at the pointer's frame. It is one undo step; what was placed is selected, and the playhead and the viewer stay.
+
+- **Tracks:** a video track takes the picture, and its sound goes on the audio track of the same number, else on the first that isn't locked. An audio track takes the sound alone. Music and voice held over a video track go to the audio track the commands choose.
+- **New tracks:** while media is held, a strip like the Toolbox's (2.1) stands above the lanes for a picture, `New video track`, and one below them for a sound, `New audio track`. A new video track replaces nothing: unless the audio track of its number is there, open and empty, one is added for the sound, and both strips light up.
+- **`Ctrl`** (`Cmd` on macOS) inserts instead of placing over what is there. It can be pressed and let go of during the drag. `Ctrl` or `Shift` held at the press change the selection, as ever.
+- **Several selected** go in one after the other, in the browser's order. Pressed without a drag, the clip under the pointer is the only one selected when the button is let go.
+- **Refused:** a clip that is still being read, missing, replaced or without sound for an audio track, and a locked track, say why in the status bar and in the label at the pointer, which otherwise names what is held until it is over a place that takes it. Dropped there, nothing changes and the reason stays as a message.
+- Start and end snap (4.4). At the left and right edge of the lanes (28 px), the timeline scrolls, for the Toolbox's rows too. The wheel, zoom, `Esc` and a drop elsewhere are as for the Toolbox (1.6).
 
 This replaces the hand-written clamps in `timeline_drag_move` (media length, neighbor, one frame minimum): the model's own checks decide, including handles under a transition, which the hand-written clamps don't know.
 

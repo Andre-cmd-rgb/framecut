@@ -5,30 +5,21 @@
 //! says why it can't be. Next to the pointer the tool is named until it is over a place that
 //! takes it. A drop does what the row's command does, for the place under the pointer.
 
-use fc_core::{ClipId, Rounding, Time, TrackId};
+use fc_core::{ClipId, Time, TrackId};
 use fc_timeline::{Sequence, Track, TrackKind};
-use gpui::{
-    AnyElement, Context, CursorStyle, Div, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Window, canvas, div, prelude::*, px,
-};
+use gpui::{Context, CursorStyle, Div, Modifiers, MouseDownEvent, Pixels, Point, Window};
 
-use super::{DRAG_START_PX, RULER_H, TimelineDrag};
+use super::held::{Place, View, drop_cursor, name_at, start_at};
+use super::{DRAG_START_PX, TimelineDrag};
 use crate::theme::Theme;
-use crate::timescale::{TimeScale, snap_range, snap_to_frame};
+use crate::timescale::TimeScale;
 use crate::titles::{Onto, whole_frames};
 use crate::toolbox::{Makes, Tool};
 use crate::transitions::plan_add;
-use crate::ui::{TEXT_SMALL, TEXT_TINY, TEXT_XS, icon};
 use crate::workspace::{Page, Workspace};
 
 /// How near the pointer has to be to a cut, in pixels.
 const CUT_PX: f64 = 12.0;
-/// The strip above the lanes that takes a drop on a new track.
-pub(super) const STRIP_H: f32 = 16.0;
-/// Where the held tool's name is from the pointer, and the room kept for it at the edges of
-/// the window.
-const NAME_AT: (f32, f32) = (14.0, 12.0);
-const NAME_ROOM: (f32, f32) = (190.0, 48.0);
 
 /// A tool held by the mouse.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,16 +27,13 @@ pub struct ToolDrag {
     pub(super) tool: Tool,
     start: Point<Pixels>,
     /// The pointer.
-    at: Point<Pixels>,
+    pub(super) at: Point<Pixels>,
     /// It has moved far enough to be a drag.
     active: bool,
     /// What was in view when `over` was worked out.
-    view: View,
+    pub(super) view: View,
     pub(super) over: Over,
 }
-
-/// The page, the timeline's zoom and horizontal scroll, and its vertical scroll.
-type View = (Page, TimeScale, f32);
 
 /// What a tool is held over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,19 +48,9 @@ pub(super) enum Over {
     NewTrack(Time),
 }
 
-/// Where the pointer is on the timeline panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// Above the lanes: the strip for a new track and the ruler over it.
-    Above,
-    Lane(TrackId),
-    /// Under the last lane.
-    Below,
-}
-
 impl ToolDrag {
     /// A title or a solid color, which can also go on a new track.
-    fn takes_new_track(&self) -> bool {
+    pub(super) fn takes_new_track(&self) -> bool {
         matches!(self.tool.makes(), Makes::Graphic(_))
     }
 }
@@ -119,16 +97,8 @@ fn over(
         Place::Lane(_) | Place::Below => return (Over::Astray, None),
     };
     let rate = seq.frame_rate();
-    let mut at = scale.time_at_x(x.max(0.0), Rounding::Nearest);
-    let mut met = None;
-    if let Some((targets, threshold)) = snap {
-        let length = whole_frames(rate, graphic.seconds());
-        let (to, hit) = snap_range(at, length, targets, threshold);
-        // Its end may meet a target only with its start before zero.
-        if to >= Time::ZERO {
-            (at, met) = (snap_to_frame(to, rate, Rounding::Nearest), hit);
-        }
-    }
+    let length = whole_frames(rate, graphic.seconds());
+    let (at, met) = start_at(scale, x, length, rate, snap);
     (
         track.map_or(Over::NewTrack(at), |t| Over::Track(t, at)),
         met,
@@ -150,55 +120,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn timeline_view(&self) -> View {
-        (self.page, self.tl.scale, self.tl.scroll_y)
-    }
-
-    /// The timeline moved under a tool held still (the wheel, a zoom, playback) or another page
-    /// was opened: it is over another place now. Called once per drawn frame.
-    pub(crate) fn follow_held_tool(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let view = self.timeline_view();
-        let moved = self.held_tool().filter(|drag| drag.view != view);
-        if let Some(at) = moved.map(|drag| drag.at) {
-            self.tool_drag_move(at, window.modifiers(), cx);
-        }
-    }
-
     /// The tool on its way to the timeline.
     pub(super) fn held_tool(&self) -> Option<&ToolDrag> {
         match &self.tl.drag {
             Some(TimelineDrag::Tool(drag)) if drag.active => Some(drag),
             _ => None,
         }
-    }
-
-    /// How high the strip for a new track is now: it is there only for what can go on it.
-    pub(super) fn new_track_strip_height(&self) -> f32 {
-        let shown = self.held_tool().is_some_and(ToolDrag::takes_new_track);
-        if shown { STRIP_H } else { 0.0 }
-    }
-
-    /// Where `pos` is on the timeline, and how far from the lanes' left edge.
-    fn place_at(&self, pos: Point<Pixels>) -> Option<(Place, f64)> {
-        let lanes = self.tl.lanes.get();
-        let left = lanes.left() - px(self.track_header_width() + 1.0);
-        // The lanes' recorded bounds move with the vertical scroll.
-        let top = lanes.top() + px(self.tl.scroll_y);
-        let above = top - px(self.new_track_strip_height() + 1.0 + RULER_H);
-        let inside = pos.x >= left
-            && pos.x < lanes.right()
-            && pos.y >= above
-            && pos.y < top + px(self.tl.view_h);
-        if !inside {
-            return None;
-        }
-        let place = if pos.y < top {
-            Place::Above
-        } else {
-            self.row_at_y(pos.y)
-                .map_or(Place::Below, |(track, _)| Place::Lane(track))
-        };
-        Some((place, self.lanes_x(pos.x)))
     }
 
     pub(super) fn tool_drag_move(
@@ -221,13 +148,14 @@ impl Workspace {
         // Alt flips snapping while it is held.
         let snap = self.tl.snapping != modifiers.alt;
         let snap = snap.then(|| (self.tl.edit.targets.as_slice(), self.snap_threshold()));
-        let place = self.place_at(pos).filter(|_| self.page == Page::Edit);
+        let place = self.place_at(pos);
         let (now, met) = place.map_or((Over::Away, None), |place| {
             over(tool, self.sequence(), &self.tl.scale, place, snap)
         });
         if let Some(TimelineDrag::Tool(drag)) = &mut self.tl.drag {
             drag.over = now;
         }
+        self.scroll_at_edges(place.map(|(_, x)| x), cx);
         if first || now != was || met != self.tl.edit.snapped {
             self.preview_tool(tool, now, cx);
             self.tl.edit.snapped = met;
@@ -274,13 +202,6 @@ impl Workspace {
         }
     }
 
-    /// The button that held the tool was let go: where that was counts, not the last place it
-    /// was seen over. Outside the window that is nowhere.
-    fn tool_released(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.timeline_drag_move(e.position, e.modifiers, cx);
-        self.root_mouse_up(e, window, cx);
-    }
-
     /// The tool was let go.
     pub(super) fn drop_tool(&mut self, drag: ToolDrag, cx: &mut Context<Self>) {
         // A click, or another page was opened meanwhile.
@@ -307,152 +228,48 @@ impl Workspace {
 
     /// The strip above the lanes that stands for a new track, while something that can go on
     /// one is held.
-    pub(super) fn new_track_strip(&self, theme: &Theme) -> Option<Div> {
+    pub(super) fn tool_strip(&self, theme: &Theme) -> Option<Div> {
         let drag = self.held_tool().filter(|drag| drag.takes_new_track())?;
-        let at = match drag.over {
-            Over::NewTrack(at) => Some(at),
+        let clip = match (drag.tool.makes(), drag.over) {
+            (Makes::Graphic(graphic), Over::NewTrack(at)) => {
+                let length = whole_frames(self.rate(), graphic.seconds());
+                let scale = &self.tl.scale;
+                Some((scale.x_of(at), scale.width_of(length)))
+            }
             _ => None,
         };
-        let clip = at.map(|at| {
-            let seconds = match drag.tool.makes() {
-                Makes::Graphic(graphic) => graphic.seconds(),
-                Makes::Transition(_) => 0,
-            };
-            let left = self.tl.scale.x_of(at).round() as f32;
-            let width = self.tl.scale.width_of(whole_frames(self.rate(), seconds));
-            div()
-                .absolute()
-                .top(px(1.))
-                .bottom(px(1.))
-                .left(px(left))
-                .w(px((width as f32 - 1.0).max(2.0)))
-                .rounded(px(2.))
-                .bg(theme.clip_title)
-        });
-        let strip = div()
-            .flex_none()
-            .h(px(STRIP_H))
-            .flex()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(if at.is_some() {
-                theme.accent_soft
-            } else {
-                theme.bar
-            })
-            .child(
-                div()
-                    .w(px(self.track_header_width()))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_size(px(TEXT_TINY))
-                    .text_color(if at.is_some() {
-                        theme.accent_text
-                    } else {
-                        theme.text_muted
-                    })
-                    .child("New video track"),
-            )
-            .child(div().w(px(1.)).h_full().flex_none().bg(theme.border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .relative()
-                    .overflow_hidden()
-                    .children(clip),
-            );
-        Some(strip)
+        let clips = clip.into_iter().collect();
+        Some(self.track_strip(TrackKind::Video, clips, theme.clip_title, theme))
     }
 
-    /// Over the whole window while a tool is held: the pointer says whether a drop there does
-    /// something, and nothing else lights up under it. The wheel still scrolls the timeline.
-    pub(crate) fn render_held_tool(
+    /// The pointer while a tool is held, and the tool's name until it is over a place that
+    /// takes it.
+    pub(super) fn render_held_tool(
         &self,
         theme: &Theme,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<(CursorStyle, Option<Div>)> {
         let drag = self.held_tool()?;
         let lands = self.tool_lands();
-        let cursor = match drag.over {
-            Over::Away => CursorStyle::ClosedHand,
-            _ if lands => CursorStyle::DragCopy,
-            _ => CursorStyle::OperationNotAllowed,
+        let goes = match drag.over {
+            // It is on one: the status bar says why it can't go there.
+            Over::Cut(_) | Over::Track(..) | Over::NewTrack(_) => None,
+            _ if drag.takes_new_track() => Some("Drop on a video track"),
+            _ => Some("Drop on a cut"),
         };
         let name = (!lands).then(|| {
-            let goes = match drag.over {
-                // It is on one: the status bar says why it can't go there.
-                Over::Cut(_) | Over::Track(..) | Over::NewTrack(_) => None,
-                _ if drag.takes_new_track() => Some("Drop on a video track"),
-                _ => Some("Drop on a cut"),
-            };
-            let size = window.viewport_size();
-            let left = (drag.at.x + px(NAME_AT.0)).min(size.width - px(NAME_ROOM.0));
-            let top = (drag.at.y + px(NAME_AT.1)).min(size.height - px(NAME_ROOM.1));
-            div()
-                .absolute()
-                .left(left)
-                .top(top)
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.bar)
-                .shadow_md()
-                .whitespace_nowrap()
-                .child(icon(drag.tool.icon(), 14., theme.text_muted))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(TEXT_SMALL)).child(drag.tool.label()))
-                        .children(goes.map(|goes| {
-                            div()
-                                .text_size(px(TEXT_XS))
-                                .text_color(theme.text_dim)
-                                .child(goes)
-                        })),
-                )
+            let (glyph, label) = (drag.tool.icon(), drag.tool.label());
+            name_at(
+                drag.at,
+                glyph,
+                label,
+                goes.map(Into::into),
+                false,
+                theme,
+                window,
+            )
         });
-        // The window's own events: an element hears of none while the pointer is outside the
-        // window, nor of the button after a key until the pointer moves.
-        let moved = cx.listener(Self::root_mouse_move);
-        let released = cx.listener(Self::tool_released);
-        let pointer = canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                    if phase.capture() {
-                        moved(e, window, cx);
-                    }
-                });
-                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
-                    if phase.capture() && e.button == MouseButton::Left {
-                        released(e, window, cx);
-                    }
-                });
-            },
-        );
-        Some(
-            div()
-                .id("held-tool")
-                .absolute()
-                .inset_0()
-                .block_mouse_except_scroll()
-                .cursor(cursor)
-                .child(pointer.absolute().size_0())
-                .children(name)
-                .into_any_element(),
-        )
+        Some((drop_cursor(drag.over == Over::Away, lands), name))
     }
 }
 

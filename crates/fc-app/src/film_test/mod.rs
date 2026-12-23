@@ -295,7 +295,7 @@ impl Desk {
             video: item.has_video,
             audio: item.has_audio,
         };
-        for edit in placement(self.sequence(), &[(streams, part)], Place::Append).unwrap() {
+        for edit in placement(self.sequence(), &[(streams, part)], None, Place::Append).unwrap() {
             self.apply(edit);
         }
     }

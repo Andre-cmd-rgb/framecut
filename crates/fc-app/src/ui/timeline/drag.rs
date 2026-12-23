@@ -12,6 +12,7 @@ use super::DRAG_START_PX;
 use super::edge::{EdgeDrag, EdgeKind};
 use super::headers::Renaming;
 use super::lanes::LaneTrack;
+use super::media_drag::MediaDrag;
 use super::move_drag::{Block, Blocked, landing};
 use super::scrub::Scrub;
 use super::tool_drag::ToolDrag;
@@ -45,10 +46,12 @@ pub enum TimelineDrag {
     Edge(EdgeDrag),
     /// A row of the Toolbox.
     Tool(ToolDrag),
+    /// Clips from the media browser or the source viewer.
+    Media(MediaDrag),
 }
 
 impl TimelineDrag {
-    /// A clip, an edge or a tool is held (not the playhead).
+    /// A clip, an edge, a tool or media is held (not the playhead).
     pub(super) fn edits(&self) -> bool {
         *self != TimelineDrag::Playhead
     }
@@ -76,6 +79,8 @@ pub struct EditUi {
     preview: PreviewCache,
     /// Its result, for edges and transitions (a moved clip is drawn over the project's).
     pub(super) shown: Option<Shown>,
+    /// The clips it would add from the media browser, drawn as selected.
+    pub(super) placed: Vec<ClipId>,
     /// Transitions it would remove, drawn as going.
     pub(super) removing: Vec<TransitionId>,
     /// Why it goes no further, while the pointer is past the limit.
@@ -122,6 +127,7 @@ impl EditUi {
     fn end(&mut self) {
         self.preview.clear();
         self.shown = None;
+        self.placed.clear();
         self.removing.clear();
         self.limit = None;
         self.snapped = None;
@@ -265,6 +271,7 @@ impl Workspace {
             Some(TimelineDrag::Move { .. }) => self.clip_drag_move(pos, modifiers, cx),
             Some(TimelineDrag::Edge(_)) => self.edge_drag_move(pos.x, modifiers, cx),
             Some(TimelineDrag::Tool(_)) => self.tool_drag_move(pos, modifiers, cx),
+            Some(TimelineDrag::Media(_)) => self.media_drag_move(pos, modifiers, cx),
         }
     }
 
@@ -461,8 +468,10 @@ impl Workspace {
         if let Some(edit) = edit {
             self.apply_edit(edit, cx);
         }
-        if let TimelineDrag::Tool(drag) = drag {
-            self.drop_tool(drag, cx);
+        match drag {
+            TimelineDrag::Tool(drag) => self.drop_tool(drag, cx),
+            TimelineDrag::Media(drag) => self.drop_media(drag, cx),
+            _ => {}
         }
         self.restore_program();
         cx.notify();
@@ -482,6 +491,8 @@ impl Workspace {
 
     /// Puts away what `drag` was using.
     fn release_drag(&mut self, drag: &TimelineDrag) {
+        self.tl.autoscroll = None;
+        self.tl.autoscroll_over = 0.0;
         if drag.edits() {
             self.tl.edit.end();
             self.end_trim_view();
@@ -492,11 +503,12 @@ impl Workspace {
     }
 
     /// The edit the drag would apply if it ended now; `None` when that changes nothing. A tool
-    /// is dropped by [`Workspace::drop_tool`], which also shows what it added.
+    /// is dropped by [`Workspace::drop_tool`] and media by [`Workspace::drop_media`], which also
+    /// show what they added.
     pub(super) fn drag_edit(&self) -> Option<Edit> {
         let with_linked = self.tl.edit.linked;
         match self.tl.drag.as_ref()? {
-            TimelineDrag::Playhead | TimelineDrag::Tool(_) => None,
+            TimelineDrag::Playhead | TimelineDrag::Tool(_) | TimelineDrag::Media(_) => None,
             TimelineDrag::Move { active: false, .. } => None,
             TimelineDrag::Move {
                 delta,
@@ -530,6 +542,7 @@ impl Workspace {
         self.refresh_lane_cache();
         let ui = &mut self.tl.edit;
         (ui.shown, ui.limit) = (None, None);
+        ui.placed.clear();
         ui.removing.clear();
         ui.revision += 1;
         cx.notify();
@@ -547,7 +560,14 @@ impl Workspace {
                     let (along, _) = self.moved_transitions();
                     self.tl.edit.removing.retain(|id| !along.contains_key(id));
                 } else {
-                    let tracks = self.tl.cache.preview(self.sequence(), &seq);
+                    let base = self.sequence();
+                    let mut tracks = self.tl.cache.preview(base, &seq);
+                    // A new track is drawn on its strip: another row would move the ones there
+                    // are.
+                    tracks.retain(|t| base.track(t.id).is_some());
+                    if matches!(self.tl.drag, Some(TimelineDrag::Media(_))) {
+                        self.tl.edit.placed = created.clips;
+                    }
                     self.tl.edit.shown = Some(Shown { seq, tracks });
                 }
             }

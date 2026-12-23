@@ -462,12 +462,18 @@ impl Edit {
 
 const FRAME_RATE_LABEL: &str = "Change frame rate";
 
-/// The label all of `edits` share. The frame rate a first placement sets is part of that
-/// placement, and the transitions between clips moved one by one, made again, of the move.
+/// The label all of `edits` share. The frame rate a first placement sets and the tracks made for
+/// it are part of that placement, and the transitions between clips moved one by one, made
+/// again, of the move.
 fn batch_label(edits: &[Edit], label: impl Fn(&Edit) -> &'static str) -> &'static str {
     let moves = matches!(edits.first(), Some(Edit::Move { .. }));
+    let places = matches!(
+        edits.last(),
+        Some(Edit::Append { .. } | Edit::Insert { .. } | Edit::Overwrite { .. })
+    );
     let part = |e: &&Edit| match e {
         Edit::SetFrameRate { .. } => true,
+        Edit::AddTrack { .. } => places,
         Edit::AddTransition { .. } => moves,
         _ => false,
     };

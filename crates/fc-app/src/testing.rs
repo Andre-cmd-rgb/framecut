@@ -347,7 +347,7 @@ fn write_project(dir: &Path, names: &[&str]) {
             audio: item.has_audio,
         };
         let seq = project.sequence(0).expect("a sequence");
-        let edits = placement(seq, &[(streams, part)], Place::Append).expect("open tracks");
+        let edits = placement(seq, &[(streams, part)], None, Place::Append).expect("open tracks");
         for edit in edits {
             project.apply(0, edit).expect("place a sample");
         }

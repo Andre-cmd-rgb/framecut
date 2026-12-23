@@ -9,15 +9,17 @@ use fc_core::{Rounding, Time};
 use fc_playback::trace::SeekIntent;
 use gpui::{Context, Modifiers, MouseDownEvent, Pixels};
 
-use super::{DRAG_START_PX, TimelineDrag};
+use super::{DRAG_START_PX, SCROLL_END_SHARE, TimelineDrag};
 use crate::stats;
 use crate::timescale::{snap_to, snap_to_frame};
 use crate::transport::Transport;
 use crate::workspace::{ViewerMode, Workspace};
 
-/// While a scrub is held past the lanes' edge, the timeline scrolls this often.
+/// While a scrub is held past the lanes' edge, or a clip on its way to them at it, the timeline
+/// scrolls this often.
 const AUTOSCROLL_STEP: Duration = Duration::from_nanos(1_000_000_000 / 30);
-/// Auto-scroll stops with the end of the sequence this far inside the lanes' right edge.
+/// Auto-scroll for a scrub stops with the end of the sequence this far inside the lanes' right
+/// edge.
 const AUTOSCROLL_END_PX: f64 = 48.0;
 
 /// The mouse button held on a scrub bar.
@@ -116,8 +118,6 @@ impl Workspace {
 
     /// The scrub ended: its last frame, exactly and at once.
     pub(super) fn end_scrub(&mut self) {
-        self.tl.autoscroll = None;
-        self.tl.autoscroll_over = 0.0;
         self.tl.scrub_targets = Vec::new();
         self.flush_seek();
         if self.tl.edit.scrub.moved {
@@ -228,8 +228,9 @@ impl Workspace {
     }
 
     /// Starts, keeps or stops scrolling for a scrub held `over` pixels past the lanes' edge
-    /// (negative: left). Runs only while the button is held there.
-    fn set_autoscroll(&mut self, over: f64, cx: &mut Context<Self>) {
+    /// (negative: left), or a clip on its way to them that far into it. Runs only while the
+    /// button is held there.
+    pub(super) fn set_autoscroll(&mut self, over: f64, cx: &mut Context<Self>) {
         self.tl.autoscroll_over = over;
         if over == 0.0 {
             self.tl.autoscroll = None;
@@ -255,15 +256,22 @@ impl Workspace {
     /// the edge. Returns whether to keep going.
     fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
         let over = self.tl.autoscroll_over;
-        if over == 0.0 || self.tl.drag != Some(TimelineDrag::Playhead) {
+        let held = self.tl.drag.as_ref().is_some_and(TimelineDrag::is_held);
+        let scrubs = self.tl.drag == Some(TimelineDrag::Playhead);
+        if over == 0.0 || !(held || scrubs) {
             return false;
         }
         let step = (over.abs() * 0.5).clamp(4.0, 80.0) * over.signum();
         let width = self.lanes_width();
         // To the right, until the end of the sequence is in view: the playhead stops on the
-        // last frame, and the view must not run on without it.
+        // last frame, and the view must not run on without it. A clip can go after the end.
         let end = self.sequence().duration();
-        let limit = self.tl.scale.scroll_showing(end, width, AUTOSCROLL_END_PX);
+        let inset = if held {
+            width * (1.0 - SCROLL_END_SHARE)
+        } else {
+            AUTOSCROLL_END_PX
+        };
+        let limit = self.tl.scale.scroll_showing(end, width, inset);
         let before = self.tl.scale.scroll_frames;
         self.tl.scale.scroll_by_px_to(step, limit);
         if self.tl.scale.scroll_frames == before {
@@ -271,9 +279,12 @@ impl Workspace {
             // pointer has to cross the lanes to scroll the other way, which starts it again.
             return false;
         }
-        let edge = if over < 0.0 { 0.0 } else { width };
-        let t = self.tl.scale.time_at_x(edge, Rounding::Down);
-        self.scrub_to(t, cx);
+        // What is held is looked at again when the timeline is drawn there.
+        if scrubs {
+            let edge = if over < 0.0 { 0.0 } else { width };
+            let t = self.tl.scale.time_at_x(edge, Rounding::Down);
+            self.scrub_to(t, cx);
+        }
         cx.notify();
         true
     }

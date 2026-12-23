@@ -3,10 +3,10 @@
 mod common;
 
 use common::{Fx, fuzz, secs};
-use fc_core::{ClipId, FrameRate};
+use fc_core::{ClipId, FrameRate, MediaId, TrackId};
 use fc_timeline::{
     Clip, Edge, Edit, EditError, Gain, Generator, NewClip, Opacity, Operation, Placement,
-    TrackFlags, TrackKind,
+    TrackFlags, TrackKind, TransitionKind, TransitionSpec,
 };
 use serde_json::json;
 
@@ -450,4 +450,35 @@ fn a_fade_is_undone_as_a_fade() {
         edits: vec![opacity(1.0, 2), gain(3.0, 1)],
     });
     assert_eq!(fx.p.undo_label(), Some("Edits"));
+}
+
+/// A step is called what the user did: the tracks made for the clips that go on them, and the
+/// transitions that go along with moved clips, are part of it.
+#[test]
+fn what_comes_with_a_placement_or_a_move_is_not_named() {
+    let batch = |edits| Edit::Batch { edits }.label();
+    let track = || Edit::AddTrack {
+        kind: TrackKind::Video,
+        index: None,
+    };
+    let clip = || Edit::Overwrite {
+        tracks: vec![TrackId(1)],
+        at: secs(0),
+        clip: NewClip::new(MediaId(2), secs(0), secs(1)),
+    };
+    let moved = || Edit::Move {
+        clip: ClipId(3),
+        to: secs(1),
+        track: None,
+        with_linked: false,
+    };
+    let dissolve = || Edit::AddTransition {
+        clip: ClipId(3),
+        transition: TransitionSpec::new(TransitionKind::CrossDissolve, secs(1)),
+        with_linked: false,
+    };
+    assert_eq!(batch(vec![track(), track(), clip()]), clip().label());
+    assert_eq!(batch(vec![track(), track()]), track().label());
+    assert_eq!(batch(vec![moved(), moved(), dissolve()]), moved().label());
+    assert_eq!(batch(vec![clip(), dissolve()]), "Edits");
 }

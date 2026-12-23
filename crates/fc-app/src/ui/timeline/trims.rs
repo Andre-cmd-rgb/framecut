@@ -249,7 +249,7 @@ impl Workspace {
     }
 
     /// Ctrl (Cmd) turns a trim into a ripple trim and back: the edge under the pointer shows
-    /// which it would be now.
+    /// which it would be now. What is held over the timeline shows what Ctrl and Alt change.
     pub fn trim_modifiers_changed(
         &mut self,
         e: &ModifiersChangedEvent,
@@ -261,6 +261,9 @@ impl Workspace {
         let over = self.tl.lanes.get().contains(&window.mouse_position());
         if changed && over && self.tl.drag.is_none() {
             cx.notify();
+        }
+        if self.tl.drag.as_ref().is_some_and(TimelineDrag::is_held) {
+            self.timeline_drag_move(window.mouse_position(), e.modifiers, cx);
         }
     }
 

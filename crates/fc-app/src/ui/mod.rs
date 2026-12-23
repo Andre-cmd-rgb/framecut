@@ -596,8 +596,8 @@ impl Workspace {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
-            // The button was released outside the window, where a tool is dropped nowhere.
-            if matches!(self.tl.drag, Some(timeline::TimelineDrag::Tool(_))) {
+            // The button was released outside the window, where nothing takes what was held.
+            if self.tl.drag.as_ref().is_some_and(|drag| drag.is_held()) {
                 self.cancel_drag(cx);
             }
             self.end_drags(window, cx);
@@ -1286,7 +1286,7 @@ impl Render for Workspace {
         // The alert and recovery bars, when they show, push the page down.
         let layout = self.fitted_layout(window);
         self.frame_layout = layout;
-        self.follow_held_tool(window, cx);
+        self.follow_held(window, cx);
         self.follow_held_clip(window, cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
@@ -1320,7 +1320,7 @@ impl Render for Workspace {
         let relink = self.render_relink_dialog(&theme, cx);
         let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
-        let held_tool = self.render_held_tool(&theme, window, cx);
+        let held = self.render_held(&theme, window, cx);
 
         let editor = div()
             .id("editor")
@@ -1369,7 +1369,7 @@ impl Render for Workspace {
             .children(relink)
             .children(profile)
             .children(menu)
-            .children(held_tool)
+            .children(held)
             .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {
