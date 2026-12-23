@@ -1,6 +1,6 @@
 //! Problems that stay on screen until they are solved or the user hides them: autosave
 //! failing (the user's changes are then only in memory), missing source files and LUTs, no video
-//! or no sound (`devices.rs`) and, at startup, an earlier session that ended in a crash. Unlike
+//! or no sound (`devices.rs`), sound with gaps (`late_sound.rs`) and, at startup, an earlier session that ended in a crash. Unlike
 //! the status bar's notice, which a later message or an edit
 //! replaces, an alert stays. Each shows as one line under the top bar (`ui/alert_bar.rs`).
 
@@ -22,6 +22,9 @@ pub enum AlertKind {
     NoVideo,
     /// No sound output works. Cleared when one does (`devices.rs`).
     NoSound,
+    /// A file is read too slowly for its sound. Cleared when sound has played without gaps for
+    /// a while (`late_sound.rs`).
+    LateSound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

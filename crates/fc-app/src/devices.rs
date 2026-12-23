@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use fc_core::Time;
 use fc_media::ProviderRegistry;
-use fc_playback::{EngineConfig, PlaybackHealth, SoundOutput, SourceResolver};
+use fc_playback::{EngineConfig, LateSound, PlaybackHealth, SoundOutput, SourceResolver};
 use fc_power::PowerProfile;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{App, Context, Task, Window};
@@ -46,6 +46,9 @@ pub enum DeviceReport {
     Video(Result<(), String>),
     /// Every try to open a sound output.
     Sound(SoundOutput),
+    /// Not a device of the computer's, but the drive a file is on: it is too slow for the
+    /// sound, or no longer (`late_sound.rs`).
+    LateSound(LateSound),
 }
 
 impl DeviceReport {
@@ -103,6 +106,7 @@ impl Devices {
                     Next::AwaitRepair
                 }
             }
+            DeviceReport::LateSound(_) => Next::Nothing,
             DeviceReport::Sound(sound) => {
                 let trying = std::mem::take(&mut self.trying_sound);
                 let missing = matches!(sound, SoundOutput::Missing(_));
@@ -329,6 +333,9 @@ impl Workspace {
         if report.is_outdated(works) {
             return;
         }
+        if let DeviceReport::LateSound(news) = &report {
+            return self.late_sound(news, cx);
+        }
         let sound = matches!(report, DeviceReport::Sound(_));
         let next = self.devices.hear(report);
         if next == Next::AwaitRepair {
@@ -446,6 +453,8 @@ impl Workspace {
             cx,
         );
         self.hub = playback.hub;
+        // What the audio thread before told; the new one counts anew.
+        self.late_sound(&LateSound::Over, cx);
         if let Some(h) = &self.hub {
             h.set_grade_bypass(self.grade.bypass);
         }

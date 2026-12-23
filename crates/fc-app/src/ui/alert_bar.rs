@@ -102,6 +102,8 @@ impl Workspace {
                     .tooltip(tooltip("Look for speakers or headphones again", None))
                     .on_click(cx.listener(|this, _, _, cx| this.retry_sound(cx))),
             ),
+            // The next start tries again by itself.
+            AlertKind::LateSound => actions,
             AlertKind::PreviousCrash => actions
                 .child(
                     accent_button(
@@ -146,6 +148,10 @@ impl Workspace {
             AlertKind::MissingLut => ("Hide the missing LUT", "Hide until the LUT is back"),
             AlertKind::NoVideo => ("Hide the video warning", "Hide until video works again"),
             AlertKind::NoSound => ("Hide the sound warning", "Hide until sound works again"),
+            AlertKind::LateSound => (
+                "Hide the warning about gaps in the sound",
+                "Hide until sound has played without gaps for a while",
+            ),
             // Dismiss says what ✕ would.
             AlertKind::PreviousCrash => return None,
         };

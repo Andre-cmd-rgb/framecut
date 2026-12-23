@@ -42,6 +42,7 @@ mod held_keys;
 mod icons;
 mod images;
 mod imports;
+mod late_sound;
 mod levels;
 mod library;
 mod live_edit;
