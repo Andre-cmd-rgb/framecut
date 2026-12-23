@@ -71,6 +71,10 @@ struct Lab {
 }
 
 fn lab_on(screen: Screen) -> Lab {
+    lab_by(Timer::default(), screen)
+}
+
+fn lab_by(timer: Timer, screen: Screen) -> Lab {
     let counts = Arc::new(Counts::default());
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(Files {
@@ -89,7 +93,8 @@ fn lab_on(screen: Screen) -> Lab {
         ..EngineConfig::default()
     };
     let sink = Arc::clone(&split) as Arc<dyn VideoSink>;
-    let engine = Engine::new(sink, providers, profile(), config);
+    let clock = EngineClock::new(None, Arc::new(ClockLink::by(timer.clone())));
+    let engine = Engine::by(timer, clock, None, sink, providers, profile(), config);
     let positions = Arc::new(Mutex::new(Vec::new()));
     let p = Arc::clone(&positions);
     engine.on_position(move |t, _| p.lock().unwrap().push(t));
@@ -361,6 +366,38 @@ fn everything_else_brings_the_single_picture_back() {
         let live = r.counts.live.load(Ordering::SeqCst);
         assert!(live <= 5, "{what}: {live} frames alive");
     }
+}
+
+/// A pair ends a drag of the playhead over files that decode slowly, whose keyframes are shown:
+/// both halves are exact, and so is the first picture after them.
+#[test]
+fn a_pair_ends_a_drag_that_shows_keyframes() {
+    let timer = Timer::by_hand();
+    let r = lab_by(timer.clone(), Screen::default());
+    r.counts.gop.store(120, Ordering::SeqCst);
+    r.counts.keyframes.store(true, Ordering::SeqCst);
+    *r.counts.takes.lock().unwrap() = Some((timer.clone(), Duration::from_millis(10)));
+    let mut tl = Tl::new(1);
+    tl.place(0, "a.mov", 0, 0, 3600);
+    tl.set_in(&r.engine);
+    // Which tells how slow it is.
+    r.engine.seek(RATE.time_of_frame(20));
+    r.wait_single(|s| s.last() == Some(&Some((1, 20))));
+    for frame in [1000, 1070] {
+        timer.advance(Duration::from_millis(16));
+        let at = RATE.time_of_frame(frame);
+        r.engine.scrub(at, SeekIntent::Dragging);
+    }
+    r.wait_single(|s| s.last() == Some(&Some((1, 1080))));
+    let singles = r.singles();
+    // No time passes any more: the drag didn't rest.
+    *r.counts.takes.lock().unwrap() = None;
+    assert!(r.show(700, 701));
+    r.wait_pair((1, 700), (1, 701));
+    r.engine.end_pair();
+    r.wait_single(|s| s.len() > singles);
+    assert_eq!(r.screen.shown()[singles..], [Some((1, 1070))]);
+    assert_eq!(r.engine.position(), RATE.time_of_frame(1070));
 }
 
 #[test]

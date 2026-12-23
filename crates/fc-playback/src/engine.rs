@@ -29,11 +29,13 @@ use crate::sound::SoundOutput;
 use crate::trace::{
     Fate, Interaction, InteractionLog, Recorder, SeekIntent, TraceEvent, TraceSummary,
 };
+use drag::Drag;
 use opener::Opener;
 use pair::Pair;
 use stage::{Grades, Stage};
 
 mod decode;
+mod drag;
 mod opener;
 mod pair;
 mod present;
@@ -99,6 +101,9 @@ struct Queued {
     request: Option<u64>,
     /// A still for an earlier move of a drag, shown on the way while the latest is decoded.
     preview: bool,
+    /// Its pictures are only near the ones wanted: shown on the way too, as long as the
+    /// playhead is in the same shots.
+    near: bool,
     /// Drawn even when the same picture is on screen (see [`Engine::seek`]).
     refresh: bool,
 }
@@ -219,6 +224,11 @@ struct State {
     drawing: bool,
     /// The still the decode thread is decoding while paused, if any.
     inflight: Option<Inflight>,
+    /// The drag going on, from its first move until anything else moves the playhead.
+    drag: Option<Drag>,
+    /// The run whose exact still isn't decoded before the drag stops: pictures near it were
+    /// shown, or the next move tells what to show.
+    waits: Option<u64>,
     /// Two frames shown side by side instead of the one at the playhead, only while paused
     /// (see [`pair`]).
     pair: Option<Pair>,
@@ -243,6 +253,7 @@ impl State {
         self.new_run(shared);
         shared.cancel();
         self.queue.clear();
+        self.drag = None;
         self.pair = None;
     }
 
@@ -264,7 +275,7 @@ impl State {
         (self.end - 1).max(0)
     }
 
-    /// Whether frame `index`, as the timeline is now, is on screen or being drawn.
+    /// Whether frame `index`, as the timeline is now, is on screen or being drawn, exactly.
     fn is_on_air(&self, index: i64) -> bool {
         self.stage
             .as_ref()
@@ -273,6 +284,7 @@ impl State {
                 stage.timeline == self.timeline_gen
                     && slot.program == stage.program.id()
                     && slot.index == index
+                    && slot.is_exact()
             })
     }
 
@@ -309,6 +321,11 @@ fn restart_at_clock(shared: &Shared, st: &mut State) {
 struct Inflight {
     /// A newer move of a drag replaced it: it is finished and shown on the way.
     preview: bool,
+    /// Pictures near the ones wanted are being decoded.
+    near: bool,
+    /// It takes long, and a drag faster than this (timeline seconds per second) is better off
+    /// with pictures near the playhead.
+    keeps_up_to: Option<f64>,
 }
 
 struct Shared {
@@ -557,6 +574,8 @@ impl Engine {
                 on_screen: None,
                 drawing: false,
                 inflight: None,
+                drag: None,
+                waits: None,
                 pair: None,
                 listener: None,
                 health: Health::default(),
@@ -675,7 +694,17 @@ impl Engine {
                     st.playhead = at;
                     st.next_decode = at;
                 }
-                _ => restart_from(shared, &mut st, at),
+                _ => {
+                    // A trim sets the timeline with every move of its drag, which goes on. At
+                    // the timeline's end that moves the playhead already.
+                    let now = shared.timer.now();
+                    let mut drag = st.drag.take().filter(|d| same_rate && d.goes_on(now));
+                    if let Some(drag) = drag.as_mut().filter(|_| at != st.playhead) {
+                        drag.moved(now, at);
+                    }
+                    restart_from(shared, &mut st, at);
+                    st.drag = drag;
+                }
             }
         } else if !same_rate {
             restart_at_clock(shared, &mut st);
@@ -707,6 +736,7 @@ impl Engine {
         let on_screen = !st.still_pending;
         st.playing = true;
         st.still_pending = false;
+        st.drag = None;
         if st
             .queue
             .front()
@@ -786,9 +816,11 @@ impl Engine {
     /// While dragging, a still already being decoded for an earlier move is finished and
     /// shown on the way (a preview: no position report, since the playhead is elsewhere), so
     /// pictures keep coming when the pointer moves faster than the decoder; the latest move
-    /// is decoded next. Settling stops such preview work at once. Asking to drag or settle on
-    /// the frame wanted or on screen does nothing more. While playing, every intent is a
-    /// seek.
+    /// is decoded next. When the playhead outruns the decoder over files that take long to
+    /// decode a picture of, the keyframe nearest to it in the same shot is shown instead, as a
+    /// preview too, and the exact frame once the drag is slower or rests for a moment.
+    /// Settling stops all preview work at once. Asking to drag or settle on the frame wanted
+    /// or on screen does nothing more. While playing, every intent is a seek.
     pub fn scrub(&self, time: Time, intent: SeekIntent) {
         let mut st = self.shared.lock();
         let Some(seq) = st.seq.clone() else { return };
@@ -811,7 +843,7 @@ impl Engine {
             shared.wake_all();
             return;
         }
-        let preview_in_flight = st.inflight.is_some_and(|f| f.preview);
+        let preview_in_flight = st.inflight.is_some_and(|f| f.preview || f.near);
         if st.playhead == index {
             // Wanted already: on screen, or being decoded, queued or drawn in this run
             // (then it completes with that draw).
@@ -825,6 +857,12 @@ impl Engine {
                         shared.cancel();
                     }
                     st.queue.retain(|q| !q.preview);
+                    st.drag = None;
+                } else if st.still_pending && st.drag.is_none() {
+                    // The first move of such a trim.
+                    let mut drag = Drag::default();
+                    drag.moved(shared.timer.now(), index);
+                    st.drag = Some(drag);
                 }
             } else {
                 let exact = st
@@ -852,6 +890,14 @@ impl Engine {
                 for q in &mut st.queue {
                     q.preview = true;
                 }
+                let mut drag = st.drag.take().unwrap_or_default();
+                drag.moved(shared.timer.now(), index);
+                let slow = st.inflight.and_then(|f| f.keeps_up_to);
+                if slow.is_some_and(|limit| drag.outruns(limit, seq.frame_rate())) {
+                    // It would come much too late.
+                    shared.cancel();
+                }
+                st.drag = Some(drag);
                 st.new_run(shared);
                 st.playhead = index;
                 st.next_decode = index;

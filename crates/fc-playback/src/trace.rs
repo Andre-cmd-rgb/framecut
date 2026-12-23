@@ -289,8 +289,9 @@ pub enum SeekIntent {
     Exact,
     /// The pointer is moving: show this frame as soon as possible. A still already being
     /// decoded for an earlier move is finished and shown on the way (a preview), so a drag
-    /// faster than the decoder still shows pictures. Asking again for the frame wanted or on
-    /// screen does nothing.
+    /// faster than the decoder still shows pictures. Where that would take too long, keyframes
+    /// near the playhead are shown instead, and the exact frame once the drag slows down or
+    /// stops for a moment. Asking again for the frame wanted or on screen does nothing.
     Dragging,
     /// The drag ended here: show exactly this frame, at once. Preview work for earlier moves
     /// stops; asking for the frame wanted or on screen decodes nothing more.
@@ -313,7 +314,8 @@ pub enum Fate {
     Discarded,
     /// Decoding failed or there was nothing to show.
     Failed,
-    /// Replaced while dragging; its decode was finished and shown on the way.
+    /// Replaced while dragging; its decode was finished and shown on the way, or a picture near
+    /// it was.
     Preview,
     /// Decoding stopped early: a newer request, a pause, a play or an edit made it useless.
     Cancelled,
@@ -381,6 +383,12 @@ pub struct Interaction {
     pub fate: Fate,
     #[serde(default)]
     pub error: Option<String>,
+    /// The time of the picture that stood in for the exact one while the playhead was dragged
+    /// too fast for it, and when the sink had drawn it. What the request took includes it.
+    #[serde(default)]
+    pub near_pts_ms: Option<f64>,
+    #[serde(default)]
+    pub near_shown_ms: Option<f64>,
 }
 
 impl Interaction {
@@ -394,7 +402,9 @@ impl Interaction {
     pub fn settled_fate(&self, superseded: bool) -> Fate {
         match self.fate {
             Fate::Pending if superseded => {
-                if self.decoded_ms.is_some() {
+                if self.near_shown_ms.is_some() {
+                    Fate::Preview
+                } else if self.decoded_ms.is_some() {
                     Fate::Discarded
                 } else if self.start_ms.is_some() {
                     // Still decoding when a newer one came: its work is thrown away too.
@@ -840,6 +850,34 @@ mod tests {
             (s.previews, s.cancelled, s.discarded, s.max_latency_ms),
             (1, 1, 0, 8.0)
         );
+    }
+
+    /// A move answered with a keyframe on the way was a preview once another replaced it, whatever
+    /// else was begun for it. Its exact picture is no slower for it.
+    #[test]
+    fn moves_answered_with_a_picture_near_them_are_previews() {
+        let near = Interaction {
+            start_ms: Some(1.0),
+            near_pts_ms: Some(500.0),
+            near_shown_ms: Some(20.0),
+            ..request(1, 0.0)
+        };
+        assert_eq!(near.settled_fate(true), Fate::Preview);
+        assert_eq!(near.settled_fate(false), Fate::Pending);
+        let decoded = Interaction {
+            decoded_ms: Some(80.0),
+            ..near.clone()
+        };
+        assert_eq!(decoded.settled_fate(true), Fate::Preview);
+        let exact = Interaction {
+            shown_ms: Some(90.0),
+            fate: Fate::Shown,
+            exact: Some(true),
+            ..decoded
+        };
+        let s = summarize_interactions(&[near, exact]);
+        assert_eq!((s.previews, s.shown, s.pending), (1, 1, 0));
+        assert_eq!((s.inexact, s.max_latency_ms), (0, 90.0));
     }
 
     #[test]

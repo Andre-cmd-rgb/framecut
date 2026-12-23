@@ -7,7 +7,9 @@
 //! - **gestures** at 30 and 60 requests a second: random jumps around a point, forward and
 //!   reverse sweeps across cuts at half to eight times real-time speed, and short reversals
 //!   back and forth across a cut. Each ends with a release one input interval after the
-//!   last move; the run then waits for the exact final picture.
+//!   last move; the run then waits for the exact final picture;
+//! - **long drags** over seconds of timeline, judged by what was on screen meanwhile
+//!   ([`crate::drags`]).
 //!
 //! The engine's interaction trace tells what each request cost and when its picture was on
 //! screen (sink submission, headless); [`assess`] turns it into latencies, preview rates and
@@ -513,10 +515,12 @@ pub struct ScrubReport {
     /// intents) or `scrub`.
     pub mode: String,
     /// Process CPU in cores (1.0 = one core busy) during isolated seeks and gestures.
-    pub cpu_cores_isolated: f64,
-    pub cpu_cores_gestures: f64,
+    pub cpu_cores_isolated: Option<f64>,
+    pub cpu_cores_gestures: Option<f64>,
     pub wall_seconds: f64,
     pub assessment: Assessment,
+    /// The long drags (see [`crate::drags`]).
+    pub drags: crate::drags::DragReport,
 }
 
 #[cfg(test)]
