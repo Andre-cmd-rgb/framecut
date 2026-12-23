@@ -14,13 +14,21 @@
 
 mod audio;
 mod convert;
+mod damage;
+#[cfg(test)]
+mod damage_tests;
 mod encode;
 mod frame_times;
 mod frames;
 mod gain;
 mod hw;
 mod log;
+#[cfg(test)]
+mod malformed_tests;
 mod probe;
+mod raw;
+#[cfg(test)]
+mod testutil;
 mod times;
 mod video;
 mod writer;
@@ -30,8 +38,8 @@ use std::path::Path;
 use std::sync::Once;
 
 use fc_media::{
-    AudioFormat, AudioSession, DecodeControl, DecodePreferences, FrameTimes, MediaError,
-    MediaProvider, SourceDescription, StreamTimes, VideoSession,
+    AudioFormat, AudioSession, DamagePolicy, DecodeControl, DecodePreferences, FrameTimes,
+    MediaError, MediaProvider, SourceDescription, StreamTimes, VideoSession,
 };
 use ffmpeg_next::ffi;
 
@@ -64,15 +72,16 @@ pub fn init() {
     });
 }
 
-/// What an audio session does with a packet its decoder refuses (damaged data).
+/// What audio sessions opened without a [`DamagePolicy`] of their own
+/// ([`MediaProvider::open_audio`]) do with damaged data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DamagedAudio {
     /// Skip the packet and go on: a moment of silence is better than losing the rest of the
     /// sound. For playback and previews.
     #[default]
     Skip,
-    /// Report the decoder's error from the next block instead. For export, where a dropout
-    /// must not pass unnoticed.
+    /// Report it, as [`DamagePolicy::Report`] describes. For export, where a dropout must not
+    /// pass unnoticed.
     Fail,
 }
 
@@ -113,7 +122,9 @@ impl FfmpegProvider {
         FfmpegProvider::default()
     }
 
-    /// Audio sessions opened by this provider handle damaged packets per `policy`.
+    /// Audio sessions this provider opens handle damage per `policy`, also those opened with
+    /// [`DamagePolicy::Tolerate`]. For callers that can't pass a policy on; prefer
+    /// [`MediaProvider::open_audio_with`].
     pub fn with_damaged_audio(mut self, policy: DamagedAudio) -> FfmpegProvider {
         self.damaged_audio = policy;
         self
@@ -172,12 +183,23 @@ impl MediaProvider for FfmpegProvider {
         stream: u32,
         format: AudioFormat,
     ) -> Result<Box<dyn AudioSession>, MediaError> {
+        self.open_audio_with(path, stream, format, DamagePolicy::Tolerate)
+    }
+
+    fn open_audio_with(
+        &self,
+        path: &Path,
+        stream: u32,
+        format: AudioFormat,
+        damage: DamagePolicy,
+    ) -> Result<Box<dyn AudioSession>, MediaError> {
         init();
+        let damage = match self.damaged_audio {
+            DamagedAudio::Skip => damage,
+            DamagedAudio::Fail => DamagePolicy::Report,
+        };
         Ok(Box::new(audio::FfmpegAudioSession::open(
-            path,
-            stream,
-            format,
-            self.damaged_audio,
+            path, stream, format, damage,
         )?))
     }
 
@@ -225,10 +247,14 @@ pub(crate) fn ff_err(context: &str, e: impl std::fmt::Display) -> MediaError {
 
 /// `path` as the UTF-8 C string FFmpeg's file functions take (on Windows FFmpeg converts it
 /// to UTF-16). Paths that aren't valid Unicode, or contain NUL, are refused rather than
-/// silently changed into another file name.
+/// silently changed into another file name. FFmpeg takes what is before a colon for a
+/// protocol, so relative paths with one say that they are files.
 pub(crate) fn c_path(path: &Path) -> Result<CString, MediaError> {
     path.to_str()
-        .and_then(|s| CString::new(s).ok())
+        .and_then(|s| {
+            let protocol = path.is_relative() && s.contains(':');
+            CString::new(format!("{}{s}", if protocol { "file:" } else { "" })).ok()
+        })
         .ok_or_else(|| {
             MediaError::Unsupported(format!(
                 "file name FFmpeg can't open (not valid Unicode): {}",
@@ -325,24 +351,36 @@ pub(crate) fn open_input_for_decoding_with(
     interrupt: Option<ffi::AVIOInterruptCB>,
 ) -> Result<ffmpeg_next::format::context::Input, MediaError> {
     let input = open_container_with(path, interrupt)?;
-    // Containers without codec parameters in their headers (raw streams, some MPEG-TS)
-    // still need the probe.
-    let complete = input.streams().all(|s| {
-        // SAFETY: parameters of a stream of an open input.
-        let par = unsafe { &*s.parameters().as_ptr() };
-        let known = par.codec_id != ffi::AVCodecID::AV_CODEC_ID_NONE;
-        match par.codec_type {
-            ffi::AVMediaType::AVMEDIA_TYPE_VIDEO => known && par.width > 0 && par.height > 0,
-            ffi::AVMediaType::AVMEDIA_TYPE_AUDIO => known && par.sample_rate > 0,
-            // Timecode and metadata tracks are never decoded.
-            _ => true,
-        }
-    });
+    // Containers without codec parameters in their headers (raw streams, some MPEG-TS), or
+    // without headers (MPEG program streams), still need the probe.
+    let complete = input.nb_streams() > 0
+        && input.streams().all(|s| {
+            // SAFETY: parameters of a stream of an open input.
+            let par = unsafe { &*s.parameters().as_ptr() };
+            // SAFETY: the same parameters.
+            let (id, medium) = unsafe { (raw::codec_id(par), raw::media_type(par)) };
+            let known = id != ffi::AVCodecID::AV_CODEC_ID_NONE as i32;
+            match medium {
+                raw::VIDEO => known && par.width > 0 && par.height > 0,
+                raw::AUDIO => known && par.sample_rate > 0,
+                // Timecode and metadata tracks are never decoded.
+                _ => true,
+            }
+        });
     if complete {
         Ok(input)
     } else {
         open_input_with(path, interrupt)
     }
+}
+
+/// FFmpeg's decoder for a codec id.
+pub(crate) fn decoder_for(id: i32) -> Result<ffmpeg_next::Codec, MediaError> {
+    let codec = raw::find_decoder(id).ok_or_else(|| {
+        MediaError::Unsupported(format!("no decoder for {}", raw::codec_name(id)))
+    })?;
+    // SAFETY: a codec of libavcodec's static list.
+    Ok(unsafe { ffmpeg_next::Codec::wrap(codec) })
 }
 
 /// Tells the demuxer to skip every stream but `keep`, so it doesn't read their data where the
@@ -375,10 +413,36 @@ pub(crate) fn read_packet(
     packet.read(input)
 }
 
+/// The failure of the disk or the network behind `input` since this was asked last. A read
+/// that fails half way comes back from FFmpeg as a packet cut short or as the end of the file.
+pub(crate) fn io_failure(input: &mut ffmpeg_next::format::context::Input) -> Option<i32> {
+    // SAFETY: an open input; `pb` is null or its I/O context.
+    let pb = unsafe { (*input.as_mut_ptr()).pb.as_mut() }?;
+    let code = std::mem::take(&mut pb.error);
+    (code < 0 && code != ffi::AVERROR_EOF).then_some(code)
+}
+
 /// FFmpeg's message for an error code.
 pub(crate) fn av_err(code: i32) -> String {
     let mut buf = [0 as std::os::raw::c_char; 128];
     // SAFETY: buffer and length match; FFmpeg always NUL-terminates.
     unsafe { ffi::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
     convert::cstr(buf.as_ptr()).unwrap_or_else(|| format!("error {code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colons_in_file_names_name_no_protocol() {
+        let url = |p: &Path| c_path(p).unwrap().into_string().unwrap();
+        for name in ["take:1.mov", "file:take.mov", "concat:a|b"] {
+            assert_eq!(url(Path::new(name)), format!("file:{name}"));
+        }
+        assert_eq!(url(Path::new("take.mov")), "take.mov");
+        let absolute = std::env::temp_dir().join("take:1.mov");
+        assert_eq!(url(&absolute), absolute.to_str().unwrap());
+        assert!(c_path(Path::new("nul\0.mov")).is_err());
+    }
 }

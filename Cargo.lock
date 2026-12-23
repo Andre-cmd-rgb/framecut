@@ -1324,10 +1324,13 @@ dependencies = [
  "fc-ffmpeg",
  "fc-gpu-d3d11",
  "fc-media",
+ "fc-platform",
  "fc-playback",
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1404,6 +1407,7 @@ name = "fc-platform"
 version = "0.1.0"
 dependencies = [
  "fc-power",
+ "libc",
  "log",
  "windows-sys 0.101.0",
 ]

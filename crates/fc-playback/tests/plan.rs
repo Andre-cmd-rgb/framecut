@@ -1463,7 +1463,7 @@ fn opener_cancellation_is_stale_even_without_an_epoch_change() {
 fn a_failed_prime_consumes_only_the_first_attempt() {
     let mut tl = Tl::new(FrameRate::FPS_24, 1);
     let mut bad = FakeFile::regular(1, tl.rate, 10, Time::ZERO);
-    bad.fail_at = Some(1);
+    bad.fail_at = Some(0);
     let m = tl.add_file("bad.mov", Time::ZERO, bad);
     let run = RunId(tl.append(0, m, 0, 8).0);
     let program = tl.program();
@@ -1919,7 +1919,8 @@ fn a_failing_run_is_retried_once_per_epoch() {
     let mut eval = Evaluator::new(&program);
     let mut slot = program.slot();
     pool.begin(program.id(), 1);
-    for n in 0..9 {
+    // Reading ahead already fails at frame 9, which still shows.
+    for n in 0..10 {
         produce(
             &mut eval,
             &mut sources,
@@ -1932,7 +1933,7 @@ fn a_failing_run_is_retried_once_per_epoch() {
         );
         assert!(slot.error.is_none());
     }
-    // Frame 9 needs frame 10 decoded next: the session fails, a fresh one fails too.
+    // At frame 10 the session fails, and a fresh one fails too.
     produce(
         &mut eval,
         &mut sources,
@@ -1940,13 +1941,13 @@ fn a_failing_run_is_retried_once_per_epoch() {
         &tl.names,
         &providers,
         &mut slot,
-        9,
+        10,
         1,
     );
     let error = slot.error.clone().expect("the run failed");
     assert!(error.contains("corrupt frame"), "{error}");
     assert_eq!(file.opens(), 2);
-    for n in 10..20 {
+    for n in 11..20 {
         produce(
             &mut eval,
             &mut sources,
@@ -2033,6 +2034,38 @@ fn title_batches_finish_beyond_queue_capacity_and_unpin_old_sizes() {
     single.request(&program, id, 192, 108);
     single.wait_idle();
     assert!(single.bindings(&program, 192, 108).get(id).is_some());
+}
+
+#[test]
+fn export_takes_the_titles_of_one_frame_at_a_time() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    tl.generator(0, title("One", Time::ZERO, Time::ZERO), 0, 10);
+    tl.generator(0, title("Two", Time::ZERO, Time::ZERO), 10, 10);
+    let program = tl.program();
+    let cache = TitleCache::default();
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    let mut titles = TitleBindings::empty();
+    for n in 0..20 {
+        eval.evaluate_into(n, 0, &mut slot);
+        assert_eq!(titles.cover(&slot), n % 10 != 0, "frame {n}");
+        if !titles.cover(&slot) {
+            titles = TitleBindings::for_slot(&program, &slot, 192, 108, &cache);
+        }
+        let Input::Title(id) = slot.layers[0].a.input else {
+            panic!()
+        };
+        assert!(titles.get(id).is_some(), "ready at once");
+        assert!(!titles.is_complete(), "only what the frame shows");
+    }
+    assert_eq!(cache.renders(), 2);
+    // Bindings of another program cover nothing, whatever the title's number.
+    assert!(!titles.cover(&{
+        let other = tl.program();
+        let mut slot = other.slot();
+        Evaluator::new(&other).evaluate_into(19, 0, &mut slot);
+        slot
+    }));
 }
 
 #[test]
