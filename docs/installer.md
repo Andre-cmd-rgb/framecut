@@ -48,7 +48,9 @@ Uninstall), or a warned downgrade. Files are unpacked into `.setup-new`, checked
 SHA-256, then swapped in file by file, each replaced file moving to `.setup-old`; if any step
 fails, every move is undone, so the folder holds the old version or the new one, never a mix.
 (Should undoing itself fail, say because antivirus software holds a file, setup says so,
-keeps the replaced files in `.setup-old` and asks to run it again, which repairs.) Files that
+keeps the replaced files in `.setup-old` and asks to run it again, which repairs.) The manifest
+is replaced last, in one step: when the power fails or someone ends setup halfway, the next run
+of any setup, or the uninstaller, still knows every file either version put there. Files that
 already match are left alone (a repair of an intact installation writes nothing; an update
 rewrites only what changed). Files of the old version the new one lacks are removed. Setup asks
 to close Framecut first and retries.
