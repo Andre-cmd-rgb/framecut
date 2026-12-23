@@ -932,7 +932,7 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `ChooseExportFolder` | `Deliver: choose folder…` | |
 | `RestoreRecovery` / `DiscardRecovery` / `ShowRecoveries` (context `WORKSPACE`) | `Recovery: restore autosaved copy` / `discard autosaved copy` / `show autosaved copies` | |
 
-**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
+**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, paste, duplicate, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
 
 Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors in 1.4 and 4.5. `display_keys` needs `,` `.` `[` `]` and `f2` to print as themselves (`F2`).
 

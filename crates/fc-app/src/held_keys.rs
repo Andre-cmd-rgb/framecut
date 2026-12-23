@@ -26,7 +26,7 @@ use crate::workspace::Workspace;
 
 /// Commands that run once however long their key is held. Steps, nudges, zoom, undo and the
 /// like repeat.
-fn once() -> [&'static str; 24] {
+fn once() -> [&'static str; 27] {
     use commands::*;
     [
         SplitAtPlayhead::name_for_type(),
@@ -40,6 +40,9 @@ fn once() -> [&'static str; 24] {
         TrimEndToPlayhead::name_for_type(),
         RippleStartToPlayhead::name_for_type(),
         RippleEndToPlayhead::name_for_type(),
+        PasteClips::name_for_type(),
+        PasteInsert::name_for_type(),
+        DuplicateClips::name_for_type(),
         AddCrossDissolve::name_for_type(),
         SwitchEditSide::name_for_type(),
         ToggleSnapping::name_for_type(),
@@ -63,9 +66,19 @@ pub struct HeldKeys {
     down: Vec<(&'static str, String)>,
     /// The action and key pressed last, while it is down: the one a keyboard repeats.
     last: Option<(&'static str, String)>,
+    /// Every key down, by the name it was pressed under.
+    names: Vec<String>,
 }
 
 impl HeldKeys {
+    /// `key` went down, or repeats, and ran `action`.
+    fn went_down(&mut self, action: Option<&'static str>, key: &str) {
+        self.last = action.map(|action| (action, key.to_string()));
+        if !self.names.iter().any(|k| k == key) {
+            self.names.push(key.to_string());
+        }
+    }
+
     fn pressed(&mut self, action: &'static str, key: &str) {
         if !self.down.iter().any(|(a, _)| *a == action) {
             self.down.push((action, key.to_string()));
@@ -75,6 +88,14 @@ impl HeldKeys {
     fn released(&mut self, key: &str) {
         self.down.retain(|(_, k)| k != key);
         self.last.take_if(|(_, k)| k == key);
+        let down = self.names.len();
+        self.names.retain(|k| k != key);
+        if self.names.len() == down {
+            // It went down under another name: with Shift let go of first, `{` comes up as `[`.
+            // Which one it was can't be told; one still down repeats once more at worst.
+            self.names.clear();
+            self.last = None;
+        }
     }
 
     /// Whether this press of `action` is its held key repeating, and the action runs once.
@@ -106,9 +127,8 @@ impl Workspace {
         let action = e.action.as_ref().map(|a| a.name());
         // With Cmd, letting go of the key may go unreported: that never counts as held.
         let told = !e.keystroke.modifiers.platform;
-        self.held_keys.last = action
-            .filter(|_| told)
-            .map(|action| (action, e.keystroke.key.clone()));
+        self.held_keys
+            .went_down(action.filter(|_| told), &e.keystroke.key);
         let Some(action) = action else {
             return;
         };
@@ -143,15 +163,14 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::commands::{
-        COMMANDS, NudgeLeft, Redo, SaveProject, SplitAtPlayhead, StepBack, Undo, ZoomIn,
+        COMMANDS, NudgeLeft, Redo, SaveProject, SplitAtPlayhead, StepBack, TrimStartToPlayhead,
+        Undo, ZoomIn,
     };
 
     /// A held S split the clip, then said in red that there was nothing to split.
     #[test]
     fn a_held_key_splits_once() {
-        let press = |keys: &mut HeldKeys, action, key: &str| {
-            keys.last = Some((action, key.to_string()));
-        };
+        let press = |keys: &mut HeldKeys, action, key: &str| keys.went_down(Some(action), key);
         let split = SplitAtPlayhead::name_for_type();
         let mut keys = HeldKeys::default();
         assert!(!keys.ignores_repeat(split));
@@ -165,6 +184,24 @@ mod tests {
         press(&mut keys, split, "s");
         press(&mut keys, StepBack::name_for_type(), "left");
         assert!(!keys.ignores_repeat(split));
+        // One let go of meanwhile doesn't make the other a new press.
+        press(&mut keys, split, "s");
+        keys.released("left");
+        assert!(keys.ignores_repeat(split));
+    }
+
+    /// Shift+[ is pressed as `{`. With Shift let go of first it comes up as `[`, and the trim
+    /// never ran again.
+    #[test]
+    fn a_key_that_comes_up_under_another_name_is_not_held() {
+        let trim = TrimStartToPlayhead::name_for_type();
+        let mut keys = HeldKeys::default();
+        for _ in 0..3 {
+            assert!(!keys.ignores_repeat(trim));
+            keys.went_down(Some(trim), "{");
+            assert!(keys.ignores_repeat(trim));
+            keys.released("[");
+        }
     }
 
     #[test]
