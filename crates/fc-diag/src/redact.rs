@@ -107,7 +107,8 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "framecut", "xml", "fcpxml", "edl", "srt", "vtt", "aaf", "otio",
 ];
 
-/// The longest file name file systems allow, in characters: how far ahead a name can end.
+/// The longest file name file systems allow, in characters. What comes after that many isn't the
+/// name any more (which also keeps a very long line from taking long).
 const LONGEST_NAME: usize = 255;
 
 /// Registered words shorter than this many characters are replaced only as whole words.
@@ -271,6 +272,11 @@ impl Redactor {
             .checked_sub(1)
             .map(|p| c[p])
             .filter(|q| matches!(*q, '"' | '\'' | '`'));
+        // `(` in `(D:\Films)`: the first `)` that no name opened closes it.
+        let bracket = start
+            .checked_sub(1)
+            .map(|p| c[p])
+            .filter(|b| matches!(*b, '(' | '[' | '{'));
         let windows = kind != Kind::Unix && kind != Kind::Tilde;
         let is_sep = |ch: char| ch == '/' || (windows && ch == '\\');
         let mut i = start;
@@ -315,11 +321,15 @@ impl Redactor {
                 comp.extend(&c[i..i + 2]);
                 i += 2;
             } else {
+                let first = i;
                 while i < c.len() {
                     let ch = c[i];
                     if is_sep(ch)
+                        // (Quoted names can be longer: `{:?}` writes some letters as `\u{301}`.)
+                        || (quote.is_none() && i - first >= LONGEST_NAME)
                         || (ends_path(c, i, quote, windows)
-                            && !Self::punctuation_continues(c, i, quote, windows, &comp))
+                            && !Self::punctuation_continues(c, i, quote, bracket, &comp))
+                        || (ch == ':' && line_number(c, i) && names_a_file(&comp))
                         || (ch == ' ' && !self.space_continues(c, i, quote, windows, &comp))
                     {
                         break;
@@ -468,45 +478,38 @@ impl Redactor {
     }
 
     /// Whether punctuation at `i` that would end the path belongs to the name instead
-    /// (`Trip, day 2.mov`, `Weber (Berlin) cut`): it closes a bracket the name opened, or the
-    /// name has no known extension yet and goes on to one, or to a separator, before the next
-    /// path, colon or line.
+    /// (`Trip, day 2.mov`, `Weber (Berlin) cut`): it closes a bracket the name opened, or words
+    /// follow it, and the name doesn't end like a file's yet. `bracket` is one right before the
+    /// path.
     fn punctuation_continues(
         c: &[char],
         i: usize,
         quote: Option<char>,
-        windows: bool,
+        bracket: Option<char>,
         comp: &str,
     ) -> bool {
         if quote.is_some() || names_a_file(comp) {
             return false;
         }
         let open = match c[i] {
-            ')' => '(',
-            ']' => '[',
-            '}' => '{',
-            ',' | ';' | '\'' | '!' => '\0',
+            ')' => Some('('),
+            ']' => Some('['),
+            '}' => Some('{'),
+            ',' | ';' | '\'' | '!' | '?' => None,
             _ => return false,
         };
-        let count = |ch: char| comp.matches(ch).count();
-        if count(open) > count(c[i]) {
-            return true;
-        }
-        let mut word = String::new();
-        for (k, &ch) in c.iter().enumerate().skip(i).take(LONGEST_NAME) {
-            if path_start(c, k).is_some() || ch == ':' || ch == '"' || ch.is_control() {
-                break;
-            }
-            if ch == '/' || (windows && ch == '\\') || (ch == ' ' && names_a_file(&word)) {
+        if let Some(open) = open {
+            let count = |ch: char| comp.matches(ch).count();
+            if count(open) > count(c[i]) {
                 return true;
             }
-            if ch == ' ' {
-                word.clear();
-            } else {
-                word.push(ch);
+            if bracket == Some(open) {
+                return false;
             }
         }
-        names_a_file(&word)
+        let word = (i + 1..c.len()).find(|&k| c[k] != ' ');
+        c.get(i + 1) == Some(&' ')
+            && word.is_some_and(|k| !c[k].is_control() && path_start(c, k).is_none())
     }
 
     // ---- pass 2: media file names --------------------------------------------------------
@@ -665,11 +668,20 @@ fn path_start(c: &[char], i: usize) -> Option<Kind> {
 /// Whether the character at `i` ends a path (outside a separator).
 fn ends_path(c: &[char], i: usize, quote: Option<char>, windows: bool) -> bool {
     let ch = c[i];
-    if ch.is_control() || ch == '"' || Some(ch) == quote {
+    let next = c.get(i + 1);
+    let word_over = next.is_none_or(|n| !n.is_alphanumeric());
+    if ch.is_control() || ch == '"' {
         return true;
+    }
+    if Some(ch) == quote {
+        // An apostrophe (`'/films/Anna's trip.mov'`) isn't the quote's end.
+        return ch != '\'' || word_over;
     }
     if windows && matches!(ch, '<' | '>' | '|' | '*' | ':' | '?') {
         return true;
+    }
+    if quote.is_some() {
+        return false;
     }
     // Punctuation that usually follows a path in prose: ends it when followed by a space or
     // the end ("(see /a/b)", "/a/b: error", "C:\a, then").
@@ -677,10 +689,18 @@ fn ends_path(c: &[char], i: usize, quote: Option<char>, windows: bool) -> bool {
         ch,
         ',' | ';' | ')' | ']' | '}' | '>' | ':' | '\'' | '!' | '?'
     ) {
-        let next = c.get(i + 1);
         return next.is_none_or(|n| n.is_whitespace() || matches!(*n, '"' | '\'' | ')' | ','));
     }
     false
+}
+
+/// Whether a line number follows the colon at `i` (`/src/div.rs:866:9`).
+fn line_number(c: &[char], i: usize) -> bool {
+    let digits = c[i + 1..]
+        .iter()
+        .take_while(|ch| ch.is_ascii_digit())
+        .count();
+    digits > 0 && c.get(i + 1 + digits).is_none_or(|ch| !ch.is_alphanumeric())
 }
 
 fn components(path: &str) -> impl Iterator<Item = &str> {
@@ -935,6 +955,61 @@ mod tests {
         let out = red.redact("'/srv/my footage/the end' and more");
         assert_clean(&out, &["my footage", "the end", "footage"]);
         assert!(out.ends_with("' and more"), "{out}");
+    }
+
+    #[test]
+    fn odd_names_go_whole() {
+        let red = r();
+        let secrets = ["anna", "tom", "o'hara", "rome", "weber", "day"];
+        for (line, end) in [
+            // Folders with punctuation, and no file after them.
+            (r"cannot write to E:\Weber, Anna: denied", ">: denied"),
+            (r"The disk is full (E:\Rome! Anna & Tom)", ">)"),
+            (r"caches: E:\Day 1) Rome\Anna; Tom", ">"),
+            (
+                "cannot open /films/Rome? Anna/Tom.mov: denied",
+                ".mov: denied",
+            ),
+            // Quotes, with an apostrophe or punctuation in the name.
+            (
+                "no preview: '/films/Anna O'Hara, Rome.mov' failed",
+                ".mov' failed",
+            ),
+            (
+                r#"Io { path: "D:\\Rome, Anna! Tom\\day 2", error: 5 }"#,
+                r#">", error: 5 }"#,
+            ),
+        ] {
+            let out = red.redact(line);
+            assert_clean(&out, &secrets);
+            assert!(out.ends_with(end), "{out}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_source_line_stays() {
+        let red = r();
+        for path in [
+            "/rustc/4a4ef4/library/core/src/option.rs",
+            r"C:\b\src\option.rs",
+        ] {
+            let out = red.redact(&format!("panic at {path}:2178:5 · build dev · session 17"));
+            assert!(
+                out.ends_with("option.rs:2178:5 · build dev · session 17"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_ends_somewhere() {
+        // A very long line: what follows the longest possible name stays, and it takes no time.
+        let start = std::time::Instant::now();
+        for words in ["word ", "a) (b, c "] {
+            let line = format!("D:\\Films\\{}the end", words.repeat(20_000));
+            assert!(r().redact(&line).ends_with("the end"), "{words}");
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]
