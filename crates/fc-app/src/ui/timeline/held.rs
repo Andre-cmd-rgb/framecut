@@ -30,8 +30,8 @@ const NOTE_ROOM: (f32, f32) = (NAME_W + 10.0, 72.0);
 const EDGE_PX: f64 = 28.0;
 
 /// What decides what the pointer is over besides where it is: the page, the timeline's zoom
-/// and horizontal scroll, its vertical scroll, and what is known of the media.
-pub(super) type View = (Page, TimeScale, f32, u64);
+/// and horizontal scroll, its vertical scroll, what is known of the media, and snapping.
+pub(super) type View = (Page, TimeScale, f32, u64, bool);
 
 /// Where the pointer is on the timeline panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,12 +93,18 @@ impl Workspace {
 
     pub(super) fn timeline_view(&self) -> View {
         let tl = &self.tl;
-        (self.page, tl.scale, tl.scroll_y, self.library_rev)
+        (
+            self.page,
+            tl.scale,
+            tl.scroll_y,
+            self.library_rev,
+            tl.snapping,
+        )
     }
 
     /// The timeline moved under something held still (the wheel, a zoom, playback), another
-    /// page was opened or a source was read: what it is over may be another place now. Called
-    /// once per drawn frame.
+    /// page was opened, a source was read or snapping switched: what it is over may be another
+    /// place now. Called once per drawn frame.
     pub(crate) fn follow_held(&mut self, window: &Window, cx: &mut Context<Self>) {
         let view = self.timeline_view();
         let (at, was) = match (self.held_tool(), self.held_media()) {

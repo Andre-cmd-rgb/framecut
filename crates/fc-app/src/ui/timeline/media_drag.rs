@@ -84,7 +84,8 @@ fn over(
         Place::Above if holds.picture => Onto::NewTrack(TrackKind::Video),
         // The ruler is for the playhead.
         Place::Above => return (Over::Away, None),
-        Place::Below if holds.sound => Onto::NewTrack(TrackKind::Audio),
+        // While nothing is known of a clip yet, that is what is said.
+        Place::Below if holds.sound || !holds.picture => Onto::NewTrack(TrackKind::Audio),
         Place::Below => return (Over::Astray, None),
     };
     let (at, met) = start_at(scale, x, holds.length, scale.rate, snap);
@@ -423,6 +424,10 @@ mod tests {
         assert_eq!(on(Place::Below, SHOT), new(TrackKind::Audio));
         assert_eq!(on(Place::Below, MUSIC), new(TrackKind::Audio));
         assert_eq!(on(Place::Below, SILENT), Over::Astray);
+        // Not read yet, or missing: why is said, not that it has no sound.
+        let unknown = Holds::default();
+        assert_eq!(on(Place::Below, unknown), new(TrackKind::Audio));
+        assert_eq!(on(Place::Above, unknown), Over::Away);
     }
 
     #[test]
