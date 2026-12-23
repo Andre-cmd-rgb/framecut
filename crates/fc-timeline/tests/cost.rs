@@ -8,6 +8,7 @@ use std::cell::Cell;
 use fc_core::{ClipId, FrameRate, Time, TrackId};
 use fc_timeline::{
     Edge, Edit, Gain, Generator, NewClip, Operation, Placement, Project, TrackFlags, TrackKind,
+    TransitionKind, TransitionSpec,
 };
 use serde_json::json;
 
@@ -333,10 +334,32 @@ fn a_batch_copies_the_tracks_once() {
             clip: NewClip::new(media, f(24), f(24)),
         });
         let edits: Vec<Edit> = values.chain(appends).collect();
-        let steps = edits.len() as u64;
-        let before = BYTES.with(Cell::get);
-        film.p.apply(0, Edit::Batch { edits }).unwrap();
-        (BYTES.with(Cell::get) - before) / steps
+        bytes_a_step(&mut film, edits)
+    };
+    let (short, long) = (step_bytes(200), step_bytes(2000));
+    assert!(long < 2 * short, "{short}, then {long} bytes a step");
+}
+
+fn bytes_a_step(film: &mut Film, edits: Vec<Edit>) -> u64 {
+    let steps = edits.len() as u64;
+    let before = BYTES.with(Cell::get);
+    film.p.apply(0, Edit::Batch { edits }).unwrap();
+    (BYTES.with(Cell::get) - before) / steps
+}
+
+/// So are transitions put on every cut of the film.
+#[test]
+fn transitions_on_every_cut_copy_the_tracks_once() {
+    let step_bytes = |clips: usize| {
+        let mut film = film(clips);
+        let (_, cuts) = film.pictures.split_last().unwrap();
+        let add = |&clip| Edit::AddTransition {
+            clip,
+            transition: TransitionSpec::new(TransitionKind::CrossDissolve, f(4)),
+            with_linked: true,
+        };
+        let edits = cuts.iter().map(add).collect();
+        bytes_a_step(&mut film, edits)
     };
     let (short, long) = (step_bytes(200), step_bytes(2000));
     assert!(long < 2 * short, "{short}, then {long} bytes a step");

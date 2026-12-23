@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use fc_core::{ClipId, MediaId, Time};
 
 use super::ripple::RippleRun;
-use super::{Created, Cx, Edit, apply_checked, apply_in_place, check_time, slipped};
+use super::{
+    Created, Cx, Edit, add_transitions, apply_checked, apply_in_place, check_time, slipped,
+};
 use crate::model::{Clip, LinkGroup, MediaRef, Sequence, Track};
 use crate::transition::{Transition, TransitionId};
 use crate::validate::{
@@ -28,12 +30,25 @@ pub(super) fn apply_all(cx: &mut Cx<'_>, edits: &[Edit]) -> Result<Created, Edit
     }
     let mut created = Created::default();
     let mut left = edits;
+    // How many of them can't be made with others.
+    let mut alone = 0;
     while let Some((edit, rest)) = left.split_first() {
-        let made = apply_run(cx, left, &mut created);
-        if made > 0 {
-            left = &left[made..];
-            continue;
+        if alone == 0 {
+            let kind = std::mem::discriminant(edit);
+            let same = |e: &&Edit| std::mem::discriminant(*e) == kind;
+            let run = &left[..left.iter().take_while(same).count()];
+            let made = apply_run(cx, run, &mut created);
+            if made > 0 {
+                left = &left[made..];
+                continue;
+            }
+            // Transitions are planned all together or not at all; others go on after this one.
+            alone = match edit {
+                Edit::AddTransition { .. } => run.len(),
+                _ => 1,
+            };
         }
+        alone -= 1;
         let step = match apply_in_place(cx, edit)? {
             Some(step) => step,
             None => {
@@ -58,15 +73,20 @@ pub(super) trait Run {
     fn finish(self: Box<Self>) -> Sequence;
 }
 
-/// Makes as many of the first `edits` as one [`Run`] can and returns how many that is.
+/// Makes as many of the first `edits`, all of one kind, as can be made at once and returns how
+/// many that is.
 fn apply_run(cx: &mut Cx<'_>, edits: &[Edit], created: &mut Created) -> usize {
-    let first = std::mem::discriminant(&edits[0]);
-    let same = |e: &&Edit| std::mem::discriminant(*e) == first;
-    let edits = &edits[..edits.iter().take_while(same).count()];
     if edits.len() < 2 {
         return 0;
     }
     let run: Option<Box<dyn Run>> = match edits[0] {
+        Edit::AddTransition { .. } => {
+            let Some(step) = add_transitions(cx, edits) else {
+                return 0;
+            };
+            created.extend(step);
+            return edits.len();
+        }
         Edit::RippleDelete { .. } => RippleRun::new(cx.seq).map(|r| Box::new(r) as _),
         Edit::Move { .. } | Edit::Slip { .. } | Edit::RemoveTransition { .. } => {
             Some(Box::new(InPlace::new(cx.seq, cx.media)))

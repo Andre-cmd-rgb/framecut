@@ -602,6 +602,84 @@ fn apply_in_place(cx: &mut Cx<'_>, edit: &Edit) -> Result<Option<Created>, EditE
     }
 }
 
+/// What `edits`, all [`Edit::AddTransition`], do one after the other, in one pass over the
+/// sequence and checked once: a transition on every cut of a film would copy and check the
+/// film for each. They only ever add, so if all are valid in the end each was. `None`, with
+/// nothing changed, if one isn't: made one by one, they tell which and why.
+fn add_transitions(cx: &mut Cx<'_>, edits: &[Edit]) -> Option<Created> {
+    let (mut work, mut ids) = (cx.seq.clone(), cx.ids.clone());
+    let mut places: HashMap<ClipId, (usize, usize)> = HashMap::new();
+    // The cuts between linked clips by their groups, in track order.
+    let mut linked: HashMap<(LinkGroup, LinkGroup), Vec<(usize, usize)>> = HashMap::new();
+    // The clips with a transition at their out point, and at their in point.
+    let (mut outs, mut ins) = (HashSet::new(), HashSet::new());
+    for (ti, track) in cx.seq.tracks.iter().enumerate() {
+        places.extend(
+            track
+                .clips
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| (c.id, (ti, ci))),
+        );
+        outs.extend(track.transitions.iter().map(|tr| tr.from));
+        ins.extend(track.transitions.iter().map(|tr| tr.to));
+        for (ci, pair) in track.clips.windows(2).enumerate() {
+            if let (Some(a), Some(b)) = (pair[0].link, pair[1].link)
+                && pair[0].try_end().ok()? == pair[1].timeline_start
+            {
+                linked.entry((a, b)).or_default().push((ti, ci));
+            }
+        }
+    }
+    let mut added = Vec::new();
+    for edit in edits {
+        let Edit::AddTransition {
+            clip,
+            transition,
+            with_linked,
+        } = edit
+        else {
+            return None;
+        };
+        transition.check().ok()?;
+        let &(ti, ci) = places.get(clip)?;
+        cx.seq.next_adjacent(ti, ci).ok()??;
+        let clips = &cx.seq.tracks[ti].clips;
+        let groups = clips[ci].link.zip(clips[ci + 1].link);
+        let partners = groups.filter(|_| *with_linked).and_then(|g| linked.get(&g));
+        let partners = partners.into_iter().flatten();
+        let partners = partners.filter(|(tj, _)| *tj != ti);
+        for (n, &(tj, cj)) in std::iter::once(&(ti, ci)).chain(partners).enumerate() {
+            let clips = &cx.seq.tracks[tj].clips;
+            let (from, to) = (clips[cj].id, clips[cj + 1].id);
+            if n > 0 && outs.contains(&from) {
+                continue;
+            }
+            if !outs.insert(from) || !ins.insert(to) {
+                return None;
+            }
+            let id = new_transition_id(&mut ids);
+            let made = Transition::new(id, from, to, transition);
+            work.track_mut(tj).transitions.push(made);
+            added.push(id);
+        }
+    }
+    for ti in 0..work.tracks.len() {
+        if !Arc::ptr_eq(&work.tracks[ti], &cx.seq.tracks[ti]) {
+            work.track_mut(ti).sort_transitions();
+        }
+    }
+    check_locks(cx.seq, &work).ok()?;
+    let known: HashSet<MediaId> = cx.media.iter().map(|m| m.id).collect();
+    check_sequence(Some(cx.seq), &work, |id| known.contains(id)).ok()?;
+    check_handles(cx.seq, &work, cx.media).ok()?;
+    (*cx.seq, *cx.ids) = (work, ids);
+    Some(Created {
+        transitions: added,
+        ..Created::default()
+    })
+}
+
 /// Whether a clip was added, removed, reordered or linked otherwise. A link group can only
 /// have become lonely if so: every edit and loading leave none.
 fn links_changed(old: &Sequence, new: &Sequence) -> bool {

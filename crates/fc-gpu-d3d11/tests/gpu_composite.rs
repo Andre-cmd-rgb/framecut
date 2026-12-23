@@ -398,11 +398,7 @@ impl<'a> Case<'a> {
         let setup = PlaneSetup::for_layout(&frame.layout).unwrap();
         let tex = (frame.width, frame.height);
         let uv = place(frame.visible, tex, rotation, aspect, self.canvas).uv;
-        let chroma = (
-            tex.0.div_ceil(setup.chroma_div.0),
-            tex.1.div_ceil(setup.chroma_div.1),
-        );
-        Some(source_params(&setup, color, grade, uv, chroma).unwrap())
+        Some(source_params(&setup, color, grade, uv, tex).unwrap())
     }
 
     /// The group's premultiplied color at `pixel`, or `None` where a pattern is ambiguous.
@@ -1031,6 +1027,64 @@ fn one_opaque_file_draws_directly_with_todays_bytes() {
         "the padding shows through"
     );
     assert!(differ(&outside.pixels, &inside.pixels) > 1000);
+}
+
+/// Hardware decoders put pictures on larger surfaces (1080 lines of 1088, 2160 of 2176) and
+/// leave anything in the rest, often zeros, which are a strong green. The filter reaches half a
+/// texel over the picture's edge: for chroma already at the picture's own size.
+#[test]
+fn what_lies_around_the_picture_on_its_surface_never_shows() {
+    let Some(dev) = device() else { return };
+    let mut r = Renderer::new(dev).unwrap();
+    let look = |rotation| RenderLook {
+        color: color("apple-log", BitDepth::TEN),
+        grade: GradeSettings::default(),
+        rotation,
+        pixel_aspect: (1, 1),
+        output: OutputEncoding::Rec709,
+    };
+    // A picture of 32x18 with a gradient, alone and on a surface with zeros around it.
+    let picture = |x: u32, y: u32| [400 + x as u16 * 4, 480 + y as u16 * 2, 540 - x as u16];
+    let origins = [(0, 0), (4, 2)];
+    for layout in [Layout::P010, Layout::Yuv420p, Layout::Yuv422p10] {
+        let picture = |x: u32, y: u32| match layout {
+            Layout::Yuv420p => picture(x, y).map(|c| c / 4),
+            _ => picture(x, y),
+        };
+        let alone = cpu_frame(layout, (32, 18), whole((32, 18)), picture);
+        for (left, top) in origins {
+            let visible = Rect {
+                x: left,
+                y: top,
+                width: 32,
+                height: 18,
+            };
+            let padded = cpu_frame(layout, (48, 32), visible, |x, y| {
+                let inside = (left..left + 32).contains(&x) && (top..top + 18).contains(&y);
+                if inside {
+                    picture(x - left, y - top)
+                } else {
+                    [0; 3]
+                }
+            });
+            for rotation in [0, 90, 180, 270] {
+                // Smaller, at its own size and larger.
+                for (n, d) in [(1, 2), (1, 1), (2, 1), (5, 2)] {
+                    let (w, h) = (32 * n / d, 18 * n / d);
+                    let (w, h) = if rotation % 180 == 90 { (h, w) } else { (w, h) };
+                    let look = look(rotation);
+                    let want = r.render_to_image16(&alone, &look, w, h).unwrap().pixels;
+                    let got = r.render_to_image16(&padded, &look, w, h).unwrap().pixels;
+                    let off = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+                    // A step of 10 bits is 64: the filter's weights round differently.
+                    assert!(
+                        off <= Some(256),
+                        "{layout:?} at {left},{top} turned {rotation} to {w}x{h}: {off:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------

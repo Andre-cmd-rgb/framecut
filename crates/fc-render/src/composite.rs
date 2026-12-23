@@ -350,7 +350,7 @@ pub fn source_params(
     color: &ColorSetup,
     grade: &GradeSettings,
     uv: UvTransform,
-    chroma_texels: (u32, u32),
+    texture: (u32, u32),
 ) -> Result<ShaderParams, ParamsError> {
     build_params(
         planes,
@@ -358,7 +358,7 @@ pub fn source_params(
         grade,
         OutputEncoding::Rec709,
         uv,
-        chroma_texels,
+        texture,
         None,
     )
 }
@@ -861,7 +861,7 @@ mod tests {
             let color = color(id);
             for (gi, grade) in grades.iter().enumerate() {
                 let lut = grade.lut.as_ref().map(|l| &*l.lut);
-                let source = source_params(&planes(), &color, grade, uv, (960, 544)).unwrap();
+                let source = source_params(&planes(), &color, grade, uv, (1920, 1088)).unwrap();
                 for finish in finishes {
                     let direct = build_params(
                         &planes(),
@@ -869,7 +869,7 @@ mod tests {
                         grade,
                         finish.output,
                         uv,
-                        (960, 544),
+                        (1920, 1088),
                         finish.dither_bits,
                     )
                     .unwrap();
@@ -906,7 +906,7 @@ mod tests {
             }
             assert!(left_range[4], "the wide LUT stayed within 0-1 for {id}");
             // Every pixel of the fit reads where vs_main's uv puts it; the rest is matte.
-            let source = source_params(&planes(), &color, &grades[0], uv, (960, 544)).unwrap();
+            let source = source_params(&planes(), &color, &grades[0], uv, (1920, 1088)).unwrap();
             let p = CompositeParams::group(&groups[0], [0.25; 3], VIEWER).unwrap();
             for y in 0..36 {
                 for x in 0..64 {
@@ -1066,7 +1066,7 @@ mod tests {
             &color,
             &GradeSettings::default(),
             UvTransform::new(0, (1.0, 1.0)),
-            (8, 5),
+            (16, 9),
         )
         .unwrap();
         let file = Group::single(Side::opaque(Input::File { fit }));
@@ -1149,7 +1149,7 @@ mod tests {
             &color("rec709"),
             &with_lut(&lut, 1.0, LutInput::Display),
             UvTransform::new(0, (1.0, 1.0)),
-            (8, 5),
+            (16, 9),
         )
         .unwrap();
         let file = Input::File { fit };

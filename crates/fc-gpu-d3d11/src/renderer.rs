@@ -865,15 +865,11 @@ impl Renderer {
             file.pixel_aspect,
             canvas,
         );
-        let chroma = (
-            tex_size.0.div_ceil(setup.chroma_div.0),
-            tex_size.1.div_ceil(setup.chroma_div.1),
-        );
         let params = match direct {
             Some((output, dither)) => build_params(
-                &setup, file.color, file.grade, output, placed.uv, chroma, dither,
+                &setup, file.color, file.grade, output, placed.uv, tex_size, dither,
             )?,
-            None => source_params(&setup, file.color, file.grade, placed.uv, chroma)?,
+            None => source_params(&setup, file.color, file.grade, placed.uv, tex_size)?,
         };
         let lut = match file.grade.lut.as_ref().filter(|l| l.strength > 0.0) {
             Some(l) => self.assets.lut(&l.lut)?,

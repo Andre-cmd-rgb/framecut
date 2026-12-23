@@ -25,14 +25,13 @@ fn stuck_on_the_third(r: &Rig) -> Arc<Probing> {
 /// Plays until the opener is stuck, with the decoder of `b.mov` waiting behind.
 fn get_stuck(r: &Paced, probing: &Probing) {
     r.engine.play();
+    // Both files are asked for with the first frame ahead. Time stands still until the opener
+    // got to the second of them: on a busy machine it may not run for many frames, and the
+    // decode thread would look for `b.mov` itself.
+    wait_until("the opener at c.mov", || probing.gate.waiting() == 1);
+    r.step(1..=1);
     let opener = &r.engine.shared.opener;
-    for frame in 1..=12 {
-        r.step(frame..=frame);
-        if probing.gate.waiting() == 1 && opener.waiting() > 0 {
-            return;
-        }
-    }
-    panic!("the opener isn't stuck");
+    wait_until("the decoder of b.mov asked for", || opener.waiting() > 0);
 }
 
 #[test]

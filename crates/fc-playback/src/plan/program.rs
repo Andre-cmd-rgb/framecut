@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_timeline::{Clip, ClipSource, Generator, Sequence, Track, TrackKind};
 use fc_titles::TitleSpec;
 
@@ -85,6 +85,8 @@ pub struct Program {
     /// Clips the program can't draw as saved (a title from a newer version, say), for the
     /// status line. Preview leaves them out; export refuses them in its own preflight.
     problems: Vec<String>,
+    /// The frames at which a clip or transition starts or ends, in order.
+    edges: Vec<i64>,
 }
 
 impl Program {
@@ -106,6 +108,7 @@ impl Program {
             titles: Arc::new(Vec::new()),
             looks: Vec::with_capacity(clips),
             problems: Vec::new(),
+            edges: Vec::with_capacity(2 * clips),
         };
         let mut appearances: HashMap<Arc<str>, TitleId> = HashMap::new();
         for (ti, track) in seq.tracks_of(TrackKind::Video).enumerate() {
@@ -138,9 +141,37 @@ impl Program {
                     }
                 };
                 p.clips.insert(clip.id, kind);
+                p.edge(clip.timeline_start);
+                p.edge(clip.timeline_end());
+            }
+            for tr in track.transitions() {
+                let Some(from) = p.clip(tr.from) else {
+                    continue;
+                };
+                let span = tr.span(from.timeline_end());
+                p.edge(span.start);
+                p.edge(span.end);
             }
         }
+        p.edges.sort_unstable();
+        p.edges.dedup();
         p
+    }
+
+    /// The set of clips drawn changes at `time`: from the first frame at or after it.
+    fn edge(&mut self, time: Time) {
+        self.edges.push(self.rate.frame_at(time, Rounding::Up));
+    }
+
+    /// Whether frames `a` and `b` show the same clips.
+    pub fn same_shots(&self, a: i64, b: i64) -> bool {
+        let stretch = |index: i64| self.edges.partition_point(|&edge| edge <= index);
+        a == b || stretch(a) == stretch(b)
+    }
+
+    /// Source time at the out point of a video clip.
+    pub(crate) fn source_out(&self, clip: ClipId) -> Option<Time> {
+        self.clip(clip).map(Clip::source_out)
     }
 
     fn look(&mut self, clip: &Clip, previous: Option<&Program>) -> LookIx {
