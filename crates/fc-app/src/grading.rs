@@ -190,22 +190,32 @@ impl Workspace {
 
     /// Changes the target clip's grade as one undo step.
     pub fn change_grade(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut GradeParams)) {
-        let Some(clip) = self.grade_target_clip() else {
-            self.show_message("Select a video clip to grade", true, cx);
-            return;
-        };
-        let mut g = grade::clip_grade(&clip);
+        match self.grade_target_clip() {
+            Some(clip) => self.change_grade_of(&clip, cx, change),
+            None => self.show_message("Select a video clip to grade", true, cx),
+        }
+    }
+
+    fn change_grade_of(
+        &mut self,
+        clip: &Clip,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut GradeParams),
+    ) {
+        let mut g = grade::clip_grade(clip);
         change(&mut g);
-        if let Some(edit) = grade::grade_edit(&clip, &g) {
+        if let Some(edit) = grade::grade_edit(clip, &g) {
             self.apply_edit(edit, cx);
         }
     }
 
     pub fn choose_lut(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.grade_target().is_none() {
+        // The clip it was asked for: while the picker is open, playback goes on to others.
+        let Some(target) = self.grade_target() else {
             self.show_message("Select a video clip to grade", true, cx);
             return;
-        }
+        };
+        let project = self.file.id();
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -228,7 +238,13 @@ impl Workspace {
                 let _ = this.update(cx, |this, cx| {
                     if readable {
                         this.lut_was_read(&path, cx);
-                        this.change_grade(cx, |g| g.lut = Some(path));
+                        let clip = (this.file.id() == project)
+                            .then(|| this.sequence().clip(target).cloned())
+                            .flatten();
+                        match clip {
+                            Some(clip) => this.change_grade_of(&clip, cx, |g| g.lut = Some(path)),
+                            None => this.show_message("The clip for that LUT is gone", true, cx),
+                        }
                     } else {
                         let text = format!("{} is not a 3D .cube LUT", path.display());
                         this.show_message(text, true, cx);
