@@ -760,15 +760,17 @@ pub fn record_autosave(
 /// The project's own copy, at `copy`, goes if the saved file holds everything in it. After an
 /// autosave that failed (the copy it was to replace is still there, and a save that ended
 /// meanwhile left it alone, see [`record_save`]), and when typed text is taken back, which may
-/// have been all the copy held besides.
-pub fn remove_saved_copy(file: &mut ProjectFile, copy: &Path, session: &str) {
-    let last = file.last_save();
+/// have been all the copy held besides. `now` is the open project.
+pub fn remove_saved_copy(file: &mut ProjectFile, copy: &Path, now: Snapshot, session: &str) {
+    // Without unsaved changes the file holds the project as it is now. Its revision can be
+    // newer than the last save's: it also counts what the catalog filled in.
+    let saved = match file.is_dirty() {
+        true => file.last_save(),
+        false => Some(now),
+    };
     if file.take_saved_copy()
-        && read_sidecar(copy).is_some_and(|s| match last {
-            Some(saved) => save_holds(&s, saved, saved.id, session),
-            // As it was opened: only typed text can have been in it.
-            None => s.session == session,
-        })
+        && let Some(saved) = saved
+        && read_sidecar(copy).is_some_and(|s| save_holds(&s, saved, saved.id, session))
     {
         remove_recovery(copy);
     }
@@ -1799,7 +1801,7 @@ mod tests {
         autosave_copy(&project, &own, Some(&trip), "Trip", NOW);
         file.autosaved(g);
         let (newer, _) = edit(&mut file, &mut project);
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert!(own.exists() && file.has_copy(), "nothing saved it yet");
         record_save(
             &mut file,
@@ -1810,7 +1812,7 @@ mod tests {
             copies_while_writing(&autosave),
         );
         assert!(own.exists() && file.has_copy());
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert!(!own.exists() && !file.has_copy());
         assert!(file.needs_autosave(), "the newer edit is owed a copy");
         let at = Snapshot::of(&project);
@@ -1950,7 +1952,7 @@ mod tests {
         assert!(autosave_now(&mut file, &project));
         // Taken back: the file as it was opened holds all there is.
         file.typing_ended();
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert_eq!(
             (offered(), own.exists(), file.has_copy()),
             (0, false, false)
@@ -1970,7 +1972,7 @@ mod tests {
         file.changed();
         let _ = project.add_media("C:/x.mov");
         file.typing_ended();
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert!(own.exists(), "the text is in no file yet");
         assert!(file.needs_autosave() && file.is_dirty());
         let generation = file.generation();
@@ -1993,7 +1995,7 @@ mod tests {
         save(&mut file, generation, &project, copies(&autosave));
         assert!(own.exists() && file.has_copy(), "the text is only here");
         file.typing_ended();
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert_eq!((offered(), file.has_copy()), (0, false));
 
         // Taken back over unsaved changes: they get a copy without the text, also when the
@@ -2010,7 +2012,7 @@ mod tests {
             } else {
                 assert!(ends(&mut file, asked, &project));
                 file.typing_ended();
-                remove_saved_copy(&mut file, &own, NOW);
+                remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
             }
             assert!(own.exists() && file.has_copy());
             assert!(file.needs_autosave(), "late: {late}");
@@ -2040,6 +2042,41 @@ mod tests {
             NOW
         ));
         assert!(own.exists() && file.needs_autosave() && !file.has_copy());
+    }
+
+    /// The catalog fills in what it measured after a save, which counts as a revision but not
+    /// as a change to save. A copy with text that is taken back then still goes.
+    #[test]
+    fn taken_back_text_leaves_no_copy_after_the_catalog_filled_something_in() {
+        let dir = TempDir::new("typing-catalog");
+        let trip = dir.path().join("Trip.framecut");
+        let mut project = crate::demo::demo().project;
+        let media = project.add_media("C:/x.mov");
+        let mut file = ProjectFile::loaded(trip.clone(), v());
+        let own = file.autosave_path(dir.path(), project.id());
+        file.changed();
+        let at = Snapshot::of(&project);
+        let generation = file.generation();
+        let copies = copies(dir.path());
+        record_save(&mut file, generation, trip, v(), (at, at.id), copies);
+
+        project.media_mut(media).unwrap().duration = Some(fc_core::Time::from_secs_int(8));
+        file.typed();
+        let (version, wrote) = (file.version(), Snapshot::of(&project));
+        autosave_copy(&project, &own, None, "Trip", NOW);
+        assert!(record_autosave(
+            &mut file,
+            version,
+            &own,
+            wrote,
+            Some(&own),
+            NOW
+        ));
+        assert!(own.exists() && file.has_copy() && !file.is_dirty());
+        file.typing_ended();
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
+        assert!(!own.exists() && !file.has_copy());
+        assert!(list_recoveries(dir.path(), "the next launch").is_empty());
     }
 
     /// The last write of a session, when Framecut quits, waits for an autosave in progress,

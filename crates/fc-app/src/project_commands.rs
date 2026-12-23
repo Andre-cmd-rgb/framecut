@@ -73,8 +73,10 @@ impl Workspace {
             if self.autosave_writing.is_none()
                 && let Some(dir) = project_file::autosave_dir()
             {
-                let copy = self.file.autosave_path(&dir, self.project.id());
-                project_file::remove_saved_copy(&mut self.file, &copy, project_file::session());
+                let now = Snapshot::of(&self.project);
+                let copy = self.file.autosave_path(&dir, now.id);
+                let session = project_file::session();
+                project_file::remove_saved_copy(&mut self.file, &copy, now, session);
             }
         }
         self.schedule_autosave(cx);
@@ -224,7 +226,8 @@ impl Workspace {
                 if let Some(dir) = project_file::autosave_dir()
                     && self.file.autosave_path(&dir, self.project.id()) == copy
                 {
-                    project_file::remove_saved_copy(&mut self.file, &copy, session);
+                    let now = Snapshot::of(&self.project);
+                    project_file::remove_saved_copy(&mut self.file, &copy, now, session);
                 }
                 if self.file.needs_autosave() {
                     self.autosave_failed(&e, cx);
