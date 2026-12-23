@@ -109,15 +109,15 @@ impl MediaBin {
 }
 
 /// The selection after a click on `clicked` with modifiers, as the clip in the source viewer
-/// and the others. `order` is the browser's.
-fn click(
-    order: &[MediaId],
-    primary: Option<MediaId>,
-    also: &[MediaId],
-    clicked: MediaId,
+/// (on the Color page the shot being graded) and the others. `order` is the panel's.
+pub(crate) fn click<T: Copy + PartialEq>(
+    order: &[T],
+    primary: Option<T>,
+    also: &[T],
+    clicked: T,
     range: bool,
-) -> (Option<MediaId>, Vec<MediaId>) {
-    let place = |id: MediaId| order.iter().position(|o| *o == id);
+) -> (Option<T>, Vec<T>) {
+    let place = |id: T| order.iter().position(|o| *o == id);
     if range {
         let (Some(from), Some(to)) = (primary.and_then(place), place(clicked)) else {
             return (Some(clicked), Vec::new());
@@ -126,7 +126,7 @@ fn click(
         let others = span.iter().copied().filter(|id| Some(*id) != primary);
         return (primary, others.collect());
     }
-    let mut others: Vec<MediaId> = also.to_vec();
+    let mut others: Vec<T> = also.to_vec();
     if primary == Some(clicked) {
         // The next selected clip takes its place; the last one stays.
         let next = (!others.is_empty()).then(|| others.remove(0));

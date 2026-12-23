@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use fc_core::{FrameRate, Time, TimeBase};
 use fc_media::{
-    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients, PixelLayout,
-    SourceDescription, StreamDescription, StreamKind, TransferCharacteristic, VideoStreamInfo,
+    AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients,
+    PixelLayout, SourceDescription, StreamDescription, StreamKind, TransferCharacteristic,
+    VideoStreamInfo,
 };
 
 pub(crate) fn tb() -> TimeBase {
@@ -61,6 +62,23 @@ pub(crate) fn video_desc(
         tags: BTreeMap::new(),
         probed_by: "test".into(),
     }
+}
+
+/// `d` with a second stream of stereo sound as long as the first.
+pub(crate) fn with_sound(mut d: SourceDescription) -> SourceDescription {
+    d.streams.push(StreamDescription {
+        index: 1,
+        frame_count: None,
+        codec: "aac".into(),
+        kind: StreamKind::Audio(AudioStreamInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_layout: None,
+            sample_format: "fltp".into(),
+        }),
+        ..d.streams[0].clone()
+    });
+    d
 }
 
 pub(crate) fn info_mut(d: &mut SourceDescription) -> &mut VideoStreamInfo {

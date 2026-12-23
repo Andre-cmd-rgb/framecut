@@ -431,6 +431,38 @@ fn a_half_copied_original_is_refused_where_it_ends() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A copy that stopped before the first sound, which the clip was cut with.
+#[test]
+fn sound_that_was_not_copied_is_not_taken_for_a_silent_original() {
+    let dir = scratch("lost-sound");
+    let path = small("clip.mov", 48).write(&dir);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let a1 = e.track(TrackKind::Audio);
+    let half = dir.join("half.mov");
+    let media = e.media(&half);
+    e.place(&[v1, a1], media, 0, 0, 1);
+    let (seq, ctx) = e.finish();
+    let found = (0..bytes.len()).step_by(16).find_map(|len| {
+        std::fs::write(&half, &bytes[..len]).unwrap();
+        let found = providers().probe(&half).ok()?;
+        (found.streams.first()?.cut_off? >= f(1)).then_some(found)
+    });
+    let found = found.expect("the first picture is there");
+    assert!(found.has_lost_sound() && found.audio().is_none());
+    let job = job(&seq, &dir.join("film.mov"));
+    let problems = preflight(&job, &ctx, &CancelToken::new()).unwrap().problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].kind, ProblemKind::Sound);
+    let text = problems[0].to_string();
+    assert!(
+        text.contains("is incomplete: its sound is missing"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_output_is_checked_before_anything_is_written() {
     let dir = scratch("output");

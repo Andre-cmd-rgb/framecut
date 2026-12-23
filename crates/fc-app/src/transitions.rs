@@ -627,17 +627,21 @@ fn removes_by_name(edit: &Edit) -> bool {
 
 /// What the status bar says when `edit` took transitions with it that it didn't name.
 pub fn removed_notice(edit: &Edit, created: &Created) -> Option<String> {
-    let label = edit.label();
-    match created.removed_transitions.len() {
-        _ if removes_by_name(edit) => None,
-        0 => None,
-        1 => Some(format!(
-            "{label}: removed 1 transition whose clips no longer meet."
-        )),
-        n => Some(format!(
-            "{label}: removed {n} transitions whose clips no longer meet."
-        )),
+    if removes_by_name(edit) {
+        return None;
     }
+    let removed = removed_text(created)?;
+    Some(format!("{}: {removed}.", edit.label()))
+}
+
+/// The transitions an edit took along, for a message about the edit; `None` if there are none.
+pub fn removed_text(created: &Created) -> Option<String> {
+    let n = match created.removed_transitions.len() {
+        0 => return None,
+        1 => "1 transition".to_string(),
+        n => format!("{n} transitions"),
+    };
+    Some(format!("removed {n} whose clips no longer meet"))
 }
 
 #[cfg(test)]

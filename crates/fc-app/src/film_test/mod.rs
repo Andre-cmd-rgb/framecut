@@ -11,6 +11,8 @@
 //! `cargo nextest run -p fc-app --run-ignored only ten_minutes`. `write_a_shoot` leaves the
 //! footage in `FRAMECUT_SAMPLES`, to try the app with.
 
+mod cut_files;
+mod half_copied;
 mod reel;
 #[path = "../../../fc-export/tests/film/synthetic.rs"]
 #[allow(dead_code)]

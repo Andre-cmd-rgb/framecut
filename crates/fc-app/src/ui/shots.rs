@@ -1,26 +1,31 @@
 //! The Color page's shot strip: every video clip in timeline order, as the frame at its in
 //! point with its number and name. The shot being graded is framed in the accent and kept in
 //! view, graded shots carry a dot, and a click moves to a shot (as do Up and Down, the previous
-//! and next edit). The strip is one stop for Tab, on that shot; Left and Right move on.
+//! and next edit). Ctrl- and Shift-clicks select several, to paste one grade onto all of them.
+//! The strip is one stop for Tab, on that shot; Left and Right move on.
 //!
 //! A film has thousands of shots and the strip shows a dozen: only cards in view are made, and
 //! the list they come from only when the timeline changed.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
 use fc_core::{ClipId, MediaId, Time};
 use fc_timeline::{Clip, Project, Sequence, TrackKind};
 use gpui::{
-    Context, FontWeight, ImageSource, IntoElement, ParentElement, Pixels, Role, Styled, div, img,
-    point, prelude::*, px,
+    ClickEvent, Context, FontWeight, ImageSource, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Role, Styled, Window, div, img, point,
+    prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
 use crate::grade::is_graded;
 use crate::icons::Icon;
 use crate::media::MediaItem;
+use crate::media_bin::click;
 use crate::names;
+use crate::selection::{TimelineSelection, with_partners};
 use crate::theme::Theme;
 use crate::ui::focus::{
     self, Control, FirstInRow, LastInRow, NextInRow, PreviousInRow, ROW, Scrolls,
@@ -143,6 +148,48 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A click on a shot. With Shift every shot up to it is selected, with Ctrl (Cmd on
+    /// macOS) it is added or removed, as in the media browser; a grade is pasted onto all of
+    /// them. The one being graded stays the first, so the viewer stays on it.
+    fn click_shot(&mut self, clip: ClipId, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if !modifiers.shift && !modifiers.secondary(cx) {
+            self.go_to_shot(clip, cx);
+            return;
+        }
+        let order: Vec<ClipId> = self.shots().iter().map(|s| s.id).collect();
+        let current = self.grade_target();
+        let selected: HashSet<ClipId> = self.selection.clips().iter().copied().collect();
+        let also: Vec<ClipId> = (order.iter().copied())
+            .filter(|id| Some(*id) != current && selected.contains(id))
+            .collect();
+        let (first, others) = click(&order, current, &also, clip, modifiers.shift);
+        // Alone, the shot under the playhead needs no selection (see `go_to_shot`).
+        self.selection.clear();
+        if !others.is_empty() || self.grade_target() != first {
+            let clips: Vec<ClipId> = first.into_iter().chain(others).collect();
+            let clips = with_partners(self.sequence(), self.tl.linked, &clips);
+            self.selection = TimelineSelection::clips_from(clips);
+        }
+        self.show_grade_target(cx);
+        cx.notify();
+    }
+
+    /// Right-click on a shot: goes to it, unless it is one of several selected, and offers
+    /// what can be done to its grade.
+    fn shot_menu(
+        &mut self,
+        clip: ClipId,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selection.contains_clip(clip) && self.grade_target() != Some(clip) {
+            self.go_to_shot(clip, cx);
+        }
+        let rows = self.grade_menu_rows(self.is_mac(cx));
+        self.open_menu(rows, at, window, cx);
+    }
+
     /// The shot the keyboard goes to on the strip, from the one it is on.
     fn move_on_shots(
         &mut self,
@@ -183,6 +230,8 @@ impl Workspace {
             }
         }
         let graded = shots.iter().filter(|s| s.graded).count();
+        let selected: HashSet<ClipId> = self.selection.clips().iter().copied().collect();
+        let chosen = shots.iter().filter(|s| selected.contains(&s.id)).count();
         let keys = |c: Option<&'static commands::Command>| {
             c.and_then(|c| commands::shortcut(c, mac))
                 .unwrap_or_default()
@@ -198,6 +247,7 @@ impl Workspace {
             let shot = &shots[n];
             let id = shot.id;
             let active = Some(id) == current;
+            let selected = selected.contains(&id);
             let head = self.head(shot.media, shot.source_in);
             let label = fit_name(&shot.name, f64::from(THUMB_W) - 34.0, 6.0).unwrap_or_default();
             let name = format!(
@@ -277,6 +327,8 @@ impl Workspace {
                 .child(div().absolute().inset_0().rounded(px(4.)).map(|d| {
                     if active {
                         d.border_2().border_color(theme.accent)
+                    } else if selected {
+                        d.border_2().border_color(theme.accent.opacity(0.55))
                     } else {
                         let hover = theme.text_dim;
                         d.border_1()
@@ -299,7 +351,7 @@ impl Workspace {
                             d.role(Role::ListBoxOption).aria_label(name.clone())
                         }
                     })
-                    .aria_selected(active)
+                    .aria_selected(active || selected)
                     .aria_position_in_set(n + 1)
                     .aria_size_of_set(shots.len())
                     .group("shot")
@@ -307,8 +359,19 @@ impl Workspace {
                     .rounded(px(4. + RIM))
                     .cursor_pointer()
                     .child(card)
-                    .tooltip(crate::ui::tooltip(name, None))
-                    .on_click(cx.listener(move |this, _, _, cx| this.go_to_shot(id, cx)))
+                    // Not over the menu a right-click opens.
+                    .when(self.menu.is_none(), |d| {
+                        d.tooltip(crate::ui::tooltip(name, None))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            this.shot_menu(id, e.position, window, cx)
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        this.click_shot(id, e.modifiers(), cx)
+                    }))
                     .into_any_element(),
             );
         }
@@ -324,6 +387,9 @@ impl Workspace {
             ))
             .when(graded > 0, |d| {
                 d.child(header_note(format!("\u{00b7} {graded} graded"), theme))
+            })
+            .when(chosen > 1, |d| {
+                d.child(header_note(format!("\u{00b7} {chosen} selected"), theme))
             })
             .child(div().flex_1())
             .child(

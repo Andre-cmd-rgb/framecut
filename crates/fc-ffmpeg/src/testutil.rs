@@ -66,6 +66,9 @@ pub struct Clip {
     pub hidden: i64,
     /// Pictures shown at the same time as the one before them.
     pub same_time: Vec<i64>,
+    /// How many packets reach the file, for one cut without encoding: it ends in the middle
+    /// of decoding, not of showing.
+    pub packets: usize,
     pub container: Container,
     pub fast_start: bool,
 }
@@ -103,6 +106,7 @@ impl Clip {
             container_color: None,
             hidden: 0,
             same_time: Vec::new(),
+            packets: usize::MAX,
             container: Container::Mov,
             fast_start: true,
         }
@@ -227,11 +231,12 @@ impl Clip {
             }
             let r = ffi::avformat_write_header(oc, &mut opts.0);
             assert!(r >= 0, "{}", av_err(r));
+            let mut left = self.packets;
             for i in 0..=self.frames {
                 let frame = (i < self.frames).then(|| picture(&video, pix, i));
                 let r = ffi::avcodec_send_frame(ctx.0, frame.as_ref().map_or(ptr::null(), |f| f.0));
                 assert!(r >= 0, "{}", av_err(r));
-                self.drain(&ctx, oc, st);
+                self.drain(&ctx, oc, st, &mut left);
             }
             let r = ffi::av_write_trailer(oc);
             assert!(r >= 0, "{}", av_err(r));
@@ -241,8 +246,14 @@ impl Clip {
         Some(file)
     }
 
-    /// Moves finished packets into the file.
-    unsafe fn drain(&self, enc: &CodecCtx, oc: *mut ffi::AVFormatContext, st: *mut ffi::AVStream) {
+    /// Moves finished packets into the file, while there are any `left` to write.
+    unsafe fn drain(
+        &self,
+        enc: &CodecCtx,
+        oc: *mut ffi::AVFormatContext,
+        st: *mut ffi::AVStream,
+        left: &mut usize,
+    ) {
         let pkt = Packet::alloc();
         loop {
             // SAFETY: the caller's open encoder and muxer.
@@ -252,6 +263,10 @@ impl Clip {
                     return;
                 }
                 assert!(r >= 0, "{}", av_err(r));
+                if *left == 0 {
+                    continue;
+                }
+                *left -= 1;
                 let p = &mut *pkt.0;
                 if !self.same_time.is_empty() {
                     // Decoded early enough to be shown a picture sooner.

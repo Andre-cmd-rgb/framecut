@@ -174,7 +174,7 @@ impl Workspace {
         }
     }
 
-    fn set_grade_bypass(&mut self, bypass: bool) {
+    pub(crate) fn set_grade_bypass(&mut self, bypass: bool) {
         self.grade.bypass = bypass;
         if let Some(hub) = &self.hub {
             hub.set_grade_bypass(bypass);
@@ -242,10 +242,6 @@ impl Workspace {
 
     pub fn set_lut_input(&mut self, input: &'static str, cx: &mut Context<Self>) {
         self.change_grade(cx, |g| g.lut_input = input.to_string());
-    }
-
-    pub fn reset_grade(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_grade(cx, |g| *g = GradeParams::default());
     }
 
     /// Puts `fields` back to neutral, as one undo step.

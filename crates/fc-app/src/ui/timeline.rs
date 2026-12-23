@@ -346,7 +346,7 @@ impl Workspace {
         self.select_clip(clip, false, cx);
         let mac = self.is_mac(cx);
         let row = |label: &'static str, cmd| MenuRow::Item(MenuItem::command(label, cmd, mac));
-        let rows = vec![
+        let mut rows = vec![
             row(
                 "Split at playhead",
                 commands::command_for::<commands::SplitAtPlayhead>(),
@@ -360,11 +360,17 @@ impl Workspace {
                 commands::command_for::<commands::RippleDelete>(),
             ),
             MenuRow::Separator,
+        ];
+        rows.extend(self.copy_menu_rows(mac));
+        rows.push(MenuRow::Separator);
+        rows.extend(self.grade_menu_rows(mac));
+        rows.extend([
+            MenuRow::Separator,
             row(
                 "Select all clips",
                 commands::command_for::<commands::SelectAll>(),
             ),
-        ];
+        ]);
         self.open_menu(rows, at, window, cx);
     }
 

@@ -457,11 +457,14 @@ impl PlaybackHub {
     }
 
     /// Calls `listener` when the viewer starts or stops failing, from the engine's threads, and
-    /// with every try to open a sound output, from the audio thread. It must not wait or call
-    /// this again.
+    /// with every try to open a sound output and news of files too slow for their sound, from
+    /// the audio thread. It must not wait or call this again.
     pub fn on_devices(&self, listener: impl Fn(DeviceReport) + Send + Sync + 'static) {
         let listener: Arc<OnDevices> = Arc::new(Box::new(listener));
         lock(&self.sink.trouble).on_devices = Some(Arc::clone(&listener));
+        let late = Arc::clone(&listener);
+        self.engine
+            .on_late_sound(move |news| late(DeviceReport::LateSound(news)));
         self.engine
             .on_sound(move |sound| listener(DeviceReport::Sound(sound)));
     }

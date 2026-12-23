@@ -9,7 +9,8 @@
 //! workers. When a provider supports packet-timestamp scanning
 //! ([`fc_media::MediaProvider::stream_times`]), proxy verification needs no decoding and runs
 //! eagerly right after probing in every power profile so preview uses the verified camera proxy
-//! immediately instead of falling back to software-decoding the original. Providers without
+//! immediately instead of falling back to software-decoding the original. So is reading where
+//! the pictures of each original end, which its clips' length goes by. Providers without
 //! `stream_times` fall back to decoding timestamps in a lower-priority lane only when the
 //! profile allows offscreen work (`background.thumbnails_offscreen`, true when plugged in); on
 //! battery they are left for [`Importer::verify_pairing`] when a clip is opened. Results
@@ -542,11 +543,10 @@ impl Importer {
             }
             return Err(CatalogError::NotMedia(file.path().to_path_buf()));
         }
-        // A video stream without a duration of its own (common in Matroska) would be bounded
-        // by the container's, which may include a longer audio tail: read where its pictures
-        // end from packet times (no decoding) when a provider can, so clips stop at the last
-        // picture (`SourceFile::duration`). Otherwise the container's duration stays.
-        if file.video().is_some_and(|(s, _)| s.duration.is_none())
+        // How long clips may be depends on where the pictures end, which what the file declares
+        // doesn't tell (`SourceFile::duration`): read it from packet times (no decoding) when a
+        // provider can. Of a file that was cut off, only what is left counts, which is known.
+        if file.video().is_some_and(|(s, _)| s.cut_off.is_none())
             && let Ok(true) = self.try_packet_frame_span(&mut file)
         {
             orig_dirty = true;

@@ -29,7 +29,7 @@ use fc_timeline::{
 };
 use fc_titles::{Template, TitleSpec};
 
-use crate::coverage::coverage_gap;
+use crate::coverage::Span;
 use crate::files::{protected_at, protected_files};
 use crate::{CancelToken, ExportContext, ExportError, ExportJob};
 
@@ -158,8 +158,8 @@ pub(crate) struct Ready {
     pub shown: Vec<(MediaId, ClipId, Time)>,
     /// Each sound stream heard in the range, with its first clip and when that sounds.
     pub heard: Vec<(AudioSource, ClipId, Time)>,
-    /// How long a picture of each lasts, for streams whose frames don't say.
-    pub picture_length: HashMap<MediaId, Time>,
+    /// Where the pictures of each start and end, where known.
+    pub spans: HashMap<MediaId, Span>,
 }
 
 /// Collects problems, one per cause.
@@ -451,8 +451,8 @@ struct Facts {
 struct Picture {
     source: ResolvedSource,
     setup: PlaneSetup,
-    /// First and last picture shown and the length of a picture, where known.
-    span: Option<(Time, Time, Time)>,
+    /// Where its pictures start and end, where known.
+    span: Option<Span>,
     /// Where the file ends, if it was cut off before the last picture it says it has.
     cut_off: Option<Time>,
 }
@@ -505,7 +505,7 @@ impl<'a> Timeline<'a> {
             usual_runs: 1,
             shown: Vec::new(),
             heard: Vec::new(),
-            picture_length: HashMap::new(),
+            spans: HashMap::new(),
         };
 
         // What the range uses, in timeline order.
@@ -577,8 +577,8 @@ impl<'a> Timeline<'a> {
 
         let facts = self.originals(&order, &met, &parts, &mut ready)?;
         for (&media, f) in &facts {
-            if let Some((_, _, len)) = f.picture.as_ref().and_then(|p| p.span) {
-                ready.picture_length.insert(media, len);
+            if let Some(span) = f.picture.as_ref().and_then(|p| p.span) {
+                ready.spans.insert(media, span);
             }
         }
 
@@ -611,17 +611,11 @@ impl<'a> Timeline<'a> {
                     continue;
                 }
                 let picture = facts.get(&media).and_then(|f| f.picture.as_ref());
-                let Some((p, (start, last, len))) = picture.and_then(|p| Some((p, p.span?))) else {
+                let Some((p, span)) = picture.and_then(|p| Some((p, p.span?))) else {
                     continue;
                 };
                 let wanted = p.source.start + c.source_time;
-                // Between the first and last pictures only decoding can tell.
-                let gap = if wanted < start {
-                    coverage_gap(start, Some(len), None, wanted)
-                } else {
-                    coverage_gap(last, Some(len), None, wanted.max(last))
-                };
-                if let Some(gap) = gap
+                if let Some(gap) = span.gap(wanted)
                     && uncovered.insert(c.clip)
                 {
                     let message = match p.cut_off {
@@ -977,12 +971,15 @@ fn read_facts(ctx: &ExportContext, used: &Used) -> (Read<Picture>, Read<Sound>) 
         true => refused,
         false => offline(),
     };
+    let cut_off = |d: &SourceDescription| d.audio().is_none() && d.has_lost_sound();
+    let sound_lost = matches!(&first, Some(Ok(d)) if cut_off(d));
     let shown = used.shown.then(|| match picture.zip(first.clone()) {
         Some((source, desc)) => read_picture(ctx, source, &desc?),
         None => Err(lacks(no_pictures())),
     });
     let heard = used.heard.then(|| match sound.zip(second) {
         Some((source, desc)) => read_sound(source, &desc?),
+        None if sound_lost => Err(lost_sound()),
         None => Err(lacks(no_sound())),
     });
     (shown, heard)
@@ -1001,6 +998,13 @@ fn unreadable(e: MediaError) -> Refused {
 fn no_pictures() -> Refused {
     let message = "its original has no pictures";
     (ProblemKind::Source, message.into())
+}
+
+/// The file was cut off before any of its sound.
+fn lost_sound() -> Refused {
+    let message = "its original is incomplete: its sound is missing. Copy it from the camera or \
+                   disk again, or delete the clip or mute its track";
+    (ProblemKind::Sound, message.into())
 }
 
 fn no_sound() -> Refused {
@@ -1031,20 +1035,28 @@ fn read_picture(
         .average_rate
         .or(video.nominal_rate)
         .map(|r| r.frame_duration());
+    let declared = span(s).filter(|_| s.cut_off.is_none());
+    let whole = |first, last, len| Span {
+        first,
+        last,
+        len,
+        declared: declared.map(|(_, end)| end),
+    };
     let span = match ctx.providers.stream_times(&source.path, source.stream) {
         // What is left of the file was found in its index: near the end it says it has, there is
         // nothing to read.
         _ if s.cut_off.is_some() => s.cut_off.zip(nominal).map(|(end, len)| {
             let start = s.start.unwrap_or(Time::ZERO);
-            (start, end - len, len)
+            whole(start, end - len, len)
         }),
-        Ok(t) => {
-            let len = t.last_duration.filter(|d| *d > Time::ZERO).or(nominal);
-            len.map(|len| (t.first, t.last, len))
-        }
+        Ok(t) => t
+            .last_length(nominal)
+            .map(|len| whole(t.first, t.last, len)),
         // Not every provider reads packet times: what the file says it holds.
-        Err(MediaError::Unsupported(_)) => match (span(s), nominal) {
-            (Some((start, end)), Some(len)) if end - len >= start => Some((start, end - len, len)),
+        Err(MediaError::Unsupported(_)) => match (declared, nominal) {
+            (Some((start, end)), Some(len)) if end - len >= start => {
+                Some(whole(start, end - len, len))
+            }
             _ => None,
         },
         Err(e) => return Err(unreadable(e)),

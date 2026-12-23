@@ -10,7 +10,7 @@ Framecut does only the work that's needed, on battery and plugged in. Plugged in
 
 The core idea is extensibility. Each new camera, format, color profile, hardware fast path or platform is a small, separate addition, not a change to the editor.
 
-**Current status** (December 2026) — No release yet. The Windows app makes a whole film: import, cut, dissolves, titles, levels, a grade per shot, recovery, relinking and export. What is left before a first release is mostly checking it on real hardware; [TODO.md](TODO.md) lists it. Planned below but not built: copying a look from shot to shot, changing a clip's speed, and making proxies for footage without them. See the [implementation plan](PLAN.md) for milestones and performance tests, the [architecture](ARCHITECTURE.md) for module boundaries and extension points, and [AGENTS.md](AGENTS.md) for how to build and test.
+**Current status** (December 2026) — No release yet. The Windows app makes a whole film: import, cut, dissolves, titles, levels, a grade per shot, recovery, relinking and export. What is left before a first release is mostly checking it on real hardware; [TODO.md](TODO.md) lists it. Planned below but not built: a look all shots share, changing a clip's speed, and making proxies for footage without them. See the [implementation plan](PLAN.md) for milestones and performance tests, the [architecture](ARCHITECTURE.md) for module boundaries and extension points, and [AGENTS.md](AGENTS.md) for how to build and test.
 
 ![Framecut's Edit page, with synthetic test footage](previews/edit.png)
 
@@ -64,7 +64,7 @@ Use the compact, squared-off feel of Zed. Thin dividers, flat neutral panels and
 └──────────────────────────────────────────────────────────────────────┘
 ~~~
 
-Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to play, **J / K / L** to shuttle and **← / →** to step. Keep actions discoverable through tooltips and a command palette. Make each drag one undo step.
+Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to play, **J / K / L** to shuttle and **← / →** to step. **Ctrl+C / X / V** copy, cut and paste clips, **Ctrl+D** duplicates them and **Alt+C / Alt+V** copy a grade from shot to shot. Keep actions discoverable through tooltips and a command palette. Make each drag one undo step.
 
 ## Media and delivery
 

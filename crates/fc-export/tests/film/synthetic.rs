@@ -54,7 +54,7 @@ pub struct Source {
     pub flash: i64,
     /// 0 writes no sound.
     pub tone_hz: f64,
-    /// Pictures that have sound: the file's sound may end before them.
+    /// How many pictures long its sound is: it may end before the last one or go on after it.
     pub sound_frames: i64,
     pub color: ColorTags,
 }
@@ -150,6 +150,11 @@ impl Source {
             };
             writer.write_video(self.time(n), picture).unwrap();
             if self.tone_hz > 0.0 && n < self.sound_frames {
+                writer.write_audio(&self.sound(n)).unwrap();
+            }
+        }
+        if self.tone_hz > 0.0 {
+            for n in self.frames..self.sound_frames {
                 writer.write_audio(&self.sound(n)).unwrap();
             }
         }
@@ -251,6 +256,15 @@ macro_rules! pass_on {
             stream: u32,
         ) -> Result<fc_media::StreamTimes, MediaError> {
             self.inner.stream_times(path, stream)
+        }
+        fn is_gap(
+            &self,
+            path: &Path,
+            stream: u32,
+            after: Time,
+            before: Time,
+        ) -> Result<bool, MediaError> {
+            self.inner.is_gap(path, stream, after, before)
         }
         fn probe_encoder(
             &self,

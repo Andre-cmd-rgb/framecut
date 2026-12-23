@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use fc_core::{FrameRate, Time};
 use fc_media::{
     ColorPrimaries, DecodePreferences, MediaError, ProviderRegistry, SourceDescription,
-    TransferCharacteristic, VideoStreamInfo,
+    StreamTimes, TransferCharacteristic, VideoStreamInfo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,35 @@ pub const ASPECT_TOLERANCE: f64 = 0.005;
 pub struct FrameSpan {
     pub first: Time,
     pub last: Time,
+    /// How long the last one is shown, when the file says so.
+    pub last_duration: Option<Time>,
+}
+
+impl FrameSpan {
+    /// [`StreamTimes::last_length`].
+    pub fn last_length(&self, usual: Option<Time>) -> Option<Time> {
+        StreamTimes::from(*self).last_length(usual)
+    }
+}
+
+impl From<StreamTimes> for FrameSpan {
+    fn from(t: StreamTimes) -> FrameSpan {
+        FrameSpan {
+            first: t.first,
+            last: t.last,
+            last_duration: t.last_duration,
+        }
+    }
+}
+
+impl From<FrameSpan> for StreamTimes {
+    fn from(s: FrameSpan) -> StreamTimes {
+        StreamTimes {
+            first: s.first,
+            last: s.last,
+            last_duration: s.last_duration,
+        }
+    }
 }
 
 /// Which file of a pair.
@@ -370,11 +399,7 @@ pub fn packet_frame_span(
     path: &Path,
     stream: u32,
 ) -> Result<FrameSpan, MediaError> {
-    let times = registry.stream_times(path, stream)?;
-    Ok(FrameSpan {
-        first: times.first,
-        last: times.last,
-    })
+    Ok(registry.stream_times(path, stream)?.into())
 }
 
 /// First and last presentation times of a video stream: reads packet timestamps via
@@ -414,8 +439,14 @@ pub fn decode_frame_span(
         end + Time::from_secs_int(1)
     });
     session.seek(past_end)?;
-    let last = session.next_frame()?.map_or(first, |f| f.pts);
-    Ok(FrameSpan { first, last })
+    let (last, last_duration) = session
+        .next_frame()?
+        .map_or((first, None), |f| (f.pts, f.duration));
+    Ok(FrameSpan {
+        first,
+        last,
+        last_duration,
+    })
 }
 
 /// Maps original times to proxy times. Verified camera proxies share timestamps with their
@@ -713,12 +744,19 @@ mod tests {
         let a = FrameSpan {
             first: t(0),
             last: t(3300),
+            last_duration: Some(t(20)),
         };
         assert_eq!(check_timestamps(a, a), vec![]);
-        let shifted = FrameSpan {
-            first: t(0),
-            last: t(3320),
+        let unsaid = FrameSpan {
+            last_duration: None,
+            ..a
         };
+        assert_eq!(
+            check_timestamps(a, unsaid),
+            vec![],
+            "shown at the same time"
+        );
+        let shifted = FrameSpan { last: t(3320), ..a };
         assert_eq!(
             check_timestamps(a, shifted),
             vec![PairingIssue::LastTimestamp {

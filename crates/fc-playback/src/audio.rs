@@ -18,7 +18,8 @@
 //! Reading a file can take long (a drive that is asleep, or no longer there). Clips that come
 //! up are opened ahead, and what is queued covers short delays. When the sound runs dry for
 //! longer, video goes on without it ([`ClockLink::now`]), and the thread joins it again once
-//! it has read what it was waiting for.
+//! it has read what it was waiting for. Gaps that keep coming are reported, with the file
+//! (`late_sound.rs`).
 //!
 //! An edit while playing compiles the timeline's sound again. If what is queued for the
 //! device would sound different, it is mixed again and swapped in without stopping the clock.
@@ -27,6 +28,7 @@
 //! clock to the time video shows, and only then hands it over ([`AudioCmd::Join`]).
 
 use std::mem::discriminant;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -38,6 +40,7 @@ use fc_media::{AudioFormat, ProviderRegistry};
 use fc_timeline::Sequence;
 
 use crate::clock::ClockLink;
+use crate::late_sound::{LateSound, Lateness};
 use crate::mixdown::{Program, TimelineAudio, playback_history};
 use crate::resolve::SourceResolver;
 use crate::sound::SoundOutput;
@@ -267,6 +270,15 @@ struct Feeder {
     /// Times the sound failed lately, and the wakes since the last one.
     failures: u32,
     steady_wakes: u32,
+    /// Reading the files takes longer than hearing them: the queue isn't full yet although a
+    /// full one's worth was added, so it is topped up again at once.
+    behind: bool,
+    /// The queue was emptied for a start or a jump and not filled again yet. That it is empty
+    /// is no gap.
+    emptied: bool,
+    /// The file last waited for so long that the queue may have run out.
+    slow: Option<PathBuf>,
+    lateness: Lateness,
 }
 
 /// `frames` at `rate`, as a duration.
@@ -295,7 +307,36 @@ impl Feeder {
             stale: false,
             failures: 0,
             steady_wakes: 0,
+            behind: false,
+            emptied: false,
+            slow: None,
+            lateness: Lateness::default(),
         }
+    }
+
+    /// Tells the user what is new about sound that comes too late.
+    fn late(&self, news: Option<LateSound>) {
+        let Some(news) = news else {
+            return;
+        };
+        match &news {
+            LateSound::Gaps(file) => {
+                log::warn!("the sound has gaps: {} is read too slowly", file.display());
+            }
+            LateSound::GivenUp(file) => {
+                log::warn!("playing silently: {} is read too slowly", file.display());
+            }
+            LateSound::Over => log::info!("the sound has no more gaps"),
+        }
+        self.link.late.found(news);
+    }
+
+    /// Notes the file mixing just waited for, if that took so long that the queue, which holds
+    /// more than one wake's sound when the thread wakes, may have run out.
+    fn note_waits(&mut self) -> Option<PathBuf> {
+        let file = self.mixer.waits.take(WAKE)?;
+        self.slow = Some(file.clone());
+        Some(file)
     }
 
     fn unavailable(&mut self, e: &AudioError) {
@@ -395,24 +436,42 @@ impl Feeder {
 
     /// Tops up what is queued for the device, then has decoders opened for what comes next.
     fn fill(&mut self) {
+        let ran_dry = |f: &Feeder| f.output.as_ref().map_or(0, |o| o.underruns().0);
+        let before = ran_dry(self);
+        let emptied = std::mem::take(&mut self.emptied);
+        let _ = self.mixer.waits.take(Duration::ZERO);
         self.top_up();
+        if let Some(file) = self.note_waits()
+            && !emptied
+            && ran_dry(self) > before
+        {
+            let news = self.lateness.gap(file);
+            self.late(news);
+        }
         if let (Some(o), Some((program, _))) = (&self.output, &self.program) {
             self.mixer.look_ahead(program, o.format(), self.next);
         }
     }
 
+    /// Adds a full queue's worth at most, so that commands are heard also while reading the
+    /// files takes longer than playing them.
     fn top_up(&mut self) {
-        let Some(format) = self.output.as_ref().map(|o| o.format()) else {
+        self.behind = false;
+        let Some((format, full)) = self.output.as_ref().map(|o| {
+            let full = fill_target(o.period());
+            (o.format(), full)
+        }) else {
             return;
         };
+        let enough = self.next + full;
         self.compile(format.sample_rate);
         let end = self.program.as_ref().map_or(Time::ZERO, |(p, _)| p.end());
         let frames = (format.sample_rate / CHUNKS_PER_SEC).max(1) as usize;
-        while self
-            .output
-            .as_ref()
-            .is_some_and(|o| o.buffered() < fill_target(o.period()))
-        {
+        while self.output.as_ref().is_some_and(|o| o.buffered() < full) {
+            if self.next >= enough {
+                self.behind = true;
+                return;
+            }
             if self.next >= end {
                 if let Some(o) = self.output.as_mut() {
                     o.finish();
@@ -561,6 +620,8 @@ impl Feeder {
             AudioCmd::Timeline(seq, resolver) => self.set_timeline(seq, resolver),
             AudioCmd::Clear => {
                 self.pause();
+                let news = self.lateness.forget();
+                self.late(news);
                 self.timeline = None;
                 self.program = None;
                 self.mixer.forget_sources();
@@ -573,6 +634,10 @@ impl Feeder {
                 let playing = self.start_at(at);
                 self.set_playing(playing);
                 self.link.audio_answer(generation, playing);
+                if playing {
+                    let news = self.lateness.started();
+                    self.late(news);
+                }
             }
             AudioCmd::Join(generation) => {
                 self.generation = generation;
@@ -640,6 +705,7 @@ impl Feeder {
         // now, but would once the device times it.
         let frames = fill_target(period).to_ticks(grid, Rounding::Up).max(1) as usize;
         self.mix(format, self.link.now(), frames);
+        self.note_waits();
         // On whole samples, so later times stay simple fractions.
         let from = Time::from_ticks(self.link.now().to_ticks(grid, Rounding::Down), grid);
         self.seek(from);
@@ -744,8 +810,14 @@ impl Feeder {
         self.failures += 1;
         self.steady_wakes = 0;
         if self.failures > MAX_FAILURES {
-            // The output is fine, so it isn't reported missing.
-            log::warn!("the sound isn't ready in time again and again; playing silently");
+            match self.slow.take() {
+                // The output is fine, so it isn't reported missing.
+                Some(file) => {
+                    let news = self.lateness.gave_up(file);
+                    self.late(news);
+                }
+                None => self.missing("the sound output keeps stopping".to_string()),
+            }
             self.give_up();
         } else if !self.start_joining() {
             self.output_failed();
@@ -768,13 +840,18 @@ impl Feeder {
         if self.output.as_ref().is_some_and(|o| o.broken()) {
             return self.recover();
         }
-        if woke {
+        // Whether that was after waiting for WAKE.
+        let waited = woke && !self.behind;
+        if waited {
             self.steady_wakes += 1;
             if self.steady_wakes >= STEADY_WAKES {
                 self.failures = 0;
+                self.slow = None;
             }
+            let news = self.lateness.calm();
+            self.late(news);
         }
-        if woke && self.stalled() {
+        if waited && self.stalled() {
             if self.stalls > 1 {
                 // The replacement doesn't run either.
                 self.failures = MAX_FAILURES;
@@ -812,6 +889,7 @@ impl Feeder {
     fn seek(&mut self, at: Time) {
         self.next = at;
         self.stale = false;
+        self.emptied = true;
         if let Some(o) = self.output.as_mut() {
             o.flush_to(at);
         }
@@ -885,6 +963,7 @@ fn run(mut f: Feeder, rx: Receiver<AudioCmd>) {
         let wake = match f.mode {
             Mode::Stopped => None,
             Mode::Joining { .. } => Some(JOIN_WAKE),
+            Mode::Playing if f.behind => Some(Duration::ZERO),
             Mode::Playing => Some(WAKE),
         };
         let cmd = match (held.take(), wake) {
@@ -925,6 +1004,8 @@ mod tests {
     use super::*;
     use crate::clock::{Clock, EngineClock};
     use crate::resolve::{AudioSource, ResolvedSource};
+
+    mod late;
 
     const STEREO: AudioFormat = AudioFormat::STEREO_48K;
 
@@ -1156,7 +1237,18 @@ mod tests {
 
     /// A feeder on a fake device (or none), and an engine clock linked to it.
     fn rig(device: Option<Device>) -> (Feeder, EngineClock, Arc<Mutex<u32>>, Receiver<AudioCmd>) {
-        let link = Arc::new(ClockLink::default());
+        rig_with(
+            device,
+            ProviderRegistry::new(),
+            Arc::new(ClockLink::default()),
+        )
+    }
+
+    fn rig_with(
+        device: Option<Device>,
+        providers: ProviderRegistry,
+        link: Arc<ClockLink>,
+    ) -> (Feeder, EngineClock, Arc<Mutex<u32>>, Receiver<AudioCmd>) {
         let opens = Arc::new(Mutex::new(0u32));
         let counter = opens.clone();
         let open: OpenOutput = Box::new(move || {
@@ -1166,7 +1258,7 @@ mod tests {
                 .map(|d| Box::new(d) as Box<dyn Output>)
                 .ok_or(AudioError::NoDevice)
         });
-        let mut feeder = Feeder::new(ProviderRegistry::new(), link.clone(), open);
+        let mut feeder = Feeder::new(providers, link.clone(), open);
         // The engine's commands go to the test, which hands them to the feeder.
         let (tx, rx) = std::sync::mpsc::channel();
         let clock = EngineClock::new(
@@ -1872,6 +1964,8 @@ mod tests {
         since: Option<Instant>,
         lost: bool,
         periods: u64,
+        /// Times it ran out of sound before more came.
+        dry: u64,
     }
 
     impl Live {
@@ -1904,6 +1998,7 @@ mod tests {
                 since: None,
                 lost: false,
                 periods: 0,
+                dry: 0,
             })))
         }
         fn st(&self) -> std::sync::MutexGuard<'_, Live> {
@@ -1934,6 +2029,7 @@ mod tests {
         fn push(&mut self, _: Time, samples: &[f32]) -> Result<usize, AudioError> {
             let mut s = self.st();
             s.settle();
+            s.dry += u64::from(s.queued == 0 && s.since.is_some());
             s.queued += samples.len() as i64 / 2;
             // Running on from here: no second start.
             if s.since.is_some() {
@@ -1993,7 +2089,7 @@ mod tests {
             s.periods
         }
         fn underruns(&self) -> (u64, u64) {
-            (0, 0)
+            (self.st().dry, 0)
         }
     }
 
@@ -2068,17 +2164,27 @@ mod tests {
     }
 
     /// A drive with sound on it that can fall asleep: nothing is read until it wakes up.
-    #[derive(Debug, Clone, Default)]
-    struct Drive(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    #[derive(Clone, Default)]
+    struct Drive {
+        asleep: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        /// What happens with every block read.
+        on_read: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl std::fmt::Debug for Drive {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Drive")
+        }
+    }
 
     impl Drive {
         fn sleep(&self, asleep: bool) {
-            *self.0.0.lock().unwrap() = asleep;
-            self.0.1.notify_all();
+            *self.asleep.0.lock().unwrap() = asleep;
+            self.asleep.1.notify_all();
         }
         fn wait(&self) {
-            let awake = self.0.1.wait_while(self.0.0.lock().unwrap(), |a| *a);
-            drop(awake.unwrap());
+            let (asleep, changed) = &*self.asleep;
+            drop(changed.wait_while(asleep.lock().unwrap(), |a| *a).unwrap());
         }
     }
 
@@ -2096,6 +2202,9 @@ mod tests {
         }
         fn next_block(&mut self) -> Result<Option<fc_media::AudioBlock>, fc_media::MediaError> {
             self.0.wait();
+            if let Some(happens) = &self.0.on_read {
+                happens();
+            }
             let start = Time::from_ticks(self.1, TimeBase::new(1, 48_000));
             self.1 += 960;
             Ok(Some(fc_media::AudioBlock {

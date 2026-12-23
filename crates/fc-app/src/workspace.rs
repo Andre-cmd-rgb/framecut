@@ -28,6 +28,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 
+use crate::clip_copy::CopiedClips;
 use crate::commands;
 use crate::decode_status::DecodeStatus;
 use crate::delivery::Deliver;
@@ -35,6 +36,7 @@ use crate::demo;
 use crate::devices::{DeviceReport, Devices, Playback, PlaybackEvents};
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
+use crate::grade_copy::CopiedGrade;
 use crate::held_keys::HeldKeys;
 use crate::images::{HEAD_FRAME_BYTES, ImageCache, POSTER_BYTES, Picture};
 use crate::levels::LevelEditor;
@@ -173,6 +175,9 @@ pub struct TimelineUi {
     pub pending_seek: Option<Time>,
     /// The last seek sent: engine positions for other frames are stale until it shows.
     pub seek_target: Option<Time>,
+    /// The timeline's end, when the playhead was last sent there or the timeline got shorter
+    /// under it: it shows the last frame, but the next clip goes after it.
+    pub at_end: Option<Time>,
     /// What the playhead snaps to during a scrub, collected when it starts.
     pub scrub_targets: Vec<Time>,
     /// Scrolls while a scrub is held past the lanes' edge, by how far past.
@@ -277,6 +282,10 @@ pub struct Workspace {
     pub grade: GradeEditor,
     /// Grade slider tracks from the last layout, in window coordinates.
     pub grade_sliders: Rc<RefCell<HashMap<GradeField, Bounds<Pixels>>>>,
+    /// The grade to paste, whichever project it was copied in.
+    pub copied_grade: Option<CopiedGrade>,
+    /// The clips to paste, whichever project they were copied in.
+    pub copied_clips: Option<CopiedClips>,
     /// The inspector's opacity, gain and fade controls.
     pub levels: LevelEditor,
     /// The uncommitted change shown on the clips and in the viewer.
@@ -578,6 +587,7 @@ impl Workspace {
                 cache: LaneCache::default(),
                 pending_seek: None,
                 seek_target: None,
+                at_end: None,
                 scrub_targets: Vec::new(),
                 autoscroll: None,
                 autoscroll_over: 0.0,
@@ -612,6 +622,8 @@ impl Workspace {
             library,
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
+            copied_grade: None,
+            copied_clips: None,
             levels: LevelEditor::default(),
             live: LiveEdit::default(),
             title: TitleEditor::default(),
@@ -1034,8 +1046,23 @@ impl Workspace {
     /// Applies one edit as one undo step. Says why in the status bar and returns `None` if
     /// refused.
     pub fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) -> Option<Created> {
+        self.apply_edit_as(None, edit, cx)
+    }
+
+    /// [`Workspace::apply_edit`], where undo calls the step `label` if one is given: what the
+    /// user did, when that isn't what the edit is called.
+    pub fn apply_edit_as(
+        &mut self,
+        label: Option<&'static str>,
+        edit: Edit,
+        cx: &mut Context<Self>,
+    ) -> Option<Created> {
         self.commit_title_draft(cx);
-        match self.project.apply(self.seq, edit.clone()) {
+        let applied = match label {
+            Some(label) => self.project.apply_as(label, self.seq, edit.clone()),
+            None => self.project.apply(self.seq, edit.clone()),
+        };
+        match applied {
             Ok(created) => {
                 self.after_project_change(cx);
                 if let Some(text) = crate::transitions::removed_notice(&edit, &created) {
@@ -1088,6 +1115,7 @@ impl Workspace {
         }
         self.prune_head_frames();
         self.follow_rate();
+        self.follow_end();
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();
@@ -1237,6 +1265,7 @@ impl Workspace {
         let rate = self.rate();
         let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
         self.playhead = t;
+        self.tl.at_end = None;
         self.tl.pending_seek = Some(t);
         cx.notify();
     }
@@ -1576,6 +1605,7 @@ impl Workspace {
         let rate = self.viewer_rate();
         let last = rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0));
         self.seek_viewer(last, cx);
+        self.tl.at_end = Some(end);
     }
 
     pub fn mark_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1894,6 +1924,7 @@ impl Workspace {
         self.tl.edit.reset();
         self.tl.pending_seek = None;
         self.tl.seek_target = None;
+        self.tl.at_end = None;
         self.source_seek = None;
         self.source_seek_target = None;
         self.grade = GradeEditor::default();

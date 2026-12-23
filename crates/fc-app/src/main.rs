@@ -21,6 +21,7 @@
 mod alerts;
 mod append;
 mod cache_limits;
+mod clip_copy;
 mod commands;
 mod decode_status;
 mod delivery;
@@ -35,11 +36,13 @@ mod export_run;
 #[cfg(test)]
 mod film_test;
 mod grade;
+mod grade_copy;
 mod grading;
 mod held_keys;
 mod icons;
 mod images;
 mod imports;
+mod late_sound;
 mod levels;
 mod library;
 mod live_edit;

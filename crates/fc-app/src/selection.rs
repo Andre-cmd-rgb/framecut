@@ -3,8 +3,10 @@
 //! Edits that remove things leave the selection pointing at IDs that no longer exist;
 //! [`TimelineSelection::retain_existing`] drops them after every change to the project.
 
+use std::collections::HashSet;
+
 use fc_core::ClipId;
-use fc_timeline::{Clip, Sequence, Track, TransitionId};
+use fc_timeline::{Clip, LinkGroup, Sequence, Track, TransitionId};
 
 /// Which side of an edit point is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,6 +199,23 @@ pub fn previous_clip(seq: &Sequence, clip: ClipId) -> Option<&Clip> {
         .filter(|p| p.timeline_end() == c.timeline_start)
 }
 
+/// `clips`, then the clips linked to them if `linked`, each once. One pass over the timeline
+/// however many there are.
+pub fn with_partners(seq: &Sequence, linked: bool, clips: &[ClipId]) -> Vec<ClipId> {
+    let there = seq.clips_of(clips);
+    let mut seen = HashSet::new();
+    let mut out: Vec<ClipId> = (there.iter().map(|(_, c)| c.id))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let groups: HashSet<LinkGroup> = there.iter().filter_map(|(_, c)| c.link).collect();
+    if linked && !groups.is_empty() {
+        let partners = (seq.tracks().flat_map(|t| t.clips()))
+            .filter(|c| c.link.is_some_and(|g| groups.contains(&g)));
+        out.extend(partners.map(|c| c.id).filter(|id| seen.insert(*id)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +382,24 @@ mod tests {
         assert_eq!(EditSide::Both.next(), EditSide::Out);
         assert_eq!(EditSide::Out.next(), EditSide::In);
         assert_eq!(EditSide::In.next(), EditSide::Both);
+    }
+
+    #[test]
+    fn partners_are_found_once_and_after_what_was_named() {
+        let p = demo();
+        let seq = p.sequence(0).unwrap();
+        let shots: Vec<ClipId> = (seq.tracks_of(TrackKind::Video).next().unwrap())
+            .clips()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        let pair = seq.linked(shots[0]);
+        assert_eq!(pair[0], shots[0]);
+        let named = [shots[1], shots[0], pair[1], shots[1]];
+        let all = with_partners(seq, true, &named);
+        assert_eq!(all[..3], [shots[1], shots[0], pair[1]]);
+        assert_eq!(all[3..], seq.linked(shots[1])[1..]);
+        assert_eq!(with_partners(seq, false, &named), all[..3]);
+        assert!(with_partners(seq, true, &[]).is_empty());
     }
 }

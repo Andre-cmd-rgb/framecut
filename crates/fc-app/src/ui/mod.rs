@@ -950,6 +950,8 @@ impl Workspace {
                 h.add(self.file.id())
                     .add(self.file.generation())
                     .add(self.seq)
+                    .add(&self.selection)
+                    .add(self.menu.is_some())
                     .add(self.library_rev)
                     .add(self.grade_target())
                     .add(self.shots_shown)

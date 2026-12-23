@@ -81,6 +81,26 @@ impl Project {
     ///
     /// On error nothing changes. An edit that changes nothing adds no undo step.
     pub fn apply(&mut self, sequence: usize, edit: Edit) -> Result<Created, EditError> {
+        self.apply_step(sequence, edit, None)
+    }
+
+    /// [`Project::apply`], with the undo step called `label` instead of after the edit: a cut is
+    /// a [`Edit::Delete`] and a duplicate a [`Edit::Paste`], but not to who made them.
+    pub fn apply_as(
+        &mut self,
+        label: &'static str,
+        sequence: usize,
+        edit: Edit,
+    ) -> Result<Created, EditError> {
+        self.apply_step(sequence, edit, Some(label))
+    }
+
+    fn apply_step(
+        &mut self,
+        sequence: usize,
+        edit: Edit,
+        label: Option<&'static str>,
+    ) -> Result<Created, EditError> {
         let old = self
             .sequences
             .get(sequence)
@@ -93,7 +113,7 @@ impl Project {
         if work == *old {
             return Ok(created);
         }
-        let label = edit.label_on(old);
+        let label = label.unwrap_or_else(|| edit.label_on(old));
         let patch = Patch::between(old, &work);
         self.sequences[sequence] = work;
         self.record(

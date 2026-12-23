@@ -2,13 +2,13 @@
 //!
 //! No decoding: the first group of pictures gives the earliest picture shown (with B-frames
 //! that need not be the first packet), and the group after the last keyframe gives the
-//! latest. Packets the container marks to be dropped (frames before an edit list's start,
+//! latest (which need not be the last packet). Packets the container marks to be dropped (frames before an edit list's start,
 //! for example) don't count. Only the selected stream is read, so even a large original costs
 //! two short reads.
 
 use std::path::Path;
 
-use fc_core::{Time, TimeBase};
+use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{MediaError, StreamTimes};
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
@@ -26,6 +26,8 @@ struct Span {
     first: Option<i64>,
     /// Latest pts and that packet's duration.
     last: Option<(i64, i64)>,
+    /// A picture was shown of a group read from its keyframe on.
+    group: bool,
 }
 
 impl Span {
@@ -37,6 +39,11 @@ impl Span {
     }
 }
 
+/// The one of two pictures (pts and duration) shown later.
+fn later(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> Option<(i64, i64)> {
+    [a, b].into_iter().flatten().max_by_key(|(pts, _)| *pts)
+}
+
 /// Reads packets of `stream` until the end of the file, or (with `one_group`) until the
 /// keyframe that ends the first group holding a picture that is shown (groups an edit list
 /// drops entirely don't count), so that group is complete.
@@ -44,6 +51,7 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
     let mut packet = ffmpeg_next::Packet::empty();
     let mut span = Span::default();
     let mut keyframes = 0;
+    let mut started = false;
     loop {
         if span.first.is_none() {
             // Nothing shown yet: the group that counts starts at a later keyframe.
@@ -66,6 +74,7 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
         let pts = if p.pts != NOPTS { p.pts } else { p.dts };
         let shown = pts != NOPTS && p.flags & ffi::AV_PKT_FLAG_DISCARD == 0;
         if p.flags & ffi::AV_PKT_FLAG_KEY != 0 {
+            started = true;
             keyframes += 1;
             if one_group && keyframes > 1 {
                 // The next group starts here; it can still be the latest picture.
@@ -77,6 +86,7 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
         }
         if shown {
             span.add(pts, p.duration);
+            span.group |= started;
         }
     }
 }
@@ -107,6 +117,34 @@ pub(crate) fn open_stream(
     Ok((input, tb))
 }
 
+/// Where to seek to read on from the keyframe before `ticks`, one after the other until there
+/// is one: containers without an index land seeks anywhere, and ones with an index can go by
+/// decoding times. The last is the start of the file.
+pub(crate) fn places_before(ticks: i64, base: TimeBase) -> impl Iterator<Item = i64> {
+    let earlier = move |seconds| {
+        let back = Time::from_seconds(Rational::from_int(seconds));
+        convert::ticks(back, base, Rounding::Up).map(|back| ticks.saturating_sub(back))
+    };
+    [0, 1, 8, 64]
+        .into_iter()
+        .filter_map(earlier)
+        .chain([i64::MIN / 4])
+}
+
+/// Seeks to `ticks` of `stream`, or to a place before it. If the container can't, reading
+/// goes on from where it is.
+pub(crate) fn seek_back(input: &mut Input, stream: usize, ticks: i64) {
+    // SAFETY: valid format context and stream index.
+    unsafe {
+        ffi::av_seek_frame(
+            input.as_mut_ptr(),
+            stream as i32,
+            ticks,
+            ffi::AVSEEK_FLAG_BACKWARD,
+        )
+    };
+}
+
 pub(crate) fn stream_times(
     path: &Path,
     stream: u32,
@@ -131,28 +169,22 @@ pub(crate) fn stream_times(
         // Far past any end, with room for demuxers that shift the target.
         _ => i64::MAX / 4,
     };
-    // SAFETY: valid format context and stream index. If the container can't seek, reading
-    // simply goes on from the second group to the end.
-    unsafe {
-        ffi::av_seek_frame(
-            input.as_mut_ptr(),
-            index as i32,
-            end,
-            ffi::AVSEEK_FLAG_BACKWARD,
-        )
-    };
-    let tail = scan(&mut input, index, false)?;
-    let (last, last_duration) = match (head.last, tail.last) {
-        (Some(h), Some(t)) => {
-            if t.0 >= h.0 {
-                t
-            } else {
-                h
-            }
+    // Whatever comes before a keyframe is shown before it, so reading from one gives the last
+    // picture, unless an edit list drops all that is there. If the container can't seek, this
+    // simply goes on from the second group.
+    seek_back(&mut input, index, end);
+    let mut tail = scan(&mut input, index, false)?;
+    let mut latest = later(head.last, tail.last);
+    let from = tail.last.map_or(end, |(t, _)| t);
+    for place in places_before(from, tb).skip(1) {
+        if tail.group {
+            break;
         }
-        (Some(x), None) | (None, Some(x)) => x,
-        (None, None) => (first, 0),
-    };
+        seek_back(&mut input, index, place);
+        tail = scan(&mut input, index, false)?;
+        latest = later(latest, tail.last);
+    }
+    let (last, last_duration) = latest.unwrap_or((first, 0));
     let time = |ticks| convert::time(ticks, tb);
     Ok(StreamTimes {
         first: time(first)?,
@@ -161,4 +193,33 @@ pub(crate) fn stream_times(
             .then(|| Time::checked_from_ticks(last_duration, tb).ok())
             .flatten(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil::{Clip, Encoder, at, edit};
+
+    /// Files trimmed without encoding hide the pictures after their end behind an edit list.
+    /// Every picture of ProRes is a keyframe, so what is hidden starts with one.
+    #[test]
+    fn pictures_an_edit_list_hides_are_not_the_last() {
+        for (encoder, shown) in [(Encoder::ProRes, 40), (Encoder::H264, 36)] {
+            let Some(f) = Clip::new(encoder).write(&format!("ends-early-{encoder:?}")) else {
+                continue;
+            };
+            edit(&f, |b| {
+                // One edit, its length in the ticks of the file.
+                let list = b.windows(4).position(|w| w == b"elst").unwrap();
+                assert_eq!(b[list + 8..list + 16], [0, 0, 0, 1, 0, 0, 18, 192]);
+                b[list + 12..list + 16].copy_from_slice(&(shown as u32 * 100).to_be_bytes());
+            });
+            let times = super::stream_times(&f, 0, None).unwrap();
+            assert_eq!(
+                (times.first, times.last),
+                (at(0), at(shown - 1)),
+                "{encoder:?}"
+            );
+            assert_eq!(times.last_duration, Some(at(1)));
+        }
+    }
 }

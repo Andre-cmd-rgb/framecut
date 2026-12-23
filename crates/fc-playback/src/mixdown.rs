@@ -25,12 +25,14 @@
 mod ahead;
 mod program;
 mod reader;
+mod waits;
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use fc_audio::{Envelope, Mix, MixReport, Sinc, Stride, frames_in};
 use fc_core::{Rational, Rounding, Time, TimeBase};
@@ -42,6 +44,7 @@ pub(crate) use program::Program;
 pub use program::too_fast_to_hear;
 use program::{Part, Source};
 use reader::Reader;
+use waits::Waits;
 
 use crate::resolve::SourceResolver;
 
@@ -148,6 +151,8 @@ pub struct TimelineAudio {
     last_end: Option<Time>,
     /// Blocks prepared: when each reader and filter was last used.
     turn: u64,
+    /// For the files read, until somebody asks.
+    pub(crate) waits: Waits,
     pub seeks: u64,
     pub decode_errors: u64,
 }
@@ -189,6 +194,7 @@ impl TimelineAudio {
             stereo: Vec::new(),
             last_end: None,
             turn: 0,
+            waits: Waits::default(),
             seeks: 0,
             decode_errors: 0,
         }
@@ -475,8 +481,10 @@ impl TimelineAudio {
                 Some((_, w, i)) => (w, Some(i)),
                 None => {
                     let first = &self.waiting[0];
+                    let since = Instant::now();
                     let waited = self.ahead.wait_for(&first.source, first.needs.start);
                     if let Some(opened) = waited {
+                        self.waits.note(&first.source, since);
                         self.take_opened(opened);
                         continue;
                     }
@@ -489,6 +497,7 @@ impl TimelineAudio {
                 needs,
                 history,
             } = self.waiting.remove(w);
+            let since = Instant::now();
             let reader = match idle {
                 Some(i) => i,
                 None => match Reader::open(&self.providers, Arc::clone(&source)) {
@@ -504,7 +513,9 @@ impl TimelineAudio {
             };
             let r = &mut self.readers[reader];
             r.used = self.turn;
-            match r.cover(needs, history) {
+            let covered = r.cover(needs, history);
+            self.waits.note(&source, since);
+            match covered {
                 Ok(sought) => self.seeks += u64::from(sought),
                 Err(e) => {
                     self.fail(&source, &e);

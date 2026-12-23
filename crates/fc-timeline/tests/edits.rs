@@ -1337,6 +1337,35 @@ fn undo_history_behaviour() {
 }
 
 #[test]
+fn a_step_can_be_called_what_the_user_did() {
+    let mut fx = fx();
+    let (clip, _) = fx.append_av(0, 2);
+    let label = fx.p.undo_label();
+    let cut = |clip| Edit::Delete {
+        clips: vec![clip],
+        with_linked: true,
+    };
+    // Refused, or changing nothing, it adds no step under any name.
+    let refused = fx.p.apply_as("Cut", 0, cut(ClipId(999)));
+    assert_eq!(refused, Err(EditError::NoSuchClip(ClipId(999))));
+    let flags = TrackFlags::default();
+    let same = Edit::SetTrackFlags {
+        track: fx.v1,
+        flags,
+    };
+    fx.p.apply_as("Cut", 0, same).unwrap();
+    assert_eq!(fx.p.undo_label(), label);
+
+    fx.p.apply_as("Cut", 0, cut(clip)).unwrap();
+    assert_eq!(fx.p.undo_label(), Some("Cut"));
+    assert!(fx.p.undo());
+    assert_eq!(fx.p.redo_label(), Some("Cut"));
+    assert!(fx.p.redo());
+    assert_eq!(fx.p.undo_label(), Some("Cut"));
+    assert!(fx.spans(fx.v1).is_empty());
+}
+
+#[test]
 fn undo_and_redo_never_reuse_ids() {
     let mut fx = fx();
     let a = fx

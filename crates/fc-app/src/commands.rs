@@ -122,6 +122,11 @@ commands! {
     RemoveFades, "Clip: remove fades", [], EDITOR, Workspace::remove_fades;
     ResetOpacity, "Clip: reset opacity", [], EDITOR, Workspace::reset_opacity;
     ResetGain, "Clip: reset gain", [], EDITOR, Workspace::reset_gain;
+    CopyClips, "Copy clips", ["secondary-c"], EDITOR, Workspace::copy_clips;
+    CutClips, "Cut clips (leave gap)", ["secondary-x"], EDITOR, Workspace::cut_clips;
+    PasteClips, "Paste clips at playhead", ["secondary-v"], EDITOR, Workspace::paste_clips;
+    PasteInsert, "Paste clips at playhead and move later ones right", ["secondary-shift-v"], EDITOR, Workspace::paste_insert;
+    DuplicateClips, "Duplicate clips", ["secondary-d"], EDITOR, Workspace::duplicate_clips;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
     Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;
@@ -150,6 +155,8 @@ commands! {
     TogglePreviewQuality, "Toggle preview quality (proxy / original)", [], EDITOR, Workspace::toggle_preview_quality;
     ToggleGradeBypass, "Color: compare with ungraded (before / after)", ["shift-d"], EDITOR, Workspace::toggle_grade_bypass;
     ChooseLut, "Color: choose LUT…", [], EDITOR, Workspace::choose_lut;
+    CopyGrade, "Color: copy grade", ["alt-c"], EDITOR, Workspace::copy_grade;
+    PasteGrade, "Color: paste grade", ["alt-v"], EDITOR, Workspace::paste_grade;
     ResetGrade, "Color: reset grade", [], EDITOR, Workspace::reset_grade;
     ResetBalance, "Color: reset balance (exposure, temperature, tint)", [], EDITOR, Workspace::reset_balance;
     ResetLook, "Color: reset look (contrast, saturation)", [], EDITOR, Workspace::reset_look;

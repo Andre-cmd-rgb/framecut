@@ -12,7 +12,7 @@
 //! is one, and moves to the frames of the first shot's rate when that comes. So do the playhead
 //! and the marks, and the timeline keeps the same time in view.
 
-use fc_core::{FrameRate, Rounding, Time, TrackId};
+use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Edit, NewClip, Sequence, Track, TrackKind};
 use gpui::{ClickEvent, Context, Window};
 
@@ -106,6 +106,27 @@ pub(crate) fn placed_at(at: Time, rate: FrameRate, new_rate: Option<FrameRate>) 
         Some(new) => crate::timescale::snap_to_frame(at, new, Rounding::Nearest),
         None => crate::timescale::snap_to_frame(at, rate, Rounding::Down),
     }
+}
+
+/// Where clips go with the playhead on `shown`. No frame starts at the end of the timeline, so
+/// a playhead sent there (`at_end`) shows the last one; clips placed one after another, or
+/// after going to the end, still don't replace it. Not if the end has moved since.
+fn placing_time(seq: &Sequence, shown: Time, at_end: Option<Time>) -> Time {
+    let rate = seq.frame_rate();
+    let end = rate.frame_at(seq.duration(), Rounding::Up);
+    let there = at_end.is_some_and(|t| rate.frame_at(t, Rounding::Up) == end);
+    if there && rate.frame_at(shown, Rounding::Down) >= end - 1 {
+        rate.time_of_frame(end)
+    } else {
+        shown
+    }
+}
+
+/// The end of `seq` when it isn't after the playhead on `shown`: the timeline got shorter there
+/// (a cut, an undo). The playhead then shows the last frame, as if sent to the end.
+fn end_reached(seq: &Sequence, shown: Time) -> Option<Time> {
+    let end = seq.frame_rate().time_of_frame(seq.frames());
+    (shown >= end).then_some(end)
 }
 
 /// The clip whose rate a timeline without shots takes when `placed` go on it: the first with a
@@ -237,9 +258,18 @@ impl Workspace {
         self.place_media(Place::Overwrite(self.placing_time()), cx);
     }
 
-    /// The timeline frame clips are placed at: the one on screen, also while playing.
-    fn placing_time(&self) -> Time {
-        self.live_time(ViewerMode::Timeline)
+    /// The timeline frame clips are placed at: the one on screen, also while playing, or the
+    /// end if the playhead was sent there.
+    pub(crate) fn placing_time(&self) -> Time {
+        let shown = self.live_time(ViewerMode::Timeline);
+        let paused = self.timeline_rate.is_zero();
+        let at_end = self.tl.at_end.filter(|_| paused);
+        placing_time(self.sequence(), shown, at_end)
+    }
+
+    /// Whether the timeline takes the rate of the first shot placed on it.
+    pub(crate) fn takes_first_rate(&self) -> bool {
+        self.sequence().frame_rate_is_free() && !rate_chosen(self.sequence())
     }
 
     /// The rate the timeline takes when `items` are the first on it (none: a title or a color
@@ -329,16 +359,7 @@ impl Workspace {
         let Some(created) = self.apply_edit(edit, cx) else {
             return;
         };
-        let made = self.sequence().clips_of(&created.clips);
-        let end = made.iter().map(|(_, c)| c.timeline_end()).max();
-        self.selection = TimelineSelection::clips_from(created.clips);
-        if let Some(end) = end {
-            self.seek_timeline(end, cx);
-            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
-            if width > 0.0 {
-                self.tl.scale.reveal(end, width);
-            }
-        }
+        self.show_placed(created.clips, cx);
         let what = match items.as_slice() {
             [one] => one.name.clone(),
             many => format!("{} clips", many.len()),
@@ -365,6 +386,21 @@ impl Workspace {
         self.show_message(text, false, cx);
     }
 
+    /// Selects clips that were just placed, with the playhead at their end and in view.
+    pub(crate) fn show_placed(&mut self, clips: Vec<ClipId>, cx: &mut Context<Self>) {
+        let placed = self.sequence().clips_of(&clips);
+        let end = placed.iter().map(|(_, c)| c.timeline_end()).max();
+        self.selection = TimelineSelection::clips_from(clips);
+        if let Some(end) = end {
+            self.seek_timeline(end, cx);
+            self.tl.at_end = Some(end);
+            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+            if width > 0.0 {
+                self.tl.scale.reveal(end, width);
+            }
+        }
+    }
+
     // ----- The sequence's frame rate --------------------------------------------------------
 
     /// Why the frame rate can't be changed; `None` when it can.
@@ -386,6 +422,17 @@ impl Workspace {
         if self.timeline_rate.is_zero() {
             self.playhead = crate::timescale::snap_to_frame(self.playhead, rate, Rounding::Nearest);
             self.tl.pending_seek = Some(self.playhead);
+        }
+    }
+
+    /// After every change to the project: where the playhead stands past the end now, clips go
+    /// after the last frame, not over it.
+    pub(crate) fn follow_end(&mut self) {
+        // Playing, the engine says where it is.
+        if self.timeline_rate.is_zero()
+            && let Some(end) = end_reached(self.sequence(), self.playhead)
+        {
+            self.tl.at_end = Some(end);
         }
     }
 
@@ -494,6 +541,58 @@ mod tests {
         assert_eq!(from(std::slice::from_ref(&music)), Some(3));
         let alone = [music.clone(), gone];
         assert!(sets_rate(&[music], &alone).is_none());
+    }
+
+    #[test]
+    fn clips_placed_at_the_end_go_after_the_last_frame() {
+        let rate = FrameRate::FPS_24;
+        let p = crate::demo::demo().project;
+        let end = p.sequence(0).unwrap().duration();
+        let last = end - rate.frame_duration();
+        let at = |p: &Project, shown, at_end| placing_time(p.sequence(0).unwrap(), shown, at_end);
+        assert_eq!(at(&p, last, Some(end)), end);
+        // The engine hasn't answered yet, or the user moved there: what is shown counts.
+        assert_eq!(at(&p, end, Some(end)), end);
+        assert_eq!(at(&p, last, None), last);
+        let before = last - rate.frame_duration();
+        assert_eq!(at(&p, before, Some(end)), before);
+        // The end was somewhere else.
+        assert_eq!(at(&p, last, Some(last)), last);
+        let empty = crate::demo::empty();
+        assert_eq!(at(&empty, Time::ZERO, Some(Time::ZERO)), Time::ZERO);
+    }
+
+    #[test]
+    fn a_timeline_that_gets_shorter_leaves_the_playhead_at_its_end() {
+        let rate = FrameRate::FPS_24;
+        let mut p = crate::demo::demo().project;
+        let frame = rate.frame_duration();
+        let short = p.sequence(0).unwrap().duration();
+        let v1 = p.sequence(0).unwrap().tracks().next().unwrap().id();
+        let shot = NewClip::new(p.media()[0].id(), Time::ZERO, rate.time_of_frame(48));
+        let made = p.apply(
+            0,
+            Edit::Overwrite {
+                tracks: vec![v1],
+                at: short,
+                clip: shot,
+            },
+        );
+        made.unwrap();
+        let shown = p.sequence(0).unwrap().duration() - frame;
+        assert_eq!(end_reached(p.sequence(0).unwrap(), shown), None);
+
+        // The clip under the playhead is undone. What the engine shows then is the last frame.
+        assert!(p.undo());
+        let seq = p.sequence(0).unwrap();
+        let at_end = end_reached(seq, shown);
+        assert_eq!(at_end, Some(short));
+        for shown in [shown, short - frame] {
+            assert_eq!(placing_time(seq, shown, at_end), short);
+        }
+        // A playhead on what is left stays where it is.
+        assert_eq!(end_reached(seq, short - frame), None);
+        assert_eq!(end_reached(seq, short), Some(short));
     }
 
     fn reopened(p: &Project) -> Project {

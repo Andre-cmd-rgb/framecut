@@ -133,15 +133,22 @@ pub struct StreamTimes {
     pub first: Time,
     /// Presentation time of the last picture shown.
     pub last: Time,
-    /// How long the last picture is shown, when the container records it. The stream ends at
-    /// `last + last_duration`.
+    /// How long the last picture is shown, when the container records it (see
+    /// [`StreamTimes::last_length`]).
     pub last_duration: Option<Time>,
 }
 
 impl StreamTimes {
-    /// End of the last picture, if its duration is known.
-    pub fn end(&self) -> Option<Time> {
-        self.last.checked_add(self.last_duration?).ok()
+    /// How long the last picture is shown: as long as the container says, or `usual`, the
+    /// stream's average frame. Writers that don't know give the last picture next to nothing,
+    /// so less than half of `usual` counts as not knowing; a picture nobody can see would
+    /// drop off the end of every clip.
+    pub fn last_length(&self, usual: Option<Time>) -> Option<Time> {
+        let said = self.last_duration.filter(|d| *d > Time::ZERO);
+        match usual.filter(|u| *u > Time::ZERO) {
+            Some(usual) => Some(said.filter(|d| *d + *d >= usual).unwrap_or(usual)),
+            None => said,
+        }
     }
 }
 
@@ -316,6 +323,26 @@ pub trait MediaProvider: Send + Sync + Debug {
             self.name()
         )))
     }
+    /// Whether the file itself holds no picture of video stream `stream` between two that a
+    /// decoder returned one after the other, shown at `after` and `before`. Files cut or
+    /// joined without encoding have such holes: the last pictures in decoding order are left
+    /// out, some of which are shown before pictures that are there. `false` when the file has
+    /// a picture there, which the decoder lost, or when one may have been lost in reading.
+    /// Read from packets without decoding. Providers that can't tell report
+    /// [`MediaError::Unsupported`].
+    fn is_gap(
+        &self,
+        path: &Path,
+        stream: u32,
+        after: Time,
+        before: Time,
+    ) -> Result<bool, MediaError> {
+        let _ = (path, stream, after, before);
+        Err(MediaError::Unsupported(format!(
+            "{} does not read picture times",
+            self.name()
+        )))
+    }
     /// This provider's encoder candidates for `video` in preference order, each verified by
     /// opening it and encoding a test picture. Providers that don't encode report none.
     fn probe_encoder(
@@ -415,6 +442,17 @@ impl ProviderRegistry {
         });
         // Whatever the first provider said, being cancelled is why there is no answer.
         times.map_err(|e| control.check().err().unwrap_or(e))
+    }
+
+    /// See [`MediaProvider::is_gap`]. Providers that don't support it are skipped.
+    pub fn is_gap(
+        &self,
+        path: &Path,
+        stream: u32,
+        after: Time,
+        before: Time,
+    ) -> Result<bool, MediaError> {
+        self.first_supported(|p| p.is_gap(path, stream, after, before))
     }
 
     /// The first success. If all fail, the first error, except that a provider that tried
@@ -580,6 +618,24 @@ mod tests {
             FrameTimes::new(fc_core::TimeBase::new(1, 10), vec![0, 3, 4], None)
                 .ok_or_else(|| MediaError::Unsupported("no times".into()))
         }
+        fn is_gap(&self, _: &Path, _: u32, after: Time, _: Time) -> Result<bool, MediaError> {
+            Ok(after == Time::ZERO)
+        }
+    }
+
+    #[test]
+    fn gaps_are_told_by_providers_that_know() {
+        let mut reg = ProviderRegistry::new();
+        reg.register(Arc::new(Fake {
+            name: "a",
+            accepts: "mov",
+        }));
+        let (path, one) = (Path::new("x.mov"), Time::from_secs_int(1));
+        let err = reg.is_gap(path, 0, Time::ZERO, one).unwrap_err();
+        assert!(matches!(err, MediaError::Unsupported(_)), "{err}");
+        reg.register(Arc::new(Timed));
+        assert!(reg.is_gap(path, 0, Time::ZERO, one).unwrap());
+        assert!(!reg.is_gap(path, 0, one, one + one).unwrap());
     }
 
     #[test]
@@ -613,12 +669,38 @@ mod tests {
         reg.register(Arc::new(Timed));
         let here = std::env::current_dir().unwrap();
         let t = reg.stream_times(&here, 0).unwrap();
-        assert_eq!(t.end(), Some(Time::from_secs_int(3)));
+        assert_eq!(t.last, Time::from_secs_int(2));
         // The provider that tried explains the failure, not the one without the feature.
         let err = reg
             .stream_times(Path::new("missing-file.mov"), 0)
             .unwrap_err();
         assert!(matches!(err, MediaError::NotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn a_last_picture_of_no_length_lasts_a_usual_one() {
+        let ms = |n| Time::from_ticks(n, fc_core::TimeBase::new(1, 1000));
+        let length = |said: Option<i64>, usual: Option<i64>| {
+            let times = StreamTimes {
+                first: Time::ZERO,
+                last: ms(960),
+                last_duration: said.map(ms),
+            };
+            times.last_length(usual.map(ms))
+        };
+        for (said, usual, shown) in [
+            (Some(40), Some(40), Some(40)),
+            (Some(5000), Some(40), Some(5000)),
+            (Some(20), Some(40), Some(20)),
+            (Some(19), Some(40), Some(40)),
+            (Some(0), Some(40), Some(40)),
+            (None, Some(40), Some(40)),
+            (Some(1), None, Some(1)),
+            (Some(0), None, None),
+            (None, None, None),
+        ] {
+            assert_eq!(length(said, usual), shown.map(ms), "{said:?} of {usual:?}");
+        }
     }
 
     /// Opens silent audio, and with `reports` keeps the promise to report damage.

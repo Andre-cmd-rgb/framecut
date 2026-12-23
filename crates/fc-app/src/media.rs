@@ -104,12 +104,14 @@ pub struct ColorNote {
 /// A file that ends before it should, as a copy that was interrupted does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Incomplete {
-    /// How long its picture (of music: its sound) goes on.
+    /// How much of it can be used: while both its picture and its sound go on.
     pub until: Time,
     /// How long it should be, if the file says so.
     pub whole: Option<Time>,
-    /// Its picture is there, and only sound is missing from some point on.
+    /// All of its pictures are there: only sound is missing.
     pub only_sound: bool,
+    /// Nothing of its sound is there, so it is used without.
+    pub no_sound: bool,
 }
 
 impl Incomplete {
@@ -117,11 +119,19 @@ impl Incomplete {
     pub fn explanation(&self, name: &str) -> String {
         let until = crate::timecode::short_duration(self.until);
         let whole = self.whole.map(crate::timecode::short_duration);
-        let what = match whole.filter(|w| *w != until) {
-            _ if self.only_sound => format!("its sound ends at {until}"),
+        let less = self.whole.is_some_and(|whole| self.until < whole);
+        let mut what = match whole.filter(|w| less && *w != until) {
+            _ if self.only_sound && self.no_sound => "its sound is missing".to_string(),
+            Some(whole) if self.only_sound => {
+                format!("its sound ends at {until}, so only that much of {whole} can be used")
+            }
+            None if self.only_sound => format!("its sound ends at {until}"),
             Some(whole) => format!("only the first {until} of {whole} are there"),
             None => format!("it breaks off at {until}"),
         };
+        if self.no_sound && !self.only_sound {
+            what.push_str(", without sound");
+        }
         format!(
             "{name} is incomplete: {what}. A copy was probably interrupted. Copy the file again, \
              then relink it."
@@ -348,6 +358,7 @@ mod tests {
             until: Time::from_secs_int(7),
             whole: Some(Time::from_secs_int(12)),
             only_sound: false,
+            no_sound: false,
         };
         m.incomplete = Some(i);
         assert_eq!(m.detail(), "0:07 \u{b7} Incomplete file");
@@ -356,10 +367,30 @@ mod tests {
             "IMG_0123 is incomplete: only the first 0:07 of 0:12 are there. A copy was probably \
              interrupted. Copy the file again, then relink it."
         );
-        i.whole = None;
-        assert!(i.explanation("Song").contains("it breaks off at 0:07"));
+        let says = |i: Incomplete, what: &str| {
+            let text = i.explanation("Song");
+            let said = text.strip_prefix("Song is incomplete: ").unwrap();
+            let said = said.strip_suffix(
+                ". A copy was probably interrupted. Copy the file again, then relink it.",
+            );
+            assert_eq!(said, Some(what));
+        };
+        i.no_sound = true;
+        says(i, "only the first 0:07 of 0:12 are there, without sound");
         i.only_sound = true;
-        assert!(i.explanation("Song").contains("its sound ends at 0:07"));
+        says(i, "its sound is missing");
+        i.no_sound = false;
+        says(
+            i,
+            "its sound ends at 0:07, so only that much of 0:12 can be used",
+        );
+        // Sound that goes on after the pictures takes nothing away.
+        i.whole = Some(Time::from_secs_int(5));
+        says(i, "its sound ends at 0:07");
+        i.whole = None;
+        says(i, "its sound ends at 0:07");
+        i.only_sound = false;
+        says(i, "it breaks off at 0:07");
         // A file that is gone has a more urgent problem.
         m.state = SourceState::Missing;
         assert!(m.problem().unwrap().contains("not where it was"));
