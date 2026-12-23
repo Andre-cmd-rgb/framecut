@@ -107,7 +107,7 @@ fn reveal(view: (f32, f32), item: (f32, f32)) -> f32 {
 
 /// The offset at which a panel shows `item`, which it drew where it is at the offset `drawn`,
 /// and how far that moves it. Offsets go from 0 down to `-most`.
-fn scrolled(view: (f32, f32), item: (f32, f32), drawn: f32, most: f32) -> (f32, f32) {
+pub fn scrolled(view: (f32, f32), item: (f32, f32), drawn: f32, most: f32) -> (f32, f32) {
     let within = |offset: f32| offset.max(-most).min(0.0);
     // The panel drew itself within its limits, whatever it was told.
     let drawn = within(drawn);

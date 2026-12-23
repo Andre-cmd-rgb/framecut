@@ -2,17 +2,25 @@
 //! point with its number and name. The shot being graded is framed in the accent and kept in
 //! view, graded shots carry a dot, and a click moves to a shot (as do Up and Down, the previous
 //! and next edit). The strip is one stop for Tab, on that shot; Left and Right move on.
+//!
+//! A film has thousands of shots and the strip shows a dozen: only cards in view are made, and
+//! the list they come from only when the timeline changed.
+
+use std::ops::Range;
+use std::rc::Rc;
 
 use fc_core::{ClipId, MediaId, Time};
-use fc_timeline::TrackKind;
+use fc_timeline::{Clip, Project, Sequence, TrackKind};
 use gpui::{
-    Context, FontWeight, ImageSource, IntoElement, ParentElement, Role, Styled, div, img,
-    prelude::*, px,
+    Context, FontWeight, ImageSource, IntoElement, ParentElement, Pixels, Role, Styled, div, img,
+    point, prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
 use crate::grade::is_graded;
 use crate::icons::Icon;
+use crate::media::MediaItem;
+use crate::names;
 use crate::theme::Theme;
 use crate::ui::focus::{
     self, Control, FirstInRow, LastInRow, NextInRow, PreviousInRow, ROW, Scrolls,
@@ -27,10 +35,16 @@ const THUMB_H: f32 = 68.0;
 const THUMB_W: f32 = 121.0;
 /// Around a card, for the focus ring: inside, the picture would cover it.
 const RIM: f32 = 2.0;
+const CARD_W: f32 = THUMB_W + 2.0 * RIM;
+const CARD_H: f32 = THUMB_H + 2.0 * RIM;
+/// Between two cards, and before the first and after the last.
+const GAP: f32 = 8.0 - 2.0 * RIM;
+const EDGE: f32 = 12.0 - RIM;
 /// The strip's height: its header and one row of shots.
 pub const SHOTS_H: f32 = HEADER + THUMB_H + 22.0;
 
-/// What a card shows, read before the pictures (which need `&mut Workspace`).
+/// What a card shows.
+#[derive(Debug)]
 struct Shot {
     id: ClipId,
     media: MediaId,
@@ -39,39 +53,75 @@ struct Shot {
     graded: bool,
 }
 
+/// The strip's shots, kept from one draw to the next.
+#[derive(Debug, Default)]
+pub struct ShotList {
+    /// The project's file and generation, the sequence and the library's revision.
+    key: Option<(u64, u64, usize, u64)>,
+    shots: Rc<Vec<Shot>>,
+}
+
 /// Video clips in timeline order, top track first where two start together.
-fn timeline_order(clips: &mut [(Time, usize, ClipId)]) {
-    clips.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+fn in_timeline_order(seq: &Sequence) -> Vec<&Clip> {
+    let mut clips: Vec<(usize, &Clip)> = seq
+        .tracks_of(TrackKind::Video)
+        .enumerate()
+        .flat_map(|(level, t)| t.clips().iter().map(move |c| (level, c)))
+        // Titles and colors are drawn over the graded picture, never graded.
+        .filter(|(_, c)| !c.is_generator())
+        .collect();
+    clips.sort_by(|(a, x), (b, y)| x.timeline_start.cmp(&y.timeline_start).then(b.cmp(a)));
+    clips.into_iter().map(|(_, c)| c).collect()
+}
+
+fn shots_of(seq: &Sequence, media: &[MediaItem], project: &Project) -> Vec<Shot> {
+    let names = names::media_names(media, project);
+    let shot = |c: &Clip| Shot {
+        id: c.id,
+        media: c.media,
+        source_in: c.source_in,
+        name: (names.get(&c.media).cloned()).unwrap_or_else(|| c.media.to_string()),
+        graded: is_graded(c),
+    };
+    in_timeline_order(seq).into_iter().map(shot).collect()
+}
+
+/// Where card `n` starts on the strip.
+fn card_x(n: usize) -> f32 {
+    EDGE + n as f32 * (CARD_W + GAP)
+}
+
+/// How long the strip is.
+fn strip_len(count: usize) -> f32 {
+    card_x(count) - GAP + EDGE
+}
+
+/// The strip's offset once card `n` of `count` is in view, `view` wide, from the offset it has.
+fn offset_showing(n: usize, count: usize, offset: f32, view: f32) -> f32 {
+    let most = (strip_len(count) - view).max(0.0);
+    focus::scrolled((0.0, view), (offset + card_x(n), CARD_W), offset, most).0
+}
+
+/// The cards in view, and perhaps one more on either side.
+fn cards_in_view(count: usize, offset: f32, view: f32) -> Range<usize> {
+    let from = (-offset).min(strip_len(count) - view).max(0.0);
+    let card = |x: f32| ((x - EDGE).max(0.0) / (CARD_W + GAP)) as usize;
+    let end = (card(from + view) + 1).min(count);
+    card(from).min(end)..end
 }
 
 impl Workspace {
-    fn shots(&self) -> Vec<Shot> {
-        let seq = self.sequence();
-        let mut order: Vec<(Time, usize, ClipId)> = seq
-            .tracks_of(TrackKind::Video)
-            .enumerate()
-            .flat_map(|(level, t)| {
-                t.clips()
-                    .iter()
-                    // Titles and colors are drawn over the graded picture, never graded.
-                    .filter(|c| !c.is_generator())
-                    .map(move |c| (c.timeline_start, level, c.id))
-            })
-            .collect();
-        timeline_order(&mut order);
-        order
-            .into_iter()
-            .filter_map(|(_, _, id)| {
-                let c = seq.clip(id)?;
-                Some(Shot {
-                    id,
-                    media: c.media,
-                    source_in: c.source_in,
-                    name: self.clip_name(c),
-                    graded: is_graded(c),
-                })
-            })
-            .collect()
+    fn shots(&mut self) -> Rc<Vec<Shot>> {
+        let (file, rev) = (&self.file, self.library_rev);
+        let key = Some((file.id(), file.generation(), self.seq, rev));
+        if self.shots.key != key {
+            let shots = shots_of(self.sequence(), &self.media, &self.project);
+            self.shots = ShotList {
+                key,
+                shots: Rc::new(shots),
+            };
+        }
+        Rc::clone(&self.shots.shots)
     }
 
     fn go_to_shot(&mut self, clip: ClipId, cx: &mut Context<Self>) {
@@ -110,8 +160,10 @@ impl Workspace {
         }
     }
 
+    /// The strip, as wide as the window: `width`.
     pub fn render_shots(
         &mut self,
+        width: Pixels,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -121,10 +173,13 @@ impl Workspace {
         let position = current.and_then(|c| shots.iter().position(|s| s.id == c));
         // Keep the shot being graded in view when it changes (Up and Down, playback), but
         // leave the strip where the user scrolled it otherwise.
+        let scroll = self.shots_scroll.offset();
+        let mut offset = f32::from(scroll.x);
         if current != self.shots_shown {
             self.shots_shown = current;
             if let Some(p) = position {
-                self.shots_scroll.scroll_to_item(p);
+                offset = offset_showing(p, shots.len(), offset, f32::from(width));
+                self.shots_scroll.set_offset(point(px(offset), scroll.y));
             }
         }
         let graded = shots.iter().filter(|s| s.graded).count();
@@ -133,8 +188,14 @@ impl Workspace {
                 .unwrap_or_default()
         };
 
-        let mut cards = Vec::with_capacity(shots.len());
-        for (n, shot) in shots.iter().enumerate() {
+        // The keyboard's stop is there also when it is scrolled out of view.
+        let stop = position.unwrap_or(0);
+        let view = cards_in_view(shots.len(), offset, f32::from(width));
+        let before = (stop < view.start).then_some(stop);
+        let after = (view.end..shots.len()).contains(&stop).then_some(stop);
+        let mut cards = Vec::with_capacity(view.len() + 1);
+        for n in before.into_iter().chain(view).chain(after) {
+            let shot = &shots[n];
             let id = shot.id;
             let active = Some(id) == current;
             let head = self.head(shot.media, shot.source_in);
@@ -226,8 +287,11 @@ impl Workspace {
             cards.push(
                 div()
                     .id(("shot", id.0))
+                    .absolute()
+                    .top_0()
+                    .left(px(card_x(n)))
                     .map(|d| {
-                        if n == position.unwrap_or(0) {
+                        if n == stop {
                             d.control(Role::ListBoxOption, name.clone(), theme.accent_text)
                                 .key_context(format!("{} {ROW}", focus::CONTEXT).as_str())
                                 .track_focus(&self.shots_focus)
@@ -239,7 +303,6 @@ impl Workspace {
                     .aria_position_in_set(n + 1)
                     .aria_size_of_set(shots.len())
                     .group("shot")
-                    .flex_none()
                     .p(px(RIM))
                     .rounded(px(4. + RIM))
                     .cursor_pointer()
@@ -307,12 +370,21 @@ impl Workspace {
                     .scrolls_to_controls(&self.shots_scroll)
                     .flex()
                     .items_center()
-                    .gap(px(8. - 2. * RIM))
-                    .px(px(12. - RIM))
-                    .children(cards)
-                    .when(shots.is_empty(), |d| {
-                        d.text_color(theme.text_dim)
-                            .child("No video on the timeline yet.")
+                    .map(|d| {
+                        if shots.is_empty() {
+                            return d
+                                .px(px(EDGE))
+                                .text_color(theme.text_dim)
+                                .child("No video on the timeline yet.");
+                        }
+                        d.child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .w(px(strip_len(shots.len())))
+                                .h(px(CARD_H))
+                                .children(cards),
+                        )
                     }),
             )
     }
@@ -320,19 +392,83 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use fc_core::FrameRate;
+    use fc_timeline::{Edit, Generator, NewClip, Placement};
+
     use super::*;
 
     #[test]
     fn shots_run_in_timeline_order_top_track_first() {
         let t = Time::from_secs_int;
-        let mut clips = vec![
-            (t(4), 0, ClipId(1)),
-            (t(0), 0, ClipId(2)),
-            (t(4), 1, ClipId(3)), // V2 over V1 at the same start
-            (t(2), 1, ClipId(4)),
-        ];
-        timeline_order(&mut clips);
-        let ids: Vec<u64> = clips.iter().map(|c| c.2.0).collect();
-        assert_eq!(ids, [2, 4, 3, 1]);
+        let mut p = Project::new();
+        p.add_sequence("S", FrameRate::FPS_24);
+        let [a, b] = ["a.mov", "b.mov"].map(|name| p.add_media(name));
+        let [v1, v2] = [0, 1].map(|_| {
+            let kind = TrackKind::Video;
+            let made = p.apply(0, Edit::AddTrack { kind, index: None });
+            made.unwrap().track.unwrap()
+        });
+        let mut place = |track, at, media| {
+            let edit = Edit::Overwrite {
+                tracks: vec![track],
+                at: t(at),
+                clip: NewClip::new(media, t(at), t(2)),
+            };
+            p.apply(0, edit).unwrap();
+        };
+        place(v1, 4, a);
+        place(v1, 0, a);
+        place(v2, 4, b); // over V1, at the same start
+        place(v2, 2, b);
+        let title = Edit::PlaceGenerator {
+            tracks: vec![v2],
+            placement: Placement::Overwrite(t(8)),
+            generator: Generator::solid_color([0.0; 3]),
+            duration: t(1),
+        };
+        p.apply(0, title).unwrap();
+        let shots = shots_of(p.sequence(0).unwrap(), &[], &p);
+        let shots: Vec<_> = shots.iter().map(|s| (s.source_in, &*s.name)).collect();
+        assert_eq!(shots, [(t(0), "a"), (t(2), "b"), (t(4), "b"), (t(4), "a")]);
+    }
+
+    #[test]
+    fn only_cards_in_view_are_made() {
+        let view = 1440.0;
+        for count in [0, 1, 11, 12, 5000] {
+            let most = (strip_len(count) - view).max(0.0);
+            for offset in [0.0, 100.0, 129.0, 4000.5, most, most + 500.0] {
+                // GPUI draws within the limits, whatever it was told.
+                let from = offset.min(most);
+                let cards = cards_in_view(count, -offset, view);
+                assert!(cards.len() <= 13, "{cards:?}");
+                for n in 0..count {
+                    let (start, end) = (card_x(n), card_x(n) + CARD_W);
+                    if end > from && start < from + view {
+                        assert!(cards.contains(&n), "{n} of {count} at {offset}: {cards:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shot_graded_is_brought_into_view() {
+        let view = 1000.0;
+        let seen = |n, offset: f32| {
+            let start = card_x(n) + offset;
+            start >= 0.0 && start + CARD_W <= view
+        };
+        // Where it is seen already, nothing moves.
+        assert_eq!(offset_showing(3, 200, -10.0, view), -10.0);
+        for n in [0, 50, 199] {
+            for from in [0.0, -3000.0, -20_000.0] {
+                let to = offset_showing(n, 200, from, view);
+                assert!(seen(n, to), "{n} from {from}: {to}");
+                assert!(cards_in_view(200, to, view).contains(&n));
+            }
+        }
+        // All of a short strip is in view.
+        assert_eq!(offset_showing(2, 3, 0.0, view), 0.0);
     }
 }

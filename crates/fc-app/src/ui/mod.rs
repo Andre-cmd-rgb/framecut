@@ -981,7 +981,10 @@ impl Workspace {
                     .into_any_element()
             }
             PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),
-            PanelKind::Shots => self.render_shots(&theme, cx).into_any_element(),
+            PanelKind::Shots => {
+                let width = window.viewport_size().width;
+                self.render_shots(width, &theme, cx).into_any_element()
+            }
         }
     }
 
