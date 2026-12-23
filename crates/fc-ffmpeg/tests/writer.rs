@@ -265,6 +265,33 @@ fn hevc_master_is_10_bit() {
     let _ = std::fs::remove_file(path);
 }
 
+/// ProRes has no word for the shape of its pixels, so only the container says it. Read as
+/// square, a widescreen film stored as 1440x1080 would come out squeezed.
+#[test]
+fn pixel_shapes_only_the_container_gives_are_read() {
+    let s = spec(
+        VideoCodec::ProRes(ProResProfile::Hq),
+        240,
+        180,
+        10,
+        ChromaSubsampling::Cs422,
+    );
+    let path = out_dir().join("wide-pixels.mov");
+    write(&path, &s, 2, [0.5; 3]).unwrap();
+    let shape = || {
+        let described = registry().probe(&path).unwrap();
+        described.video().unwrap().1.sample_aspect_ratio
+    };
+    assert!(matches!(shape(), None | Some((1, 1))), "{:?}", shape());
+    let mut file = std::fs::read(&path).unwrap();
+    let square = [&b"pasp"[..], &[0, 0, 0, 1], &[0, 0, 0, 1]].concat();
+    let at = file.windows(12).position(|w| w == square).unwrap();
+    (file[at + 7], file[at + 11]) = (4, 3);
+    std::fs::write(&path, file).unwrap();
+    assert_eq!(shape(), Some((4, 3)));
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn prores_hq_mov_is_exact() {
     let s = spec(

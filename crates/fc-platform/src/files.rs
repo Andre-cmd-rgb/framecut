@@ -15,8 +15,8 @@
 //!   hard links, symbolic links and junctions, mapped drives and UNC paths.
 //! - [`user_on_machine`] tells this user on this computer from all others, to know one's own
 //!   files on a shared folder, where other computers' holds may not be seen.
-//! - [`free_space`] says how much a folder's volume still takes, to refuse a job that can't fit
-//!   before it starts.
+//! - [`free_space`] says how much a folder's volume still takes, and [`largest_file`] how large
+//!   one file there may get, to refuse a job that can't fit before it starts.
 
 use std::fs::File;
 use std::io;
@@ -338,6 +338,64 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
     }
 }
 
+/// The most bytes one file can have on a FAT volume (FAT12 to FAT32, not exFAT).
+const FAT_LARGEST: u64 = u32::MAX as u64;
+
+/// The most bytes one file in `folder`, which must exist, can have, where the volume's file
+/// system sets a limit that films reach: FAT32, on many USB sticks and memory cards, stops
+/// just below 4 GiB. `None` where there is no such limit. A share may not tell what is behind
+/// it, and then counts as unlimited.
+pub fn largest_file(folder: &Path) -> io::Result<Option<u64>> {
+    #[cfg(windows)]
+    let fat = is_fat(&windows::file_system(folder)?);
+    #[cfg(unix)]
+    let fat = {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: a NUL-terminated path and room for the result.
+            if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: filled in by the call, which succeeded.
+            let info = unsafe { info.assume_init() };
+            #[cfg(target_os = "linux")]
+            {
+                info.f_type == libc::MSDOS_SUPER_MAGIC
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let name = info.f_fstypename.map(|c| c as u8);
+                is_fat(&String::from_utf8_lossy(
+                    name.split(|b| *b == 0).next().unwrap_or_default(),
+                ))
+            }
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        {
+            let _ = path;
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let fat = {
+        let _ = folder;
+        return Err(io::ErrorKind::Unsupported.into());
+    };
+    Ok(fat.then_some(FAT_LARGEST))
+}
+
+/// Whether a file system of this name is FAT: `FAT`, `FAT32` on Windows, `msdos` on macOS.
+/// `exFAT` has no limit that matters.
+#[cfg(any(windows, target_vendor = "apple", test))]
+fn is_fat(name: &str) -> bool {
+    ["FAT", "FAT12", "FAT16", "FAT32", "msdos"]
+        .iter()
+        .any(|fat| name.eq_ignore_ascii_case(fat))
+}
+
 #[cfg(windows)]
 mod windows {
     use std::fs::File;
@@ -359,8 +417,8 @@ mod windows {
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
         FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
-        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
-        SYNCHRONIZE, SetFileInformationByHandle,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetVolumeInformationByHandleW, MoveFileExW, SYNCHRONIZE, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
@@ -535,6 +593,36 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(free)
+    }
+
+    /// The name of the file system `folder` is on, such as `NTFS`. Asked of the folder itself,
+    /// so a volume mounted in a folder answers for what is in it.
+    pub fn file_system(folder: &Path) -> io::Result<String> {
+        let folder = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)?;
+        // Room for MAX_PATH and the NUL, the longest name there is.
+        let mut name = [0u16; 261];
+        // SAFETY: a valid handle and a buffer of the length passed; the others may be null.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                folder.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        Ok(String::from_utf16_lossy(&name[..len]))
     }
 
     pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
@@ -863,6 +951,26 @@ mod tests {
             "{free} {again}"
         );
         assert!(free_space(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_fat_limits_how_large_a_file_gets() {
+        for (name, fat) in [
+            ("FAT32", true),
+            ("FAT", true),
+            ("msdos", true),
+            ("exFAT", false),
+            ("NTFS", false),
+            ("ReFS", false),
+            ("apfs", false),
+        ] {
+            assert_eq!(is_fat(name), fat, "{name}");
+        }
+        // Where tests run is no memory card.
+        let dir = scratch("largest");
+        assert_eq!(largest_file(&dir).unwrap(), None);
+        assert!(largest_file(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

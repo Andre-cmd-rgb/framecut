@@ -25,7 +25,7 @@ use fc_titles::{PixelFormat, Pixels, Template, TitleSpec};
 use crate::synthetic::*;
 
 const RATE: FrameRate = FrameRate::FPS_24;
-const SIZE: (usize, usize) = (480, 270);
+pub const SIZE: (usize, usize) = (480, 270);
 /// Tiles of 30x30 pixels, which the sources' blocks, halves and flashes line up with.
 const TILE: usize = 30;
 const TILES: (usize, usize) = (SIZE.0 / TILE, SIZE.1 / TILE);
@@ -418,7 +418,7 @@ fn tiles(rgb: impl Fn(usize, usize) -> Rgb) -> Vec<Rgb> {
 }
 
 /// Reads a decoded 10-bit 4:2:2 BT.709 picture as display RGB.
-fn decoded(frame: &VideoFrame) -> impl Fn(usize, usize) -> Rgb + '_ {
+pub fn decoded(frame: &VideoFrame) -> impl Fn(usize, usize) -> Rgb + '_ {
     let FrameData::Cpu(planes) = &frame.data else {
         panic!("decoded in software")
     };

@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{FrameRate, MediaId, Time};
-use fc_gpu_d3d11::{Composition, D3d11Device, FileInput, Renderer, Resources, SideInput};
+use fc_gpu_d3d11::{
+    Composition, D3d11Device, FileInput, RenderError, Renderer, Resources, SideInput,
+};
 use fc_media::{
     ChromaSubsampling, ColorTags, CpuPlanes, FrameData, GpuApi, GpuSurface, NativeTexture,
     PixelLayout, Rect, VideoFrame,
@@ -1195,6 +1197,51 @@ fn titles_upload_once_per_image_and_size() {
     // Once nobody holds the first image, its texture goes.
     drop(small);
     assert_eq!(r.resources().titles, 1);
+}
+
+#[test]
+fn an_export_picture_without_its_title_is_refused() {
+    let Some(dev) = device() else { return };
+    let mut r = Renderer::new(dev).unwrap();
+    let crop = PixelRect {
+        x: 10,
+        y: 20,
+        width: 36,
+        height: 10,
+    };
+    let image = title_image(crop, [1.0, 0.9, 0.8]);
+    let case = Case::new([0.0; 3], Finish::DELIVERY)
+        .single(Src::Solid([0.2, 0.25, 0.3]), 1.0)
+        .single(Src::Title(&image), 1.0);
+    let whole = case.inputs();
+    let other = title_image(PixelRect { width: 34, ..crop }, [1.0, 0.9, 0.8]);
+    for wrong in [SideInput::Nothing, SideInput::Title(title_view(&other))] {
+        let mut inputs = case.inputs();
+        inputs[1][0] = wrong;
+        let c = Composition {
+            groups: &case.groups,
+            inputs: &inputs,
+            width: W,
+            height: H,
+            finish: Finish::DELIVERY,
+            matte: [0.0; 3],
+        };
+        let err = r.begin_composition_rgba16(&c).unwrap_err();
+        assert!(matches!(err, RenderError::Incomplete(1)), "{err}");
+        assert_eq!(r.pictures_in_flight(), 0);
+        // The viewer shows what there is.
+        r.render_composition_to_image(&c).unwrap();
+    }
+    let c = Composition {
+        groups: &case.groups,
+        inputs: &whole,
+        width: W,
+        height: H,
+        finish: Finish::DELIVERY,
+        matte: [0.0; 3],
+    };
+    let got = render16(&mut r, &c);
+    compare16(&got, &case.expected(), true, "after the refusals");
 }
 
 // ----------------------------------------------------------------------------------------

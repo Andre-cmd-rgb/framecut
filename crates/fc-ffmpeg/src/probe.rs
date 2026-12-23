@@ -1089,10 +1089,18 @@ fn describe(
         });
 
         let kind = match medium {
-            // SAFETY: fields of live parameters; the enum fields are read as numbers.
+            // SAFETY: fields of live parameters; the enum fields are read as numbers. FFmpeg only
+            // reads from the context and its stream, and takes no frame to be none.
             raw::VIDEO => unsafe {
                 let pix = convert::pix_fmt((*par).format);
-                let sar = convert::rational((*par).sample_aspect_ratio)
+                // What the container says counts before what the codec does: files of codecs
+                // that can't say it (ProRes) only have it there.
+                let sar = ffi::av_guess_sample_aspect_ratio(
+                    input.as_ptr().cast_mut(),
+                    stream.as_ptr().cast_mut(),
+                    std::ptr::null_mut(),
+                );
+                let sar = convert::rational(sar)
                     .filter(|r| r.is_positive())
                     .map(|r| (r.num() as u32, r.den() as u32));
                 StreamKind::Video(VideoStreamInfo {

@@ -21,6 +21,7 @@
 mod alerts;
 mod append;
 mod commands;
+mod decode_status;
 mod delivery;
 mod demo;
 mod devices;

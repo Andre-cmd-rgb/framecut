@@ -1522,6 +1522,38 @@ fn an_edit_while_paused_redraws_the_frame_under_the_playhead() {
     assert_eq!(r.engine.position(), RATE.time_of_frame(9));
 }
 
+/// A timeline of titles and music can still get another rate.
+#[test]
+fn another_frame_rate_leaves_the_paused_playhead_at_its_time() {
+    let r = rig();
+    let colors = |rate| {
+        let mut p = Project::new();
+        let seq = p.add_sequence("t", rate);
+        let edit = Edit::PlaceGeneratorOnNewTrack {
+            index: None,
+            placement: fc_timeline::Placement::Append,
+            generator: fc_timeline::Generator::solid_color([0.5; 3]),
+            duration: Time::from_secs_int(20),
+        };
+        p.apply(seq, edit).unwrap();
+        Arc::new(p.sequence(seq).unwrap().clone())
+    };
+    let at = Time::from_secs_int(10);
+    r.engine
+        .set_timeline(colors(FrameRate::FPS_24), Arc::new(Names(Vec::new())));
+    r.engine.seek(at);
+    for rate in [FrameRate::FPS_60, FrameRate::FPS_25, FrameRate::FPS_24] {
+        r.engine
+            .set_timeline(colors(rate), Arc::new(Names(Vec::new())));
+        assert_eq!(r.engine.position(), at, "{rate:?}");
+    }
+    // Between two frames of the new rate: the one the time is in, as for a seek.
+    let ntsc = FrameRate::new(30_000, 1001);
+    r.engine
+        .set_timeline(colors(ntsc), Arc::new(Names(Vec::new())));
+    assert_eq!(r.engine.position(), ntsc.time_of_frame(299));
+}
+
 fn grade(exposure: f64) -> fc_timeline::Operation {
     GradeParams {
         exposure,

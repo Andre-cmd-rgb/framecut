@@ -1,6 +1,6 @@
 # Framecut architecture
 
-**Design decision · Planning stage**  
+**Design decisions, as built.** What is planned and not built says so.  
 Build one native app in Rust, Windows first, with nothing in the engine that ties it to Windows. Give the timeline a simple job. At a given time, describe which source ranges, layers, effects and audio should be present. Let replaceable media modules decide how to get those frames and samples onto whatever machine Framecut runs on. Let one power policy decide how much work is worth doing.
 
 The practical test has four parts. A film mixes today's iPhone HEVC footage with a future camera's ProRes clips and keeps every edit after a decoder change. It exports in a newly added format. It runs on a desktop with an NVIDIA GPU without any code that assumes a laptop. And a macOS or Linux port means adding platform adapters, not editing the timeline, color math or saved projects.
@@ -39,7 +39,7 @@ Start with one crate per module in a Cargo workspace, compiled into one executab
 | Module | Owns | Contract with the rest of the app |
 |---|---|---|
 | Project and timeline | Source IDs, tracks, rational time, edits, undo and versioned saves | Given a timeline time, return source times, visible layers and audible ranges. Runs in tests without GPUI, codecs or a GPU. |
-| Media catalog | File identification, stream metadata, indexes, proxy pairing, proxy generation and relinking | Return source descriptions and verified mappings between original and proxy times. File extensions are discovery hints. |
+| Media catalog | File identification, stream metadata, indexes, proxy pairing, proxy generation and relinking | Return source descriptions and verified mappings between original and proxy times. (Generating proxies is planned, not built.) File extensions are discovery hints. |
 | Media providers | Container readers, video and audio decoders, encoders and container writers | Advertise capabilities, open a session and return timestamped frames, samples or encoded packets. Keep library-specific objects private. |
 | Power policy | Power source, Windows power mode, battery saver, thermal and memory pressure, user override | Publish the current profile and its budgets. Notify subscribers when it changes. |
 | Playback and audio | Audio clock, mixing, scheduling, seek cancellation and caches | Request only the layers and audio needed for the current time. Choose among verified sources and providers within the current profile's budgets. |
@@ -60,7 +60,7 @@ The timeline defines edit data. The engine defines the interfaces it needs. FFmp
 
 ## Power policy
 
-One module decides how much work is worth doing. Efficiency is the rule in every state: do only the work that's needed, finish it, then go idle. The power source changes the ceilings, not the rule. Plugged in, the same work finishes faster because the hardware runs at higher power limits, and a few useful extras such as background proxies are allowed.
+One module decides how much work is worth doing. Efficiency is the rule in every state: do only the work that's needed, finish it, then go idle. The power source changes the ceilings, not the rule. Plugged in, the same work finishes faster because the hardware runs at higher power limits, and thumbnails and waveforms are made ahead in the background.
 
 The policy itself is plain, platform-independent code. It takes in observations from a platform reader: power source, OS power mode and battery saver, thermal and memory pressure. It also honors a user override. Every other module reads the current profile and reacts to changes; none checks the battery itself. A desktop reports AC power permanently, so no laptop logic leaks into the engine. The [plan](PLAN.md#power-profiles) lists what each profile allows.
 
@@ -76,7 +76,7 @@ An input profile is data, not code. It holds a name, a transfer function (a buil
 
 ## Compositing, transitions and titles
 
-Milestone 3 adds layers. The design keeps the single-clip path as cheap as it is today.
+Layers keep the single-clip path as cheap as it was before them.
 
 - **Timeline model.** A transition is an explicit object between two adjacent clips on one track: kind (cross-dissolve, dip to black, dip to white), duration, and alignment (centered on the cut by default). It may only use source frames that exist beyond each clip's edit point (handles); an edit that would need more is refused, as Resolve does. Generator clips (titles, solid colors) are clips whose media is a versioned generator spec instead of a file, so they edit, link, trim and undo like any clip. Each video clip gets an opacity, stored as an operation next to its grade.
 - **Query.** `Sequence::composite_at(t)` (or `composite_into`, which reuses the caller's list) reports, per video track top first, the clip or the two clips of a running transition with the transition's progress. Fully opaque layers hide everything below, so the engine stops there: covered layers are never decoded.
@@ -85,9 +85,9 @@ Milestone 3 adds layers. The design keeps the single-clip path as cheap as it is
 - **Export** uses the same compositor and the same order, so preview and export match.
 - **Audio** follows the picture: dissolves crossfade linked audio by default; audio gain and fades are per-clip operations mixed by `TimelineAudio`.
 
-## Export conversion
+## Export conversion (cut from v1)
 
-Today export reads back the finished picture as 16-bit RGBA (66 MB per 4K frame), and the writer converts it to Y′CbCr with swscale on the CPU. That conversion moves to the GPU, so export reads back only the encoder's planes (25 MB for 4K P010) and the CPU does no color work.
+The shader, its parameters and its CPU mirror exist and are tested; nothing uses them yet. Today export reads back the finished picture as 16-bit RGBA (66 MB per 4K frame), and the writer converts it to Y′CbCr with swscale on the CPU. That conversion is to move to the GPU, so export reads back only the encoder's planes (25 MB for 4K P010) and the CPU does no color work.
 
 - **`fc-render`** owns the portable half: the conversion shader (`shaders/convert.wgsl`, a separate module with its own two bindings), its parameters (`ConvertParams`), a CPU mirror that produces the same codes bit for bit, and the exact f64 reference. Matrix, range and depth are data, so Rec.2020 or full range need no new shader code. The shader computes in 32-bit integers, so every GPU agrees with the mirror. Chroma is filtered and sited as the CPU path's swscale settings do it: left-sited, centered between rows. The arithmetic is exact, so the CPU path's gain correction for swscale goes away.
 - **The platform adapter** (`fc-gpu-d3d11`) translates the shader like the grade shader and runs its two passes on the finished target: luma into an R16 target, chroma into an RG16 target at half size, or into the planes of a P010 texture that an encoder takes directly. It then reads them back.
@@ -105,7 +105,7 @@ Expose **can import**, **can play in real time at this rate**, and **can export*
 
 **Viewer presentation.** Present decoded and graded frames through shared GPU textures without CPU readback. If GPUI's redraw loop cannot hold the source cadence, give the viewer its own swap chain so that UI redraws and video presentation never wait on each other. The texture sharing is per platform and lives in the platform adapter.
 
-**When playback can't keep up.** The engine reports playback at risk when a frame is dropped, late or missing or the queue runs low, and clears it after two quiet seconds; the app pauses background work meanwhile. If the trouble repeats, the viewer renders smaller (two thirds, at most 720 lines) until playback has been healthy for a while, twice as long each time it has to step down again; pausing restores full quality. Frame rate, audio clock and export never change. A decoder that falls more than three frames behind skips to the frame due next. While video can't be seen, nothing is decoded or drawn and sound plays on. Decoded pictures stay for a while, within half of the profile's `frame_cache_bytes` in memory and in the surfaces a decoder has to spare on the GPU, so going back to one decodes nothing. Edits during playback keep the queued frames and sound they don't change; a new timeline closes the decoders it no longer uses. When the graphics device is lost, the engine lets go of everything made on it and stops video, not sound, until the viewer has another one.
+**When playback can't keep up.** The engine reports playback at risk when a frame is dropped, late or missing or the queue runs low, and clears it after two quiet seconds; the app pauses thumbnails, imports and waveforms meanwhile. If the trouble repeats, the viewer renders smaller (two thirds, at most 720 lines) until playback has been healthy for a while, twice as long each time it has to step down again; pausing restores full quality. Frames still dropped at the smaller size are reported too, and the status bar says so. Frame rate, audio clock and export never change. A decoder that falls more than three frames behind skips to the frame due next. While video can't be seen, nothing is decoded or drawn and sound plays on. Decoded pictures stay for a while, within half of the profile's `frame_cache_bytes` in memory and in the surfaces a decoder has to spare on the GPU, so going back to one decodes nothing. Edits during playback keep the queued frames and sound they don't change; a new timeline closes the decoders it no longer uses. When the graphics device is lost, the engine lets go of everything made on it and stops video, not sound, until the viewer has another one.
 
 ## Extending Framecut
 
