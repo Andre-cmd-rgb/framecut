@@ -10,6 +10,11 @@ use fc_core::{Rational, Time};
 /// three fields, rounded either way in the stream's time base), a lost picture doubles it.
 const MAX_STRETCH_QUARTERS: i64 = 7;
 
+/// How many pictures' time a file may say it goes on after its last one: as many as H.264 and
+/// HEVC can store ahead of ones shown before them, which is what cutting without encoding
+/// leaves out. Files that say more lost pictures (half-copied ones, when nothing else shows it).
+const MAX_LEFT_OUT: i64 = 16;
+
 fn secs(t: Time) -> String {
     format!("{:.3} s", t.as_secs_f64())
 }
@@ -68,10 +73,12 @@ pub(crate) struct Span {
 
 impl Span {
     /// Whether the last picture is still on screen at `t`: for as long as one more, which
-    /// [`coverage_gap`] allows too, and up to where the stream says it ends. Clips used to be
-    /// as long as that, whether there were pictures up to there or not.
+    /// [`coverage_gap`] allows too, and up to where the stream says it ends, if that is near.
+    /// Clips used to be as long as that, whether there were pictures up to there or not.
     pub fn holds_last(&self, t: Time) -> bool {
-        t < self.last + self.len + self.len || self.declared.is_some_and(|end| t < end)
+        let end = self.last + self.len;
+        let left_out = self.len.scale(Rational::from_int(MAX_LEFT_OUT));
+        t < end + self.len || self.declared.is_some_and(|d| t < d && d <= end + left_out)
     }
 
     /// Why no picture belongs at source time `t`, if `t` is before the first or after the
@@ -157,5 +164,8 @@ mod tests {
         let longer = span(Some(f(24)));
         assert_eq!(longer.gap(f(23)), None);
         assert!(longer.gap(f(24)).is_some());
+        // For longer than any cut explains: the rest of the file is gone.
+        assert_eq!(span(Some(f(37))).gap(f(36)), None);
+        assert!(span(Some(f(38))).gap(f(23)).is_some());
     }
 }

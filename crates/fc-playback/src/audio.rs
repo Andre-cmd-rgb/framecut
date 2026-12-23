@@ -584,8 +584,9 @@ impl Feeder {
         }
     }
 
-    /// A new start: whatever the device did before is forgotten.
+    /// A new start: whatever the device and the files did before is forgotten.
     fn trust_device(&mut self) {
+        self.slow = None;
         self.stalls = 0;
         self.failures = 0;
         self.steady_wakes = 0;
@@ -782,6 +783,8 @@ impl Feeder {
         }
         self.next += by;
         self.works();
+        let news = self.lateness.started();
+        self.late(news);
         self.set_playing(true);
         // The queue holds silence so far.
         self.follow_edit(Some(&Program::default()));

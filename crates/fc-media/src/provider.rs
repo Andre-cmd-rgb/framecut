@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fc_core::Time;
+use fc_core::{Rational, Time};
 
 use crate::{
     AudioFormat, AudioSession, FrameTimes, GpuDevice, MediaError, SourceDescription, VideoFrame,
@@ -140,15 +140,22 @@ pub struct StreamTimes {
 
 impl StreamTimes {
     /// How long the last picture is shown: as long as the container says, or `usual`, the
-    /// stream's average frame. Writers that don't know give the last picture next to nothing,
-    /// so less than half of `usual` counts as not knowing; a picture nobody can see would
-    /// drop off the end of every clip.
+    /// stream's average frame. Writers that don't know give the last picture next to nothing
+    /// (see [`StreamTimes::is_seen`]); a picture nobody can see would drop off the end of every
+    /// clip.
     pub fn last_length(&self, usual: Option<Time>) -> Option<Time> {
         let said = self.last_duration.filter(|d| *d > Time::ZERO);
         match usual.filter(|u| *u > Time::ZERO) {
-            Some(usual) => Some(said.filter(|d| *d + *d >= usual).unwrap_or(usual)),
+            Some(usual) => Some(said.filter(|d| Self::is_seen(*d, usual)).unwrap_or(usual)),
             None => said,
         }
+    }
+
+    /// Whether a picture shown for `length` was meant to be seen: for half as long as is
+    /// `usual`, or for a frame of 60 a second (rounded to milliseconds). The usual can be
+    /// seconds, in a slide show or a recording of a screen where little moves.
+    pub fn is_seen(length: Time, usual: Time) -> bool {
+        length + length >= usual || length >= Time::from_seconds(Rational::new(1, 64))
     }
 }
 
@@ -692,7 +699,10 @@ mod tests {
             (Some(40), Some(40), Some(40)),
             (Some(5000), Some(40), Some(5000)),
             (Some(20), Some(40), Some(20)),
-            (Some(19), Some(40), Some(40)),
+            (Some(15), Some(40), Some(40)),
+            // Pictures that change every few seconds.
+            (Some(16), Some(3000), Some(16)),
+            (Some(1), Some(3000), Some(3000)),
             (Some(0), Some(40), Some(40)),
             (None, Some(40), Some(40)),
             (Some(1), None, Some(1)),
