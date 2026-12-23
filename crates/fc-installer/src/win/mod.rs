@@ -17,7 +17,8 @@ use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, SYSTEMTIME,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, GetLastError,
+    HANDLE, SYSTEMTIME,
 };
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
@@ -216,14 +217,17 @@ impl OnlyOne {
     fn claim_as(name: &str) -> Option<OnlyOne> {
         let name = wide(name);
         // SAFETY: a NUL-terminated name; the last error is read right after the call.
-        let (handle, existed) = unsafe {
-            let handle = CreateMutexW(null(), 0, name.as_ptr());
-            (handle, GetLastError() == ERROR_ALREADY_EXISTS)
-        };
-        // Its existence is the claim: whoever opens it first has it. Should Windows not create it
-        // at all, setup works without.
+        let (handle, error) = unsafe { (CreateMutexW(null(), 0, name.as_ptr()), GetLastError()) };
+        // Its existence is the claim: whoever opens it first has it. One that may not even be
+        // opened exists too: it belongs to a setup started as administrator. Should Windows not
+        // create it at all, setup works without.
         let claim = OnlyOne(handle);
-        (handle.is_null() || !existed).then_some(claim)
+        let taken = if handle.is_null() {
+            error == ERROR_ACCESS_DENIED
+        } else {
+            error == ERROR_ALREADY_EXISTS
+        };
+        (!taken).then_some(claim)
     }
 }
 
@@ -317,6 +321,40 @@ mod tests {
             "a refused claim leaves it"
         );
         drop(first);
+        assert!(OnlyOne::claim_as(&name).is_some());
+    }
+
+    /// A setup started as administrator makes a mutex this one may not open.
+    #[test]
+    fn a_setup_out_of_reach_counts_too() {
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        let name = format!(r"Local\fc-installer-test-admin-{}", std::process::id());
+        // SAFETY: the structures are filled as documented and outlive the calls. The access list
+        // is empty: nobody may open the mutex.
+        let theirs = unsafe {
+            let mut acl: ACL = std::mem::zeroed();
+            assert_ne!(
+                InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION),
+                0
+            );
+            let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let d = (&raw mut descriptor).cast();
+            assert_ne!(InitializeSecurityDescriptor(d, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(d, 1, &acl, 0), 0);
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: d,
+                bInheritHandle: 0,
+            };
+            CreateMutexW(&attributes, 0, wide(&name).as_ptr())
+        };
+        assert!(!theirs.is_null());
+        assert!(OnlyOne::claim_as(&name).is_none());
+        // SAFETY: the handle created above.
+        unsafe { CloseHandle(theirs) };
         assert!(OnlyOne::claim_as(&name).is_some());
     }
 
