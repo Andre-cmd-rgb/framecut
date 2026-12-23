@@ -178,7 +178,7 @@ fn quoted(path: &Path) -> String {
 }
 
 /// `it holds binary data, such as a movie or a picture` as a sentence.
-fn sentence(reason: NotProject) -> String {
+fn sentence(reason: impl std::fmt::Display) -> String {
     let text = reason.to_string();
     let mut chars = text.chars();
     match chars.next() {
@@ -309,16 +309,17 @@ pub fn save_problem(e: &FileError, target: &Path, to: SaveTo) -> Problem {
         } => {
             let hint = match source.kind() {
                 io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-                    " The disk is full: free some space or save elsewhere."
+                    "The disk is full: free some space or save elsewhere. "
                 }
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    " Check that the file isn't read-only and that you may write to its folder."
+                    "Check that the file isn't read-only and that you may write to its folder. "
                 }
                 _ => "",
             };
             Problem::refused(
                 not_saved,
-                format!("Couldn't {action} {}: {source}.{hint}", path.display()),
+                // What to do first: some systems cut off what doesn't fit.
+                format!("{hint}Couldn't {action} {}: {source}.", path.display()),
             )
         }
         other => Problem::refused(not_saved, format!("{other}.")),
@@ -331,7 +332,7 @@ pub fn open_problem(e: &FileError, path: &Path, backup_exists: bool) -> Problem 
     let file = quoted(path);
     let backup_hint = if backup_exists {
         format!(
-            " Its previous version is in {}: open that file to recover it.",
+            "Its previous version is in {}: open that file to recover it. ",
             quoted(&Project::backup_path(path))
         )
     } else {
@@ -340,7 +341,7 @@ pub fn open_problem(e: &FileError, path: &Path, backup_exists: bool) -> Problem 
     let damaged = || {
         Problem::refused(
             format!("{file} is damaged and can't be opened."),
-            format!("{e}.{backup_hint}"),
+            format!("{backup_hint}{}", sentence(e)),
         )
     };
     let named_like_project = path
@@ -350,7 +351,7 @@ pub fn open_problem(e: &FileError, path: &Path, backup_exists: bool) -> Problem 
         // A project file that lost its contents (zeros after a power cut, say).
         FileError::NotAProject(reason) if named_like_project => Problem::refused(
             format!("{file} is damaged or not a Framecut project."),
-            format!("{}{backup_hint}", sentence(*reason)),
+            format!("{backup_hint}{}", sentence(*reason)),
         ),
         FileError::NotAProject(reason) => {
             let mut detail = sentence(*reason);
@@ -564,7 +565,7 @@ mod tests {
         assert!(
             save_problem(&full, target, SaveTo::Same)
                 .detail
-                .contains("disk is full")
+                .starts_with("The disk is full")
         );
     }
 
@@ -637,7 +638,13 @@ mod tests {
         let damaged = FileError::MissingVersion;
         let p = open_problem(&damaged, trip, true);
         assert!(p.title.contains("is damaged"), "{}", p.title);
-        assert!(p.detail.contains("Trip.framecut.bak"), "{}", p.detail);
+        // The way out comes before the reason.
+        assert!(
+            p.detail
+                .starts_with("Its previous version is in \u{201c}Trip.framecut.bak\u{201d}"),
+            "{}",
+            p.detail
+        );
         assert!(!open_problem(&damaged, trip, false).detail.contains(".bak"));
         // A project file full of zeros is damaged, and its backup is offered.
         let zeros = FileError::NotAProject(NotProject::Binary);
