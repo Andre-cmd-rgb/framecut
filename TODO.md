@@ -24,7 +24,6 @@ Ordered by how much it would hurt a user.
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
 - [ ] Dragging the playhead over 4K originals (software decoding) settles in 300–500 ms: show the nearest keyframe first ([scrubbing.md](docs/design/scrubbing.md), section 4). Camera proxies take about 23 ms
-- [ ] Interface pieces the design calls "should": Toolbox, safe-area guides in the viewer, two pictures side by side for roll and slip, resizable track headers, coordinates for place titles, the reason for decoding on the CPU in the status bar's tooltip
 - [ ] Own minimal LGPL FFmpeg build, before a public release
 - [ ] 👤 Choose the project license, before a public release
 
@@ -32,7 +31,7 @@ Ordered by how much it would hurt a user.
 
 Nothing compiles on the owner's PC: `scripts/remote.sh --artifact release` (or `package`, `tests`) builds on GitHub and downloads the programs. `<id>` is the folder it prints.
 
-- [ ] 👤 The app on the real screen: playback, 100–200% scaling, moving between monitors, minimize, sleep and wake, closing while grading; tooltips and menus over the video
+- [ ] 👤 The app on the real screen: playback, 100–200% scaling, moving between monitors, minimize, sleep and wake, closing while grading; tooltips and menus over the video; title guides (gone while playing); two pictures while rolling and slipping 4K clips; a tool let go outside the window
 - [ ] 👤 Windowed bench with the real display and battery energy, unplugged: `scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --script cuts --fps 24 --seconds 90` (then `--fps 60`). On a machine that builds: `cargo run --release -p fc-bench -- --script cuts --fps 24 --seconds 90`
 - [ ] 👤 Headless benches on a quiet machine against the saved traces: `scripts/heavy.sh --exclusive scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --headless --script cuts --fps 24 --seconds 90` (then `--fps 60`; the saved 60 fps baseline came from a noisy run)
 - [ ] 👤 GPU and footage tests on the real graphics card: `scripts/remote.sh --artifact tests --crates "fc-gpu-d3d11 fc-ffmpeg fc-export fc-catalog fc-waveform"`, then `scripts/run-tests.sh target/remote-artifacts/tests-<id>`. Clips C075 and C076 matter most: C075 must give 166 pictures
@@ -165,7 +164,9 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Alerts when video or sound stops working, with Try again
 - [x] Tab, arrows and Enter reach panels, lists, sliders and fields; visible focus; names for screen readers (no real screen reader tried)
 - [x] No video drawn while minimized or covered; an idle window asks for no redraw (read in the code, not tested)
-- [ ] Toolbox, safe-area guides, two-up pictures, resizable track headers, coordinates helper, reason for CPU decoding ([editing-ui.md](docs/design/editing-ui.md), section 9)
+- [x] Toolbox, safe-area guides, two pictures side by side for roll and slip, resizable track headers, coordinates for place titles, the reason for decoding on the CPU ([editing-ui.md](docs/design/editing-ui.md), section 9)
+- [x] The viewer's picture has the film's shape, so titles sit and break as exported (`titles_are_laid_out_as_in_an_export`)
+- [ ] The side panel's choice between media and Toolbox isn't remembered; 👤 the held tool's name is probably hidden while over the video
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
 - [x] A drive too slow for the sound is named in an alert, and Pause stops at once
 - [ ] Startup sometimes takes 5–16 s in the AMD driver while the graphics card is busy
