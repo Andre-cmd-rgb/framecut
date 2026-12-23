@@ -36,24 +36,28 @@ pub fn frame_rate(r: ffi::AVRational) -> Option<FrameRate> {
     rational(r).and_then(|r| FrameRate::try_from(r).ok())
 }
 
-/// A timestamp read from a file, or `None` when it is missing or too large to represent
+/// The farthest times taken from a file and asked of a demuxer, in seconds or in ticks. A
+/// project's times and what a demuxer shifts its own by still fit when they are added.
+const FAR: i64 = i64::MAX / 4;
+
+/// A timestamp read from a file, or `None` when it is missing or too large to work with
 /// (damaged files can hold any value).
 pub fn ts(value: i64, base: TimeBase) -> Option<Time> {
-    (value != NOPTS)
-        .then(|| Time::checked_from_ticks(value, base).ok())
-        .flatten()
+    (value != NOPTS).then(|| time(value, base).ok()).flatten()
 }
 
-/// A frame or sample timestamp, with an error for values too large to represent.
+/// A frame or sample timestamp, with an error for values too large to work with.
 pub fn time(ticks: i64, base: TimeBase) -> Result<Time, MediaError> {
-    Time::checked_from_ticks(ticks, base).map_err(|e| MediaError::Provider {
+    let damaged = |why: &dyn std::fmt::Display| MediaError::Provider {
         provider: crate::PROVIDER,
-        message: format!("damaged timestamp {ticks} in a time base of {base:?}: {e}"),
-    })
+        message: format!("damaged timestamp {ticks} in a time base of {base:?}: {why}"),
+    };
+    let time = Time::checked_from_ticks(ticks, base).map_err(|e| damaged(&e))?;
+    if time.seconds().abs() > Rational::from_int(FAR) {
+        return Err(damaged(&"too far from zero"));
+    }
+    Ok(time)
 }
-
-/// The farthest times demuxers are asked about, with room for those that shift them.
-const FAR: i64 = i64::MAX / 4;
 
 /// `time` in ticks of `base`, or `None` when there are too many to work with.
 pub fn ticks(time: Time, base: TimeBase, rounding: Rounding) -> Option<i64> {
@@ -399,6 +403,11 @@ mod tests {
         assert!(time(i64::MAX - 7, ntsc).is_err());
         assert_eq!(ts(30, ntsc), Some(Time::from_ticks(30, ntsc)));
         assert_eq!(time(-30, ntsc).unwrap(), Time::from_ticks(-30, ntsc));
+        // One that fits by itself, but not with a clip's times added to it.
+        let seconds = TimeBase::new(1, 1);
+        for ticks in [i64::MAX, i64::MIN + 2] {
+            assert!(ts(ticks, seconds).is_none() && time(ticks, seconds).is_err());
+        }
     }
 
     #[test]

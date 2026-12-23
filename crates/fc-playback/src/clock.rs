@@ -24,38 +24,90 @@ pub trait Clock: Send + Sync + Debug {
     fn is_running(&self) -> bool;
 }
 
+/// What the engine goes by for the time that passes: the OS monotonic timer. The engine's tests
+/// can move it by hand instead, so that what they see doesn't depend on how fast the machine
+/// is.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Timer {
+    #[cfg(test)]
+    by_hand: Option<Arc<(Mutex<Instant>, std::sync::Condvar)>>,
+}
+
+impl Timer {
+    pub fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = &self.by_hand {
+            return *t.0.lock().unwrap();
+        }
+        Instant::now()
+    }
+
+    /// Sleeps for `d` (moved by hand: at most, or until it is moved).
+    pub fn sleep(&self, d: Duration) {
+        #[cfg(test)]
+        if let Some(t) = &self.by_hand {
+            drop(t.1.wait_timeout(t.0.lock().unwrap(), d));
+            return;
+        }
+        std::thread::sleep(d);
+    }
+}
+
+#[cfg(test)]
+impl Timer {
+    /// A timer that stands still until [`Timer::advance`].
+    pub fn by_hand() -> Timer {
+        Timer {
+            by_hand: Some(Arc::new((Mutex::new(Instant::now()), Default::default()))),
+        }
+    }
+
+    pub fn advance(&self, d: Duration) {
+        let t = self.by_hand.as_ref().expect("a timer moved by hand");
+        *t.0.lock().unwrap() += d;
+        t.1.notify_all();
+    }
+}
+
 /// A monotonic clock's state: where it was set, and since when it runs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Mono {
+    timer: Timer,
     base: Time,
     started: Option<Instant>,
 }
 
 impl Default for Mono {
     fn default() -> Self {
+        Mono::by(Timer::default())
+    }
+}
+
+impl Mono {
+    fn by(timer: Timer) -> Mono {
         Mono {
+            timer,
             base: Time::ZERO,
             started: None,
         }
     }
-}
 
-fn elapsed(since: Instant) -> Time {
-    let ns = since.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-    Time::from_seconds(Rational::new(ns, 1_000_000_000))
-}
+    fn elapsed(&self, since: Instant) -> Time {
+        let elapsed = self.timer.now().saturating_duration_since(since);
+        let ns = elapsed.as_nanos().min(i64::MAX as u128) as i64;
+        Time::from_seconds(Rational::new(ns, 1_000_000_000))
+    }
 
-impl Mono {
     fn now(&self) -> Time {
         match self.started {
-            Some(t) => self.base + elapsed(t),
+            Some(t) => self.base + self.elapsed(t),
             None => self.base,
         }
     }
 
     fn start(&mut self, at: Time) {
         self.base = at;
-        self.started = Some(Instant::now());
+        self.started = Some(self.timer.now());
     }
 
     /// Stops and holds at `at`.
@@ -66,7 +118,7 @@ impl Mono {
 
     fn stop(&mut self) -> Time {
         if let Some(t) = self.started.take() {
-            self.base += elapsed(t);
+            self.base += self.elapsed(t);
         }
         self.base
     }
@@ -74,7 +126,7 @@ impl Mono {
     fn set(&mut self, at: Time) {
         self.base = at;
         if self.started.is_some() {
-            self.started = Some(Instant::now());
+            self.started = Some(self.timer.now());
         }
     }
 }
@@ -176,15 +228,17 @@ impl LinkState {
     /// Whether the audio clock, now at `t`, has stood there for longer than video waits.
     fn stands_still(&mut self, t: Time) -> bool {
         let before = self.seen.filter(|s| s.generation == self.generation);
+        let now = self.mono.timer.now();
         match before {
             Some(s) if s.at == t => {
-                s.since.elapsed() >= if s.ran { PATIENCE } else { START_PATIENCE }
+                now.saturating_duration_since(s.since)
+                    >= if s.ran { PATIENCE } else { START_PATIENCE }
             }
             _ => {
                 self.seen = Some(Seen {
                     generation: self.generation,
                     at: t,
-                    since: Instant::now(),
+                    since: now,
                     ran: before.is_some(),
                 });
                 false
@@ -203,6 +257,17 @@ impl Debug for ClockLink {
 }
 
 impl ClockLink {
+    /// A link whose monotonic clock goes by `timer`.
+    pub fn by(timer: Timer) -> ClockLink {
+        ClockLink {
+            state: Mutex::new(LinkState {
+                mono: Mono::by(timer),
+                ..LinkState::default()
+            }),
+            ..ClockLink::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, LinkState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -363,6 +428,13 @@ impl EngineClock {
         if let Some(a) = &self.audio {
             let _ = a.tx.send(AudioCmd::Shutdown);
         }
+    }
+
+    /// How soon whoever waits for the clock must look at it again, for it to notice that the
+    /// audio clock stands still ([`ClockLink::now`]). `None` while sound has no part in it.
+    pub fn look_within(&self) -> Option<Duration> {
+        let st = self.link.lock();
+        (st.audio || st.joining).then_some(PATIENCE)
     }
 
     /// Whether video is currently timed by the audio device.

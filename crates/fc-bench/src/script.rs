@@ -3,8 +3,7 @@
 //! Besides plain cuts, the scripts build what compositing needs (dissolves and dips between
 //! different files and between two parts of one file, titles and a translucent layer over
 //! video, 24 fps sources on a 60 fps timeline, transitions whose handles are exactly
-//! available) so each compositing wave can be measured the day it lands. Until then the
-//! engine shows the top file layer; the bench records which frames would need more.
+//! available), and the bench records which frames need it.
 //!
 //! Most compositing scripts have a control: the same shots, in-points and audio with hard
 //! cuts (see [`control_of`]), so the cost of compositing is the difference between the two.

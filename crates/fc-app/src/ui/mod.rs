@@ -27,7 +27,6 @@ pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
-pub(crate) mod title_tile;
 mod transition_panel;
 pub mod value_field;
 pub mod value_keys;

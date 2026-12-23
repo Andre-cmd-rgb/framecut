@@ -65,6 +65,15 @@ pub struct TraceEvent {
     /// Of `present_ms`, handing the work to the GPU (flush or present call).
     #[serde(default)]
     pub submit_ms: f64,
+    /// The picture was on screen already (a 24 fps picture held on a 60 fps timeline, a still
+    /// title), so nothing was drawn.
+    #[serde(default)]
+    pub reused: bool,
+    /// Layers drawn over each other, and the distinct shots decoded for them.
+    #[serde(default)]
+    pub layers: u32,
+    #[serde(default)]
+    pub runs: u32,
 }
 
 /// Aggregates for one run.
@@ -73,8 +82,9 @@ pub struct TraceSummary {
     pub frames: u32,
     /// Frames not shown: dropped late, or skipped by the decoder (`skipped`).
     pub dropped: u32,
-    /// Frames still not decoded at their due time during continuous playback (each counted
-    /// once; the first frame after a start, seek or edit is not).
+    /// Times a frame wasn't decoded at its due time during continuous playback. The frames it
+    /// holds up count with it, until one is shown in its own time again; the first frame after
+    /// a start, seek or edit doesn't count.
     pub underflows: u32,
     /// Presented more than half a frame interval late.
     pub late_frames: u32,
@@ -114,6 +124,14 @@ pub struct TraceSummary {
     pub max_lock_wait_ms: f64,
     #[serde(default)]
     pub max_submit_ms: f64,
+    /// Frames whose picture was on screen already, so nothing was drawn.
+    #[serde(default)]
+    pub reused_frames: u32,
+    /// The most layers in one frame, and the most shots decoded for one.
+    #[serde(default)]
+    pub max_layers: u32,
+    #[serde(default)]
+    pub max_runs: u32,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -217,6 +235,9 @@ pub fn summarize(events: &[TraceEvent], underflows: u32, frame_interval_ms: f64)
         max_present_ms: present.last().copied().unwrap_or(0.0),
         max_lock_wait_ms: events.iter().map(|e| e.lock_wait_ms).fold(0.0, f64::max),
         max_submit_ms: events.iter().map(|e| e.submit_ms).fold(0.0, f64::max),
+        reused_frames: events.iter().filter(|e| e.reused).count() as u32,
+        max_layers: events.iter().map(|e| e.layers).max().unwrap_or(0),
+        max_runs: events.iter().map(|e| e.runs).max().unwrap_or(0),
     }
 }
 
@@ -241,7 +262,8 @@ pub fn write_jsonl(events: &[TraceEvent], path: &Path) -> std::io::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecoderUse {
-    /// No decoder was needed (a gap, an offline clip) or none was reached.
+    /// No decoder was needed (a gap, an offline clip, a picture decoded before and kept) or
+    /// none was reached.
     #[default]
     None,
     /// The decoder already open on the file.
@@ -590,6 +612,9 @@ mod tests {
             resolve_ms: 0.0,
             lock_wait_ms: 0.0,
             submit_ms: 0.0,
+            reused: false,
+            layers: 1,
+            runs: 1,
         }
     }
 
@@ -812,6 +837,29 @@ mod tests {
             (s.previews, s.cancelled, s.discarded, s.max_latency_ms),
             (1, 1, 0, 8.0)
         );
+    }
+
+    #[test]
+    fn traces_saved_before_compositing_still_load() {
+        // One event and one summary as written then.
+        let event: TraceEvent = serde_json::from_str(
+            r#"{"index":7,"due_ms":116.7,"clock_ms":117.0,"late_ms":0.3,"wall_ms":118.0,
+                "dropped_before":0,"queue_depth":6,"decode_ms":2.5,"present_ms":0.4,
+                "zero_copy":true,"proxy":true,"source":"a.mov","decode_path":"hw:d3d11va",
+                "profile":"PluggedIn","error":null,"starts_run":true}"#,
+        )
+        .unwrap();
+        assert_eq!((event.index, event.reused), (7, false));
+        assert_eq!((event.layers, event.runs), (0, 0), "not known");
+        let summary: TraceSummary = serde_json::from_str(
+            r#"{"frames":1440,"dropped":1,"underflows":0,"late_frames":0,"p50_late_ms":0.2,
+                "p95_late_ms":0.9,"max_late_ms":3.0,"p95_decode_ms":4.0,"max_decode_ms":9.0,
+                "p95_present_ms":0.5,"hitches":0,"frame_interval_ms":41.7,"duration_s":60.0,
+                "zero_copy_frames":1440,"errors":0,"profiles":["PluggedIn"]}"#,
+        )
+        .unwrap();
+        assert_eq!((summary.frames, summary.reused_frames), (1440, 0));
+        assert_eq!((summary.max_layers, summary.max_runs), (0, 0));
     }
 
     #[test]

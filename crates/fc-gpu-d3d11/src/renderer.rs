@@ -597,17 +597,6 @@ impl Renderer {
         }
     }
 
-    /// Keeps a decoder's frame until the GPU has read it in the draws recorded so far, so the
-    /// decoder isn't given its surface back while they are in flight. Before the flush or
-    /// present that submits them. Frames in CPU memory were copied when they were drawn.
-    pub(crate) fn hold_until_drawn(&self, frame: &VideoFrame) {
-        if frame.is_gpu() {
-            let context = self.dev.lock_context();
-            let held = Held::Data(frame.data.clone());
-            self.dev.watch().hold(&context, std::iter::once(held));
-        }
-    }
-
     /// Starts a submission: ages the caches by one and drops what went stale.
     pub(crate) fn begin_submission(&mut self) {
         self.submission += 1;

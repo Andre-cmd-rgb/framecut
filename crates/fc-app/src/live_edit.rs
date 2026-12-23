@@ -109,20 +109,13 @@ impl Workspace {
             return;
         }
         self.live.pending = false;
-        let (Some(edit), Some(seq)) = (&self.live.edit, &self.live.result) else {
+        let Some(seq) = &self.live.result else {
             if self.live.in_viewer {
                 self.reload_timeline_program();
             }
             return;
         };
-        // Before/after keeps comparing with the ungraded timeline.
-        let ungraded = self.grade.bypass.then(|| {
-            let mut copy = self.project.clone();
-            copy.apply(self.seq, edit.clone()).ok()?;
-            crate::grade::without_grades(&copy, self.seq)
-        });
-        let seq = ungraded.flatten().unwrap_or_else(|| seq.clone());
-        self.timeline_transport.load(Program::Timeline(seq));
+        self.timeline_transport.load(Program::Timeline(seq.clone()));
         self.live.in_viewer = true;
         self.live.sent = Some(now);
     }
@@ -135,7 +128,192 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use fc_core::{FrameRate, MediaId, Time};
+    use fc_media::ProviderRegistry;
+    use fc_playback::plan::{FramePlan, Input, Target};
+    use fc_playback::{
+        AudioSource, EngineConfig, ResolvedSource, SinkError, SinkPresent, SourceResolver,
+        VideoSink,
+    };
+    use fc_power::{MachineInfo, PowerObservation, PreviewCeiling, UserOverride, decide};
+    use fc_render::{Finish, OutputEncoding};
+    use fc_timeline::{Generator, Opacity, Placement, Project, TrackKind, TransitionSpec};
+    use fc_titles::{Template, TitleSpec};
+
     use super::*;
+    use crate::playback::PlaybackHub;
+    use crate::titles::{placement, title_generator};
+    use crate::transport::{Slot, Transport};
+
+    /// What the viewer was last given to draw.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    struct Drawn {
+        /// How much of each clip of the bottom layer.
+        shots: Vec<([f32; 3], f32)>,
+        /// The title's opacity and its pixels.
+        title: Option<(f32, Vec<u16>)>,
+    }
+
+    #[derive(Default)]
+    struct Screen(Mutex<Drawn>);
+
+    impl VideoSink for Screen {
+        fn target(&self, output: OutputEncoding) -> Target {
+            Target {
+                width: 320,
+                height: 180,
+                finish: Finish {
+                    output,
+                    dither_bits: Some(8),
+                },
+                matte: [0.0; 3],
+                device: 0,
+                surface: 0,
+            }
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            let mut drawn = Drawn::default();
+            for layer in &plan.slot.layers {
+                for (side, weight) in layer.sides().zip(layer.mix.weights()) {
+                    match side.input {
+                        Input::Solid(rgb) => drawn.shots.push((rgb, weight * side.opacity)),
+                        Input::Title(id) => {
+                            let title = plan.titles.get(id).expect("the title is ready");
+                            drawn.title = Some((side.opacity, title.pixels.to_vec()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            *self.0.lock().unwrap() = drawn;
+            Ok(SinkPresent::default())
+        }
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+            Ok(SinkPresent::default())
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoFiles;
+    impl SourceResolver for NoFiles {
+        fn preview(&self, _: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+            None
+        }
+        fn original(&self, _: MediaId) -> Option<ResolvedSource> {
+            None
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
+        }
+    }
+
+    /// A title being typed, its opacity being dragged and a transition about to be dropped are
+    /// all in the paused picture, as they will be once they are made.
+    #[test]
+    fn the_viewer_draws_titles_opacity_and_transitions_of_a_live_change() {
+        const RED: [f32; 3] = [1.0, 0.0, 0.0];
+        const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
+        let rate = FrameRate::FPS_24;
+        let (cut, second) = (rate.time_of_frame(24), rate.time_of_frame(24));
+        let mut project = Project::new();
+        let seq = project.add_sequence("t", rate);
+        let add = Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: None,
+        };
+        let v1 = project.apply(seq, add).unwrap().track.unwrap();
+        let shots = [(Time::ZERO, [1.0, 0.0, 0.0]), (cut, [0.0, 0.0, 1.0])].map(|(at, rgb)| {
+            let edit = Edit::PlaceGenerator {
+                tracks: vec![v1],
+                placement: Placement::Overwrite(at),
+                generator: Generator::solid_color(rgb),
+                duration: second,
+            };
+            project.apply(seq, edit).unwrap().clips[0]
+        });
+        let spec = |text: &str| {
+            let mut spec = TitleSpec::new(Template::CenteredTitle, [text]);
+            (spec.fade_in, spec.fade_out) = (Time::ZERO, Time::ZERO);
+            title_generator(&spec)
+        };
+        let over = project.sequence(seq).unwrap();
+        let edit = placement(over, Time::ZERO, spec("Fes"), cut + second);
+        let title = project.apply(seq, edit).unwrap().clips[0];
+
+        let screen = Arc::new(Screen::default());
+        let hub = PlaybackHub::new(
+            screen.clone(),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(NoFiles),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let viewer = hub.transport(Slot::Timeline);
+        let shows = |what: &str, right: &dyn Fn(&Drawn) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let drawn = screen.0.lock().unwrap().clone();
+                if right(&drawn) {
+                    return drawn;
+                }
+                assert!(Instant::now() < deadline, "{what}: {:?}", drawn.shots);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        viewer.load(Program::Timeline(project.sequence(seq).unwrap().clone()));
+        viewer.activate();
+        viewer.seek(cut);
+        let before = shows("the project", &|d| d.shots == [(BLUE, 1.0)]);
+        let (opacity, fes) = before.title.expect("the title is drawn");
+        assert_eq!(opacity, 1.0);
+
+        let live = |edit: Edit| {
+            let (seq, _) = edit_preview::preview(&project, seq, &edit).unwrap();
+            viewer.load(Program::Timeline(seq));
+        };
+        live(Edit::SetGenerator {
+            clip: title,
+            generator: spec("Fes, Morocco"),
+        });
+        shows("the text typed", &|d| {
+            d.title.as_ref().is_some_and(|t| t.1 != fes)
+        });
+        live(Edit::SetOpacity {
+            clip: title,
+            opacity: Opacity::new(0.25),
+        });
+        shows("the opacity dragged", &|d| {
+            d.title.as_ref().is_some_and(|t| *t == (0.25, fes.clone()))
+        });
+        live(Edit::AddTransition {
+            clip: shots[0],
+            transition: TransitionSpec::cross_dissolve(rate.time_of_frame(12)),
+            with_linked: true,
+        });
+        let mixed = shows("the transition", &|d| d.shots.len() == 2);
+        assert_eq!((mixed.shots[0].0, mixed.shots[1].0), (RED, BLUE));
+        let sum = mixed.shots[0].1 + mixed.shots[1].1;
+        assert!((sum - 1.0).abs() < 1e-6 && mixed.shots.iter().all(|s| s.1 > 0.0));
+
+        // The change was dropped.
+        viewer.load(Program::Timeline(project.sequence(seq).unwrap().clone()));
+        assert_eq!(
+            shows("the project again", &|d| d.shots.len() == 1).title,
+            Some((1.0, fes.clone()))
+        );
+    }
 
     /// Paused, every frame may show the latest change; while playing, the engine gets at most
     /// ten a second and always the last one.

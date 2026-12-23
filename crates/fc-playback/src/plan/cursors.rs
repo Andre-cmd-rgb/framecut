@@ -20,11 +20,13 @@ use fc_media::{
 };
 use fc_power::CompositionLimits;
 
+use super::history::History;
 use super::{
     Picture, PictureKey, PictureState, ProgramId, Request, RunId, Slot, SourceEntry, SourceId,
     Sources,
 };
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, CursorStats};
+use crate::trace::DecoderUse;
 
 // ----------------------------------------------------------------------------------------
 // Frame leases
@@ -219,20 +221,19 @@ impl RunCursor {
         }
     }
 
-    /// The cursor's answer at `t`, its work added to this run's totals.
+    /// The cursor's answer at `t`, with what it took; the work is added to this run's totals.
+    /// `passed` gets the frames gone past on the way.
     fn frame_at(
         &mut self,
         t: Time,
-        control: Option<&DecodeControl>,
-    ) -> Result<Option<VideoFrame>, MediaError> {
-        let result = match control {
-            Some(control) => self.cursor.frame_at_with(t, control),
-            None => self.cursor.frame_at(t),
-        };
+        control: &DecodeControl,
+        passed: &mut dyn FnMut(VideoFrame, Time),
+    ) -> (Result<Option<VideoFrame>, MediaError>, CursorStats) {
+        let result = self.cursor.frame_at_with(t, control, passed);
         let stats = self.cursor.take_stats();
         self.seeks = self.seeks.saturating_add(stats.seeks);
         self.decoded = self.decoded.saturating_add(stats.returned);
-        result
+        (result, stats)
     }
 
     pub fn source(&self) -> SourceId {
@@ -271,13 +272,17 @@ impl RunCursor {
     }
 
     /// The picture showing at media time `wanted`, as a lease: the one held when it is still
-    /// that picture, otherwise the newly decoded frame moved into a pooled cell.
+    /// that picture, otherwise the newly decoded frame moved into a pooled cell. Cancelled, it
+    /// keeps what it decoded and goes on from there when asked again. The frames decoded go
+    /// into the history, as far as `share` has room for them.
     fn picture(
         &mut self,
         wanted: Time,
         frames: &mut FramePool,
-        owner: u64,
-        held: u16,
+        history: &mut History,
+        share: Share,
+        control: &DecodeControl,
+        report: &mut SlotReport,
     ) -> Result<Option<(FrameLease, PictureKey)>, PictureError> {
         // A held bracket needs neither a pull nor a VideoFrame clone. Drop the cursor's
         // reference before counting the surfaces that would survive advancing it.
@@ -288,16 +293,36 @@ impl RunCursor {
             return Ok(Some((lease.clone(), *key)));
         }
         self.forget();
+        share.make_room(0, frames, history);
         frames.sweep();
-        if frames.leased_by(owner) + 2 > usize::from(held) {
+        if frames.leased_by(share.owner) + 2 > usize::from(share.held) {
             return Err(PictureError::Full);
         }
-        let frame = match self.frame_at(wanted, None) {
+        let source = self.source;
+        let (answer, stats) = self.frame_at(wanted, control, &mut |frame, until| {
+            if !frame.is_gpu() {
+                history.keep(source, &frame, Some(until));
+            } else if history.is_on() && share.make_room(1, frames, history) {
+                let (lease, _) = frames.picture(frame, source, share.owner);
+                history.keep_surface(source, lease, share.owner, Some(until));
+            }
+        });
+        report.add(stats);
+        let frame = match answer {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(None),
+            Err(e) if e.is_cancelled() => return Err(PictureError::Cancelled),
             Err(e) => return Err(PictureError::Decode(e)),
         };
-        let (lease, key) = frames.picture(frame, self.source, owner);
+        // The decoder knows the frame after it by now, or that there is none.
+        let until = self.cursor.shows_until();
+        if !frame.is_gpu() {
+            history.keep(source, &frame, until);
+        }
+        let (lease, key) = frames.picture(frame, source, share.owner);
+        if lease.frame().is_gpu() && share.make_room(0, frames, history) {
+            history.keep_surface(source, lease.clone(), share.owner, until);
+        }
         self.held = Some((lease.clone(), key));
         Ok(Some((lease, key)))
     }
@@ -317,9 +342,87 @@ impl RunCursor {
     }
 }
 
+/// The surfaces a session reserved, for its queue, the cursor and what the GPU still draws
+/// first; the history gets what those leave over.
+#[derive(Clone, Copy)]
+struct Share {
+    owner: u64,
+    held: u16,
+    /// Of `held`, what is needed besides the queue.
+    overhead: u16,
+}
+
+impl Share {
+    /// Lets go of pictures in the history until `more` surfaces fit beside the ones leased.
+    /// Returns whether they do.
+    fn make_room(&self, more: usize, frames: &FramePool, history: &mut History) -> bool {
+        loop {
+            let used = frames.leased_by(self.owner) + more + usize::from(self.overhead);
+            if used <= usize::from(self.held) {
+                return true;
+            }
+            if !history.drop_surface(self.owner) {
+                return false;
+            }
+        }
+    }
+}
+
 enum PictureError {
     Full,
+    Cancelled,
     Decode(MediaError),
+}
+
+/// What decoding one slot took, for traces: the work of all its requests, and the details of
+/// the first one (the top layer's).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SlotReport {
+    /// Frames, preroll included, packets and seeks of every request.
+    pub stats: CursorStats,
+    /// The most expensive way any request found its decoder.
+    pub decoder: DecoderUse,
+    /// The first request's wanted time, and the picture's with the one after it: the bracket
+    /// that proves the answer.
+    pub target: Option<Time>,
+    pub pts: Option<Time>,
+    pub next_pts: Option<Time>,
+    /// Every picture decoded is the one showing at its wanted time.
+    pub exact: Option<bool>,
+    /// The first request's decode path.
+    pub label: Option<Arc<str>>,
+}
+
+impl SlotReport {
+    fn add(&mut self, s: CursorStats) {
+        self.stats.returned = self.stats.returned.saturating_add(s.returned);
+        self.stats.frames = self.stats.frames.saturating_add(s.frames);
+        self.stats.packets = self.stats.packets.saturating_add(s.packets);
+        self.stats.seeks = self.stats.seeks.saturating_add(s.seeks);
+    }
+
+    fn found(&mut self, decoder: DecoderUse) {
+        let cost = |d: DecoderUse| match d {
+            DecoderUse::None => 0,
+            DecoderUse::Reused => 1,
+            DecoderUse::Prepared => 2,
+            DecoderUse::Switched => 3,
+            DecoderUse::Opened => 4,
+        };
+        if cost(decoder) > cost(self.decoder) {
+            self.decoder = decoder;
+        }
+    }
+
+    fn bracket(&mut self, first: bool, target: Time, pts: Time, next_pts: Option<Time>) {
+        let exact = pts <= target && next_pts.is_none_or(|n| n > target);
+        self.exact = Some(self.exact.unwrap_or(true) && exact);
+        if first {
+            self.target = Some(target);
+            self.pts = Some(pts);
+            self.next_pts = next_pts;
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------
@@ -390,11 +493,24 @@ pub struct OpenJob {
     control: DecodeControl,
 }
 
+impl OpenJob {
+    /// Stops the job once `control` is cancelled, instead of when the pool starts another
+    /// epoch: for an engine whose control calls advance a counter before the decode thread
+    /// hears of them.
+    pub fn cancelled_by(mut self, control: DecodeControl) -> OpenJob {
+        self.control = control;
+        self
+    }
+}
+
 /// The opener's answer, for [`CursorPool::accept`].
 #[derive(Debug)]
 pub struct OpenReply {
     pub ticket: OpenTicket,
     result: Result<RunCursor, MediaError>,
+    /// The session of a cancelled job, when it had one: opening is the expensive part, so the
+    /// pool takes it back.
+    unused: Option<RunCursor>,
 }
 
 /// What [`CursorPool::accept`] made of a reply.
@@ -419,6 +535,9 @@ pub enum RunError {
     /// More live runs than the ledger allows, even with the shortest queue. The engine
     /// reports overload and offers a cached range or a lighter proxy.
     Overload { live: u16 },
+    /// Pictures decoded before, and not let go of yet, hold the surfaces its decoder needs. Not
+    /// a failure: ask again once some were.
+    Crowded,
     /// The run failed twice this epoch.
     Failed {
         clip: ClipId,
@@ -427,6 +546,9 @@ pub enum RunError {
     },
     /// The source has no frame there.
     NoFrame,
+    /// Its [`DecodeControl`] was cancelled. Not a failure: the session stays, with what it
+    /// decoded, and asking again goes on from there.
+    Cancelled,
 }
 
 impl fmt::Display for RunError {
@@ -439,10 +561,14 @@ impl fmt::Display for RunError {
                     "{live} layers need more decoders than this machine allows now"
                 )
             }
+            RunError::Crowded => {
+                f.write_str("the pictures still in use leave no room for another decoder")
+            }
             RunError::Failed { clip, time, error } => {
                 write!(f, "{clip} at {time}: {error}")
             }
             RunError::NoFrame => f.write_str("no frame"),
+            RunError::Cancelled => f.write_str("cancelled"),
         }
     }
 }
@@ -494,6 +620,7 @@ pub struct CursorPool {
     generation: Arc<AtomicU64>,
     next_owner: u64,
     frames: FramePool,
+    history: History,
     stats: PoolStats,
 }
 
@@ -519,6 +646,7 @@ impl CursorPool {
             generation: Arc::new(AtomicU64::new(0)),
             next_owner: 1,
             frames: FramePool::new(cells),
+            history: History::default(),
             stats: PoolStats::default(),
         }
     }
@@ -536,6 +664,32 @@ impl CursorPool {
             self.frames.capacity = capacity;
         }
         self.trim();
+        self.resize_queue();
+    }
+
+    /// Keeps decoded pictures to show again, up to `bytes` of them in memory and, on the GPU,
+    /// as many as the reservations of their decoders leave over. A new pool keeps none; 0 lets
+    /// go of all.
+    pub fn set_history(&mut self, bytes: u64) {
+        self.history.set_budget(bytes);
+        self.frames.sweep();
+    }
+
+    /// The pictures kept to show again.
+    pub fn kept_pictures(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Lets go of the kept pictures of the sources `keep` rejects.
+    pub fn retain_pictures(&mut self, keep: impl Fn(SourceId) -> bool) {
+        self.history.retain(keep);
+        self.frames.sweep();
+    }
+
+    /// Another queue length ([`wanted_frames`]): another frame rate. Sessions keep the surfaces
+    /// they were opened with.
+    pub fn set_wanted(&mut self, wanted: u16) {
+        self.wanted = wanted;
         self.resize_queue();
     }
 
@@ -576,6 +730,14 @@ impl CursorPool {
         }
         self.trim();
         self.resize_queue();
+    }
+
+    /// Goes on with `program`, an edit that keeps playing: sessions, pending opens, failures
+    /// and the epoch stay as they are, so a decoder prepared (or being prepared) for a cut
+    /// the edit didn't touch still serves it. Close what the new program doesn't use with
+    /// [`CursorPool::retain`].
+    pub fn rebase(&mut self, program: ProgramId) {
+        self.program = program;
     }
 
     /// Announces the most runs live at once ahead (from the [`super::Horizon`]), so the queue
@@ -665,11 +827,36 @@ impl CursorPool {
         source: &SourceEntry,
         providers: &ProviderRegistry,
     ) -> Result<Picture, RunError> {
+        let mut report = SlotReport::default();
+        self.picture_with(
+            request,
+            source,
+            providers,
+            &DecodeControl::none(),
+            true,
+            &mut report,
+        )
+    }
+
+    /// [`CursorPool::picture`] that stops with [`RunError::Cancelled`] once `control` is
+    /// cancelled, and adds what it did to `report` (`first`: this is the slot's first request).
+    pub(crate) fn picture_with(
+        &mut self,
+        request: &Request,
+        source: &SourceEntry,
+        providers: &ProviderRegistry,
+        control: &DecodeControl,
+        first: bool,
+        report: &mut SlotReport,
+    ) -> Result<Picture, RunError> {
         let key = RunKey {
             run: request.run,
             source: source.id,
         };
         self.tick += 1;
+        if let Some(picture) = self.kept(request, source, first, report) {
+            return Ok(picture);
+        }
         loop {
             if let Some(error) = self.failed(key) {
                 return Err(RunError::Failed {
@@ -678,8 +865,15 @@ impl CursorPool {
                     error,
                 });
             }
+            // Opening is a long call that can't stop half way: not for work nobody wants.
+            if control.is_cancelled() {
+                return Err(RunError::Cancelled);
+            }
             let i = match self.session_for(key, source, providers) {
-                Ok(i) => i,
+                Ok((i, decoder)) => {
+                    report.found(decoder);
+                    i
+                }
                 Err(Opened::Busy(e)) => return Err(e),
                 Err(Opened::Error(e)) => {
                     self.strike(key, &e, 1);
@@ -687,8 +881,12 @@ impl CursorPool {
                 }
             };
             let tick = self.tick;
+            let overhead = self.limits.held_per_run(0);
             let Self {
-                sessions, frames, ..
+                sessions,
+                frames,
+                history,
+                ..
             } = self;
             let s = &mut sessions[i];
             s.state = State::Active;
@@ -696,8 +894,20 @@ impl CursorPool {
             let Some(cursor) = s.cursor.as_mut() else {
                 return Err(RunError::Opening(key.run));
             };
-            match cursor.picture(request.wanted_pts, frames, s.owner, s.held) {
+            let share = Share {
+                owner: s.owner,
+                held: s.held,
+                overhead,
+            };
+            let answer =
+                cursor.picture(request.wanted_pts, frames, history, share, control, report);
+            if first {
+                // After decoding: a fallback to software renames the path.
+                report.label = Some(Arc::clone(cursor.label()));
+            }
+            match answer {
                 Ok(Some((frame, key))) => {
+                    report.bracket(first, request.wanted_pts, key.pts, cursor.next_pts());
                     return Ok(Picture {
                         key,
                         actual_pts: key.pts,
@@ -707,13 +917,14 @@ impl CursorPool {
                     });
                 }
                 Ok(None) => return Err(RunError::NoFrame),
+                Err(PictureError::Cancelled) => return Err(RunError::Cancelled),
                 Err(PictureError::Full) => {
                     return Err(RunError::Overload {
                         live: self.live.len() as u16,
                     });
                 }
                 Err(PictureError::Decode(e)) => {
-                    self.sessions.swap_remove(i);
+                    self.close(i);
                     self.strike(key, &e.to_string(), 1);
                 }
             }
@@ -721,14 +932,14 @@ impl CursorPool {
     }
 
     /// Prepares `run`'s session ahead of its first contributing frame `deadline`, positioned at
-    /// `source_time` (handles included): a job for the opener thread, or `None` when the run
+    /// media time `at` (handles included): a job for the opener thread, or `None` when the run
     /// already has a session or a pending open, failed this epoch, or the ledger has no room
     /// without evicting a prepared or live session (speculative opens wait).
     pub fn prepare(
         &mut self,
         run: RunId,
         source: &SourceEntry,
-        source_time: Time,
+        at: Time,
         deadline: i64,
     ) -> Option<OpenJob> {
         let key = RunKey {
@@ -808,7 +1019,7 @@ impl CursorPool {
             control: DecodeControl::current(&self.generation),
             path: source.resolved.path.clone(),
             stream: source.resolved.stream,
-            at: source.resolved.start + source_time,
+            at,
             prefs: DecodePreferences {
                 frames_held: held,
                 ..self.prefs.clone()
@@ -817,11 +1028,16 @@ impl CursorPool {
         })
     }
 
-    /// Takes the opener's reply. Only a reply for this program and epoch, for a session still
-    /// opening under its ticket, prepares the run; a stale one comes back as an idle session
-    /// (it may still serve its run, after a seek) or is closed.
+    /// Takes the opener's reply. Only a reply for this epoch (and for the program it was made
+    /// for, or one [rebased](CursorPool::rebase) on it), for a session still opening under its
+    /// ticket, prepares the run. The session of a stale or cancelled one comes back idle (it
+    /// may still serve its run after a seek, or another file) or is closed.
     pub fn accept(&mut self, reply: OpenReply) -> Accepted {
-        let OpenReply { ticket, result } = reply;
+        let OpenReply {
+            ticket,
+            result,
+            unused,
+        } = reply;
         let Some(i) = self
             .sessions
             .iter()
@@ -830,16 +1046,28 @@ impl CursorPool {
             self.stats.stale_replies += 1;
             return Accepted::Stale;
         };
+        let cancelled = result.as_ref().is_err_and(|e| e.is_cancelled());
         if self.sessions[i].retired
-            || result.as_ref().is_err_and(|e| e.is_cancelled())
+            || (cancelled && unused.is_none())
             || (self.over_limits(0) && !self.live.contains(&self.sessions[i].key))
         {
             self.sessions.swap_remove(i);
             self.stats.stale_replies += 1;
             return Accepted::Stale;
         }
-        let current = ticket.program == self.program
-            && ticket.epoch == self.epoch
+        if cancelled && let Some(cursor) = unused {
+            let s = &mut self.sessions[i];
+            // It may not have been switched to the job's file yet.
+            s.key.source = cursor.source();
+            s.ticket = None;
+            s.cursor = Some(cursor);
+            s.state = State::Idle;
+            s.last_use = 0;
+            self.stats.stale_replies += 1;
+            return Accepted::Stale;
+        }
+        // The generation moves with every new epoch or program, but not with a rebase.
+        let current = ticket.epoch == self.epoch
             && ticket.generation == self.generation.load(Ordering::Relaxed);
         match result {
             Ok(cursor) => {
@@ -858,7 +1086,7 @@ impl CursorPool {
             }
             Err(e) => {
                 let key = self.sessions[i].key;
-                self.sessions.swap_remove(i);
+                self.close(i);
                 if current {
                     let e = e.to_string();
                     self.strike(key, &e, 1);
@@ -889,6 +1117,7 @@ impl CursorPool {
     pub fn clear(&mut self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.live.clear();
+        self.history.clear();
         self.retain(|_| false);
     }
 
@@ -908,7 +1137,21 @@ impl CursorPool {
             State::Active | State::Ready | State::Idle => live.contains(&s.key) || keep(s.key),
         });
         self.stats.evictions += (before - self.sessions.len()) as u32;
+        self.forget_closed();
         self.frames.sweep();
+    }
+
+    /// Forgets pending opens whose replies will never come (the opener thread is gone), so
+    /// their runs open here instead.
+    pub fn abandon_opens(&mut self) {
+        self.sessions.retain(|s| s.state != State::Opening);
+        self.forget_closed();
+    }
+
+    /// The sources of the sessions in the ledger, one per session (for a session being opened,
+    /// the source it opens).
+    pub fn session_sources(&self) -> impl Iterator<Item = SourceId> + '_ {
+        self.sessions.iter().map(|s| s.key.source)
     }
 
     /// The queue depth the current overlap allows: report it to the at-risk monitor.
@@ -980,31 +1223,87 @@ impl CursorPool {
 
     // -- internals ---------------------------------------------------------------------
 
-    /// The session for `key`: its own, an idle one already on the source, an idle one
-    /// switched to it, or a new one within the ledger.
+    /// The picture for `request` from the history: nothing is decoded.
+    fn kept(
+        &mut self,
+        request: &Request,
+        source: &SourceEntry,
+        first: bool,
+        report: &mut SlotReport,
+    ) -> Option<Picture> {
+        let found = self.history.find(source.id, request.wanted_pts)?;
+        // A surface has its lease already. A picture in memory counts for a decoder of its
+        // file, like the ones that decoder gives, or as one of a closed decoder.
+        let sessions = self.sessions.iter();
+        let session = sessions
+            .filter(|s| s.key.source == source.id)
+            .max_by_key(|s| s.key.run == request.run);
+        let owner = session.map_or(0, |s| s.owner);
+        if first && let Some(cursor) = session.and_then(|s| s.cursor.as_ref()) {
+            report.label = Some(Arc::clone(cursor.label()));
+        }
+        let until = found.until;
+        let (frame, key) = self.frames.picture(found.frame.clone(), source.id, owner);
+        report.bracket(first, request.wanted_pts, key.pts, until);
+        Some(Picture {
+            key,
+            actual_pts: key.pts,
+            frame,
+            rotation: source.resolved.rotation,
+            pixel_aspect: source.resolved.pixel_aspect,
+        })
+    }
+
+    /// Closes a session; its decoder's surfaces in the history go with it.
+    fn close(&mut self, i: usize) {
+        let session = self.sessions.swap_remove(i);
+        self.history.drop_owner(session.owner);
+    }
+
+    /// Lets go of kept surfaces whose decoder closed.
+    fn forget_closed(&mut self) {
+        let sessions = &self.sessions;
+        self.history
+            .retain_owners(|owner| sessions.iter().any(|s| s.owner == owner));
+    }
+
+    /// The session for `key`, and how it was found: its own, an idle one already on the source,
+    /// an idle one switched to it, or a new one within the ledger.
+    ///
+    /// The session used last is switched only when there is no room for another: a drag that
+    /// crosses a cut comes back over it, and then finds both files open.
     fn session_for(
         &mut self,
         key: RunKey,
         source: &SourceEntry,
         providers: &ProviderRegistry,
-    ) -> Result<usize, Opened> {
+    ) -> Result<(usize, DecoderUse), Opened> {
         if let Some(i) = self.sessions.iter().position(|s| s.key == key) {
             return match self.sessions[i].state {
                 State::Opening => Err(Opened::Busy(RunError::Opening(key.run))),
-                _ => Ok(i),
+                State::Ready => Ok((i, DecoderUse::Prepared)),
+                State::Active | State::Idle => Ok((i, DecoderUse::Reused)),
             };
         }
         if let Some(i) = self.idle_on(key.source) {
             self.sessions[i].key = key;
-            return Ok(i);
+            return Ok((i, DecoderUse::Reused));
         }
         let path = &source.resolved.path;
         let stream = source.resolved.stream;
+        let newest = (!self.over_limits(self.limits.held_per_run(self.queue)))
+            .then(|| {
+                self.sessions
+                    .iter()
+                    .max_by_key(|s| s.last_use)
+                    .map(|s| s.owner)
+            })
+            .flatten();
         // A switched session keeps its decoder's fixed pool: only one sized for the queue.
         let mut after = None;
-        while let Some(j) =
-            self.oldest_idle(|s| Some((s.last_use, s.owner)) > after && self.usable_idle(s))
-        {
+        while let Some(j) = self.oldest_idle(|s| {
+            Some((s.last_use, s.owner)) > after && Some(s.owner) != newest && self.usable_idle(s)
+        }) {
             after = Some((self.sessions[j].last_use, self.sessions[j].owner));
             let switched = match self.sessions[j].cursor.as_mut() {
                 Some(c) => c.switch(path, stream, key.source),
@@ -1014,7 +1313,7 @@ impl CursorPool {
                 Ok(true) => {
                     self.sessions[j].key = key;
                     self.stats.switches += 1;
-                    return Ok(j);
+                    return Ok((j, DecoderUse::Switched));
                 }
                 Ok(false) => {}
                 Err(_) => self.evict(j),
@@ -1045,7 +1344,7 @@ impl CursorPool {
             deadline: 0,
             retired: false,
         });
-        Ok(self.sessions.len() - 1)
+        Ok((self.sessions.len() - 1, DecoderUse::Opened))
     }
 
     /// An idle session on `source` whose run isn't live.
@@ -1100,7 +1399,7 @@ impl CursorPool {
     }
 
     fn evict(&mut self, i: usize) {
-        self.sessions.swap_remove(i);
+        self.close(i);
         self.frames.sweep();
         self.stats.evictions += 1;
     }
@@ -1121,7 +1420,8 @@ impl CursorPool {
     }
 
     /// Room for one more session: the surfaces it is charged. Evicts idle sessions first; a
-    /// `live` need may also evict prepared ones and then shortens the queue to its minimum.
+    /// `live` need may also evict prepared ones, then shortens the queue to its minimum, and
+    /// last has the decoders of other live runs opened again smaller.
     fn room(&mut self, live: bool) -> Result<u16, RunError> {
         self.frames.sweep();
         loop {
@@ -1150,10 +1450,42 @@ impl CursorPool {
                 self.queue = self.queue.min(floor);
                 return Ok(held);
             }
+            let live = self.live.len() as u16;
+            if self.limits.queue_depth(live, self.wanted).is_some() {
+                if self.share_out(live) {
+                    return self.room(true);
+                }
+                if self.orphans() > 0 {
+                    return Err(RunError::Crowded);
+                }
+            }
         }
         Err(RunError::Overload {
             live: self.live.len() as u16,
         })
+    }
+
+    /// Decoders opened while fewer runs were live may hold more surfaces than each can have now,
+    /// and can't shrink. Closes those: they open again as they are asked for, with their share.
+    /// Returns whether there were any.
+    fn share_out(&mut self, live: u16) -> bool {
+        // Besides the pictures on screen and the ones being decoded.
+        let free = self.limits.max_extra_surfaces.saturating_sub(2 * live);
+        let least = self.limits.min_queue_frames;
+        let queue = (free / live.max(1))
+            .saturating_sub(self.limits.held_per_run(0))
+            .clamp(least, self.wanted.max(least));
+        let share = self.limits.held_per_run(queue);
+        let before = self.sessions.len();
+        while let Some(i) = self
+            .sessions
+            .iter()
+            .position(|s| s.state != State::Opening && s.held > share)
+        {
+            self.evict(i);
+        }
+        self.queue = queue;
+        self.sessions.len() < before
     }
 
     fn resize_queue(&mut self) {
@@ -1244,41 +1576,51 @@ pub fn open_run(
             control.check()
         }
     };
+    // Kept outside the steps, so a cancelled job can hand its session back.
+    let mut session = reuse;
     let result = (|| {
         check()?;
-        let mut switched = reuse;
-        if let Some(c) = &mut switched
+        if let Some(c) = &mut session
             && c.source() != ticket.source
             && !matches!(c.switch(&path, stream, ticket.source), Ok(true))
         {
-            switched = None;
+            session = None;
         }
         check()?;
-        let mut cursor = match switched {
+        let cursor = match &mut session {
             Some(c) => c,
             None => {
-                let session = providers.open_video(&path, stream, &prefs)?;
-                RunCursor::new(Cursor::new(path, session), ticket.source)
+                let opened = providers.open_video(&path, stream, &prefs)?;
+                session.insert(RunCursor::new(Cursor::new(path, opened), ticket.source))
             }
         };
         check()?;
         cursor.forget();
-        if cursor.frame_at(at, Some(&control))?.is_none() {
+        let (answer, _) = cursor.frame_at(at, &control, &mut |_, _| {});
+        if answer?.is_none() {
             return Err(MediaError::Unsupported("no frame to prepare".into()));
         }
-        Ok(cursor)
+        Ok(())
     })();
     // Cancellation during a provider call supersedes even an error from that call.
-    OpenReply {
-        ticket,
-        result: check().and(result),
+    match check().and(result) {
+        Ok(()) => OpenReply {
+            ticket,
+            result: session.ok_or(MediaError::Cancelled),
+            unused: None,
+        },
+        Err(e) => OpenReply {
+            ticket,
+            unused: session.filter(|_| e.is_cancelled()),
+            result: Err(e),
+        },
     }
 }
 
 /// Decodes `slot`'s resolved requests and seals it: reserves its runs, then fills each
 /// pending picture from its run's session. Requests already decoded are kept, so after
-/// [`RunError::Opening`] (wait for the opener's reply, accept it) calling again finishes the
-/// slot. Other run errors are recorded in the slot (the picture fails, [`Slot::error`] says
+/// [`RunError::Opening`] (wait for the opener's reply, accept it) or [`RunError::Crowded`] (let
+/// go of earlier slots) calling again finishes the slot. Other run errors are recorded in the slot (the picture fails, [`Slot::error`] says
 /// why) and decoding goes on.
 pub fn decode_slot(
     slot: &mut Slot,
@@ -1286,10 +1628,25 @@ pub fn decode_slot(
     pool: &mut CursorPool,
     providers: &ProviderRegistry,
 ) -> Result<(), RunError> {
-    if let Err(e) = pool.reserve(slot) {
-        let message = e.to_string();
-        slot.note_error(|| message.clone());
-    }
+    let mut report = SlotReport::default();
+    let control = DecodeControl::none();
+    decode_slot_with(slot, sources, pool, providers, &control, &mut report)
+}
+
+/// [`decode_slot`] that also stops with [`RunError::Cancelled`] once `control` is cancelled
+/// (the slot keeps what it has; calling again finishes it) and adds what it did to `report`.
+pub(crate) fn decode_slot_with(
+    slot: &mut Slot,
+    sources: &Sources,
+    pool: &mut CursorPool,
+    providers: &ProviderRegistry,
+    control: &DecodeControl,
+    report: &mut SlotReport,
+) -> Result<(), RunError> {
+    // Over the ceilings (more runs than they allow, or they came down while these run): the
+    // queue is at its shortest, and runs there is no room for fail below. Ones that still have
+    // their session go on, and a frame they complete is no failure.
+    let _ = pool.reserve(slot);
     for i in 0..slot.requests.len() {
         if !matches!(slot.pictures[i], PictureState::Pending) {
             continue;
@@ -1299,9 +1656,11 @@ pub fn decode_slot(
             slot.pictures[i] = PictureState::Offline;
             continue;
         };
-        match pool.picture(&request, source, providers) {
+        match pool.picture_with(&request, source, providers, control, i == 0, report) {
             Ok(picture) => slot.pictures[i] = PictureState::Ready(picture),
-            Err(e @ RunError::Opening(_)) => return Err(e),
+            Err(e @ (RunError::Opening(_) | RunError::Crowded | RunError::Cancelled)) => {
+                return Err(e);
+            }
             Err(e) => {
                 let message: Arc<str> = Arc::from(e.to_string());
                 slot.note_error(|| message.to_string());

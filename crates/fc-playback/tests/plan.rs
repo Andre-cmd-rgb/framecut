@@ -12,20 +12,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fc_color::{BitDepth, ProfileRegistry};
-use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TimeBase, TrackId};
 use fc_media::{
     AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
-    DecodePreferences, FrameData, MediaError, MediaProvider, PixelLayout, ProviderRegistry, Rect,
-    SourceDescription, VideoFrame, VideoSession, VideoSessionInfo,
+    DecodePreferences, FrameData, GpuApi, GpuSurface, MediaError, MediaProvider, NativeTexture,
+    PixelLayout, ProviderRegistry, Rect, SourceDescription, StreamDescription, StreamKind,
+    VideoFrame, VideoSession, VideoSessionInfo, VideoStreamInfo,
 };
 use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::plan::Resolve;
 use fc_playback::plan::{
     Accepted, CursorPool, Evaluator, Horizon, Input, LookTable, Mix, PictureState, Prewarm,
-    Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleNeed, TitlePrep, bind,
-    decode_slot, open_run, wanted_frames,
+    Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleHolder, TitleId,
+    TitleNeed, TitlePrep, bind, decode_slot, open_run, wanted_frames,
 };
-use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, RoundedTimes, SourceResolver};
 use fc_power::{CompositionLimits, PreviewCeiling};
 use fc_render::{ColorSetup, Finish};
 use fc_timeline::{
@@ -309,10 +310,12 @@ impl SourceResolver for Names {
         let (_, path, start) = self.0.iter().find(|(m, _, _)| *m == media)?;
         Some(ResolvedSource {
             path: path.clone(),
+            version: None,
             stream: 0,
             rotation: 0,
             color: color(),
             start: *start,
+            rounded: None,
             audio_stream: None,
             pixel_aspect: (1, 1),
             is_proxy: false,
@@ -1071,7 +1074,7 @@ fn fractional_speed_handles_use_the_first_contributing_pts() {
         .prepare(
             incoming.run,
             sources.resolve(m, &tl.names).unwrap(),
-            incoming.source_time,
+            origin + incoming.source_time,
             incoming.frame,
         )
         .unwrap();
@@ -1315,7 +1318,7 @@ fn handles_are_prepared_before_a_transition() {
         if n == *asked {
             let source = sources.resolve(pb.media, &tl.names).unwrap().clone();
             let job = pool
-                .prepare(pb.run, &source, pb.source_time, pb.frame)
+                .prepare(pb.run, &source, pb.media_time(&source), pb.frame)
                 .unwrap();
             assert!(pool.is_opening(run_b));
             let reply = open_run(job, &providers, &|_| false);
@@ -1439,18 +1442,29 @@ fn opener_cancellation_is_stale_even_without_an_epoch_change() {
     assert_eq!(pool.sessions(), 0);
     let reply = open_run(job(&mut pool), &providers, &|_| false);
     assert_eq!(pool.accept(reply), Accepted::Ready);
+    // Cancelled after its session opened, a job gives the session back idle: opening is the
+    // expensive part, and it is positioned again when used.
     pool.release(run);
     let reused = job(&mut pool);
     assert_eq!(
         pool.accept(open_run(reused, &providers, &|_| true)),
         Accepted::Stale
     );
+    assert!(!pool.is_ready(run) && !pool.is_opening(run));
+    assert_eq!(pool.sessions(), 1);
     let file = tl.fake("a.mov");
+    let opens = file.opens();
+    let again = open_run(job(&mut pool), &providers, &|_| false);
+    assert_eq!(pool.accept(again), Accepted::Ready);
+    assert_eq!(file.opens(), opens);
+    pool.clear();
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0);
     let before = file.seeks();
     let primed = open_run(job(&mut pool), &providers, &|_| file.seeks() > before);
     assert_eq!(pool.accept(primed), Accepted::Stale);
+    assert!(!pool.is_ready(run));
     assert_eq!(pool.stats().failures, 0);
-    assert_eq!(lib.sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(lib.sessions.load(Ordering::SeqCst), 1);
     // Even if transport revisits an earlier epoch number, its old reply stays stale.
     let stale = open_run(job(&mut pool), &providers, &|_| false);
     pool.begin(program.id(), 2);
@@ -1807,6 +1821,47 @@ fn live_reservations_protect_later_requests_and_drop_the_farthest_preparation() 
     assert_eq!(shown(&slot, &slot.layers[0].a), Some((1, 240)));
 }
 
+/// Decoders opened while fewer layers showed hold more surfaces each than there are when all
+/// of them do. They make room: no layer is left out that fits.
+#[test]
+fn a_layer_more_finds_room_beside_the_ones_before_it() {
+    let limits = CompositionLimits::STARTING;
+    for (rate, queue) in [(FrameRate::FPS_24, 8), (FrameRate::FPS_60, 18)] {
+        let mut tl = Tl::new(rate, 4);
+        for t in 0..4 {
+            let m = tl.file(["a.mov", "b.mov", "c.mov", "d.mov"][t], Time::ZERO);
+            let clip = tl.place(t, m, 100, 10 * t as i64, 100);
+            tl.opacity(clip, Opacity::new(0.5));
+        }
+        let program = tl.program();
+        let (providers, _) = tl.providers();
+        let mut pool = CursorPool::new(limits, queue, prefs());
+        let mut sources = Sources::new(Resolve::Original);
+        let mut eval = Evaluator::new(&program);
+        let mut on_screen = program.slot();
+        for (epoch, n) in (1..).zip([5, 15, 25, 35, 36, 5, 35]) {
+            pool.begin(program.id(), epoch);
+            let mut slot = program.slot();
+            produce(
+                &mut eval,
+                &mut sources,
+                &mut pool,
+                &tl.names,
+                &providers,
+                &mut slot,
+                n,
+                epoch,
+            );
+            assert_eq!(slot.error, None, "frame {n} at {rate:?}: {pool:#?}");
+            assert_eq!(slot.requests.len(), 4.min(n as usize / 10 + 1));
+            assert!(pool.held_surfaces() <= u32::from(limits.max_extra_surfaces));
+            assert!(pool.sessions() <= usize::from(limits.max_sessions));
+            on_screen = slot;
+        }
+        drop(on_screen);
+    }
+}
+
 #[test]
 fn the_ledger_stays_within_its_ceilings() {
     let limits = CompositionLimits::UNDER_PRESSURE;
@@ -1854,8 +1909,12 @@ fn the_ledger_stays_within_its_ceilings() {
         );
         assert!(lib.sessions.load(Ordering::SeqCst) <= usize::from(limits.max_sessions));
     }
-    assert_eq!(pool.stats().opens, 1, "later files switch the idle decoder");
-    assert_eq!(pool.stats().switches, 3);
+    assert_eq!(
+        pool.stats().opens,
+        2,
+        "the file just left stays open while there is room"
+    );
+    assert_eq!(pool.stats().switches, 2, "later files switch the older one");
 
     // Two live runs fill the ledger: a speculative open waits.
     let source = sources.resolve(files[3], &tl.names).unwrap().clone();
@@ -1983,9 +2042,107 @@ fn a_failing_run_is_retried_once_per_epoch() {
     assert_eq!(file.opens(), 3);
 }
 
+#[test]
+fn an_edit_that_keeps_playing_keeps_what_is_prepared_and_the_pictures() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 2);
+    let a = tl.file("a.mov", Time::ZERO);
+    let b = tl.file("b.mov", Time::ZERO);
+    let c = tl.file("c.mov", Time::ZERO);
+    tl.append(0, a, 0, 48);
+    let y = tl.append(0, b, 100, 48);
+    let z = tl.append(0, c, 40, 48);
+    let program = tl.program();
+    let (run_b, run_c) = (program.run_of(y).unwrap(), program.run_of(z).unwrap());
+    let (providers, _) = tl.providers();
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 7, prefs());
+    let mut sources = Sources::new(Resolve::Original);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    pool.begin(program.id(), 1);
+    produce(
+        &mut eval,
+        &mut sources,
+        &mut pool,
+        &tl.names,
+        &providers,
+        &mut slot,
+        5,
+        1,
+    );
+    let source = |s: &mut Sources, m| s.resolve(m, &tl.names).unwrap().clone();
+    let (sb, sc) = (source(&mut sources, b), source(&mut sources, c));
+    let ready = pool.prepare(run_b, &sb, tl.f(100), 48).unwrap();
+    assert_eq!(
+        pool.accept(open_run(ready, &providers, &|_| false)),
+        Accepted::Ready
+    );
+    let pending = pool.prepare(run_c, &sc, tl.f(40), 96).unwrap();
+
+    // A title goes over the picture while c is still opening.
+    tl.generator(1, title("Amina", Time::ZERO, Time::ZERO), 0, 48);
+    let edited = Program::compile(tl.seq(), Some(&program));
+    sources.refresh();
+    pool.rebase(edited.id());
+    assert!(pool.is_ready(run_b), "prepared for the same run");
+    assert_eq!(
+        pool.accept(open_run(pending, &providers, &|_| false)),
+        Accepted::Ready,
+        "and so is one that was still opening"
+    );
+    // The queued picture serves the edited frame: the same file at the same time.
+    let mut again = edited.slot();
+    Evaluator::new(&edited).evaluate_into(5, 1, &mut again);
+    sources.resolve_slot(&mut again, &tl.names);
+    assert!(!again.is_sealed());
+    assert!(again.adopt(&slot));
+    assert_eq!(again.layers.len(), 2);
+    assert_eq!(shown(&again, &again.layers[1].a), Some((1, 5)));
+    // Another frame's picture doesn't.
+    let mut next = edited.slot();
+    Evaluator::new(&edited).evaluate_into(6, 1, &mut next);
+    sources.resolve_slot(&mut next, &tl.names);
+    assert!(!next.adopt(&slot));
+}
+
 // ----------------------------------------------------------------------------------------
 // Titles
 // ----------------------------------------------------------------------------------------
+
+#[test]
+fn titles_in_view_stay_resident_whatever_else_is_rasterized() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    for i in 0..8 {
+        tl.generator(0, title(&format!("Name {i}"), Time::ZERO, Time::ZERO), i, 1);
+    }
+    let program = tl.program();
+    let ids: Vec<TitleId> = (0..8).map(TitleId).collect();
+    // A budget no image fits in: only pinned ones (and the newest) stay.
+    let prep = TitlePrep::new(Arc::new(TitleCache::new(1)), 1, || {});
+    let bind_ready = |holder, ids: &[TitleId]| {
+        prep.bind_titles(holder, &program, ids, 192, 108);
+        prep.wait_idle();
+        prep.bind_titles(holder, &program, ids, 192, 108)
+    };
+    let screen = bind_ready(TitleHolder::Screen, &ids[..2]);
+    assert!(ids[..2].iter().all(|&id| screen.is_ready(id)));
+    assert!(!screen.is_ready(ids[2]) && screen.get(ids[2]).is_none());
+    // The titles ahead come and go without taking the ones on screen.
+    for pair in ids[2..].chunks(2) {
+        let ahead = bind_ready(TitleHolder::Ahead, pair);
+        assert!(pair.iter().all(|&id| ahead.is_ready(id)));
+        let again = prep.bind_titles(TitleHolder::Screen, &program, &ids[..2], 192, 108);
+        assert!(ids[..2].iter().all(|&id| again.is_ready(id)));
+        assert!(Arc::ptr_eq(
+            again.get(ids[0]).unwrap().image,
+            screen.get(ids[0]).unwrap().image
+        ));
+    }
+    // Another set of the same holder lets the earlier one go.
+    let last = bind_ready(TitleHolder::Screen, &ids[7..]);
+    assert!(last.is_ready(ids[7]) && !last.is_ready(ids[0]));
+    assert!(!prep.request(&program, ids[0], 192, 108), "evicted");
+    prep.wait_idle();
+}
 
 #[test]
 fn title_batches_finish_beyond_queue_capacity_and_unpin_old_sizes() {
@@ -2275,4 +2432,402 @@ fn warm_planning_scheduling_binding_and_decoding_allocate_nothing() {
     );
     assert_eq!(pool.frames().overflow(), 0);
     assert_eq!(pool.stats().opens, 2);
+}
+
+// ----------------------------------------------------------------------------------------
+// Pictures kept to show again
+// ----------------------------------------------------------------------------------------
+
+/// A surface of a decoder's pool.
+#[derive(Debug)]
+struct Surface;
+
+// SAFETY: returns only a null handle, which nothing dereferences.
+unsafe impl GpuSurface for Surface {
+    fn api(&self) -> GpuApi {
+        GpuApi::Vulkan
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn native(&self) -> NativeTexture {
+        NativeTexture {
+            handle: std::ptr::null_mut(),
+            slice: 0,
+        }
+    }
+}
+
+/// `file` with its frames on the GPU.
+fn on_gpu(mut file: FakeFile) -> FakeFile {
+    for f in &mut file.frames {
+        f.data = FrameData::Gpu(Arc::new(Surface));
+    }
+    file
+}
+
+/// The surfaces of `file` something holds besides the file.
+fn surfaces_held(file: &FakeFile) -> usize {
+    let held = |f: &&VideoFrame| match &f.data {
+        FrameData::Gpu(s) => Arc::strong_count(s) > 1,
+        FrameData::Cpu(_) => false,
+    };
+    file.frames.iter().filter(held).count()
+}
+
+#[test]
+fn surfaces_are_kept_only_in_what_their_decoder_has_to_spare() {
+    let mut tl = Tl::new(FrameRate::FPS_60, 1);
+    let file = on_gpu(FakeFile::regular(1, FrameRate::FPS_60, 600, Time::ZERO));
+    let a = tl.add_file("a.mov", Time::ZERO, file);
+    tl.append(0, a, 0, 600);
+    let file = tl.fake("a.mov");
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.set_history(1);
+    let reserved = CompositionLimits::STARTING.held_per_run(8);
+    let spare = usize::from(reserved - CompositionLimits::STARTING.held_per_run(0));
+    let mut eval = Evaluator::new(&program);
+    pool.begin(program.id(), 1);
+    let mut decode = |pool: &mut CursorPool, slot: &mut Slot, n: i64| {
+        produce(
+            &mut eval,
+            &mut sources,
+            pool,
+            &tl.names,
+            &providers,
+            slot,
+            n,
+            1,
+        );
+        assert!(slot.error.is_none(), "frame {n}: {:?}", slot.error);
+        assert_eq!(shown(slot, &slot.layers[0].a), Some((1, n)));
+        assert_eq!(pool.held_surfaces(), u32::from(reserved), "frame {n}");
+        // What the GPU may still be drawing is never counted on.
+        let most = reserved - CompositionLimits::STARTING.submissions_in_flight;
+        assert!(surfaces_held(&file) <= usize::from(most), "frame {n}");
+    };
+
+    // Paused, one frame at a time: the last few passed are kept.
+    let mut slot = program.slot();
+    decode(&mut pool, &mut slot, 0);
+    decode(&mut pool, &mut slot, 60);
+    assert_eq!(pool.kept_pictures(), spare);
+    let (seeks, returned) = (
+        file.seeks(),
+        pool.cursor(slot.requests[0].run).unwrap().decoded(),
+    );
+    for n in (61 - spare as i64..60).rev() {
+        decode(&mut pool, &mut slot, n);
+    }
+    let cursor = pool.cursor(slot.requests[0].run).unwrap();
+    assert_eq!(
+        (file.seeks(), cursor.decoded()),
+        (seeks, returned),
+        "nothing decoded"
+    );
+
+    // Playing, the queue gets the surfaces it was promised.
+    let mut queue = Vec::new();
+    for n in 100..108 {
+        let mut slot = program.slot();
+        decode(&mut pool, &mut slot, n);
+        queue.push(slot);
+    }
+
+    // A closed decoder leaves only what is on screen.
+    drop(slot);
+    queue.truncate(1);
+    pool.clear();
+    assert_eq!((pool.kept_pictures(), pool.held_surfaces()), (0, 1));
+    assert_eq!(surfaces_held(&file), 1);
+}
+
+/// The picture before one that can't be read shows for its own time, also from the history: it
+/// never stands in for the ones after it.
+#[test]
+fn a_kept_picture_does_not_stand_in_for_one_that_cannot_be_read() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let mut file = FakeFile::regular(1, tl.rate, 48, Time::ZERO);
+    file.fail_at = Some(6);
+    let a = tl.add_file("a.mov", Time::ZERO, file);
+    tl.append(0, a, 0, 40);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.set_history(1 << 20);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    for (epoch, n) in (1..).zip([4, 5, 6, 5, 7, 5]) {
+        pool.begin(program.id(), epoch);
+        eval.evaluate_into(n, epoch, &mut slot);
+        sources.resolve_slot(&mut slot, &tl.names);
+        decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+        let picture = shown(&slot, &slot.layers[0].a).map(|(_, n)| n);
+        // One past the damage is found by seeking there.
+        let expected = (n != 6).then_some(n);
+        assert_eq!(picture, expected, "frame {n}: {:?}", slot.error);
+        assert_eq!(slot.error.is_some(), n == 6, "frame {n}");
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// Rounded timestamps
+// ----------------------------------------------------------------------------------------
+
+/// The names, for files whose timestamps are rounded.
+#[derive(Debug)]
+struct Rounded<'a>(&'a Names, Option<RoundedTimes>);
+
+impl SourceResolver for Rounded<'_> {
+    fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource> {
+        let rounded = self.1;
+        let source = self.0.preview(media, ceiling)?;
+        Some(ResolvedSource { rounded, ..source })
+    }
+    fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+        self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+    fn unsupported_color(&self, media: MediaId) -> Option<String> {
+        self.0.unsupported_color(media)
+    }
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        self.0.audio(media, original)
+    }
+}
+
+/// What a probe says about a stream at `rate`, stamped in `base` from `start`.
+fn stamped(rate: FrameRate, base: TimeBase, start: Time) -> StreamDescription {
+    StreamDescription {
+        index: 0,
+        time_base: base,
+        start: Some(start),
+        duration: None,
+        frame_count: None,
+        codec: "test".into(),
+        profile: None,
+        codec_tag: None,
+        kind: StreamKind::Video(VideoStreamInfo {
+            width: 1,
+            height: 1,
+            rotation: 0,
+            nominal_rate: Some(rate),
+            average_rate: Some(rate),
+            pixel: PixelLayout {
+                format: String::new(),
+                bit_depth: 8,
+                chroma: ChromaSubsampling::Cs420,
+                planar: true,
+                alpha: false,
+            },
+            color: ColorTags::UNKNOWN,
+            sample_aspect_ratio: None,
+        }),
+        tags: Default::default(),
+    }
+}
+
+/// When a file's picture `n` is stamped.
+type Stamps<'a> = &'a dyn Fn(i64) -> Time;
+
+/// Which picture each of the first `frames` frames of a timeline at `timeline` shows, of a file
+/// at `rate` whose picture `n` is stamped `stamps(n)` in `base`, played at `speed`.
+fn pictures_shown(
+    timeline: FrameRate,
+    rate: FrameRate,
+    base: TimeBase,
+    stamps: Stamps<'_>,
+    speed: Rational,
+    frames: i64,
+) -> Vec<i64> {
+    let mut tl = Tl::new(timeline, 1);
+    let pts: Vec<Time> = (0..frames * 2 + 2).map(stamps).collect();
+    let start = pts[0];
+    let m = tl.add_file("m", start, FakeFile::variable(1, &pts));
+    tl.p.media_mut(m).unwrap().duration = Some(Time::from_secs_int(600));
+    let clip = NewClip::new(m, Time::ZERO, tl.f(frames)).with_speed(speed);
+    tl.edit(Edit::Append {
+        tracks: vec![tl.v[0]],
+        clip,
+    });
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let names = Rounded(&tl.names, RoundedTimes::of(&stamped(rate, base, start)));
+    let mut eval = Evaluator::new(&program);
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.begin(program.id(), 1);
+    let mut slot = program.slot();
+    (0..frames)
+        .map(|n| {
+            eval.evaluate_into(n, 1, &mut slot);
+            sources.resolve_slot(&mut slot, &names);
+            decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+            shown(&slot, &slot.layers[0].a).expect("a picture").1
+        })
+        .collect()
+}
+
+#[test]
+fn rounded_timestamps_show_every_picture_in_turn() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    let shown = |timeline, rate: FrameRate, base, rounding, from: i64, frames| {
+        // The file's first picture is due `from` pictures into its clock.
+        let stamp = |n| {
+            let ticks = rate.time_of_frame(from + n).to_ticks(base, rounding);
+            Time::from_ticks(ticks, base)
+        };
+        pictures_shown(timeline, rate, base, &stamp, Rational::ONE, frames)
+    };
+    let in_turn: Vec<i64> = (0..1200).collect();
+    for rounding in [Rounding::Nearest, Rounding::Down] {
+        for from in [0, 1, 2] {
+            let own = shown(film, film, ms, rounding, from, 1200);
+            assert_eq!(own, in_turn, "23.976 fps from picture {from}, {rounding:?}");
+            let own = shown(
+                FrameRate::FPS_24,
+                FrameRate::FPS_24,
+                ms,
+                rounding,
+                from,
+                1200,
+            );
+            assert_eq!(own, in_turn, "24 fps from picture {from}, {rounding:?}");
+
+            // One picture in 1001 is held for a frame to fill a timeline at 24 fps, and none is
+            // left out.
+            let faster = shown(FrameRate::FPS_24, film, ms, rounding, from, 1200);
+            let steps: Vec<i64> = faster.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(steps.iter().all(|s| (0..=1).contains(s)), "{faster:?}");
+            let held = steps.iter().filter(|s| **s == 0).count();
+            assert!((1..=2).contains(&held), "{held} held, from picture {from}");
+
+            // Two or three frames each at 60 fps.
+            let faster = shown(FrameRate::FPS_60, film, ms, rounding, from, 1200);
+            for n in 1..*faster.last().unwrap() {
+                let frames = faster.iter().filter(|p| **p == n).count();
+                assert!((2..=3).contains(&frames), "picture {n}: {frames} frames");
+            }
+        }
+        // A Matroska recording remade as MP4 keeps its milliseconds, in 1/16000 s.
+        let stamp = |n| {
+            let ticks = FrameRate::FPS_60.time_of_frame(n).to_ticks(ms, rounding);
+            Time::from_ticks(ticks, ms)
+        };
+        let remade = pictures_shown(
+            FrameRate::FPS_60,
+            FrameRate::FPS_60,
+            TimeBase::new(1, 16_000),
+            &stamp,
+            Rational::ONE,
+            1200,
+        );
+        assert_eq!(remade, in_turn, "60 fps remade, {rounding:?}");
+        let fast = FrameRate::new(60000, 1001);
+        let own = shown(fast, fast, TimeBase::new(1, 90_000), rounding, 0, 1200);
+        assert_eq!(own, in_turn, "59.94 fps in 90 kHz, {rounding:?}");
+    }
+}
+
+#[test]
+fn exact_and_variable_timestamps_show_what_their_stamps_say() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    let last_by =
+        |stamp: Stamps<'_>, t: Time| (0..).take_while(|&n| stamp(n) <= t).last().unwrap_or(0);
+    let exact = |n| film.time_of_frame(n);
+    let uneven = |n: i64| Time::from_ticks(n * 41 + n * n % 23, ms);
+    let half = Rational::new(1, 2);
+    let cases: [(&str, Stamps<'_>, _, Rational); 3] = [
+        ("exact", &exact, TimeBase::new(1, 24000), Rational::ONE),
+        ("exact, slowed down", &exact, TimeBase::new(1, 24000), half),
+        ("variable", &uneven, ms, Rational::ONE),
+    ];
+    for (what, stamp, base, speed) in cases {
+        for timeline in [film, FrameRate::FPS_24, FrameRate::FPS_30] {
+            // A variable-rate file has an average rate of its own.
+            let rate = if what == "variable" {
+                FrameRate::FPS_25
+            } else {
+                film
+            };
+            let shown = pictures_shown(timeline, rate, base, stamp, speed, 200);
+            let expected: Vec<i64> = (0..200)
+                .map(|n| last_by(stamp, timeline.time_of_frame(n).scale(speed)))
+                .collect();
+            assert_eq!(shown, expected, "{what} at {timeline:?}");
+        }
+    }
+}
+
+/// In slow motion every picture is held for as many frames, and sped up as many are left out each
+/// time, as if the file's timestamps were exact.
+#[test]
+fn rounded_timestamps_keep_an_even_step_at_every_speed() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    for rounding in [Rounding::Nearest, Rounding::Down] {
+        let stamp = |n| Time::from_ticks(film.time_of_frame(n).to_ticks(ms, rounding), ms);
+        let shown = |speed| pictures_shown(film, film, ms, &stamp, speed, 600);
+        let every = |n: i64, d| (0..600).map(|f| f * n / d).collect::<Vec<i64>>();
+        assert_eq!(shown(Rational::new(1, 2)), every(1, 2), "{rounding:?}");
+        assert_eq!(shown(Rational::new(1, 4)), every(1, 4), "{rounding:?}");
+        assert_eq!(shown(Rational::from_int(2)), every(2, 1), "{rounding:?}");
+        assert_eq!(shown(Rational::new(5, 4)), every(5, 4), "{rounding:?}");
+    }
+}
+
+/// A clip can start at a picture's own timestamp (marked while looking at the file), and its
+/// decoder is positioned on that picture ahead of the cut.
+#[test]
+fn a_clip_from_a_rounded_picture_starts_with_it() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    let stamp = |n| Time::from_ticks(film.time_of_frame(n).to_ticks(ms, Rounding::Nearest), ms);
+    let pts: Vec<Time> = (0..400).map(stamp).collect();
+    for first in 0..48 {
+        let mut tl = Tl::new(film, 1);
+        let m = tl.add_file("m", Time::ZERO, FakeFile::variable(1, &pts));
+        tl.append(0, m, 200, 24);
+        let clip = NewClip::new(m, stamp(first), tl.f(48));
+        tl.edit(Edit::Append {
+            tracks: vec![tl.v[0]],
+            clip,
+        });
+        let program = tl.program();
+        let (providers, lib) = tl.providers();
+        let names = Rounded(&tl.names, RoundedTimes::of(&stamped(film, ms, Time::ZERO)));
+        let (mut runs, mut titles) = (Vec::new(), Vec::new());
+        let mut eval = Evaluator::new(&program);
+        let mut horizon = Horizon::new(&program, Duration::from_secs(3));
+        horizon.seed(1, 0);
+        horizon.advance(&mut eval, 0, &mut runs, &mut titles);
+        let ahead = runs.iter().find(|r| r.frame == 24).unwrap();
+        let mut sources = Sources::new(Resolve::Original);
+        let source = sources.resolve(m, &names).unwrap().clone();
+        let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+        pool.begin(program.id(), 1);
+        let at = ahead.media_time(&source);
+        let job = pool.prepare(ahead.run, &source, at, ahead.frame).unwrap();
+        assert_eq!(
+            pool.accept(open_run(job, &providers, &|_| false)),
+            Accepted::Ready
+        );
+        let mut slot = program.slot();
+        for n in 24..72 {
+            eval.evaluate_into(n, 1, &mut slot);
+            sources.resolve_slot(&mut slot, &names);
+            if n == 24 {
+                assert_eq!(slot.requests[0].wanted_pts, at);
+            }
+            decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+            let picture = shown(&slot, &slot.layers[0].a).unwrap().1;
+            assert_eq!(picture, first + n - 24, "from picture {first}");
+        }
+        assert_eq!(lib.files[Path::new("m")].seeks(), 1, "by the opener");
+    }
 }

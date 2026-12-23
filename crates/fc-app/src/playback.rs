@@ -21,15 +21,17 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
-use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time};
+use fc_media::{GpuDevice, ProviderRegistry};
+use fc_playback::grade::GradeParams;
+use fc_playback::plan::{FramePlan, Target};
 use fc_playback::trace::SeekIntent;
 use fc_playback::{
     AudioSource, Engine, EngineConfig, PlaybackHealth, PlaybackState, PreviewQuality,
-    ResolvedSource, SinkPresent, SourceResolver, VideoSink,
+    ResolvedSource, SinkError, SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::{PowerProfile, PreviewCeiling};
-use fc_render::RenderLook;
+use fc_render::OutputEncoding;
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
 use crate::devices::DeviceReport;
@@ -42,6 +44,9 @@ use crate::transport::{
 pub enum Shown {
     /// A gap, an offline clip or a failed present.
     Gap,
+    /// Titles or colors only.
+    Graphics,
+    /// The topmost file's frame, with whatever is over and under it.
     Frame {
         /// Decoded to a GPU surface (hardware decode) rather than CPU planes.
         gpu: bool,
@@ -50,52 +55,93 @@ pub enum Shown {
     },
 }
 
-type OnDevices = Box<dyn Fn(DeviceReport) + Send + Sync>;
+impl Shown {
+    fn of(plan: &FramePlan<'_>) -> Shown {
+        match plan.top_picture() {
+            Some(picture) => {
+                let frame = picture.frame.frame();
+                Shown::Frame {
+                    gpu: frame.is_gpu(),
+                    width: frame.visible.width,
+                    height: frame.visible.height,
+                }
+            }
+            None if plan.is_gap() => Shown::Gap,
+            None => Shown::Graphics,
+        }
+    }
+}
 
-/// What the sink knows, shared by the engine's present thread and the UI.
+type OnDevices = Box<dyn Fn(DeviceReport) + Send + Sync>;
+type OnShown = Arc<dyn Fn() + Send + Sync>;
+
+/// What is known of the viewer, shared by the engine's threads and the UI.
 #[derive(Default)]
 struct SinkState {
     shown: Mutex<Option<Shown>>,
-    /// The last picture couldn't be shown.
+    on_shown: Mutex<Option<OnShown>>,
+    trouble: Mutex<Trouble>,
+    /// The viewer shows no video: [`Trouble`] of either kind.
     failing: AtomicBool,
-    /// Hears when that changes.
-    on_devices: Mutex<Option<Arc<OnDevices>>>,
-    /// The window is minimized or covered: frames are not drawn.
-    hidden: AtomicBool,
-    /// A frame was skipped while hidden, so the viewer's picture is out of date.
-    missed: AtomicBool,
+}
+
+/// Why the viewer may show no video, and who hears when that changes.
+#[derive(Default)]
+struct Trouble {
+    /// The last picture couldn't be drawn.
+    undrawn: bool,
+    /// The engine found the graphics device lost, maybe while decoding, and waits for another.
+    lost: bool,
+    on_devices: Option<Arc<OnDevices>>,
 }
 
 /// Passes frames to the platform viewer and remembers what it showed, for the status bar.
-/// While the window cannot be seen, frames are skipped instead of drawn and presented; the
-/// engine keeps its timing from its own clock.
 struct StatusSink {
     inner: Arc<dyn VideoSink>,
     state: Arc<SinkState>,
 }
 
-impl StatusSink {
-    /// Whether to skip drawing; remembers that the picture is now out of date.
-    fn skip(&self) -> bool {
-        let hidden = self.state.hidden.load(Ordering::Acquire);
-        if hidden {
-            self.state.missed.store(true, Ordering::Release);
-        }
-        hidden
-    }
-}
-
 impl SinkState {
-    /// Reports the viewer when it starts or stops failing, not for every picture.
-    fn note(&self, result: &Result<SinkPresent, String>) {
-        let failed = result.is_err();
-        if self.failing.swap(failed, Ordering::AcqRel) != failed
-            && let Some(tell) = lock(&self.on_devices).clone()
+    /// Takes note of what is on screen now, and tells whoever asked when that changed.
+    fn set_shown(&self, shown: Shown) {
+        let before = lock(&self.shown).replace(shown);
+        if before != Some(shown) {
+            let listener = lock(&self.on_shown).clone();
+            if let Some(tell) = listener {
+                tell();
+            }
+        }
+    }
+
+    /// Takes note of a picture that was drawn, or why it wasn't.
+    fn note(&self, result: &Result<SinkPresent, SinkError>) {
+        let why = result.as_ref().err().map(SinkError::to_string);
+        self.change(why.as_deref(), |t| t.undrawn = why.is_some());
+    }
+
+    /// Takes note of the graphics device: lost (why), or replaced.
+    fn note_device(&self, lost: Option<&str>) {
+        self.change(lost, |t| {
+            t.lost = lost.is_some();
+            // What failed on the old device says nothing about the new one, which may have
+            // nothing to draw yet.
+            t.undrawn &= t.lost;
+        });
+    }
+
+    /// Reports the viewer when it starts or stops failing, not for every picture. Told in the
+    /// order it happened: the listener runs under the lock, so it must not wait.
+    fn change(&self, why: Option<&str>, change: impl FnOnce(&mut Trouble)) {
+        let mut trouble = lock(&self.trouble);
+        change(&mut trouble);
+        let fails = trouble.lost || trouble.undrawn;
+        if self.failing.swap(fails, Ordering::AcqRel) != fails
+            && let Some(tell) = &trouble.on_devices
         {
-            tell(DeviceReport::Video(match result {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.clone()),
-            }));
+            let why = why.filter(|_| fails);
+            tell(DeviceReport::Video(
+                why.map_or(Ok(()), |why| Err(why.to_string())),
+            ));
         }
     }
 }
@@ -105,27 +151,27 @@ impl VideoSink for StatusSink {
         self.inner.device()
     }
 
-    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
-        let shown = Shown::Frame {
-            gpu: frame.is_gpu(),
-            width: frame.visible.width,
-            height: frame.visible.height,
-        };
-        if self.skip() {
-            *lock(&self.state.shown) = Some(shown);
-            return Ok(SinkPresent::default());
+    fn target(&self, output: OutputEncoding) -> Target {
+        self.inner.target(output)
+    }
+
+    fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), SinkError> {
+        self.inner.prepare_plan(plan)
+    }
+
+    fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+        let result = self.inner.show_plan(plan);
+        // For another target nothing was drawn: the engine draws it again.
+        if !matches!(result, Err(SinkError::TargetChanged)) {
+            let shown = result.as_ref().map_or(Shown::Gap, |_| Shown::of(plan));
+            self.state.set_shown(shown);
+            self.state.note(&result);
         }
-        let result = self.inner.show(frame, look);
-        self.state.note(&result);
-        *lock(&self.state.shown) = Some(if result.is_ok() { shown } else { Shown::Gap });
         result
     }
 
-    fn show_gap(&self) -> Result<SinkPresent, String> {
-        *lock(&self.state.shown) = Some(Shown::Gap);
-        if self.skip() {
-            return Ok(SinkPresent::default());
-        }
+    fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+        self.state.set_shown(Shown::Gap);
         let result = self.inner.show_gap();
         self.state.note(&result);
         result
@@ -137,9 +183,8 @@ impl VideoSink for StatusSink {
         self.inner.set_preview_quality(quality, redraw)
     }
 
-    /// The decode thread hands the decoder's queued GPU work to the viewer early.
-    fn prepare(&self, frame: &VideoFrame) {
-        self.inner.prepare(frame);
+    fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.on_target_change(listener);
     }
 }
 
@@ -359,6 +404,8 @@ impl PlaybackHub {
         let routing = Arc::new(Mutex::new(Routing::default()));
         let r = Arc::clone(&routing);
         engine.on_position(move |time, state| route(&r, time, state));
+        let s = Arc::clone(&state);
+        engine.on_device_loss(move |lost| s.note_device(lost));
         Rc::new(PlaybackHub {
             engine,
             state: RefCell::new(HubState {
@@ -374,33 +421,52 @@ impl PlaybackHub {
 
     /// The window was minimized or covered (`false`), or can be seen again. Hidden, the engine
     /// decodes and draws nothing and releases its queued frames, while the clock and sound go
-    /// on; seen again, it resumes at the clock's frame. A frame already on its way when the
-    /// window hid is skipped by the sink, and drawn again once seen while paused.
+    /// on; seen again, it resumes at the clock's frame, or draws the paused frame if that
+    /// changed.
     pub fn set_on_screen(&self, on_screen: bool) {
-        self.sink.hidden.store(!on_screen, Ordering::Release);
         self.engine.set_video_visible(on_screen);
-        if on_screen && self.sink.missed.swap(false, Ordering::AcqRel) {
-            self.redraw();
+    }
+
+    /// Shows `clip` of the timeline graded with `grade` while it is dragged, for every move:
+    /// only the latest counts, and it reaches the next frame shown (see
+    /// [`Engine::preview_grades`]). The source viewer shows no grades.
+    pub fn preview_grade(&self, clip: ClipId, grade: &GradeParams) {
+        if self.is_active(Slot::Timeline) {
+            self.engine.preview_grades(&[(clip, grade.clone())]);
         }
     }
 
-    /// Asks for the frame on screen again while paused; playing, the next one is on its way.
+    /// Ends the preview, after the edit is loaded if there was one: the timeline's own grades
+    /// show again, without the one before flashing up.
+    pub fn end_grade_preview(&self) {
+        self.engine.end_grade_preview();
+    }
+
+    /// Shows the timeline without its grades, to compare, or with them again.
+    pub fn set_grade_bypass(&self, bypass: bool) {
+        self.engine.set_grade_bypass(bypass);
+    }
+
+    /// Asks for the frame on screen again while paused; playing, the next one is on its way,
+    /// or comes once there is a graphics device, which is looked for again.
     pub fn redraw(&self) {
+        self.engine.try_device();
         if self.active_has_program() && self.engine.state() == PlaybackState::Paused {
             self.engine.seek(self.engine.position());
         }
     }
 
-    /// Calls `listener` when the viewer starts or stops failing, from the engine's present
-    /// thread, and with every try to open a sound output, from the audio thread.
+    /// Calls `listener` when the viewer starts or stops failing, from the engine's threads, and
+    /// with every try to open a sound output, from the audio thread. It must not wait or call
+    /// this again.
     pub fn on_devices(&self, listener: impl Fn(DeviceReport) + Send + Sync + 'static) {
         let listener: Arc<OnDevices> = Arc::new(Box::new(listener));
-        *lock(&self.sink.on_devices) = Some(Arc::clone(&listener));
+        lock(&self.sink.trouble).on_devices = Some(Arc::clone(&listener));
         self.engine
             .on_sound(move |sound| listener(DeviceReport::Sound(sound)));
     }
 
-    /// Whether the viewer failed to show the last picture.
+    /// Whether the viewer failed to show the last picture, or has no graphics device.
     pub fn viewer_fails(&self) -> bool {
         self.sink.failing.load(Ordering::Acquire)
     }
@@ -428,6 +494,7 @@ impl PlaybackHub {
     /// its frame. Both programs are forgotten; loading new ones starts afresh.
     pub fn clear(&self) {
         self.engine.clear();
+        self.engine.set_grade_bypass(false);
         let mut st = self.state.borrow_mut();
         st.programs = [None, None];
         st.times = [Time::ZERO; 2];
@@ -471,6 +538,18 @@ impl PlaybackHub {
         }
     }
 
+    /// Shows the LUT files as they are now, if another program replaced one.
+    pub fn look_at_luts(&self) {
+        self.engine.look_at_luts();
+    }
+
+    /// Calls `listener` from the engine's threads when what the viewer shows changes: at once,
+    /// also when no position comes with it (a frame passed in a drag, the paused picture drawn
+    /// again by a viewer that works again). Not for every frame. It must not wait.
+    pub fn on_shown(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.sink.on_shown) = Some(Arc::new(listener));
+    }
+
     /// What the viewer shows now, if anything was presented yet.
     pub fn shown(&self) -> Option<Shown> {
         *lock(&self.sink.shown)
@@ -503,6 +582,8 @@ impl PlaybackHub {
             // Pausing reports the old program's position to its own listeners.
             self.engine.pause();
             self.state.borrow_mut().times[old as usize] = self.engine.position();
+            // Clip ids of the other program are its own.
+            self.engine.end_grade_preview();
         }
         self.state.borrow_mut().active = Some(slot);
         {
@@ -679,9 +760,11 @@ impl Transport for EngineTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use fc_playback::FileVersion;
     use fc_power::{MachineInfo, PowerObservation, UserOverride, decide};
 
     #[test]
@@ -717,6 +800,7 @@ mod tests {
         fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
             (media == self.0).then(|| ResolvedSource {
                 path: "x.mov".into(),
+                version: None,
                 stream: 0,
                 rotation: 0,
                 color: fc_render::ColorSetup::from_profile(
@@ -728,6 +812,7 @@ mod tests {
                     fc_color::BitDepth::new(8).unwrap(),
                 ),
                 start: Time::ZERO,
+                rounded: None,
                 audio_stream: None,
                 pixel_aspect: (1, 1),
                 is_proxy: true,
@@ -739,12 +824,14 @@ mod tests {
         fn unsupported_color(&self, _: MediaId) -> Option<String> {
             None
         }
+        /// More than its picture says, as for a file without one.
         fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
             (media == self.0).then(|| AudioSource {
                 path: "x.wav".into(),
-                stream: 0,
+                version: None,
+                stream: 1,
                 start: Time::ZERO,
-                format: None,
+                format: Some(fc_media::AudioFormat::STEREO_48K),
             })
         }
     }
@@ -768,6 +855,13 @@ mod tests {
             r.preview(MediaId(7), PreviewCeiling::ProxyAtViewerSize)
                 .is_none()
         );
+        // The sound comes from the resolver itself, not from what the picture says.
+        assert_eq!(
+            r.audio(MediaId(1), false),
+            One(MediaId(7)).audio(MediaId(7), false)
+        );
+        assert!(r.audio(MediaId(1), true).is_some());
+        assert_eq!(r.audio(MediaId(7), false), None);
     }
 
     #[test]
@@ -860,50 +954,178 @@ mod tests {
         gaps: std::sync::atomic::AtomicUsize,
     }
     impl VideoSink for CountingSink {
-        fn show(&self, _: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
+        fn target(&self, output: OutputEncoding) -> Target {
+            Target {
+                width: 640,
+                height: 360,
+                finish: fc_render::Finish {
+                    output,
+                    dither_bits: Some(8),
+                },
+                matte: [0.0; 3],
+                device: 1,
+                surface: 1,
+            }
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            if plan.is_gap() {
+                self.gaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             Ok(SinkPresent::default())
         }
-        fn show_gap(&self) -> Result<SinkPresent, String> {
-            self.gaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
             Ok(SinkPresent::default())
         }
+    }
+
+    /// `len` frames of a color from frame `at` on, nothing before it.
+    fn color(rate: FrameRate, at: i64, len: i64) -> Sequence {
+        let mut p = Project::new();
+        let seq = p.add_sequence("t", rate);
+        let add = Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: None,
+        };
+        let track = p.apply(seq, add).unwrap().track.unwrap();
+        p.apply(
+            seq,
+            Edit::PlaceGenerator {
+                tracks: vec![track],
+                placement: fc_timeline::Placement::Overwrite(rate.time_of_frame(at)),
+                generator: fc_timeline::Generator::solid_color([1.0, 0.0, 0.0]),
+                duration: rate.time_of_frame(len),
+            },
+        )
+        .unwrap();
+        p.sequence(seq).unwrap().clone()
     }
 
     #[test]
-    fn hidden_windows_skip_drawing_and_remember_it() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let inner = Arc::new(CountingSink::default());
-        let state = Arc::new(SinkState::default());
-        let sink = StatusSink {
-            inner: inner.clone(),
-            state: Arc::clone(&state),
+    fn titles_and_colors_alone_are_something_to_show() {
+        let profile = decide(
+            &PowerObservation::DESKTOP,
+            UserOverride::Automatic,
+            MachineInfo::detect(),
+        );
+        let hub = PlaybackHub::new(
+            Arc::new(CountingSink::default()),
+            ProviderRegistry::new(),
+            profile,
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let rate = FrameRate::FPS_24;
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(color(rate, 10, 10)));
+        timeline.activate();
+        let shows = |what: Shown| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while hub.shown() != Some(what) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", hub.shown());
+                std::thread::sleep(Duration::from_millis(2));
+            }
         };
-        sink.show_gap().unwrap();
-        assert_eq!(inner.gaps.load(SeqCst), 1);
-        assert!(!state.missed.load(SeqCst));
-        state.hidden.store(true, SeqCst);
-        sink.show_gap().unwrap();
-        assert_eq!(inner.gaps.load(SeqCst), 1, "nothing is drawn while hidden");
-        assert!(state.missed.load(SeqCst));
-        assert_eq!(*lock(&state.shown), Some(Shown::Gap));
+        shows(Shown::Gap);
+        timeline.seek(rate.time_of_frame(12));
+        shows(Shown::Graphics);
+        timeline.seek(rate.time_of_frame(2));
+        shows(Shown::Gap);
     }
 
-    /// A viewer whose device can be taken away.
+    /// A viewer whose device can be taken away, and that tells nobody when it has another.
     #[derive(Default)]
     struct FragileSink {
         broken: AtomicBool,
+        device: AtomicU64,
+        /// Pictures and gaps it was given.
+        asked: AtomicU64,
+        /// It has a device but can't draw.
+        undrawable: AtomicBool,
+        /// Who draws again when it is asked to.
+        listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
     impl VideoSink for FragileSink {
-        fn show(&self, _: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
+        fn target(&self, output: OutputEncoding) -> Target {
+            Target {
+                device: self.device.load(Ordering::SeqCst),
+                ..CountingSink::default().target(output)
+            }
+        }
+        fn show_plan(&self, _: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
             self.show_gap()
         }
-        fn show_gap(&self) -> Result<SinkPresent, String> {
-            if self.broken.load(Ordering::SeqCst) {
-                Err("the graphics card was reset".to_string())
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+            let broken = self.broken.load(Ordering::SeqCst);
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if broken {
+                Err(SinkError::DeviceLost("the graphics card was reset".into()))
+            } else if self.undrawable.load(Ordering::SeqCst) {
+                Err(SinkError::Failed("no swap chain".into()))
             } else {
                 Ok(SinkPresent::default())
             }
         }
+        fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+            *lock(&self.listener) = Some(listener);
+        }
+    }
+
+    /// What is shown can change without a position: the viewer repaired itself and drew the
+    /// paused frame again, or a drag passes frames on its way to the one wanted.
+    #[test]
+    fn a_picture_that_comes_back_without_a_position_is_told() {
+        let sink = Arc::new(FragileSink::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let (tx, changes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        hub.on_shown(move || {
+            let _ = lock(&tx).send(());
+        });
+        let told = |what: Shown| {
+            changes.recv_timeout(Duration::from_secs(10)).expect("word");
+            assert_eq!(hub.shown(), Some(what));
+        };
+        let positions = recorder(&hub.routing, Slot::Timeline);
+        let rate = FrameRate::FPS_24;
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(color(rate, 0, 10)));
+        timeline.activate();
+        told(Shown::Graphics);
+        sink.undrawable.store(true, Ordering::SeqCst);
+        timeline.seek(rate.time_of_frame(5));
+        told(Shown::Gap);
+        while positions
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a position")
+            .time
+            != rate.time_of_frame(5)
+        {}
+
+        sink.undrawable.store(false, Ordering::SeqCst);
+        let redraw = lock(&sink.listener).clone().expect("the engine listens");
+        redraw();
+        told(Shown::Graphics);
+        assert!(positions.try_recv().is_err());
+        // The same again is nothing new.
+        timeline.seek(rate.time_of_frame(6));
+        assert!(positions.recv_timeout(Duration::from_secs(10)).is_ok());
+        assert!(changes.try_recv().is_err());
     }
 
     /// The viewer says once that it fails and once that it works again, and asking for the
@@ -960,11 +1182,77 @@ mod tests {
 
         // It works again, but nobody asked it for a picture yet.
         sink.broken.store(false, Ordering::SeqCst);
+        sink.device.fetch_add(1, Ordering::SeqCst);
         hub.redraw();
         let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(report, DeviceReport::Video(Ok(())));
         assert!(!hub.viewer_fails());
         assert!(reports.try_recv().is_err());
+
+        // Playing without a device, nothing is drawn that could find another: asking does.
+        sink.broken.store(true, Ordering::SeqCst);
+        timeline.seek(rate.time_of_frame(7));
+        let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(report, DeviceReport::Video(Err(_))));
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_until("the engine knows", &|| hub.engine.device_loss().is_some());
+        let asked = || sink.asked.load(Ordering::SeqCst);
+        let before = asked();
+        timeline.play(Rational::ONE);
+        wait_until("Play asks once", &|| asked() > before);
+        sink.broken.store(false, Ordering::SeqCst);
+        sink.device.fetch_add(1, Ordering::SeqCst);
+        hub.redraw();
+        let report = reports.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(report, DeviceReport::Video(Ok(())));
+        assert_eq!(hub.engine.state(), PlaybackState::Playing);
+        assert!(reports.try_recv().is_err());
+    }
+
+    /// The engine may find the device lost while decoding, when the last picture was fine.
+    #[test]
+    fn a_lost_device_and_a_failed_picture_are_one_report() {
+        let state = SinkState::default();
+        let (tx, reports) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        lock(&state.trouble).on_devices = Some(Arc::new(Box::new(move |r| {
+            let _ = lock(&tx).send(r);
+        })));
+        let fails = || state.failing.load(Ordering::Acquire);
+        let failed = Err(SinkError::DeviceLost("reset".into()));
+        let drawn = Ok(SinkPresent::default());
+
+        state.note_device(Some("removed"));
+        state.note(&failed);
+        assert!(fails());
+        // A viewer may blank itself without a device; there is still no video.
+        state.note(&drawn);
+        assert!(fails());
+        state.note(&failed);
+        // Another device, and nothing to draw on it yet.
+        state.note_device(None);
+        assert!(!fails());
+        // A picture that can't be drawn for another reason, until one can.
+        state.note(&Err(SinkError::Failed("out of memory".into())));
+        assert!(fails());
+        state.note(&drawn);
+        assert!(!fails());
+        let video = |r: Result<(), &str>| DeviceReport::Video(r.map_err(str::to_string));
+        assert_eq!(
+            reports.try_iter().collect::<Vec<_>>(),
+            [
+                video(Err("removed")),
+                video(Ok(())),
+                video(Err("out of memory")),
+                video(Ok(()))
+            ]
+        );
     }
 
     #[test]
@@ -1111,5 +1399,158 @@ mod tests {
         assert!(timeline.supports_rate(Rational::ONE));
         assert!(!timeline.supports_rate(Rational::from_int(2)));
         assert!(!timeline.supports_rate(-Rational::ONE));
+    }
+
+    /// The file on disk, probed again each time it is resolved.
+    #[derive(Debug)]
+    struct File(std::path::PathBuf);
+    impl SourceResolver for File {
+        fn preview(&self, _: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+            Some(ResolvedSource {
+                path: self.0.clone(),
+                version: FileVersion::read(&self.0),
+                is_proxy: false,
+                ..One(MediaId(1)).original(MediaId(1))?
+            })
+        }
+        fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+            self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
+        }
+    }
+
+    /// Keeps the bytes of the last picture.
+    #[derive(Default)]
+    struct Picture(Mutex<Vec<u8>>);
+    impl VideoSink for Picture {
+        fn target(&self, output: OutputEncoding) -> Target {
+            CountingSink::default().target(output)
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            if let Some(p) = plan.top_picture()
+                && let fc_media::FrameData::Cpu(planes) = &p.frame.frame().data
+            {
+                *lock(&self.0) = planes.plane(1).to_vec();
+            }
+            Ok(SinkPresent::default())
+        }
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+            Ok(SinkPresent::default())
+        }
+    }
+
+    /// Another program saved its new version over the clip, which looks the same but for its
+    /// pictures.
+    #[test]
+    fn a_file_replaced_on_disk_shows_once_it_was_read_again() {
+        use crate::testing::{SampleClip, TempDir, registry, write_clip};
+        let dir = TempDir::new("replaced");
+        let (path, other) = (dir.path().join("a.mov"), dir.path().join("b.mov"));
+        let clip = SampleClip {
+            frames: 8,
+            sound: false,
+            ..SampleClip::default()
+        };
+        write_clip(&path, &clip);
+        write_clip(
+            &other,
+            &SampleClip {
+                rgb: [0.8, 0.2, 0.1],
+                ..clip
+            },
+        );
+        let sink = Arc::new(Picture::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            registry(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(File(path.clone())),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let wait_until = |what: &str, done: &dyn Fn(&[u8]) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done(&lock(&sink.0)) {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let rate = FrameRate::FPS_24;
+        let source = hub.transport(Slot::Source);
+        source.load(Program::Source {
+            media: MediaId(1),
+            frame_rate: rate,
+            duration: rate.time_of_frame(8),
+            has_video: true,
+            has_audio: false,
+            offset: Time::ZERO,
+        });
+        source.activate();
+        source.seek(rate.time_of_frame(3));
+        wait_until("the clip", &|p| !p.is_empty());
+        let before = lock(&sink.0).clone();
+
+        // Another path is another file.
+        for (file, new) in [(&other, true), (&path, false)] {
+            hub.set_resolver(
+                Arc::new(File(file.clone())),
+                Some(&HashSet::from([MediaId(1)])),
+            );
+            wait_until("the other file", &|p| (p != before) == new);
+        }
+
+        std::fs::rename(&other, &path).unwrap();
+        hub.set_resolver(
+            Arc::new(File(path.clone())),
+            Some(&HashSet::from([MediaId(1)])),
+        );
+        wait_until("the new version", &|p| p != before);
+    }
+
+    /// While the device is lost the clock and the sound go on, so the playhead must too.
+    #[test]
+    fn the_playhead_moves_on_without_a_device() {
+        let sink = Arc::new(FragileSink::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let positions = recorder(&hub.routing, Slot::Timeline);
+        let rate = FrameRate::FPS_24;
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(color(rate, 0, 24 * 60)));
+        timeline.activate();
+        timeline.play(Rational::ONE);
+        std::thread::sleep(Duration::from_millis(300));
+        sink.broken.store(true, Ordering::SeqCst);
+        let redraw = lock(&sink.listener).clone().expect("the engine listens");
+        redraw();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(hub.engine.device_loss().is_some());
+        let _ = positions.try_iter().count();
+        std::thread::sleep(Duration::from_secs(1));
+        let told = positions.try_iter().count();
+        assert!(told > 0, "none in a second, at {:?}", hub.engine.position());
     }
 }

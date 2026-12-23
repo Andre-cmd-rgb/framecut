@@ -1,13 +1,16 @@
 //! Look slots: each file clip's grade applied to the source it plays from.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use fc_color::Lut3d;
+use fc_core::ClipId;
 use fc_render::{ColorSetup, GradeSettings};
 
-use super::{Input, LookIx, Program, ProgramId, Slot, SourceId, Sources};
-use crate::grade::LutCache;
+use super::program::next_rev;
+use super::{Input, LookIx, Program, ProgramId, Slot, SourceEntry, SourceId, Sources};
+use crate::grade::{GradeParams, LutCache, same_lut};
 
 /// Identity of a loaded 3D LUT's contents, for a backend's LUT cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,25 +34,46 @@ impl Appearance {
     /// the LUT at the same path can change pixels without changing the saved grade.
     pub(super) fn same_look(&self, other: &Self) -> bool {
         let (a, b) = (&self.grade, &other.grade);
+        let lut = match (&a.lut, &b.lut) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                Arc::ptr_eq(&x.lut, &y.lut) && x.input == y.input && x.strength == y.strength
+            }
+            _ => false,
+        };
         self.source == other.source
-            && self.lut_id == other.lut_id
-            && (self.rev == other.rev
-                || (a.exposure_stops == b.exposure_stops
-                    && a.temperature == b.temperature
-                    && a.tint == b.tint
-                    && a.look == b.look
-                    && a.lut.as_ref().map(|l| (l.input, l.strength))
-                        == b.lut.as_ref().map(|l| (l.input, l.strength))))
+            && lut
+            && a.exposure_stops == b.exposure_stops
+            && a.temperature == b.temperature
+            && a.tint == b.tint
+            && a.look == b.look
     }
 }
 
 /// The appearances of a program's look slots, built as slots first need them (loading LUTs
 /// through the [`LutCache`]), on the decode or render worker.
+///
+/// Cloning shares the appearances, so a snapshot for the present thread costs little.
 #[derive(Debug, Clone, Default)]
 pub struct LookTable {
     program: ProgramId,
-    entries: Vec<Option<Appearance>>,
+    entries: Vec<Option<Arc<Appearance>>>,
     luts: Vec<(Weak<Lut3d>, LutId)>,
+}
+
+/// The file sides of `slot` that resolve to a source: their clip, look and source.
+fn files<'a>(
+    slot: &'a Slot,
+    sources: &'a Sources,
+) -> impl Iterator<Item = (ClipId, LookIx, &'a SourceEntry)> {
+    let sides = slot.layers.iter().flat_map(|l| l.sides());
+    sides.filter_map(|side| {
+        let Input::File { picture, look, .. } = side.input else {
+            return None;
+        };
+        let request = slot.requests.get(usize::from(picture.0))?;
+        Some((side.clip, look, sources.get(request.source?)?))
+    })
 }
 
 impl LookTable {
@@ -73,7 +97,7 @@ impl LookTable {
     }
 
     pub fn get(&self, look: LookIx) -> Option<&Appearance> {
-        self.entries.get(look.0 as usize)?.as_ref()
+        self.entries.get(look.0 as usize)?.as_deref()
     }
 
     /// Builds the appearances `slot` needs that are missing or out of date (another source,
@@ -86,43 +110,173 @@ impl LookTable {
         sources: &Sources,
         luts: &LutCache,
     ) -> bool {
+        self.update(slot, program, sources, None, luts, |grade| {
+            Some(luts.settings(grade))
+        })
+    }
+
+    /// As [`LookTable::prepare`], for playback: never reads a LUT file. While a grade's LUT
+    /// isn't loaded, the clip keeps the look it has on the same source, in this table or (just
+    /// after an edit) in `before`'s program, and `loading` gets the file; call again once it is
+    /// loaded. A clip without a look yet gets none ([`LookTable::has_looks`]).
+    pub(crate) fn prepare_live(
+        &mut self,
+        slot: &Slot,
+        program: &Program,
+        sources: &Sources,
+        before: Option<(&Program, &LookTable)>,
+        luts: &LutCache,
+        loading: &mut Vec<PathBuf>,
+    ) -> bool {
+        self.update(slot, program, sources, before, luts, |grade| {
+            let settings = luts.try_settings(grade);
+            if settings.is_none()
+                && let Some(path) = &grade.lut
+                && !loading.contains(path)
+            {
+                loading.push(path.clone());
+            }
+            settings
+        })
+    }
+
+    /// Whether every file in `slot` that has a source has a look for it, if perhaps an earlier
+    /// one. True for a slot from another program, which gets none here.
+    pub(crate) fn has_looks(&self, slot: &Slot, sources: &Sources) -> bool {
+        slot.program != self.program
+            || files(slot, sources).all(|(_, look, source)| {
+                let entry = &self.entries[look.0 as usize];
+                entry.as_ref().is_some_and(|a| a.source == source.id)
+            })
+    }
+
+    /// Whether [`LookTable::prepare`] has nothing to do for `slot`.
+    pub(crate) fn is_ready(
+        &self,
+        slot: &Slot,
+        program: &Program,
+        sources: &Sources,
+        luts: &LutCache,
+    ) -> bool {
+        slot.program != self.program
+            || files(slot, sources).all(|(_, look, source)| {
+                program
+                    .grade(look)
+                    .is_none_or(|grade| self.is_current(look, source.id, grade, luts))
+            })
+    }
+
+    /// Whether the entry of `look` is made for `source` from the grade as it is now.
+    fn is_current(
+        &self,
+        look: LookIx,
+        source: SourceId,
+        (grade, rev): (Option<&GradeParams>, u64),
+        luts: &LutCache,
+    ) -> bool {
+        let entry = self.entries[look.0 as usize].as_ref();
+        // Its file may hold another LUT by now, or one at last.
+        let lut = grade.and_then(|g| g.lut.as_deref());
+        let has_lut = |a: &Appearance| {
+            let now = lut.and_then(|path| luts.peek(path));
+            now.is_none_or(|now| same_lut(a.grade.lut.as_ref().map(|l| &l.lut), now.as_ref()))
+        };
+        entry.is_some_and(|a| a.source == source && a.rev == rev && has_lut(a))
+    }
+
+    /// `settings` turns a grade into settings, or says `None` to keep the look the clip has.
+    fn update(
+        &mut self,
+        slot: &Slot,
+        program: &Program,
+        sources: &Sources,
+        before: Option<(&Program, &LookTable)>,
+        luts: &LutCache,
+        mut settings: impl FnMut(&GradeParams) -> Option<GradeSettings>,
+    ) -> bool {
         if slot.program != self.program || program.id() != self.program {
             return false;
         }
         let mut changed = false;
-        for side in slot.layers.iter().flat_map(|l| l.sides()) {
-            let Input::File { picture, look, .. } = side.input else {
-                continue;
-            };
-            let Some(source) = slot
-                .requests
-                .get(usize::from(picture.0))
-                .and_then(|r| r.source)
-                .and_then(|id| sources.get(id))
-            else {
-                continue;
-            };
+        for (clip, look, source) in files(slot, sources) {
             let Some((grade, rev)) = program.grade(look) else {
                 continue;
             };
-            let current = self.entries[look.0 as usize]
-                .as_ref()
-                .is_some_and(|a| a.rev == rev && a.source == source.id);
-            if current {
+            if self.is_current(look, source.id, (grade, rev), luts) {
                 continue;
             }
-            let grade = grade.map(|g| luts.settings(g)).unwrap_or_default();
+            let ix = look.0 as usize;
+            let grade = match grade.map(&mut settings) {
+                None => GradeSettings::default(),
+                Some(Some(settings)) => settings,
+                Some(None) => {
+                    let on_source = |a: &Arc<Appearance>| a.source == source.id;
+                    if !self.entries[ix].as_ref().is_some_and(on_source) {
+                        self.entries[ix] = before.and_then(|(program, looks)| {
+                            let look = program.look_of(clip)?;
+                            let entry = looks.entries.get(look.0 as usize)?;
+                            entry.clone().filter(on_source)
+                        });
+                        changed |= self.entries[ix].is_some();
+                    }
+                    continue;
+                }
+            };
             let lut_id = grade.lut.as_ref().map(|l| self.lut_id(&l.lut));
-            self.entries[look.0 as usize] = Some(Appearance {
+            self.entries[ix] = Some(Arc::new(Appearance {
                 rev,
                 source: source.id,
                 color: source.resolved.color.clone(),
                 grade,
                 lut_id,
-            });
+            }));
             changed = true;
         }
         changed
+    }
+
+    /// Replaces the grade of `look`, keeping its source and color (a grade being dragged).
+    /// Without an appearance yet, nothing happens.
+    pub(crate) fn regrade(&mut self, look: LookIx, grade: GradeSettings) {
+        let lut_id = grade.lut.as_ref().map(|l| self.lut_id(&l.lut));
+        if let Some(Some(entry)) = self.entries.get_mut(look.0 as usize) {
+            *entry = Arc::new(Appearance {
+                rev: next_rev(),
+                source: entry.source,
+                color: entry.color.clone(),
+                grade,
+                lut_id,
+            });
+        }
+    }
+
+    /// Every look without its grade: the source's colors only.
+    pub(crate) fn ungraded(&self) -> LookTable {
+        let mut table = self.clone();
+        for i in 0..table.entries.len() {
+            table.regrade(LookIx(i as u32), GradeSettings::default());
+        }
+        table
+    }
+
+    /// Takes `look` from `other`, a table of the same program.
+    pub(crate) fn copy_from(&mut self, look: LookIx, other: &LookTable) {
+        if other.program == self.program
+            && let Some(Some(a)) = other.entries.get(look.0 as usize)
+            && let Some(entry) = self.entries.get_mut(look.0 as usize)
+        {
+            *entry = Some(Arc::clone(a));
+        }
+    }
+
+    /// Uses the IDs `other` gave LUTs this table hasn't seen, so a backend doesn't upload the
+    /// same LUT again.
+    pub(crate) fn know_luts_of(&mut self, other: &LookTable) {
+        for (lut, id) in &other.luts {
+            if lut.strong_count() > 0 && !self.luts.iter().any(|(l, _)| l.ptr_eq(lut)) {
+                self.luts.push((lut.clone(), *id));
+            }
+        }
     }
 
     fn lut_id(&mut self, lut: &Arc<Lut3d>) -> LutId {

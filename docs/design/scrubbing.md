@@ -41,7 +41,7 @@ Expected: obsolete work stops within the current packet/frame operation. Tests: 
 
 ## 3. Bounded PTS history
 
-`fc-playback/src/history.rs`, owned by the decode thread: a preallocated bounded LRU plus a per-source ordered PTS index.
+`fc-playback/src/plan/history.rs`, owned by the decode thread: a preallocated bounded LRU plus a per-source ordered PTS index.
 
 ```rust
 struct Entry { source: SourceId, pts: Time, next_pts: Option<Time>, serial: u64, frame: FrameLease, bytes: u64 }
@@ -107,5 +107,7 @@ Report p50/p95, preview gaps, cancellation latency, decodes per request. Headles
 4. CPU history, then hardware reservations and bounded history.
 5. Present-time grades and structural queue reuse.
 6. Adaptive keyframe previews, then native shuttle rates.
+
+Landed: 1 to 5. The history (`fc-playback/src/plan/history.rs`) keeps every picture a decoder returned or the cursor went past; the hidden preroll of a seek isn't in it yet, because providers don't hand it out, so the first step back over a stretch that was never shown still decodes.
 
 After each engine stage run the exclusive 90 s `cuts` benches at 24 and 60 fps; for the final candidate, three warm passes per profile plus a sustained run.

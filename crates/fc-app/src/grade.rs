@@ -1,14 +1,14 @@
 //! The Color inspector's model: a clip's grade as slider values, saved on the clip as one
 //! versioned `framecut.grade` operation (see `fc_playback::grade`).
 //!
-//! A slider drag changes only live values, which the viewer previews by regrading the frame on
-//! screen; releasing the slider applies one [`Edit::SetOperations`], so each drag is one undo
+//! A slider drag changes only live values, which the engine shows on the frames it draws
+//! ([`crate::grading`]); releasing the slider applies one [`Edit::SetOperations`], so each drag is one undo
 //! step. Other operations on the clip, including ones this build does not know, keep their
 //! order and contents, and so do fields of the grade a newer build added.
 
 use fc_core::ClipId;
 use fc_playback::grade::{GRADE_KIND, GRADE_VERSION, GradeParams};
-use fc_timeline::{Clip, Edit, Operation, Project, Sequence};
+use fc_timeline::{Clip, Edit, Operation, Sequence};
 use serde_json::Value;
 
 /// One slider of the grade.
@@ -195,35 +195,6 @@ pub fn grade_edit(clip: &Clip, grade: &GradeParams) -> Option<Edit> {
     })
 }
 
-/// `project`'s sequence `seq` with every grade left out, for comparing against the source.
-/// Works on a copy; the project is not changed.
-pub fn without_grades(project: &Project, seq: usize) -> Option<Sequence> {
-    let graded: Vec<(ClipId, Vec<Operation>)> = project
-        .sequence(seq)?
-        .tracks()
-        .flat_map(|t| t.clips())
-        .filter(|c| c.operations.iter().any(|o| o.kind == GRADE_KIND))
-        .map(|c| {
-            let ops = c
-                .operations
-                .iter()
-                .filter(|o| o.kind != GRADE_KIND)
-                .cloned()
-                .collect();
-            (c.id, ops)
-        })
-        .collect();
-    if graded.is_empty() {
-        return project.sequence(seq).cloned();
-    }
-    let mut copy = project.clone();
-    for (clip, operations) in graded {
-        // Locked tracks refuse edits; their clips keep their grade in the comparison.
-        let _ = copy.apply(seq, Edit::SetOperations { clip, operations });
-    }
-    copy.sequence(seq).cloned()
-}
-
 /// A slider being dragged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradeDrag {
@@ -307,7 +278,7 @@ impl GradeEditor {
 mod tests {
     use super::*;
     use fc_core::{FrameRate, Time};
-    use fc_timeline::{NewClip, TrackKind};
+    use fc_timeline::{NewClip, Project, TrackKind};
     use std::path::PathBuf;
 
     /// A project with one graded-nothing clip that carries an operation from a newer build.
@@ -462,21 +433,6 @@ mod tests {
             "the strip's dot goes with the grade"
         );
         assert!(grade_edit(clip(&p, id), &GradeParams::default()).is_none());
-    }
-
-    #[test]
-    fn bypass_copy_has_no_grades_and_leaves_the_project_alone() {
-        let (mut p, id) = project();
-        let g = GradeParams {
-            exposure: 1.0,
-            ..Default::default()
-        };
-        p.apply(0, grade_edit(clip(&p, id), &g).unwrap()).unwrap();
-        let plain = without_grades(&p, 0).unwrap();
-        assert!(GradeParams::from_operations(&plain.clip(id).unwrap().operations).is_none());
-        assert_eq!(plain.clip(id).unwrap().operations.len(), 1);
-        assert_eq!(clip_grade(clip(&p, id)), g);
-        assert_eq!(p.undo_label(), Some("Change effects"));
     }
 
     #[test]

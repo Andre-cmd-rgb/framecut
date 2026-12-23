@@ -5,7 +5,7 @@ use fc_core::ClipId;
 use fc_timeline::Clip;
 use fc_titles::{Align, Color, FadeCurve, SafeArea, Template, TitleSpec};
 use gpui::{
-    AnyElement, Context, Div, IntoElement, Role, SharedString, Stateful, Toggled, Window, div, img,
+    AnyElement, Context, Div, IntoElement, Role, SharedString, Stateful, Toggled, Window, div,
     prelude::*, px,
 };
 
@@ -90,17 +90,9 @@ impl Workspace {
             )
             .into_any_element();
         }
-        let tile = self.title.tile().map(|t| {
-            div()
-                .px_3()
-                .pt_1()
-                .pb_1()
-                .child(img(t.image.clone()).w(px(t.width)).h(px(t.height)))
-        });
         div()
             .flex()
             .flex_col()
-            .children(tile)
             .child(self.render_template(&spec, theme, cx))
             .child(self.render_text(clip.id, &spec, theme, window, cx))
             .child(self.render_style(&spec, theme, cx))

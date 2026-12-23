@@ -142,18 +142,18 @@ impl Cursor {
     ///
     /// After an error the cursor forgets its position, so the next call seeks instead of
     /// answering with the frame it held when decoding failed.
-    pub fn frame_at(&mut self, t: Time) -> Result<Option<VideoFrame>, MediaError> {
-        self.frame_at_with(t, &DecodeControl::none())
-    }
-
-    /// [`Cursor::frame_at`] that stops with [`MediaError::Cancelled`] once `control` is
-    /// cancelled, keeping what it decoded: the next call goes on from there.
+    ///
+    /// Stops with [`MediaError::Cancelled`] once `control` is cancelled, keeping what it
+    /// decoded: the next call goes on from there.
+    ///
+    /// Decoding forward, `passed` gets every frame gone past, with the time of the one after it.
     pub fn frame_at_with(
         &mut self,
         t: Time,
         control: &DecodeControl,
+        passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> Result<Option<VideoFrame>, MediaError> {
-        let result = self.advance(t, control);
+        let result = self.advance(t, control, passed);
         if self.session.info().path != self.path_shown {
             // The session changed how it decodes (hardware turned the stream down).
             self.path_shown = self.session.info().path.clone();
@@ -169,6 +169,7 @@ impl Cursor {
         &mut self,
         t: Time,
         control: &DecodeControl,
+        passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> Result<Option<VideoFrame>, MediaError> {
         let jump = match &self.current {
             None => true,
@@ -195,13 +196,16 @@ impl Cursor {
                 }
                 self.need_next = false;
             }
-            match &self.next {
-                Some(next) if next.pts <= t => {}
+            let next = match &self.next {
+                Some(next) if next.pts <= t => next.pts,
                 _ => break,
-            }
+            };
             // A consistent pair at every point a cancellation can stop this.
-            self.current = self.next.take();
+            let before = std::mem::replace(&mut self.current, self.next.take());
             self.need_next = true;
+            if let Some(before) = before {
+                passed(before, next);
+            }
         }
         Ok(self.current.clone())
     }
@@ -216,6 +220,15 @@ impl Cursor {
     /// when the frame after it can't be read.
     pub fn next_pts(&self) -> Option<Time> {
         self.next.as_ref().map(|f| f.pts)
+    }
+
+    /// When the current frame stops showing: at the next one, or after its own duration when
+    /// the next one can't be read. `None` for the last frame, which stays.
+    pub fn shows_until(&self) -> Option<Time> {
+        match &self.next_error {
+            Some(_) => self.current.as_ref().and_then(VideoFrame::end),
+            None => self.next_pts(),
+        }
     }
 
     /// What the cursor did since the last call, for traces.
@@ -340,7 +353,7 @@ mod tests {
     }
 
     fn at(c: &mut Cursor, t: Time) -> Result<Time, String> {
-        match c.frame_at(t) {
+        match c.frame_at_with(t, &DecodeControl::none(), &mut |_, _| {}) {
             Ok(frame) => Ok(frame.expect("a picture").pts),
             Err(e) => Err(e.to_string()),
         }

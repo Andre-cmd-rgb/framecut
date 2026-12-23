@@ -241,27 +241,13 @@ impl Workspace {
         };
         self.tl.seek_target = None;
         if let Some(TimelineDrag::Edge(_)) = &self.tl.drag {
-            let seq = self.previewed_program();
+            let seq = self.shown_sequence().clone();
             self.timeline_transport.load(Program::Timeline(seq));
             self.tl.edit.view.previewing = true;
             self.timeline_transport.scrub(at, SeekIntent::Dragging);
         } else {
             self.timeline_transport.seek(at);
         }
-    }
-
-    /// The timeline as the drag would leave it, without grades while they are compared with
-    /// the ungraded picture.
-    fn previewed_program(&self) -> Sequence {
-        let ungraded = self.grade.bypass.then(|| {
-            let mut copy = self.project.clone();
-            if let Some(edit) = self.drag_edit() {
-                copy.apply(self.seq, edit).ok()?;
-            }
-            crate::grade::without_grades(&copy, self.seq)
-        });
-        let shown = || self.shown_sequence().clone();
-        ungraded.flatten().unwrap_or_else(shown)
     }
 }
 
