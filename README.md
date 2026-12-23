@@ -64,7 +64,7 @@ Use the compact, squared-off feel of Zed. Thin dividers, flat neutral panels and
 └──────────────────────────────────────────────────────────────────────┘
 ~~~
 
-Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to play, **J / K / L** to shuttle and **← / →** to step. **Ctrl+Shift+C / Ctrl+Shift+V** copy a grade from shot to shot. Keep actions discoverable through tooltips and a command palette. Make each drag one undo step.
+Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to play, **J / K / L** to shuttle and **← / →** to step. **Alt+C / Alt+V** copy a grade from shot to shot. Keep actions discoverable through tooltips and a command palette. Make each drag one undo step.
 
 ## Media and delivery
 

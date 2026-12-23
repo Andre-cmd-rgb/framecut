@@ -892,7 +892,7 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `FadeInToPlayhead` / `FadeOutFromPlayhead` | `Clip: fade in to playhead` / `fade out from playhead` | |
 | `RemoveFades` / `ResetOpacity` / `ResetGain` | `Clip: remove fades` / `reset opacity` / `reset gain` | |
 | `ToggleWaveforms` | `Timeline: show waveforms (on / off)` | |
-| `CopyGrade` / `PasteGrade` | `Color: copy grade` / `paste grade` | `secondary-shift-c` / `secondary-shift-v` |
+| `CopyGrade` / `PasteGrade` | `Color: copy grade` / `paste grade` | `alt-c` / `alt-v` |
 | `ShowToolbox` | `Show toolbox` | |
 | `FocusTrackAbove` / `FocusTrackBelow` | `Focus track above` / `below` | `secondary-up` / `secondary-down` |
 | `RenameTrack` | `Track: rename` | `f2` |
@@ -966,7 +966,7 @@ The keys work in the `EDITOR` context, so in a text field `Ctrl+C`, `Ctrl+X` and
 
 ### 13.1 A grade
 
-Code: `fc-app/src/grade_copy.rs`.
+Code: `fc-app/src/grade_copy.rs`. `Alt+C` and `Alt+V`, as Resolve pastes attributes.
 
 - **Copy** takes the whole grade (balance, look, LUT, and fields a newer Framecut added) of the clip the Color inspector shows: the first selected video clip, else on the Color page the shot under the playhead. Not the input profile: it says how a file was recorded and belongs to the media.
 - **Paste** and **Reset** change every selected video clip as one undo step, or that one shot when none is selected. The pasted grade replaces the clip's own; its other effects stay.

@@ -150,8 +150,8 @@ commands! {
     TogglePreviewQuality, "Toggle preview quality (proxy / original)", [], EDITOR, Workspace::toggle_preview_quality;
     ToggleGradeBypass, "Color: compare with ungraded (before / after)", ["shift-d"], EDITOR, Workspace::toggle_grade_bypass;
     ChooseLut, "Color: choose LUT…", [], EDITOR, Workspace::choose_lut;
-    CopyGrade, "Color: copy grade", ["secondary-shift-c"], EDITOR, Workspace::copy_grade;
-    PasteGrade, "Color: paste grade", ["secondary-shift-v"], EDITOR, Workspace::paste_grade;
+    CopyGrade, "Color: copy grade", ["alt-c"], EDITOR, Workspace::copy_grade;
+    PasteGrade, "Color: paste grade", ["alt-v"], EDITOR, Workspace::paste_grade;
     ResetGrade, "Color: reset grade", [], EDITOR, Workspace::reset_grade;
     ResetBalance, "Color: reset balance (exposure, temperature, tint)", [], EDITOR, Workspace::reset_balance;
     ResetLook, "Color: reset look (contrast, saturation)", [], EDITOR, Workspace::reset_look;
