@@ -104,6 +104,16 @@ impl JobState {
             JobState::Cancelling => &[],
         }
     }
+
+    /// What `Enter` does on the row, or with `remove` `Del`: Remove, or Cancel while it runs.
+    pub fn key_action(&self, remove: bool) -> Option<RowAction> {
+        let mut actions = self.actions().iter().copied();
+        if remove {
+            actions.find(|a| matches!(a, RowAction::Remove | RowAction::Cancel))
+        } else {
+            actions.next()
+        }
+    }
 }
 
 /// A button of a queue row.

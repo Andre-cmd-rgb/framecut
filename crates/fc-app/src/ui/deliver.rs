@@ -9,16 +9,16 @@ use gpui::{
 };
 
 use crate::commands;
-use crate::delivery::{chroma_label, preset_summary};
+use crate::delivery::{cannot_write, chroma_label, preset_summary};
 use crate::export_checks::{Checked, Problem, Taken};
 use crate::export_queue::size_label;
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{out_timecode, rate_label, timecode};
-use crate::ui::focus::Control;
+use crate::ui::focus::{self, Control, Scrolls, show_focused_next};
 use crate::ui::{
-    TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, button, header_note, header_title, icon,
-    panel_header, primary_button, segment, segmented, tooltip,
+    TEXT, TEXT_SMALL, TEXT_XS, accent_text_button, action_tooltip, button, checkbox, header_note,
+    header_title, icon, panel_header, primary_button, segment, segmented, tooltip,
 };
 use crate::workspace::Workspace;
 
@@ -27,8 +27,9 @@ actions!(
     [PresetUp, PresetDown, RowUp, RowDown, RowRun, RowRemove]
 );
 
-/// Key contexts of the preset list and the queue, deeper than `Editor`: while one has the
-/// keyboard its keys go to it, and every other key still to the editor.
+/// Key contexts of the preset list and the queue, besides that of a control: while one has the
+/// keyboard its keys go to it, and every other key still to the editor. Each is one stop for
+/// Tab, on its current row: arrows move to another.
 pub const PRESETS: &str = "ExportPresets";
 pub const QUEUE: &str = "ExportQueue";
 
@@ -70,8 +71,10 @@ pub fn section(theme: &Theme) -> Div {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     text: String,
-    /// More about it, which may be long: cut to two lines, all of it in the tooltip.
-    detail: Option<String>,
+    /// More about it, under it, and what its tooltip says.
+    detail: Option<(String, String)>,
+    /// Finding the clips' files again solves it.
+    relink: bool,
     /// Stops the export. Without it the line only informs.
     blocks: bool,
     error: bool,
@@ -82,6 +85,7 @@ impl Line {
         Line {
             text: text.into(),
             detail: None,
+            relink: false,
             blocks: true,
             error: true,
         }
@@ -103,12 +107,12 @@ impl Line {
 }
 
 /// What the page says about the export it describes. `unavailable` is why this machine can't
-/// write the preset, `Some(None)` while that isn't known yet.
-fn lines(checked: Option<&Checked>, unavailable: Option<Option<String>>) -> Vec<Line> {
+/// write the preset, for the user and in full, `Some(None)` while that isn't known yet.
+fn lines(checked: Option<&Checked>, unavailable: Option<Option<(String, String)>>) -> Vec<Line> {
     let mut lines = Vec::new();
     match unavailable {
-        Some(Some(reason)) => lines.push(Line {
-            detail: Some(reason),
+        Some(Some(why)) => lines.push(Line {
+            detail: Some(why),
             ..Line::error("This computer can't write this preset.")
         }),
         Some(None) => lines.push(Line::wait("Checking encoders\u{2026}")),
@@ -121,7 +125,10 @@ fn lines(checked: Option<&Checked>, unavailable: Option<Option<String>>) -> Vec<
         if p.is_temporary() {
             Line::wait(p.text())
         } else {
-            Line::error(p.text())
+            Line {
+                relink: matches!(p, Problem::Offline(_) | Problem::Unreadable(_)),
+                ..Line::error(p.text())
+            }
         }
     }));
     if let (Some(output), Some(taken)) = (&checked.output, checked.taken) {
@@ -174,6 +181,7 @@ fn blocked(d: Stateful<Div>, why: Option<&str>, tip: &str, keys: Option<String>)
         Some(why) => d
             .opacity(0.45)
             .cursor_default()
+            .aria_description(why.to_string())
             .tooltip(tooltip(why.to_string(), None)),
         None => d.tooltip(tooltip(tip.to_string(), keys)),
     }
@@ -194,7 +202,7 @@ impl Workspace {
         let chosen = self.deliver.preset();
         let unavailable = match self.deliver.presets.status(chosen, rate) {
             None => Some(None),
-            Some(s) if !s.is_available() => Some(Some(s.reason())),
+            Some(s) if !s.is_available() => Some(Some((cannot_write(s, rate), s.reason()))),
             Some(_) => None,
         };
         let lines = lines(self.deliver.checked.as_ref(), unavailable);
@@ -230,6 +238,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .scrolls_to_controls(&self.deliver.scroll)
                     .child(
                         section(theme)
                             .child(section_title("PRESET", theme))
@@ -276,12 +285,30 @@ impl Workspace {
                             if e.hardware { "hardware" } else { "software" }
                         )),
                     ),
-                    None => ("Unavailable".to_string(), theme.error, Some(s.reason())),
+                    None => (
+                        "Unavailable".to_string(),
+                        theme.error,
+                        Some(format!("{}\n{}", cannot_write(s, rate), s.reason())),
+                    ),
                 },
             };
             let hover = theme.hover;
+            let name = match badge.as_str() {
+                "" => preset.label().to_string(),
+                badge => format!("{}, {badge}", preset.label()),
+            };
             div()
                 .id(("preset", i))
+                .map(|d| {
+                    if active {
+                        d.control(Role::RadioButton, name, theme.accent_text)
+                            .key_context(format!("{} {PRESETS}", focus::CONTEXT).as_str())
+                            .track_focus(&self.deliver.preset_focus)
+                    } else {
+                        d.role(Role::RadioButton).aria_label(name)
+                    }
+                })
+                .aria_toggled(Toggled::from(active))
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -364,14 +391,21 @@ impl Workspace {
         });
         div()
             .id("presets")
-            .key_context(PRESETS)
-            .track_focus(&self.deliver.preset_focus)
-            .on_action(cx.listener(|this, _: &PresetUp, _, cx| this.step_export_preset(false, cx)))
-            .on_action(cx.listener(|this, _: &PresetDown, _, cx| this.step_export_preset(true, cx)))
-            // After the editor took the keyboard for itself on this click.
+            .role(Role::RadioGroup)
+            .aria_label("Preset")
+            .on_action(cx.listener(|this, _: &PresetUp, window, cx| {
+                this.step_export_preset(false, cx);
+                show_focused_next(window);
+            }))
+            .on_action(cx.listener(|this, _: &PresetDown, window, cx| {
+                this.step_export_preset(true, cx);
+                show_focused_next(window);
+            }))
+            // After the editor took the keyboard for itself on this click, and not again.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    window.prevent_default();
                     window.focus(&this.deliver.preset_focus, cx);
                     cx.notify();
                 }),
@@ -518,58 +552,50 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let there = self.deliver.checked.as_ref().and_then(|c| c.there.clone());
         let replace = self.deliver.replace.is_some();
-        let accent = theme.accent;
         div()
             .flex()
             .flex_col()
             .gap(px(3.))
             .text_size(px(TEXT_XS))
-            .children(lines.iter().map(|l| {
-                div()
+            .children(lines.iter().enumerate().map(|(i, l)| {
+                let text = div()
+                    .flex_1()
+                    .min_w_0()
                     .text_color(if l.error { theme.error } else { theme.text_dim })
-                    .child(l.text.clone())
-            }))
-            .children(lines.iter().enumerate().filter_map(|(i, l)| {
-                let detail = l.detail.clone()?;
-                Some(
-                    div()
-                        .id(("export-line-detail", i))
-                        .text_ellipsis()
-                        .line_clamp(2)
-                        .text_color(theme.text_dim)
-                        .child(detail.clone())
-                        .tooltip(tooltip(detail, None)),
-                )
+                    .child(l.text.clone());
+                let line = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(text)
+                    .when(l.relink, |d| {
+                        d.child(
+                            accent_text_button(("export-relink", i), "Relink\u{2026}", theme)
+                                .h(px(24.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.relink_for_export(window, cx)
+                                })),
+                        )
+                    });
+                div()
+                    .child(line)
+                    .when_some(l.detail.clone(), |d, (detail, all)| {
+                        d.child(
+                            div()
+                                .id(("export-line-detail", i))
+                                .text_color(theme.text_dim)
+                                .child(detail)
+                                .tooltip(tooltip(all, None)),
+                        )
+                    })
             }))
             .when_some(there, |d, there| {
                 d.child(
-                    div()
-                        .id("replace-file")
-                        .control(Role::CheckBox, "Replace it instead", theme.accent_text)
-                        .aria_toggled(Toggled::from(replace))
-                        // Room for the focus ring, with the box in line with the text above.
+                    // Room for the focus ring, with the box in line with the text above.
+                    checkbox("replace-file", "Replace it instead", replace, theme)
                         .mx(px(-4.))
                         .px_1()
-                        .rounded(px(3.))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .size(px(13.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.))
-                                .border_1()
-                                .border_color(if replace { accent } else { theme.text_dim })
-                                .when(replace, |d| {
-                                    d.bg(accent).child(icon(Icon::Check, 10., theme.on_accent))
-                                }),
-                        )
-                        .child("Replace it instead")
+                        .h(px(24.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let ticked = this.deliver.replace.is_none();
                             this.deliver.replace = ticked.then(|| there.clone());
@@ -792,6 +818,30 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Action;
+
+    #[test]
+    fn the_lists_have_their_keys_to_themselves() {
+        use crate::ui::focus::LeaveControl;
+        use crate::ui::focus::keymap::does;
+        let presets = format!("{} {PRESETS}", focus::CONTEXT);
+        let presets = ["Workspace", "Editor", &presets];
+        assert_eq!(does("up", &presets), Some(PresetUp.name()));
+        assert_eq!(does("down", &presets), Some(PresetDown.name()));
+        let row = format!("{} {QUEUE}", focus::CONTEXT);
+        let row = ["Workspace", "Editor", &row];
+        assert_eq!(does("enter", &row), Some(RowRun.name()));
+        assert_eq!(does("delete", &row), Some(RowRemove.name()));
+        for contexts in [&presets, &row] {
+            assert_eq!(does("space", contexts), None);
+            assert_eq!(does("escape", contexts), Some(LeaveControl.name()));
+        }
+        // A button of the row is pressed itself; the rest is about its row, never a clip.
+        let button = [row[0], row[1], row[2], focus::CONTEXT];
+        assert_eq!(does("enter", &button), None);
+        assert_eq!(does("delete", &button), Some(RowRemove.name()));
+        assert_eq!(does("up", &button), Some(RowUp.name()));
+    }
 
     fn checked() -> Checked {
         Checked {
@@ -816,12 +866,16 @@ mod tests {
         let mut c = checked();
         c.problems = vec![Problem::Offline(vec!["a.mov".into()]), Problem::Reading(2)];
         c.assumed = vec!["b.mov".into(), "c.mov".into()];
-        let all = lines(Some(&c), Some(Some("no encoder".into())));
+        let why = ("No card.".to_string(), "x265: no encoder".to_string());
+        let all = lines(Some(&c), Some(Some(why.clone())));
         let blocks: Vec<bool> = all.iter().map(|l| l.blocks).collect();
         let errors: Vec<bool> = all.iter().map(|l| l.error).collect();
         assert_eq!(blocks, [true, true, true, false]);
         assert_eq!(errors, [true, true, false, false]);
-        assert_eq!(all[0].detail.as_deref(), Some("no encoder"));
+        assert_eq!(all[0].detail, Some(why));
+        // Only missing files are looked for again.
+        let relink: Vec<bool> = all.iter().map(|l| l.relink).collect();
+        assert_eq!(relink, [false, true, false, false]);
         assert_eq!(all[3].text, "The colors of 2 clips are a guess.");
         // Not known yet: no error, but no export either.
         let all = lines(Some(&checked()), Some(None));

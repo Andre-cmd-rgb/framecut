@@ -48,7 +48,9 @@ pub enum HardwarePreference {
 /// audio priming and padding), pictures that can't be decoded because the stream or a seek
 /// starts between them and their references (leading B-frames of an open group of pictures),
 /// packets without data, tags and padding around the frames of a file that is nothing but
-/// frames (MP3), and the real end of the stream.
+/// frames (MP3), sound whose last packet is cut in a container that doesn't list its packets
+/// (a recording that was stopped, a WAV file without its length), and the real end of the
+/// stream.
 ///
 /// What a decoder can't see is not reported either: flipped bits that still decode to a
 /// (wrong) picture, and damage inside pictures a GPU decodes, which drivers don't tell. Use

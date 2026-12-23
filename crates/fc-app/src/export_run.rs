@@ -14,12 +14,14 @@ use std::time::Duration;
 use fc_core::MediaId;
 use fc_export::{
     CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, MayReplace,
+    PresetStatus, ProblemKind,
 };
 use fc_media::ProviderRegistry;
 use fc_platform::FileId;
 use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::{PowerProfile, PreviewCeiling};
 
+use crate::delivery::cannot_write;
 use crate::export_checks::{
     CheckCache, Checked, Known, MediaFacts, Problem, Request, Snapshot, check, is_protected,
 };
@@ -308,12 +310,33 @@ pub fn refusals(
     let (job, context) = job(request, output, replaces, new, providers, profile);
     match fc_export::preflight(&job, &context, &CancelToken::new()) {
         Ok(found) => {
-            let text = |p: &fc_export::Problem| Problem::Refused(p.to_string());
+            let text = |p: &fc_export::Problem| {
+                let encoder =
+                    (p.kind == ProblemKind::Encoder).then(|| no_encoder(request, &context));
+                Problem::Refused(encoder.flatten().unwrap_or_else(|| p.to_string()))
+            };
             found.problems.iter().map(text).collect()
         }
         // Only a cancel ends it early, and nobody has this token.
         Err(e) => vec![Problem::Refused(e.to_string())],
     }
+}
+
+/// Why no encoder of this machine writes what `request` asks for, for the user. What each
+/// encoder said goes to the log.
+fn no_encoder(request: &Request, context: &ExportContext) -> Option<String> {
+    let (preset, rate) = (request.preset, request.snapshot.sequence.frame_rate());
+    let video = preset.writer_spec(rate).video;
+    let prefs = context.encode_preferences();
+    let status = PresetStatus {
+        preset,
+        probe: context.providers.probe_encoder(&video, &prefs),
+    };
+    if status.is_available() {
+        return None;
+    }
+    log::warn!("{preset} can't be exported here: {}", status.reason());
+    Some(cannot_write(&status, rate))
 }
 
 /// Checks and runs the export; returns how it ended.
@@ -355,6 +378,12 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     tell(RunEvent::Output(output.clone()));
 
     let (job, context) = job(&request, output, replaces, new_files, providers, profile);
+    if let Some(why) = no_encoder(&request, &context) {
+        if shared.control().cancelled {
+            return ExportEvent::Cancelled;
+        }
+        return ExportEvent::Failed(why);
+    }
     let handle = {
         // Held while the job starts, so a cancel comes either before it or reaches it.
         let mut control = shared.control();
@@ -633,6 +662,37 @@ mod tests {
             found[0].contains("theme.wav") && found[0].ends_with('.'),
             "{found:?}"
         );
+    }
+
+    /// Neither the press nor a row of the queue shows what encoders say.
+    #[test]
+    fn a_machine_without_an_encoder_is_told_so_in_plain_words() {
+        let dir = TempDir::new("run-no-encoder");
+        let request = request(dir.path(), 1);
+        let rate = FrameRate::FPS_24;
+        let probe = ProviderRegistry::new()
+            .probe_encoder(&request.preset.writer_spec(rate).video, &Default::default());
+        let preset = request.preset;
+        let plain = cannot_write(&PresetStatus { preset, probe }, rate);
+        let output = dir.path().join("Trip.mov");
+        let found = refusals(&request, output, false, ProviderRegistry::new(), profile());
+        assert_eq!(found, [Problem::Refused(plain.clone())]);
+
+        let (tx, rx) = channel();
+        let start_ = Start {
+            request,
+            protected: Arc::new([]),
+            new_files: NewFiles::default(),
+            current: None,
+            providers: ProviderRegistry::new(),
+            profile: profile(),
+            launch: NEVER,
+        };
+        let _running = start(start_, move |e| {
+            let _ = tx.send(e);
+        });
+        assert!(matches!(finish(&rx).2, ExportEvent::Failed(why) if why == plain));
+        assert_eq!(files(dir.path()), [""; 0]);
     }
 
     #[test]

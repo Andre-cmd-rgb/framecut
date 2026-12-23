@@ -2,6 +2,7 @@
 //! pictures whose number can be read back, with what the writer never makes itself
 //! (B-frames, open groups of pictures, edit lists, missing color tags).
 
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -70,12 +71,16 @@ pub struct Clip {
 }
 
 /// What the clip is written as: a container with a full index at once, one that finds its
-/// index with the first seek, and one without.
+/// index with the first seek, ones without, one that can't seek to before its first packet
+/// and one without a header; and just the stream, without any times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     Mov,
     Matroska,
     MpegTs,
+    Avi,
+    MpegPs,
+    Raw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,10 +171,17 @@ impl Clip {
             Container::Mov => ("mov", c"mov"),
             Container::Matroska => ("mkv", c"matroska"),
             Container::MpegTs => ("ts", c"mpegts"),
+            Container::Avi => ("avi", c"avi"),
+            Container::MpegPs => ("mpg", c"mpeg"),
+            Container::Raw if self.encoder == Encoder::H264 => ("h264", c"h264"),
+            Container::Raw => ("hevc", c"hevc"),
         };
         let file = TempFile::new(&format!("{name}.{extension}"));
-        // Transport streams have no header for the parameter sets.
-        let global = self.container != Container::MpegTs;
+        // The others have no header for the parameter sets.
+        let global = matches!(
+            self.container,
+            Container::Mov | Container::Matroska | Container::Avi
+        );
         let cand = self.candidate();
         let video = self.encoding();
         let OpenEncoder { ctx, pix, .. } =
@@ -302,10 +314,16 @@ fn picture(video: &VideoEncoding, pix: ffi::AVPixelFormat, n: i64) -> OwnedFrame
     frame
 }
 
-/// One MOV file with the pictures of `files`, clips of one codec and size, one after another,
-/// and the parameter sets of each.
+/// One file like `files` (MOV or MPEG-TS) with their pictures, clips of one codec and size,
+/// one after another, and the parameter sets of each.
 pub fn join(files: &[&Path], name: &str) -> TempFile {
-    let out = TempFile::new(&format!("{name}.mov"));
+    let ts = files[0].extension().is_some_and(|e| e == "ts");
+    let (extension, muxer) = if ts {
+        ("ts", c"mpegts")
+    } else {
+        ("mov", c"mov")
+    };
+    let out = TempFile::new(&format!("{name}.{extension}"));
     // SAFETY: a muxer of our own, given packets of open inputs; every result is checked.
     unsafe {
         let c_path = crate::c_path(&out).unwrap();
@@ -313,7 +331,7 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
         let r = ffi::avformat_alloc_output_context2(
             &mut oc,
             ptr::null(),
-            c"mov".as_ptr(),
+            muxer.as_ptr(),
             c_path.as_ptr(),
         );
         assert!(r >= 0, "{}", av_err(r));
@@ -358,6 +376,76 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
         ffi::avformat_free_context(oc);
     }
     out
+}
+
+/// Two seconds of a rising tone at 48 kHz, mono, in a file with nothing else. `None` (with a
+/// note) when this FFmpeg build lacks the encoder.
+pub fn tone(encoder: &CStr, muxer: &CStr, name: &str) -> Option<TempFile> {
+    crate::init();
+    let file = TempFile::new(name);
+    // SAFETY: an encoder and a muxer of our own, given frames that hold what they say; every
+    // result is checked.
+    unsafe {
+        let codec = ffi::avcodec_find_encoder_by_name(encoder.as_ptr());
+        if codec.is_null() {
+            eprintln!("skipping: no encoder {encoder:?}");
+            return None;
+        }
+        let enc = CodecCtx(ffi::avcodec_alloc_context3(codec));
+        let c = &mut *enc.0;
+        c.sample_fmt = ffi::AVSampleFormat::AV_SAMPLE_FMT_S16;
+        c.sample_rate = 48_000;
+        c.time_base = ffi::AVRational {
+            num: 1,
+            den: 48_000,
+        };
+        ffi::av_channel_layout_default(&mut c.ch_layout, 1);
+        let r = ffi::avcodec_open2(enc.0, codec, ptr::null_mut());
+        assert!(r >= 0, "{}", av_err(r));
+        let c_path = crate::c_path(&file).unwrap();
+        let mut oc = ptr::null_mut();
+        let r = ffi::avformat_alloc_output_context2(
+            &mut oc,
+            ptr::null(),
+            muxer.as_ptr(),
+            c_path.as_ptr(),
+        );
+        assert!(r >= 0, "{}", av_err(r));
+        let st = ffi::avformat_new_stream(oc, ptr::null());
+        assert!(ffi::avcodec_parameters_from_context((*st).codecpar, enc.0) >= 0);
+        (*st).time_base = c.time_base;
+        assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
+        assert!(ffi::avformat_write_header(oc, ptr::null_mut()) >= 0);
+        let len = i64::from(c.frame_size);
+        let pkt = Packet::alloc();
+        for i in 0..=96_000 / len {
+            let frame = OwnedFrame::alloc();
+            let f = &mut *frame.0;
+            (f.format, f.sample_rate) = (c.sample_fmt as i32, c.sample_rate);
+            (f.nb_samples, f.pts) = (c.frame_size, i * len);
+            assert!(ffi::av_channel_layout_copy(&mut f.ch_layout, &c.ch_layout) >= 0);
+            assert!(ffi::av_frame_get_buffer(frame.0, 0) >= 0);
+            for n in 0..len {
+                let t = (i * len + n) as f64 / 48_000.0;
+                let v = (t * (300.0 + 200.0 * t) * std::f64::consts::TAU).sin();
+                (f.data[0] as *mut i16)
+                    .add(n as usize)
+                    .write((v * 12_000.0) as i16);
+            }
+            let last = i == 96_000 / len;
+            let input = if last { ptr::null() } else { frame.0 };
+            assert!(ffi::avcodec_send_frame(enc.0, input) >= 0);
+            while ffi::avcodec_receive_packet(enc.0, pkt.0) >= 0 {
+                ffi::av_packet_rescale_ts(pkt.0, c.time_base, (*st).time_base);
+                let r = ffi::av_interleaved_write_frame(oc, pkt.0);
+                assert!(r >= 0, "{}", av_err(r));
+            }
+        }
+        assert!(ffi::av_write_trailer(oc) >= 0);
+        ffi::avio_closep(&mut (*oc).pb);
+        ffi::avformat_free_context(oc);
+    }
+    Some(file)
 }
 
 /// A packet as the demuxer returns it.

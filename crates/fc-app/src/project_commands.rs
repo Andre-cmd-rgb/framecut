@@ -447,6 +447,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // What is saved stays a step to come back to.
+        self.values.keys.forget_last();
         let mut project = self.project.clone();
         let was = project.id();
         project.set_id(id.unwrap_or_else(|| self.identity_for(&path, to)));
