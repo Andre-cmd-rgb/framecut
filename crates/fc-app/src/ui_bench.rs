@@ -17,7 +17,7 @@
 //! - `selected`: the scroll with every clip selected.
 //! - `media`: trackpad swipes through the media browser.
 //! - `shots`: trackpad swipes along the Color page's shots.
-//! - `title`: typing into the first title.
+//! - `title`: typing into the first title that can be edited.
 //!
 //! ```text
 //! framecut-ui-bench: scenario=scrub frames=241 input_ms_p50=1.90 input_ms_p95=2.60 ...
@@ -37,6 +37,7 @@ use gpui::{
 
 use crate::commands;
 use crate::stats::{self, Record};
+use crate::titles::editable_title;
 use crate::ui::HEADER;
 use crate::ui::shots::SHOTS_H;
 use crate::ui::timeline::{RULER_H, VIDEO_ROW};
@@ -50,8 +51,8 @@ const FRAMES: u32 = 240;
 const EVENTS_PER_FRAME: u32 = 4;
 /// Frames for one sweep of a scrub across the lanes and back.
 const SWEEP: u32 = 120;
-/// Zoom steps (×1.5 each) for the zoomed scenarios.
-const ZOOM_STEPS: u32 = 5;
+/// Seconds of film the zoomed scenarios show at most, however long the film is.
+const IN_VIEW: f64 = 20.0;
 
 pub fn requested() -> bool {
     std::env::var_os("FRAMECUT_UI_BENCH").is_some()
@@ -188,15 +189,13 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
         window.dispatch_action(page, cx);
         window.dispatch_action(Box::new(commands::ZoomToFit), cx);
         if scenario.zoomed() {
-            for _ in 0..ZOOM_STEPS {
+            let film = ws.read(cx).sequence().duration();
+            for _ in 0..zoom_steps(film.as_secs_f64()) {
                 window.dispatch_action(Box::new(commands::ZoomIn), cx);
             }
         }
         if scenario == Scenario::Selected {
             window.dispatch_action(Box::new(commands::SelectAll), cx);
-        }
-        if scenario == Scenario::Title {
-            ws.update(cx, |ws, cx| type_into_a_title(ws, window, cx));
         }
         // They run after this step: what is to be held is where the next frame draws it.
         b.zoomed = true;
@@ -204,7 +203,10 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
         return;
     }
     if b.frame == 0 {
-        let Some(grab) = grab(scenario, ws.read(cx), lanes) else {
+        // Not before its page is drawn: changing pages takes the caret away.
+        let ready = scenario != Scenario::Title
+            || ws.update(cx, |ws, cx| type_into_a_title(ws, window, cx));
+        let Some(grab) = grab(scenario, ws.read(cx), lanes).filter(|_| ready) else {
             b.index += 1;
             b.zoomed = false;
             window.on_next_frame(move |window, cx| step(b, window, cx));
@@ -253,16 +255,21 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
     window.on_next_frame(move |window, cx| step(b, window, cx));
 }
 
-/// Puts the caret into the first title on the timeline.
-fn type_into_a_title(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+/// How often to zoom in, from a film of `secs` seconds that fits, by 1.5 each time.
+fn zoom_steps(secs: f64) -> u32 {
+    (secs / IN_VIEW).log(1.5).ceil().max(0.0) as u32
+}
+
+/// Puts the caret into the first title on the timeline, if there is one.
+fn type_into_a_title(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> bool {
     let mut clips = ws.sequence().tracks().flat_map(|t| t.clips());
-    let title = clips.find(|c| c.generator.as_ref().is_some_and(|g| g.is_title()));
-    let Some(title) = title.map(|c| c.id) else {
-        return;
-    };
+    let title = clips.find(|c| editable_title(c).is_some()).map(|c| c.id);
     drop(clips);
-    ws.select_clip(title, false, cx);
-    ws.edit_title_text(window, cx);
+    if let Some(title) = title {
+        ws.select_clip(title, false, cx);
+        ws.edit_title_text(window, cx);
+    }
+    title.is_some()
 }
 
 /// Where the scrub is after `frame` frames and `event` events of the next: a triangle wave
@@ -481,6 +488,15 @@ fn summary(scenario: Scenario, records: &[Record], elapsed: Duration) -> String 
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn zoomed_scenarios_show_as_much_of_a_long_film_as_of_a_short_one() {
+        for secs in [30.0, 160.0, 800.0, 4000.0, 7200.0] {
+            let shown = secs / 1.5f64.powi(zoom_steps(secs) as i32);
+            assert!(shown <= IN_VIEW && shown > IN_VIEW / 1.5, "{secs}: {shown}");
+        }
+        assert_eq!((zoom_steps(5.0), zoom_steps(0.0)), (0, 0), "all in view");
+    }
 
     #[test]
     fn scrubs_sweep_the_middle_of_the_lanes_and_percentiles_pick_ranks() {
