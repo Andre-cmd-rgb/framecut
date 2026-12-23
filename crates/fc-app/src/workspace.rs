@@ -1098,6 +1098,7 @@ impl Workspace {
         }
         self.prune_head_frames();
         self.follow_rate();
+        self.follow_bad_luts(cx);
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();

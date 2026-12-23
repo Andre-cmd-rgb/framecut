@@ -17,6 +17,7 @@ use crate::alerts::AlertKind;
 use crate::images::{Picture, render_image};
 use crate::imports::{Imports, Purpose, failure_reason};
 use crate::library::{self, Arrival, Footage, LibraryEvent, ON_DEMAND, Reconciled};
+use crate::lut_files::BadLuts;
 use crate::media::{MediaItem, SourceState};
 use crate::profiles::ProfileDialog;
 use crate::relink::RelinkReview;
@@ -51,8 +52,8 @@ pub struct MediaBin {
     pub focus: FocusHandle,
     /// Projects opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
-    /// The first LUT file of the project's grades that can't be used, and the look for it.
-    pub(crate) missing_lut: Option<PathBuf>,
+    /// The LUT files of the project's grades that can't be used, and the look for them.
+    pub(crate) bad_luts: BadLuts,
     pub(crate) lut_task: Option<Task<()>>,
     /// Looks whether the project's files changed on disk (`sources.rs`).
     pub(crate) look_task: Option<Task<()>>,
@@ -72,7 +73,7 @@ impl MediaBin {
             lines: None,
             focus: cx.focus_handle().tab_stop(true),
             recent,
-            missing_lut: None,
+            bad_luts: BadLuts::new(),
             lut_task: None,
             look_task: None,
         }
@@ -87,7 +88,7 @@ impl MediaBin {
         self.dialog_task = None;
         self.found.clear();
         self.scroll.set_offset(Default::default());
-        self.missing_lut = None;
+        self.bad_luts.clear();
         self.lut_task = None;
         self.look_task = None;
     }
