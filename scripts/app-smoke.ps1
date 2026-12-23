@@ -228,9 +228,9 @@ function Test-Run([string]$name, [string]$shot, [string]$document = '', [switch]
         Assert ($adapter -notmatch '^none') 'the viewer has no graphics adapter (the log says why)'
 
         # Above everything else: Windows may refuse the foreground to a window nobody clicked, and
-        # another one (a runner's console) would be in the picture. -1 is HWND_TOPMOST, 3 keeps
-        # position and size.
-        [void][FramecutSmoke]::SetWindowPos($app.MainWindowHandle, [IntPtr](-1), 0, 0, 0, 0, 3)
+        # another one (a runner's console) would be in the picture. -1 is HWND_TOPMOST, 0x4003 keeps
+        # position and size and does not wait for the app, which may hang.
+        [void][FramecutSmoke]::SetWindowPos($app.MainWindowHandle, [IntPtr](-1), 0, 0, 0, 0, 0x4003)
         [void][FramecutSmoke]::SetForegroundWindow($app.MainWindowHandle)
         # Let it probe, decode and draw, and the launcher finish watching the start.
         $deadline = (Get-Date).AddSeconds(8)
