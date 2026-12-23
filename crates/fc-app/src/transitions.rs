@@ -79,6 +79,27 @@ pub fn target_cuts(
         .collect()
 }
 
+/// The cuts adding a transition means: those of [`target_cuts`], but the cut the playhead
+/// stands on goes before the selected transition's own. A transition is selected when it is
+/// added, and the next cut is one key away.
+pub fn cuts_to_join(
+    seq: &Sequence,
+    selection: &TimelineSelection,
+    focus: Option<TrackId>,
+    playhead: Time,
+    linked: bool,
+) -> Vec<ClipId> {
+    let selected = selection.transition().and_then(|id| seq.transition(id));
+    if let Some(own) = selected.and_then(|tr| seq.clip(tr.from))
+        && let Some((cut, away)) = nearest_cut(seq, focus, playhead)
+        && away < seq.frame_rate().time_of_frame(1)
+        && seq.clip(cut).map(Clip::timeline_end) != Some(own.timeline_end())
+    {
+        return vec![cut];
+    }
+    target_cuts(seq, selection, focus, playhead, linked)
+}
+
 /// The cut nearest `at` on track `track` (the clip before it), and how far away it is. Of two
 /// as near, the earlier.
 pub fn nearest_cut(seq: &Sequence, track: Option<TrackId>, at: Time) -> Option<(ClipId, Time)> {
@@ -969,6 +990,36 @@ mod tests {
                 true
             ),
             [cut]
+        );
+    }
+
+    /// Adding one transition after the other: the first stays selected, and the playhead goes
+    /// to the next cut.
+    #[test]
+    fn the_next_transition_goes_to_the_cut_under_the_playhead() {
+        let mut p = project(&[(300, 50, 100), (300, 50, 100), (300, 50, 100)]);
+        added(&mut p);
+        let (v, a) = (clips(&p, TrackKind::Video), clips(&p, TrackKind::Audio));
+        let seq = p.sequence(0).unwrap();
+        let v1 = seq.track_of(v[0]).map(|t| t.id());
+        let a1 = seq.track_of(a[0]).map(|t| t.id());
+        let id = seq
+            .track_of(v[0])
+            .unwrap()
+            .transition_from(v[0])
+            .unwrap()
+            .id;
+        let selected = TimelineSelection::Transition(id);
+        let at = |track, frame| cuts_to_join(seq, &selected, track, frames(frame), true);
+        assert_eq!(at(v1, 200), [v[1]]);
+        // Its own cut, also seen from the sound's track, and anywhere that is no cut.
+        assert_eq!(at(v1, 100), [v[0]]);
+        assert_eq!(at(a1, 100), [v[0]]);
+        assert_eq!(at(v1, 190), [v[0]]);
+        // Without one selected, as for the other commands.
+        assert_eq!(
+            cuts_to_join(seq, &TimelineSelection::None, v1, frames(190), true),
+            [v[1]]
         );
     }
 

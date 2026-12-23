@@ -46,6 +46,9 @@ pub enum MatchQuality {
     Exact,
     /// Identical, under another file name.
     Renamed,
+    /// The same file name and longer, beginning with all the source had: the source was a copy
+    /// that stopped halfway ([`SourceIdentity::is_start_of`]).
+    Longer,
     /// Sound of the same size with the same ends, under another file name. It may be the
     /// source or another stem of the same mix ([`SourceIdentity::is_distinctive`]). The user
     /// must confirm it.
@@ -363,8 +366,12 @@ impl<'a> FileLook<'a> {
         };
         if saved.size != self.size {
             return same_name.then(|| {
+                let longer = saved.is_start_of(path).unwrap_or(false);
                 candidate(
-                    MatchQuality::Different,
+                    match longer {
+                        true => MatchQuality::Longer,
+                        false => MatchQuality::Different,
+                    },
                     vec![IdentityDifference::Size {
                         saved: saved.size,
                         found: self.size,

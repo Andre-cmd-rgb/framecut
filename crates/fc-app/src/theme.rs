@@ -42,6 +42,9 @@ pub struct Theme {
     /// Title and solid-color clips.
     pub clip_title: Hsla,
     pub clip_title_selected: Hsla,
+    /// Clips whose file is missing, changed or can't be read.
+    pub clip_offline: Hsla,
+    pub clip_offline_selected: Hsla,
     pub clip_text: Hsla,
     /// Thin lines drawn over clips: transition chips, fade ramps, badge borders.
     pub overlay_line: Hsla,
@@ -98,6 +101,8 @@ impl Theme {
             clip_audio_wave: rgb(0x6fb59e).into(),
             clip_title: rgb(0x4d4468).into(),
             clip_title_selected: rgb(0x655a8a).into(),
+            clip_offline: rgb(0x6a3434).into(),
+            clip_offline_selected: rgb(0x8a4646).into(),
             clip_text: rgb(0xe9edf3).into(),
             overlay_line: Hsla::from(rgb(0xe9edf3)).opacity(0.45),
             error: rgb(0xf0716b).into(),
@@ -136,6 +141,8 @@ impl Theme {
             clip_audio_wave: rgb(0x2b6f5c).into(),
             clip_title: rgb(0xb9aed9).into(),
             clip_title_selected: rgb(0x9f91cc).into(),
+            clip_offline: rgb(0xe0a5a1).into(),
+            clip_offline_selected: rgb(0xd18a85).into(),
             clip_text: rgb(0x111419).into(),
             overlay_line: Hsla::from(rgb(0x111419)).opacity(0.45),
             error: rgb(0xc62f28).into(),

@@ -14,6 +14,8 @@
 
 mod audio;
 mod convert;
+#[cfg(test)]
+mod cut_off_tests;
 mod damage;
 #[cfg(test)]
 mod damage_tests;

@@ -344,6 +344,10 @@ impl Workspace {
         match event {
             ImportEvent::Clip { clip, .. } => {
                 let path = clip.path().to_path_buf();
+                if clip.original.description.cut_off().is_some() {
+                    log::warn!("{} ends before it should", path.display());
+                    self.bin.imports.incomplete(job);
+                }
                 let adding = self.bin.imports.purpose(job) == Some(Purpose::Import);
                 let footage = batch
                     .footage
@@ -436,6 +440,7 @@ impl Workspace {
         self.drop_pictures(id);
         if let Some(item) = self.media.iter_mut().find(|m| m.id == id) {
             item.state = state;
+            item.incomplete = None;
             item.proxy_status.clear();
             item.color = None;
         }
@@ -468,6 +473,7 @@ impl Workspace {
         });
         self.refresh_resolver(Some(changed));
         self.refresh_media_alert();
+        self.review_changed_sources(changed, cx);
         let first = self.media.first().map(|m| m.id);
         let moved =
             self.selected_media != first && (self.selected_media.is_none() || !self.is_in_use());
@@ -593,6 +599,7 @@ impl Workspace {
                     item.name = crate::project_file::name_of(&path);
                     item.path = path;
                     item.state = SourceState::Checking;
+                    item.incomplete = None;
                     item.proxy_status.clear();
                 }
                 None => self.media.push(MediaItem {

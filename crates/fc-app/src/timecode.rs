@@ -127,10 +127,15 @@ pub fn ruler_label(index: i64, rate: FrameRate) -> String {
     s
 }
 
-/// Short duration for media lists: `M:SS`, or `H:MM:SS` from an hour, rounded down to the
-/// second.
+/// Short duration for media lists: `M:SS`, or `H:MM:SS` from an hour, to the nearest second, as
+/// photo and file browsers and other editors' media lists have it: a clip of 11.97 s is `0:12`.
+/// Only nothing at all is `0:00`.
 pub fn short_duration(duration: Time) -> String {
-    let secs = duration.seconds().floor().max(0);
+    // In 128 bits, where the length of no file overflows.
+    let (num, den) = (duration.seconds().num(), duration.seconds().den());
+    let (num, den) = (i128::from(num), i128::from(den));
+    let nearest = (2 * num + den).div_euclid(2 * den);
+    let secs = nearest.max(i128::from(duration > Time::ZERO));
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
     } else {
@@ -239,6 +244,21 @@ mod tests {
         assert_eq!(ruler_label(24 * 3725, r), "1:02:05");
         assert_eq!(short_duration(Time::from_secs_int(252)), "4:12");
         assert_eq!(short_duration(Time::from_secs_int(3725)), "1:02:05");
+        // To the nearest second, up to the next minute and hour too.
+        for (thousandths, text) in [
+            (0, "0:00"),
+            (-500, "0:00"),
+            (40, "0:01"),
+            (11_499, "0:11"),
+            (11_500, "0:12"),
+            (11_970, "0:12"),
+            (59_600, "1:00"),
+            (3_599_700, "1:00:00"),
+        ] {
+            let length = Time::from_seconds(Rational::new(thousandths, 1000));
+            assert_eq!(short_duration(length), text, "{thousandths} ms");
+        }
+        assert!(short_duration(Time::from_secs_int(i64::MAX)).ends_with(":07"));
         assert_eq!(rate_label(r), "24 fps");
         assert_eq!(rate_label(FrameRate::new(24000, 1001)), "23.976 fps");
         assert_eq!(rate_label(FrameRate::new(30000, 1001)), "29.97 fps");

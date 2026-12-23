@@ -27,9 +27,9 @@ use crate::identity::SourceIdentity;
 use crate::pairing::FrameSpan;
 
 /// Version of the probe record format. Bumping it moves the cache to a fresh folder.
-pub const PROBE_CACHE_FORMAT: u32 = 1;
+pub const PROBE_CACHE_FORMAT: u32 = 2;
 /// Subfolder of the cache directory for probe records.
-pub const PROBE_DIR: &str = "probe-v1";
+pub const PROBE_DIR: &str = "probe-v2";
 
 /// Every registered provider and its version, in registration order. Part of every cache key,
 /// so updating or adding a provider invalidates what it might probe differently.

@@ -594,6 +594,7 @@ mod tests {
             time_base: ms,
             start: Some(START),
             duration: None,
+            cut_off: None,
             frame_count: None,
             codec: "test".into(),
             profile: None,
