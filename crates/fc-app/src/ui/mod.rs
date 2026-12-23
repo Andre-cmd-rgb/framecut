@@ -521,15 +521,17 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    // From the size on screen: the window, the page or the tracks may hold it
+                    // below the one the user chose, which would be a stretch without effect.
+                    let shown = this.frame_layout;
                     let start_value = match kind {
-                        DividerKind::Media => this.layout.media_width,
-                        DividerKind::Inspector => this.layout.inspector_width,
-                        // From the height on screen, which the tracks may hold below the
-                        // height the user chose.
-                        DividerKind::Timeline => {
-                            this.timeline_shown_height(this.layout.timeline_height)
+                        DividerKind::Media => shown.media_width,
+                        DividerKind::Inspector if this.page == Page::Deliver => {
+                            deliver_panel_width(shown)
                         }
-                        DividerKind::TrackHeaders => this.track_header_width(),
+                        DividerKind::Inspector => shown.inspector_width,
+                        DividerKind::Timeline => this.timeline_shown_height(shown.timeline_height),
+                        DividerKind::TrackHeaders => shown.track_header_width,
                     };
                     this.divider_drag = Some(DividerDrag {
                         kind,
