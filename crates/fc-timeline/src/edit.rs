@@ -17,7 +17,9 @@
 //! one batch, leaves a gap between the trims (which removes the transition) or an overlap
 //! (which is refused).
 
+mod batch;
 mod paste;
+mod ripple;
 
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
@@ -1083,24 +1085,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             cx.seq.set_level(*clip, TrackKind::Audio, &GAIN, &level)?;
             Ok(Created::default())
         }
-        Edit::Batch { edits } => {
-            if edits.is_empty() {
-                return Err(EditError::NoTarget);
-            }
-            let mut created = Created::default();
-            for edit in edits {
-                let step = match apply_in_place(cx, edit)? {
-                    Some(step) => step,
-                    None => {
-                        let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
-                        *cx.seq = next;
-                        step
-                    }
-                };
-                created.extend(step);
-            }
-            Ok(created)
-        }
+        Edit::Batch { edits } => batch::apply_all(cx, edits),
     }
 }
 
