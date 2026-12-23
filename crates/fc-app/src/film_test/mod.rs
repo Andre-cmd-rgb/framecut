@@ -869,6 +869,17 @@ fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
+/// Files and folders below `dir` that something here still has open. Windows refuses to rename
+/// a folder with one, so a test that does fails there by chance; Linux lists them.
+fn still_open(dir: &Path) -> Vec<PathBuf> {
+    let Ok(open) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|path| path.starts_with(dir))
+        .collect()
+}
+
 fn finished(end: ExportEvent) -> ExportReport {
     match end {
         ExportEvent::Finished(report) => *report,
@@ -921,6 +932,8 @@ fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
     // The card is copied into another folder; the project opens without its media.
     let moved = dir.join("Projekte").join("Card 1 – été 🎬");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    // An import has closed its files when it says it is finished, so nothing holds the card.
+    assert_eq!(still_open(dir), [""; 0].map(PathBuf::from));
     std::fs::rename(&card, &moved).unwrap();
     let project = {
         let to = dir.join("Projekte").join("Film.framecut");
@@ -946,6 +959,7 @@ fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
         let proxy = report.decode.iter().find(|d| d.contains("Proxy"));
         assert_eq!(proxy, None);
         step("exported");
+        assert_eq!(still_open(dir), [""; 0].map(PathBuf::from), "all closed");
         check_pictures(&film, part, &report.output);
         if marks.is_none() {
             check_sound(&film, &report.output, &[(250.0, first), (330.0, second)]);
