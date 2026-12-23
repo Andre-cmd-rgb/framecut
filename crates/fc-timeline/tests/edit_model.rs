@@ -1416,8 +1416,13 @@ fn offset(c: &C) -> Option<Time> {
 }
 
 /// Clips linked before and after an edit still line up as they did, unless it named one of
-/// them alone or put something in between them.
+/// them alone or put something in between them. Titles and colors play no file they could be
+/// out of step with: at another frame rate each moves to its own nearest frame.
 fn assert_in_sync(edit: &Edit, old: &Model, new: &Model) {
+    let new_rate = matches!(
+        edit,
+        Edit::SetFrameRate { .. } | Edit::ChooseFrameRate { .. }
+    );
     let inserted = match edit {
         Edit::Insert { at, .. }
         | Edit::PlaceGenerator {
@@ -1462,6 +1467,7 @@ fn assert_in_sync(edit: &Edit, old: &Model, new: &Model) {
         let was = &old.tracks[ti].clips[ci];
         if let (Some(before), Some(after)) = (was.link, now.link)
             && !alone.contains(&now.id)
+            && !(new_rate && now.generator.is_some())
         {
             let group = groups.entry((before, after)).or_default();
             for (was_a, a) in group.iter() {
