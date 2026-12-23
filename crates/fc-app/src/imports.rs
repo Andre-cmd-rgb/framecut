@@ -40,6 +40,8 @@ pub struct ImportProgress {
     known: usize,
     /// How many of them end before they should.
     incomplete: usize,
+    /// Files that were listed as failures.
+    failed: usize,
     /// Copies of sources the project is missing: where they were found.
     pub found_lost: Vec<(MediaId, PathBuf)>,
     pub stopping: bool,
@@ -156,6 +158,7 @@ impl Imports {
             added: 0,
             known: 0,
             incomplete: 0,
+            failed: 0,
             found_lost: Vec::new(),
             stopping: false,
         });
@@ -213,6 +216,7 @@ impl Imports {
         if j.purpose == Purpose::Sources {
             return;
         }
+        j.failed += 1;
         let failure = ImportFailure {
             name: display_name(&path),
             path,
@@ -259,7 +263,7 @@ pub fn import_message(job: &ImportProgress, s: &ImportSummary) -> (String, bool)
         (false, 0) if job.known > 0 => {
             format!("Everything in {} is already in this project", job.source)
         }
-        (false, 0) if s.failed + s.skipped > 0 => {
+        (false, 0) if job.failed + s.skipped > 0 => {
             format!("Nothing imported from {}", job.source)
         }
         (false, 0) => format!("No clips found in {}", job.source),
@@ -285,8 +289,8 @@ pub fn import_message(job: &ImportProgress, s: &ImportSummary) -> (String, bool)
         1 => text.push_str(" \u{b7} 1 file is incomplete"),
         n => text.push_str(&format!(" \u{b7} {n} files are incomplete")),
     }
-    if s.failed > 0 {
-        text.push_str(&format!(" \u{b7} {} could not be read", s.failed));
+    if job.failed > 0 {
+        text.push_str(&format!(" \u{b7} {} could not be used", job.failed));
     }
     (text, (nothing && !s.cancelled) || job.incomplete > 0)
 }
@@ -479,7 +483,8 @@ mod tests {
         );
         i.stopping(1);
         assert!(i.jobs()[0].text().starts_with("Stopping"));
-        assert!(i.finished(1).is_some() && i.finished(1).is_none());
+        let ended = i.finished(1).expect("the job");
+        assert_eq!((ended.failed, i.finished(1)), (1, None));
         assert!(i.jobs().is_empty() && !i.is_empty(), "its failure stays");
     }
 
@@ -526,6 +531,7 @@ mod tests {
             added,
             known,
             incomplete: 0,
+            failed: 0,
             found_lost: Vec::new(),
             stopping: false,
         };
@@ -563,14 +569,15 @@ mod tests {
                 true
             )
         );
-        let failed = ImportSummary {
+        // Also those the catalog could read but nothing can show, which only the list knows of.
+        let failed = ImportProgress {
             failed: 2,
-            ..Default::default()
+            ..job(0, 0)
         };
         assert_eq!(
-            import_message(&job(0, 0), &failed),
+            import_message(&failed, &plain),
             (
-                "Nothing imported from iphone \u{b7} 2 could not be read".to_string(),
+                "Nothing imported from iphone \u{b7} 2 could not be used".to_string(),
                 true
             )
         );
