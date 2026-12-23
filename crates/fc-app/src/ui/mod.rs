@@ -45,7 +45,7 @@ use gpui::{
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
 use crate::notice::Notice;
-use crate::settings::Layout;
+use crate::settings::{Layout, MIN_TIMELINE, MIN_VIEWER_HEIGHT};
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
 use focus::{Control, icon_name};
@@ -487,11 +487,19 @@ fn deliver_panel_width(layout: Layout) -> f32 {
 /// `layout` in a window of `width` x `height` (without the alert bars) showing `page`: what is
 /// between its panels keeps room for the viewer.
 fn fitted(layout: Layout, page: Page, width: f32, height: f32) -> Layout {
-    let shots = match page {
-        Page::Color => shots::SHOTS_H,
+    let room = height - TOP_BAR - STATUS_BAR;
+    layout.clamped(width, room - shots_height(page, room))
+}
+
+/// Height of the shots over the timeline on `page`, of the `room` for the viewer, the shots
+/// and the timeline. In a window too low for all three the shots give way: the timeline shows
+/// the same clips, and with them the picture being graded was a few pixels high.
+fn shots_height(page: Page, room: f32) -> f32 {
+    let fits = room >= MIN_VIEWER_HEIGHT + shots::SHOTS_H + MIN_TIMELINE;
+    match page {
+        Page::Color if fits => shots::SHOTS_H,
         _ => 0.0,
-    };
-    layout.clamped(width, height - TOP_BAR - STATUS_BAR - shots)
+    }
 }
 
 impl Workspace {
@@ -1189,9 +1197,12 @@ impl Workspace {
                 }
                 // Never taller than its tracks need: the viewer keeps the rest.
                 let timeline_h = self.timeline_shown_height(layout.timeline_height);
-                let shots = (page == Page::Color).then(|| {
+                let bars = TOP_BAR + STATUS_BAR + self.bars_height();
+                let room = f32::from(window.viewport_size().height) - bars;
+                let shots_h = shots_height(page, room);
+                let shots = (shots_h > 0.0).then(|| {
                     div()
-                        .h(px(shots::SHOTS_H))
+                        .h(px(shots_h))
                         .flex_none()
                         .border_t_1()
                         .border_color(theme.border)
@@ -1406,10 +1417,31 @@ mod tests {
             let timeline = fitted(tall, page, 1280.0, 720.0).timeline_height;
             assert_eq!(
                 720.0 - panels - shots - timeline,
-                crate::settings::MIN_VIEWER_HEIGHT,
+                MIN_VIEWER_HEIGHT,
                 "{page:?}"
             );
         }
+    }
+
+    /// In the smallest window with an alert, the Color page left a picture 6 px high.
+    #[test]
+    fn the_shots_give_way_to_the_picture_in_a_low_window() {
+        let alert = alert_bar::ALERT_H + 1.0;
+        for (height, bars) in [(440.0, 0.0), (440.0, alert), (440.0, 2.0 * alert)] {
+            let height = height - bars;
+            let room = height - TOP_BAR - STATUS_BAR;
+            assert_eq!(shots_height(Page::Color, room), 0.0);
+            let layout = Layout::default();
+            let timeline = fitted(layout, Page::Color, 960.0, height).timeline_height;
+            let viewer = room - timeline;
+            let most = room - MIN_TIMELINE;
+            assert!(viewer >= MIN_VIEWER_HEIGHT.min(most), "{height}: {viewer}");
+        }
+        // They stay as soon as there is room for them.
+        let least = MIN_VIEWER_HEIGHT + shots::SHOTS_H + MIN_TIMELINE;
+        assert_eq!(shots_height(Page::Color, least), shots::SHOTS_H);
+        assert_eq!(shots_height(Page::Color, least - 1.0), 0.0);
+        assert_eq!(shots_height(Page::Edit, 2000.0), 0.0);
     }
 
     #[test]
