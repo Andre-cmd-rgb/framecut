@@ -377,7 +377,9 @@ impl LaneCache {
         top_to_bottom(seq)
             .map(|track| {
                 let before = base.and_then(|base| {
-                    let at = self.tracks.iter().position(|l| l.id == track.id())?;
+                    // (Another project can have the same IDs for tracks of the other kind.)
+                    let same = |l: &Rc<LaneTrack>| l.id == track.id() && l.kind == track.kind();
+                    let at = self.tracks.iter().position(same)?;
                     Some(Before {
                         track: base.track(track.id())?,
                         lane: &self.tracks[at],
@@ -622,6 +624,90 @@ mod tests {
         }
         cache.update(p.sequence(0).unwrap(), other.clone());
         same(&cache, &LaneCache::build(p.sequence(0).unwrap(), other));
+    }
+
+    /// Another project can have the same IDs: a track of the other kind keeps nothing.
+    #[test]
+    fn equal_ids_of_another_project_are_not_the_same_clips() {
+        let project = |kinds: [TrackKind; 2]| {
+            let mut p = fc_timeline::Project::new();
+            let media = p.add_media("a.mov");
+            p.add_sequence("S", FrameRate::FPS_24);
+            let tracks = kinds.map(|kind| {
+                let made = p.apply(0, fc_timeline::Edit::AddTrack { kind, index: None });
+                made.unwrap().track.unwrap()
+            });
+            let second = Time::from_secs_int(1);
+            let edit = fc_timeline::Edit::Append {
+                tracks: tracks.to_vec(),
+                clip: fc_timeline::NewClip::new(media, Time::ZERO, second),
+            };
+            p.apply(0, edit).unwrap();
+            p
+        };
+        let [a, b] = [
+            project([TrackKind::Video, TrackKind::Audio]),
+            project([TrackKind::Audio, TrackKind::Video]),
+        ];
+        let names = || crate::names::media_names(&[], &a);
+        let seq = b.sequence(0).unwrap();
+        let mut cache = LaneCache::build(a.sequence(0).unwrap(), names());
+        cache.update(seq, names());
+        let again = LaneCache::build(seq, names());
+        assert_eq!(format!("{:?}", cache.tracks), format!("{:?}", again.tracks));
+    }
+
+    /// Another frame rate moves titles and sound on every track: all lanes and what the
+    /// playhead snaps to follow, and go back with an undo.
+    #[test]
+    fn another_frame_rate_reaches_every_lane() {
+        let old = FrameRate::FPS_24;
+        let mut p = fc_timeline::Project::new();
+        let song = p.add_media("song.wav");
+        p.add_sequence("S", old);
+        let at = |frame| old.time_of_frame(frame);
+        for kind in [TrackKind::Video, TrackKind::Video, TrackKind::Audio] {
+            let made = p.apply(0, fc_timeline::Edit::AddTrack { kind, index: None });
+            let tracks = vec![made.unwrap().track.unwrap()];
+            let edit = match kind {
+                TrackKind::Video => fc_timeline::Edit::PlaceGenerator {
+                    tracks,
+                    placement: fc_timeline::Placement::Overwrite(at(7)),
+                    generator: fc_timeline::Generator::solid_color([0.0; 3]),
+                    duration: at(25),
+                },
+                TrackKind::Audio => fc_timeline::Edit::Overwrite {
+                    tracks,
+                    at: at(7),
+                    clip: fc_timeline::NewClip::new(song, Time::ZERO, at(25)),
+                },
+            };
+            p.apply(0, edit).unwrap();
+        }
+        let names = || HashMap::from([(song, "song".to_string())]);
+        let check = |cache: &LaneCache, p: &fc_timeline::Project| {
+            let again = LaneCache::build(p.sequence(0).unwrap(), names());
+            assert_eq!(format!("{:?}", cache.tracks), format!("{:?}", again.tracks));
+            assert_eq!((&cache.index, &cache.edges), (&again.index, &again.edges));
+            assert_eq!(cache.duration, again.duration);
+        };
+        let mut cache = LaneCache::build(p.sequence(0).unwrap(), names());
+        let before = cache.edges.clone();
+        for rate in [FrameRate::new(24_000, 1001), FrameRate::new(10, 1)] {
+            let edit = fc_timeline::Edit::ChooseFrameRate { rate };
+            let (edited, _) = p.preview(0, &edit).unwrap();
+            let shown = cache.preview(p.sequence(0).unwrap(), &edited);
+            let made = LaneCache::build(&edited, names()).tracks;
+            assert_eq!(format!("{shown:?}"), format!("{made:?}"));
+            p.apply(0, edit).unwrap();
+            cache.update(p.sequence(0).unwrap(), names());
+            check(&cache, &p);
+            assert_ne!(cache.edges, before);
+            assert!(p.undo());
+            cache.update(p.sequence(0).unwrap(), names());
+            check(&cache, &p);
+            assert_eq!(cache.edges, before);
+        }
     }
 
     /// A value being dragged is worked out for the clips it changes only.
