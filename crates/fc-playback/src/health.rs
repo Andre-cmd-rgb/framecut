@@ -3,11 +3,14 @@
 //! The present thread reports every frame it shows during playback. Playback is **at risk**
 //! when, after the queue first filled, a frame is dropped, late or missing at its due time,
 //! or the queue ahead of the playhead runs low. It stays at risk until the queue has been
-//! healthy for [`RECOVER`], so a single bad moment holds for a while and the state never
+//! healthy for at least [`RECOVER`], so a single bad moment holds for a while and the state never
 //! flaps from frame to frame. Expected moments are not trouble: the first frame after a
 //! start, seek or restart (due at once), and the queue emptying at the end of the timeline.
 //!
-//! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs). When the
+//! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs) and leaves a
+//! running export only what it can't do without. When the trouble comes back soon after they
+//! got it back, they were the cause, and wait twice as long each further time: an export that
+//! playback can't stand beside it doesn't make it stumble every few seconds. When the
 //! trouble repeats within the same at-risk stretch (a decoder or renderer that can't keep up,
 //! rather than one slow moment) the engine also asks the viewer for
 //! [`PreviewQuality::Reduced`]. It steps back up after the same healthy stretch, and after
@@ -86,8 +89,18 @@ pub(crate) struct Shown {
     pub draining: bool,
 }
 
-/// The longest playback must stay healthy before the preview steps back up.
+/// The longest playback must stay healthy before the preview steps back up, or before other
+/// work gets its share back.
 const MAX_HOLD: Duration = Duration::from_secs(32);
+
+/// Trouble this soon after the risk ended came with the work that went on then: an export takes
+/// its threads back with its next frame, and what is queued hides it for a moment.
+const SOON: Duration = Duration::from_secs(8);
+
+/// Healthy time needed after `times` attempts that came too early.
+fn backed_off(times: u32) -> Duration {
+    RECOVER.saturating_mul(1 << times.min(8)).min(MAX_HOLD)
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct RiskMonitor {
@@ -98,8 +111,14 @@ pub(crate) struct RiskMonitor {
     primed: bool,
     /// Frames shown since the run started.
     run_frames: usize,
-    /// Signs of trouble since playback last became at risk.
+    /// Signs of trouble since playback last became at risk, or since it was healthy for
+    /// [`RECOVER`] while the risk is held for longer.
     episode: u32,
+    /// When the risk last ended, unless the preview stepped up since: then that is what may
+    /// have been too early.
+    ended: Option<Instant>,
+    /// Times in a row the trouble came back when the risk had ended.
+    returns: u32,
     /// The preview is stepped down (see [`RiskMonitor::step_down`]).
     reduced: bool,
     /// Step-downs since playback started. Each doubles how long playback must stay healthy
@@ -139,9 +158,7 @@ impl RiskMonitor {
 
     /// Healthy time needed to step back up.
     fn hold(&self) -> Duration {
-        RECOVER
-            .saturating_mul(1 << self.step_downs.saturating_sub(1).min(8))
-            .min(MAX_HOLD)
+        backed_off(self.step_downs.saturating_sub(1))
     }
 
     /// Takes in a shown frame. Returns the new state when it changed.
@@ -176,14 +193,20 @@ impl RiskMonitor {
             self.last_trouble
                 .is_none_or(|t| f.at.saturating_duration_since(t) >= hold)
         };
-        if self.reduced && healthy && quiet_for(self.hold()) {
-            self.reduced = false;
-        }
+        let mut changed = None;
         if self.at_risk && healthy && quiet_for(RECOVER) {
-            self.at_risk = false;
-            return Some(false);
+            self.episode = 0;
+            if quiet_for(backed_off(self.returns)) {
+                self.at_risk = false;
+                self.ended = Some(f.at);
+                changed = Some(false);
+            }
         }
-        None
+        if self.reduced && !self.at_risk && healthy && quiet_for(self.hold()) {
+            self.reduced = false;
+            self.ended = None;
+        }
+        changed
     }
 
     /// A frame missed its due time (or another sign of trouble). Returns the new state when
@@ -191,6 +214,10 @@ impl RiskMonitor {
     pub fn trouble(&mut self, at: Instant) -> Option<bool> {
         self.last_trouble = Some(at);
         if self.at_risk {
+            if self.episode == 0 {
+                // Without the others, too: it wasn't them.
+                self.returns = 0;
+            }
             self.episode = self.episode.saturating_add(1);
             if self.episode >= 2 && !self.reduced {
                 self.reduced = true;
@@ -200,6 +227,10 @@ impl RiskMonitor {
         }
         self.at_risk = true;
         self.episode = 1;
+        if let Some(ended) = self.ended {
+            let soon = at.saturating_duration_since(ended) < SOON;
+            self.returns = if soon { self.returns + 1 } else { 0 };
+        }
         Some(true)
     }
 
@@ -327,10 +358,59 @@ mod tests {
         assert!(ups.len() <= 5, "stepped up {} times: {ups:?}", ups.len());
         assert!(gaps.windows(2).all(|g| g[1] > g[0] * 3 / 2), "{gaps:?}");
         assert!(was, "settled at reduced quality");
+        assert_eq!(r.monitor.returns, 0, "other work isn't made to wait for it");
         // Pausing forgets it: the next run starts at full quality with the short hold.
         r.monitor.reset();
         assert!(!r.monitor.step_down());
         assert_eq!(r.monitor.hold(), RECOVER);
+    }
+
+    /// Plays for `seconds` beside an export that has its threads while nothing is at risk: a
+    /// frame or `several` are late when it had them for `after` seconds. Returns when playback
+    /// became at risk, in seconds.
+    fn beside_an_export(r: &mut Run, seconds: u32, after: u32, several: bool) -> Vec<u32> {
+        let (mut risks, mut full_for) = (Vec::new(), 0);
+        for _ in 0..60 * seconds {
+            let hurts = full_for >= 60 * after && !r.monitor.at_risk();
+            let again = several && r.monitor.at_risk() && full_for > 0;
+            let late = if hurts || again { 12.0 } else { 0.3 };
+            // It gives them up with its next frame.
+            full_for = if r.monitor.at_risk() { 0 } else { full_for + 1 };
+            if r.show(17, 0, late) == Some(true) {
+                risks.push(r.frame / 60);
+            }
+        }
+        risks
+    }
+
+    #[test]
+    fn others_who_come_back_too_early_come_back_later_each_time() {
+        for (after, several) in [(1, false), (1, true), (3, false), (3, true)] {
+            let mut r = Run::new();
+            let risks = beside_an_export(&mut r, 180, after, several);
+            let context = format!("{after} s, {several}: {risks:?}");
+            assert!((5..=12).contains(&risks.len()), "{context}");
+            let last = &risks[risks.len() - 2..];
+            assert!(last[1] - last[0] >= 30, "{context}");
+            assert!(
+                several || !r.monitor.step_down(),
+                "one late frame at a time isn't the picture's fault: {context}"
+            );
+        }
+    }
+
+    /// A film with a slow cut every five seconds, whatever else runs: other work gets its turn
+    /// in between, and the picture stays as it is.
+    #[test]
+    fn trouble_that_comes_without_the_others_too_does_not_shut_them_out() {
+        let mut r = Run::new();
+        let mut held = 0;
+        for i in 0..60 * 120 {
+            r.show(17, 0, if i % 300 == 299 { 12.0 } else { 0.3 });
+            assert!(!r.monitor.step_down());
+            held += u32::from(r.monitor.at_risk());
+        }
+        assert!(held < 60 * 120 * 4 / 5, "{} s of 120", held / 60);
     }
 
     #[test]

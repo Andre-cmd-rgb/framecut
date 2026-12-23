@@ -34,7 +34,8 @@ pub enum Asked {
 /// What wants the CPU now besides the services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Demand {
-    /// Playback plays or is scrubbed, with this decoder.
+    /// Playback plays or is scrubbed, by the playhead or an edge that is trimmed, with this
+    /// decoder.
     playback: Option<Claim>,
     at_risk: bool,
     export: Option<Claim>,
@@ -221,7 +222,8 @@ impl SharedWork {
 impl Workspace {
     /// What playback keeps busy ([`playing`]).
     pub(crate) fn playback_claim(&self) -> Option<Claim> {
-        let scrubbing = self.scrubbing_source || self.tl.drag == Some(TimelineDrag::Playhead);
+        let drag = self.tl.drag.as_ref();
+        let scrubbing = self.scrubbing_source || drag.is_some_and(TimelineDrag::shows_frames);
         let rates = [self.timeline_rate, self.source_rate];
         playing(rates, scrubbing, self.decode_detail)
     }
