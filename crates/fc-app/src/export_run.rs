@@ -21,7 +21,7 @@ use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::{PowerProfile, PreviewCeiling};
 
 use crate::export_checks::{
-    CheckCache, Checked, Known, MediaFacts, Problem, Request, Snapshot, check, is_protected,
+    CheckCache, Checked, MediaFacts, Problem, Request, Snapshot, check, is_protected,
 };
 
 /// Creating, naming, comparing and removing files the way this platform does it safely.
@@ -94,9 +94,9 @@ impl RunEvent {
     }
 }
 
-/// Sources that were offline when the snapshot was taken and are back (relinked, or their
-/// drive is connected again) come from the open project; everything else is the snapshot's,
-/// colors included.
+/// Sources that can't be used the way the snapshot has them (offline, or another file took
+/// their place) but were relinked since or are back come from the open project; everything else
+/// is the snapshot's, colors included.
 #[derive(Debug)]
 struct Relinked {
     taken: Arc<dyn SourceResolver>,
@@ -139,13 +139,12 @@ impl SourceResolver for Relinked {
 /// `snapshot` with the sources it couldn't use replaced by the ones the open project has for
 /// them by now.
 fn with_relinked(snapshot: &mut Snapshot, now: &Current) {
-    let usable = |f: &MediaFacts| matches!(f.known, Known::Colors { .. }) && f.path.is_file();
     let mut media = (*snapshot.media).clone();
     let mut back = HashSet::new();
     for (id, facts) in &mut media {
-        if !usable(facts)
+        if !facts.is_usable()
             && let Some(found) = now.media.get(id)
-            && usable(found)
+            && found.is_usable()
         {
             *facts = found.clone();
             back.insert(*id);
@@ -388,7 +387,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export_checks::Found;
+    use crate::export_checks::{Found, Known};
     use crate::testing::{TempDir, registry};
     use fc_core::{FrameRate, Time};
     use fc_export::{FrameRenderer, PARTIAL_MARKER, Preset};
@@ -770,6 +769,7 @@ mod tests {
         let facts = |path: &Path, gate| MediaFacts {
             name: "clip".into(),
             path: path.to_path_buf(),
+            read: None,
             known: Known::Colors {
                 gate,
                 why: String::new(),
@@ -806,5 +806,46 @@ mod tests {
             assert_eq!(resolver.unsupported_color(id).as_deref(), Some(from));
             assert_eq!(resolver.original(id).unwrap().path, Path::new(from));
         }
+    }
+
+    /// Another file is where a waiting export's source was; the project was relinked to the
+    /// source's new place meanwhile.
+    #[test]
+    fn a_replaced_source_comes_from_where_it_was_relinked_to() {
+        let dir = TempDir::new("run-replaced");
+        let (old, new) = (dir.path().join("a.mov"), dir.path().join("moved.mov"));
+        let sample = crate::testing::SampleClip {
+            frames: 2,
+            ..Default::default()
+        };
+        crate::testing::write_clip(&old, &sample);
+        let id = MediaId(1);
+        let facts = |path: &Path| {
+            let mut project = fc_timeline::Project::new();
+            let id = project.add_media(path);
+            let clip = crate::testing::importer().relink_clip(path).unwrap();
+            let mut catalog = fc_catalog::Catalog::new();
+            catalog.insert(id, clip).unwrap();
+            let media = project.media_ref(id).unwrap();
+            let profiles = crate::testing::profiles();
+            MediaFacts::of(media, None, catalog.get(id), &profiles)
+        };
+        let mut snapshot = request(dir.path(), 1).snapshot;
+        snapshot.media = Arc::new(HashMap::from([(id, facts(&old))]));
+        snapshot.resolver = Arc::new(Named("snapshot"));
+        std::fs::rename(&old, &new).unwrap();
+        let other = crate::testing::SampleClip {
+            frames: 5,
+            ..sample
+        };
+        crate::testing::write_clip(&old, &other);
+        let now = Current {
+            resolver: Arc::new(Named("open project")),
+            media: Arc::new(HashMap::from([(id, facts(&new))])),
+        };
+        with_relinked(&mut snapshot, &now);
+        assert_eq!(snapshot.media[&id].path, new);
+        let original = snapshot.resolver.original(id).unwrap();
+        assert_eq!(original.path, Path::new("open project"));
     }
 }

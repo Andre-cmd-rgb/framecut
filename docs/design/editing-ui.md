@@ -733,6 +733,7 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
 | Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them in Media.` |
+| Another file is where a source in the range was | (error) `{1} clip was replaced by another file: {A001…C075}. Relink it in Media.` Looked at again when a waiting export's turn comes. |
 | A LUT drawn in the range can't be used | (error) `The LUT {look.cube} is missing. Choose it again in Color.` (or `can't be read`, `is not a .cube LUT`, `holds a 1D LUT, and Framecut uses 3D ones`). One at strength 0 isn't drawn and doesn't count. |
 
 ### 7.2 Footer: one button plugged in, two on battery

@@ -20,22 +20,97 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use std::{fs, io};
 
-use fc_catalog::{ExportGate, FileStamp};
+use fc_catalog::identity::read_slices;
+use fc_catalog::{CatalogEntry, ExportGate, FileStamp, SourceIdentity};
+use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
 use fc_export::{Preset, estimated_bytes};
 use fc_platform::FileId;
 use fc_playback::SourceResolver;
-use fc_timeline::{Clip, ClipSource, Sequence};
+use fc_timeline::{Clip, ClipSource, MediaRef, Sequence};
 
 use crate::export_queue::size_label;
 use crate::lut_files::lut_problem;
+use crate::media::SourceState;
 
 /// What the app knows about a source when an export is asked for.
 #[derive(Debug, Clone)]
 pub struct MediaFacts {
     pub name: String,
     pub path: PathBuf,
+    /// Its file as it was read; nothing for one that isn't in use.
+    pub read: Option<Content>,
     pub known: Known,
+}
+
+impl MediaFacts {
+    /// `media` as the browser (`state`) and the catalog (`entry`) have it now.
+    pub fn of(
+        media: &MediaRef,
+        state: Option<&SourceState>,
+        entry: Option<&CatalogEntry>,
+        profiles: &ProfileRegistry,
+    ) -> MediaFacts {
+        let known = match (state, entry) {
+            // Also one that was in use and is read again: it may be another file now.
+            (Some(SourceState::Checking), _) => Known::Reading,
+            (Some(SourceState::Changed(_)), _) => Known::Replaced,
+            (_, None) => Known::Nothing,
+            (_, Some(entry)) => {
+                let diagnosis = entry.profile_diagnosis(profiles);
+                let why = diagnosis.explanation();
+                Known::Colors {
+                    gate: diagnosis.export_gate(),
+                    // What the preview does about it is not what matters here.
+                    why: why.split(';').next().unwrap_or_default().to_string(),
+                }
+            }
+        };
+        MediaFacts {
+            name: crate::project_file::name_of(&media.path),
+            path: media.path.clone(),
+            read: entry.map(|e| Content {
+                stamp: e.original.stamp,
+                identity: e.identity().cloned(),
+            }),
+            known,
+        }
+    }
+
+    /// Whether another file took the place of the one that was read. Asks the disk.
+    fn is_replaced(&self) -> bool {
+        self.known == Known::Replaced
+            || self
+                .read
+                .as_ref()
+                .is_some_and(|c| c.is_replaced_at(&self.path))
+    }
+
+    /// Whether an export can read it: it is there and still what was read. Asks the disk.
+    pub fn is_usable(&self) -> bool {
+        matches!(self.known, Known::Colors { .. }) && self.path.is_file() && !self.is_replaced()
+    }
+}
+
+/// What tells a source's file from another one at its path.
+#[derive(Debug, Clone)]
+pub struct Content {
+    stamp: FileStamp,
+    identity: Option<SourceIdentity>,
+}
+
+impl Content {
+    /// Whether the file at `path` has other content. Its size and time say so in one look;
+    /// only one that differs is opened, and only its ends are read.
+    fn is_replaced_at(&self, path: &Path) -> bool {
+        if FileStamp::read(path).is_ok_and(|now| now == self.stamp) {
+            return false;
+        }
+        // One that can't be read is not another one: the export says what is wrong with it.
+        self.identity
+            .as_ref()
+            .is_some_and(|i| read_slices(path).is_ok_and(|now| !i.same_slices(&now)))
+    }
 }
 
 /// What reading the source told.
@@ -45,6 +120,8 @@ pub enum Known {
     Reading,
     /// It could not be read (or isn't there).
     Nothing,
+    /// Another file is at its path.
+    Replaced,
     /// How its colors convert, and why that is in doubt.
     Colors { gate: ExportGate, why: String },
 }
@@ -144,6 +221,8 @@ pub enum Problem {
     },
     Reading(usize),
     Offline(Vec<String>),
+    /// Other files are where these sources were.
+    Replaced(Vec<String>),
     Unreadable(Vec<String>),
     SoundOnly(Vec<String>),
     /// A LUT of a grade in the range, and why it can't be used ([`lut_problem`]).
@@ -224,6 +303,15 @@ impl Problem {
                 clips(names, "is offline", "are offline"),
                 if names.len() == 1 { "it" } else { "them" }
             ),
+            Problem::Replaced(names) => format!(
+                "{} Relink {} in Media.",
+                clips(
+                    names,
+                    "was replaced by another file",
+                    "were replaced by other files"
+                ),
+                if names.len() == 1 { "it" } else { "them" }
+            ),
             Problem::Unreadable(names) => clips(names, "can't be read", "can't be read"),
             Problem::SoundOnly(names) => format!(
                 "{} Remove {} from the video tracks.",
@@ -268,6 +356,15 @@ pub struct Checked {
     pub assumed: Vec<String>,
     /// About how large the file gets.
     pub size: u64,
+}
+
+impl Checked {
+    /// Sources aren't there or are other files: the media browser may not know yet.
+    pub fn misses_sources(&self) -> bool {
+        self.problems
+            .iter()
+            .any(|p| matches!(p, Problem::Offline(_) | Problem::Replaced(_)))
+    }
 }
 
 /// Who has the name the user chose.
@@ -565,7 +662,8 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
     let (media, luts) = used(&snapshot.sequence, &snapshot.range);
     let mut assumed = Vec::new();
     let mut reading = 0;
-    let (mut offline, mut unreadable, mut sound_only) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut offline, mut replaced) = (Vec::new(), Vec::new());
+    let (mut unreadable, mut sound_only) = (Vec::new(), Vec::new());
     let mut colors = Vec::new();
     for (id, seen) in media {
         let Some(facts) = snapshot.media.get(&id) else {
@@ -577,9 +675,13 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
             offline.push(name());
             continue;
         }
+        if facts.is_replaced() {
+            replaced.push(name());
+            continue;
+        }
         match &facts.known {
             Known::Reading => reading += 1,
-            Known::Nothing => unreadable.push(name()),
+            Known::Nothing | Known::Replaced => unreadable.push(name()),
             // Only its sound is used.
             Known::Colors { .. } if !seen => {}
             Known::Colors { .. } if snapshot.resolver.original(id).is_none() => {
@@ -597,6 +699,9 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
     }
     if !offline.is_empty() {
         problems.push(Problem::Offline(offline));
+    }
+    if !replaced.is_empty() {
+        problems.push(Problem::Replaced(replaced));
     }
     if !unreadable.is_empty() {
         problems.push(Problem::Unreadable(unreadable));
@@ -691,7 +796,8 @@ fn place(request: &Request, name: &str) -> Result<Place, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{TempDir, profiles};
+    use crate::testing::{SampleClip, TempDir, importer, profiles, write_clip};
+    use fc_catalog::Catalog;
     use fc_color::{BitDepth, Range as SignalRange, YuvMatrix};
     use fc_core::FrameRate;
     use fc_playback::grade::GradeParams;
@@ -785,6 +891,7 @@ mod tests {
                         MediaFacts {
                             name: file.into(),
                             path,
+                            read: None,
                             known: KNOWN,
                         },
                     );
@@ -1132,6 +1239,81 @@ mod tests {
         );
     }
 
+    /// The catalog's entry for the file `id` of `project` is.
+    fn read(project: &Project, id: MediaId) -> Catalog {
+        let clip = importer().relink_clip(&project.media_ref(id).unwrap().path);
+        let mut catalog = Catalog::new();
+        catalog.insert(id, clip.unwrap()).unwrap();
+        catalog
+    }
+
+    /// Between two looks at the sources, or while an export waits its turn.
+    #[test]
+    fn a_file_that_took_a_source_s_place_is_not_exported() {
+        let mut fx = Fixture::new("replaced", &[&["a.mov"]]);
+        let (id, path) = (fx.ids["a.mov"], fx.dir.path().join("a.mov"));
+        let sample = SampleClip {
+            frames: 3,
+            ..SampleClip::default()
+        };
+        write_clip(&path, &sample);
+        let catalog = read(&fx.project, id);
+        let media = fx.project.media_ref(id).unwrap().clone();
+        let ready = Some(&SourceState::Ready);
+        let facts = MediaFacts::of(&media, ready, catalog.get(id), &profiles());
+        fx.facts.insert(id, facts.clone());
+        assert!(run(&fx.request("Trip")).problems.is_empty());
+
+        // Copied back from a backup: another time, the same footage.
+        let bytes = fs::read(&path).unwrap();
+        let stamp = FileStamp::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert_ne!(FileStamp::read(&path).unwrap(), stamp);
+        assert!(run(&fx.request("Trip")).problems.is_empty());
+
+        write_clip(
+            &path,
+            &SampleClip {
+                rgb: [0.9, 0.1, 0.2],
+                ..sample
+            },
+        );
+        let checked = run(&fx.request("Trip"));
+        assert_eq!(
+            texts(&checked),
+            ["1 clip was replaced by another file: a. Relink it in Media."]
+        );
+        assert!(checked.misses_sources() && !facts.is_usable());
+    }
+
+    #[test]
+    fn a_source_is_what_the_browser_says_it_is() {
+        let mut fx = Fixture::new("states", &[&["a.mov"]]);
+        let (id, path) = (fx.ids["a.mov"], fx.dir.path().join("a.mov"));
+        write_clip(&path, &SampleClip::default());
+        let catalog = read(&fx.project, id);
+        let media = fx.project.media_ref(id).unwrap().clone();
+        let mut says = |state: SourceState, entry| {
+            let facts = MediaFacts::of(&media, Some(&state), entry, &profiles());
+            fx.facts.insert(id, facts);
+            texts(&run(&fx.request("Trip")))
+        };
+        // It was in use and is read again, since its file changed: it may be another one.
+        let reading = ["Still reading 1 clip\u{2026}"];
+        assert_eq!(says(SourceState::Checking, catalog.get(id)), reading);
+        assert_eq!(says(SourceState::Checking, None), reading);
+        assert_eq!(
+            says(SourceState::Changed(Vec::new()), None),
+            ["1 clip was replaced by another file: a. Relink it in Media."]
+        );
+        assert_eq!(
+            says(SourceState::Unreadable("damaged".into()), None),
+            ["1 clip can't be read: a."]
+        );
+        assert_eq!(says(SourceState::Ready, catalog.get(id)), [""; 0]);
+    }
+
     #[test]
     fn what_is_only_heard_needs_no_picture_and_no_colors() {
         let mut fx = Fixture::new("heard", &[&["a.mov"]]);
@@ -1149,6 +1331,7 @@ mod tests {
             let facts = MediaFacts {
                 name: file.into(),
                 path: path.clone(),
+                read: None,
                 known: KNOWN,
             };
             fx.facts.insert(media, facts);

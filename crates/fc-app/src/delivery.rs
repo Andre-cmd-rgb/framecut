@@ -34,14 +34,14 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use crate::export_checks::{
-    self, CheckCache, Checked, Found, Known, MediaFacts, Problem, Request, Snapshot,
+    self, CheckCache, Checked, Found, MediaFacts, Problem, Request, Snapshot,
 };
 use crate::export_queue::{
     Activity, Change, ExportQueue, Job, JobId, JobState, Outcome, RowAction, clock, quit_question,
     size_label,
 };
 use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
-use crate::media::Marks;
+use crate::media::{Marks, SourceState};
 use crate::notice::Notice;
 use crate::project_commands::Then;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
@@ -179,7 +179,6 @@ struct CheckKey {
     generation: u64,
     seq: usize,
     library: u64,
-    importing: bool,
     range: Range<Time>,
     preset: Preset,
     folder: PathBuf,
@@ -549,28 +548,14 @@ impl Workspace {
 
     /// What the app knows about the project's sources now.
     fn media_facts(&self) -> Arc<HashMap<MediaId, MediaFacts>> {
-        let reading = self.library.is_importing();
-        let profiles = self.library.profiles();
+        let states: HashMap<MediaId, &SourceState> =
+            self.media.iter().map(|m| (m.id, &m.state)).collect();
         let facts = self.project.media().iter().map(|m| {
-            let known = match self.library.catalog.get(m.id()) {
-                Some(entry) => {
-                    let diagnosis = entry.profile_diagnosis(profiles);
-                    let why = diagnosis.explanation();
-                    Known::Colors {
-                        gate: diagnosis.export_gate(),
-                        // What the preview does about it is not what matters here.
-                        why: why.split(';').next().unwrap_or_default().to_string(),
-                    }
-                }
-                None if reading => Known::Reading,
-                None => Known::Nothing,
-            };
-            let facts = MediaFacts {
-                name: crate::project_file::name_of(&m.path),
-                path: m.path.clone(),
-                known,
-            };
-            (m.id(), facts)
+            let id = m.id();
+            let state = states.get(&id).copied();
+            let entry = self.library.catalog.get(id);
+            let facts = MediaFacts::of(m, state, entry, self.library.profiles());
+            (id, facts)
         });
         Arc::new(facts.collect())
     }
@@ -640,7 +625,6 @@ impl Workspace {
             generation: self.file.generation(),
             seq: self.seq,
             library: self.library_rev,
-            importing: self.library.is_importing(),
             range: self.export_range().0,
             preset: self.deliver.preset(),
             folder: self.export_folder(),
@@ -675,6 +659,10 @@ impl Workspace {
                 // The file it was ticked for is gone, changed or not the one with the name.
                 if !checked.replaces && this.deliver.replace == key.replace {
                     this.deliver.replace = None;
+                }
+                if checked.misses_sources() {
+                    // The browser says so too, and offers to relink them.
+                    this.look_at_sources(cx);
                 }
                 this.deliver.checked = Some(checked);
                 if this.deliver.wanted.as_ref() != Some(&key) {
@@ -776,6 +764,9 @@ impl Workspace {
         why: &str,
         cx: &mut Context<Self>,
     ) {
+        if checked.misses_sources() {
+            self.look_at_sources(cx);
+        }
         if self.check_key() == asked {
             self.deliver.checked = Some(checked);
             self.deliver.wanted = Some(asked);
