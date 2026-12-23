@@ -12,7 +12,7 @@ _Last updated: 2026-12-23. Every item was checked against the code and its tests
 
 Ordered by how much it would hurt a user.
 
-- [ ] **Rare startup crash** (heap corruption 0xc0000374 about 1 s after launch, 2 in ~45 launches in December, never reproduced since). **The cause was not found.** Two independent readings of our unsafe code and of most of what GPUI, cpal and FFmpeg run at startup found no defect that explains it. The best lead then (the renderer made views of textures of FFmpeg's own device) can't happen any more: the decoder and the renderer both refuse it (`frames_may_stay_on_gpu`, `another_devices_texture_is_refused_not_drawn`), but nothing proves that was it. Valgrind finds nothing in the audio and FFmpeg tests on Linux. The AMD driver can't be checked by reading. `scripts/startup-stress.ps1` starts the packaged app many times, the last ones under page heap; the package check does it 30 times without a graphics card (never run on Windows yet: watch its first run)
+- [ ] **Rare startup crash** (heap corruption 0xc0000374 about 1 s after launch, 2 in ~45 launches in December, never reproduced since). **The cause was not found.** Two independent readings of our unsafe code and of most of what GPUI, cpal and FFmpeg run at startup found no defect that explains it. The best lead then (the renderer made views of textures of FFmpeg's own device) can't happen any more: the decoder and the renderer both refuse it (`frames_may_stay_on_gpu`, `another_devices_texture_is_refused_not_drawn`), but nothing proves that was it. Valgrind finds nothing in the audio and FFmpeg tests on Linux. The AMD driver can't be checked by reading. `scripts/startup-stress.ps1` starts the packaged app many times, the last ones under page heap; the package check does it 30 times without a graphics card, 8 of them under page heap; the first run, at `fe07092`, had 30 clean exits
   - 👤 On the laptop with the AMD graphics, plugged in, Framecut closed, in a Git Bash started as administrator, with a project that starts with footage. It takes up to an hour, opens windows, leaves the project and Framecut's settings alone, and puts Windows' crash settings back at the end:
     ```
     scripts/remote.sh --artifact package
@@ -25,7 +25,6 @@ Ordered by how much it would hurt a user.
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
 - [ ] Grades and clips can't be copied from one shot to others: every shot is graded by hand
 - [ ] The CPU budget (`fc_power::WorkBudget`) isn't used by any service yet: an export, thumbnails and waveforms that run at once each take their own share
-- [ ] Caches on disk (probes, thumbnails, waveforms) are never cleaned up (ready on `lane/perf`, not merged yet)
 - [ ] Dragging the playhead over 4K originals (software decoding) settles in 300–500 ms: show the nearest keyframe first ([scrubbing.md](docs/design/scrubbing.md), section 4). Camera proxies take about 23 ms
 - [ ] Interface pieces the design calls "should": Toolbox, safe-area guides in the viewer, two pictures side by side for roll and slip, resizable track headers, coordinates for place titles, the reason for decoding on the CPU in the status bar's tooltip
 - [ ] Own minimal LGPL FFmpeg build, before a public release
@@ -137,7 +136,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Verified camera-proxy pairing from packet timestamps, during the import, on battery too (`a_proxy_is_checked_by_its_import_on_battery`)
 - [x] Thumbnails within a memory limit; replaced ones leave the graphics memory
 - [x] Waveforms with a power-aware background service
-- [ ] Clean up old probe, thumbnail and waveform caches (`lane/perf`)
+- [x] Caches on disk stay within limits: thumbnails 1 GiB, waveforms 2 GiB, probes 256 MiB; folders of older versions go (`fc-app/src/cache_limits.rs`)
 - [ ] Decide: on battery, checking proxies reads the first and last group of pictures of both files (~80 MB for 9 clips). MOV sample tables could give the times without reading media
 - [ ] Faster thumbnail decode: reduced resolution or keyframes only (36 ms of 41 ms per thumbnail is decode)
 

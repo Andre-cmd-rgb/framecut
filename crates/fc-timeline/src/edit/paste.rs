@@ -2,14 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Time, TrackId};
 
 use super::{
     Created, Cx, Edit, Placement, apply, check_source, check_time, new_group, new_transition_id,
 };
-use crate::model::{Clip, LinkGroup, MediaRef, Project, Sequence, TrackKind};
-use crate::rate::move_to_frames;
+use crate::model::{Clip, LinkGroup, MediaRef, Project, Sequence, Track, TrackKind};
 use crate::transition::Transition;
 use crate::{EditError, math};
 
@@ -163,8 +163,8 @@ impl Clipping {
     }
 
     /// The same clips on the nearest frames of `rate`, to paste them into a sequence that has
-    /// it: titles, colors and sound have no frames of their own. `media` says how long the
-    /// files are. Refused ([`EditError::SequenceNotEmpty`]) for clips whose cuts lie on the
+    /// it, as [`Edit::SetFrameRate`] moves a sequence's: titles, colors and sound have no frames
+    /// of their own, and sound stays where it is in time. `media` says how long the files are. Refused ([`EditError::SequenceNotEmpty`]) for clips whose cuts lie on the
     /// frames of the rate they have.
     pub fn at_frame_rate(
         mut self,
@@ -177,10 +177,22 @@ impl Clipping {
         if !self.frame_rate_is_free() {
             return Err(EditError::SequenceNotEmpty);
         }
+        // On a timeline of their own, so that the same happens to them as to what is there.
+        let mut project = Project::new();
+        let own = project.try_add_sequence("", self.frame_rate)?;
+        let own = &mut project.sequences[own];
+        own.tracks = (self.tracks.iter_mut())
+            .map(|t| {
+                let mut track = Track::new(t.id, t.kind);
+                track.clips = std::mem::take(&mut t.clips);
+                Arc::new(track)
+            })
+            .collect();
+        own.change_rate(rate, media)?;
         self.frame_rate = rate;
         self.duration = Time::ZERO;
-        for track in &mut self.tracks {
-            move_to_frames(&mut track.clips, rate, media)?;
+        for (track, moved) in self.tracks.iter_mut().zip(own.tracks.drain(..)) {
+            track.clips = Arc::unwrap_or_clone(moved).clips;
             for c in &track.clips {
                 self.duration = self.duration.max(c.try_end()?);
             }

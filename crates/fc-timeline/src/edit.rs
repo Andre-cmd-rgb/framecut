@@ -366,7 +366,9 @@ pub enum Edit {
     /// Changes the frame rate of a sequence without pictures from files: a new timeline takes
     /// the rate of the first shot placed on it. In a [`Edit::Batch`] with that placement it is
     /// one undo step, labelled as the placement. Titles, colors and sound that are there
-    /// already move to the nearest frames of the new rate. Refused once there are shots
+    /// already move to the nearest frames of the new rate; the in points of sound follow, so
+    /// that it is heard when it was, or up to half a frame earlier where a file would otherwise
+    /// have to start before its beginning. Refused once there are shots
     /// ([`EditError::SequenceNotEmpty`]), whose cuts lie on the old rate's frames, and where
     /// [`Sequence::frame_rate_is_free`] says so.
     SetFrameRate {

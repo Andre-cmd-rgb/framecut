@@ -401,6 +401,35 @@ fn a_source_of_another_project_comes_with_all_that_is_known_of_it() {
     assert_eq!(to.undo_label(), None);
 }
 
+/// A song cut in pieces plays on without a skip, pasted into a timeline of another rate.
+#[test]
+fn a_song_in_pieces_plays_on_at_another_rate() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let f = |n| FrameRate::FPS_24.time_of_frame(n);
+    let mut song = Vec::new();
+    let mut at = f(100);
+    for frames in [7, 13, 5, 11] {
+        song.push(fx.append_on(fx.a1, NewClip::new(fx.shot, at, f(frames))));
+        at += f(frames);
+    }
+    let copied = fx.seq().copy_clips(&song).unwrap();
+    for rate in [
+        FrameRate::FPS_25,
+        FrameRate::FPS_30,
+        FrameRate::new(24000, 1001),
+    ] {
+        let moved = copied.clone().at_frame_rate(rate, fx.p.media()).unwrap();
+        let clips = moved.tracks()[0].clips();
+        assert_eq!(clips.len(), song.len());
+        for c in clips {
+            assert_eq!(c.source_in - c.timeline_start, f(100), "{rate:?}: {c:?}");
+        }
+        for pair in clips.windows(2) {
+            assert_eq!(pair[0].timeline_end(), pair[1].timeline_start);
+        }
+    }
+}
+
 #[test]
 fn titles_and_sound_are_put_on_the_frames_of_another_rate() {
     let mut fx = Fx::new(FrameRate::FPS_24);
