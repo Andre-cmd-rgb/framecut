@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use fc_core::{FrameRate, MediaId, Time};
 use fc_export::{
-    ExportEvent, Preset, PresetStatus, available_presets, export_threads, suggests_queueing,
+    ExportEvent, ExportShare, Preset, PresetStatus, available_presets, export_threads,
+    suggests_queueing,
 };
 use fc_media::{ChromaSubsampling, EncodePreferences, ProviderRegistry};
 use fc_playback::SourceResolver;
@@ -947,6 +948,7 @@ impl Workspace {
             current,
             providers: self.deliver.providers.clone(),
             profile: self.power,
+            share: ExportShare::default(),
             launch: crate::platform::LAUNCH_EXPORT,
         };
         let (tx, mut rx) = mpsc::unbounded::<RunEvent>();

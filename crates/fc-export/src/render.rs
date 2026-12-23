@@ -47,6 +47,10 @@ pub trait FrameRenderer {
         1
     }
 
+    /// The export has `threads` CPU threads from the next picture on. For renderers that draw
+    /// on the CPU; the pictures stay the same.
+    fn set_threads(&mut self, _threads: u16) {}
+
     /// The GPU or renderer, for reports.
     fn describe(&self) -> String;
 }

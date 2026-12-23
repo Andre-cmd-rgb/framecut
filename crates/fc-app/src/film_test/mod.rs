@@ -474,6 +474,7 @@ impl Desk {
             current: None,
             providers: crate::export_providers(),
             profile: power(),
+            share: Default::default(),
             launch: SMALL,
         };
         let (tx, events) = std::sync::mpsc::channel();

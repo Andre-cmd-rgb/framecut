@@ -5,7 +5,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{EncodePreferences, ProviderRegistry, WriterSpec};
@@ -202,8 +202,11 @@ pub struct ExportContext {
     pub profile: PowerProfile,
     /// Encoders the user turned off, by name. Presets that need them fail clearly.
     pub excluded_encoders: Vec<String>,
+    /// The part of the machine the export has while it runs, which may change. The profile
+    /// alone decides what the encoder is opened with.
+    pub share: ExportShare,
     /// A split of CPU threads to use instead of the profile's budget split by
-    /// [`ExportThreads::split`] (for measurements).
+    /// [`ExportThreads::split`] (for measurements). It stays, whatever `share` says.
     pub threads: Option<ExportThreads>,
 }
 
@@ -285,6 +288,98 @@ impl ExportThreads {
     /// Both sides together, saturating at `u16::MAX`.
     pub fn total(self) -> u16 {
         self.decode.saturating_add(self.encode)
+    }
+}
+
+/// The CPU threads an export has now, both sides of its pipeline together. Clones share the
+/// number: whoever divides the machine between its work keeps one and changes it at any time,
+/// before the export runs too, and the export follows with its next picture. What it writes
+/// doesn't depend on it.
+///
+/// Fixed while they are open, whatever this says: the threads of a software encoder (opened
+/// with what the profile allows, so that it speeds up again) and of a software decoder (each
+/// clip's gets what the export has when it opens). When they are more than the export has
+/// now, its two sides take turns instead of running at the same time.
+#[derive(Debug, Clone, Default)]
+pub struct ExportShare(Arc<AtomicU16>);
+
+impl ExportShare {
+    /// Gives the export `threads` threads, at least one.
+    pub fn set(&self, threads: u16) {
+        self.0.store(threads.max(1), Ordering::Relaxed);
+    }
+
+    /// What it was given; `None` until then: the export uses what the profile allows.
+    pub fn threads(&self) -> Option<u16> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+}
+
+/// How a running export divides its [`ExportShare`] between its sides.
+#[derive(Debug, Clone)]
+pub(crate) struct Division {
+    share: ExportShare,
+    work: ExportWork,
+    /// What it was opened with.
+    opened: ExportThreads,
+    /// `opened` is what somebody measures: it stays.
+    fixed: bool,
+}
+
+/// What both sides may use for the next picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Portion {
+    /// The export's threads in all.
+    pub total: u16,
+    pub threads: ExportThreads,
+    /// One side waits while the other works.
+    pub turns: bool,
+}
+
+impl Division {
+    pub fn new(ctx: &ExportContext, work: ExportWork) -> Division {
+        let opened = ctx
+            .threads
+            .unwrap_or_else(|| ExportThreads::split(export_threads(&ctx.profile), work));
+        Division {
+            share: ctx.share.clone(),
+            work,
+            opened,
+            fixed: ctx.threads.is_some(),
+        }
+    }
+
+    pub fn opened(&self) -> ExportThreads {
+        self.opened
+    }
+
+    /// What it starts with, and keeps while nobody gives it a share.
+    pub fn start(&self) -> Portion {
+        Portion {
+            total: self.opened.total(),
+            threads: self.opened,
+            turns: false,
+        }
+    }
+
+    pub fn now(&self) -> Portion {
+        let Some(total) = self.share.threads().filter(|_| !self.fixed) else {
+            return self.start();
+        };
+        let threads = ExportThreads::split(total, self.work);
+        let encode = match self.work.software_encode {
+            true => threads.encode.max(self.opened.encode),
+            false => threads.encode,
+        };
+        Portion {
+            total,
+            threads,
+            // Two sides are two threads at least, on the smallest share.
+            turns: threads.decode.saturating_add(encode) > total.max(2),
+        }
     }
 }
 
@@ -446,5 +541,62 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_running_export_divides_the_share_it_has_now() {
+        let opened = ExportThreads::split(8, WORK[3]);
+        let division = Division {
+            share: ExportShare::default(),
+            work: WORK[3],
+            opened,
+            fixed: false,
+        };
+        let now = |share: u16| {
+            division.share.set(share);
+            division.now()
+        };
+        // Nobody gave it a share: what it was opened with.
+        assert_eq!(division.now(), division.start());
+        assert_eq!(division.start().threads, opened);
+        // The same share as the profile's budget is no change.
+        assert_eq!(now(8), division.start());
+
+        // The encoder stays open with its 4 threads: with less than those and a decoder's,
+        // the sides take turns. More than it was opened with goes to the decoders and to
+        // converting pictures.
+        for (share, decode, encode, turns) in [(6, 3, 3, true), (2, 1, 1, true), (12, 6, 6, false)]
+        {
+            let portion = Portion {
+                total: share,
+                threads: ExportThreads { decode, encode },
+                turns,
+            };
+            assert_eq!(now(share), portion);
+        }
+        // Nothing at all is no share: an export always gets on.
+        assert_eq!(now(0).total, 1);
+
+        // An encoder on the GPU has none that stay, so the sides never have to take turns.
+        for (work, share) in WORK[..2].iter().zip([1, 2]) {
+            let division = Division {
+                share: ExportShare::default(),
+                work: *work,
+                opened: ExportThreads::split(8, *work),
+                fixed: false,
+            };
+            division.share.set(share);
+            let portion = division.now();
+            assert!(!portion.turns, "{portion:?}");
+            assert_eq!((portion.threads.decode, portion.threads.encode), (1, 1));
+        }
+
+        // A split somebody measures stays.
+        let measured = Division {
+            fixed: true,
+            ..division
+        };
+        measured.share.set(1);
+        assert_eq!(measured.now(), measured.start());
     }
 }

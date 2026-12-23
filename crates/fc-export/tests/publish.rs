@@ -100,6 +100,7 @@ fn context(providers: ProviderRegistry, resolver: Arc<dyn SourceResolver>) -> Ex
             fc_power::MachineInfo::detect(),
         ),
         excluded_encoders: Vec::new(),
+        share: Default::default(),
         threads: None,
     }
 }
@@ -725,6 +726,9 @@ impl MediaWriter for Meddling {
     }
     fn write_audio(&mut self, samples: &[f32]) -> Result<(), MediaError> {
         self.inner.write_audio(samples)
+    }
+    fn set_threads(&mut self, threads: u16) {
+        self.inner.set_threads(threads);
     }
     fn finish(self: Box<Self>) -> Result<fc_media::WriteSummary, MediaError> {
         let summary = self.inner.finish();
