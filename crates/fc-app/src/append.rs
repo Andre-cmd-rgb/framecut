@@ -290,6 +290,9 @@ fn tracks_on(seq: &Sequence, streams: Streams, lane: Lane) -> Result<Vec<TrackId
             Err("it has no sound")
         };
     }
+    if !streams.video && !streams.audio {
+        return Err("it has no picture or sound");
+    }
     let mut tracks = Vec::new();
     tracks.extend(streams.video.then_some(lane.track));
     if streams.audio {
@@ -392,19 +395,19 @@ pub(crate) fn placement_onto(
     let mut theirs = HashSet::new();
     let (track, kind) = match onto {
         Onto::Free => {
-            let usual = placement(&there, parts, None, place).map_err(words)?;
             // What is only sound goes over the music track, as asked: only pictures bring sound
             // to a track nobody sees chosen.
             for (streams, _) in heard.to_mut() {
                 streams.audio &= streams.video;
             }
             if place == Place::Append || !heard.iter().any(|(s, _)| s.audio) {
-                edits.extend(usual);
+                edits.extend(placement(&there, parts, None, place).map_err(words)?);
                 return Ok(Planned { edits, sound: None });
             }
-            let first_of = |s| Some(*target_tracks(&there, s).ok()?.first()?);
-            music = first_of(Streams::SOUND);
-            let track = first_of(Streams::PICTURE);
+            let first_of = |s| target_tracks(&there, s).map(|tracks| tracks.first().copied());
+            music = first_of(Streams::SOUND).ok().flatten();
+            let shown = parts.iter().position(|(s, _)| s.video).unwrap_or(0);
+            let track = first_of(Streams::PICTURE).map_err(|why| words((shown, why)))?;
             let shots = track.and_then(|id| there.track(id)).map(Track::clips);
             theirs.extend(shots.into_iter().flatten().filter_map(|c| c.link));
             (track, TrackKind::Video)
@@ -1129,6 +1132,21 @@ mod tests {
         }
         // Over a picture nobody points at the song there.
         assert_eq!(dropped(&p, SOUND, Onto::Track(v2)).unwrap().0, ["A3"]);
+        // With the sound finished and locked, a command gives a new clip a track of its own, as a
+        // drop does. Music alone has nowhere to go, and neither has a picture.
+        for index in [0, 1] {
+            lock(&mut p, Audio, index);
+        }
+        let above = ("V2 A3".to_string(), Some("a new track, A3".to_string()));
+        for onto in [Onto::Free, Onto::Track(v2)] {
+            assert_eq!(on(&p, onto), above);
+        }
+        let refused = |p: &Project, s| dropped(p, s, Onto::Free).unwrap_err();
+        assert_eq!(refused(&p, SOUND), "every audio track is locked");
+        lock(&mut p, Video, 1);
+        for s in [BOTH, PICTURE] {
+            assert_eq!(refused(&p, s), "every video track is locked");
+        }
     }
 
     /// Clips on a new video track replace nothing: not the sound of what is under them.
