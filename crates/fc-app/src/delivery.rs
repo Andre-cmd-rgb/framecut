@@ -41,6 +41,7 @@ use crate::export_queue::{
     size_label,
 };
 use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
+use crate::library::Library;
 use crate::media::Marks;
 use crate::notice::Notice;
 use crate::project_commands::Then;
@@ -345,6 +346,34 @@ fn own_files(project: &Project, more: Vec<PathBuf>, file: Option<&Path>) -> Arc<
     files.into()
 }
 
+/// What the app knows about the sources of `project` now.
+pub(crate) fn media_facts(project: &Project, library: &Library) -> HashMap<MediaId, MediaFacts> {
+    let reading = library.is_importing();
+    let profiles = library.profiles();
+    let facts = project.media().iter().map(|m| {
+        let known = match library.catalog.get(m.id()) {
+            Some(entry) => {
+                let diagnosis = entry.profile_diagnosis(profiles);
+                let why = diagnosis.explanation();
+                Known::Colors {
+                    gate: diagnosis.export_gate(),
+                    // What the preview does about it is not what matters here.
+                    why: why.split(';').next().unwrap_or_default().to_string(),
+                }
+            }
+            None if reading => Known::Reading,
+            None => Known::Nothing,
+        };
+        let facts = MediaFacts {
+            name: crate::project_file::name_of(&m.path),
+            path: m.path.clone(),
+            known,
+        };
+        (m.id(), facts)
+    });
+    facts.collect()
+}
+
 fn done_notice(file: &str, outcome: &Outcome) -> String {
     let mut text = format!(
         "Exported {file} ({}) in {}.",
@@ -547,34 +576,6 @@ impl Workspace {
 
     // ----- Checks ----------------------------------------------------------------------------
 
-    /// What the app knows about the project's sources now.
-    fn media_facts(&self) -> Arc<HashMap<MediaId, MediaFacts>> {
-        let reading = self.library.is_importing();
-        let profiles = self.library.profiles();
-        let facts = self.project.media().iter().map(|m| {
-            let known = match self.library.catalog.get(m.id()) {
-                Some(entry) => {
-                    let diagnosis = entry.profile_diagnosis(profiles);
-                    let why = diagnosis.explanation();
-                    Known::Colors {
-                        gate: diagnosis.export_gate(),
-                        // What the preview does about it is not what matters here.
-                        why: why.split(';').next().unwrap_or_default().to_string(),
-                    }
-                }
-                None if reading => Known::Reading,
-                None => Known::Nothing,
-            };
-            let facts = MediaFacts {
-                name: crate::project_file::name_of(&m.path),
-                path: m.path.clone(),
-                known,
-            };
-            (m.id(), facts)
-        });
-        Arc::new(facts.collect())
-    }
-
     /// Every file of the open project (see [`own_files`]).
     fn project_files(&mut self) -> Arc<[PathBuf]> {
         let key = (self.file.id(), self.file.generation(), self.library_rev);
@@ -623,7 +624,7 @@ impl Workspace {
                 range,
                 marked,
                 resolver,
-                media: self.media_facts(),
+                media: Arc::new(media_facts(&self.project, &self.library)),
                 protected: self.project_files(),
             },
             preset: self.deliver.preset(),
@@ -851,7 +852,7 @@ impl Workspace {
         request.reserved = self.deliver.queue.reserved(Some(id));
         let current = (request.snapshot.file == self.file.id()).then(|| Current {
             resolver: self.resolver.clone(),
-            media: self.media_facts(),
+            media: Arc::new(media_facts(&self.project, &self.library)),
         });
         self.exports_follow_files();
         let start = Start {

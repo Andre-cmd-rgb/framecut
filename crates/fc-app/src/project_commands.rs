@@ -854,7 +854,7 @@ struct SaveDone {
 /// Saves `project` to `path` if `expect` allows what is there, never over one of the
 /// `protected` files. A file the user confirmed or is creating gets its folder made if it is
 /// missing; a plain Save to a folder that went away asks first (the file is gone too).
-fn write(
+pub(crate) fn write(
     project: &Project,
     path: &Path,
     expect: Expect,

@@ -373,7 +373,7 @@ fn look_at(
 
 /// Looks for `lost` where they may have moved together with the files in `near`, then in their
 /// old folders. Reads files: runs off the UI thread.
-fn search_likely(
+pub(crate) fn search_likely(
     importer: &Importer,
     lost: &[LostSource],
     near: &[PathBuf],
