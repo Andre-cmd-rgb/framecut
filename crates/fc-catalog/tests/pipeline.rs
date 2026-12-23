@@ -165,6 +165,31 @@ fn imports_a_card_pairs_proxies_and_skips_the_rest() {
     assert!(music.warnings().is_empty());
 }
 
+/// Read from the probed tags, so it is there after a cached import as after the first.
+#[test]
+fn clips_know_where_they_were_recorded() {
+    let (folder, cache) = (TempDir::new("places"), TempDir::new("cache"));
+    Fake::video(64, 36, 12)
+        .iphone("2026-06-10T13:10:20+0200")
+        .tag(
+            "com.apple.quicktime.location.ISO6709",
+            "+31.5085-009.7595+014.123/",
+        )
+        .write(&folder.join("essaouira.mov"));
+    Fake::video(64, 36, 12)
+        .iphone("2026-06-11T13:10:20+0200")
+        .write(&folder.join("no-gps.mov"));
+    for _ in 0..2 {
+        let s = setup(&cache);
+        let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+        import(&s.importer, &folder, &plugged_in(), &mut catalog, &mut ids);
+        let location = |name| catalog.get(by_name(&catalog, name)).unwrap().location();
+        let at = location("essaouira.mov").expect("a position");
+        assert_eq!((at.latitude, at.longitude), (31.5085, -9.7595));
+        assert_eq!(location("no-gps.mov"), None);
+    }
+}
+
 #[test]
 fn days_and_profiles() {
     let (folder, cache) = (TempDir::new("days"), TempDir::new("cache"));

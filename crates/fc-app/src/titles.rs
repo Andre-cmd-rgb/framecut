@@ -2,7 +2,7 @@
 //! rules for filling a place-and-date title from the clip underneath. The inspector's Title
 //! tab is in `ui/title_tab.rs`.
 
-use fc_catalog::CalendarDate;
+use fc_catalog::{CalendarDate, Location};
 use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, Generator, MediaRef, Placement, Sequence, TrackKind};
 use fc_titles::{FORMAT_VERSION, Template, TitleLine, TitleSpec};
@@ -216,6 +216,17 @@ pub fn date_text(date: CalendarDate) -> String {
     ];
     let month = MONTHS[usize::from(date.month().clamp(1, 12)) - 1];
     format!("{} {month} {}", date.day(), date.year())
+}
+
+/// `31.51° N, 9.76° W`: a position to about a kilometer, for a place without a name yet.
+pub fn coordinates_text(at: Location) -> String {
+    let angle = |degrees: f64, positive, negative| {
+        let hundredths = (degrees * 100.0).round();
+        let side = if hundredths < 0.0 { negative } else { positive };
+        format!("{:.2}\u{b0} {side}", hundredths.abs() / 100.0)
+    };
+    let (ns, ew) = (angle(at.latitude, 'N', 'S'), angle(at.longitude, 'E', 'W'));
+    format!("{ns}, {ew}")
 }
 
 /// The place written on another place-and-date title whose clip was recorded on `date`: the
@@ -446,6 +457,20 @@ mod tests {
             .unwrap()
             .tracks_of(TrackKind::Video)
             .count()
+    }
+
+    #[test]
+    fn coordinates_name_their_sides() {
+        let text = |latitude, longitude| {
+            coordinates_text(Location {
+                latitude,
+                longitude,
+            })
+        };
+        assert_eq!(text(31.5085, -9.7595), "31.51\u{b0} N, 9.76\u{b0} W");
+        assert_eq!(text(-33.8568, 151.2153), "33.86\u{b0} S, 151.22\u{b0} E");
+        // What rounds to zero is on no side of it, not on the negative one.
+        assert_eq!(text(-0.001, -0.004), "0.00\u{b0} N, 0.00\u{b0} E");
     }
 
     #[test]
