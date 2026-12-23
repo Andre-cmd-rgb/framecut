@@ -4,5 +4,6 @@
 mod refusals;
 mod release_gate;
 mod same_pictures;
+mod shapes;
 mod strict;
 mod synthetic;

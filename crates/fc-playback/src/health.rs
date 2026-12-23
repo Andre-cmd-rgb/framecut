@@ -14,6 +14,9 @@
 //! twice as long each further time it had to step down while playing, so a picture too heavy
 //! at full quality settles at reduced quality rather than stepping up and down every few
 //! seconds. The frame rate, the audio clock and export are never touched.
+//!
+//! When frames are dropped even then, this machine can't play the picture in time however small
+//! it is drawn: [`PlaybackHealth::dropping`] says so, so that the app can tell the user.
 
 use std::time::{Duration, Instant};
 
@@ -54,6 +57,9 @@ pub struct PlaybackHealth {
     pub at_risk: bool,
     /// The quality the viewer renders at now.
     pub quality: PreviewQuality,
+    /// Frames are dropped although the preview was stepped down (or should have been, for a
+    /// viewer that can't). Clears once none was for [`RECOVER`].
+    pub dropping: bool,
 }
 
 /// Healthy time needed to leave the at-risk state.
@@ -97,6 +103,8 @@ pub(crate) struct RiskMonitor {
     /// before stepping back up, so a picture too heavy at full quality settles at reduced
     /// quality instead of stepping up and back down every few seconds.
     step_downs: u32,
+    /// The last frame dropped while stepped down, until that is long enough ago.
+    last_drop: Option<Instant>,
 }
 
 fn low_water(capacity: usize) -> usize {
@@ -121,6 +129,11 @@ impl RiskMonitor {
         self.reduced
     }
 
+    /// Whether stepping down wasn't enough: frames are still dropped.
+    pub fn dropping(&self) -> bool {
+        self.last_drop.is_some()
+    }
+
     /// Healthy time needed to step back up.
     fn hold(&self) -> Duration {
         RECOVER
@@ -139,6 +152,14 @@ impl RiskMonitor {
         // never fills it is itself the trouble.
         if f.queue_depth >= high_water(f.capacity) || self.run_frames > f.capacity {
             self.primed = true;
+        }
+        if self.reduced && !f.starts_run && f.dropped > 0 {
+            self.last_drop = Some(f.at);
+        } else if self
+            .last_drop
+            .is_some_and(|t| f.at.saturating_duration_since(t) >= RECOVER)
+        {
+            self.last_drop = None;
         }
         let low = !f.draining && f.queue_depth < low_water(f.capacity);
         let trouble = self.primed
@@ -305,6 +326,36 @@ mod tests {
         r.monitor.reset();
         assert!(!r.monitor.step_down());
         assert_eq!(r.monitor.hold(), RECOVER);
+    }
+
+    #[test]
+    fn frames_dropped_at_reduced_quality_are_told_until_they_stop() {
+        let mut r = Run::new();
+        r.healthy(60);
+        // The two that step the quality down were dropped at full quality.
+        r.show(17, 1, 0.3);
+        r.show(17, 1, 0.3);
+        assert!(r.monitor.step_down() && !r.monitor.dropping());
+        r.healthy(10);
+        assert!(!r.monitor.dropping(), "stepping down was enough");
+        // It wasn't. One a second is told as one state, not once a second.
+        for _ in 0..5 {
+            r.show(17, 1, 0.3);
+            for _ in 0..58 {
+                r.show(17, 0, 0.3);
+                assert!(r.monitor.dropping());
+            }
+        }
+        // A late frame is shown all the same.
+        r.show(17, 0, 12.0);
+        r.healthy(61);
+        assert!(!r.monitor.dropping(), "none for two seconds");
+        assert!(r.monitor.step_down(), "the late one holds the quality");
+        // Pausing ends it at once.
+        r.show(17, 1, 0.3);
+        assert!(r.monitor.dropping());
+        r.monitor.reset();
+        assert!(!r.monitor.dropping());
     }
 
     #[test]

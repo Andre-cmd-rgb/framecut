@@ -339,9 +339,10 @@ impl D3d11Device {
             RenderError::Device(e) => self.watch.loss_behind(e),
             // Creation calls that failed on a lost device can surface as these.
             RenderError::Unsupported(_) => self.watch.lost(),
-            RenderError::Params(_) | RenderError::TargetChanged | RenderError::DeviceLost(_) => {
-                None
-            }
+            RenderError::Params(_)
+            | RenderError::TargetChanged
+            | RenderError::Incomplete(_)
+            | RenderError::DeviceLost(_) => None,
         };
         loss.map_or(error, RenderError::DeviceLost)
     }

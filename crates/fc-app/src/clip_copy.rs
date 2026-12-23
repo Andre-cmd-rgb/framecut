@@ -15,18 +15,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use fc_catalog::{IdentityCheck, SavedSource, SourceIdentity};
-use fc_core::{ClipId, FrameRate, MediaId, Rounding, Time, TrackId};
+use fc_core::{ClipId, FrameRate, MediaId, Time, TrackId};
 use fc_timeline::{
     Clip, Clipping, Created, Edit, MediaRef, Placement, Project, Sequence, Track, TrackKind,
 };
 use gpui::{Context, Window};
 
+use crate::append::placed_at;
 use crate::commands::{self, command_for};
 use crate::names::{list, track_label};
 use crate::notice::Notice;
 use crate::selection::with_partners;
 use crate::timecode::rate_label;
-use crate::timescale::snap_to_frame;
 use crate::transitions::removed_text;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::workspace::{ViewerMode, Workspace, one_step};
@@ -50,6 +50,16 @@ enum How {
     Overwrite,
     /// Pushing what is there right.
     Insert,
+}
+
+/// What decides the frame rate of the timeline a paste goes to.
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    /// It takes that of the first shot placed on it ([`Workspace::takes_first_rate`]).
+    first_shot_sets: bool,
+    /// The one a title or music gives it, from the clips in the browser
+    /// ([`Workspace::rate_from_first`]).
+    browser: Option<FrameRate>,
 }
 
 /// The tracks each of [`Clipping::tracks`] goes to; `None` is a new one.
@@ -170,32 +180,43 @@ struct Paste {
     with_sources: Option<(Project, Vec<MediaId>)>,
     /// The clips it replaces, whole or in part.
     over: Vec<ClipId>,
-    /// The rate it gives a timeline that was empty.
+    /// The rate it gives a timeline without shots.
     new_rate: Option<FrameRate>,
 }
 
 impl CopiedClips {
-    /// What pasting them at `at` on `seq` of `project`, opened as `file`, does. `free`: the
-    /// timeline takes the rate of what is placed on it first.
+    /// What pasting them at `at` on `seq` of `project`, opened as `file`, does.
     fn paste(
         &self,
         (project, file, seq): (&Project, u64, &Sequence),
-        free: bool,
+        rate: Rate,
         how: How,
         at: Time,
     ) -> Result<Paste, String> {
-        let rate = self.clipping.frame_rate();
-        let new_rate = (rate != seq.frame_rate()).then_some(rate);
-        if new_rate.is_some() && !free {
+        let (own, here) = (self.clipping.frame_rate(), seq.frame_rate());
+        let new_rate = if self.clipping.frame_rate_is_free() {
+            rate.browser
+        } else if own == here {
+            None
+        } else if rate.first_shot_sets {
+            Some(own)
+        } else {
             return Err(format!(
                 "the clips are cut to {} and this timeline is {}, so they would start and end \
                  between its frames",
-                rate_label(rate),
-                rate_label(seq.frame_rate())
+                rate_label(own),
+                rate_label(here)
             ));
-        }
+        };
+        let clipping = (self.clipping.clone())
+            .at_frame_rate(new_rate.unwrap_or(here), &self.media)
+            .map_err(|e| e.to_string())?;
+        // Titles and sound that are there move to the new rate's frames in the same step.
+        let moved = new_rate.and_then(|rate| seq.at_frame_rate(rate, project.media()).ok());
+        let seq = moved.as_ref().unwrap_or(seq);
+
         let home = self.project == file;
-        let targets = Targets::new(seq, &self.clipping, home)?;
+        let targets = Targets::new(seq, &clipping, home)?;
 
         let mut media = HashMap::new();
         let mut with_sources: Option<(Project, Vec<MediaId>)> = None;
@@ -214,17 +235,17 @@ impl CopiedClips {
             media.insert(m.id(), id);
         }
 
-        let at = snap_to_frame(at, rate, Rounding::Down);
+        let at = placed_at(at, here, new_rate);
         let placement = match how {
             How::Overwrite => Placement::Overwrite(at),
             How::Insert => Placement::Insert(at),
         };
         let over = match how {
-            How::Overwrite => under(seq, &self.clipping, &targets.tracks, at),
+            How::Overwrite => under(seq, &clipping, &targets.tracks, at),
             How::Insert => Vec::new(),
         };
         let paste = Edit::Paste {
-            clipping: Arc::new(self.clipping.clone().with_media(&media)),
+            clipping: Arc::new(clipping.with_media(&media)),
             tracks: targets.tracks.clone(),
             placement,
         };
@@ -370,7 +391,12 @@ impl Workspace {
         self.commit_title_draft(cx);
         let at = self.live_time(ViewerMode::Timeline);
         let here = (&self.project, self.file.id(), self.sequence());
-        let paste = match copied.paste(here, self.rate_is_free(), how, at) {
+        let browser = self.rate_from_first(&[]);
+        let rate = Rate {
+            first_shot_sets: self.takes_first_rate(),
+            browser: browser.as_ref().map(|(rate, _)| *rate),
+        };
+        let paste = match copied.paste(here, rate, how, at) {
             Ok(paste) => paste,
             Err(why) => {
                 self.show_message(format!("Cannot paste {}: {why}", copied.name), true, cx);
@@ -425,8 +451,12 @@ impl Workspace {
             )),
         }
         if let Some(rate) = paste.new_rate {
+            let like = match browser {
+                Some((_, name)) if copied.clipping.frame_rate_is_free() => name,
+                _ => "the clips".into(),
+            };
             text.push_str(&format!(
-                " \u{b7} the timeline is {} now, like the clips",
+                " \u{b7} the timeline is {} now, like {like}",
                 rate_label(rate)
             ));
         }
@@ -537,6 +567,16 @@ mod tests {
         }
     }
 
+    /// A timeline whose rate is settled, and one that takes the first shot's.
+    const SETTLED: Rate = Rate {
+        first_shot_sets: false,
+        browser: None,
+    };
+    const OPEN: Rate = Rate {
+        first_shot_sets: true,
+        browser: None,
+    };
+
     /// Where the clips copied off `from` go on `to`, as labels (`new` for a new track), and
     /// the locked tracks they avoid.
     fn targets(
@@ -628,7 +668,7 @@ mod tests {
         let said = |p: &mut Project| {
             let before = seq(p).clone();
             let copied = copy(p, &shot);
-            let paste = copied.paste((p, 1, &before), false, How::Overwrite, secs(3));
+            let paste = copied.paste((p, 1, &before), SETTLED, How::Overwrite, secs(3));
             let paste = paste.unwrap();
             let made = p.apply(0, paste.edit).unwrap();
             let tracks: Vec<TrackId> = (made.clips.iter())
@@ -642,7 +682,7 @@ mod tests {
         let mut one = Project::new();
         one.add_sequence("S", FrameRate::FPS_24);
         let before = seq(&one).clone();
-        let paste = copy(&p, &shot).paste((&one, 2, &before), true, How::Insert, secs(0));
+        let paste = copy(&p, &shot).paste((&one, 2, &before), OPEN, How::Insert, secs(0));
         let paste = paste.unwrap();
         let (mut one, _) = paste.with_sources.unwrap();
         let made = one.apply(0, paste.edit).unwrap();
@@ -661,7 +701,10 @@ mod tests {
         let (shot, over, _) = picks(&p);
         let paste = |clips: &[ClipId], how, at| {
             let copied = copy(&p, clips);
-            copied.paste((&p, 1, seq(&p)), false, how, at).unwrap().over
+            copied
+                .paste((&p, 1, seq(&p)), SETTLED, how, at)
+                .unwrap()
+                .over
         };
         let end = seq(&p).duration();
         assert!(paste(&shot, How::Overwrite, end).is_empty());
@@ -679,7 +722,7 @@ mod tests {
 
     /// What a paste into the project opened as 2 makes of it.
     fn into_other(copied: &CopiedClips, to: &Project) -> (Project, Vec<Clip>, Vec<MediaId>) {
-        let paste = copied.paste((to, 2, seq(to)), true, How::Overwrite, secs(1));
+        let paste = copied.paste((to, 2, seq(to)), OPEN, How::Overwrite, secs(1));
         let paste = paste.unwrap();
         let (mut p, added) = paste.with_sources.unwrap_or((to.clone(), Vec::new()));
         let made = p.apply(0, paste.edit).unwrap();
@@ -754,28 +797,76 @@ mod tests {
         assert!(!same(&|b| b.add_media("b/shot.mov")));
     }
 
+    /// A 25 fps timeline with a title over the first four seconds.
+    fn titled() -> Project {
+        let mut p = Project::new();
+        p.add_sequence("S", FrameRate::FPS_25);
+        let title = Edit::PlaceGeneratorOnNewTrack {
+            index: None,
+            placement: Placement::Append,
+            generator: fc_timeline::Generator::solid_color([0.0; 3]),
+            duration: FrameRate::FPS_25.time_of_frame(97),
+        };
+        p.apply(0, title).unwrap();
+        p
+    }
+
     #[test]
-    fn an_empty_timeline_takes_the_rate_of_the_clips_and_another_refuses() {
+    fn shots_give_a_timeline_without_any_their_rate_and_another_refuses() {
         let p = demo().project;
         let (shot, _, _) = picks(&p);
         let copied = copy(&p, &shot);
-        let mut to = Project::new();
-        to.add_sequence("S", FrameRate::FPS_25);
-        let paste = |free| copied.paste((&to, 2, seq(&to)), free, How::Overwrite, secs(0));
+        let to = titled();
+        let end = seq(&to).duration();
+        let paste = |rate| copied.paste((&to, 2, seq(&to)), rate, How::Overwrite, end);
         assert_eq!(
-            paste(false).err().unwrap(),
+            paste(SETTLED).err().unwrap(),
             "the clips are cut to 24 fps and this timeline is 25 fps, so they would start and \
              end between its frames"
         );
-        let paste = paste(true).unwrap();
+        let paste = paste(OPEN).unwrap();
         assert_eq!(paste.new_rate, Some(FrameRate::FPS_24));
+        // Right after the title, which moves to the new frames too.
+        assert!(paste.over.is_empty());
         let (mut to, _) = paste.with_sources.unwrap();
         to.apply(0, paste.edit).unwrap();
         assert_eq!(seq(&to).frame_rate(), FrameRate::FPS_24);
+        let on_v1 = on(&to, "V1");
+        assert_eq!(on_v1.len(), 2);
+        let [title, shot] = [on_v1[0], on_v1[1]].map(|c| seq(&to).clip(c).unwrap());
+        assert_eq!(title.timeline_end(), shot.timeline_start);
         assert_eq!(to.undo_label(), Some("Paste"));
         assert!(to.undo());
         assert_eq!(seq(&to).frame_rate(), FrameRate::FPS_25);
-        assert_eq!(to.undo_label(), None, "one step");
+        assert!(to.undo() && !to.undo(), "one step");
+    }
+
+    #[test]
+    fn titles_and_music_go_onto_the_frames_of_any_timeline() {
+        let p = demo().project;
+        let (_, _, music) = picks(&p);
+        let from = titled();
+        let to = |rate, copied: &CopiedClips| {
+            let paste = copied.paste((&p, 2, seq(&p)), rate, How::Insert, secs(0));
+            let paste = paste.unwrap();
+            let (mut p, _) = paste.with_sources.unwrap_or((p.clone(), Vec::new()));
+            let made = p.apply(0, paste.edit).unwrap().clips[0];
+            (paste.new_rate, seq(&p).clip(made).unwrap().clone())
+        };
+        let (rate, title) = to(SETTLED, &copy(&from, &on(&from, "V1")));
+        assert_eq!(rate, None);
+        assert_eq!(title.duration, FrameRate::FPS_24.time_of_frame(93));
+        // Placed first, they follow the browser's first clip, as new ones do.
+        let copied = copy(&p, &[music]);
+        let browser = Rate {
+            browser: Some(FrameRate::FPS_30),
+            ..OPEN
+        };
+        let empty = crate::demo::empty();
+        let paste = copied.paste((&empty, 2, seq(&empty)), browser, How::Overwrite, secs(0));
+        assert_eq!(paste.unwrap().new_rate, Some(FrameRate::FPS_30));
+        let paste = copied.paste((&empty, 2, seq(&empty)), OPEN, How::Overwrite, secs(0));
+        assert_eq!(paste.unwrap().new_rate, None);
     }
 
     #[test]

@@ -23,6 +23,7 @@ mod append;
 mod cache_limits;
 mod clip_copy;
 mod commands;
+mod decode_status;
 mod delivery;
 mod demo;
 mod devices;

@@ -363,11 +363,18 @@ pub enum Edit {
         clip: ClipId,
         gain: Gain,
     },
-    /// Changes the frame rate of a sequence that has no clips: a new timeline takes the rate
-    /// of the first clip placed on it. In a [`Edit::Batch`] with that placement it is one undo
-    /// step, labelled as the placement. Refused once there are clips
-    /// ([`EditError::SequenceNotEmpty`]): their cuts lie on the old rate's frames.
+    /// Changes the frame rate of a sequence without pictures from files: a new timeline takes
+    /// the rate of the first shot placed on it. In a [`Edit::Batch`] with that placement it is
+    /// one undo step, labelled as the placement. Titles, colors and sound that are there
+    /// already move to the nearest frames of the new rate. Refused once there are shots
+    /// ([`EditError::SequenceNotEmpty`]), whose cuts lie on the old rate's frames, and where
+    /// [`Sequence::frame_rate_is_free`] says so.
     SetFrameRate {
+        rate: FrameRate,
+    },
+    /// [`Edit::SetFrameRate`] for a rate the user asked for. The project remembers that
+    /// ([`Sequence::frame_rate_chosen`]), also when it is the rate the sequence has.
+    ChooseFrameRate {
         rate: FrameRate,
     },
     /// Applies `edits` in order as one undo step, for example ripple-deleting every selected
@@ -424,7 +431,7 @@ impl Edit {
             },
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
-            Edit::SetFrameRate { .. } => FRAME_RATE_LABEL,
+            Edit::SetFrameRate { .. } | Edit::ChooseFrameRate { .. } => FRAME_RATE_LABEL,
             // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
             Edit::Batch { edits } => batch_label(edits, Edit::label),
         }
@@ -930,11 +937,14 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         Edit::SetFrameRate { rate } => {
             check_frame_rate(*rate)?;
             if cx.seq.frame_rate != *rate {
-                if cx.seq.tracks.iter().any(|t| !t.clips.is_empty()) {
-                    return Err(EditError::SequenceNotEmpty);
-                }
-                cx.seq.frame_rate = *rate;
+                cx.seq.change_rate(*rate, cx.media)?;
+                cx.seq.frame_rate_chosen = Some(false);
             }
+            Ok(Created::default())
+        }
+        Edit::ChooseFrameRate { rate } => {
+            apply(cx, &Edit::SetFrameRate { rate: *rate })?;
+            cx.seq.frame_rate_chosen = Some(true);
             Ok(Created::default())
         }
         Edit::RenameTrack { track, name } => {
@@ -1687,7 +1697,7 @@ impl Sequence {
     }
 
     /// Copy-on-write access to a track.
-    fn track_mut(&mut self, ti: usize) -> &mut Track {
+    pub(crate) fn track_mut(&mut self, ti: usize) -> &mut Track {
         Arc::make_mut(&mut self.tracks[ti])
     }
 

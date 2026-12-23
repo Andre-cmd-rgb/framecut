@@ -8,8 +8,8 @@ use std::sync::Arc;
 use common::{Fx, assert_invariants, secs, t};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 use fc_timeline::{
-    Clip, Clipping, Edge, Edit, EditError, Gain, Generator, Opacity, Operation, Placement, Project,
-    TrackKind, TransitionSpec,
+    Clip, Clipping, Edge, Edit, EditError, Gain, Generator, NewClip, Opacity, Operation, Placement,
+    Project, TrackKind, TransitionSpec,
 };
 use serde_json::json;
 
@@ -399,4 +399,45 @@ fn a_source_of_another_project_comes_with_all_that_is_known_of_it() {
     there["id"] = saved["media"][0]["id"].clone();
     assert_eq!(there, saved["media"][0]);
     assert_eq!(to.undo_label(), None);
+}
+
+#[test]
+fn titles_and_sound_are_put_on_the_frames_of_another_rate() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let rate = FrameRate::FPS_30;
+    let f = |n| FrameRate::FPS_24.time_of_frame(n);
+    let first = fx.append_generator(fx.v2, Generator::title(1, json!({})), f(37));
+    let second = fx.append_generator(fx.v2, Generator::title(1, json!({})), f(11));
+    // All there is of the file, and not a whole number of the other rate's frames.
+    let len = f(1433);
+    fx.p.media_mut(fx.shot).unwrap().duration = Some(len);
+    let sound = fx.append_on(fx.a1, NewClip::new(fx.shot, Time::ZERO, len));
+    let copied = fx.seq().copy_clips(&[first, second, sound]).unwrap();
+    assert!(copied.frame_rate_is_free());
+    let moved = copied.clone().at_frame_rate(rate, fx.p.media()).unwrap();
+    assert_eq!(moved.frame_rate(), rate);
+    let titles = moved.tracks()[0].clips();
+    assert_eq!(titles[0].duration, rate.time_of_frame(46));
+    assert_eq!(
+        titles[1].timeline_start,
+        titles[0].timeline_end(),
+        "still meet"
+    );
+    let sound = &moved.tracks()[1].clips()[0];
+    assert!(sound.duration <= len && sound.duration > len - rate.frame_duration());
+    assert_eq!(moved.duration(), sound.duration);
+    assert_eq!(
+        copied.clone().at_frame_rate(FrameRate::FPS_24, &[]),
+        Ok(copied)
+    );
+
+    // Pictures and transitions lie on the frames they were made for.
+    let (picture, _) = fx.append_av(0, 2);
+    let copied = fx.seq().copy_clips(&[picture]).unwrap();
+    assert!(!copied.frame_rate_is_free());
+    let refused = copied.at_frame_rate(rate, fx.p.media());
+    assert_eq!(refused, Err(EditError::SequenceNotEmpty));
+    fx.add_transition(first, TransitionSpec::cross_dissolve(f(6)), false);
+    let copied = fx.seq().copy_clips(&[first, second]).unwrap();
+    assert!(!copied.frame_rate_is_free());
 }

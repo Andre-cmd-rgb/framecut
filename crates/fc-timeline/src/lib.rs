@@ -37,6 +37,7 @@ mod model;
 mod operations;
 mod patch;
 mod query;
+mod rate;
 mod save;
 mod transition;
 mod validate;

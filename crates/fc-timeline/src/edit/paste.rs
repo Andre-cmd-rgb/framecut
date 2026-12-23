@@ -9,6 +9,7 @@ use super::{
     Created, Cx, Edit, Placement, apply, check_source, check_time, new_group, new_transition_id,
 };
 use crate::model::{Clip, LinkGroup, MediaRef, Project, Sequence, TrackKind};
+use crate::rate::move_to_frames;
 use crate::transition::Transition;
 use crate::{EditError, math};
 
@@ -149,6 +150,42 @@ impl Clipping {
     /// The rate of the sequence the clips were copied from, on whose frames they lie.
     pub fn frame_rate(&self) -> FrameRate {
         self.frame_rate
+    }
+
+    /// Whether [`Clipping::at_frame_rate`] can give the clips another rate, as
+    /// [`Sequence::frame_rate_is_free`] says of a sequence: no picture of a file is among them,
+    /// and no transition.
+    pub fn frame_rate_is_free(&self) -> bool {
+        self.tracks.iter().all(|t| {
+            t.transitions.is_empty()
+                && (t.kind == TrackKind::Audio || t.clips.iter().all(Clip::is_generator))
+        })
+    }
+
+    /// The same clips on the nearest frames of `rate`, to paste them into a sequence that has
+    /// it: titles, colors and sound have no frames of their own. `media` says how long the
+    /// files are. Refused ([`EditError::SequenceNotEmpty`]) for clips whose cuts lie on the
+    /// frames of the rate they have.
+    pub fn at_frame_rate(
+        mut self,
+        rate: FrameRate,
+        media: &[MediaRef],
+    ) -> Result<Clipping, EditError> {
+        if rate == self.frame_rate {
+            return Ok(self);
+        }
+        if !self.frame_rate_is_free() {
+            return Err(EditError::SequenceNotEmpty);
+        }
+        self.frame_rate = rate;
+        self.duration = Time::ZERO;
+        for track in &mut self.tracks {
+            move_to_frames(&mut track.clips, rate, media)?;
+            for c in &track.clips {
+                self.duration = self.duration.max(c.try_end()?);
+            }
+        }
+        Ok(self)
     }
 
     /// From the start of the first clip to the end of the last.

@@ -2,6 +2,8 @@
 
 **First decision to make with running software** — Can the reference laptop sustain clean 24 and 60 fps playback with sound and a live grade, both on battery and plugged in, while spending as little energy as possible in both states? Plugged in should be faster, not wasteful. Measure that before investing in the full editor. [Project objectives and workspace](README.md)
 
+A box is ticked when code and tests prove it (checked 23 December 2026). What still needs the real laptop, screen or footage stays open and says so; the owner's exact commands are in [TODO.md](TODO.md#only-the-owner-can-check).
+
 ## What we know
 
 Short local tests on 15 December 2026 used throwaway benchmark binaries from an earlier prototype and FFmpeg 9.0.2 on the reference laptop, a Ryzen 7 PRO 7840U with Radeon 780M. Framecut reuses none of that code. These are component measurements. Sustained playback, 60 fps material, thermals, battery life and other machines still need testing.
@@ -25,7 +27,7 @@ Many agents will work on Framecut at once. Make it easy for each one to verify i
 - [x] Create a Cargo workspace with one crate per module boundary in the [architecture](ARCHITECTURE.md). The project and timeline crate builds and tests without GPUI, codecs or a GPU.
 - [x] Keep Framecut standalone: no dependencies on other apps' crates or tools. Keep platform code in adapter crates so the core crates build on Windows, macOS and Linux. Add a CI check that compiles the core crates for Linux and macOS targets.
 - [x] Pin a prebuilt LGPL FFmpeg build with a fetch script and checksum. Replace it with our own minimal build before a public release.
-- [ ] Define a test media manifest. Keep footage outside git. Record each file's name, hash, expected metadata, timestamps and golden frames in the repo.
+- [x] Define a test media manifest. Keep footage outside git. Record each file's name, hash and expected metadata in the repo. (Golden frames only when a test needs them; synthetic footage made by the tests covers the rest.)
 - [x] Define one trace format for playback and power runs: presentations, drops, queue depth, audio underruns, power profile and energy. Add a bench command that runs a scripted sequence and compares the summary against the last saved run.
 - [x] Write agent notes (`AGENTS.md`): module ownership, how to run tests and benchmarks, and the rule that a change to a shared contract updates its tests and every implementation in the same change.
 
@@ -38,14 +40,14 @@ Build a minimal native test player in Rust with GPUI, a portable GPU renderer an
 ### First test session
 
 - [x] Follow the [FFmpeg integration and packaging decision](ARCHITECTURE.md#ffmpeg-integration-and-packaging). Use the pinned LGPL shared-library build and matching Rust bindings. Probe a camera file and decode a frame through D3D11VA into a D3D11 texture. Compare the timestamps with the existing reference measurements.
-- [ ] Gather short local Blackmagic Camera original/proxy pairs for 24 and 60 fps. Include a long moving shot, a smooth pan, audio sync cues and a difficult seek. Probe the actual rates, including fractional rates such as 23.976 and 59.94. Confirm the 60 fps proxy contains every source frame. Mark that test pending if real footage is unavailable.
+- [ ] Gather short local Blackmagic Camera original/proxy pairs for 24 and 60 fps. Include a long moving shot, a smooth pan, audio sync cues and a difficult seek. Probe the actual rates, including fractional rates such as 23.976 and 59.94. Confirm the 60 fps proxy contains every source frame. Mark that test pending if real footage is unavailable. *The clips are listed in [testdata](testdata/README.md); the tests on them run only where the footage is.*
 - [x] Settle the renderer API: grade with portable shaders written once (proposed: wgpu and WGSL), importing decoder surfaces without a CPU copy. Measure the import and grade cost against the 3.60 ms reference above.
 - [x] Open a proxy into a hardware decode surface, apply one LUT and present through a small ring of shared GPU textures. Use the audio device clock for playback and a monotonic clock for silent clips. Check whether GPUI's redraw loop holds the source cadence; if it does not, present the viewer through its own swap chain. Record source timestamps, requested frames, successful presentations, dropped frames, audio underruns and queue depth.
-- [ ] Run the same edit through hardware and software decoding. Force a hardware failure during a seek. Check frame identity, grade, audio alignment and recovery. Record the chosen path, copies, fallback reason and power cost.
+- [ ] Run the same edit through hardware and software decoding. Force a hardware failure during a seek. Check frame identity, grade, audio alignment and recovery. Record the chosen path, copies, fallback reason and power cost. *Failures, rejections and recovery are tested (`fc-playback/src/engine/tests/devices.rs`, `fc-ffmpeg/src/cancel_tests.rs`); the same edit on the real graphics card and its power cost are not measured.*
 - [x] Add a second input codec such as H.264 through the provider interface. Verify that adding it requires no timeline, grading or project schema changes when its frame layout is already supported. Repeat the 24 and 60 fps tests for each combination claimed as supported.
 - [x] Normalize timeline timing with rational rates. Map each output frame to the source presentation timestamps and the 48 kHz audio mix. Account for stream start offsets. Check a 60 fps shot on both a 60 fps timeline and a 24 fps timeline, including intentional slow motion.
-- [ ] Implement the first power policy with battery and plugged-in profiles. Switch live on a power change. Unplug and plug in during playback and confirm there is no hitch.
-- [ ] Measure a single stream, then a scripted 90-second sequence with 20 cuts, two dissolves, one title, music and live grade changes. Count actual display presentations. Distinguish intentional display repeats from missed deadlines. Record the panel refresh rate and any cadence mismatch.
+- [ ] Implement the first power policy with battery and plugged-in profiles. Switch live on a power change. Unplug and plug in during playback and confirm there is no hitch. *Built; unplugging is the owner's to try.*
+- [ ] Measure a single stream, then a scripted 90-second sequence with 20 cuts, two dissolves, one title, music and live grade changes. Count actual display presentations. Distinguish intentional display repeats from missed deadlines. Record the panel refresh rate and any cadence mismatch. *The bench has the scripts (`--script film` and others) and checks every picture; the windowed run is the owner's.*
 - [ ] Run the same workload in both profiles. Save a timing trace and a summary for each run. Profile the worst hitch before adding more tools.
 
 ### Power profiles
@@ -92,12 +94,12 @@ Keep the simplest path cheap in both profiles. Start with a 256 MiB budget for d
 
 ## 2. Finish one shot
 
-- [ ] Add file import, trim handles, frame stepping, undo, autosave and relinking. Keep originals read-only. Save versioned project data atomically, maintain backups and recover after abrupt termination.
-- [ ] Add the input profile registry. Ship Apple Log first and a plain Rec.709 profile second to prove the registry. Suggest a profile from camera metadata and allow overrides, because the tested files lacked reliable transfer tags. Flag unhandled HLG and PQ sources.
-- [ ] Convert the tagged YUV matrix and range correctly. Decode each source through its profile into floating-point scene light in the working space, preserve highlight headroom, then apply exposure, temperature and tint before the display transform.
-- [ ] Provide a neutral Rec.709 view, contrast, highlights, shadows, saturation, luma curve, waveform and before/after. Add imported .cube LUTs with strength. A combined log-to-709 LUT receives the re-encoded balanced log signal and replaces the neutral conversion. Blend the two outputs in a common space. Apply a Rec.709 creative LUT after conversion.
-- [ ] Export the selected range from the original with synchronized audio. Verify frame identity, range, matrix, primaries, transfer, orientation and duration. Test bright water, skin, gradients and warm interiors. Compare the original-quality preview with the pre-encode output and measure compression separately.
-- [ ] Export the same sequence with two presets. Disable one encoder, check that only affected presets become unavailable, and confirm the project still opens and plays. Never silently change a requested delivery format.
+- [x] Add file import, trim handles, frame stepping, undo, autosave and relinking. Keep originals read-only. Save versioned project data atomically, maintain backups and recover after abrupt termination.
+- [x] Add the input profile registry. Ship Apple Log first and a plain Rec.709 profile second to prove the registry. Suggest a profile from camera metadata and allow overrides, because the tested files lacked reliable transfer tags. Flag unhandled HLG and PQ sources.
+- [x] Convert the tagged YUV matrix and range correctly. Decode each source through its profile into floating-point scene light in the working space, preserve highlight headroom, then apply exposure, temperature and tint before the display transform.
+- [ ] Provide a neutral Rec.709 view, contrast, highlights, shadows, saturation, luma curve, waveform and before/after. Add imported .cube LUTs with strength. A combined log-to-709 LUT receives the re-encoded balanced log signal and replaces the neutral conversion. Blend the two outputs in a common space. Apply a Rec.709 creative LUT after conversion. *Open: highlights, shadows, the luma curve and the waveform (scopes are cut from v1).*
+- [ ] Export the selected range from the original with synchronized audio. Verify frame identity, range, matrix, primaries, transfer, orientation and duration. Test bright water, skin, gradients and warm interiors. Compare the original-quality preview with the pre-encode output and measure compression separately. *Built and tested on synthetic footage (`fc-export/tests/film/`); real shots on a PC and an iPhone are the owner's to compare.*
+- [x] Export the same sequence with two presets. Disable one encoder, check that only affected presets become unavailable, and confirm the project still opens and plays. Never silently change a requested delivery format.
 
 **Pass when** a graded shot can be trimmed, saved, reopened and exported in 4K with matching edit boundaries and a consistent SDR appearance on a PC and iPhone. Repeat the playback tests with the actual grading pipeline in both power profiles.
 
@@ -105,22 +107,22 @@ Keep the simplest path cheap in both profiles. Start with a 256 MiB budget for d
 
 Build the timeline model for multiple tracks from the start. Use stable clip IDs, exact source ranges, timeline positions, linked audio, per-clip grades, track order and explicit transition handles. Start with a magnetic main track. Add independent overlays, titles, ambience and music as needed.
 
-- [ ] Show the first usable clips immediately. Index folders incrementally by recording day and generate visible thumbnails first. Cache small waveform summaries on disk.
-- [ ] Generate proxies for footage without camera proxies. Plugged in, generate them in the background. On battery, generate only on request, for clips on the timeline.
-- [ ] Add append, insert, split, trim, ripple delete, reorder, snapping, markers, track locks, mute and solo. Keep music anchored when picture edits ripple. Make the behavior of linked sound visible.
-- [ ] Add cross-dissolves, dips to black, titles and lower thirds. Limit transitions to available source handles. Composite titles after the picture grade. Include audio gain and fades.
-- [ ] Add a shared film look with per-shot corrections and copy/paste. Keep browser, viewer, inspector and timeline resizable with remembered layouts and keyboard focus.
-- [ ] Evaluate only layers visible at the playhead. Skip fully covered video while preserving audible tracks. Decode both shots near a dissolve and release unneeded surfaces after the join.
+- [x] Show the first usable clips immediately. Index folders incrementally by recording day and generate visible thumbnails first. Cache small waveform summaries on disk.
+- [ ] Cut from v1: generate proxies for footage without camera proxies. Plugged in, generate them in the background. On battery, generate only on request, for clips on the timeline.
+- [ ] Add append, insert, split, trim, ripple delete, reorder, snapping, markers, track locks, mute and solo. Keep music anchored when picture edits ripple. Make the behavior of linked sound visible. *Open: markers.*
+- [x] Add cross-dissolves, dips to black, titles and lower thirds. Limit transitions to available source handles. Composite titles after the picture grade. Include audio gain and fades.
+- [ ] Add a shared film look with per-shot corrections and copy/paste. Keep browser, viewer, inspector and timeline resizable with remembered layouts and keyboard focus. *Open: the shared look and copy/paste. The layout is done.*
+- [x] Evaluate only layers visible at the playhead. Skip fully covered video while preserving audible tracks. Decode both shots near a dissolve and release unneeded surfaces after the join.
 
 **Pass when** a real multi-clip film with B-roll, transitions, titles and mixed audio survives close and reopen, relinking and export. Run the playback matrix again with one, two and four visible layers in both power profiles. Document the maximum sustained workload at each rate and preview resolution.
 
 ## 4. Expand after profiling
 
-Prioritize position, scale, rotation, opacity and keyframes, then speed ramps, color wheels, curves, RGB parade, vectorscope, adjustment layers and nested sequences. Add more input profiles, such as S-Log3, V-Log and D-Log, and vendor-specific providers, such as NVIDIA NVDEC/NVENC and Intel Quick Sync, when someone needs them. Export timelines as FCPXML or OpenTimelineIO so a project can move to Resolve. Track the cost of each addition on battery. Keep multicam, motion tracking, third-party plug-in loading, advanced audio mixing and HDR mastering outside the first release.
+Prioritize position, scale, rotation, opacity and keyframes, then clip speed in the app, speed ramps, color wheels, curves, RGB parade, vectorscope, adjustment layers and nested sequences. Add more input profiles, such as S-Log3, V-Log and D-Log, and vendor-specific providers, such as NVIDIA NVDEC/NVENC and Intel Quick Sync, when someone needs them. Export timelines as FCPXML or OpenTimelineIO so a project can move to Resolve. Track the cost of each addition on battery. Keep multicam, motion tracking, third-party plug-in loading, advanced audio mixing and HDR mastering outside the first release.
 
 ## Release checks
 
-- [ ] Install the package on a clean Windows machine without system FFmpeg. Test offline import, thumbnail creation, hardware playback, software fallback, proxy creation and export. Confirm the loaded DLLs come from the package and no `ffmpeg.exe` or `ffprobe.exe` child process starts.
+- [ ] Install the package on a clean Windows machine without system FFmpeg. Test offline import, thumbnail creation, hardware playback, software fallback and export. Confirm the loaded DLLs come from the package and no `ffmpeg.exe` or `ffprobe.exe` child process starts.
 - [ ] Test a missing or incompatible DLL in an isolated installation. Check the repair message, then restore the package and reopen the same project. Verify build records and redistribution notices.
 - [ ] Package the Windows icon. Verify missing media, mismatched proxies, interrupted saves, canceled exports, battery-to-AC changes and sleep/resume. Render to a temporary file and publish only after validation. If an original is missing, offer relinking before final export.
 - [ ] If another PC is available, such as a desktop with an NVIDIA GPU, smoke-test import, playback and export on it without any tuning.
@@ -130,7 +132,7 @@ Prioritize position, scale, rotation, opacity and keyframes, then speed ramps, c
 
 - **Project license** — Choose before the first public release.
 - **Renderer API** — Settled (December 2026): one WGSL shader, translated by naga at build time, drawn by a thin native backend per platform (Direct3D 11 on Windows, sharing its device with the decoders). wgpu stays an option for a port.
-- **Working color space** — Proposed: scene-linear with Rec.2020 primaries, which Apple Log already uses. Settle it in milestone 2.
-- **Viewer presentation** — Settled: a child window with its own flip-model swap chain over the app's viewer area, so video presents at the source cadence and the UI redraws only on change. Overlays drawn by the UI (menus, palette) hide the viewer while open.
-- **Decoder reuse** — Creating a hardware decoder on the shared device stalls other GPU work for 20–40 ms on the 780M, growing with the surface pool. Reuse decoders across clips of the same format, or copy frames into an engine-owned ring so pools stay small. Needed for clean 60 fps cuts.
+- **Working color space** — Settled: scene-linear with Rec.2020 primaries, which Apple Log already uses.
+- **Viewer presentation** — Settled: a child window with its own flip-model swap chain over the app's viewer area, so video presents at the source cadence and the UI redraws only on change. Overlays drawn by the UI (menus, palette, dialogs) hide the viewer while open; tooltips move beside it.
+- **Decoder reuse** — Creating a hardware decoder on the shared device stalls other GPU work for 20–40 ms on the 780M, growing with the surface pool. Settled: decoders are reused across clips of the same format, and the next clip's is opened ahead on its own thread. A new format at 60 fps still pays the 20–40 ms once.
 - **Own FFmpeg build** — When to replace the prebuilt build with a minimal one of our own. Before the first public release at the latest.

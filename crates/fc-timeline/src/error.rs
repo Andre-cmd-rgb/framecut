@@ -62,8 +62,8 @@ pub enum EditError {
     Overflow,
     #[error("{0} is not a supported sequence frame rate")]
     InvalidFrameRate(FrameRate),
-    /// The frame rate can change only while the sequence has no clips.
-    #[error("the frame rate can only change while the timeline is empty")]
+    /// The frame rate can change only while [`crate::Sequence::frame_rate_is_free`].
+    #[error("the frame rate can only change while the timeline has no shots")]
     SequenceNotEmpty,
     #[error("{0} Hz is not a supported audio sample rate")]
     InvalidSampleRate(u32),

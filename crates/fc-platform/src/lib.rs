@@ -31,7 +31,7 @@ mod files;
 
 pub use energy::{EnergyChannel, EnergyMeter, EnergyReading, EnergyUse, Rail};
 pub use files::{
-    FileId, create_held, free_space, release_hold, remove_unused, rename_checked,
+    FileId, create_held, free_space, largest_file, release_hold, remove_unused, rename_checked,
     rename_no_replace, user_on_machine,
 };
 

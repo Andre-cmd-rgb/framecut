@@ -238,6 +238,8 @@ struct T {
 #[derive(Debug, Clone, PartialEq)]
 struct Model {
     rate: FrameRate,
+    /// Whether the user chose it.
+    chosen: Option<bool>,
     tracks: Vec<T>,
     fresh: u64,
 }
@@ -302,6 +304,7 @@ impl From<&Sequence> for Model {
         });
         Model {
             rate: seq.frame_rate(),
+            chosen: seq.frame_rate_chosen(),
             tracks: tracks.collect(),
             fresh: FRESH,
         }
@@ -925,11 +928,38 @@ impl Model {
                     named = Some(members);
                 }
             }
-            Edit::SetFrameRate { rate } => {
+            Edit::SetFrameRate { rate } | Edit::ChooseFrameRate { rate } => {
+                let choice = matches!(edit, Edit::ChooseFrameRate { .. });
                 let r = rate.as_rational();
                 ensure(r.num().max(r.den()) < 1 << 31, "bad rate")?;
-                let empty = m.tracks.iter().all(|t| t.clips.is_empty());
-                ensure(empty || m.rate == *rate, "clips at the old rate")?;
+                if choice || m.rate != *rate {
+                    m.chosen = Some(choice);
+                }
+                if m.rate == *rate {
+                    return Ok(m);
+                }
+                for t in m.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
+                    let shots =
+                        t.kind == TrackKind::Video && t.clips.iter().any(|c| c.generator.is_none());
+                    ensure(!shots && t.cuts.is_empty(), "clips at the old rate")?;
+                    ensure(!t.flags.locked, "locked")?;
+                    let mut last = 0;
+                    for c in &mut t.clips {
+                        let start = c.start.frame(*rate, Rounding::Nearest).max(last);
+                        last = c.end().frame(*rate, Rounding::Nearest).max(start + 1);
+                        let old = c.len;
+                        c.start = Time::of_frame(*rate, start);
+                        c.len = Time::of_frame(*rate, last) - c.start;
+                        let length = match c.generator {
+                            Some(_) => None,
+                            None => length_of(media, c.media)?,
+                        };
+                        // Only as much as the file has, if it was not past its end before.
+                        if last > start + 1 && c.len > old && length.is_some_and(|l| c.out() > l) {
+                            c.len = Time::of_frame(*rate, last - 1) - c.start;
+                        }
+                    }
+                }
                 m.rate = *rate;
             }
             Edit::AddTrack { kind, index } => {
@@ -1329,7 +1359,7 @@ fn assert_same(expected: &Model, got: &Model, old: &HashSet<u64>) {
     };
     let context = || format!("\n  expected\n{}  got\n{}", expected.show(), got.show());
     assert_eq!(shape(expected), shape(got), "{}", context());
-    assert_eq!(expected.rate, got.rate);
+    assert_eq!((expected.rate, expected.chosen), (got.rate, got.chosen));
     for (e, g) in expected.tracks.iter().zip(&got.tracks) {
         same_id(e.id, g.id, "track");
         assert_eq!((e.kind, &e.name, e.flags), (g.kind, &g.name, g.flags));
@@ -2033,7 +2063,7 @@ fn random_edits_match_a_simple_model() {
     // where it can be, refused.
     let seen = seen.into_inner();
     if seeds.len() > 1 {
-        assert_eq!(seen.len(), 31, "{seen:?}");
+        assert_eq!(seen.len(), 32, "{seen:?}");
         for (kind, (applied, refused)) in &seen {
             assert!(*applied > 0, "{kind} was never applied: {seen:?}");
             let always = ["AddTrack", "RenameTrack", "SetTrackFlags"].contains(&&**kind);

@@ -65,6 +65,7 @@ impl Patch {
         let Sequence {
             name,
             frame_rate,
+            frame_rate_chosen,
             audio_sample_rate,
             tracks,
             extra,
@@ -73,6 +74,7 @@ impl Patch {
             sequence: Sequence {
                 name: name.clone(),
                 frame_rate: *frame_rate,
+                frame_rate_chosen: *frame_rate_chosen,
                 audio_sample_rate: *audio_sample_rate,
                 tracks: Vec::new(),
                 extra: extra.clone(),
