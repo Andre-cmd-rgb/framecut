@@ -14,13 +14,13 @@ use fc_core::{FrameRate, MediaId, Rounding, Time};
 use fc_media::{DecodeControl, DecodePreferences, GpuDevice, HardwarePreference};
 use fc_power::{PowerProfile, Pressure, composition_limits};
 
-use super::opener::{Lookup, Reply, Waited, opener_loop};
+use super::opener::{Lookup, Reply, Waited, lut_loop, opener_loop};
 use super::stage::Stage;
 use super::{Inflight, Queued, Shared, State, restart_at_clock};
 use crate::clock::Clock;
 use crate::plan::{
-    CursorPool, Evaluator, Horizon, Input, LookTable, Prewarm, Program, Resolve, RunError, Slot,
-    SlotReport, SourceId, Sources, Target, TitleBindings, TitleHolder, TitleId, TitleNeed,
+    CursorPool, Evaluator, Horizon, Input, LookTable, OpenJob, Prewarm, Program, Resolve, RunError,
+    Slot, SlotReport, SourceId, Sources, Target, TitleBindings, TitleHolder, TitleId, TitleNeed,
     TitlePrep, bind, decode_slot_with, open_run, wanted_frames,
 };
 use crate::resolve::SourceResolver;
@@ -29,12 +29,17 @@ use crate::trace::{Fate, Interaction, Names};
 
 pub(super) fn decode_loop(shared: &Arc<Shared>, titles: &TitlePrep) {
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("framecut-open".into())
-            .spawn_scoped(scope, || opener_loop(shared))
-            .expect("spawn opener");
-        // Also when this thread panics: the scope waits for the opener.
+        // Also when this thread panics: the scope waits for the opener's threads.
         let _close = CloseOpener(shared);
+        for (name, run) in [
+            ("framecut-open", opener_loop as fn(&Shared)),
+            ("framecut-luts", lut_loop),
+        ] {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, move || run(shared))
+                .expect("spawn opener");
+        }
         Decoder::new(shared, titles).run();
     });
     // Decoders the opener handed over last close here, before the engine is gone.
@@ -142,8 +147,10 @@ struct Decoder<'a> {
     /// The media of the files with open decoders when `sources` last forgot its answers, until
     /// an edit has sorted out which ones the timeline still uses.
     media_of: Vec<(SourceId, Vec<MediaId>)>,
-    /// Runs coming up whose decoder isn't prepared yet.
+    /// Runs coming up whose decoder isn't prepared yet, and those the opener was asked to
+    /// prepare one for.
     upcoming: Vec<Prewarm>,
+    handed: Vec<Prewarm>,
     title_needs: Vec<TitleNeed>,
     ahead: Ahead,
     /// Frames skipped and not reported with a frame yet.
@@ -190,6 +197,7 @@ impl<'a> Decoder<'a> {
             before: None,
             media_of: Vec::new(),
             upcoming: Vec::new(),
+            handed: Vec::new(),
             title_needs: Vec::new(),
             ahead: Ahead {
                 bindings: TitleBindings::empty(),
@@ -292,6 +300,7 @@ impl<'a> Decoder<'a> {
             if self.unswept || self.slots.iter().any(is_garbage) {
                 return Work::Sweep;
             }
+            shared.sleeps();
             st = shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -398,6 +407,7 @@ impl<'a> Decoder<'a> {
         self.stage = None;
         self.before = None;
         self.upcoming.clear();
+        self.handed.clear();
         self.media_of.clear();
         self.ahead.bindings = TitleBindings::empty();
         self.titles.release(TitleHolder::Ahead);
@@ -445,6 +455,7 @@ impl<'a> Decoder<'a> {
             program.frame_rate(),
         ));
         self.upcoming.clear();
+        self.handed.clear();
         self.title_needs.clear();
         self.ahead.bindings = TitleBindings::empty();
         self.stage = Some(Stage {
@@ -480,11 +491,10 @@ impl<'a> Decoder<'a> {
             self.sources.resolve_slot(s, &*timeline.resolver);
             // Nearly always the same frame's; a trim may have moved it to another's.
             let sealed = s.adopt(old) || held.iter().any(|(_, other)| s.adopt(other));
-            if sealed {
-                self.prepare_looks(program, s);
-            }
+            // One whose first look waits for its LUT is decoded again, waiting for it there.
+            let ready = sealed && self.prepare_looks(program, s);
             self.slots.push(Arc::clone(&slot));
-            if !sealed {
+            if !ready {
                 break;
             }
             kept.push((*index, slot));
@@ -570,6 +580,7 @@ impl<'a> Decoder<'a> {
             self.pool.begin(program.id(), job.run);
             horizon.seed(job.run, job.index);
             self.upcoming.clear();
+            self.handed.clear();
             self.skipped = 0;
             self.look_for_luts(program);
         }
@@ -608,9 +619,11 @@ impl<'a> Decoder<'a> {
             (Some(_), Some(gpu)) => gpu.lost().map(|loss| (self.device, loss.to_string())),
             _ => None,
         };
-        if lost.is_none() && outcome.is_ok() && !job.control.is_cancelled() {
-            self.prepare_looks(program, s);
-            lost = self.prepare_sink(&job, program, s, horizon);
+        if lost.is_none() && outcome.is_ok() {
+            outcome = self.wait_for_looks(program, s, &job.control);
+            if outcome.is_ok() && !job.control.is_cancelled() {
+                lost = self.prepare_sink(&job, program, s, horizon);
+            }
         }
         let (source, proxy) = describe(&mut self.names, &self.sources, s);
         let mut q = Queued {
@@ -707,7 +720,8 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decodes the slot's pictures. A run whose decoder the opener is preparing is waited for:
-    /// opening another here would only cost a second decoder.
+    /// opening another here would only cost a second decoder. One it hasn't started on is opened
+    /// here.
     fn decode(
         &mut self,
         slot: &mut Slot,
@@ -724,7 +738,10 @@ impl<'a> Decoder<'a> {
                 report,
             ) {
                 Ok(()) => return Ok(()),
-                Err(RunError::Opening(_)) => self.wait_for_opener(control)?,
+                Err(RunError::Opening(run)) => match self.shared.opener.take_back(run) {
+                    Some(job) => self.not_prepared(job),
+                    None => self.wait_for_opener(control)?,
+                },
                 Err(_) => return Err(Cancelled),
             }
         }
@@ -772,11 +789,24 @@ impl<'a> Decoder<'a> {
         luts
     }
 
+    /// The opener doesn't prepare `job`: its session, if it was given one, comes back unused.
+    /// Unless its run is reached by then, its decoder is asked for again after the next frame.
+    fn not_prepared(&mut self, job: OpenJob) {
+        let handed = self.handed.iter().position(|u| u.run == job.ticket.run);
+        if let Some(i) = handed {
+            self.upcoming.push(self.handed.swap_remove(i));
+        }
+        let reply = open_run(job, &self.shared.providers, &|_| true);
+        self.pool.accept(reply);
+    }
+
     /// Has the opener prepare the decoders, sources and LUTs of clips coming up, so cuts and
     /// transitions don't stall. This thread never waits for them, nor resolves their media.
     fn prewarm(&mut self, job: &Job, resolver: &Arc<dyn SourceResolver>) {
         let shared = self.shared;
         let control = DecodeControl::new(Arc::clone(&shared.run_generation), job.run);
+        let pool = &self.pool;
+        self.handed.retain(|u| pool.is_opening(u.run));
         let mut upcoming = std::mem::take(&mut self.upcoming);
         upcoming.retain(|u| {
             // Reached: decoding its frame took it on.
@@ -811,10 +841,10 @@ impl<'a> Decoder<'a> {
             else {
                 return true;
             };
-            if let Err(open) = shared.opener.open(open.cancelled_by(control.clone())) {
-                // The opener is gone: the session comes back unused.
-                let reply = open_run(*open, &shared.providers, &|_| true);
-                self.pool.accept(reply);
+            match shared.opener.open(open.cancelled_by(control.clone())) {
+                Ok(()) => self.handed.push(*u),
+                // The opener is gone.
+                Err(open) => self.not_prepared(*open),
             }
             false
         });
@@ -824,30 +854,50 @@ impl<'a> Decoder<'a> {
     // -- looks and titles ------------------------------------------------------------------
 
     /// Makes the looks `slot` needs, as part of the newest stage (published with the slot). A
-    /// LUT still to load doesn't hold up a clip that has a look already.
+    /// LUT still to load doesn't hold up a clip that has a look already. Returns whether every
+    /// clip has one.
     fn prepare_looks(&mut self, program: &Arc<Program>, slot: &Slot) -> bool {
         let Some(stage) = self.stage.as_mut() else {
-            return false;
+            return true;
         };
+        let luts = &self.shared.luts;
+        // The table is shared with the present thread; most slots change nothing in it.
+        if (stage.looks).is_ready(slot, program, &self.sources, luts) {
+            return true;
+        }
         let before = self.before.as_ref().map(|b| (&*b.program, &*b.looks));
         let mut loading: Vec<PathBuf> = Vec::new();
-        // The table is shared with the present thread; most slots change nothing in it.
         let mut looks = LookTable::clone(&stage.looks);
-        let changed = looks.prepare_live(
-            slot,
-            program,
-            &self.sources,
-            before,
-            &self.shared.luts,
-            &mut loading,
-        );
-        if changed {
+        if looks.prepare_live(slot, program, &self.sources, before, luts, &mut loading) {
             stage.looks = Arc::new(looks);
         }
         for lut in loading {
             self.shared.opener.load_lut(lut);
         }
-        changed
+        stage.looks.has_looks(slot, &self.sources)
+    }
+
+    /// [`Decoder::prepare_looks`], waiting for the LUT of a clip that has no look yet rather
+    /// than showing it ungraded first.
+    fn wait_for_looks(
+        &mut self,
+        program: &Arc<Program>,
+        slot: &Slot,
+        control: &DecodeControl,
+    ) -> Result<(), Cancelled> {
+        while !self.prepare_looks(program, slot) {
+            if self.shared.opener.is_closed() {
+                // Nobody else loads it.
+                if let Some(stage) = &mut self.stage {
+                    let mut looks = LookTable::clone(&stage.looks);
+                    looks.prepare(slot, program, &self.sources, &self.shared.luts);
+                    stage.looks = Arc::new(looks);
+                }
+                break;
+            }
+            self.wait_for_opener(control)?;
+        }
+        Ok(())
     }
 
     /// Has the opener look again for the program's LUTs that couldn't be read, after an edit, a
@@ -870,11 +920,12 @@ impl<'a> Decoder<'a> {
             let queued = st.queue.iter().map(|q| &q.slot);
             queued.chain(&st.on_air).cloned().collect()
         };
-        let mut changed = false;
+        let looks = self.stage.as_ref().map(|s| Arc::clone(&s.looks));
         for slot in &slots {
-            changed |= self.prepare_looks(&program, slot);
+            self.prepare_looks(&program, slot);
         }
-        if changed {
+        let now = self.stage.as_ref().map(|s| &s.looks);
+        if !looks.iter().zip(now).all(|(a, b)| Arc::ptr_eq(a, b)) {
             let mut st = self.shared.lock();
             if st.timeline_gen == self.timeline_gen {
                 st.stage.clone_from(&self.stage);

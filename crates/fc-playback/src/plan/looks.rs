@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use fc_color::Lut3d;
+use fc_core::ClipId;
 use fc_render::{ColorSetup, GradeSettings};
 
 use super::program::next_rev;
-use super::{Input, LookIx, Program, ProgramId, Slot, SourceId, Sources};
+use super::{Input, LookIx, Program, ProgramId, Slot, SourceEntry, SourceId, Sources};
 use crate::grade::{GradeParams, LutCache};
 
 /// Identity of a loaded 3D LUT's contents, for a backend's LUT cache.
@@ -60,6 +61,21 @@ pub struct LookTable {
     luts: Vec<(Weak<Lut3d>, LutId)>,
 }
 
+/// The file sides of `slot` that resolve to a source: their clip, look and source.
+fn files<'a>(
+    slot: &'a Slot,
+    sources: &'a Sources,
+) -> impl Iterator<Item = (ClipId, LookIx, &'a SourceEntry)> {
+    let sides = slot.layers.iter().flat_map(|l| l.sides());
+    sides.filter_map(|side| {
+        let Input::File { picture, look, .. } = side.input else {
+            return None;
+        };
+        let request = slot.requests.get(usize::from(picture.0))?;
+        Some((side.clip, look, sources.get(request.source?)?))
+    })
+}
+
 impl LookTable {
     /// An empty table for `program`. LUT IDs carry over from `previous`, so a backend keeps
     /// its uploaded LUTs across an edit.
@@ -94,16 +110,15 @@ impl LookTable {
         sources: &Sources,
         luts: &LutCache,
     ) -> bool {
-        self.update(slot, program, sources, None, luts, |grade, _| {
+        self.update(slot, program, sources, None, luts, |grade| {
             Some(luts.settings(grade))
         })
     }
 
-    /// As [`LookTable::prepare`], for playback: a grade whose LUT isn't loaded yet doesn't hold
-    /// up a clip that already has a look on the same source, in this table or (just after an
-    /// edit) in `before`'s program. The clip keeps that look and `loading` gets the file; call
-    /// again once it is loaded. A clip without a look yet waits here for its LUT, rather than
-    /// showing ungraded first.
+    /// As [`LookTable::prepare`], for playback: never reads a LUT file. While a grade's LUT
+    /// isn't loaded, the clip keeps the look it has on the same source, in this table or (just
+    /// after an edit) in `before`'s program, and `loading` gets the file; call again once it is
+    /// loaded. A clip without a look yet gets none ([`LookTable::has_looks`]).
     pub(crate) fn prepare_live(
         &mut self,
         slot: &Slot,
@@ -113,22 +128,63 @@ impl LookTable {
         luts: &LutCache,
         loading: &mut Vec<PathBuf>,
     ) -> bool {
-        self.update(slot, program, sources, before, luts, |grade, has_look| {
+        self.update(slot, program, sources, before, luts, |grade| {
             let settings = luts.try_settings(grade);
-            if settings.is_some() || !has_look {
-                return Some(settings.unwrap_or_else(|| luts.settings(grade)));
-            }
-            if let Some(path) = &grade.lut
+            if settings.is_none()
+                && let Some(path) = &grade.lut
                 && !loading.contains(path)
             {
                 loading.push(path.clone());
             }
-            None
+            settings
         })
     }
 
-    /// `settings` turns a grade into settings, or says `None` to keep the look the clip has
-    /// (told by its second argument).
+    /// Whether every file in `slot` that has a source has a look for it, if perhaps an earlier
+    /// one. True for a slot from another program, which gets none here.
+    pub(crate) fn has_looks(&self, slot: &Slot, sources: &Sources) -> bool {
+        slot.program != self.program
+            || files(slot, sources).all(|(_, look, source)| {
+                let entry = &self.entries[look.0 as usize];
+                entry.as_ref().is_some_and(|a| a.source == source.id)
+            })
+    }
+
+    /// Whether [`LookTable::prepare`] has nothing to do for `slot`.
+    pub(crate) fn is_ready(
+        &self,
+        slot: &Slot,
+        program: &Program,
+        sources: &Sources,
+        luts: &LutCache,
+    ) -> bool {
+        slot.program != self.program
+            || files(slot, sources).all(|(_, look, source)| {
+                program
+                    .grade(look)
+                    .is_none_or(|grade| self.is_current(look, source.id, grade, luts))
+            })
+    }
+
+    /// Whether the entry of `look` is made for `source` from the grade as it is now.
+    fn is_current(
+        &self,
+        look: LookIx,
+        source: SourceId,
+        (grade, rev): (Option<&GradeParams>, u64),
+        luts: &LutCache,
+    ) -> bool {
+        let entry = self.entries[look.0 as usize].as_ref();
+        // Made while its LUT couldn't be read, which is there now.
+        let lut = grade.and_then(|g| g.lut.as_deref());
+        let lacks_lut = |a: &Appearance| {
+            a.grade.lut.is_none()
+                && lut.is_some_and(|path| matches!(luts.peek(path), Some(Some(_))))
+        };
+        entry.is_some_and(|a| a.source == source && a.rev == rev && !lacks_lut(a))
+    }
+
+    /// `settings` turns a grade into settings, or says `None` to keep the look the clip has.
     fn update(
         &mut self,
         slot: &Slot,
@@ -136,56 +192,34 @@ impl LookTable {
         sources: &Sources,
         before: Option<(&Program, &LookTable)>,
         luts: &LutCache,
-        mut settings: impl FnMut(&GradeParams, bool) -> Option<GradeSettings>,
+        mut settings: impl FnMut(&GradeParams) -> Option<GradeSettings>,
     ) -> bool {
         if slot.program != self.program || program.id() != self.program {
             return false;
         }
         let mut changed = false;
-        for side in slot.layers.iter().flat_map(|l| l.sides()) {
-            let Input::File { picture, look, .. } = side.input else {
-                continue;
-            };
-            let Some(source) = slot
-                .requests
-                .get(usize::from(picture.0))
-                .and_then(|r| r.source)
-                .and_then(|id| sources.get(id))
-            else {
-                continue;
-            };
+        for (clip, look, source) in files(slot, sources) {
             let Some((grade, rev)) = program.grade(look) else {
                 continue;
             };
-            let ix = look.0 as usize;
-            let on_source = |a: &Arc<Appearance>| a.source == source.id;
-            let own = self.entries[ix].clone().filter(on_source);
-            // Made while its LUT couldn't be read, which is there now.
-            let lut = grade.and_then(|g| g.lut.as_deref());
-            let lacks_lut = |a: &Appearance| {
-                a.grade.lut.is_none()
-                    && lut.is_some_and(|path| matches!(luts.peek(path), Some(Some(_))))
-            };
-            if own.as_ref().is_some_and(|a| a.rev == rev && !lacks_lut(a)) {
+            if self.is_current(look, source.id, (grade, rev), luts) {
                 continue;
             }
-            let grade = match grade {
+            let ix = look.0 as usize;
+            let grade = match grade.map(&mut settings) {
                 None => GradeSettings::default(),
-                Some(grade) => {
-                    let look = own.or_else(|| {
-                        let (program, looks) = before?;
-                        let look = program.look_of(side.clip)?;
-                        let entry = looks.entries.get(look.0 as usize)?;
-                        entry.clone().filter(on_source)
-                    });
-                    match settings(grade, look.is_some()) {
-                        Some(settings) => settings,
-                        None => {
-                            changed |= self.entries[ix].is_none();
-                            self.entries[ix] = look;
-                            continue;
-                        }
+                Some(Some(settings)) => settings,
+                Some(None) => {
+                    let on_source = |a: &Arc<Appearance>| a.source == source.id;
+                    if !self.entries[ix].as_ref().is_some_and(on_source) {
+                        self.entries[ix] = before.and_then(|(program, looks)| {
+                            let look = program.look_of(clip)?;
+                            let entry = looks.entries.get(look.0 as usize)?;
+                            entry.clone().filter(on_source)
+                        });
+                        changed |= self.entries[ix].is_some();
                     }
+                    continue;
                 }
             };
             let lut_id = grade.lut.as_ref().map(|l| self.lut_id(&l.lut));

@@ -1,9 +1,11 @@
-//! The opener thread: the slow work ahead of the decode thread.
+//! The opener's two threads: the slow work ahead of the decode thread.
 //!
-//! It resolves media to files (which may probe them), opens and positions decoders for
-//! upcoming cuts, and loads LUT files. The decode thread takes its answers between frames; it
-//! waits for one only when it reached a clip whose media or decoder is being prepared right
-//! then, since starting over would take longer and cost a second decoder.
+//! One resolves media to files (which may probe them) and opens and positions decoders for
+//! upcoming cuts; the other loads LUT files. The decode thread takes their answers between
+//! frames; it waits for one only when it reached a clip whose media or decoder is being
+//! prepared right then, since starting over would take longer and cost a second decoder, or
+//! whose first look needs a LUT. Media and decoders the opener hasn't started on, busy with
+//! something else, the decode thread takes back and does itself.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use fc_media::DecodeControl;
 use fc_power::PreviewCeiling;
 
 use super::Shared;
-use crate::plan::{OpenJob, OpenReply, open_run};
+use crate::plan::{OpenJob, OpenReply, RunId, open_run};
 use crate::resolve::{ResolvedSource, SourceResolver};
 
 /// A media to resolve. `revision` counts the decode thread's resolvers and ceilings: answers
@@ -31,7 +33,6 @@ pub(super) struct Lookup {
 enum Task {
     Resolve(Lookup),
     Open(Box<OpenJob>),
-    LoadLut(PathBuf),
 }
 
 #[derive(Debug)]
@@ -50,7 +51,7 @@ struct Desk {
     tasks: VecDeque<Task>,
     /// The media being resolved now, or resolved and not taken by the decode thread yet.
     resolving: Vec<(MediaId, u64)>,
-    /// LUTs asked for and not loaded yet.
+    /// LUTs asked for and not loaded yet, the one asked for last first in line.
     luts: Vec<PathBuf>,
     replies: Vec<Reply>,
     /// The thread ended or is about to; nothing more is answered.
@@ -62,6 +63,8 @@ pub(super) struct Opener {
     desk: Mutex<Desk>,
     /// A task came in.
     work: Condvar,
+    /// A LUT was asked for.
+    lut_work: Condvar,
     /// A reply is ready, or work was cancelled: for the decode thread waiting in the middle of
     /// a frame.
     answered: Condvar,
@@ -81,6 +84,12 @@ impl Opener {
     #[cfg(test)]
     pub fn loads_lut(&self, path: &std::path::Path) -> bool {
         self.desk().luts.iter().any(|p| p == path)
+    }
+
+    /// How many tasks it hasn't started on.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.desk().tasks.len()
     }
 
     fn desk(&self) -> MutexGuard<'_, Desk> {
@@ -129,17 +138,33 @@ impl Opener {
         Ok(())
     }
 
-    /// Loads a LUT into the engine's cache, before anything else that waits: a picture on
-    /// screen is waiting for it.
+    /// The decode thread needs a decoder for `run` now. The job to prepare it, if it still
+    /// waits: what this thread is busy with may take long (another clip's file, on a drive that
+    /// is asleep), and nothing is lost by opening it there.
+    pub fn take_back(&self, run: RunId) -> Option<OpenJob> {
+        let mut desk = self.desk();
+        let waits = |t: &Task| matches!(t, Task::Open(job) if job.ticket.run == run);
+        let i = desk.tasks.iter().position(waits)?;
+        match desk.tasks.remove(i)? {
+            Task::Open(job) => Some(*job),
+            Task::Resolve(_) => None,
+        }
+    }
+
+    /// The thread ended or is about to: nothing more is answered.
+    pub fn is_closed(&self) -> bool {
+        self.desk().closed
+    }
+
+    /// Loads a LUT into the engine's cache.
     pub fn load_lut(&self, path: PathBuf) {
         let mut desk = self.desk();
         if desk.closed || desk.luts.contains(&path) {
             return;
         }
-        desk.luts.push(path.clone());
-        desk.tasks.push_front(Task::LoadLut(path));
+        desk.luts.push(path);
         drop(desk);
-        self.work.notify_one();
+        self.lut_work.notify_one();
     }
 
     /// The replies since the last call.
@@ -191,6 +216,7 @@ impl Opener {
             std::mem::take(&mut desk.tasks)
         };
         self.work.notify_all();
+        self.lut_work.notify_all();
         self.answered.notify_all();
         // Closing decoders can take a while; not under the lock.
         drop(tasks);
@@ -212,9 +238,22 @@ impl Opener {
             desk = self.work.wait(desk).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    fn next_lut(&self) -> Option<PathBuf> {
+        let mut desk = self.desk();
+        loop {
+            if desk.closed {
+                return None;
+            }
+            if let Some(path) = desk.luts.last() {
+                return Some(path.clone());
+            }
+            desk = (self.lut_work.wait(desk)).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
-/// Closes the opener when its thread ends, even by a panic in a provider or resolver, so the
+/// Closes the opener when one of its threads ends, even by a panic in a provider or resolver, so the
 /// decode thread never waits for an answer that can't come.
 struct Gone<'a>(&'a Shared);
 
@@ -229,7 +268,6 @@ impl Drop for Gone<'_> {
 pub(super) fn opener_loop(shared: &Shared) {
     let _gone = Gone(shared);
     while let Some(task) = shared.opener.next() {
-        let mut lut = None;
         let reply = match task {
             Task::Resolve(l) => Reply::Resolved {
                 media: l.media,
@@ -241,29 +279,33 @@ pub(super) fn opener_loop(shared: &Shared) {
             Task::Open(job) => {
                 Reply::Opened(Box::new(open_run(*job, &shared.providers, &|_| false)))
             }
-            Task::LoadLut(path) => {
-                // Unreadable is an answer too: the grade goes on without its LUT.
-                let _ = shared.luts.get(&path);
-                lut = Some(path);
-                Reply::LutLoaded
-            }
         };
+        shared.opener.desk().replies.push(reply);
+        shared.opener.answered.notify_all();
+        shared.lock().replies = true;
+        shared.decode_cv.notify_all();
+    }
+}
+
+/// Loads LUTs, on a thread of its own: a grade on screen doesn't wait for a file that is slow to
+/// open, nor a cut for a LUT.
+pub(super) fn lut_loop(shared: &Shared) {
+    let _gone = Gone(shared);
+    while let Some(path) = shared.opener.next_lut() {
+        // Unreadable is an answer too: the grade goes on without its LUT.
+        let _ = shared.luts.get(&path);
         {
             let mut desk = shared.opener.desk();
-            if let Some(path) = &lut {
-                desk.luts.retain(|p| p != path);
-            }
-            desk.replies.push(reply);
+            desk.luts.retain(|p| *p != path);
+            desk.replies.push(Reply::LutLoaded);
         }
         shared.opener.answered.notify_all();
-        let mut st = shared.lock();
-        st.replies = true;
-        if lut.is_some() {
+        {
+            let mut st = shared.lock();
+            st.replies = true;
             st.luts_loaded += 1;
             st.redraw = true;
-            shared.present_cv.notify_all();
         }
-        drop(st);
-        shared.decode_cv.notify_all();
+        shared.wake_all();
     }
 }

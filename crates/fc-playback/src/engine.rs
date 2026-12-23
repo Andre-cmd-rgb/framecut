@@ -326,9 +326,18 @@ struct Shared {
     /// Runs on the decode thread between decoding a frame and publishing it.
     #[cfg(test)]
     publish_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    #[cfg(test)]
+    sleeps: AtomicU64,
 }
 
 impl Shared {
+    /// The decode or present thread goes to sleep. Counted by tests: with nothing to do, neither
+    /// wakes up.
+    fn sleeps(&self) {
+        #[cfg(test)]
+        self.sleeps.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     fn before_publish(&self) {
         if let Some(hook) = &*self.publish_hook.lock().unwrap() {
@@ -554,6 +563,8 @@ impl Engine {
             device_check: Mutex::new(()),
             #[cfg(test)]
             publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            sleeps: AtomicU64::new(0),
         });
         listen(&shared, &*sink);
         let ready = Arc::downgrade(&shared);

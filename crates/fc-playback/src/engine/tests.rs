@@ -23,11 +23,13 @@ use crate::sink::{SinkError, SinkPresent};
 use crate::test_support::source;
 use crate::trace::DecoderUse;
 
+mod anything;
 mod devices;
 mod history;
 mod paced;
 mod plans;
 mod quitting;
+mod waiting;
 
 const RATE: FrameRate = FrameRate::FPS_60;
 
@@ -381,8 +383,9 @@ type DrawnFrame = ((u32, u32), Vec<Drawn>);
 struct Screen {
     /// The topmost file's (source, source frame) of each picture, or `None` for a gap.
     shown: Mutex<Vec<Option<(u32, i64)>>>,
-    /// What each picture was drawn with.
+    /// What each picture was drawn with, and the frame it is of.
     drawn: Mutex<Vec<DrawnFrame>>,
+    plans: Mutex<Vec<(i64, Vec<Drawn>)>>,
     /// Times the engine asked it to let go of everything.
     cleared: AtomicUsize,
     changed: Condvar,
@@ -410,6 +413,7 @@ impl Default for Screen {
         Screen {
             shown: Mutex::default(),
             drawn: Mutex::default(),
+            plans: Mutex::default(),
             cleared: AtomicUsize::new(0),
             changed: Condvar::new(),
             size: Mutex::new((640, 360)),
@@ -490,7 +494,9 @@ impl VideoSink for Sink {
             }
         });
         let size = (plan.target.width, plan.target.height);
-        self.0.drawn.lock().unwrap().push((size, layers.collect()));
+        let layers: Vec<Drawn> = layers.collect();
+        (self.0.plans.lock().unwrap()).push((plan.slot.index, layers.clone()));
+        self.0.drawn.lock().unwrap().push((size, layers));
         *self.0.output.lock().unwrap() = Some(plan.target.finish.output);
         let top = plan.top_picture().map(|p| {
             let f = p.frame.frame();

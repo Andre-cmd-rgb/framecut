@@ -514,6 +514,7 @@ fn paused(
 
 /// Waits until woken, or for `at_most`.
 fn wait(shared: &Shared, st: MutexGuard<'_, State>, at_most: Option<Duration>) {
+    shared.sleeps();
     match at_most {
         Some(d) => drop(shared.present_cv.wait_timeout(st, d)),
         None => drop(shared.present_cv.wait(st)),

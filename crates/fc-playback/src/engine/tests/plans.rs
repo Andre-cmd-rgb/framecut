@@ -21,14 +21,14 @@ use super::*;
 // ----------------------------------------------------------------------------------------
 
 /// A project with one sequence at [`RATE`]; every time is in its frames.
-struct Tl {
+pub(super) struct Tl {
     p: Project,
     v: Vec<TrackId>,
     names: Vec<(MediaId, &'static str)>,
 }
 
 impl Tl {
-    fn new(tracks: usize) -> Tl {
+    pub fn new(tracks: usize) -> Tl {
         let mut p = Project::new();
         assert_eq!(p.add_sequence("t", RATE), 0);
         let add = Edit::AddTrack {
@@ -42,7 +42,7 @@ impl Tl {
         Tl { p, v, names }
     }
 
-    fn edit(&mut self, edit: Edit) -> fc_timeline::Created {
+    pub fn edit(&mut self, edit: Edit) -> fc_timeline::Created {
         self.p
             .apply(0, edit.clone())
             .unwrap_or_else(|e| panic!("{edit:?}: {e}"))
@@ -59,7 +59,14 @@ impl Tl {
     }
 
     /// `frames` frames of `name` from its frame `from`, at frame `at` of track `t`.
-    fn place(&mut self, t: usize, name: &'static str, from: i64, at: i64, frames: i64) -> ClipId {
+    pub fn place(
+        &mut self,
+        t: usize,
+        name: &'static str,
+        from: i64,
+        at: i64,
+        frames: i64,
+    ) -> ClipId {
         let media = self.media(name);
         let clip = NewClip::new(media, RATE.time_of_frame(from), RATE.time_of_frame(frames));
         self.edit(Edit::Overwrite {
@@ -98,6 +105,13 @@ impl Tl {
         });
     }
 
+    /// The first clip of the lowest track.
+    pub fn first_clip(&self) -> ClipId {
+        let seq = self.p.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        v1.clips()[0].id
+    }
+
     fn seq(&self) -> Arc<Sequence> {
         Arc::new(self.p.sequence(0).unwrap().clone())
     }
@@ -106,12 +120,12 @@ impl Tl {
         Arc::new(Names(self.names.clone()))
     }
 
-    fn set(&self, r: &Rig) {
+    pub fn set(&self, r: &Rig) {
         r.engine.set_timeline(self.seq(), self.names());
     }
 
     /// The layers frame `n` has to be drawn with, from the timeline's own composite query.
-    fn expected(&self, n: i64) -> Vec<Drawn> {
+    pub fn expected(&self, n: i64) -> Vec<Drawn> {
         let seq = self.p.sequence(0).unwrap();
         let side = |c: &ClipLayer<'_>, weight: f32| {
             let fill = match c.source {
@@ -167,7 +181,7 @@ fn title(text: &str) -> Generator {
 }
 
 /// Titles compare by being there, whatever their size.
-fn unsized_titles(layers: &[Drawn]) -> Vec<Drawn> {
+pub(super) fn unsized_titles(layers: &[Drawn]) -> Vec<Drawn> {
     let mut layers = layers.to_vec();
     for (fill, _) in layers.iter_mut().flat_map(|l| &mut l.sides) {
         if let Fill::Title(..) = fill {
@@ -209,7 +223,7 @@ fn exposure(layers: &[Drawn]) -> Option<f64> {
         .next()
 }
 
-fn last_drawn(r: &Rig) -> DrawnFrame {
+pub(super) fn last_drawn(r: &Rig) -> DrawnFrame {
     r.screen.drawn.lock().unwrap().last().cloned().unwrap()
 }
 
@@ -217,7 +231,7 @@ fn draws(r: &Rig) -> usize {
     r.screen.drawn.lock().unwrap().len()
 }
 
-fn exposed(exposure: f64) -> GradeParams {
+pub(super) fn exposed(exposure: f64) -> GradeParams {
     GradeParams {
         exposure,
         ..GradeParams::default()
@@ -235,7 +249,7 @@ fn settle_down() {
 
 /// Cuts, a dissolve on handles, one within a file, a dip, a title over a cut, a fading solid,
 /// a translucent file, a gap and a hidden track.
-fn everything() -> Tl {
+pub(super) fn everything() -> Tl {
     let mut tl = Tl::new(3);
     let a = tl.place(0, "a.mov", 100, 0, 20);
     let b = tl.place(0, "b.mov", 300, 20, 20);
@@ -669,7 +683,7 @@ fn bypass_shows_every_clip_ungraded_until_switched_off() {
 }
 
 /// A small `.cube` file.
-fn lut_file(name: &str) -> PathBuf {
+pub(super) fn lut_file(name: &str) -> PathBuf {
     use std::fmt::Write;
     let size = 2;
     let mut text = format!("LUT_3D_SIZE {size}\n");
@@ -688,7 +702,7 @@ fn lut_file(name: &str) -> PathBuf {
     path
 }
 
-fn has_lut(layers: &[Drawn]) -> Option<(f64, bool)> {
+pub(super) fn has_lut(layers: &[Drawn]) -> Option<(f64, bool)> {
     layers
         .iter()
         .flat_map(|l| &l.sides)
