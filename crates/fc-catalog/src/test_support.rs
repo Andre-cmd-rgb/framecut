@@ -25,6 +25,7 @@ pub(crate) fn video_desc(
     SourceDescription {
         path: PathBuf::from("x.mov"),
         container: "test".into(),
+        photo: false,
         duration: Some(duration),
         streams: vec![StreamDescription {
             index: 0,

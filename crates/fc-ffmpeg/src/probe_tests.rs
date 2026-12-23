@@ -12,8 +12,8 @@ use fc_media::{MediaError, SourceDescription, StreamDescription, StreamKind};
 use ffmpeg_next::ffi;
 
 use super::{
-    ProbePath, probe, probe_full, probe_with_mode, read_before, replay_stream_info,
-    sample_microseconds,
+    ProbePath, is_photo, probe, probe_full, probe_with_mode, read_before, replay_stream_info,
+    sample_microseconds, upright,
 };
 
 /// RAII temporary directory removed when the test exits.
@@ -1295,6 +1295,101 @@ fn fast_probe_matches_full_with_a_timecode_track() {
     );
     assert_probes_equal(spec.filename, &fast, &full);
     assert_eq!(mode, ProbePath::Fast);
+}
+
+/// Turned pictures are turned back whether or not a phone mirrored them too, and nobody ends
+/// up on their head.
+#[test]
+fn mirrored_pictures_stay_upright() {
+    const ONE: i32 = 1 << 16;
+    let matrix = |a, b, c, d| [a * ONE, b * ONE, 0, c * ONE, d * ONE, 0, 0, 0, 1 << 30];
+    // Where the stored picture's right and bottom go on the screen, whose y points down.
+    let turns = [
+        (matrix(1, 0, 0, 1), 0),
+        (matrix(0, 1, -1, 0), 90),
+        (matrix(-1, 0, 0, -1), 180),
+        (matrix(0, -1, 1, 0), 270),
+    ];
+    for (m, turn) in turns {
+        // SAFETY: nine values, as it reads.
+        let ffmpeg = unsafe { ffi::av_display_rotation_get(m.as_ptr()) };
+        assert_eq!((-ffmpeg).rem_euclid(360.0) as u16, turn);
+        assert_eq!(upright(m), turn);
+        // The same with left and right of the screen swapped.
+        let mirrored = [-m[0], m[1], 0, -m[3], m[4], 0, 0, 0, 1 << 30];
+        assert_eq!(upright(mirrored), turn, "{turn} mirrored");
+    }
+    assert_eq!(upright([0; 9]), 0, "no picture at all");
+
+    // A recording held sideways and mirrored, as the file has it.
+    let dir = TempDir::new("probe-mirrored");
+    let spec = SynthFile {
+        filename: "mirrored.mov",
+        format: "mov",
+        video: Some(prores_noise(320, 192, 4)),
+        audio: None,
+    };
+    let Some(path) = generate_file(dir.path(), &spec, &Extras::default()) else {
+        eprintln!("skipping: no ProRes encoder");
+        return;
+    };
+    crate::testutil::edit(&path, |b| {
+        let track = b.windows(4).position(|w| w == b"tkhd").unwrap() + 4;
+        // After the times, the length and what else version 0 has.
+        assert_eq!(b[track], 0);
+        let first = track + 40;
+        assert_eq!(b[first..first + 4], ONE.to_be_bytes());
+        b[first..first + 4].copy_from_slice(&(-ONE).to_be_bytes());
+    });
+    let both = [
+        probe(&path, "test".into()).unwrap(),
+        probe_full(&path, "test".into()).unwrap(),
+    ];
+    for found in both {
+        assert_eq!(found.video().unwrap().1.rotation, 0);
+    }
+}
+
+/// A photo is one by its format, not by having one picture.
+#[test]
+fn formats_for_one_picture_are_photos() {
+    for (container, brand, photo) in [
+        ("jpeg_pipe", None, true),
+        ("jpeg_mpf", None, true),
+        ("webp_pipe", None, true),
+        ("image2", None, true),
+        // An iPhone's photo; the same phone's recording; a burst, which moves.
+        ("mov,mp4,m4a,3gp,3g2,mj2", Some("heic"), true),
+        ("mov,mp4,m4a,3gp,3g2,mj2", Some("qt  "), false),
+        ("mov,mp4,m4a,3gp,3g2,mj2", Some("msf1"), false),
+        ("gif", None, false),
+        ("mjpeg", None, false),
+        ("yuv4mpegpipe", None, false),
+    ] {
+        assert_eq!(is_photo(container, brand), photo, "{container} {brand:?}");
+    }
+
+    let dir = TempDir::new("probe-photos");
+    let is = |path: &Path| probe(path, "test".into()).unwrap().photo;
+    let gray = dir.path().join("gray.pgm");
+    std::fs::write(&gray, [&b"P5 16 16 255\n"[..], &[90; 256]].concat()).unwrap();
+    assert!(is(&gray));
+    let spec = SynthFile {
+        filename: "frame.mov",
+        format: "mov",
+        video: Some(prores_noise(320, 192, 1)),
+        audio: None,
+    };
+    let Some(path) = generate_file(dir.path(), &spec, &Extras::default()) else {
+        eprintln!("skipping: no ProRes encoder");
+        return;
+    };
+    assert!(!is(&path), "one frame of film");
+    crate::testutil::edit(&path, |b| {
+        assert_eq!(b[4..12], *b"ftypqt  ");
+        b[8..12].copy_from_slice(b"avif");
+    });
+    assert!(is(&path));
 }
 
 /// Groups that only say one track refers to another (timed metadata describing a video

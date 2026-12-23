@@ -14,15 +14,19 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, GetLastError,
+    HANDLE, SYSTEMTIME,
+};
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
     FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramFiles,
@@ -33,6 +37,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows_sys::core::GUID;
 
+use crate::files::patiently;
 use crate::layout;
 
 /// A NUL-terminated UTF-16 copy of `s`.
@@ -174,6 +179,17 @@ pub fn is_network(path: &Path) -> bool {
     false
 }
 
+/// Whether nothing is at `path` any more: it was deleted, or its drive isn't connected. Not when
+/// Windows only refuses to show it.
+pub fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() != io::ErrorKind::PermissionDenied)
+}
+
+/// Whether the drive `path` is on isn't there, such as a USB disk that isn't plugged in.
+pub fn is_drive_missing(path: &Path) -> bool {
+    path.ancestors().last().is_some_and(is_gone)
+}
+
 /// Whether `a` and `b` name the same folder (see [`is_within`]).
 pub fn same_path(a: &Path, b: &Path) -> bool {
     is_within(a, b) && is_within(b, a)
@@ -187,12 +203,51 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(OsString::from_wide(&buf[..n.min(buf.len())]))
 }
 
-/// Whether a running process holds the file (an executable or DLL that is loaded). Opening it
-/// without sharing fails then.
+/// Whether a running process holds the file (an executable or DLL that is loaded). Opening it to
+/// write fails then. (To read it, even without sharing, does not: the program's file is mapped,
+/// not open.) Waits about a second for it to end: a virus scanner reading the file, or the
+/// launcher that just started a repair, is gone by then.
 pub fn is_in_use(path: &Path) -> bool {
-    match OpenOptions::new().read(true).share_mode(0).open(path) {
+    match patiently(|| OpenOptions::new().write(true).share_mode(0).open(path)) {
         Ok(_) => false,
         Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32),
+    }
+}
+
+/// Kept by the one setup or uninstaller at work in this Windows session, until it is dropped or
+/// the process ends. Two at once would delete each other's unpacked and replaced files.
+#[derive(Debug)]
+pub struct OnlyOne(HANDLE);
+
+impl OnlyOne {
+    /// `None` while another process (or another part of this one) has it.
+    pub fn claim() -> Option<OnlyOne> {
+        OnlyOne::claim_as(r"Local\Framecut-Setup")
+    }
+
+    fn claim_as(name: &str) -> Option<OnlyOne> {
+        let name = wide(name);
+        // SAFETY: a NUL-terminated name; the last error is read right after the call.
+        let (handle, error) = unsafe { (CreateMutexW(null(), 0, name.as_ptr()), GetLastError()) };
+        // Its existence is the claim: whoever opens it first has it. One that may not even be
+        // opened exists too: it belongs to a setup started as administrator. Should Windows not
+        // create it at all, setup works without.
+        let claim = OnlyOne(handle);
+        let taken = if handle.is_null() {
+            error == ERROR_ACCESS_DENIED
+        } else {
+            error == ERROR_ALREADY_EXISTS
+        };
+        (!taken).then_some(claim)
+    }
+}
+
+impl Drop for OnlyOne {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a handle this value owns.
+            unsafe { CloseHandle(self.0) };
+        }
     }
 }
 
@@ -253,6 +308,65 @@ mod tests {
         assert!(!resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"));
         assert!(!same_path(&real, &dir.join("Real")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_running_program_is_in_use() {
+        let dir = crate::test_dir("in-use");
+        let running = std::env::current_exe().unwrap();
+        assert!(is_in_use(&running));
+        let copy = dir.join("copy.exe");
+        std::fs::copy(&running, &copy).unwrap();
+        assert!(!is_in_use(&copy));
+        assert!(!is_in_use(&dir.join("missing.exe")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_setup_at_a_time() {
+        let name = format!(r"Local\fc-installer-test-{}", std::process::id());
+        let first = OnlyOne::claim_as(&name).expect("nobody has it");
+        assert!(OnlyOne::claim_as(&name).is_none());
+        assert!(
+            OnlyOne::claim_as(&name).is_none(),
+            "a refused claim leaves it"
+        );
+        drop(first);
+        assert!(OnlyOne::claim_as(&name).is_some());
+    }
+
+    /// A setup started as administrator makes a mutex this one may not open.
+    #[test]
+    fn a_setup_out_of_reach_counts_too() {
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        let name = format!(r"Local\fc-installer-test-admin-{}", std::process::id());
+        // SAFETY: the structures are filled as documented and outlive the calls. The access list
+        // is empty: nobody may open the mutex.
+        let theirs = unsafe {
+            let mut acl: ACL = std::mem::zeroed();
+            assert_ne!(
+                InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION),
+                0
+            );
+            let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let d = (&raw mut descriptor).cast();
+            assert_ne!(InitializeSecurityDescriptor(d, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(d, 1, &acl, 0), 0);
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: d,
+                bInheritHandle: 0,
+            };
+            CreateMutexW(&attributes, 0, wide(&name).as_ptr())
+        };
+        assert!(!theirs.is_null());
+        assert!(OnlyOne::claim_as(&name).is_none());
+        // SAFETY: the handle created above.
+        unsafe { CloseHandle(theirs) };
+        assert!(OnlyOne::claim_as(&name).is_some());
     }
 
     #[test]
