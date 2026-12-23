@@ -20,7 +20,7 @@ Ordered by how much it would hurt a user.
     scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/startup-stress.ps1 -Dir target/stress/Framecut -Project '<project>.framecut' -Work target/stress/work -Launches 100 -PageHeap 40 -LimitSec 3600 -FullDumps
     ```
     The last line says PASS or FAIL; the log and crash dumps are in `target/stress/work/out` (whole-memory dumps hold pictures and paths: keep them private). At December's rate 100 clean launches would be luck in 1 of 100 tries. If the window is closed in the middle, the script's header says what to put back
-- [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `a901f63`
+- [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `96a3bc6`
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
 - [ ] Own minimal LGPL FFmpeg build, before a public release
@@ -30,7 +30,7 @@ Ordered by how much it would hurt a user.
 
 Nothing compiles on the owner's PC: `scripts/remote.sh --artifact release` (or `package`, `tests`) builds on GitHub and downloads the programs. `<id>` is the folder it prints.
 
-- [ ] 👤 The app on the real screen: playback, 100–200% scaling, moving between monitors, minimize, sleep and wake, closing while grading; tooltips and menus over the video; title guides (gone while playing); two pictures while rolling and slipping 4K clips; a tool let go outside the window
+- [ ] 👤 The app on the real screen: playback, 100–200% scaling, moving between monitors, minimize, sleep and wake, closing while grading; tooltips and menus over the video; title guides (gone while playing); two pictures while rolling and slipping 4K clips; a tool let go outside the window; the screen stays on while a film plays and may turn off once it is paused
 - [ ] 👤 Windowed bench with the real display and battery energy, unplugged: `scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --script cuts --fps 24 --seconds 90` (then `--fps 60`). On a machine that builds: `cargo run --release -p fc-bench -- --script cuts --fps 24 --seconds 90`
 - [ ] 👤 Headless benches on a quiet machine against the saved traces: `scripts/heavy.sh --exclusive scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --headless --script cuts --fps 24 --seconds 90` (then `--fps 60`; the saved 60 fps baseline came from a noisy run)
 - [ ] 👤 GPU and footage tests on the real graphics card: `scripts/remote.sh --artifact tests --crates "fc-gpu-d3d11 fc-ffmpeg fc-export fc-catalog fc-waveform"`, then `scripts/run-tests.sh target/remote-artifacts/tests-<id>`. Clips C075 and C076 matter most: C075 must give 166 pictures
@@ -77,6 +77,8 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Windows packaging with a static C runtime and only the needed FFmpeg DLLs, one-file setup, launcher, repair and uninstall ([docs/installer.md](docs/installer.md))
 - [x] Portability checks for macOS and Linux (`cargo check-portable`, `check-portable-linux`)
 - [x] Rotating logs, crash notice, opt-in crash dumps, redacted diagnostic report (fc-diag)
+- [ ] Reports hide names and paths; about 1 in 200 random, very odd paths still showed a part (a lone bracket in a bracketed path)
+- [x] Actions written by others are pinned to a commit
 
 ## Milestone 1 — Playback and power
 
@@ -90,6 +92,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Decoder reuse across clips of one format, never with another clip's colors or parameter sets; next clip prepared on its own thread
 - [x] Power policy (efficient in both states) with live Windows notifications, battery energy reading
 - [x] Hidden window: no decode or draw, clock and sound continue
+- [x] The screen stays on while a film plays in a visible window, and only then (`the_screen_stays_on_only_while_a_film_is_watched`)
 - [x] At-risk health with hysteresis; preview steps down on repeated trouble and says so when frames are still dropped; waveforms wait meanwhile
 - [x] Edits during playback keep queued frames that look the same; sound re-mixed and swapped in without a lock
 - [x] Seeks cancelled inside decoding, history of decoded frames, grades bound at present
@@ -112,6 +115,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Pixel shapes, also those only the container gives, and odd sizes (`wide_pixels_and_odd_sizes_keep_their_shape`)
 - [x] Color tab: sliders, LUT picker, before/after, one undo step per drag; a missing LUT is named and replaced everywhere
 - [x] Project save/open (atomic, versioned), autosave to a recovery copy
+- [x] The recovery copy holds title text still being typed; replacing a project asks about it first (`an_autosave_holds_the_text_being_typed`; the question itself was only tried in the app)
 - [x] Export: 4K HEVC 10-bit, 1080p H.264, ProRes 422 HQ; encoders verified by test encodes; validated by probing before publishing
 - [x] Export checks the whole job first and reports every problem at once: media, LUTs, layers, folder, free space, largest file the disk takes
 - [x] Damaged or cut-off originals stop the export and are named with the time
@@ -128,6 +132,12 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 **Media**
 - [x] Import files and folders separately, clips appear as probed, failures listed with Retry, imports can be stopped
 - [x] Sources known by content: relinking, replaced files, copies; one undo step
+- [x] Photos, album covers and files whose pictures can't be shown are refused with the reason, and folders skip photos quietly (`photos_are_refused_unless_the_project_has_them`, `a_cover_is_no_picture_to_edit`). Projects keep photos they already have
+- [x] Mirrored recordings are upright, and a recording can start long before its first keyframe (`mirrored_pictures_stay_upright`, `a_recording_can_start_long_before_its_first_keyframe`)
+- [ ] Photos as clips. HEIC was only tried with a relabelled AVIF
+- [ ] ProRes 4444 with transparent parts is refused; a GIF of one frame gets that reason instead of the one for photos
+- [ ] A MOV cut right after its header still imports with no length
+- [ ] A camera proxy of another take with the same name and the same length passes the check
 - [x] Files that were only half copied are marked, explained and named by an export (MOV, MP4 and WAV; `fc-ffmpeg/tests/cut_off.rs`)
 - [x] Files cut without encoding export whole, half-copied MXF files say so, and lost pictures in the middle stop an export (`fc-ffmpeg/src/gaps.rs`, `cut_off_tests.rs`)
 - [ ] Half-copied files, what is left: fragmented MP4s cut between fragments, H.264 in MXF, and MKV and TS files aren't marked in the browser (an export stops at the damage, or uses what is there); with B-frames the end can be named up to 8 frames early, never late; when more than half a second of sound is missing, using the whole clip is refused until it is trimmed
@@ -148,6 +158,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Compositing and timeline audio, the same in playback and export (`preview_and_export_show_the_same_pictures`, `a_whole_film_exports_exactly_as_edited_and_twice_the_same`)
 - [x] Deliver: range, destination, checks, progress, cancel, retry, queue on battery, Show in Folder
 - [x] Copy, cut, paste, paste and move later clips, duplicate (`fc-timeline/src/edit/paste.rs`, `fc-app/src/clip_copy.rs`)
+- [x] Edits of thousands of clips are made in one pass, the same as one by one (`fc-timeline/src/edit/batch.rs`)
 - [ ] Holding Ctrl+V or Ctrl+D makes one undo step per copy
 - [ ] Markers
 - [x] Nearest keyframe while dragging fast over files too slow for every picture, the exact one on a pause or release ([scrubbing.md](docs/design/scrubbing.md), section 4). Letting go of the playhead over 4K originals decoded in software still takes 0.2–0.4 s for groups of up to a second, over a second for longer ones; camera proxies about 23 ms
@@ -166,6 +177,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] No video drawn while minimized or covered; an idle window asks for no redraw (read in the code, not tested)
 - [x] Toolbox, safe-area guides, two pictures side by side for roll and slip, resizable track headers, coordinates for place titles, the reason for decoding on the CPU ([editing-ui.md](docs/design/editing-ui.md), section 9)
 - [x] The viewer's picture has the film's shape, so titles sit and break as exported (`titles_are_laid_out_as_in_an_export`)
+- [x] Films of thousands of clips draw without slowing down when everything is selected; crowded transitions are ticks (`crowded_ticks_are_left_out`). Zooming a ten-hour film can still take longer than a frame on a busy machine
 - [ ] The side panel's choice between media and Toolbox isn't remembered; 👤 the held tool's name is probably hidden while over the video
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
 - [x] A drive too slow for the sound is named in an alert, and Pause stops at once
