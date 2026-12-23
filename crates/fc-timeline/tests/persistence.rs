@@ -524,18 +524,16 @@ fn read_only_projects_are_never_replaced() {
 fn projects_too_large_to_open_again_are_not_written() {
     let dir = TempDir::new("too-large");
     let mut fx = sample();
-    let clip = fx.seq().track(fx.v1).unwrap().clips()[0].id;
-    let operations = (0..1001)
-        .map(|i| Operation::new(i, "vendor.effect", 1, json!({})))
-        .collect();
-    fx.edit(Edit::SetOperations { clip, operations });
+    // Edits refuse what doesn't fit; what the catalog describes isn't an edit.
+    let metadata = (0..64).fold(json!(1), |inner, _| json!([inner]));
+    fx.p.media_mut(fx.shot).unwrap().metadata = metadata;
     let err = fx.p.save(dir.path("film.framecut")).unwrap_err();
     assert!(
         matches!(
             err,
             FileError::TooComplex {
-                what: "operations on a clip",
-                limit: 1000
+                what: "levels of nesting",
+                limit: 64
             }
         ),
         "{err}"
@@ -604,6 +602,20 @@ fn a_byte_order_mark_is_accepted() {
     assert_eq!(loaded.sequences(), fx.p.sequences());
 }
 
+/// Levels and grades come back bit for bit: a number read back one step off would change the
+/// picture a little with each save.
+#[test]
+fn numbers_come_back_exactly() {
+    let mut fx = sample();
+    let clip = fx.seq().track(fx.v1).unwrap().clips()[0].id;
+    // Numbers whose shortest decimal form a fast parser rounds the wrong way.
+    let params = json!({ "lift": 107.42857142857143, "gain": [0.1, 1.0 / 3.0, 5e-324] });
+    let operations = vec![Operation::new(1, "color.grade", 1, params)];
+    fx.edit(Edit::SetOperations { clip, operations });
+    let loaded = Project::from_json(&fx.p.to_json().unwrap()).unwrap();
+    assert_eq!(loaded.sequences(), fx.p.sequences());
+}
+
 #[test]
 fn limits_bound_what_loading_accepts() {
     let mut fx = sample();
@@ -639,7 +651,8 @@ fn limits_bound_what_loading_accepts() {
         (change, what)
     }
     for (change, what) in [
-        case(|l| l.max_values = 50, "JSON values"),
+        case(|l| l.max_values = 50, "saved values"),
+        case(|l| l.max_objects = 5, "saved items"),
         case(|l| l.max_depth = 5, "levels of nesting"),
         case(|l| l.max_media = 1, "media files"),
         case(|l| l.max_sequences = 0, "sequences"),

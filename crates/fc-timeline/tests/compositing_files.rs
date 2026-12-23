@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Fx, secs, t};
-use fc_core::{ClipId, FrameRate};
+use fc_core::{ClipId, FrameRate, Time};
 use fc_timeline::{
     Alignment, Edge, Edit, EditError, FileError, FormatVersion, Gain, Generator, LayerContent,
     Opacity, Placement, Project, TrackFlags, TrackKind, TransitionId, TransitionKind,
@@ -805,4 +805,56 @@ fn damaged_files_never_panic() {
         dropped > 20,
         "only {dropped} damaged files lost a transition"
     );
+}
+
+/// A damaged file can hold times over huge, unrelated denominators. A clip's source times are
+/// then too fine for 64 bits at most frames: they are the nearest that fit, and the picture and
+/// the sound go on without a gap.
+#[test]
+fn times_too_fine_for_64_bits_play_without_a_gap() {
+    let (p, q) = (1_000_000_007_i64, 998_244_353_i64);
+    let mut json = sample_json();
+    let tracks = json["sequences"][0]["tracks"].as_array_mut().unwrap();
+    for track in [0, 2] {
+        let clips = tracks[track]["clips"].as_array_mut().unwrap();
+        clips[0]["duration"] = json!([4 * p + 1, p]);
+        clips[0]["source_in"] = json!([2 * q + 1, q]);
+        clips[1]["timeline_start"] = json!([4 * p + 1, p]);
+        clips[1]["duration"] = json!([3, 1]);
+        clips[1]["source_in"] = json!([q + 1, q]);
+        tracks[track]["transitions"][0]["kind"] = json!("dip_to_black");
+    }
+    let loaded = Project::from_json(&json.to_string()).unwrap();
+    assert!(loaded.dropped_transitions().is_empty());
+    let seq = loaded.sequence(0).unwrap();
+    let mut tracks = seq.tracks();
+    let (picture, sound) = (tracks.next().unwrap(), tracks.nth(1).unwrap());
+    let near = |time: Time, expected: f64| (time.as_secs_f64() - expected).abs() < 1e-9;
+    let source = |clip: ClipId, time: Time| {
+        let c = seq.clip(clip).unwrap();
+        c.source_in.as_secs_f64() + time.as_secs_f64() - c.timeline_start.as_secs_f64()
+    };
+    let mut joined = 0;
+    for n in 0..seq.frames() {
+        let time = seq.frame_rate().time_of_frame(n);
+        let composite = seq.composite_at_frame(n);
+        let layer = composite.layers.last().unwrap();
+        assert_eq!(layer.track, picture.id(), "frame {n}");
+        for c in layer.clips() {
+            let expected = source(c.clip, time);
+            assert!(near(c.source_time, expected), "frame {n}: {c:?}");
+        }
+        joined += u32::from(layer.clips().count() == 2);
+        assert_eq!(seq.at_frame(n).video.len(), 1, "frame {n}");
+
+        let next = seq.frame_rate().time_of_frame(n + 1).min(sound.end());
+        let parts = seq.audio_parts(time..next);
+        assert_eq!(parts.iter().map(|p| p.timeline.start).min(), Some(time));
+        assert_eq!(parts.iter().map(|p| p.timeline.end).max(), Some(next));
+        for p in &parts {
+            assert!(near(p.source.start, source(p.clip, p.timeline.start)));
+        }
+        assert!(!seq.audible(time..next).is_empty(), "frame {n}");
+    }
+    assert_eq!(joined, 24, "the transition runs for a second");
 }

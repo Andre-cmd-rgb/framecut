@@ -73,11 +73,15 @@ fn a_refused_or_empty_media_change_leaves_no_step() {
     let revision = fx.p.revision();
     let same = vec![fx.p.media_ref(shot).unwrap().clone()];
     assert_eq!(fx.p.update_media("Relink media", same), Ok(false));
-    let twice = vec![at(&fx.p, shot, "a.mov"), at(&fx.p, shot, "b.mov")];
-    assert_eq!(
-        fx.p.update_media("Relink media", twice),
-        Err(EditError::DuplicateId(shot.to_string()))
-    );
+    // Named twice, even if one of them is the reference as it is.
+    let now = fx.p.media_ref(shot).unwrap().clone();
+    for first in [at(&fx.p, shot, "a.mov"), now] {
+        let twice = vec![first, at(&fx.p, shot, "b.mov")];
+        assert_eq!(
+            fx.p.update_media("Relink media", twice),
+            Err(EditError::DuplicateId(shot.to_string()))
+        );
+    }
     // A reference from another project whose ID this one doesn't have.
     let mut other = Project::new();
     other.add_media("x.mov");

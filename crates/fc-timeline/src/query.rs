@@ -79,7 +79,7 @@ impl Sequence {
                 track: t.id,
                 clip: clip.id,
                 media: clip.media,
-                source_time: clip.map_to_source(time)?,
+                source_time: clip.map_to_source(time),
                 speed: clip.speed,
             })
         };
@@ -141,7 +141,7 @@ fn audible_part(track: &Track, clip: &Clip, range: &Range<Time>) -> Option<Audib
         track: track.id,
         clip: clip.id,
         media: clip.media,
-        source: clip.map_to_source(start)?..clip.map_to_source(end)?,
+        source: clip.map_to_source(start)..clip.map_to_source(end),
         timeline: start..end,
         speed: clip.speed,
     })
