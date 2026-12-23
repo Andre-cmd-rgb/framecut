@@ -246,6 +246,14 @@ fn frame_showing(clip: &Clip, spec: &TitleSpec, now: Time, rate: FrameRate) -> T
     best.0
 }
 
+/// Where the playhead goes from `now` before the text of `clip` is typed; `None` when it can
+/// stay, or `clip` is no title the inspector can edit.
+fn frame_to_type_on(seq: &Sequence, clip: ClipId, now: Time) -> Option<Time> {
+    let title = seq.clip(clip)?;
+    let to = frame_showing(title, &editable_title(title)?, now, seq.frame_rate());
+    (to != now).then_some(to)
+}
+
 /// The clip a title at `at` sits over: the topmost one from a file, below the track `title`
 /// (all tracks for a title not placed yet), on a track that is shown.
 pub fn clip_under(seq: &Sequence, title: Option<TrackId>, at: Time) -> Option<&Clip> {
@@ -452,7 +460,7 @@ impl Workspace {
             Graphic::Title(_) => {
                 self.inspector_tab = InspectorTab::Title;
                 self.title.focus_text();
-                self.show_new_title(clip, cx);
+                self.show_typed_title(clip, cx);
             }
             Graphic::SolidColor => self.inspector_tab = InspectorTab::Cut,
         }
@@ -460,16 +468,13 @@ impl Workspace {
         true
     }
 
-    /// Stops on a frame that shows the title `clip`, so that its text isn't typed unseen.
-    fn show_new_title(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+    /// Stops on a frame that shows the title `clip`, a new one or one whose text field was
+    /// clicked or tabbed into, so that its text isn't typed unseen.
+    pub(crate) fn show_typed_title(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        self.set_viewer_mode(ViewerMode::Timeline, cx);
         self.timeline_transport.pause();
-        let (now, rate) = (self.live_time(ViewerMode::Timeline), self.rate());
-        let placed = self.sequence().clip(clip);
-        let Some((title, spec)) = placed.and_then(|c| Some((c, editable_title(c)?))) else {
-            return;
-        };
-        let to = frame_showing(title, &spec, now, rate);
-        if to != now {
+        let now = self.live_time(ViewerMode::Timeline);
+        if let Some(to) = frame_to_type_on(self.sequence(), clip, now) {
             self.seek_timeline(to, cx);
             self.reveal_playhead();
         }
@@ -607,6 +612,31 @@ mod tests {
         (hard.fade_in, hard.fade_out) = (Time::ZERO, Time::ZERO);
         let shown = frame_showing(clip, &hard, Time::ZERO, FrameRate::FPS_24);
         assert_eq!(shown, secs(2));
+    }
+
+    /// The text of a title that was there before is typed with it on screen too; nothing moves
+    /// for one that shows already, or for a clip without text.
+    #[test]
+    fn the_playhead_goes_to_a_title_that_does_not_show() {
+        let frame = |f| FrameRate::FPS_24.time_of_frame(f);
+        let (mut project, ..) = project();
+        let first = add(&mut project, 2, &title("Fes"));
+        let second = add(&mut project, 20, &title("Marrakesh"));
+        let seq = project.sequence(0).unwrap();
+        let to = |clip, now| frame_to_type_on(seq, clip, frame(now));
+        assert_eq!(to(first, 0), Some(frame(60)));
+        assert_eq!(
+            to(first, 500),
+            Some(frame(60)),
+            "the other title shows there"
+        );
+        assert_eq!(to(second, 500), None);
+        assert_eq!(to(first, 100), None);
+        let shot = seq
+            .tracks()
+            .flat_map(|t| t.clips())
+            .find(|c| !c.is_generator());
+        assert_eq!(to(shot.unwrap().id, 100_000), None);
     }
 
     #[test]

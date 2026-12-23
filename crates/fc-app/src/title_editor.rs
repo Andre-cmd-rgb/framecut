@@ -220,6 +220,7 @@ enum Field {
 struct Input {
     view: Entity<TextInput>,
     _events: Subscription,
+    _focus: Option<Subscription>,
 }
 
 /// The inspector's text fields for the selected title or color.
@@ -453,9 +454,22 @@ impl Workspace {
         let events = cx.subscribe_in(&view, window, move |this, input, event, window, cx| {
             this.title_input_event(field, input, event, window, cx)
         });
+        // Clicked or tabbed into: the title comes on screen for its text to be seen.
+        let focus = matches!(field, Field::Row(_)).then(|| {
+            let handle = view.read(cx).focus_handle(cx);
+            cx.on_focus(&handle, window, |_, window, cx| {
+                // Heard while a frame is drawn, when a change isn't drawn with the next one.
+                cx.defer_in(window, |this, _, cx| {
+                    if let Some(clip) = this.title.clip {
+                        this.show_typed_title(clip, cx);
+                    }
+                });
+            })
+        });
         Input {
             view,
             _events: events,
+            _focus: focus,
         }
     }
 
