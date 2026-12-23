@@ -200,7 +200,7 @@ mod app {
 
     pub fn main() -> i32 {
         win::init_process();
-        let opts = match parse(std::env::args_os().skip(1)) {
+        let mut opts = match parse(std::env::args_os().skip(1)) {
             Ok(o) => o,
             Err(e) => {
                 dialog::error(TITLE, "Unknown option", &e, Some(USAGE));
@@ -215,6 +215,11 @@ mod app {
             quiet: opts.quiet,
             log,
         };
+        // Started by a double click in the installation's folder, that is the current folder,
+        // and Windows deletes no folder that is somebody's current one: uninstalling would
+        // leave it. So be somewhere else, once `--dir` no longer depends on it.
+        opts.dir = opts.dir.map(|d| abs(&d));
+        let _ = std::env::set_current_dir(win::system_dir());
         ui.log(&format!(
             "framecut-setup {} {opts:?}",
             env!("CARGO_PKG_VERSION"),
