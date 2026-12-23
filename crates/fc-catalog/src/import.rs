@@ -36,8 +36,7 @@ use crate::error::CatalogError;
 use crate::file::{FileStamp, SourceFile, absolute, file_name_of};
 use crate::identity::{SourceIdentity, read_slices};
 use crate::pairing::{
-    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, packet_frame_span,
-    read_frame_span,
+    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, read_frame_span,
 };
 use crate::pool::{WorkPool, panic_message};
 use crate::suggest::{ProfileSuggestion, suggest_profile};
@@ -462,8 +461,8 @@ impl Importer {
         let (stream, _) = file.video().ok_or_else(|| {
             MediaError::Unsupported(format!("{} has no video", file.path().display()))
         })?;
-        let span = packet_frame_span(&self.registry, file.path(), stream.index)?;
-        file.frame_span = Some(span);
+        let times = self.registry.stream_times(file.path(), stream.index)?;
+        file.measured(times);
         Ok(true)
     }
 

@@ -1,6 +1,8 @@
 //! Movies that were cut off and store their pictures out of order (B-frames), with and without
 //! an edit list. `tests/cut_off.rs` has the other files.
 
+use std::path::Path;
+
 use fc_core::Time;
 
 use crate::convert;
@@ -44,6 +46,43 @@ fn pictures_stored_out_of_order_are_missing_from_the_first_one_on() {
                 );
             }
         }
+    }
+}
+
+/// MXF lists its pictures in parts, so a half-copied file seems whole until its end is read.
+#[test]
+fn pictures_that_end_before_the_file_says_were_cut_off() {
+    let clip = |encoder| Clip {
+        container: Container::Mxf,
+        frames: 96,
+        ..Clip::new(encoder)
+    };
+    let times = |path: &Path| crate::times::stream_times(path, 0, None);
+    let cut = TempFile::new("says-longer-part.mxf");
+    if let Some(whole) = clip(Encoder::ProRes).write("says-longer") {
+        let found = times(&whole).unwrap();
+        assert_eq!((found.last, found.cut_off), (at(95), false));
+        let bytes = std::fs::read(&*whole).unwrap();
+        let all = packets(&whole, 0);
+        for part in [2, 5, 8] {
+            let len = bytes.len() * part / 10;
+            std::fs::write(&*cut, &bytes[..len]).unwrap();
+            // The probe finds nothing wrong.
+            let desc = crate::probe::probe(&cut, "test".into()).unwrap();
+            assert_eq!((desc.cut_off(), desc.duration), (None, Some(at(96))));
+            let there = all.iter().filter(|p| p.pos + p.size <= len).count();
+            let found = times(&cut).unwrap();
+            // Not the picture that is only half there.
+            assert_eq!((found.last, found.cut_off), (at(there as i64 - 1), true));
+        }
+    }
+    // The index that says in which order pictures are shown comes after them.
+    if let Some(whole) = clip(Encoder::H264).write("says-longer-reordered") {
+        assert!(!times(&whole).unwrap().cut_off);
+        let bytes = std::fs::read(&*whole).unwrap();
+        std::fs::write(&*cut, &bytes[..bytes.len() / 2]).unwrap();
+        let error = times(&cut).unwrap_err().to_string();
+        assert!(error.contains("copy it again"), "{error}");
     }
 }
 

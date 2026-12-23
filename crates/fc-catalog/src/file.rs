@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fc_core::{FrameRate, Rational, Time};
-use fc_media::{SourceDescription, StreamDescription, StreamTimes, VideoStreamInfo};
+use fc_media::{SourceDescription, StreamDescription, StreamKind, StreamTimes, VideoStreamInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::identity::SourceIdentity;
@@ -124,6 +124,22 @@ impl SourceFile {
         match self.kept() {
             Some(kept) => Some(length.map_or(kept, |l| l.min(kept))),
             None => length,
+        }
+    }
+
+    /// Takes over where the pictures were found to start and end. A file they end early in was
+    /// cut off there, which the probe of some containers can't tell.
+    pub(crate) fn measured(&mut self, times: StreamTimes) {
+        self.frame_span = Some(times.into());
+        let is_video = |s: &&mut StreamDescription| matches!(s.kind, StreamKind::Video(_));
+        if times.cut_off
+            && let Some(stream) = self.description.streams.iter_mut().find(is_video)
+            && let StreamKind::Video(video) = &stream.kind
+        {
+            let usual = video.average_rate.or(video.nominal_rate);
+            let length = times.last_length(usual.map(FrameRate::frame_duration));
+            let end = times.last + length.unwrap_or(Time::ZERO);
+            stream.cut_off.get_or_insert(end);
         }
     }
 
@@ -331,6 +347,33 @@ mod tests {
         // Writers that don't know say next to nothing: it still gets its frame.
         assert_eq!(length(secs(1, 90_000), last + secs(1, 90_000)), secs(2, 1));
         assert_eq!(length(Time::ZERO, last), secs(2, 1));
+    }
+
+    #[test]
+    fn a_file_whose_pictures_end_early_was_cut_off_there() {
+        // It says two seconds.
+        let mut f = file(None);
+        assert_eq!(f.duration(), Some(secs(2, 1)));
+        let mut times = StreamTimes {
+            first: Time::ZERO,
+            last: secs(23, 24),
+            last_duration: None,
+            cut_off: true,
+        };
+        f.measured(times);
+        assert_eq!(f.description.cut_off(), Some(secs(1, 1)));
+        assert_eq!(
+            (f.kept(), f.duration()),
+            (Some(secs(1, 1)), Some(secs(1, 1)))
+        );
+        // What the probe found counts.
+        f.description.streams[0].cut_off = Some(secs(1, 2));
+        f.measured(times);
+        assert_eq!(f.kept(), Some(secs(1, 2)));
+        let mut whole = file(None);
+        times.cut_off = false;
+        whole.measured(times);
+        assert_eq!(whole.description.cut_off(), None);
     }
 
     #[test]

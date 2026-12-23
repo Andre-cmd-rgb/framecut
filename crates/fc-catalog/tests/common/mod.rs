@@ -380,7 +380,7 @@ impl MediaProvider for FakeProvider {
         }
         self.counters.stream_times.fetch_add(1, Ordering::SeqCst);
         let file = read(path)?;
-        let _ = file
+        let (video, _) = file
             .description
             .video()
             .filter(|(s, _)| s.index == stream)
@@ -396,8 +396,16 @@ impl MediaProvider for FakeProvider {
             first,
             last,
             last_duration: None,
+            cut_off: video
+                .duration
+                .zip(video_frame(&file.description))
+                .is_some_and(|(says, len)| StreamTimes::is_cut_off(last + len, len, says)),
         })
     }
+}
+
+fn video_frame(desc: &SourceDescription) -> Option<Time> {
+    desc.video()?.1.nominal_rate.map(FrameRate::frame_duration)
 }
 
 #[derive(Debug)]

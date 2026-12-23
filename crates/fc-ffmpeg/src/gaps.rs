@@ -16,7 +16,7 @@ use ffmpeg_next::packet::Ref as _;
 use crate::convert::{self, NOPTS};
 use crate::damage::complete_index;
 use crate::times::{open_stream, places_before, seek_back};
-use crate::{av_err, discard_other_streams, ff_err, io_failure, read_packet};
+use crate::{av_err, ff_err, io_failure, read_packet};
 
 /// See [`fc_media::MediaProvider::is_gap`].
 pub(crate) fn is_gap(
@@ -27,14 +27,13 @@ pub(crate) fn is_gap(
 ) -> Result<bool, MediaError> {
     let (mut input, base) = open_stream(path, stream, None)?;
     let index = stream as usize;
-    discard_other_streams(&mut input, index);
     let tick = |t: Time| convert::ticks(t, base, Rounding::Nearest);
     let (Some(after), Some(before)) = (tick(after), tick(before)) else {
         return Ok(false);
     };
     let mut in_order = false;
     for place in places_before(after, base) {
-        seek_back(&mut input, index, place);
+        seek_back(&mut input, path, stream, place, None)?;
         match look(&mut input, index, after, before)? {
             Found::Picture => return Ok(false),
             // What the container listed up front is all there ever was.
@@ -53,7 +52,7 @@ pub(crate) fn is_gap(
 
 /// Whether the header listed every packet the demuxer knows of by now. It doesn't list those
 /// of a fragmented file, where whole fragments can be lost: each says what is in it only.
-fn lists_all_read(input: &Input, stream: usize) -> bool {
+pub(crate) fn lists_all_read(input: &Input, stream: usize) -> bool {
     // SAFETY: a stream of an open input. Only the header sets `nb_frames`, fragments add to
     // the index.
     unsafe {

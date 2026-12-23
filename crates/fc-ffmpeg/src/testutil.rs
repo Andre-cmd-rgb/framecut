@@ -80,7 +80,8 @@ pub struct Clip {
 
 /// What the clip is written as: a container with a full index at once, one that finds its
 /// index with the first seek, ones without, one that can't seek to before its first packet
-/// and one without a header; and just the stream, without any times.
+/// and one without a header; one with an index behind each part; and just the stream, without
+/// any times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     Mov,
@@ -88,6 +89,7 @@ pub enum Container {
     MpegTs,
     Avi,
     MpegPs,
+    Mxf,
     Raw,
 }
 
@@ -184,6 +186,7 @@ impl Clip {
             Container::MpegTs => ("ts", c"mpegts"),
             Container::Avi => ("avi", c"avi"),
             Container::MpegPs => ("mpg", c"mpeg"),
+            Container::Mxf => ("mxf", c"mxf"),
             Container::Raw if self.encoder == Encoder::H264 => ("h264", c"h264"),
             Container::Raw => ("hevc", c"hevc"),
         };

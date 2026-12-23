@@ -63,6 +63,8 @@ impl From<FrameSpan> for StreamTimes {
             first: s.first,
             last: s.last,
             last_duration: s.last_duration,
+            // A file that is says so in its description.
+            cut_off: false,
         }
     }
 }

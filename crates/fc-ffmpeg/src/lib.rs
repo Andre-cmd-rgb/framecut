@@ -349,6 +349,15 @@ fn open_input_with(
             ffmpeg_next::Error::from(r),
         ));
     }
+    // SAFETY: an open input, whose format is a static description with a name.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        if convert::cstr((*(*ctx).iformat).name).as_deref() == Some("mxf") {
+            // Without an index (half-copied files) the demuxer would guess from this where a
+            // time is, and say that it is there. Without this it refuses to seek.
+            (*ctx).bit_rate = 0;
+        }
+    }
     Ok(input)
 }
 

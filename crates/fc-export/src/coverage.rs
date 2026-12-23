@@ -3,17 +3,13 @@
 //! and the preview hold it too, and there is nothing to copy again.
 
 use fc_core::{Rational, Time};
+use fc_media::StreamTimes;
 
 /// How much longer than its own duration the time until the next picture may be before
 /// pictures count as missing, in quarters: variable frame rates and timestamp rounding
 /// stretch an interval a little, 3:2 pulldown by half (one picture of every two shown for
 /// three fields, rounded either way in the stream's time base), a lost picture doubles it.
 const MAX_STRETCH_QUARTERS: i64 = 7;
-
-/// How many pictures' time a file may say it goes on after its last one: as many as H.264 and
-/// HEVC can store ahead of ones shown before them, which is what cutting without encoding
-/// leaves out. Files that say more lost pictures (half-copied ones, when nothing else shows it).
-const MAX_LEFT_OUT: i64 = 16;
 
 fn secs(t: Time) -> String {
     format!("{:.3} s", t.as_secs_f64())
@@ -77,8 +73,8 @@ impl Span {
     /// Clips used to be as long as that, whether there were pictures up to there or not.
     pub fn holds_last(&self, t: Time) -> bool {
         let end = self.last + self.len;
-        let left_out = self.len.scale(Rational::from_int(MAX_LEFT_OUT));
-        t < end + self.len || self.declared.is_some_and(|d| t < d && d <= end + left_out)
+        let declared = |d: &Time| !StreamTimes::is_cut_off(end, self.len, *d);
+        t < end + self.len || self.declared.filter(declared).is_some_and(|d| t < d)
     }
 
     /// Why no picture belongs at source time `t`, if `t` is before the first or after the

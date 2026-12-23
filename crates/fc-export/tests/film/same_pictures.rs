@@ -219,6 +219,7 @@ impl MediaProvider for Clips {
             first: stamps[0],
             last: stamps[stamps.len() - 1],
             last_duration: None,
+            cut_off: false,
         })
     }
     fn is_gap(&self, path: &Path, _: u32, after: Time, before: Time) -> Result<bool, MediaError> {

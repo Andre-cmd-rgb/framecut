@@ -1,7 +1,7 @@
 //! Audio decoding sessions, converted to the engine's mix format.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
@@ -90,6 +90,7 @@ impl Resampler {
 }
 
 pub struct FfmpegAudioSession {
+    path: PathBuf,
     input: Input,
     stream: usize,
     tb: TimeBase,
@@ -224,6 +225,7 @@ impl FfmpegAudioSession {
             .and_then(|d| d.audio())
             .map_err(|e| ff_err("open audio decoder", e))?;
         Ok(FfmpegAudioSession {
+            path: path.into(),
             input,
             stream: index,
             tb,
@@ -575,6 +577,27 @@ impl FfmpegAudioSession {
         }))
     }
 
+    /// Goes to the start of the stream, by opening the file again, and says when that is.
+    fn reopen(&mut self) -> Result<Time, MediaError> {
+        let mut input = open_input_for_decoding(&self.path)?;
+        let start = input.stream(self.stream).and_then(|st| {
+            // SAFETY: parameters of a stream of an open input, and the open decoder.
+            let same_codec = unsafe {
+                raw::codec_id(st.parameters().as_ptr())
+                    == raw::context_codec_id(&*self.decoder.as_ptr())
+            };
+            let same = same_codec && convert::time_base(st.time_base().into()) == Some(self.tb);
+            same.then(|| convert::ts(st.start_time(), self.tb).unwrap_or(Time::ZERO))
+        });
+        let start = start.ok_or_else(|| {
+            let what = format!("reopen {}", self.path.display());
+            ff_err(&what, "the file changed")
+        })?;
+        discard_other_streams(&mut input, self.stream);
+        self.input = input;
+        Ok(start)
+    }
+
     /// Goes to `from`, early enough that the frame holding `time` decodes correctly; the
     /// samples before `time` are dropped in `next_block`. That can be before zero, where
     /// priming samples are, but some demuxers refuse negative targets.
@@ -593,14 +616,11 @@ impl FfmpegAudioSession {
                 )
             }
         };
-        let mut error = 0;
-        let from = targets
-            .into_iter()
-            .find(|&t| {
-                error = seek(&mut self.input, t);
-                error >= 0
-            })
-            .ok_or_else(|| ff_err("audio seek", av_err(error)))?;
+        let from = match targets.into_iter().find(|&t| seek(&mut self.input, t) >= 0) {
+            Some(from) => from,
+            // Half-copied MXF files can't be sought in: everything before `time` is read.
+            None => self.reopen()?,
+        };
         // SAFETY: valid decoder.
         unsafe { ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr()) };
         self.swr = None;

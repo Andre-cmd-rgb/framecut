@@ -971,6 +971,21 @@ fn clips_end_at_the_last_picture_whatever_the_file_declares() {
     let one = Some(fc_core::Time::from_secs_int(1));
     assert_eq!(catalog.entries().next().unwrap().duration(), one);
     assert_eq!(counters.stream_times(), 1);
+
+    // The probe can't always tell. Pictures that end long before the file says do, also when
+    // it is known from the cache.
+    let half = TempDir::new("ends-early");
+    let mut f = Fake::video(64, 36, 24).build();
+    f.description.streams[0].duration = Some(two);
+    f.write(&half.join("clip.mxf"));
+    for _ in 0..2 {
+        let mut catalog = Catalog::new();
+        import(&importer, &half, &on_battery(), &mut catalog, &mut ids);
+        let entry = catalog.entries().next().unwrap();
+        assert_eq!(entry.duration(), one);
+        assert_eq!(entry.original.description.cut_off(), one);
+        assert_eq!(counters.stream_times(), 2);
+    }
 }
 
 #[test]
