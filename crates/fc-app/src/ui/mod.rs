@@ -775,11 +775,13 @@ impl Workspace {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .flex_none()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(self.file.name().to_string()),
                             )
-                            .child(div().text_color(theme.text_dim).child("/"))
+                            .child(div().flex_none().text_color(theme.text_dim).child("/"))
                             .child(
                                 div()
                                     .min_w_0()
