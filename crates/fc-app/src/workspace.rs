@@ -1083,8 +1083,7 @@ impl Workspace {
             self.notice_task = None;
         }
         self.prune_head_frames();
-        // An empty timeline can take another frame rate.
-        self.tl.scale.rate = self.rate();
+        self.follow_rate();
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();

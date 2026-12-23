@@ -340,6 +340,22 @@ impl Workspace {
             .then_some("The frame rate is fixed once there are shots on the timeline")
     }
 
+    /// After every change to the project: when the timeline has another frame rate now, what the
+    /// user left on its frames moves to the nearest of the new ones, as the clips did.
+    pub(crate) fn follow_rate(&mut self) {
+        let rate = self.rate();
+        if self.tl.scale.rate == rate {
+            return;
+        }
+        self.tl.scale.set_rate(rate);
+        self.move_timeline_marks(rate);
+        // Playing, the engine says where it is.
+        if self.timeline_rate.is_zero() {
+            self.playhead = crate::timescale::snap_to_frame(self.playhead, rate, Rounding::Nearest);
+            self.tl.pending_seek = Some(self.playhead);
+        }
+    }
+
     /// Gives a timeline without shots this frame rate; the first one then doesn't change it.
     pub fn choose_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         if let Some(why) = self.rate_fixed_because() {
