@@ -426,13 +426,13 @@ impl Workspace {
             self.tl.scale.scroll_by_px_to(along, limit);
             if down != 0.0 {
                 let content = self.rows_height();
-                self.tl.scroll_y =
-                    clamp_scroll(self.tl.scroll_y + down as f32, content, self.tl.view_h);
+                let from = self.tl.scroll_y;
+                self.tl.scroll_y = clamp_scroll(from + down as f32, content, self.tl.view_h);
+                // Where the tracks are now, for who asks before they are drawn there.
+                let mut lanes = self.tl.lanes.get();
+                lanes.origin.y -= px(self.tl.scroll_y - from);
+                self.tl.lanes.set(lanes);
             }
-        }
-        // A tool held still is over another place now.
-        if matches!(self.tl.drag, Some(TimelineDrag::Tool(_))) {
-            self.timeline_drag_move(e.position, e.modifiers, cx);
         }
         cx.stop_propagation();
         cx.notify();

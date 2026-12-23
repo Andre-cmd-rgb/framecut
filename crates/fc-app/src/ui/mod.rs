@@ -1233,6 +1233,7 @@ impl Render for Workspace {
             f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
         );
         self.frame_layout = layout;
+        self.follow_held_tool(window, cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.

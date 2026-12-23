@@ -39,8 +39,13 @@ pub struct ToolDrag {
     at: Point<Pixels>,
     /// It has moved far enough to be a drag.
     active: bool,
+    /// What was in view when `over` was worked out.
+    view: View,
     pub(super) over: Over,
 }
+
+/// The page, the timeline's zoom and horizontal scroll, and its vertical scroll.
+type View = (Page, TimeScale, f32);
 
 /// What a tool is held over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,9 +143,24 @@ impl Workspace {
             start: e.position,
             at: e.position,
             active: false,
+            view: self.timeline_view(),
             over: Over::Away,
         }));
         cx.notify();
+    }
+
+    fn timeline_view(&self) -> View {
+        (self.page, self.tl.scale, self.tl.scroll_y)
+    }
+
+    /// The timeline moved under a tool held still (the wheel, a zoom, playback) or another page
+    /// was opened: it is over another place now. Called once per drawn frame.
+    pub(crate) fn follow_held_tool(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let view = self.timeline_view();
+        let moved = self.held_tool().filter(|drag| drag.view != view);
+        if let Some(at) = moved.map(|drag| drag.at) {
+            self.tool_drag_move(at, window.modifiers(), cx);
+        }
     }
 
     /// The tool on its way to the timeline.
@@ -187,6 +207,7 @@ impl Workspace {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
+        let view = self.timeline_view();
         let Some(TimelineDrag::Tool(drag)) = &mut self.tl.drag else {
             return;
         };
@@ -195,7 +216,7 @@ impl Workspace {
         if first && f32::from(d.x).abs() < DRAG_START_PX && f32::from(d.y).abs() < DRAG_START_PX {
             return;
         }
-        (drag.at, drag.active) = (pos, true);
+        (drag.at, drag.active, drag.view) = (pos, true, view);
         let (tool, was) = (drag.tool, drag.over);
         // Alt flips snapping while it is held.
         let snap = self.tl.snapping != modifiers.alt;
