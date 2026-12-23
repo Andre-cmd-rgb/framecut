@@ -741,13 +741,15 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
 
 /// Whether `file` ends before it should.
 pub(crate) fn incomplete(file: &SourceFile) -> Option<Incomplete> {
+    let desc = &file.description;
+    desc.cut_off()?;
     let kept = file.kept();
-    let start = file.video().and_then(|(s, _)| s.start);
-    let sound = || Some(file.description.cut_off()? - start.unwrap_or_default());
     Some(Incomplete {
-        until: kept.or_else(sound)?.max(Time::ZERO),
+        until: kept.or_else(|| file.duration()).unwrap_or_default(),
         whole: file.declared_duration(),
-        only_sound: kept.is_none(),
+        only_sound: file.video().is_some_and(|(s, _)| s.cut_off.is_none()),
+        // What is complete all the same lacks nothing but sound.
+        no_sound: kept.is_none() || desc.audio().is_none() && desc.has_lost_sound(),
     })
 }
 

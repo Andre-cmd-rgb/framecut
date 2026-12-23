@@ -5,12 +5,12 @@
 use super::*;
 use crate::film_test::synthetic::{BLOCKS, Source, pictures};
 
-const RATE: FrameRate = FrameRate::FPS_24;
+pub(super) const RATE: FrameRate = FrameRate::FPS_24;
 const PICTURES: i64 = 48;
 
 /// Where the box named by the last of `path` starts, each in the one before, and where those
 /// start. The first of each name, which is the picture's track in our writer's files.
-fn find(file: &[u8], path: &[&[u8; 4]]) -> Vec<usize> {
+pub(super) fn find(file: &[u8], path: &[&[u8; 4]]) -> Vec<usize> {
     let mut found = Vec::new();
     let mut at = 0;
     for name in path {
@@ -23,15 +23,15 @@ fn find(file: &[u8], path: &[&[u8; 4]]) -> Vec<usize> {
     found
 }
 
-fn number(file: &[u8], at: usize) -> u32 {
+pub(super) fn number(file: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(file[at..at + 4].try_into().unwrap())
 }
 
-fn size(file: &[u8], at: usize) -> usize {
+pub(super) fn size(file: &[u8], at: usize) -> usize {
     number(file, at) as usize
 }
 
-fn edit(path: &Path, change: impl FnOnce(&mut Vec<u8>)) {
+pub(super) fn edit(path: &Path, change: impl FnOnce(&mut Vec<u8>)) {
     let mut file = std::fs::read(path).unwrap();
     change(&mut file);
     std::fs::write(path, file).unwrap();
@@ -88,7 +88,7 @@ fn say(path: &Path, skipped: i64, frames: i64) {
 }
 
 /// The number written on each picture of an export.
-fn numbers(path: &Path) -> Vec<i64> {
+pub(super) fn numbers(path: &Path) -> Vec<i64> {
     let number = |frame: &VideoFrame| {
         let at = rgb(frame);
         let block = SIZE.1 / 9;

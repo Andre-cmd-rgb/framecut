@@ -135,11 +135,14 @@ impl SourceFile {
     }
 
     /// How much of the file is there, from source time zero, if it was cut off: up to where
-    /// its picture ends or, without one, its sound. Sound may still be missing before.
+    /// its picture or its sound ends, whichever comes first. Files store the two in turns, a
+    /// second or so of each, so one of them ends earlier; a clip that went on would lose its
+    /// sound, or freeze.
     pub fn kept(&self) -> Option<Time> {
+        let end = self.description.complete_until()?;
         let picture = self.video().map(|(s, _)| s);
         let main = picture.or_else(|| self.description.audio().map(|(s, _)| s))?;
-        Some((main.cut_off? - main.start.unwrap_or_default()).max(Time::ZERO))
+        Some((end - main.start.unwrap_or_default()).max(Time::ZERO))
     }
 
     /// From source time zero to the end of the last picture, by the measured span.
@@ -200,7 +203,7 @@ mod tests {
 
     use fc_core::{Rounding, TimeBase};
 
-    use crate::test_support::video_desc;
+    use crate::test_support::{video_desc, with_sound};
 
     fn secs(num: i64, den: i64) -> Time {
         Time::from_seconds(Rational::new(num, den))
@@ -244,6 +247,25 @@ mod tests {
         assert_eq!(f.kept(), Some(secs(1, 1)));
         f.description.streams[0].cut_off = Some(Time::ZERO);
         assert_eq!(f.duration(), Some(Time::ZERO), "nothing is left");
+    }
+
+    #[test]
+    fn a_file_that_was_cut_off_ends_with_its_picture_or_sound_whichever_is_first() {
+        let mut f = file(span(Time::ZERO, secs(47, 24)));
+        f.description = with_sound(f.description);
+        f.description.streams[0].start = Some(secs(1, 4));
+        f.description.streams[1].start = Some(secs(1, 4));
+        let mut kept = |picture, sound| {
+            f.description.streams[0].cut_off = picture;
+            f.description.streams[1].cut_off = sound;
+            f.kept()
+        };
+        assert_eq!(kept(Some(secs(5, 4)), Some(secs(3, 4))), Some(secs(1, 2)));
+        assert_eq!(kept(Some(secs(3, 4)), Some(secs(5, 4))), Some(secs(1, 2)));
+        assert_eq!(kept(None, Some(secs(3, 4))), Some(secs(1, 2)));
+        // Without any sound, its pictures are all there is.
+        assert_eq!(kept(Some(secs(5, 4)), Some(secs(1, 4))), Some(secs(1, 1)));
+        assert_eq!(kept(None, Some(secs(1, 4))), None);
     }
 
     #[test]

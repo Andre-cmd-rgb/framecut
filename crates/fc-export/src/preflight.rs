@@ -971,12 +971,15 @@ fn read_facts(ctx: &ExportContext, used: &Used) -> (Read<Picture>, Read<Sound>) 
         true => refused,
         false => offline(),
     };
+    let cut_off = |d: &SourceDescription| d.audio().is_none() && d.has_lost_sound();
+    let sound_lost = matches!(&first, Some(Ok(d)) if cut_off(d));
     let shown = used.shown.then(|| match picture.zip(first.clone()) {
         Some((source, desc)) => read_picture(ctx, source, &desc?),
         None => Err(lacks(no_pictures())),
     });
     let heard = used.heard.then(|| match sound.zip(second) {
         Some((source, desc)) => read_sound(source, &desc?),
+        None if sound_lost => Err(lost_sound()),
         None => Err(lacks(no_sound())),
     });
     (shown, heard)
@@ -995,6 +998,13 @@ fn unreadable(e: MediaError) -> Refused {
 fn no_pictures() -> Refused {
     let message = "its original has no pictures";
     (ProblemKind::Source, message.into())
+}
+
+/// The file was cut off before any of its sound.
+fn lost_sound() -> Refused {
+    let message = "its original is incomplete: its sound is missing. Copy it from the camera or \
+                   disk again, or delete the clip or mute its track";
+    (ProblemKind::Sound, message.into())
 }
 
 fn no_sound() -> Refused {
