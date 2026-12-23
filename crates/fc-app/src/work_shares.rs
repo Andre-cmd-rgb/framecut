@@ -10,6 +10,7 @@
 //! Playback itself keeps the decoder threads of the profile (see `fc_power`'s `work` module
 //! for why); what the others get is what it leaves.
 
+use fc_core::Rational;
 use fc_export::ExportWork;
 use fc_power::{Claim, MachineInfo, PowerProfile, WorkBudget, WorkDemand, Workers};
 use futures::StreamExt;
@@ -116,6 +117,18 @@ fn deal<const N: usize>(mut threads: u16, wanted: [u16; N]) -> [u16; N] {
     dealt
 }
 
+/// What playback keeps busy: nothing while it stands still. The timeline and the source viewer
+/// share one engine, so only one of them moves (`rates`) or is scrubbed at a time. Until a frame
+/// was shown (`on_gpu`) its decoder counts as one on the CPU.
+fn playing(rates: [Rational; 2], scrubbing: bool, on_gpu: Option<bool>) -> Option<Claim> {
+    let moves = scrubbing || rates.iter().any(|rate| !rate.is_zero());
+    let hardware = u16::from(on_gpu == Some(true));
+    moves.then_some(Claim {
+        hardware,
+        software: 1 - hardware,
+    })
+}
+
 /// What a running export keeps busy: decoding, and converting and encoding. The second side
 /// always converts on the CPU. One that didn't say yet (it reads its files) counts as one.
 pub fn export_claim(work: Option<ExportWork>) -> Claim {
@@ -206,16 +219,11 @@ impl SharedWork {
 }
 
 impl Workspace {
-    /// What playback keeps busy: nothing while it stands still. Until a frame was shown its
-    /// decoder counts as one on the CPU.
+    /// What playback keeps busy ([`playing`]).
     pub(crate) fn playback_claim(&self) -> Option<Claim> {
-        let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
         let scrubbing = self.scrubbing_source || self.tl.drag == Some(TimelineDrag::Playhead);
-        let hardware = u16::from(self.decode_detail == Some(true));
-        (playing || scrubbing).then_some(Claim {
-            hardware,
-            software: 1 - hardware,
-        })
+        let rates = [self.timeline_rate, self.source_rate];
+        playing(rates, scrubbing, self.decode_detail)
     }
 
     /// Divides the CPU again. Called when something that counts changed: playback started or
@@ -372,6 +380,81 @@ mod tests {
             ..Demand::default()
         };
         assert_eq!(settle(&mut book, PowerSource::Ac, stopped), Some(idle));
+    }
+
+    /// Somebody goes on editing while an export runs, on any machine: every picture and waveform
+    /// on screen appears, however little there is, and then the export has everything back.
+    #[test]
+    fn what_is_on_screen_appears_beside_an_export_on_any_machine() {
+        for cores in [1, 2, 4, 8, 16] {
+            let machine = MachineInfo {
+                physical_cores: cores,
+                logical_cpus: 2 * cores,
+            };
+            for (source, export) in [PowerSource::Ac, PowerSource::Battery]
+                .into_iter()
+                .flat_map(|source| [None, exporting(), Some(CPU)].map(|export| (source, export)))
+            {
+                let observed = PowerObservation {
+                    source,
+                    ..PowerObservation::DESKTOP
+                };
+                let power = decide(&observed, UserOverride::Automatic, machine);
+                let exports = |playback| Demand {
+                    playback,
+                    export,
+                    ..Demand::default()
+                };
+                let mut book = Book::default();
+                book.settle(&power, machine, &exports(None));
+                let alone = book.given;
+                let mut left = [20, 6, 3];
+                for step in 0.. {
+                    let context = format!("{cores} cores, {source:?}, step {step}: {left:?}");
+                    assert!(step < 60, "{context}");
+                    let [pictures, sounds, files] = left;
+                    book.note(Asked::Thumbnails(workers(pictures.min(4), 4)));
+                    book.note(Asked::Waveforms(workers(sounds.min(4), 4)));
+                    book.note(Asked::Imports(files.min(1)));
+                    book.settle(&power, machine, &exports(None));
+                    let paused = book.given;
+                    // Playback in between holds things up and leaves no trace. Each side of the
+                    // export goes on beside it.
+                    book.settle(&power, machine, &exports(Some(CPU)));
+                    let sides = export.map_or(0, |e| e.hardware + e.software);
+                    assert!(book.given.export >= sides, "{context}");
+                    book.settle(&power, machine, &exports(None));
+                    assert_eq!(book.given, paused, "{context}");
+                    if left == [0; 3] {
+                        break;
+                    }
+                    let made = paused.thumbnails.on_screen + paused.waveforms.on_screen;
+                    assert!(pictures + sounds == 0 || made > 0, "{context}");
+                    assert!(files == 0 || paused.imports > 0, "{context}");
+                    left = [
+                        pictures.saturating_sub(paused.thumbnails.on_screen),
+                        sounds.saturating_sub(paused.waveforms.on_screen),
+                        files.saturating_sub(paused.imports),
+                    ];
+                }
+                book.note(Asked::Thumbnails(Workers::default()));
+                book.note(Asked::Waveforms(Workers::default()));
+                book.settle(&power, machine, &exports(None));
+                assert_eq!(book.given, alone);
+            }
+        }
+    }
+
+    #[test]
+    fn playback_counts_while_something_moves() {
+        let (still, one) = (Rational::ZERO, Rational::ONE);
+        assert_eq!(playing([still, still], false, Some(true)), None);
+        for rates in [[one, still], [still, one], [Rational::new(-2, 1), still]] {
+            assert_eq!(playing(rates, false, Some(false)), Some(CPU));
+            assert_eq!(playing(rates, false, Some(true)), Some(GPU));
+        }
+        // Scrubbed while paused, before any frame was shown.
+        assert_eq!(playing([still, still], true, None), Some(CPU));
     }
 
     #[test]
