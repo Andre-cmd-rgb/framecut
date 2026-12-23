@@ -4,22 +4,47 @@
 //!
 //! The mouse never moves the keyboard to a button: a click on Split leaves Space playing.
 //! While a dialog is open, Tab stays inside it.
+//!
+//! A control that takes the keyboard where it can't be seen is scrolled into view: it is asked
+//! where it is ([`ShowControl`]), and the scrolling panels around it move just enough.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{
-    Action, BoxShadow, Context, Div, FocusHandle, Hsla, KeyBinding, KeyDownEvent, Keystroke,
-    NoAction, Role, SharedString, Stateful, Window, actions, prelude::*, px,
+    Action, App, Bounds, BoxShadow, Context, Div, FocusHandle, Hsla, KeyBinding, KeyDownEvent,
+    Keystroke, NoAction, Pixels, Role, ScrollHandle, SharedString, Stateful, Window, actions,
+    canvas, point, prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
 use crate::ui::command_tooltip;
+use crate::ui::text_input::SelectAll;
 use crate::workspace::Workspace;
 
-actions!(controls, [NextControl, PreviousControl, LeaveControl]);
+actions!(
+    controls,
+    [
+        NextControl,
+        PreviousControl,
+        LeaveControl,
+        PreviousInRow,
+        NextInRow,
+        FirstInRow,
+        LastInRow
+    ]
+);
 
 /// The key context of a control, deeper than the `Editor` or the dialog it is in.
 pub const CONTEXT: &str = "Control";
+/// The key context of a row with one current item (tabs, shots), besides that of a control. It
+/// is one stop for Tab, on the current item: arrows move to another.
+pub const ROW: &str = "Row";
 const RING: f32 = 2.0;
+/// Kept free around a control scrolled into view, so it is seen that the panel goes on.
+const VIEW_MARGIN: f32 = 12.0;
 
 /// Tab order everywhere, and the keys a focused control takes from the editor: without these,
 /// Space would play and Enter would run whatever command it is bound to.
@@ -30,7 +55,113 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", LeaveControl, Some(CONTEXT)),
         KeyBinding::new("enter", NoAction, Some(CONTEXT)),
         KeyBinding::new("space", NoAction, Some(CONTEXT)),
+        KeyBinding::new("left", PreviousInRow, Some(ROW)),
+        KeyBinding::new("right", NextInRow, Some(ROW)),
+        KeyBinding::new("home", FirstInRow, Some(ROW)),
+        KeyBinding::new("end", LastInRow, Some(ROW)),
     ]
+}
+
+/// Asks the control with the keyboard where it is in the window, then every scrolling panel
+/// around it to bring that into view.
+#[derive(Debug, Clone, Default, Action)]
+#[action(no_json, no_register)]
+pub struct ShowControl(Arc<Mutex<Option<Bounds<Pixels>>>>);
+
+impl PartialEq for ShowControl {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl ShowControl {
+    pub fn answer(&self, at: Bounds<Pixels>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+    }
+
+    fn at(&self) -> Option<Bounds<Pixels>> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Scrolls the control that just took the keyboard into view.
+pub fn show_focused(window: &mut Window, cx: &mut App) {
+    window.dispatch_action(Box::new(ShowControl::default()), cx);
+}
+
+/// The same after a change to what has the keyboard, once that is drawn.
+pub fn show_focused_next(window: &Window) {
+    window.on_next_frame(|window, _| window.on_next_frame(show_focused));
+}
+
+/// How far a panel showing `view` (start and length) moves its content so that `item` is in
+/// it, as little as that takes. An item too long for it shows its start.
+fn reveal(view: (f32, f32), item: (f32, f32)) -> f32 {
+    let (start, end) = (item.0 - VIEW_MARGIN, item.0 + item.1 + VIEW_MARGIN);
+    if start < view.0 || end - start > view.1 {
+        view.0 - start
+    } else {
+        (view.0 + view.1 - end).min(0.0)
+    }
+}
+
+/// The offset at which a panel shows `item`, which it drew where it is at the offset `drawn`,
+/// and how far that moves it. Offsets go from 0 down to `-most`.
+fn scrolled(view: (f32, f32), item: (f32, f32), drawn: f32, most: f32) -> (f32, f32) {
+    let within = |offset: f32| offset.max(-most).min(0.0);
+    // The panel drew itself within its limits, whatever it was told.
+    let drawn = within(drawn);
+    let to = within(drawn + reveal(view, item));
+    (to, to - drawn)
+}
+
+/// A panel that scrolls.
+pub trait Scrolls: Sized {
+    /// Follows `scroll`, which moves when a control inside takes the keyboard out of view.
+    fn scrolls_to_controls(self, scroll: &ScrollHandle) -> Self;
+}
+
+impl Scrolls for Stateful<Div> {
+    fn scrolls_to_controls(self, scroll: &ScrollHandle) -> Self {
+        let handle = scroll.clone();
+        // The controls say where they were drawn, which was at this offset: asked twice before
+        // the next frame, the panel must not go twice as far.
+        let drawn = scroll.offset();
+        self.track_scroll(scroll)
+            .on_action(move |show: &ShowControl, window, cx| {
+                // Panels around this one look for it too.
+                cx.propagate();
+                let Some(item) = show.at() else {
+                    return;
+                };
+                let (view, most) = (handle.bounds(), handle.max_offset());
+                let axis = |view: (Pixels, Pixels), item: (Pixels, Pixels), at: Pixels, most| {
+                    let f = |(start, len): (Pixels, Pixels)| (f32::from(start), f32::from(len));
+                    let (to, moved) = scrolled(f(view), f(item), f32::from(at), f32::from(most));
+                    (px(to), px(moved))
+                };
+                let (x, moved_x) = axis(
+                    (view.left(), view.size.width),
+                    (item.left(), item.size.width),
+                    drawn.x,
+                    most.x,
+                );
+                let (y, moved_y) = axis(
+                    (view.top(), view.size.height),
+                    (item.top(), item.size.height),
+                    drawn.y,
+                    most.y,
+                );
+                show.answer(Bounds::new(
+                    item.origin + point(moved_x, moved_y),
+                    item.size,
+                ));
+                if point(x, y) != handle.offset() {
+                    handle.set_offset(point(x, y));
+                    window.refresh();
+                }
+            })
+    }
 }
 
 /// The keys that press a focused control, as GPUI has them.
@@ -55,18 +186,32 @@ impl Control for Stateful<Div> {
         let ring = BoxShadow::new(px(0.), px(0.), ring)
             .spread_radius(px(RING))
             .inset();
-        self.tab_index(0)
-            .key_context(CONTEXT)
-            .role(role)
-            .aria_label(name)
-            .focus_visible(move |s| s.shadow(vec![ring]))
-            .on_any_mouse_down(|_, window, _| window.prevent_default())
-            // A dialog around this has its own meaning for Enter.
-            .on_key_down(|e: &KeyDownEvent, _, cx| {
-                if presses(&e.keystroke) {
-                    cx.stop_propagation();
-                }
-            })
+        // Where it was last drawn, for `ShowControl`.
+        let drawn = Rc::new(Cell::new(Bounds::default()));
+        let here = Rc::clone(&drawn);
+        self.child(
+            canvas(move |b, _, _| drawn.set(b), |_, _, _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+        .on_action(move |show: &ShowControl, _, cx| {
+            show.answer(here.get());
+            cx.propagate();
+        })
+        .tab_index(0)
+        .key_context(CONTEXT)
+        .role(role)
+        .aria_label(name)
+        .focus_visible(move |s| s.shadow(vec![ring]))
+        .on_any_mouse_down(|_, window, _| window.prevent_default())
+        // A dialog around this has its own meaning for Enter.
+        .on_key_down(|e: &KeyDownEvent, _, cx| {
+            if presses(&e.keystroke) {
+                cx.stop_propagation();
+            }
+        })
     }
 
     fn runs<A: Action>(self, mac: bool) -> Self {
@@ -132,8 +277,8 @@ fn find_stop<T: PartialEq>(mut step: impl FnMut() -> Option<(T, bool)>) -> bool 
 impl Workspace {
     /// What is open over the page and has the keyboard to itself.
     pub fn overlay_focus(&self) -> Option<&FocusHandle> {
-        if self.palette.is_some() {
-            Some(&self.palette_focus)
+        if let Some(palette) = &self.palette {
+            Some(palette.focus())
         } else if self.menu.is_some() {
             Some(&self.menu_focus)
         } else if self.bin.dialog.is_some() {
@@ -159,6 +304,7 @@ impl Workspace {
     }
 
     fn move_to_control(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_key_steps(cx);
         let overlay = self.overlay_focus().cloned();
         let before = window.focused(cx);
         // GPUI goes round the whole window; what an overlay covers is passed over.
@@ -172,13 +318,24 @@ impl Workspace {
             let allowed = overlay.as_ref().is_none_or(|o| o.contains(&at, window));
             Some((at, allowed))
         });
-        if !found && let Some(before) = before {
+        if found {
+            // The only stop there is has nothing to show, nor text to select once more.
+            if window.focused(cx) != before {
+                show_focused(window, cx);
+                // Typing in a text field replaces its text then, as in other apps.
+                window.dispatch_action(Box::new(SelectAll), cx);
+            }
+        } else if let Some(before) = before {
             window.focus(&before, cx);
         }
     }
 
-    /// Esc on a control: back to editing, or whatever Esc means to the dialog it is in.
+    /// Esc on a control: back to editing, or whatever Esc means to the dialog it is in. With a
+    /// key down on a value, the value goes back first.
     pub fn leave_control(&mut self, _: &LeaveControl, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_key_steps(cx) {
+            return;
+        }
         if self.overlay_focus().is_some() {
             cx.propagate();
         } else {
@@ -194,14 +351,15 @@ impl Workspace {
     }
 }
 
+/// The app's keys as GPUI resolves them, for tests here and in the modules that add keys.
 #[cfg(test)]
-mod tests {
+pub(super) mod keymap {
     use super::*;
     use gpui::{KeyContext, Keymap};
 
     /// What `key` does with the keyboard inside `contexts`, by GPUI's own rules, with the
     /// app's editing keys bound as `commands.rs` binds them.
-    fn does(key: &'static str, contexts: &[&str]) -> Option<&'static str> {
+    pub fn does(key: &'static str, contexts: &[&str]) -> Option<&'static str> {
         let mut bindings = Vec::new();
         for c in commands::COMMANDS {
             for k in c.keys.iter().filter(|k| !k.contains("secondary")) {
@@ -215,6 +373,9 @@ mod tests {
             Some("Editor && !TextInput"),
         ));
         bindings.extend(key_bindings());
+        bindings.extend(crate::ui::value_keys::key_bindings());
+        bindings.extend(crate::ui::media_keys::key_bindings());
+        bindings.extend(crate::ui::deliver::key_bindings());
         let stack: Vec<KeyContext> = contexts
             .iter()
             .map(|c| KeyContext::parse(c).unwrap())
@@ -232,6 +393,48 @@ mod tests {
     #[derive(Clone, PartialEq, Debug, Action)]
     #[action(no_json, no_register)]
     struct WrappedCommand(&'static str);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keymap::does;
+    use super::*;
+
+    #[test]
+    fn a_row_takes_the_arrows() {
+        let row = ["Workspace", "Editor", "Control Row"];
+        assert_eq!(does("left", &row), Some(PreviousInRow.name()));
+        assert_eq!(does("right", &row), Some(NextInRow.name()));
+        assert_eq!(does("home", &row), Some(FirstInRow.name()));
+        assert_eq!(does("end", &row), Some(LastInRow.name()));
+        assert_eq!(does("space", &row), None);
+        assert_eq!(does("tab", &row), Some(NextControl.name()));
+    }
+
+    #[test]
+    fn a_panel_scrolls_just_enough_to_show_a_control() {
+        let view = (100.0, 300.0);
+        // In view with room around it: nothing moves.
+        assert_eq!(reveal(view, (200.0, 24.0)), 0.0);
+        assert_eq!(reveal(view, (112.0, 24.0)), 0.0);
+        // Above and below: to the edge, with the margin.
+        assert_eq!(reveal(view, (60.0, 24.0)), 52.0);
+        assert_eq!(reveal(view, (500.0, 24.0)), -136.0);
+        // Too long for the panel: its start.
+        assert_eq!(reveal(view, (150.0, 400.0)), -38.0);
+
+        // From where it was drawn, and never past the panel's start or end.
+        assert_eq!(
+            scrolled(view, (500.0, 24.0), -50.0, 400.0),
+            (-186.0, -136.0)
+        );
+        assert_eq!(
+            scrolled(view, (500.0, 24.0), -50.0, 150.0),
+            (-150.0, -100.0)
+        );
+        assert_eq!(scrolled(view, (100.0, 24.0), 0.0, 400.0), (0.0, 0.0));
+        assert_eq!(scrolled(view, (200.0, 24.0), -500.0, 400.0), (-400.0, 0.0));
+    }
 
     #[test]
     fn a_focused_control_keeps_the_keys_that_press_it() {

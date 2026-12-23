@@ -1,8 +1,8 @@
 //! The queue of the Deliver page: a row per export, with how far it is and its buttons.
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, ParentElement, Stateful, Styled, Window, div,
-    prelude::*, px, relative,
+    ClickEvent, Context, Div, FontWeight, MouseButton, ParentElement, Role, Stateful, Styled,
+    Window, div, prelude::*, px, relative,
 };
 
 use crate::export_checks::Request;
@@ -10,6 +10,7 @@ use crate::export_queue::{Job, JobState, RowAction, detail, percent};
 use crate::icons::Icon;
 use crate::theme::Theme;
 use crate::ui::deliver::{QUEUE, RowDown, RowRemove, RowRun, RowUp, section, section_title};
+use crate::ui::focus::{self, Control};
 use crate::ui::{TEXT_SMALL, TEXT_XS, accent_text_button, button, icon, tooltip};
 use crate::workspace::Workspace;
 
@@ -32,7 +33,7 @@ impl Workspace {
             .when(queue.has_over(), |d| {
                 d.child(
                     button("clear-exports", "Clear", theme)
-                        .h(px(18.))
+                        .h(px(24.))
                         .text_size(px(TEXT_XS))
                         .tooltip(tooltip(
                             "Takes finished, failed and cancelled exports off the list",
@@ -53,25 +54,21 @@ impl Workspace {
             );
         }
         let focused = self.deliver.queue_focus.is_focused(window);
-        let row = self.export_row();
+        let current = self.export_row();
         let before = queue.active().map(Job::file_name);
         let rows: Vec<_> = queue
             .jobs()
             .iter()
             .map(|job| {
-                let on = focused && row == Some(job.id);
-                self.render_export_row(job, before.as_deref(), on, theme, cx)
+                let current = current == Some(job.id);
+                self.render_export_row(job, before.as_deref(), current, focused, theme, cx)
             })
             .collect();
         section.child(
             div()
                 .id("export-queue")
-                .key_context(QUEUE)
-                .track_focus(&self.deliver.queue_focus)
-                .on_action(cx.listener(|this, _: &RowUp, _, cx| this.step_export_row(false, cx)))
-                .on_action(cx.listener(|this, _: &RowDown, _, cx| this.step_export_row(true, cx)))
-                .on_action(cx.listener(|this, _: &RowRun, _, cx| this.export_row_key(false, cx)))
-                .on_action(cx.listener(|this, _: &RowRemove, _, cx| this.export_row_key(true, cx)))
+                .role(Role::List)
+                .aria_label("Export queue")
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -83,6 +80,7 @@ impl Workspace {
         &self,
         job: &Job<Request>,
         before: Option<&str>,
+        current: bool,
         focused: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -115,6 +113,7 @@ impl Workspace {
             _ => None,
         };
         let file = job.file_name();
+        let name = format!("{file}, {text}");
         let line = div()
             .id(("export-detail", key))
             .flex_1()
@@ -138,12 +137,42 @@ impl Workspace {
                 button(name, label, theme)
             };
             button
-                .h(px(22.))
+                .h(px(24.))
                 .text_size(px(TEXT_XS))
-                .on_click(cx.listener(move |this, _, _, cx| this.export_action(id, action, cx)))
+                // Every row has the same buttons.
+                .aria_label(format!("{label} {file}"))
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    // The button goes with what it did: the keyboard stays on the row.
+                    if matches!(e, ClickEvent::Keyboard(_)) && action != RowAction::ShowInFolder {
+                        this.focus_export_row(Some(id), window, cx);
+                    }
+                    this.export_action(id, action, cx)
+                }))
         });
         div()
             .id(("export-row", key))
+            .map(|d| {
+                if current {
+                    d.control(Role::ListItem, name, theme.accent_text)
+                        .track_focus(&self.deliver.queue_focus)
+                } else {
+                    d.role(Role::ListItem).aria_label(name)
+                }
+            })
+            // On the row and on its buttons.
+            .key_context(format!("{} {QUEUE}", focus::CONTEXT).as_str())
+            .on_action(cx.listener(move |this, _: &RowUp, window, cx| {
+                this.step_export_row(id, false, window, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &RowDown, window, cx| {
+                this.step_export_row(id, true, window, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &RowRun, window, cx| {
+                this.export_row_key(id, false, window, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &RowRemove, window, cx| {
+                this.export_row_key(id, true, window, cx)
+            }))
             .relative()
             .min_h(px(ROW_H))
             .py_1()
@@ -155,7 +184,7 @@ impl Workspace {
             .overflow_hidden()
             .rounded(px(4.))
             .border_1()
-            .border_color(if focused {
+            .border_color(if current && focused {
                 theme.accent
             } else {
                 theme.border_soft
@@ -164,6 +193,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.deliver.row = Some(id);
+                    window.prevent_default();
                     window.focus(&this.deliver.queue_focus, cx);
                     cx.notify();
                 }),
@@ -183,7 +213,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_size(px(TEXT_SMALL))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(file)
+                            .child(file.clone())
                             .tooltip(tooltip(job.output.display().to_string(), None)),
                     )
                     .child(

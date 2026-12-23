@@ -45,6 +45,8 @@ pub struct MediaBin {
     /// Where an import met the footage of missing sources.
     pub(crate) found: HashMap<MediaId, PathBuf>,
     pub scroll: ScrollHandle,
+    /// The keyboard's place in the browser (`ui/media_keys.rs`).
+    pub focus: FocusHandle,
     /// Projects opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
     /// The frame rate the user chose for the empty timeline, which the first clip then doesn't
@@ -68,6 +70,7 @@ impl MediaBin {
             dialog_task: None,
             found: HashMap::new(),
             scroll: ScrollHandle::new(),
+            focus: cx.focus_handle().tab_stop(true),
             recent,
             rate_chosen: None,
             missing_lut: None,
@@ -191,7 +194,7 @@ impl Workspace {
     }
 
     /// Clips as the browser shows them: day by day.
-    fn browser_order(&self) -> Vec<MediaId> {
+    pub(crate) fn browser_order(&self) -> Vec<MediaId> {
         crate::media::group_by_day(&self.media)
             .into_iter()
             .flat_map(|(_, indices)| indices)

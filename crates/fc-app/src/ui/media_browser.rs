@@ -10,7 +10,7 @@ use std::ops::Range;
 use fc_core::{MediaId, Time};
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, ImageSource, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Role, SharedString, Stateful, Styled, canvas, div, img,
+    MouseDownEvent, ParentElement, Role, SharedString, Stateful, Styled, Window, canvas, div, img,
     prelude::*, px,
 };
 
@@ -21,6 +21,8 @@ use crate::media::{
 };
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{picture_out_timecode, picture_timecode, short_duration};
+use crate::ui::focus::Control;
+use crate::ui::media_keys::ClipLines;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, accent_text_button, action_tooltip, button, fit_name,
@@ -272,12 +274,21 @@ impl Workspace {
         item: &MediaItem,
         tip: String,
         selected: bool,
+        ring: Hsla,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = item.id;
+        let name = item.name.clone();
         el.cursor_pointer()
-            .role(Role::ListItem)
-            .aria_label(item.name.clone())
+            .map(|d| {
+                // The clip in the source viewer has the keyboard.
+                if self.selected_media == Some(id) {
+                    d.control(Role::ListItem, name, ring)
+                        .track_focus(&self.bin.focus)
+                } else {
+                    d.role(Role::ListItem).aria_label(name)
+                }
+            })
             .aria_selected(selected)
             // Its menu opens beside it, and the tooltip would cover the first rows.
             .when(self.menu.is_none(), |d| d.tooltip(tooltip(tip, None)))
@@ -382,6 +393,7 @@ impl Workspace {
         item: &MediaItem,
         cell: f32,
         thumb_h: f32,
+        ring: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -420,6 +432,7 @@ impl Workspace {
         };
         let el = div()
             .id(("media", id.0))
+            .relative()
             .group("media-cell")
             .w(px(cell))
             .flex_none()
@@ -481,8 +494,23 @@ impl Workspace {
                             .text_color(theme.text_dim)
                             .child(day),
                     ),
-            );
-        self.clip_handlers(el, item, tip, selected, cx)
+            )
+            .when(first && ring, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .left(px(-3.))
+                        .right(px(-3.))
+                        // Clear of the next line, which is drawn over it.
+                        .bottom(px(GRID_GAP - 3.))
+                        .rounded(px(5.))
+                        .border_2()
+                        .border_color(theme.accent_text),
+                )
+            });
+        // Its ring is around it: the picture would cover one inside.
+        self.clip_handlers(el, item, tip, selected, gpui::transparent_black(), cx)
             .into_any_element()
     }
 
@@ -580,7 +608,7 @@ impl Workspace {
                             .children(color),
                     ),
             );
-        self.clip_handlers(el, item, tip, selected, cx)
+        self.clip_handlers(el, item, tip, selected, theme.accent_text, cx)
             .into_any_element()
     }
 
@@ -739,6 +767,7 @@ impl Workspace {
         width: f32,
         window_h: f32,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let count = self.media.len();
@@ -758,6 +787,8 @@ impl Workspace {
 
         let mut body = div()
             .id(if grid { "media-grid" } else { "media-list" })
+            .role(Role::List)
+            .aria_label("Media")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -784,6 +815,23 @@ impl Workspace {
             // The room above also holds the grid's own margin.
             let margin = if grid { GRID_PAD } else { 0.0 };
             body = body.child(div().h(px(visible.above + margin)).flex_none());
+            let ring = self.bin.focus.is_focused(window) && window.last_input_was_keyboard();
+            let current = self.selected_media;
+            let drawn = lines[visible.lines.clone()].iter().any(|l| match l {
+                Line::Day(..) => false,
+                Line::Clips(clips) => clips.iter().any(|&i| Some(self.media[i].id) == current),
+            });
+            let keyed = ClipLines {
+                columns: if grid { cols } else { 1 },
+                margin,
+                lines: std::iter::zip(&heights, &lines)
+                    .map(|(&h, l)| match l {
+                        Line::Day(..) => (h, 0),
+                        Line::Clips(clips) => (h, clips.len()),
+                    })
+                    .collect(),
+            };
+            body = self.keyed_clips(body, keyed, drawn, cx);
             for line in &lines[visible.lines.clone()] {
                 body = body.child(match line {
                     Line::Day(day, n) => Self::day_heading(day, *n, theme),
@@ -796,7 +844,7 @@ impl Workspace {
                             .gap(px(GRID_GAP));
                         for &i in indices {
                             let item = self.media[i].clone();
-                            row = row.child(self.grid_cell(&item, cell, thumb_h, theme, cx));
+                            row = row.child(self.grid_cell(&item, cell, thumb_h, ring, theme, cx));
                         }
                         row.into_any_element()
                     }
