@@ -740,7 +740,7 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
 }
 
 /// Whether `file` ends before it should.
-fn incomplete(file: &SourceFile) -> Option<Incomplete> {
+pub(crate) fn incomplete(file: &SourceFile) -> Option<Incomplete> {
     let kept = file.kept();
     let start = file.video().and_then(|(s, _)| s.start);
     let sound = || Some(file.description.cut_off()? - start.unwrap_or_default());

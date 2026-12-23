@@ -140,7 +140,12 @@ impl Workspace {
                         .px_2()
                         .text_size(px(TEXT_XS))
                         .text_color(theme.text_dim)
-                        .child("Not found yet. Search the folder or disk it may be on."),
+                        .child(match row.incomplete {
+                            true => {
+                                "No whole copy found yet. Search the folder or disk it may be on."
+                            }
+                            false => "Not found yet. Search the folder or disk it may be on.",
+                        }),
                 )
             })
             .when_some(row.error.clone(), |d, e| {
@@ -266,6 +271,7 @@ mod tests {
         let option = |name: &str| RelinkOption {
             path: folder.join(name),
             identical: true,
+            longer: false,
             note: String::new(),
         };
         let place = folder.display().to_string();
