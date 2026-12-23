@@ -263,27 +263,41 @@ impl CursorPool {
             };
             let wanted = request.wanted_pts;
             let cursor = self.sessions[s].cursor.as_ref();
-            let Some((around, _)) = cursor.and_then(|c| c.slow(source, wanted, &self.paces)) else {
+            let Some((mut around, _)) = cursor.and_then(|c| c.slow(source, wanted, &self.paces))
+            else {
                 continue;
             };
             let out = program.source_out(request.clip);
             let out = out.map(|t| source.media_time(t));
-            let around = Keyframes {
-                after: around.after.filter(|&t| out.is_none_or(|out| t < out)),
-                ..around
-            };
-            let Some(nearest) = around.nearest(wanted) else {
-                continue;
-            };
+            // A dissolve goes on past the out point.
+            let in_shot = |t: Time| t <= wanted || out.is_none_or(|out| t < out);
             let same_shot = shown.and_then(|shown| picture_of(shown, &request));
-            let picture = match same_shot {
-                Some((p, _)) if apart(p.actual_pts, wanted) <= apart(nearest, wanted) => {
-                    Some(p.clone())
+            // Twice, as the first keyframe read of a file may show later than was known before
+            // (see `VideoSession::keyframes_around`), and so be the next shot's.
+            for _ in 0..2 {
+                around.after = around.after.filter(|&t| in_shot(t));
+                let Some(nearest) = around.nearest(wanted) else {
+                    break;
+                };
+                if let Some((p, _)) = same_shot
+                    && apart(p.actual_pts, wanted) <= apart(nearest, wanted)
+                {
+                    stood_in(i, &request, p.clone(), slot, report);
+                    break;
                 }
-                _ => self.keyframe(s, source, nearest, i == 0, control, report)?,
-            };
-            if let Some(picture) = picture {
-                stood_in(i, &request, picture, slot, report);
+                let keyframe = self.keyframe(s, source, nearest, i == 0, control, report)?;
+                let Some(picture) = keyframe else {
+                    break;
+                };
+                if in_shot(picture.actual_pts) {
+                    stood_in(i, &request, picture, slot, report);
+                    break;
+                }
+                let cursor = self.sessions[s].cursor.as_ref();
+                let Some(known) = cursor.and_then(|c| c.cursor.keyframes_around(wanted)) else {
+                    break;
+                };
+                around = known;
             }
         }
         Ok(())

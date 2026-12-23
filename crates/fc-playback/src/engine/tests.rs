@@ -125,6 +125,9 @@ struct Counts {
     /// The files know their keyframes and can decode one alone, except this one.
     keyframes: AtomicBool,
     damaged_key: AtomicI64,
+    /// Files list keyframes by when they are decoded, so many frames before they show, which a
+    /// session finds out when it reads one.
+    listed_early: AtomicI64,
     /// The keyframes decoded alone, by source and frame.
     keys: Mutex<Vec<(u32, i64)>>,
     /// Decoding a frame moves this timer on by so much.
@@ -147,6 +150,7 @@ impl Default for Counts {
             gop: AtomicI64::new(1),
             keyframes: AtomicBool::new(false),
             damaged_key: AtomicI64::new(-1),
+            listed_early: AtomicI64::new(0),
             keys: Mutex::default(),
             takes: Mutex::default(),
         }
@@ -207,6 +211,8 @@ struct Session {
     target: Option<i64>,
     /// Frames this session decoded.
     decoded: u64,
+    /// It read a keyframe of this file.
+    landed: bool,
 }
 
 impl Drop for Session {
@@ -244,6 +250,7 @@ impl VideoSession for Session {
         }
         self.counts.seeks.fetch_add(1, Ordering::SeqCst);
         self.next = target - target % self.gop();
+        self.landed = true;
         self.target = Some(target);
         Ok(())
     }
@@ -275,18 +282,24 @@ impl VideoSession for Session {
         self.intra = is_intra(path);
         self.rate = file_rate(path);
         self.target = None;
+        self.landed = false;
         Ok(true)
     }
     fn keyframes_around(&self, time: Time) -> Option<Keyframes> {
         if !self.counts.keyframes.load(Ordering::SeqCst) {
             return None;
         }
-        let n = self.rate.frame_at(time, Rounding::Down);
+        let early = match self.landed {
+            true => 0,
+            false => self.counts.listed_early.load(Ordering::SeqCst),
+        };
+        let n = self.rate.frame_at(time, Rounding::Down) + early;
         let before = n - n % self.gop();
         let after = before + self.gop();
+        let listed = |key: i64| self.rate.time_of_frame((key - early).max(0));
         Some(Keyframes {
-            before: Some(self.rate.time_of_frame(before)),
-            after: (after < self.frames).then(|| self.rate.time_of_frame(after)),
+            before: Some(listed(before)),
+            after: (after < self.frames).then(|| listed(after)),
         })
     }
     fn keyframe_with(
@@ -298,7 +311,10 @@ impl VideoSession for Session {
         let Some(key) = self.keyframes_around(near).and_then(|k| k.nearest(near)) else {
             return Ok(None);
         };
-        self.next = self.rate.frame_at(key, Rounding::Down);
+        // The listed time is at most a few frames before a keyframe.
+        let key = self.rate.frame_at(key, Rounding::Down) + self.gop() - 1;
+        self.next = key - key % self.gop();
+        self.landed = true;
         self.target = None;
         self.counts.keys.lock().unwrap().push((self.id, self.next));
         if self.next == self.counts.damaged_key.load(Ordering::SeqCst) {
@@ -406,6 +422,7 @@ impl MediaProvider for Files {
             counts: self.counts.clone(),
             target: None,
             decoded: 0,
+            landed: false,
         }))
     }
     fn open_audio(

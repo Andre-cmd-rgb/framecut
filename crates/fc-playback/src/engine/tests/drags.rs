@@ -423,6 +423,25 @@ fn playing_after_a_drag_starts_with_the_frame_at_the_playhead() {
     assert_eq!(r.screen.shown()[shown..], played);
 }
 
+/// Until a file was read, its keyframes are only known by when they are decoded, some frames
+/// before they show: one listed just before the out point may be the next shot's first picture.
+#[test]
+fn a_keyframe_listed_before_the_out_point_and_shown_after_it_is_left_out() {
+    let mut tl = Tl::new(1);
+    tl.place(0, "a.mov", 0, 0, 600);
+    tl.place(0, "b.mov", 300, 600, 60);
+    tl.place(0, "c.mov", 300, 660, 60);
+    let r = slow_files(&tl, &[20]);
+    r.counts.listed_early.store(2, Ordering::SeqCst);
+    // Frames 355 and 359, with the keyframe at 360 listed at 358: after and before them.
+    for (frame, source) in [(655, 2), (719, 3)] {
+        let shown = r.screen.shown().len();
+        assert_eq!(dash(&r, frame).near_pts_ms, Some(ms(240)));
+        assert_eq!(r.screen.shown()[shown..], [Some((source, 240))]);
+        exact(&r, release(&r, frame), frame);
+    }
+}
+
 /// Three shots: `a.mov` up to the middle of a group, `b.mov` from just after a keyframe and a
 /// piece of a group of `c.mov`.
 fn shots() -> Tl {
