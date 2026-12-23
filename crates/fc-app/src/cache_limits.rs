@@ -326,7 +326,8 @@ mod tests {
             "film.json.1-1.tmp",
             &format!("copy-{hash}.json"),
             &format!("{hash}.json.bak.tmp"),
-            &format!("{}.json", hash.to_uppercase()),
+            // Of another letter: Windows takes names that differ only in case for one.
+            &format!("{}.json", hashed('D')),
         ];
         let ours = [
             format!("{hash}.json"),
