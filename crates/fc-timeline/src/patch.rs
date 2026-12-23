@@ -32,7 +32,7 @@ enum TrackPatch {
     Changed {
         index: usize,
         /// The target's track without its clips and transitions.
-        track: Track,
+        track: Box<Track>,
         clips: Vec<Run>,
         transitions: Splice,
     },
@@ -135,7 +135,7 @@ impl TrackPatch {
         } = &**track;
         TrackPatch::Changed {
             index,
-            track: Track {
+            track: Box::new(Track {
                 id: *id,
                 kind: *kind,
                 name: name.clone(),
@@ -145,7 +145,7 @@ impl TrackPatch {
                 clips: Vec::new(),
                 transitions: Vec::new(),
                 extra: extra.clone(),
-            },
+            }),
             clips,
             transitions: Splice::between(transitions, &old.transitions),
         }
@@ -170,7 +170,7 @@ impl TrackPatch {
                 Arc::new(Track {
                     clips: all,
                     transitions: transitions.apply(&old.transitions),
-                    ..track.clone()
+                    ..Track::clone(track)
                 })
             }
         }
