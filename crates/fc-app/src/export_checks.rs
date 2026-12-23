@@ -220,7 +220,7 @@ impl Problem {
             Problem::Reading(1) => "Still reading 1 clip\u{2026}".to_string(),
             Problem::Reading(n) => format!("Still reading {n} clips\u{2026}"),
             Problem::Offline(names) => format!(
-                "{} Relink {} in Media.",
+                "{} Relink {} first.",
                 clips(names, "is offline", "are offline"),
                 if names.len() == 1 { "it" } else { "them" }
             ),
@@ -1071,12 +1071,12 @@ mod tests {
         let mut request = fx.request("Trip");
         assert_eq!(
             texts(&run(&request)),
-            ["2 clips are offline: b, c. Relink them in Media."]
+            ["2 clips are offline: b, c. Relink them first."]
         );
         request.snapshot.range = Time::ZERO..Time::from_secs_int(2);
         assert_eq!(
             texts(&run(&request)),
-            ["1 clip is offline: b. Relink it in Media."]
+            ["1 clip is offline: b. Relink it first."]
         );
         request.snapshot.range = Time::ZERO..Time::from_secs_int(1);
         assert!(run(&request).problems.is_empty());
@@ -1172,7 +1172,7 @@ mod tests {
         fs::remove_file(&files[2]).unwrap();
         assert_eq!(
             texts(&run(&fx.request("Trip"))),
-            ["1 clip is offline: gone. Relink it in Media."]
+            ["1 clip is offline: gone. Relink it first."]
         );
     }
 
@@ -1184,7 +1184,7 @@ mod tests {
         assert_eq!(
             Problem::Offline(names).text(),
             "5 clips are offline: A001\u{2026}C075, A001\u{2026}C076, A001\u{2026}C077 and 2 \
-             more. Relink them in Media."
+             more. Relink them first."
         );
     }
 

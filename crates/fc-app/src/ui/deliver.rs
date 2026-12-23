@@ -17,8 +17,8 @@ use crate::theme::{Theme, mono_font};
 use crate::timecode::{out_timecode, rate_label, timecode};
 use crate::ui::focus::Control;
 use crate::ui::{
-    TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, button, header_note, header_title, icon,
-    panel_header, primary_button, segment, segmented, tooltip,
+    TEXT, TEXT_SMALL, TEXT_XS, accent_text_button, action_tooltip, button, header_note,
+    header_title, icon, panel_header, primary_button, segment, segmented, tooltip,
 };
 use crate::workspace::Workspace;
 
@@ -72,6 +72,8 @@ struct Line {
     text: String,
     /// More about it, under it, and what its tooltip says.
     detail: Option<(String, String)>,
+    /// Finding the clips' files again solves it.
+    relink: bool,
     /// Stops the export. Without it the line only informs.
     blocks: bool,
     error: bool,
@@ -82,6 +84,7 @@ impl Line {
         Line {
             text: text.into(),
             detail: None,
+            relink: false,
             blocks: true,
             error: true,
         }
@@ -121,7 +124,10 @@ fn lines(checked: Option<&Checked>, unavailable: Option<Option<(String, String)>
         if p.is_temporary() {
             Line::wait(p.text())
         } else {
-            Line::error(p.text())
+            Line {
+                relink: matches!(p, Problem::Offline(_) | Problem::Unreadable(_)),
+                ..Line::error(p.text())
+            }
         }
     }));
     if let (Some(output), Some(taken)) = (&checked.output, checked.taken) {
@@ -529,9 +535,25 @@ impl Workspace {
             .gap(px(3.))
             .text_size(px(TEXT_XS))
             .children(lines.iter().enumerate().map(|(i, l)| {
-                let line = div()
+                let text = div()
+                    .flex_1()
+                    .min_w_0()
                     .text_color(if l.error { theme.error } else { theme.text_dim })
                     .child(l.text.clone());
+                let line = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(text)
+                    .when(l.relink, |d| {
+                        d.child(
+                            accent_text_button(("export-relink", i), "Relink\u{2026}", theme)
+                                .h(px(24.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.relink_for_export(window, cx)
+                                })),
+                        )
+                    });
                 div()
                     .child(line)
                     .when_some(l.detail.clone(), |d, (detail, all)| {
@@ -826,6 +848,9 @@ mod tests {
         assert_eq!(blocks, [true, true, true, false]);
         assert_eq!(errors, [true, true, false, false]);
         assert_eq!(all[0].detail, Some(why));
+        // Only missing files are looked for again.
+        let relink: Vec<bool> = all.iter().map(|l| l.relink).collect();
+        assert_eq!(relink, [false, true, false, false]);
         assert_eq!(all[3].text, "The colors of 2 clips are a guess.");
         // Not known yet: no error, but no export either.
         let all = lines(Some(&checked()), Some(None));

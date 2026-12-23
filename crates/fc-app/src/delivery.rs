@@ -43,6 +43,7 @@ use crate::export_queue::{
 };
 use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
 use crate::media::Marks;
+use crate::media_problems::ProblemKind;
 use crate::notice::Notice;
 use crate::project_commands::Then;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
@@ -258,6 +259,8 @@ pub struct Deliver {
     /// What the page needs an answer for: `checked`'s question, unless a check runs.
     wanted: Option<CheckKey>,
     check_task: Option<Task<()>>,
+    /// Looks which files are missing, to relink them.
+    relink_task: Option<Task<()>>,
     cache: Arc<Mutex<CheckCache>>,
     own_files: Option<OwnFiles>,
     /// The press of an export button that is being checked.
@@ -269,7 +272,7 @@ pub struct Deliver {
     followed: Option<Arc<[PathBuf]>>,
     /// Bumped when an export is added, starts, ends or goes.
     queue_rev: u64,
-    /// Bumped when the window becomes active: files may have changed meanwhile.
+    /// Bumped when files may have changed meanwhile, as when the window becomes active.
     window_rev: u64,
     running: Option<Active>,
     paint: Paint,
@@ -323,6 +326,7 @@ impl Deliver {
             checked: None,
             wanted: None,
             check_task: None,
+            relink_task: None,
             cache: Arc::default(),
             own_files: None,
             press: None,
@@ -674,6 +678,31 @@ impl Workspace {
             replace: self.deliver.replace.clone(),
             reserved: self.deliver.queue.reserved(None),
         }
+    }
+
+    /// The button beside "clips are offline": looks for the files, and opens the review to
+    /// relink those that aren't there. Files that are back need nothing.
+    pub fn relink_for_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let looking = self.media_problems(self.seq, cx);
+        let file = self.file.id();
+        self.deliver.relink_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let problems = looking.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.deliver.relink_task = None;
+                if this.file.id() != file {
+                    return; // Another project was opened meanwhile.
+                }
+                let mut files = problems.iter().filter(|p| p.kind == ProblemKind::Source);
+                match (files.next(), files.next()) {
+                    (Some(one), None) => this.solve_problem(one, window, cx),
+                    (Some(_), Some(_)) => this.relink_missing(window, cx),
+                    (None, _) => this.show_message("The files are there again.", false, cx),
+                }
+                // Looks at the files again.
+                this.deliver.window_rev += 1;
+                cx.notify();
+            });
+        }));
     }
 
     fn check_key(&self) -> CheckKey {

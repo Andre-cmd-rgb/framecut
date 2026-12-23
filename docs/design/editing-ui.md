@@ -732,7 +732,7 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 | Preset unavailable | (error) `This computer can't write this preset.`, with why in plain words below it (`cannot_write`): it takes a graphics card that can write it, for example. What each encoder said (`PresetStatus::reason()`) is in the tooltip and the log. |
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
-| Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them in Media.` |
+| Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them first.`, with a `Relink…` button |
 
 ### 7.2 Footer: one button plugged in, two on battery
 
