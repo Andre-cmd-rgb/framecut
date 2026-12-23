@@ -1293,6 +1293,7 @@ impl Workspace {
         }
         if page == Page::Color {
             self.inspector_tab = InspectorTab::Color;
+            self.show_grade_target(cx);
         } else if self.inspector_tab == InspectorTab::Color && page == Page::Edit {
             self.inspector_tab = InspectorTab::Cut;
         }
