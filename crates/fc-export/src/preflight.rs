@@ -435,6 +435,8 @@ struct Picture {
     setup: PlaneSetup,
     /// First and last picture shown and the length of a picture, where known.
     span: Option<(Time, Time, Time)>,
+    /// Where the file ends, if it was cut off before the last picture it says it has.
+    cut_off: Option<Time>,
 }
 
 struct Sound {
@@ -443,6 +445,8 @@ struct Sound {
     /// that starts later or ends earlier than the picture was recorded so, and is silent
     /// there in the preview too; time outside the file was never recorded.
     span: Option<(Time, Time)>,
+    /// Whether the file was cut off before the end of the sound it says it has.
+    cut_off: bool,
 }
 
 /// The walk over the range.
@@ -602,10 +606,13 @@ impl<'a> Timeline<'a> {
                 if let Some(gap) = gap
                     && uncovered.insert(c.clip)
                 {
-                    let message = format!(
-                        "no picture for its source time {:.3} s: {gap}",
-                        wanted.as_secs_f64()
-                    );
+                    let message = match p.cut_off {
+                        Some(end) => incomplete("a picture at", wanted, end),
+                        None => format!(
+                            "no picture for its source time {:.3} s: {gap}",
+                            wanted.as_secs_f64()
+                        ),
+                    };
                     self.clip(ProblemKind::Coverage, c.clip, t, message);
                 }
             }
@@ -899,6 +906,8 @@ impl<'a> Timeline<'a> {
         let to = sound.source.start + part.source.end;
         let message = if from + slack < start {
             format!("its original starts at {}", secs(start))
+        } else if to > end + slack && sound.cut_off {
+            incomplete("sound up to", to, end)
         } else if to > end + slack {
             format!(
                 "the clip needs sound up to {}, but its original ends at {}",
@@ -914,6 +923,16 @@ impl<'a> Timeline<'a> {
 
 fn secs(t: Time) -> String {
     format!("{:.3} s", t.as_secs_f64())
+}
+
+/// Why a file that was cut off at `end` can't give the `what` the clip needs.
+fn incomplete(what: &str, needed: Time, end: Time) -> String {
+    format!(
+        "the clip needs {what} {}, but its original is incomplete: the file ends at {}. Copy it \
+         from the camera or disk again",
+        secs(needed),
+        secs(end)
+    )
 }
 
 type Read<T> = Option<Result<T, Refused>>;
@@ -995,6 +1014,12 @@ fn read_picture(
         .or(video.nominal_rate)
         .map(|r| r.frame_duration());
     let span = match ctx.providers.stream_times(&source.path, source.stream) {
+        // What is left of the file was found in its index: near the end it says it has, there is
+        // nothing to read.
+        _ if s.cut_off.is_some() => s.cut_off.zip(nominal).map(|(end, len)| {
+            let start = s.start.unwrap_or(Time::ZERO);
+            (start, end - len, len)
+        }),
         Ok(t) => {
             let len = t.last_duration.filter(|d| *d > Time::ZERO).or(nominal);
             len.map(|len| (t.first, t.last, len))
@@ -1010,6 +1035,7 @@ fn read_picture(
         source: source.clone(),
         setup,
         span,
+        cut_off: s.cut_off,
     })
 }
 
@@ -1018,7 +1044,11 @@ fn read_sound(source: &AudioSource, desc: &SourceDescription) -> Result<Sound, R
     match stream {
         Some(s) if matches!(s.kind, StreamKind::Audio(_)) => Ok(Sound {
             source: source.clone(),
+            cut_off: s.cut_off.is_some(),
             span: span(s).map(|sound| {
+                if let Some(end) = s.cut_off {
+                    return (sound.0, end);
+                }
                 let played = |s: &&StreamDescription| {
                     matches!(s.kind, StreamKind::Audio(_) | StreamKind::Video(_))
                 };

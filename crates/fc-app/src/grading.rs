@@ -6,7 +6,7 @@
 //! one edit, which reloads the timeline into the engine, and then ends the preview. Comparing
 //! leaves the timeline alone too: the engine shows it without its grades.
 
-use fc_core::ClipId;
+use fc_core::{ClipId, Time};
 use fc_playback::grade::{GradeParams, LutCache};
 use fc_timeline::{Clip, TrackKind};
 use gpui::{Context, PathPromptOptions, Pixels, Window};
@@ -36,6 +36,22 @@ impl Workspace {
                     .then(|| seq.at(self.playhead).video.first().map(|l| l.clip))
                     .flatten()
             })
+    }
+
+    /// The Color page opens on the shot it grades: when the viewer stands elsewhere, the
+    /// sliders would change a picture nobody sees.
+    pub(crate) fn show_grade_target(&mut self, cx: &mut Context<Self>) {
+        let paused = self.timeline_rate.is_zero();
+        let Some(clip) = self.grade_target_clip().filter(|_| paused) else {
+            return;
+        };
+        if let Some(start) = place_to_grade(&clip, self.playhead) {
+            self.seek_timeline(start, cx);
+            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+            if width > 0.0 {
+                self.tl.scale.reveal(start, width);
+            }
+        }
     }
 
     fn grade_target_clip(&self) -> Option<Clip> {
@@ -259,5 +275,30 @@ impl Workspace {
             "Showing grades"
         };
         self.show_message(text, false, cx);
+    }
+}
+
+/// Where the playhead goes to see `clip` while it is graded; `None` when it is on it.
+fn place_to_grade(clip: &Clip, playhead: Time) -> Option<Time> {
+    (!clip.contains(playhead)).then_some(clip.timeline_start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_playhead_moves_only_to_a_shot_it_is_not_on() {
+        let p = crate::demo::demo().project;
+        let v1 = p.sequence(0).unwrap().tracks_of(TrackKind::Video).next();
+        let clip = v1.unwrap().clips()[1].clone();
+        let (start, end) = (clip.timeline_start, clip.timeline_end());
+        let frame = p.sequence(0).unwrap().frame_rate().time_of_frame(1);
+        for on_it in [start, start + frame, end - frame] {
+            assert_eq!(place_to_grade(&clip, on_it), None);
+        }
+        for elsewhere in [Time::ZERO, start - frame, end, end + frame] {
+            assert_eq!(place_to_grade(&clip, elsewhere), Some(start));
+        }
     }
 }

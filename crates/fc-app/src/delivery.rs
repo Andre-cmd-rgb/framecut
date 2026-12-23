@@ -42,6 +42,7 @@ use crate::export_queue::{
     size_label,
 };
 use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
+use crate::library::Library;
 use crate::media::{Marks, MediaItem, SourceState};
 use crate::notice::Notice;
 use crate::project_commands::Then;
@@ -398,6 +399,23 @@ fn own_files(project: &Project, more: Vec<PathBuf>, file: Option<&Path>) -> Arc<
     files.into()
 }
 
+/// What the app knows about the sources of `project` now: what the browser (`media`) and the
+/// catalog have of them.
+pub(crate) fn media_facts(
+    project: &Project,
+    media: &[MediaItem],
+    library: &Library,
+) -> HashMap<MediaId, MediaFacts> {
+    let states: HashMap<MediaId, &SourceState> = media.iter().map(|m| (m.id, &m.state)).collect();
+    let facts = project.media().iter().map(|m| {
+        let id = m.id();
+        let state = states.get(&id).copied();
+        let entry = library.catalog.get(id);
+        (id, MediaFacts::of(m, state, entry, library.profiles()))
+    });
+    facts.collect()
+}
+
 fn done_notice(file: &str, outcome: &Outcome) -> String {
     let mut text = format!(
         "Exported {file} ({}) in {}.",
@@ -603,20 +621,6 @@ impl Workspace {
 
     // ----- Checks ----------------------------------------------------------------------------
 
-    /// What the app knows about the project's sources now.
-    fn media_facts(&self) -> Arc<HashMap<MediaId, MediaFacts>> {
-        let states: HashMap<MediaId, &SourceState> =
-            self.media.iter().map(|m| (m.id, &m.state)).collect();
-        let facts = self.project.media().iter().map(|m| {
-            let id = m.id();
-            let state = states.get(&id).copied();
-            let entry = self.library.catalog.get(id);
-            let facts = MediaFacts::of(m, state, entry, self.library.profiles());
-            (id, facts)
-        });
-        Arc::new(facts.collect())
-    }
-
     /// Every file of the open project (see [`own_files`]).
     fn project_files(&mut self) -> Arc<[PathBuf]> {
         let key = (self.file.id(), self.file.generation(), self.library_rev);
@@ -665,7 +669,7 @@ impl Workspace {
                 range,
                 marked,
                 resolver,
-                media: self.media_facts(),
+                media: Arc::new(media_facts(&self.project, &self.media, &self.library)),
                 protected: self.project_files(),
             },
             preset: self.deliver.preset(),
@@ -923,7 +927,7 @@ impl Workspace {
         request.reserved = self.deliver.queue.reserved(Some(id));
         let current = (request.snapshot.file == self.file.id()).then(|| Current {
             resolver: self.resolver.clone(),
-            media: self.media_facts(),
+            media: Arc::new(media_facts(&self.project, &self.media, &self.library)),
         });
         self.exports_follow_files();
         let start = Start {

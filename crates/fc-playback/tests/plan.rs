@@ -2606,6 +2606,7 @@ fn stamped(rate: FrameRate, base: TimeBase, start: Time) -> StreamDescription {
         time_base: base,
         start: Some(start),
         duration: None,
+        cut_off: None,
         frame_count: None,
         codec: "test".into(),
         profile: None,

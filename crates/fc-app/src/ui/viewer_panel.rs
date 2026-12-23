@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use fc_core::{Time, TimeBase};
+use fc_core::{FrameRate, Time, TimeBase};
 use gpui::{
     Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled,
     Toggled, canvas, div, prelude::*, px,
@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::commands;
 use crate::icons::Icon;
+use crate::media::MediaItem;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{picture_timecode, rate_label, timecode};
 use crate::transport::{rate_chip, sound_off};
@@ -26,6 +27,18 @@ use crate::workspace::{Page, ViewerMode, Workspace};
 const COMPACT_VIEWER: f32 = 480.0;
 /// Room for the rate chip and the sound-off mark (`−4× 🔇`).
 const RATE_SLOT: f32 = 40.0;
+
+/// The line where the picture would be: how fast its pictures come and where they are `shown`
+/// from. Music has neither.
+fn viewer_detail(rate: FrameRate, shown: Option<&str>, only_sound: bool, playing: &str) -> String {
+    let rate = rate_label(rate);
+    let parts = match (only_sound, shown) {
+        (true, _) => vec!["Sound only", playing],
+        (false, Some(shown)) => vec![rate.as_str(), shown, playing],
+        (false, None) => vec![rate.as_str(), playing],
+    };
+    parts.join(" \u{00b7} ")
+}
 
 impl Workspace {
     pub fn source_scrub_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -231,10 +244,18 @@ impl Workspace {
         // Playback stepped the preview down to keep every frame on time: a quiet dot, and the
         // size in the tooltip. Nothing while paused.
         let reduced = self.reduced_preview();
-        let quality = labeled_button("viewer-quality", Icon::Monitor, self.quality_label(), theme)
-            .role(Role::Button)
-            .aria_label(self.quality_label())
-            .on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx)));
+        let shown = self.quality_label();
+        let quality = match shown {
+            Some(label) => labeled_button("viewer-quality", Icon::Monitor, label, theme)
+                .role(Role::Button)
+                .aria_label(label),
+            // The choice stays where it is while a title or a gap goes by.
+            None => {
+                icon_button("viewer-quality", Icon::Monitor, theme).aria_label("Preview quality")
+            }
+        };
+        let quality =
+            quality.on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx)));
         header = match reduced {
             Some((w, h)) => {
                 // The dot is all a sighted user gets; a screen reader gets the sentence.
@@ -284,11 +305,12 @@ impl Workspace {
             ),
             _ => (
                 Some(picture_timecode(time, rate)),
-                format!(
-                    "{} \u{00b7} {} \u{00b7} {}",
-                    rate_label(rate),
-                    self.quality_label(),
-                    self.playing_label(playing)
+                viewer_detail(
+                    rate,
+                    shown,
+                    mode == ViewerMode::Source
+                        && self.selected_item().is_some_and(MediaItem::is_audio_only),
+                    self.playing_label(playing),
                 ),
             ),
         };
@@ -511,5 +533,23 @@ impl Workspace {
             .child(video)
             .children(scrub)
             .child(transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_viewer_says_only_what_it_shows() {
+        let detail = |shown, only_sound| {
+            viewer_detail(FrameRate::FPS_24, shown, only_sound, "Paused").replace('\u{b7}', "/")
+        };
+        assert_eq!(
+            detail(Some("Camera proxy"), false),
+            "24 fps / Camera proxy / Paused"
+        );
+        assert_eq!(detail(None, true), "Sound only / Paused");
+        assert_eq!(detail(None, false), "24 fps / Paused", "a title or a gap");
     }
 }
