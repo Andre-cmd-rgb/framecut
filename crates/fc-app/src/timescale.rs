@@ -6,7 +6,8 @@
 
 use fc_core::{FrameRate, Rounding, Time};
 
-/// Narrowest zoom: a frame is 1/50 px wide (about 10 minutes of 24 fps on 300 px).
+/// Narrowest zoom: a frame is 1/50 px wide (about 10 minutes of 24 fps on 300 px). Narrower
+/// only as far as it takes to show all of a long film ([`TimeScale::narrowest`]).
 pub const MIN_PX_PER_FRAME: f64 = 0.02;
 /// Widest zoom: a frame is 60 px wide.
 pub const MAX_PX_PER_FRAME: f64 = 60.0;
@@ -34,7 +35,7 @@ impl TimeScale {
     pub fn set_rate(&mut self, rate: FrameRate) {
         let frames = rate.as_f64() / self.rate.as_f64();
         self.rate = rate;
-        self.px_per_frame = (self.px_per_frame / frames).clamp(MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+        self.px_per_frame = (self.px_per_frame / frames).min(MAX_PX_PER_FRAME);
         self.scroll_frames *= frames;
     }
 
@@ -75,10 +76,27 @@ impl TimeScale {
         (dx / self.px_per_frame).round() as i64
     }
 
-    /// Multiplies the zoom by `factor`, keeping the time under `anchor_x` in place.
-    pub fn zoom_around(&mut self, factor: f64, anchor_x: f64) {
+    /// The zoom that shows all of `film`, and a small margin, in `width` pixels.
+    fn fitting(&self, film: Time, width: f64) -> f64 {
+        let frames = self.frames_f64(film).max(self.rate.as_f64() * 5.0);
+        (width / (frames * 1.05)).min(MAX_PX_PER_FRAME)
+    }
+
+    /// The narrowest zoom for `film` in a view `width` pixels wide: all of it can be shown.
+    pub fn narrowest(&self, film: Time, width: f64) -> f64 {
+        match self.fitting(film, width) {
+            fits if fits > 0.0 => fits.min(MIN_PX_PER_FRAME),
+            _ => MIN_PX_PER_FRAME,
+        }
+    }
+
+    /// Multiplies the zoom by `factor`, down to `narrowest`, keeping the time under `anchor_x`
+    /// in place.
+    pub fn zoom_around(&mut self, factor: f64, anchor_x: f64, narrowest: f64) {
         let anchor_frame = anchor_x / self.px_per_frame + self.scroll_frames;
-        self.px_per_frame = (self.px_per_frame * factor).clamp(MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+        // Already narrower (the film got shorter), it stays there.
+        let narrowest = narrowest.min(self.px_per_frame);
+        self.px_per_frame = (self.px_per_frame * factor).clamp(narrowest, MAX_PX_PER_FRAME);
         self.scroll_frames = (anchor_frame - anchor_x / self.px_per_frame).max(0.0);
     }
 
@@ -107,8 +125,10 @@ impl TimeScale {
 
     /// Fits `duration` (plus a small margin) into `width` pixels and scrolls to the start.
     pub fn fit(&mut self, duration: Time, width: f64) {
-        let frames = self.frames_f64(duration).max(self.rate.as_f64() * 5.0);
-        self.px_per_frame = (width / (frames * 1.05)).clamp(MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+        self.px_per_frame = match self.fitting(duration, width) {
+            fits if fits > 0.0 => fits,
+            _ => MIN_PX_PER_FRAME,
+        };
         self.scroll_frames = 0.0;
     }
 
@@ -145,13 +165,15 @@ impl TimeScale {
             (600 * fps, 60 * fps),
             (1800 * fps, 300 * fps),
             (3600 * fps, 600 * fps),
+            (2 * 3600 * fps, 1800 * fps),
+            (6 * 3600 * fps, 3600 * fps),
         ];
         for (major, minor) in candidates {
             if major > 0 && major as f64 * self.px_per_frame >= min_label_px {
                 return (major, minor.max(1));
             }
         }
-        (3600 * fps, 600 * fps)
+        (24 * 3600 * fps, 6 * 3600 * fps)
     }
 }
 
@@ -258,14 +280,44 @@ mod tests {
         s.scroll_frames = 100.0;
         let anchor_x = 300.0;
         let before = anchor_x / s.px_per_frame + s.scroll_frames;
-        s.zoom_around(2.0, anchor_x);
+        s.zoom_around(2.0, anchor_x, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, 4.0);
         let after = anchor_x / s.px_per_frame + s.scroll_frames;
         assert!((before - after).abs() < 1e-9);
-        s.zoom_around(1e9, 0.0);
+        s.zoom_around(1e9, 0.0, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, MAX_PX_PER_FRAME);
-        s.zoom_around(1e-12, 0.0);
+        s.zoom_around(1e-12, 0.0, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, MIN_PX_PER_FRAME);
+    }
+
+    /// Zoom to fit stopped at 18 minutes of 60 fps in 1300 px: the rest of the film stayed out
+    /// of view.
+    #[test]
+    fn all_of_a_long_film_fits() {
+        for (rate, hours, width) in [
+            (FrameRate::FPS_60, 1, 1275.0),
+            (FrameRate::FPS_24, 4, 800.0),
+            (FrameRate::FPS_60, 24, 400.0),
+        ] {
+            let mut s = TimeScale::new(rate);
+            let film = secs(hours * 3600);
+            s.fit(film, width);
+            assert!((0.9 * width..=width).contains(&s.x_of(film)), "{hours} h");
+            let (major, _) = s.ruler_steps(84.0);
+            assert!(major as f64 * s.px_per_frame >= 84.0, "{hours} h: {major}");
+            // Zoomed in, it can be zoomed out to all of it again, and no further.
+            let fits = s.px_per_frame;
+            s.zoom_around(8.0, 0.0, s.narrowest(film, width));
+            s.zoom_around(1e-6, 0.0, s.narrowest(film, width));
+            assert_eq!(s.px_per_frame, fits);
+            // The film got short: zooming out doesn't zoom in.
+            s.zoom_around(0.5, 0.0, s.narrowest(secs(10), width));
+            assert_eq!(s.px_per_frame, fits);
+        }
+        // A short one can be made smaller than the view, as before.
+        let s = TimeScale::new(FrameRate::FPS_24);
+        assert_eq!(s.narrowest(secs(60), 1000.0), MIN_PX_PER_FRAME);
+        assert_eq!(s.narrowest(secs(60), 0.0), MIN_PX_PER_FRAME);
     }
 
     #[test]

@@ -69,8 +69,8 @@ use headers::{OFF, is_off};
 pub use lanes::LaneCache;
 use lanes::{LaneClip, LaneTrack, drawn_transitions, visible};
 use paint::{
-    ClipBox, ClipPaint, LaneColors, LanesPaint, Promote, RowPaint, Target, clip_box, paint_lanes,
-    paint_ruler, prepaint_lanes,
+    ClipBox, ClipPaint, LaneColors, LanePixel, LanesPaint, Promote, RowPaint, Target, clip_box,
+    paint_lanes, paint_ruler, prepaint_lanes,
 };
 use zones::{Zone, ZoneClip, lane_zones};
 
@@ -402,7 +402,7 @@ impl Workspace {
             } else {
                 (dy * 0.004).exp()
             };
-            self.tl.scale.zoom_around(factor, anchor);
+            self.zoom_timeline(factor, anchor, width);
         } else {
             // A wheel line moves a thirtieth of the lanes, at least 24 px.
             let line = (width / 30.0).max(24.0);
@@ -442,9 +442,7 @@ impl Workspace {
     fn timeline_pinch(&mut self, e: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
         let width = self.lanes_width().max(1.0);
         let anchor = self.lanes_x(e.position.x).clamp(0.0, width);
-        self.tl
-            .scale
-            .zoom_around(f64::from(1.0 + e.delta).max(0.1), anchor);
+        self.zoom_timeline(f64::from(1.0 + e.delta).max(0.1), anchor, width);
         cx.stop_propagation();
         cx.notify();
     }
@@ -617,6 +615,7 @@ impl Workspace {
             let dim = if is_off(flags, any_solo) { OFF } else { 1.0 };
             let mut grips = Vec::new();
             let shown = visible(&track.clips, from, to);
+            let mut pixel = LanePixel::default();
             for (i, c) in track
                 .clips
                 .iter()
@@ -630,7 +629,14 @@ impl Workspace {
                     start: c.start,
                     duration: c.duration,
                 };
-                let head = match clip_box(&scale, c.start, c.duration, track.kind, width, h) {
+                let b = clip_box(&scale, c.start, c.duration, track.kind, width, h);
+                let selected = values.selected.contains(&c.id);
+                let offline = values.offline.contains(&c.media);
+                let look = [ghost, c.generator, offline];
+                if b.as_ref().is_some_and(|b| pixel.covers(b, selected, look)) {
+                    continue;
+                }
+                let head = match b {
                     // A new in point's frame is asked for when it is one: until then the
                     // clip keeps the frame it has.
                     Some(ClipBox { thumb: Some(_), .. }) if previewing => {

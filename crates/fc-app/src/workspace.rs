@@ -1860,8 +1860,15 @@ impl Workspace {
         } else {
             width / 2.0
         };
-        self.tl.scale.zoom_around(factor, anchor);
+        self.zoom_timeline(factor, anchor, width);
         cx.notify();
+    }
+
+    /// Zooms the timeline, `width` wide, around `anchor`: out until all of the film shows.
+    pub(crate) fn zoom_timeline(&mut self, factor: f64, anchor: f64, width: f64) {
+        let film = self.sequence().duration();
+        let narrowest = self.tl.scale.narrowest(film, width);
+        self.tl.scale.zoom_around(factor, anchor, narrowest);
     }
 
     pub fn zoom_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {
