@@ -493,18 +493,18 @@ impl Workspace {
         f32::from(window.viewport_size().width) - panel
     }
 
-    fn divider(
+    /// What is dragged to resize a panel, over the line next to it.
+    pub(crate) fn divider_handle(
         &self,
         kind: DividerKind,
-        theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let vertical = kind != DividerKind::Timeline;
+    ) -> gpui::Stateful<gpui::Div> {
         let handle = div()
             .id(match kind {
                 DividerKind::Media => "divider-media",
                 DividerKind::Inspector => "divider-inspector",
                 DividerKind::Timeline => "divider-timeline",
+                DividerKind::TrackHeaders => "divider-track-headers",
             })
             .absolute()
             .on_mouse_down(
@@ -518,6 +518,7 @@ impl Workspace {
                         DividerKind::Timeline => {
                             this.timeline_shown_height(this.layout.timeline_height)
                         }
+                        DividerKind::TrackHeaders => this.track_header_width(),
                     };
                     this.divider_drag = Some(DividerDrag {
                         kind,
@@ -527,26 +528,35 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             );
-        let handle = if vertical {
-            handle
-                .top_0()
-                .bottom_0()
-                .left(px(-3.))
-                .w(px(7.))
-                .cursor(CursorStyle::ResizeLeftRight)
-        } else {
+        if kind == DividerKind::Timeline {
             handle
                 .left_0()
                 .right_0()
                 .top(px(-3.))
                 .h(px(7.))
                 .cursor(CursorStyle::ResizeUpDown)
-        };
-        let line = div().flex_none().relative().bg(theme.border).child(handle);
-        if vertical {
-            line.w(px(1.)).h_full()
         } else {
+            handle
+                .top_0()
+                .bottom_0()
+                .left(px(-3.))
+                .w(px(7.))
+                .cursor(CursorStyle::ResizeLeftRight)
+        }
+    }
+
+    fn divider(
+        &self,
+        kind: DividerKind,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let handle = self.divider_handle(kind, cx);
+        let line = div().flex_none().relative().bg(theme.border).child(handle);
+        if kind == DividerKind::Timeline {
             line.h(px(1.)).w_full()
+        } else {
+            line.w(px(1.)).h_full()
         }
     }
 
@@ -580,6 +590,7 @@ impl Workspace {
                 DividerKind::Media => self.layout.media_width = d.start_value + dx,
                 DividerKind::Inspector => self.layout.inspector_width = d.start_value - dx,
                 DividerKind::Timeline => self.layout.timeline_height = d.start_value - dy,
+                DividerKind::TrackHeaders => self.layout.track_header_width = d.start_value + dx,
             }
             let size = window.viewport_size();
             self.layout = self.layout.clamped(

@@ -24,6 +24,9 @@ const NAME_CHARS: usize = 64;
 /// How a clip looks on a track that is not seen or heard.
 pub(super) const OFF: f32 = 0.45;
 
+/// Headers narrower than this show the track's ID only.
+const NAMES_FROM: f32 = 140.0;
+
 const LAST_TRACK: &str = "A timeline keeps at least one video and one audio track.";
 
 /// A track's name being typed.
@@ -412,6 +415,18 @@ impl Workspace {
         // Solo is an audio habit; a video track shows it only while it is on, to turn it off.
         let solo = kind == TrackKind::Audio || flags.solo;
         let renaming = self.tl.edit.renaming.as_ref().filter(|r| r.track == id);
+        let named = self.track_header_width() >= NAMES_FROM;
+        // A narrow header has room for the name field or the buttons.
+        let buttons = named || renaming.is_none();
+        let mut id_label = Some(
+            div()
+                .w(px(22.))
+                .flex_none()
+                .font(mono_font())
+                .text_size(px(TEXT_XS))
+                .text_color(if focused { theme.text } else { theme.text_dim })
+                .child(track.label.clone()),
+        );
         let name: AnyElement = match renaming {
             Some(r) => div()
                 .flex_1()
@@ -423,20 +438,28 @@ impl Workspace {
                 .into_any_element(),
             None => {
                 let hover = theme.hover;
+                let tip = match &track.name {
+                    Some(name) if !named => format!("{name}. Double-click to rename"),
+                    _ => "Double-click to rename".to_string(),
+                };
                 div()
                     .id(("track-name", id.0))
                     .flex_1()
                     .min_w_0()
                     .h(px(22.))
-                    .px_1()
                     .flex()
                     .items_center()
                     .rounded(px(3.))
                     .hover(move |s| s.bg(hover))
+                    // Without the name, the ID is what to point at and double-click.
+                    .map(|d| match id_label.take_if(|_| !named) {
+                        Some(id_label) => d.child(id_label),
+                        None => d.px_1(),
+                    })
                     // Not over the header's own menu.
                     .when(self.menu.is_none(), |d| {
                         d.tooltip(tooltip(
-                            "Double-click to rename",
+                            tip,
                             command_for::<commands::RenameTrack>()
                                 .and_then(|c| commands::shortcut(c, mac)),
                         ))
@@ -450,7 +473,7 @@ impl Workspace {
                             }
                         }),
                     )
-                    .child(
+                    .children(track.name.clone().filter(|_| named).map(|name| {
                         div()
                             .min_w_0()
                             .overflow_hidden()
@@ -459,8 +482,8 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(TEXT_SMALL))
                             .text_color(theme.text_muted)
-                            .children(track.name.clone()),
-                    )
+                            .child(name)
+                    }))
                     .into_any_element()
             }
         };
@@ -497,39 +520,33 @@ impl Workspace {
                 MouseButton::Right,
                 cx.listener(move |this, e, window, cx| this.header_pressed(id, e, window, cx)),
             )
-            .child(
-                div()
-                    .w(px(22.))
-                    .flex_none()
-                    .font(mono_font())
-                    .text_size(px(TEXT_XS))
-                    .text_color(if focused { theme.text } else { theme.text_dim })
-                    .child(track.label.clone()),
-            )
+            .children(id_label)
             .child(name)
-            .child(flag_button(
-                "lock",
-                Icon::Lock,
-                flags.locked,
-                if flags.locked {
-                    "Unlock track"
-                } else {
-                    "Lock track"
-                },
-                |f| f.locked = !f.locked,
-                theme,
-                cx,
-            ))
-            .child(flag_button(
-                "mute",
-                mute_glyph,
-                flags.muted,
-                mute_tip,
-                |f| f.muted = !f.muted,
-                theme,
-                cx,
-            ))
-            .when(solo, |d| {
+            .when(buttons, |d| {
+                d.child(flag_button(
+                    "lock",
+                    Icon::Lock,
+                    flags.locked,
+                    if flags.locked {
+                        "Unlock track"
+                    } else {
+                        "Lock track"
+                    },
+                    |f| f.locked = !f.locked,
+                    theme,
+                    cx,
+                ))
+                .child(flag_button(
+                    "mute",
+                    mute_glyph,
+                    flags.muted,
+                    mute_tip,
+                    |f| f.muted = !f.muted,
+                    theme,
+                    cx,
+                ))
+            })
+            .when(buttons && solo, |d| {
                 d.child(flag_button(
                     "solo",
                     Icon::Headphones,

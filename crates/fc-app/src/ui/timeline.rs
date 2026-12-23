@@ -59,7 +59,7 @@ use crate::ui::{
     HEADER, TEXT_SMALL, action_tooltip, header_note, header_title, icon_button, icon_toggle,
     keycap, panel_header, separator,
 };
-use crate::workspace::Workspace;
+use crate::workspace::{DividerKind, Workspace};
 
 use chips::{ChipColors, ChipLook, ChipPaint};
 use drag::Placement;
@@ -79,8 +79,6 @@ pub const RULER_H: f32 = 26.0;
 pub const VIDEO_ROW: f32 = 44.0;
 pub const AUDIO_ROW: f32 = 34.0;
 const ROW_FILL_MAX: f32 = 1.8;
-/// Track header width: ID, name and the track's buttons.
-pub const HEADER_W: f32 = 164.0;
 /// Clip label strip.
 pub(crate) const LABEL_H: f32 = 16.0;
 /// Snap distance in pixels.
@@ -272,6 +270,16 @@ impl Workspace {
             self.timeline_max_height()
         };
         wanted.min(max).max(crate::settings::MIN_TIMELINE)
+    }
+
+    /// Width of the track headers: ID, name and the track's buttons.
+    pub(crate) fn track_header_width(&self) -> f32 {
+        self.frame_layout.track_header_width
+    }
+
+    /// Width of the ruler and the lanes: what the headers and the line next to them leave.
+    fn track_area_width(&self, window: &Window) -> f64 {
+        f64::from((self.timeline_width(window) - self.track_header_width() - 1.0).max(0.0))
     }
 
     /// The track under window y. The lanes' recorded bounds move with the vertical scroll.
@@ -536,6 +544,7 @@ impl Workspace {
             .add_f64(self.tl.scale.scroll_frames)
             .add_f32(self.tl.scroll_y)
             .add_f32(self.tl.row_fill)
+            .add_f32(self.track_header_width())
             .add(&self.selection)
             .add(cx.global::<Theme>().dark)
             .add(self.page as u8)
@@ -566,7 +575,7 @@ impl Workspace {
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
         self.begin_waves();
-        let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
+        let width = self.track_area_width(window);
         let scale = self.tl.scale;
         let placements = self.drag_placements();
         let margin = CULL_MARGIN_PX / scale.px_per_frame;
@@ -769,7 +778,7 @@ impl Workspace {
             .flex()
             .child(
                 div()
-                    .w(px(HEADER_W))
+                    .w(px(self.track_header_width()))
                     .flex_none()
                     .flex()
                     .flex_col()
@@ -838,6 +847,7 @@ impl Workspace {
         let marks = self.timeline_marks;
         h.add_f64(self.tl.scale.px_per_frame)
             .add_f64(self.tl.scale.scroll_frames)
+            .add_f32(self.track_header_width())
             .add(self.tl.scale.rate)
             .add(marks.mark_in)
             .add(marks.mark_out);
@@ -851,7 +861,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
-        let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
+        let width = self.track_area_width(window);
         let scale = self.tl.scale;
         let ruler_colors = (theme.text_dim, theme.text_muted, theme.border);
         let ticks = canvas(
@@ -917,7 +927,8 @@ impl Workspace {
         let mac = self.is_mac(cx);
         // The timeline spans the window, or a known part of it, so its track area width is
         // known before layout.
-        let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
+        let header_w = self.track_header_width();
+        let width = self.track_area_width(window);
         if !self.tl.fitted && width > 0.0 {
             let d = self.sequence().duration();
             self.tl.scale.fit(d, width);
@@ -982,7 +993,7 @@ impl Workspace {
             .border_color(theme.border)
             .child(
                 div()
-                    .w(px(HEADER_W))
+                    .w(px(header_w))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -999,7 +1010,7 @@ impl Workspace {
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(px(HEADER_W + 1.0 + px_x))
+                .left(px(header_w + 1.0 + px_x))
                 .w(px(1.))
                 .bg(theme.accent)
         });
@@ -1013,6 +1024,22 @@ impl Workspace {
             .on_pinch(cx.listener(Self::timeline_pinch))
             .child(Panels::element(&self.panels.lanes, panel::fill()))
             .children(line);
+
+        // Dragging the line right of the headers resizes them. The handle lies on their side
+        // of it: the lanes begin with the first clip's head, which is trimmed there.
+        let resize = self
+            .divider_handle(DividerKind::TrackHeaders, cx)
+            .left(px(header_w - 4.0))
+            .w(px(5.));
+        let tracks = div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(ruler_row)
+            .child(body)
+            .child(resize);
 
         let cache = &self.tl.cache;
         let summary = if cache.clips == 0 {
@@ -1097,8 +1124,7 @@ impl Workspace {
                 .flex_col()
                 .bg(theme.panel)
                 .child(header)
-                .child(ruler_row)
-                .child(body),
+                .child(tracks),
         )
     }
 }

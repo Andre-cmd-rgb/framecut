@@ -145,6 +145,7 @@ pub enum DividerKind {
     Media,
     Inspector,
     Timeline,
+    TrackHeaders,
 }
 
 #[derive(Debug, Clone, Copy)]
