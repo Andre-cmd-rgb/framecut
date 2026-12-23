@@ -655,7 +655,6 @@ mod tests {
         );
     }
 
-    /// A film that starts with a title card is timed like its footage from the start.
     #[test]
     fn a_dropped_title_goes_where_it_was_dropped() {
         let (mut project, v1, _) = project();
@@ -686,6 +685,7 @@ mod tests {
         assert_eq!(video_tracks(&project), 2);
     }
 
+    /// A film that starts with a title card is timed like its footage from the start.
     #[test]
     fn a_title_placed_first_takes_the_rate_of_the_footage() {
         let ntsc = FrameRate::new(24000, 1001);
