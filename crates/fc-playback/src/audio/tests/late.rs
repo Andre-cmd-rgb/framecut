@@ -122,6 +122,26 @@ fn sound_that_is_given_up_names_the_file_it_waited_for() {
     assert_eq!(news(), [gaps()]);
 }
 
+/// Playing without sound is over once an edit brings the sound back, too.
+#[test]
+fn sound_that_joins_after_it_was_given_up_is_told() {
+    let device = Device::new();
+    let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+    let mut news = news(&clock);
+    clock.set_timeline(&silent_timeline(), &sources());
+    clock.start(Time::ZERO);
+    let given_up = feeder.lateness.gave_up("a".into());
+    feeder.late(given_up);
+    assert_eq!(news(), [LateSound::GivenUp("a".into())]);
+    let seq = timeline_of(Time::ZERO, Time::from_secs_int(600));
+    clock.set_timeline(&seq, &sources());
+    deliver(&mut feeder, &rx);
+    device.st().clock = clock.now() + ms(10);
+    feeder.tick(true);
+    assert!(clock.audio_driven());
+    assert_eq!(news(), [gaps()]);
+}
+
 #[test]
 fn an_output_that_keeps_stopping_is_not_blamed_on_a_file() {
     let timer = Timer::by_hand();
@@ -132,6 +152,8 @@ fn an_output_that_keeps_stopping_is_not_blamed_on_a_file() {
     let seq = timeline_of(Time::ZERO, Time::from_secs_int(600));
     clock.set_timeline(&seq, &sources());
     let (mut heard, mut news) = (heard(&clock), news(&clock));
+    // One was slow when this was played before.
+    feeder.slow = Some("a".into());
     clock.start(Time::ZERO);
     deliver(&mut feeder, &rx);
     let mut ticks = 0;
