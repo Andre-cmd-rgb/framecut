@@ -835,7 +835,10 @@ impl Workspace {
         });
         let silent: Vec<_> = silent.collect();
         let fades = painted.clips.iter().filter(|c| c.interactive);
-        let fades = fades.filter_map(|c| Some((c.bounds, c.fades.clone()?)));
+        let fades = fades.filter_map(|c| {
+            let fades = c.fades.as_ref().filter(|f| f.has_handles())?;
+            Some((c.bounds, fades.clone()))
+        });
         let handles = self.fade_handles(fades.collect(), window, cx);
         div()
             .flex_1()
