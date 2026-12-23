@@ -11,7 +11,7 @@
 //! others are added to it as they were known, and read as when a project opens, so a file that
 //! isn't there can be relinked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use fc_catalog::{IdentityCheck, SavedSource, SourceIdentity};
@@ -24,6 +24,7 @@ use gpui::{Context, Window};
 use crate::commands::{self, command_for};
 use crate::names::{list, track_label};
 use crate::notice::Notice;
+use crate::selection::with_partners;
 use crate::timecode::rate_label;
 use crate::timescale::snap_to_frame;
 use crate::transitions::removed_text;
@@ -258,14 +259,11 @@ fn under(seq: &Sequence, clipping: &Clipping, tracks: &[Option<TrackId>], at: Ti
 }
 
 /// Each clip once that a person would count: a picture and its sound are one.
-fn shots(clips: Vec<&Clip>) -> Vec<&Clip> {
-    let mut out: Vec<&Clip> = Vec::new();
-    for c in clips {
-        if c.link.is_none() || !out.iter().any(|o| o.link == c.link) {
-            out.push(c);
-        }
-    }
-    out
+fn shots<'a>(clips: impl Iterator<Item = &'a Clip>) -> Vec<&'a Clip> {
+    let mut groups = HashSet::new();
+    clips
+        .filter(|c| c.link.is_none_or(|g| groups.insert(g)))
+        .collect()
 }
 
 /// Where a duplicate of `clipping`, whose first clip starts at `start`, goes: right after what
@@ -287,27 +285,12 @@ fn duplicate(seq: &Sequence, clipping: Clipping, start: Time) -> (Edit, How) {
 }
 
 impl Workspace {
-    /// The selected clips and, with linked selection on, the ones linked to them.
-    fn clips_to_copy(&self) -> Vec<ClipId> {
-        let seq = self.sequence();
-        let mut out: Vec<ClipId> = Vec::new();
-        for id in self.selection.clips() {
-            let with = match self.tl.linked {
-                true => seq.linked(*id),
-                false => vec![*id],
-            };
-            out.extend(with.into_iter().filter(|c| seq.clip(*c).is_some()));
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-
     /// The selected clips as a copy, or says why there is none (`verb` what?).
     fn copied(&mut self, verb: &str, cx: &mut Context<Self>) -> Option<CopiedClips> {
         // A title is copied with the text that is being typed.
         self.commit_title_draft(cx);
-        let clips = self.clips_to_copy();
+        let selected = self.selection.clips();
+        let clips = with_partners(self.sequence(), self.tl.linked, selected);
         if clips.is_empty() {
             self.show_message(format!("Select the clips to {verb} first"), true, cx);
             return None;
@@ -333,8 +316,8 @@ impl Workspace {
 
     /// One clip by its name, several by their number, a picture and its sound as one.
     fn shots_called(&self, clips: &[ClipId]) -> String {
-        let seq = self.sequence();
-        match shots(clips.iter().filter_map(|id| seq.clip(*id)).collect()).as_slice() {
+        let clips = self.sequence().clips_of(clips);
+        match shots(clips.into_iter().map(|(_, c)| c)).as_slice() {
             [one] => self.clip_name(one),
             many => format!("{} clips", many.len()),
         }
@@ -419,11 +402,10 @@ impl Workspace {
         self.show_placed(created.clips.clone(), cx);
 
         let seq = self.sequence();
-        let mut tracks = Vec::new();
-        for id in &created.clips {
-            let track = seq.track_of(*id).map(Track::id);
-            tracks.extend(track.filter(|t| !tracks.contains(t)));
-        }
+        // Track by track, as the clips were made.
+        let made = seq.clips_of(&created.clips);
+        let mut tracks: Vec<TrackId> = made.iter().map(|(t, _)| t.id()).collect();
+        tracks.dedup();
         let on = paste.targets.text(&before, seq, &tracks);
         let verb = match how {
             How::Overwrite => "Pasted",
@@ -461,8 +443,9 @@ impl Workspace {
             return;
         };
         let seq = self.sequence();
-        let starts = copied.clipping.clips().filter_map(|c| seq.clip(c.id));
-        let Some(start) = starts.map(|c| c.timeline_start).min() else {
+        let ids: Vec<ClipId> = copied.clipping.clips().map(|c| c.id).collect();
+        let clips = seq.clips_of(&ids);
+        let Some(start) = clips.iter().map(|(_, c)| c.timeline_start).min() else {
             return;
         };
         let (edit, how) = duplicate(seq, copied.clipping, start);
@@ -832,6 +815,6 @@ mod tests {
         let p = demo().project;
         let (shot, over, music) = picks(&p);
         let all = [over, shot[0], shot[1], music].map(|c| seq(&p).clip(c).unwrap());
-        assert_eq!(shots(all.to_vec()).len(), 3);
+        assert_eq!(shots(all.into_iter()).len(), 3);
     }
 }

@@ -74,15 +74,74 @@ impl GradeParams {
     }
 }
 
-/// Loads LUT files once and shares them, and again when a file has changed. No lock is held
-/// while a file is looked at or read: a thread that must not wait asks with
-/// [`LutCache::try_settings`].
-#[derive(Debug, Default)]
+/// What LUTs nobody shows any more may take in memory: ten of 65³ points. Going back to one
+/// (undoing, comparing a few) then doesn't read its file again.
+const SPARE_BYTES: usize = 64 << 20;
+
+/// Loads LUT files once and shares them, and again when a file has changed or its LUT was let
+/// go of. No lock is held while a file is looked at or read: a thread that must not wait asks
+/// with [`LutCache::try_settings`].
+#[derive(Debug)]
 pub struct LutCache {
-    luts: Mutex<HashMap<PathBuf, Loaded>>,
+    luts: Mutex<Luts>,
+    /// [`SPARE_BYTES`], or less in tests.
+    spare: usize,
     /// Files being loaded now, by some thread in [`LutCache::get`].
     loading: Mutex<HashSet<PathBuf>>,
     loaded: Condvar,
+}
+
+impl Default for LutCache {
+    fn default() -> Self {
+        LutCache {
+            luts: Mutex::default(),
+            spare: SPARE_BYTES,
+            loading: Mutex::default(),
+            loaded: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Luts {
+    files: HashMap<PathBuf, Loaded>,
+    /// Counts loads and uses, to tell which LUT was used last.
+    uses: u64,
+}
+
+impl Luts {
+    fn next_use(&mut self) -> u64 {
+        self.uses += 1;
+        self.uses
+    }
+
+    /// Forgets the files whose LUTs nobody else holds, those used longest ago first, until the
+    /// rest of such LUTs fit in `spare` bytes. Returns the LUTs, to free them without the lock.
+    fn let_go(&mut self, spare: usize) -> Vec<Arc<Lut3d>> {
+        let unused = |loaded: &Loaded| match loaded {
+            Loaded::File { lut, used, .. } => {
+                let lut = lut.as_ref().filter(|l| Arc::strong_count(l) == 1)?;
+                Some((*used, size_of_val(lut.table())))
+            }
+            Loaded::Kept(_) => None,
+        };
+        let mut gone = Vec::new();
+        loop {
+            let all = self
+                .files
+                .iter()
+                .filter_map(|(path, l)| Some((path, unused(l)?)));
+            let bytes: usize = all.clone().map(|(_, (_, bytes))| bytes).sum();
+            let oldest = all.min_by_key(|(_, (used, _))| *used);
+            let Some((path, _)) = oldest.filter(|_| bytes > spare) else {
+                return gone;
+            };
+            let path = path.clone();
+            if let Some(Loaded::File { lut, .. }) = self.files.remove(&path) {
+                gone.extend(lut);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +155,8 @@ enum Loaded {
         version: Option<FileVersion>,
         /// Whether that was a LUT.
         usable: bool,
+        /// [`Luts::uses`] when it was read or asked for last.
+        used: u64,
     },
 }
 
@@ -123,13 +184,13 @@ impl LutCache {
     /// Uses `lut` for `path` from now on, whatever the file holds later: an export loads its
     /// LUTs once, strictly, and keeps them for the whole job.
     pub fn insert(&self, path: impl Into<PathBuf>, lut: Arc<Lut3d>) {
-        let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(path.into(), Loaded::Kept(lut));
+        self.luts().files.insert(path.into(), Loaded::Kept(lut));
     }
 
     /// The LUT in the file at `path`, read now if it wasn't yet or has changed since (waiting
     /// when another thread is reading it). While the file is gone or holds no 3D LUT (another
-    /// program may be writing it), the one it held before; `None` if there was none.
+    /// program may be writing it), the one it held before, if it is still loaded; `None` if
+    /// there was none.
     pub fn get(&self, path: &Path) -> Option<Arc<Lut3d>> {
         let mut loading = self.loading.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
@@ -145,7 +206,7 @@ impl LutCache {
         }
         // Looked at before the file is read: one replaced meanwhile is read again.
         let version = FileVersion::read(path);
-        let before = match self.luts().get(path) {
+        let before = match self.luts().files.get(path) {
             Some(Loaded::Kept(lut)) => return Some(Arc::clone(lut)),
             Some(Loaded::File {
                 lut, version: then, ..
@@ -159,24 +220,31 @@ impl LutCache {
         };
         let usable = read.is_some();
         let lut = read.or(before);
+        let mut luts = self.luts();
+        let used = luts.next_use();
         let loaded = Loaded::File {
             lut: lut.clone(),
             version,
             usable,
+            used,
         };
-        self.luts().insert(path.to_path_buf(), loaded);
+        let old = luts.files.insert(path.to_path_buf(), loaded);
+        // The caller holds this one.
+        let gone = luts.let_go(self.spare);
+        drop(luts);
+        drop((old, gone));
         lut
     }
 
-    /// Every file loaded so far, or tried.
+    /// Every file whose LUT is loaded, and every one that held none.
     pub(crate) fn files(&self) -> Vec<PathBuf> {
-        self.luts().keys().cloned().collect()
+        self.luts().files.keys().cloned().collect()
     }
 
     /// Whether the file at `path` held no LUT when it was read last.
     pub(crate) fn has_failed(&self, path: &Path) -> bool {
         matches!(
-            self.luts().get(path),
+            self.luts().files.get(path),
             Some(Loaded::File { usable: false, .. })
         )
     }
@@ -189,14 +257,14 @@ impl LutCache {
         Loading { cache: self, path }
     }
 
-    fn luts(&self) -> MutexGuard<'_, HashMap<PathBuf, Loaded>> {
+    fn luts(&self) -> MutexGuard<'_, Luts> {
         self.luts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What [`LutCache::get`] answered for `path` last, if it was asked before. Never reads the
-    /// file or waits.
+    /// What [`LutCache::get`] answered for `path` last. `None` if it wasn't asked yet, or the
+    /// LUT was let go of since. Never reads the file or waits.
     pub(crate) fn peek(&self, path: &Path) -> Option<Option<Arc<Lut3d>>> {
-        self.luts().get(path).map(|loaded| match loaded {
+        self.luts().files.get(path).map(|loaded| match loaded {
             Loaded::Kept(lut) => Some(Arc::clone(lut)),
             Loaded::File { lut, .. } => lut.clone(),
         })
@@ -205,10 +273,17 @@ impl LutCache {
     /// [`LutCache::settings`] without loading anything or waiting: `None` while the grade's LUT
     /// isn't loaded.
     pub fn try_settings(&self, params: &GradeParams) -> Option<GradeSettings> {
-        match params.lut.as_deref() {
-            Some(path) => self.peek(path).map(|lut| settings_with(params, lut)),
-            None => Some(settings_with(params, None)),
+        let Some(path) = params.lut.as_deref() else {
+            return Some(settings_with(params, None));
+        };
+        {
+            let mut luts = self.luts();
+            let now = luts.next_use();
+            if let Some(Loaded::File { used, .. }) = luts.files.get_mut(path) {
+                *used = now;
+            }
         }
+        self.peek(path).map(|lut| settings_with(params, lut))
     }
 
     /// `params` with its LUT, loaded now if need be ([`LutCache::get`]).
@@ -324,6 +399,48 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let again = cache.get(&path).expect("kept");
         assert!(Arc::ptr_eq(&lut, &again), "loaded once");
+    }
+
+    #[test]
+    fn luts_nobody_uses_are_let_go_of() {
+        let dir = std::env::temp_dir().join(format!("framecut-spare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = "0 0 0\n".repeat(8);
+        let grade = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("LUT_3D_SIZE 2\n{rows}")).unwrap();
+            GradeParams {
+                lut: Some(path),
+                ..Default::default()
+            }
+        };
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|n| grade(&format!("{n}.cube")));
+        // Room for two that nobody uses.
+        let one = 8 * size_of::<[f64; 3]>();
+        let cache = LutCache {
+            spare: 2 * one,
+            ..LutCache::default()
+        };
+        let load = |g: &GradeParams| cache.settings(g).lut.expect("a LUT").lut;
+        let loaded = |g: &GradeParams| cache.peek(g.lut.as_deref().unwrap()).is_some();
+        let on_screen = load(&a);
+        for g in [&b, &c, &d] {
+            load(g);
+        }
+        // The one read last was in use while it was read.
+        assert!([&a, &b, &c, &d].into_iter().all(loaded));
+        // Using one again keeps it longer than one used since it was read.
+        assert!(cache.try_settings(&b).is_some());
+        load(&e);
+        assert!(!loaded(&c), "used longest ago");
+        assert!([&a, &b, &d, &e].into_iter().all(loaded));
+        load(&c);
+        assert!(!loaded(&d) && loaded(&b) && loaded(&e));
+        assert!(Arc::ptr_eq(&load(&a), &on_screen), "never one in use");
+        // One let go of is asked for like one that was never loaded.
+        assert!(cache.try_settings(&d).is_none());
+        assert_eq!(cache.files().len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

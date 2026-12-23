@@ -50,6 +50,8 @@ pub struct ImageCache<K> {
     /// The panel being drawn, and what each panel drew last time.
     panel: Option<PanelKind>,
     shown: HashMap<PanelKind, HashSet<K>>,
+    /// How many pictures a panel was waiting for have arrived, by panel.
+    arrivals: HashMap<PanelKind, u64>,
     released: Vec<Arc<RenderImage>>,
 }
 
@@ -62,6 +64,7 @@ impl<K: Copy + Eq + Hash> ImageCache<K> {
             clock: 0,
             panel: None,
             shown: HashMap::new(),
+            arrivals: HashMap::new(),
             released: Vec::new(),
         }
     }
@@ -133,8 +136,27 @@ impl<K: Copy + Eq + Hash> ImageCache<K> {
         std::mem::take(&mut self.released)
     }
 
+    /// Takes a picture that was asked for ([`ImageCache::insert`]). Returns whether a panel
+    /// shows it: one made ahead of time redraws nothing.
+    pub fn arrive(&mut self, key: K, image: Option<Arc<RenderImage>>) -> bool {
+        self.insert(key, image);
+        let mut waited = false;
+        for (panel, shown) in &self.shown {
+            if shown.contains(&key) {
+                *self.arrivals.entry(*panel).or_default() += 1;
+                waited = true;
+            }
+        }
+        waited
+    }
+
+    /// Part of the key of `panel`: changes when a picture it shows has arrived.
+    pub fn arrivals(&self, panel: PanelKind) -> u64 {
+        self.arrivals.get(&panel).copied().unwrap_or(0)
+    }
+
     /// Whether a panel showed it (or its place) when it was last drawn.
-    pub fn on_screen(&self, key: &K) -> bool {
+    fn on_screen(&self, key: &K) -> bool {
         self.shown.values().any(|s| s.contains(key))
     }
 
@@ -265,6 +287,29 @@ mod tests {
         let _ = cache.get(51);
         cache.insert(51, picture(10));
         assert!(cache.contains(50) && cache.contains(51));
+    }
+
+    /// A picture redraws the panels that show its place, and no other.
+    #[test]
+    fn an_arrival_counts_for_the_panels_that_wait_for_it() {
+        let mut cache = ImageCache::<u32>::new(1 << 20);
+        let counts = |c: &ImageCache<u32>| {
+            [PanelKind::MediaBrowser, PanelKind::Lanes, PanelKind::Shots].map(|p| c.arrivals(p))
+        };
+        cache.begin(PanelKind::MediaBrowser);
+        let _ = (cache.get(1), cache.get(2));
+        cache.begin(PanelKind::Lanes);
+        let _ = cache.get(1);
+        assert!(cache.arrive(2, picture(4)));
+        assert_eq!(counts(&cache), [1, 0, 0]);
+        assert!(cache.arrive(1, picture(4)));
+        assert_eq!(counts(&cache), [2, 1, 0]);
+        assert!(!cache.arrive(3, picture(4)), "made ahead of time");
+        // Scrolled away meanwhile.
+        cache.begin(PanelKind::MediaBrowser);
+        assert!(!cache.arrive(2, picture(4)));
+        assert_eq!(counts(&cache), [2, 1, 0]);
+        assert!(cache.contains(3) && cache.contains(2), "kept all the same");
     }
 
     #[test]

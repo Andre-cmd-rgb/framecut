@@ -28,7 +28,7 @@ mod trim_view;
 mod trims;
 mod zones;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -148,6 +148,16 @@ impl Workspace {
     }
 }
 
+/// What the lanes look up for each clip they draw, gathered once per rebuild: none of it may
+/// be searched for every clip on screen.
+struct Values {
+    selected: HashSet<ClipId>,
+    /// What clips show while a value of theirs is dragged.
+    live: HashMap<ClipId, ClipExtras>,
+    /// See [`offline_sources`]: usually none.
+    offline: HashSet<MediaId>,
+}
+
 /// The sources whose clips can't be shown: nothing at their path, or not what the project
 /// knows.
 fn offline_sources(media: &[MediaItem]) -> HashSet<MediaId> {
@@ -177,7 +187,8 @@ fn clamp_scroll(scroll: f32, content: f32, view: f32) -> f32 {
 }
 
 impl Workspace {
-    /// Rebuilds the lane cache if the project or the media names changed since it was built.
+    /// Brings the lane cache up to date if the project or the media names changed since it was
+    /// built.
     pub(crate) fn refresh_lane_cache(&mut self) {
         let key = (
             self.file.id(),
@@ -192,11 +203,9 @@ impl Workspace {
             .project
             .sequence(self.seq)
             .expect("the open sequence exists");
-        let mut cache = LaneCache::build(seq, |c| {
-            crate::names::clip_name(c, &self.media, &self.project)
-        });
-        cache.key = Some(key);
-        self.tl.cache = cache;
+        let names = crate::names::media_names(&self.media, &self.project);
+        self.tl.cache.update(seq, names);
+        self.tl.cache.key = Some(key);
     }
 
     /// Tracks top to bottom: highest video track first, then A1, A2...
@@ -441,7 +450,7 @@ impl Workspace {
         head: Head,
         opacity: f32,
         interactive: bool,
-        offline: &HashSet<MediaId>,
+        values: &Values,
         theme: &Theme,
     ) -> Option<ClipPaint> {
         let b = clip_box(
@@ -452,10 +461,9 @@ impl Workspace {
             width,
             row_h,
         )?;
-        let selected = self.selection.contains_clip(clip.id);
+        let selected = values.selected.contains(&clip.id);
         // A level being dragged shows on its clips too.
-        let live = self.live_clip(clip.id).map(|(c, t)| ClipExtras::of(c, t));
-        let extras = live.as_ref().unwrap_or(&clip.extras);
+        let extras = values.live.get(&clip.id).unwrap_or(&clip.extras);
         let span = (placement.start, placement.duration);
         let fades = |extras: &ClipExtras| {
             let fades = extras.fades.as_ref()?;
@@ -470,7 +478,7 @@ impl Workspace {
         };
         // The name keeps its place while a fade is dragged.
         let handle = fades(&clip.extras).and_then(|f| f.first_handle());
-        let offline = !clip.generator && offline.contains(&clip.media);
+        let offline = !clip.generator && values.offline.contains(&clip.media);
         let decor = ClipDecor::new(extras, b.width, theme)
             .offline(offline)
             .clear_of(handle.map(|x| x - b.left));
@@ -558,14 +566,19 @@ impl Workspace {
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
         self.begin_waves();
-        // Usually none, and looked up once for all clips.
-        let offline = offline_sources(&self.media);
         let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let placements = self.drag_placements();
         let margin = CULL_MARGIN_PX / scale.px_per_frame;
         let from = scale.scroll_frames - margin;
         let to = scale.scroll_frames + width / scale.px_per_frame + margin;
+        let values = Values {
+            selected: self.selection.clips().iter().copied().collect(),
+            live: self.live_sequence().map_or_else(HashMap::new, |live| {
+                self.tl.cache.live_extras(self.sequence(), live)
+            }),
+            offline: offline_sources(&self.media),
+        };
         let known = std::mem::take(&mut self.tl.cache.tracks);
         // An edge being dragged shows the tracks as it would leave them.
         let previewed = self.tl.edit.shown.as_ref().map(|s| s.tracks.clone());
@@ -627,7 +640,7 @@ impl Workspace {
                     head,
                     opacity,
                     interactive,
-                    &offline,
+                    &values,
                     &theme,
                 );
                 if let Some(clip) = painted.as_ref().filter(|_| interactive && !dragging) {
@@ -656,7 +669,7 @@ impl Workspace {
                     .head_frame(c.media, c.source_in, false)
                     .map_or(Head::None, Head::Image);
                 clips.extend(self.clip_paint(
-                    &c, *p, track.kind, top, h, width, head, dim, false, &offline, &theme,
+                    &c, *p, track.kind, top, h, width, head, dim, false, &values, &theme,
                 ));
             }
             let before = known.iter().find(|t| t.id == track.id);

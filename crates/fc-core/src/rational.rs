@@ -55,6 +55,30 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+/// [`gcd_u128`] for the values nearly all times have: one division, then shifts and
+/// subtractions, where every step of Euclid's algorithm would divide.
+const fn gcd_u64(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return a;
+    }
+    let (mut a, mut b) = (a % b, b);
+    if a == 0 {
+        return b;
+    }
+    let twos = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            (a, b) = (b, a);
+        }
+        b -= a;
+        if b == 0 {
+            return a << twos;
+        }
+    }
+}
+
 impl Rational {
     pub const ZERO: Rational = Rational { num: 0, den: 1 };
     pub const ONE: Rational = Rational { num: 1, den: 1 };
@@ -85,15 +109,27 @@ impl Rational {
         if den == 0 {
             return Err(RationalError::ZeroDenominator);
         }
-        let (mut num, mut den) = (num, den);
-        if den < 0 {
-            num = -num;
-            den = -den;
-        }
-        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()).max(1) as i128;
-        let (num, den) = (num / g, den / g);
+        let negative = (num < 0) != (den < 0);
+        let (num, den) = (num.unsigned_abs(), den.unsigned_abs());
+        let (num, den) = match (u64::try_from(num), u64::try_from(den)) {
+            (Ok(n), Ok(d)) => {
+                let g = gcd_u64(n, d);
+                (n / g, d / g)
+            }
+            _ => {
+                let g = gcd_u128(num, den);
+                match (u64::try_from(num / g), u64::try_from(den / g)) {
+                    (Ok(n), Ok(d)) => (n, d),
+                    _ => return Err(RationalError::Overflow),
+                }
+            }
+        };
+        // A numerator of `i64::MIN` is refused with the others: its magnitude doesn't fit.
         match (i64::try_from(num), i64::try_from(den)) {
-            (Ok(num), Ok(den)) if num != i64::MIN => Ok(Rational { num, den }),
+            (Ok(n), Ok(den)) => Ok(Rational {
+                num: if negative { -n } else { n },
+                den,
+            }),
             _ => Err(RationalError::Overflow),
         }
     }
@@ -201,6 +237,9 @@ impl Rational {
     // Results before reducing. They always fit: the product of two parts is below 2^126.
 
     fn sum(self, rhs: Rational) -> (i128, i128) {
+        if self.den == rhs.den {
+            return (self.num as i128 + rhs.num as i128, self.den as i128);
+        }
         (
             self.num as i128 * rhs.den as i128 + rhs.num as i128 * self.den as i128,
             self.den as i128 * rhs.den as i128,
@@ -232,18 +271,28 @@ impl Rational {
 
 /// `num / den` rounded towards negative infinity. `den` must be positive.
 pub(crate) fn floor_div(num: i128, den: i128) -> i128 {
-    num.div_euclid(den)
+    div_rem(num, den).0
+}
+
+/// The quotient rounded towards negative infinity and the remainder, which is not negative.
+/// Values that fit 64 bits, as nearly all do, take the processor's own division. `den` must be
+/// positive.
+fn div_rem(num: i128, den: i128) -> (i128, i128) {
+    match (i64::try_from(num), i64::try_from(den)) {
+        (Ok(n), Ok(d)) => (n.div_euclid(d).into(), n.rem_euclid(d).into()),
+        _ => (num.div_euclid(den), num.rem_euclid(den)),
+    }
 }
 
 /// `num / den` rounded towards positive infinity. `den` must be positive.
 pub(crate) fn ceil_div(num: i128, den: i128) -> i128 {
-    -((-num).div_euclid(den))
+    -floor_div(-num, den)
 }
 
 /// `num / den` rounded to the nearest integer, halves away from zero. `den` must be positive.
 /// Compares the remainder with the rest of the divisor, so nothing is doubled and overflows.
 pub(crate) fn round_div(num: i128, den: i128) -> i128 {
-    let (q, r) = (num.div_euclid(den), num.rem_euclid(den));
+    let (q, r) = div_rem(num, den);
     let up = match r.cmp(&(den - r)) {
         Ordering::Greater => true,
         Ordering::Equal => num >= 0,
@@ -279,6 +328,9 @@ impl From<Rational> for [i64; 2] {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> Ordering {
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
         (self.num as i128 * other.den as i128).cmp(&(other.num as i128 * self.den as i128))
     }
 }
@@ -461,6 +513,63 @@ mod tests {
         );
         let min = std::hint::black_box(i64::MIN);
         assert!(std::panic::catch_unwind(|| Rational::from_int(min)).is_err());
+    }
+
+    /// The quick paths (64-bit values, equal denominators) give what plain 128-bit arithmetic
+    /// gives, on small times, ones at the edges of 64 bits and everything between.
+    #[test]
+    fn quick_paths_agree_with_wide_arithmetic() {
+        // What `from_i128` is: Euclid's algorithm on 128 bits.
+        let reduced = |num: i128, den: i128| {
+            let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()).max(1) as i128;
+            let sign = if den < 0 { -1 } else { 1 };
+            let (n, d) = (sign * (num / g), sign * (den / g));
+            match (i64::try_from(n), i64::try_from(d)) {
+                (Ok(num), Ok(den)) if num != i64::MIN => Ok(Rational { num, den }),
+                _ => Err(RationalError::Overflow),
+            }
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |bits: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> (64 - bits)) as i64
+        };
+        let edges = [1, 2, 24, 1001, 24_000, 48_000, i64::MAX - 1, i64::MAX];
+        let mut values: Vec<Rational> = edges
+            .iter()
+            .flat_map(|&n| edges.map(|d| Rational::new(n, d)))
+            .flat_map(|r| [r, -r])
+            .collect();
+        values.push(Rational::ZERO);
+        for i in 0..400 {
+            let (n, d) = (random(1 + i % 63), random(1 + (i * 7) % 63).max(1));
+            values.push(Rational::new(if i % 3 == 0 { -n } else { n }, d));
+            // Pairs with one denominator, as frames of one rate have.
+            values.push(Rational::new(random(40), 24_000));
+        }
+        for (i, &a) in values.iter().enumerate() {
+            for &b in values.iter().skip(i % 7).step_by(7) {
+                let [an, ad, bn, bd] = [a.num, a.den, b.num, b.den].map(i128::from);
+                assert_eq!(a.checked_add(b), reduced(an * bd + bn * ad, ad * bd));
+                assert_eq!(a.checked_sub(b), reduced(an * bd - bn * ad, ad * bd));
+                assert_eq!(a.checked_mul(b), reduced(an * bn, ad * bd));
+                if !b.is_zero() {
+                    assert_eq!(a.checked_div(b), reduced(an * bd, ad * bn));
+                }
+                assert_eq!(a.cmp(&b), (an * bd).cmp(&(bn * ad)), "{a} {b}");
+                let (num, den) = (an * bd, ad * bd);
+                assert_eq!(floor_div(num, den), num.div_euclid(den));
+                assert_eq!(ceil_div(num, den), -((-num).div_euclid(den)));
+                let twice = (2 * num.unsigned_abs().min(u128::MAX / 4) + den as u128)
+                    .checked_div(2 * den as u128)
+                    .unwrap() as i128;
+                if num.unsigned_abs() < u128::MAX / 8 {
+                    assert_eq!(round_div(num, den), twice * num.signum());
+                }
+            }
+        }
     }
 
     #[test]

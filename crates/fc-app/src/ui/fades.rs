@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::f32::consts::FRAC_PI_2;
 
 use fc_core::{ClipId, Rounding, Time};
-use fc_timeline::{Clip, Edge, Edit, Track, TrackKind};
+use fc_timeline::{Clip, Edge, Edit, TrackKind};
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathBuilder, Pixels, Point, SharedString, Window, div, point, prelude::*, px,
@@ -43,12 +43,13 @@ pub(crate) struct ClipFades {
 }
 
 impl ClipFades {
-    /// Of `clip` on its `track`; `None` for a title this build can't read.
-    pub fn of(clip: &Clip, track: &Track) -> Option<ClipFades> {
-        let (fade_in, fade_out) = levels::fades(clip, track.kind())?;
+    /// Of `clip` on a track of `kind`, with transitions at the edges `joined` says (see
+    /// `Track::joined`); `None` for a title this build can't read.
+    pub fn of(clip: &Clip, kind: TrackKind, joined: (bool, bool)) -> Option<ClipFades> {
+        let (fade_in, fade_out) = levels::fades(clip, kind)?;
         Some(ClipFades {
-            fade_in: track.transition_to(clip.id).is_none().then_some(fade_in),
-            fade_out: track.transition_from(clip.id).is_none().then_some(fade_out),
+            fade_in: (!joined.0).then_some(fade_in),
+            fade_out: (!joined.1).then_some(fade_out),
         })
     }
 }
@@ -485,6 +486,7 @@ mod tests {
     use gpui::size;
 
     use super::*;
+    use fc_timeline::Track;
 
     fn frames(n: i64) -> Time {
         FrameRate::FPS_24.time_of_frame(n)
@@ -590,7 +592,7 @@ mod tests {
         }
         let fades = |project: &Project, id| {
             let (clip, track) = of(project, id);
-            let f = ClipFades::of(clip, track).unwrap();
+            let f = ClipFades::of(clip, track.kind(), track.joined(clip.id)).unwrap();
             (f.fade_in, f.fade_out)
         };
         assert_eq!(fades(&project, a), (Some(frames(5)), Some(frames(6))));

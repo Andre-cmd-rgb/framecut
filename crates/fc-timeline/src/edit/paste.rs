@@ -1,6 +1,6 @@
 //! Copying clips off a sequence and pasting them, back into it or into another one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Time, TrackId};
@@ -81,14 +81,15 @@ impl Sequence {
     /// Copies `clips` for [`Edit::Paste`]. Naming one twice copies it once; an unknown one is
     /// refused, and so is naming none.
     pub fn copy_clips(&self, clips: &[ClipId]) -> Result<Clipping, EditError> {
-        let first = clips
-            .iter()
-            .map(|&id| self.clip(id).ok_or(EditError::NoSuchClip(id)))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .map(|c| c.timeline_start)
-            .min()
-            .ok_or(EditError::NoTarget)?;
+        let wanted: HashSet<ClipId> = clips.iter().copied().collect();
+        let there = self.clips_of(clips);
+        if there.len() != clips.len() {
+            let there: HashSet<ClipId> = there.iter().map(|(_, c)| c.id).collect();
+            let gone = clips.iter().find(|id| !there.contains(id));
+            return Err(gone.map_or(EditError::NoTarget, |id| EditError::NoSuchClip(*id)));
+        }
+        let first =
+            (there.iter().map(|(_, c)| c.timeline_start).min()).ok_or(EditError::NoTarget)?;
         let mut duration = Time::ZERO;
         let mut tracks = Vec::new();
         let mut numbers = [0, 0];
@@ -98,7 +99,7 @@ impl Sequence {
             let number = *next;
             *next += 1;
             let mut copied: Vec<Clip> = Vec::new();
-            for c in track.clips().iter().filter(|c| clips.contains(&c.id)) {
+            for c in track.clips().iter().filter(|c| wanted.contains(&c.id)) {
                 let mut c = c.clone();
                 c.timeline_start = math::sub(c.timeline_start, first)?;
                 duration = duration.max(c.try_end()?);
@@ -107,7 +108,8 @@ impl Sequence {
             if copied.is_empty() {
                 continue;
             }
-            let has = |id: ClipId| copied.iter().any(|c| c.id == id);
+            let copies: HashSet<ClipId> = copied.iter().map(|c| c.id).collect();
+            let has = |id| copies.contains(&id);
             tracks.push(ClippingTrack {
                 id: track.id(),
                 kind,

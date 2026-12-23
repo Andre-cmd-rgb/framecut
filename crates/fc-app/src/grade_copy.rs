@@ -7,7 +7,7 @@
 
 use fc_core::{ClipId, TrackId};
 use fc_playback::grade::{GRADE_KIND, GradeParams};
-use fc_timeline::{Clip, Edit, Operation, Sequence, TrackKind};
+use fc_timeline::{Clip, Edit, Operation, Sequence, Track, TrackKind};
 use gpui::{Context, Window};
 
 use crate::commands::{self, command_for};
@@ -68,27 +68,26 @@ impl Targets {
     /// The video clips of `selected`, else `current` (what the Color page grades).
     fn new(seq: &Sequence, selected: &[ClipId], current: Option<ClipId>) -> Targets {
         let mut targets = Targets::default();
-        let mut add = |id: ClipId| {
-            let Some((track, clip)) = seq.track_of(id).zip(seq.clip(id)) else {
-                return false;
-            };
+        let mut add = |track: &Track, clip: &Clip| {
             // Titles and colors are drawn over the graded picture, never graded.
             if track.kind() != TrackKind::Video || clip.is_generator() {
                 return false;
             }
             if !track.flags().locked {
-                targets.clips.push(id);
+                targets.clips.push(clip.id);
             } else if !targets.locked.contains(&track.id()) {
                 targets.locked.push(track.id());
             }
             true
         };
         let mut any = false;
-        for id in selected {
-            any |= add(*id);
+        for (track, clip) in seq.clips_of(selected) {
+            any |= add(track, clip);
         }
         if let Some(id) = current.filter(|_| !any) {
-            add(id);
+            for (track, clip) in seq.clips_of(&[id]) {
+                add(track, clip);
+            }
         }
         targets
     }
@@ -98,7 +97,7 @@ impl Targets {
     }
 
     fn clips<'a>(&self, seq: &'a Sequence) -> impl Iterator<Item = &'a Clip> {
-        self.clips.iter().filter_map(|id| seq.clip(*id))
+        seq.clips_of(&self.clips).into_iter().map(|(_, c)| c)
     }
 
     /// Those of them that `edit` changes, and its edits.

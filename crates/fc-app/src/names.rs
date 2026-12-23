@@ -1,9 +1,10 @@
 //! What the UI calls clips, tracks and folders, so messages name them as the panels do.
 
+use std::collections::HashMap;
 use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 
-use fc_core::TrackId;
-use fc_timeline::{Clip, Project, Sequence, TrackKind};
+use fc_core::{MediaId, TrackId};
+use fc_timeline::{Clip, MediaRef, Project, Sequence, TrackKind};
 
 use crate::media::MediaItem;
 use crate::titles;
@@ -19,11 +20,23 @@ pub fn clip_name(clip: &Clip, media: &[MediaItem], project: &Project) -> String 
     }
     project
         .media_ref(clip.media)
-        .and_then(|m| m.path.file_stem())
-        .map_or_else(
-            || clip.media.to_string(),
-            |s| s.to_string_lossy().into_owned(),
-        )
+        .map_or_else(|| clip.media.to_string(), file_name)
+}
+
+/// The name of a file the browser doesn't list.
+fn file_name(media: &MediaRef) -> String {
+    media.path.file_stem().map_or_else(
+        || media.id().to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    )
+}
+
+/// The name [`clip_name`] gives clips of each file of the project.
+pub fn media_names(media: &[MediaItem], project: &Project) -> HashMap<MediaId, String> {
+    let of_file = project.media().iter().map(|m| (m.id(), file_name(m)));
+    let in_browser = media.iter().map(|m| (m.id, m.name.clone()));
+    // The browser's name wins.
+    of_file.chain(in_browser).collect()
 }
 
 /// What messages call a track: its label and its name, if it has one (`V2 Titles`).

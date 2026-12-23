@@ -20,6 +20,7 @@
 
 mod alerts;
 mod append;
+mod cache_limits;
 mod clip_copy;
 mod commands;
 mod delivery;
@@ -221,7 +222,10 @@ fn main() {
             });
             cx.spawn(async move |cx| {
                 match opening.await {
-                    Ok(window) => cx.update(|cx| ui_bench::start(window, cx)),
+                    Ok(window) => cx.update(|cx| {
+                        cache_limits::start(paths::cache_dir(), cx);
+                        ui_bench::start(window, cx);
+                    }),
                     Err(e) => log::error!("cannot open the main window: {e:#}"),
                 }
                 // Quitting (the window closed, Quit, or Windows ending the session through

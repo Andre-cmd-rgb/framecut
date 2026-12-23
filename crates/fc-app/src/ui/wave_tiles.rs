@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
-use fc_timeline::{Clip, Envelope, Ramp, Track};
+use fc_timeline::{Clip, Envelope, Ramp};
 use fc_waveform::{Channels, Peak};
 use gpui::{
     AnyElement, Bounds, Hsla, Pixels, RenderImage, Rgba, SharedString, Window, div, fill, point,
@@ -52,9 +52,10 @@ pub(crate) struct ClipSound {
 }
 
 impl ClipSound {
-    /// As it is heard on `track`: a transition takes the place of the fade at its edge, and
-    /// fades end with the clip, as in the mixer.
-    pub fn of(clip: &Clip, track: &Track) -> ClipSound {
+    /// As it is heard with transitions at the edges `joined` says (see [`Track::joined`]): a
+    /// transition takes the place of the fade at its edge, and fades end with the clip, as in
+    /// the mixer.
+    pub fn of(clip: &Clip, joined: (bool, bool)) -> ClipSound {
         let gain = clip.gain();
         let fade = |t: Time, other: bool| match other {
             true => Time::ZERO,
@@ -65,8 +66,8 @@ impl ClipSound {
             speed: clip.speed,
             duration: clip.duration,
             gain: gain.linear() as f32,
-            fade_in: fade(gain.fade_in, track.transition_to(clip.id).is_some()),
-            fade_out: fade(gain.fade_out, track.transition_from(clip.id).is_some()),
+            fade_in: fade(gain.fade_in, joined.0),
+            fade_out: fade(gain.fade_out, joined.1),
         }
     }
 
@@ -840,7 +841,7 @@ mod tests {
         }
         let of = |project: &Project, id| {
             let seq = project.sequence(0).unwrap();
-            ClipSound::of(seq.clip(id).unwrap(), seq.track_of(id).unwrap())
+            ClipSound::of(seq.clip(id).unwrap(), seq.track_of(id).unwrap().joined(id))
         };
         let before = of(&project, a);
         assert!((before.gain - 0.501).abs() < 1e-3);

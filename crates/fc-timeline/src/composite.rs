@@ -5,7 +5,7 @@
 //! covered. Audio parts carry an envelope with the clip's gain, fades and crossfades.
 
 use std::f64::consts::FRAC_PI_2;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 
@@ -223,6 +223,29 @@ impl Sequence {
     /// so a mixer asking block after block allocates nothing once the list has grown.
     pub fn audio_parts_into(&self, range: Range<Time>, out: &mut Vec<AudioPart>) {
         out.clear();
+        self.each_audio_part(range, |part| {
+            out.push(part);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Whether anything is heard at all: [`Sequence::audio_parts`] of the whole sequence isn't
+    /// empty. Looks no further than the first part.
+    pub fn has_sound(&self) -> bool {
+        let mut found = false;
+        self.each_audio_part(Time::ZERO..self.duration(), |_| {
+            found = true;
+            ControlFlow::Break(())
+        });
+        found
+    }
+
+    /// Hands [`Sequence::audio_parts`] to `visit` one by one, until it breaks off.
+    fn each_audio_part(
+        &self,
+        range: Range<Time>,
+        mut visit: impl FnMut(AudioPart) -> ControlFlow<()>,
+    ) {
         for track in self.active_tracks(TrackKind::Audio) {
             // The clip before the first one under the range may cross-fade into it.
             let first = track
@@ -239,7 +262,7 @@ impl Sequence {
                 if start >= end || clip.is_generator() {
                     continue;
                 }
-                out.push(AudioPart {
+                let part = AudioPart {
                     track: track.id,
                     clip: clip.id,
                     media: clip.media,
@@ -247,7 +270,10 @@ impl Sequence {
                     source: clip.map_to_source(start)..clip.map_to_source(end),
                     speed: clip.speed,
                     envelope,
-                });
+                };
+                if visit(part).is_break() {
+                    return;
+                }
             }
         }
     }

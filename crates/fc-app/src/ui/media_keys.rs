@@ -80,14 +80,14 @@ pub struct ClipLines {
     /// The room above the first line.
     pub margin: f32,
     /// How high each line is, and how many clips it has: none on a day's heading.
-    pub lines: Vec<(f32, usize)>,
+    pub lines: Rc<Vec<(f32, usize)>>,
 }
 
 impl ClipLines {
     /// Where the line with the clip at `index` is: its top and its height.
     fn place(&self, index: usize) -> Option<(f32, f32)> {
         let (mut top, mut clips) = (self.margin, 0);
-        for &(height, n) in &self.lines {
+        for &(height, n) in self.lines.iter() {
             clips += n;
             if index < clips {
                 return Some((top, height));
@@ -219,7 +219,7 @@ mod tests {
         let list = ClipLines {
             columns: 1,
             margin: 0.0,
-            lines: vec![(32.0, 0), (47.0, 1), (47.0, 1), (32.0, 0), (47.0, 1)],
+            lines: Rc::new(vec![(32.0, 0), (47.0, 1), (47.0, 1), (32.0, 0), (47.0, 1)]),
         };
         assert_eq!(list.place(0), Some((32.0, 47.0)));
         assert_eq!(list.place(2), Some((158.0, 47.0)));
@@ -227,7 +227,7 @@ mod tests {
         let grid = ClipLines {
             columns: 3,
             margin: 10.0,
-            lines: vec![(140.0, 3), (140.0, 2)],
+            lines: Rc::new(vec![(140.0, 3), (140.0, 2)]),
         };
         assert_eq!(grid.place(4), Some((150.0, 140.0)));
     }

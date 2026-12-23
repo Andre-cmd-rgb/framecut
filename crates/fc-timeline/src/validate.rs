@@ -50,41 +50,101 @@ pub(crate) fn check_frame_rate(rate: FrameRate) -> Result<(), EditError> {
 /// Source ranges are checked against media durations only by the edits that create or extend
 /// them (see [`check_handles`] for transitions), so a project stays loadable when the catalog
 /// later reports a shorter file.
+///
+/// `known` says whether the project has a file. `old` is the sequence an edit was made to,
+/// valid itself with the same media: what the edit left as it was needs no second look, so
+/// checking takes little on a long film.
 pub(crate) fn check_sequence(
+    old: Option<&Sequence>,
     seq: &Sequence,
-    known_media: &HashSet<MediaId>,
+    known: impl Fn(&MediaId) -> bool,
 ) -> Result<(), EditError> {
     check_frame_rate(seq.frame_rate)?;
     if seq.audio_sample_rate == 0 || seq.audio_sample_rate > MAX_SAMPLE_RATE {
         return Err(EditError::InvalidSampleRate(seq.audio_sample_rate));
     }
     for track in &seq.tracks {
-        let mut previous: Option<(&Clip, Time)> = None;
+        let before = old.and_then(|old| old.tracks.iter().find(|t| t.id == track.id));
+        if before.is_some_and(|b| Arc::ptr_eq(b, track)) {
+            continue;
+        }
+        // A track keeps its kind, so its old clips are valid on it.
+        let mut before = before.map_or(&[][..], |t| &t.clips);
+        // The clip before this one, and whether it stands before this one in `before` too,
+        // both unchanged.
+        let mut previous: Option<(&Clip, bool)> = None;
         for clip in &track.clips {
-            check_source(track, clip, known_media)?;
-            check_clip_shape(clip)?;
-            check_operations(clip.id, &clip.operations)?;
-            let end = clip.try_end()?;
-            if let Some((prev, prev_end)) = previous
-                && prev_end > clip.timeline_start
-            {
-                return Err(EditError::Overlap {
-                    track: track.id,
-                    first: prev.id,
-                    second: clip.id,
-                });
+            // Clips are taken out or put in at a few places, so the old version of one is
+            // next, or one further.
+            let skipped = before.iter().take(2).position(|c| c.id == clip.id);
+            let was = skipped.map(|i| &before[i]);
+            if let Some(i) = skipped {
+                before = &before[i + 1..];
             }
-            previous = Some((clip, end));
+            let same = was.is_some_and(|w| w.eq_ignoring_start(clip));
+            let in_place = same && was.is_some_and(|w| w.timeline_start == clip.timeline_start);
+            if !same {
+                check_content(track, clip, &known)?;
+            }
+            if !in_place {
+                check_clip_shape(clip)?;
+            }
+            if let Some((prev, prev_in_place)) = previous
+                && !(in_place && prev_in_place && skipped == Some(0))
+            {
+                check_follows(track, prev, clip)?;
+            }
+            previous = Some((clip, in_place));
         }
         check_transitions(track)?;
     }
     Ok(())
 }
 
+/// What `clip` of `track` plays and its operations are valid.
+pub(crate) fn check_content(
+    track: &Track,
+    clip: &Clip,
+    known: impl Fn(&MediaId) -> bool,
+) -> Result<(), EditError> {
+    check_source(track, clip, known)?;
+    check_operations(clip.id, &clip.operations)
+}
+
+/// [`check_sequence`] for a clip put at the end of `track`, valid without it.
+pub(crate) fn check_last_clip(
+    track: &Track,
+    known: impl Fn(&MediaId) -> bool,
+) -> Result<(), EditError> {
+    let Some((last, rest)) = track.clips.split_last() else {
+        return Ok(());
+    };
+    check_content(track, last, known)?;
+    check_clip_shape(last)?;
+    rest.last()
+        .map_or(Ok(()), |before| check_follows(track, before, last))
+}
+
+/// `next` starts where `clip`, the one before it on `track`, ends, or later.
+fn check_follows(track: &Track, clip: &Clip, next: &Clip) -> Result<(), EditError> {
+    if clip.try_end()? > next.timeline_start {
+        return Err(EditError::Overlap {
+            track: track.id,
+            first: clip.id,
+            second: next.id,
+        });
+    }
+    Ok(())
+}
+
 /// A file clip names known media; a generator clip has no media and sits on a video track.
-fn check_source(track: &Track, clip: &Clip, known: &HashSet<MediaId>) -> Result<(), EditError> {
+fn check_source(
+    track: &Track,
+    clip: &Clip,
+    known: impl Fn(&MediaId) -> bool,
+) -> Result<(), EditError> {
     match &clip.generator {
-        None if !known.contains(&clip.media) => Err(EditError::NoSuchMedia(clip.media)),
+        None if !known(&clip.media) => Err(EditError::NoSuchMedia(clip.media)),
         None => Ok(()),
         Some(_) if track.kind != TrackKind::Video => Err(EditError::WrongTrackKind {
             track: track.id,
@@ -509,5 +569,80 @@ fn out_of_sync((clip, shift): (ClipId, Time), other: ClipId) -> EditError {
             moved: clip,
             partner: other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Edit, NewClip, Project};
+
+    /// Looking only at what changed finds exactly what looking at everything finds, whatever
+    /// was done to a valid sequence.
+    #[test]
+    fn checking_the_change_is_checking_everything() {
+        let f = |n: i64| FrameRate::FPS_24.time_of_frame(n);
+        let mut p = Project::new();
+        let media = p.add_media("a.mov");
+        let seq = p.add_sequence("s", FrameRate::FPS_24);
+        let track = p.apply(
+            seq,
+            Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: None,
+            },
+        );
+        let track = track.unwrap().track.unwrap();
+        for i in 0..12 {
+            // Half of the cuts have a gap after them.
+            let edit = Edit::Overwrite {
+                tracks: vec![track],
+                at: f(i * 20 + i / 2),
+                clip: NewClip::new(media, f(30), f(20)),
+            };
+            p.apply(seq, edit).unwrap();
+        }
+        let old = p.sequence(seq).unwrap().clone();
+        let mut state = 7_u64;
+        let mut random = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let (mut refused, mut fine) = (0, 0);
+        for _ in 0..4000 {
+            let mut new = old.clone();
+            let clips = &mut Arc::make_mut(&mut new.tracks[0]).clips;
+            for _ in 0..1 + random(3) {
+                let i = random(clips.len());
+                match random(8) {
+                    0 => clips[i].timeline_start += f(random(5) as i64 - 2),
+                    1 => clips[i].duration += f(random(4) as i64 - 2),
+                    2 => clips[i].duration = Time::ZERO,
+                    3 => clips[i].media = fc_core::MediaId(99),
+                    4 => clips[i].source_in = -f(1),
+                    5 => {
+                        clips.remove(i);
+                    }
+                    6 => {
+                        let clip = clips[i].clone();
+                        clips.insert(random(clips.len()), clip);
+                    }
+                    _ => clips.swap(i, random(12).min(i)),
+                }
+            }
+            let known = |id: &MediaId| p.media.iter().any(|m| m.id == *id);
+            let whole = check_sequence(None, &new, known);
+            assert_eq!(check_sequence(Some(&old), &new, known), whole);
+            match whole {
+                Ok(()) => fine += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(
+            refused > 1000 && fine > 200,
+            "{refused} refused, {fine} fine"
+        );
     }
 }

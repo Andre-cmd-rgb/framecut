@@ -522,7 +522,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let cache = super::super::LaneCache::build(p.sequence(0).unwrap(), |_| String::new());
+            let cache = super::super::LaneCache::build(p.sequence(0).unwrap(), Default::default());
             let lane = cache
                 .tracks
                 .iter()

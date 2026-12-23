@@ -175,11 +175,14 @@ impl LookTable {
         luts: &LutCache,
     ) -> bool {
         let entry = self.entries[look.0 as usize].as_ref();
-        // Its file may hold another LUT by now, or one at last.
+        // Its file may hold another LUT by now, or one at last. That one may even be let go of
+        // again: it is loaded once more.
         let lut = grade.and_then(|g| g.lut.as_deref());
         let has_lut = |a: &Appearance| {
-            let now = lut.and_then(|path| luts.peek(path));
-            now.is_none_or(|now| same_lut(a.grade.lut.as_ref().map(|l| &l.lut), now.as_ref()))
+            lut.is_none_or(|path| {
+                let now = luts.peek(path);
+                now.is_some_and(|now| same_lut(a.grade.lut.as_ref().map(|l| &l.lut), now.as_ref()))
+            })
         };
         entry.is_some_and(|a| a.source == source && a.rev == rev && has_lut(a))
     }
@@ -308,5 +311,33 @@ mod tests {
             b.lut_id(&Arc::new(Lut3d::identity(4).unwrap()))
         );
         assert_eq!(Arc::strong_count(&lut), 1, "old IDs don't pin LUT data");
+    }
+
+    #[test]
+    fn a_look_waits_for_the_lut_its_file_holds_now() {
+        let grade = GradeParams {
+            lut: Some("look.cube".into()),
+            ..GradeParams::default()
+        };
+        let luts = LutCache::default();
+        let old = Arc::new(Lut3d::identity(2).unwrap());
+        luts.insert("look.cube", Arc::clone(&old));
+        let table = LookTable {
+            entries: vec![Some(Arc::new(Appearance {
+                rev: 1,
+                source: SourceId(1),
+                color: crate::test_support::color_setup(),
+                grade: luts.settings(&grade),
+                lut_id: None,
+            }))],
+            ..LookTable::default()
+        };
+        let current =
+            |luts: &LutCache| table.is_current(LookIx(0), SourceId(1), (Some(&grade), 1), luts);
+        assert!(current(&luts));
+        luts.insert("look.cube", Arc::new(Lut3d::identity(2).unwrap()));
+        assert!(!current(&luts), "replaced");
+        // Replaced, and the new one let go of before it was shown.
+        assert!(!current(&LutCache::default()));
     }
 }

@@ -12,7 +12,7 @@
 //! on.
 
 use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
-use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
+use fc_timeline::{Edit, NewClip, Sequence, Track, TrackKind};
 use gpui::{ClickEvent, Context, Window};
 
 use crate::commands;
@@ -316,8 +316,8 @@ impl Workspace {
 
     /// Selects clips that were just placed, with the playhead at their end and in view.
     pub(crate) fn show_placed(&mut self, clips: Vec<ClipId>, cx: &mut Context<Self>) {
-        let placed = clips.iter().filter_map(|id| self.sequence().clip(*id));
-        let end = placed.map(Clip::timeline_end).max();
+        let placed = self.sequence().clips_of(&clips);
+        let end = placed.iter().map(|(_, c)| c.timeline_end()).max();
         self.selection = TimelineSelection::clips_from(clips);
         if let Some(end) = end {
             self.seek_timeline(end, cx);

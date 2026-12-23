@@ -18,8 +18,6 @@ pub struct Run {
     pub track: TrackId,
     pub media: MediaId,
     pub speed: Rational,
-    /// Its clips in timeline order: one, or split pieces that continue each other.
-    pub clips: Vec<ClipId>,
 }
 
 /// A title appearance: the parsed spec and its cache key, computed once.
@@ -94,17 +92,19 @@ impl Program {
     pub fn compile(seq: Arc<Sequence>, previous: Option<&Program>) -> Program {
         let rate = seq.frame_rate();
         let frames = seq.frames();
+        let clips = seq.tracks_of(TrackKind::Video).map(|t| t.clips().len());
+        let clips = clips.sum();
         let mut p = Program {
             id: ProgramId::next(),
             seq: Arc::clone(&seq),
             rate,
             frames,
             video_tracks: 0,
-            clips: HashMap::new(),
-            positions: HashMap::new(),
-            runs: Vec::new(),
+            clips: HashMap::with_capacity(clips),
+            positions: HashMap::with_capacity(clips),
+            runs: Vec::with_capacity(clips),
             titles: Arc::new(Vec::new()),
-            looks: Vec::new(),
+            looks: Vec::with_capacity(clips),
             problems: Vec::new(),
         };
         let mut appearances: HashMap<Arc<str>, TitleId> = HashMap::new();
@@ -117,17 +117,13 @@ impl Program {
                 let kind = match clip.source() {
                     ClipSource::Media(media) => {
                         let run = match open {
-                            Some((run, prev)) if continues(track, prev, clip) => {
-                                p.runs[run as usize].clips.push(clip.id);
-                                run
-                            }
+                            Some((run, prev)) if continues(track, prev, clip) => run,
                             _ => {
                                 p.runs.push(Run {
                                     id: RunId(clip.id.0),
                                     track: track.id(),
                                     media,
                                     speed: clip.speed,
-                                    clips: vec![clip.id],
                                 });
                                 (p.runs.len() - 1) as u32
                             }

@@ -403,7 +403,7 @@ mod tests {
         assert!(is_graded(clip(&p, id)));
 
         // A newer build added a field to the grade; editing keeps it.
-        let mut ops = clip(&p, id).operations.clone();
+        let mut ops = clip(&p, id).operations.to_vec();
         ops[1].params["highlights"] = serde_json::json!(0.3);
         p.apply(
             0,
