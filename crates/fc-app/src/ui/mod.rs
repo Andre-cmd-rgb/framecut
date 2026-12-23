@@ -11,6 +11,7 @@ pub mod import_strip;
 pub mod inspector;
 mod level_rows;
 pub mod media_browser;
+pub mod media_keys;
 pub mod menu;
 pub mod palette;
 pub mod panel;
@@ -974,7 +975,7 @@ impl Workspace {
                     self.frame_layout.media_width
                 };
                 let window_h = f32::from(window.viewport_size().height);
-                self.render_media_browser(grid, width, window_h, &theme, cx)
+                self.render_media_browser(grid, width, window_h, &theme, window, cx)
                     .into_any_element()
             }
             PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),

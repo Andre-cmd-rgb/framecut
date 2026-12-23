@@ -182,6 +182,7 @@ fn main() {
             cx.bind_keys(ui::text_input::key_bindings(cx));
             cx.bind_keys(ui::focus::key_bindings());
             cx.bind_keys(ui::value_keys::key_bindings());
+            cx.bind_keys(ui::media_keys::key_bindings());
             cx.bind_keys(ui::deliver::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
