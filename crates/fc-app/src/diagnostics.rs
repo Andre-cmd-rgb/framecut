@@ -5,8 +5,9 @@
 //!
 //! The report is built and written on a background thread: it reads and redacts megabytes of
 //! logs. By default every path, file and folder name, the user's and the computer's names and
-//! the names of the project's media are replaced with placeholders; the user may choose to
-//! keep them, and to add crash dumps (binary, never redacted).
+//! the names of the project's media, of recent projects and of the last export are replaced
+//! with placeholders; the user may choose to keep them, and to add crash dumps (binary, never
+//! redacted).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use fc_diag::{
     BundleOptions, BundleReport, CrashKind, DiagConfig, Diagnostics, LevelFilter, PreviousCrash,
     Redactor, SessionInfo,
 };
+
+use crate::settings::Settings;
 
 /// The environment variable that sets the log level (`error`, `warn`, `info`, `debug`,
 /// `trace`, `off`).
@@ -148,7 +151,7 @@ pub struct ReportExtras {
     pub settings: Option<PathBuf>,
     /// Machine and session facts: cores, power profile, open project's size.
     pub machine: String,
-    /// The project's media names, for the redactor.
+    /// The project's name and its media's, for the redactor.
     pub names: Vec<String>,
 }
 
@@ -161,11 +164,13 @@ pub fn write_report(
     dest: &Path,
 ) -> std::io::Result<BundleReport> {
     let mut bundle = diag.bundle();
+    let mut names = extras.names.clone();
     if let Some(settings) = &extras.settings {
         bundle.add_text_file("settings.json", settings);
+        names.extend(Settings::load(settings).names());
     }
     bundle.add_text("machine.txt", extras.machine.clone());
-    let redactor = redactor(computer_name().as_deref(), &extras.names);
+    let redactor = redactor(computer_name().as_deref(), &names);
     bundle.write_zip(dest, &bundle_options(dialog, redactor))
 }
 
@@ -248,7 +253,11 @@ mod tests {
             Diagnostics::start(config, SessionInfo::new("Framecut", "0.1.0", "TestOS")).unwrap();
         diag.logger().write_line("decoding C:\\Films\\Lagoon.mov");
         let settings = dir.path().join("settings.json");
-        std::fs::write(&settings, "{}").unwrap();
+        let kept = r#"{"recent": ["/films/Trip to Rome.framecut"],
+            "export": {"folder": "/films/Wedding Anna", "name": ["id", "Anna and Tom"]}}"#;
+        std::fs::write(&settings, kept).unwrap();
+        diag.logger()
+            .write_line("Trip to Rome was the last project");
         let extras = ReportExtras {
             settings: Some(settings),
             machine: "cores: 8".into(),
@@ -261,10 +270,13 @@ mod tests {
         assert!(report.files.contains(&"settings.json".to_string()));
         assert!(report.files.contains(&"machine.txt".to_string()));
         let zip = std::fs::read(&dest).unwrap();
-        assert!(
-            !zip.windows(b"Lagoon".len()).any(|w| w == b"Lagoon"),
-            "media names are redacted"
-        );
+        for name in ["Lagoon", "Rome", "Wedding", "Anna", "Tom"] {
+            let name = name.as_bytes();
+            assert!(
+                !zip.windows(name.len()).any(|w| w == name),
+                "media, project and film names are redacted"
+            );
+        }
         diag.end_session();
     }
 }

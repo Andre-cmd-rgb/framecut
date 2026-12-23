@@ -50,6 +50,7 @@ mod lut_files;
 mod media;
 mod media_bin;
 mod names;
+mod no_window;
 mod notice;
 mod paths;
 mod platform;
@@ -126,6 +127,7 @@ fn main() {
     // Before anything can load a DLL at run time.
     let dll_search = platform::harden_dll_search();
     let diag = diagnostics::start(platform::os_description());
+    no_window::install();
     if let Err(e) = dll_search {
         log::warn!("DLL search not restricted: {e}");
     }
@@ -228,11 +230,14 @@ fn main() {
             });
             cx.spawn(async move |cx| {
                 match opening.await {
-                    Ok(window) => cx.update(|cx| {
-                        cache_limits::start(paths::cache_dir(), cx);
-                        ui_bench::start(window, cx);
-                    }),
-                    Err(e) => log::error!("cannot open the main window: {e:#}"),
+                    Ok(window) => {
+                        no_window::opened();
+                        cx.update(|cx| {
+                            cache_limits::start(paths::cache_dir(), cx);
+                            ui_bench::start(window, cx);
+                        });
+                    }
+                    Err(e) => no_window::failed(quit_diag.as_ref(), &format!("{e:#}")),
                 }
                 // Quitting (the window closed, Quit, or Windows ending the session through
                 // GPUI) ends the session cleanly. Registered once the workspace exists, so it
