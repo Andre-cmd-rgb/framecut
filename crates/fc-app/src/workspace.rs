@@ -489,12 +489,6 @@ impl Workspace {
         });
         // Minimized or covered, the window is not drawn (GPUI asks for no frames) and the
         // viewer neither presents nor regrades.
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.exports_window_activated(cx);
-            }
-        })
-        .detach();
         let visibility = cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.set_on_screen(visibility.is_visible(), cx);
         });
@@ -505,6 +499,7 @@ impl Workspace {
             // Files may have been replaced or put back in another program.
             if window.is_window_active() {
                 this.look_at_sources(cx);
+                this.exports_window_activated(cx);
             }
         });
 
