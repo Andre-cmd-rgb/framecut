@@ -1171,11 +1171,13 @@ fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
     write("empty.mkv", video(), &|f| f.frames.clear());
     write("sound only.webm", video(), &|f| f.empty = vec![0]);
     write("sound only, unsaid.webm", video(), &|f| {
-        (f.description.duration = None, f.empty = vec![0]).1;
+        f.empty = vec![0];
+        f.description.duration = None;
         f.description.streams[1].start = secs(0);
     });
     write("start of a copy.mkv", video(), &|f| {
-        (f.frames.truncate(6), f.empty = vec![0]).1;
+        f.empty = vec![0];
+        f.frames.truncate(6);
         f.description.streams[1].duration = None;
     });
     write("nothing at all.mkv", video(), &|f| f.empty = vec![0, 1]);
