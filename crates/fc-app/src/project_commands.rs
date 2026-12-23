@@ -389,6 +389,8 @@ impl Workspace {
             let (result, backup, gone) = reading.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.open_task = None;
+                // Text typed meanwhile is a change too.
+                this.commit_title_draft(cx);
                 match result {
                     Ok(opened) if (this.file.id(), this.file.generation()) == before => {
                         this.finish_open(path, opened, window, cx)
@@ -626,9 +628,10 @@ impl Workspace {
                 // What the user asked to do next (quit, open or restore another project)
                 // leaves this one behind, and the file holds it only as it was when the save
                 // began: it goes ahead only if the open project is still the one saved and
-                // nothing changed since. A change made while it was written is asked about
-                // again, not lost.
+                // nothing changed since. A change made while it was written, or text typed, is
+                // asked about again, not lost.
                 if let Some(then) = then {
+                    self.commit_title_draft(cx);
                     let now = Snapshot::of(&self.project);
                     let dirty = self.file.is_dirty();
                     match project_save::after_save((file, snapshot), (self.file.id(), now), dirty) {

@@ -263,6 +263,8 @@ impl Workspace {
             let result = reading.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.open_task = None;
+                // Text typed meanwhile is a change too.
+                this.commit_title_draft(cx);
                 match result {
                     Ok(opened) if (this.file.id(), this.file.generation()) == before => {
                         this.finish_restore(recovery, opened, window, cx)
