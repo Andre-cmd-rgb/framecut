@@ -1200,6 +1200,18 @@ impl CursorPool {
         self.retain(|_| false);
     }
 
+    /// Closes every decoder the pool has, live runs' too, for a frame whose pictures can't all
+    /// have one at once: pictures decoded already stay, and the runs still to decode open
+    /// theirs again in the room that gives. Returns whether there were any.
+    pub(crate) fn close_decoders(&mut self) -> bool {
+        let before = self.sessions.len();
+        self.sessions.retain(|s| s.state == State::Opening);
+        self.stats.evictions += (before - self.sessions.len()) as u32;
+        self.forget_closed();
+        self.frames.sweep();
+        self.sessions.len() < before
+    }
+
     /// Closes idle and prepared sessions whose run and source `keep` rejects, and marks
     /// pending opens it rejects to be closed when their replies come: for a new timeline, keep
     /// the runs it still has on the sources they still resolve to. Sessions of live runs stay.
