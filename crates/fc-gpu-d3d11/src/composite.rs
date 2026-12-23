@@ -1065,7 +1065,8 @@ impl Renderer {
     /// reading and submitted, without waiting for the GPU. The frames it draws stay leased
     /// until [`Renderer::finish_rgba16`] has read it or [`Renderer::cancel_in_flight`]
     /// abandons it. Use [`Renderer::export_target`] (Rec.709 delivery without dither) as the
-    /// plan's target.
+    /// plan's target. A plan with a side there is nothing to draw for, which a preview shows
+    /// without it, is refused ([`RenderError::Incomplete`]) and leaves nothing in flight.
     pub fn begin_plan_rgba16(&mut self, plan: &FramePlan<'_>) -> Result<(), RenderError> {
         self.with_plan(plan, |r, c| r.begin_composition_rgba16(c))
     }
@@ -1073,7 +1074,11 @@ impl Renderer {
     /// [`Renderer::begin_plan_rgba16`] for a composition.
     pub fn begin_composition_rgba16(&mut self, c: &Composition<'_>) -> Result<(), RenderError> {
         self.begin_with((c.width, c.height), |r, rtv| {
-            r.draw_composition(c, rtv, OPAQUE_BLACK)
+            let stats = r.draw_composition(c, rtv, OPAQUE_BLACK)?;
+            match stats.missing {
+                0 => Ok(stats),
+                n => Err(RenderError::Incomplete(n)),
+            }
         })?;
         let mut held = std::mem::take(&mut self.in_flight.back_mut().expect("queued above").held);
         held.extend(self.drawn(c).map(Held::of));
