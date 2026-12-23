@@ -161,7 +161,7 @@ impl Workspace {
     }
 
     /// `clip` and, with linked selection, its partners.
-    pub(super) fn group(&self, clip: ClipId) -> Vec<ClipId> {
+    pub(crate) fn group(&self, clip: ClipId) -> Vec<ClipId> {
         if self.tl.linked {
             self.sequence().linked(clip)
         } else {

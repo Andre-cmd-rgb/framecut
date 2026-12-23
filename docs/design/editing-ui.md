@@ -892,6 +892,7 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `FadeInToPlayhead` / `FadeOutFromPlayhead` | `Clip: fade in to playhead` / `fade out from playhead` | |
 | `RemoveFades` / `ResetOpacity` / `ResetGain` | `Clip: remove fades` / `reset opacity` / `reset gain` | |
 | `ToggleWaveforms` | `Timeline: show waveforms (on / off)` | |
+| `CopyGrade` / `PasteGrade` | `Color: copy grade` / `paste grade` | `secondary-shift-c` / `secondary-shift-v` |
 | `ShowToolbox` | `Show toolbox` | |
 | `FocusTrackAbove` / `FocusTrackBelow` | `Focus track above` / `below` | `secondary-up` / `secondary-down` |
 | `RenameTrack` | `Track: rename` | `f2` |
@@ -956,3 +957,20 @@ Each chunk is one task for one agent, testable on its own. "Test" lists what `ca
 | 17 | **Engine-backed extras** (after the engine round) | Safe-area guides (`set_guides`), two-up (`show_pair`), slip drag in Trim mode | Guide rectangles from `SafeArea` and `layout`; guides hidden while playing; pair times for roll and slip |
 
 Suggested first wave: 1, then 2 and 3 together, then 4, 6, 7, 11 and 12 in parallel.
+
+---
+
+## 13. Copying and pasting — **must**
+
+The keys work in the `EDITOR` context, so in a text field `Ctrl+C`, `Ctrl+X` and `Ctrl+V` stay the field's own. None of them needs `AltGr` or a bracket, which an Italian keyboard can't type with `Ctrl`. What was copied is kept by Framecut itself, not on the system clipboard, and stays when another project is opened.
+
+### 13.1 A grade
+
+Code: `fc-app/src/grade_copy.rs`.
+
+- **Copy** takes the whole grade (balance, look, LUT, and fields a newer Framecut added) of the clip the Color inspector shows: the first selected video clip, else on the Color page the shot under the playhead. Not the input profile: it says how a file was recorded and belongs to the media.
+- **Paste** and **Reset** change every selected video clip as one undo step, or that one shot when none is selected. The pasted grade replaces the clip's own; its other effects stay.
+- The strip selects several shots as the media browser does: `Ctrl`-click adds or removes one, `Shift`-click takes every shot up to it. The shot being graded keeps its accent frame, the others get it at 55 %, and the header counts them (`· 5 selected`). A plain click goes to one shot again.
+- Right-click on a clip or on a shot: **Copy grade**, **Paste grade**, **Reset grade**. A row that can do nothing is disabled and its tooltip says why.
+
+Copy: `Copied the grade of {Coast}` · `Pasted the grade of {Coast} onto {4 clips}` with `Undo` · `Reset the grade of {Market}`. When nothing changes, why: `{Market} already has this grade`, `{Market} has no grade to copy`, `Only video clips have a grade, not titles, colors or sound`, `{V1} is locked. Unlock to change its grades`. Clips on a locked track stay as they are while the others change, and the message ends with `; {V1} is locked and left as before`.

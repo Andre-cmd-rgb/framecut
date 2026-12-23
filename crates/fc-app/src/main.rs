@@ -33,6 +33,7 @@ mod export_run;
 #[cfg(test)]
 mod film_test;
 mod grade;
+mod grade_copy;
 mod grading;
 mod held_keys;
 mod icons;

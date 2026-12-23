@@ -34,6 +34,7 @@ use crate::demo;
 use crate::devices::{DeviceReport, Devices, Playback, PlaybackEvents};
 use crate::edit_errors::{ErrorNames, edit_error_text};
 use crate::grade::{GradeEditor, GradeField};
+use crate::grade_copy::CopiedGrade;
 use crate::held_keys::HeldKeys;
 use crate::images::{HEAD_FRAME_BYTES, ImageCache, POSTER_BYTES, Picture};
 use crate::levels::LevelEditor;
@@ -273,6 +274,8 @@ pub struct Workspace {
     pub grade: GradeEditor,
     /// Grade slider tracks from the last layout, in window coordinates.
     pub grade_sliders: Rc<RefCell<HashMap<GradeField, Bounds<Pixels>>>>,
+    /// The grade to paste, whichever project it was copied in.
+    pub copied_grade: Option<CopiedGrade>,
     /// The inspector's opacity, gain and fade controls.
     pub levels: LevelEditor,
     /// The uncommitted change shown on the clips and in the viewer.
@@ -607,6 +610,7 @@ impl Workspace {
             library,
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
+            copied_grade: None,
             levels: LevelEditor::default(),
             live: LiveEdit::default(),
             title: TitleEditor::default(),
