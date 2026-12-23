@@ -153,6 +153,57 @@ mod tests {
         );
     }
 
+    /// From every place around the picture and in the window's corners, in windows down to the
+    /// smallest, tooltips of one line and of three are seen whole and not under the pointer.
+    #[test]
+    fn tooltips_near_the_edges_of_small_windows_are_seen_whole() {
+        let mut moved = 0;
+        for (window, video) in [
+            (size(px(960.), px(440.)), area(280., 72., 400., 160.)),
+            // Without the panels beside it.
+            (size(px(960.), px(440.)), area(0., 72., 960., 160.)),
+            (size(px(1440.), px(900.)), area(320., 72., 800., 450.)),
+            // On the Media page the viewer is at the window's right edge.
+            (size(px(1440.), px(900.)), area(780., 72., 660., 700.)),
+        ] {
+            for tip in [size(px(90.), px(26.)), size(px(436.), px(62.))] {
+                for x in (0..f32::from(window.width) as i32).step_by(9) {
+                    for y in (0..f32::from(window.height) as i32).step_by(7) {
+                        let pointer = point(px(x as f32), px(y as f32));
+                        if video.contains(&pointer) {
+                            continue; // Nothing of ours is there.
+                        }
+                        // As GPUI opens it: down and right of the pointer, or on its other
+                        // side where the window ends.
+                        let open = |at: Pixels, long: Pixels, end: Pixels| {
+                            let past = at + px(1.) + long > end;
+                            if past {
+                                (at - long - px(1.)).max(px(0.))
+                            } else {
+                                at + px(1.)
+                            }
+                        };
+                        let at = Bounds::new(
+                            point(
+                                open(pointer.x, tip.width, window.width),
+                                open(pointer.y, tip.height, window.height),
+                            ),
+                            tip,
+                        );
+                        let to = Bounds::new(beside(at, video, window), tip);
+                        let place = format!("{tip:?} at {pointer:?} in {window:?}: {to:?}");
+                        assert!(!to.intersects(&video), "over the video: {place}");
+                        assert!(!to.contains(&pointer), "under the pointer: {place}");
+                        let inside = Bounds::new(Point::default(), window);
+                        assert_eq!(to.intersect(&inside), to, "cut off: {place}");
+                        moved += usize::from(to != at);
+                    }
+                }
+            }
+        }
+        assert!(moved > 1000, "{moved}");
+    }
+
     #[test]
     fn a_tooltip_that_fits_nowhere_beside_the_video_stays() {
         let window = size(px(800.), px(500.));
