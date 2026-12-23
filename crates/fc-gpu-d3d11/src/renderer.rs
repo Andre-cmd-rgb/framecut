@@ -28,6 +28,7 @@ use windows::core::{IUnknown, Interface, PCSTR};
 
 use crate::assets::{Assets, create_lut_texture};
 use crate::composite::{Compositor, FileInput, Scratch};
+use crate::fills::FillPipeline;
 use crate::{D3d11Device, GRADE_HLSL, entry_points};
 
 #[derive(Debug)]
@@ -313,6 +314,8 @@ pub struct Renderer {
     pub(crate) submission: u64,
     /// The compositing pipeline, made on the first composite.
     pub(crate) compositor: Option<Compositor>,
+    /// What draws rectangles over a picture, made on the first one.
+    pub(crate) fills: Option<FillPipeline>,
     pub(crate) scratch: Scratch,
     readback_targets: Option<ReadbackTargets>,
     /// Pipelined export readback: pictures submitted and not yet read, oldest first, and
@@ -515,6 +518,7 @@ impl Renderer {
                 upload_sets_made: 0,
                 submission: 0,
                 compositor: None,
+                fills: None,
                 scratch: Scratch::default(),
                 readback_targets: None,
                 in_flight: VecDeque::new(),
@@ -1220,7 +1224,7 @@ impl Renderer {
 ///
 /// `staging` is a CPU-readable texture of this context with at least `out.len() / row_bytes`
 /// rows of `row_bytes` bytes.
-unsafe fn read_staging(
+pub(crate) unsafe fn read_staging(
     ctx: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     out: &mut [u8],

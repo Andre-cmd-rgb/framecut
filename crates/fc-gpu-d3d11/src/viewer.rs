@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use fc_media::DeviceLossKind;
 use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target};
-use fc_render::OutputEncoding;
+use fc_render::{OutputEncoding, ViewerGuides};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -114,6 +114,8 @@ struct Wanted {
     /// bound for ([`Target::surface`]).
     surface: u64,
     visible: bool,
+    /// Lines over the picture ([`Viewer::set_guides`]).
+    guides: Option<Arc<ViewerGuides>>,
     /// Draw the gap again, if one is shown.
     redraw: bool,
     /// Make a working swap chain, on a new device if this one is lost.
@@ -154,6 +156,12 @@ struct Chain {
     fail_resizes: u32,
     #[cfg(test)]
     presents: u32,
+    /// Read the picture back before it is presented, into `presented_picture`, for tests:
+    /// presenting discards the buffer.
+    #[cfg(test)]
+    capture: bool,
+    #[cfg(test)]
+    presented_picture: Option<crate::RgbaImage>,
 }
 
 impl Chain {
@@ -200,6 +208,10 @@ impl Chain {
             fail_resizes: 0,
             #[cfg(test)]
             presents: 0,
+            #[cfg(test)]
+            capture: false,
+            #[cfg(test)]
+            presented_picture: None,
         })
     }
 
@@ -292,6 +304,10 @@ impl Presenter {
             renderer.on_error(e.into())
         })?;
         let render = draw(renderer, &rtv)?;
+        #[cfg(test)]
+        if chain.capture {
+            chain.presented_picture = Some(crate::testing::read_target(renderer.device(), &rtv));
+        }
         let submitting = Instant::now();
         // An occluded window (`DXGI_STATUS_OCCLUDED`, a success) counts as presented: the
         // compositor shows the newest buffer when it is visible again.
@@ -794,6 +810,7 @@ impl Viewer {
                 size: INITIAL_SIZE,
                 surface: 0,
                 visible: false,
+                guides: None,
                 redraw: false,
                 repair: false,
                 repair_after: None,
@@ -883,9 +900,24 @@ impl Viewer {
         }
     }
 
+    /// Draws `guides` over the pictures that follow, or none. The current picture is asked for
+    /// again ([`Viewer::set_on_target_change`]) when that changes something. Pictures alone
+    /// have guides: not the background, and nothing that isn't presented here.
+    pub fn set_guides(&self, guides: Option<ViewerGuides>) {
+        let guides = guides.map(Arc::new);
+        let mut changed = false;
+        self.inner.ask(|wanted| {
+            changed = wanted.guides != guides;
+            wanted.guides = guides;
+        });
+        if changed {
+            self.inner.on_target_change.notify();
+        }
+    }
+
     /// Calls `listener` when the picture must be drawn again by whoever binds frame plans: the
-    /// target changed (size, quality step), the viewer is shown again, a swap chain that
-    /// failed works again, or a lost device was replaced. It then binds its retained frame
+    /// target changed (size, quality step), the guides did, the viewer is shown again, a swap
+    /// chain that failed works again, or a lost device was replaced. It then binds its retained frame
     /// with [`Viewer::target`] and shows it. Replaces any listener set before.
     ///
     /// Another [`Target::device`] than before means that the old device is lost: every frame
@@ -929,12 +961,12 @@ impl Viewer {
         let mut p = self.inner.presenter();
         let t = &plan.target;
         let size = (t.width, t.height);
-        let visible = {
+        let (visible, guides, window) = {
             let w = self.inner.wanted();
             if size != w.size || t.surface != w.surface || t.device != w.gpu.device.id() {
                 return Err(RenderError::TargetChanged);
             }
-            w.visible
+            (w.visible, w.guides.clone(), w.window)
         };
         p.gap = false;
         if !visible && p.can_skip() {
@@ -942,7 +974,13 @@ impl Viewer {
             return Ok(skipped(start));
         }
         self.inner.present(&mut p, size, start, |renderer, rtv| {
-            renderer.draw_plan(plan, rtv, BACKGROUND)
+            let stats = renderer.draw_plan(plan, rtv, BACKGROUND)?;
+            if let Some(guides) = guides
+                && stats.layers > 0
+            {
+                renderer.draw_guides(&guides, rtv, size, window)?;
+            }
+            Ok(stats)
         })
     }
 
@@ -1033,6 +1071,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
+    use fc_render::{Fill, GuideRect, GuideStyle};
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     };
@@ -1138,6 +1177,144 @@ mod tests {
         wait_until("the background at the new size", || {
             presented_size(&viewer) == Some((80, 60))
         });
+    }
+
+    /// What the next show presents.
+    fn presented(viewer: &Viewer, show: impl FnOnce(&Viewer)) -> crate::RgbaImage {
+        let capture = |on: bool| {
+            let mut p = viewer.inner.presenter();
+            let chain = p.chain.as_mut().unwrap_or_else(|e| panic!("{e}"));
+            chain.capture = on;
+            chain.presented_picture.take()
+        };
+        capture(true);
+        show(viewer);
+        capture(false).expect("a picture was presented")
+    }
+
+    fn guides() -> ViewerGuides {
+        let rect = |margin: f32, style| GuideRect {
+            x0: margin,
+            y0: margin,
+            x1: 1.0 - margin,
+            y1: 1.0 - margin,
+            style,
+        };
+        ViewerGuides {
+            rects: vec![
+                rect(0.035, GuideStyle::Outer),
+                rect(0.1, GuideStyle::Inner),
+                rect(0.3, GuideStyle::Selected),
+            ],
+            center_cross: true,
+            accent: [0.2, 0.6, 1.0],
+            line: 1.0,
+        }
+    }
+
+    /// `fills` over `picture` on the CPU.
+    fn with_fills(mut picture: crate::RgbaImage, fills: &[Fill]) -> crate::RgbaImage {
+        for f in fills {
+            for y in f.rect.y as u32..f.rect.y as u32 + f.rect.height {
+                for x in f.rect.x as u32..f.rect.x as u32 + f.rect.width {
+                    let at = ((y * picture.width + x) * 4) as usize;
+                    for (p, c) in picture.pixels[at..at + 3].iter_mut().zip(f.color) {
+                        let v = c * 255.0 + (1.0 - f.color[3]) * f32::from(*p);
+                        *p = v.round() as u8;
+                    }
+                }
+            }
+        }
+        picture
+    }
+
+    #[test]
+    fn guides_are_drawn_over_the_picture_and_leave_with_it() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        let (tx, changes) = mpsc::channel();
+        viewer.set_visible(true);
+        viewer.set_bounds(0, 0, 160, 90);
+        viewer.set_on_target_change(move || tx.send(()).unwrap());
+        let picture = |viewer: &Viewer| {
+            presented(viewer, |v| {
+                show(v).unwrap();
+            })
+        };
+        let bare = picture(&viewer);
+
+        // One redraw is asked for per change, on the target there is.
+        let target = viewer.target(OutputEncoding::Rec709);
+        viewer.set_guides(Some(guides()));
+        viewer.set_guides(Some(guides()));
+        assert_eq!(changes.try_iter().count(), 1);
+        assert_eq!(viewer.target(OutputEncoding::Rec709), target);
+
+        let lined = picture(&viewer);
+        let want = with_fills(bare.clone(), &guides().fills((160, 90), (160, 90)));
+        assert_ne!(want.pixels, bare.pixels);
+        // The two may round a half differently, once for each line over a pixel.
+        let off = lined.pixels.iter().zip(&want.pixels);
+        let off = off.map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(2), "{off:?}");
+        let pixel = |image: &crate::RgbaImage, x: usize, y: usize| {
+            let at = (y * image.width as usize + x) * 4;
+            <[u8; 3]>::try_from(&image.pixels[at..at + 3]).unwrap()
+        };
+        assert_eq!(pixel(&lined, 48, 40), [51, 153, 255], "the selected box");
+        assert_eq!(pixel(&lined, 60, 40), pixel(&bare, 60, 40));
+
+        // Neither a gap nor the pictures after it have any.
+        let gap = |v: &Viewer| {
+            v.show_gap().unwrap();
+        };
+        let background = presented(&viewer, gap).pixels;
+        let (pixels, _) = background.as_chunks::<4>();
+        assert!(pixels.iter().all(|p| *p == pixels[0]));
+        viewer.set_guides(None);
+        viewer.set_guides(None);
+        assert_eq!(changes.try_iter().count(), 1);
+        assert_eq!(picture(&viewer).pixels, bare.pixels);
+    }
+
+    /// The compositor stretches a reduced picture to the window: the lines stay where they are
+    /// and as wide as they can.
+    #[test]
+    fn guides_follow_the_size_and_quality_of_the_picture() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        viewer.set_visible(true);
+        let wide = ViewerGuides {
+            line: 4.0,
+            ..guides()
+        };
+        for (window, quality) in [
+            ((200, 100), PreviewQuality::Full),
+            ((90, 160), PreviewQuality::Full),
+            ((1600, 900), PreviewQuality::Reduced),
+        ] {
+            viewer.set_bounds(0, 0, window.0, window.1);
+            viewer.set_preview_quality(quality);
+            let size = quality.render_size(window);
+            let picture = |viewer: &Viewer| {
+                presented(viewer, |v| {
+                    show(v).unwrap();
+                })
+            };
+            viewer.set_guides(None);
+            let bare = picture(&viewer);
+            assert_eq!((bare.width, bare.height), size);
+            viewer.set_guides(Some(wide.clone()));
+            let want = with_fills(bare, &wide.fills(size, window));
+            let off = picture(&viewer);
+            let off = off.pixels.iter().zip(&want.pixels);
+            let off = off.map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(off <= Some(2), "{window:?} {quality:?}: {off:?}");
+        }
     }
 
     #[test]

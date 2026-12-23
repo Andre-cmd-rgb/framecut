@@ -16,7 +16,8 @@ use fc_render::{ColorSetup, GradeSettings, OutputEncoding, RenderLook};
 use fc_timeline::{Edit, Generator, Placement, Project, Sequence, TrackKind};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -25,7 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, w};
 
-use crate::D3d11Device;
+use crate::renderer::read_staging;
+use crate::{D3d11Device, RgbaImage};
 
 /// How long a test waits for something that should take milliseconds, on a busy machine.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
@@ -217,6 +219,39 @@ pub(crate) fn texture_bound(
     unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
         .ok()
         .and(tex)
+}
+
+/// The RGBA8 picture in `target`, read back.
+pub(crate) fn read_target(dev: &D3d11Device, target: &ID3D11RenderTargetView) -> RgbaImage {
+    // SAFETY: a copy of the target's texture into a CPU-readable one of the same shape, whose
+    // rows are read within the mapped pitch.
+    unsafe {
+        let texture: ID3D11Texture2D = target.GetResource().unwrap().cast().unwrap();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging = None;
+        (dev.device)
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+            .unwrap();
+        let staging = staging.unwrap();
+        let _context = dev.lock_context();
+        dev.context.CopyResource(&staging, &texture);
+        let row_bytes = desc.Width as usize * 4;
+        let mut pixels = vec![0; row_bytes * desc.Height as usize];
+        read_staging(&dev.context, &staging, &mut pixels, row_bytes).unwrap();
+        RgbaImage {
+            width: desc.Width,
+            height: desc.Height,
+            pixels,
+        }
+    }
 }
 
 /// A decoder surface without a texture, that says when it is let go.

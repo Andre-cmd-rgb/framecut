@@ -363,6 +363,25 @@ impl Scratch {
     }
 }
 
+/// The blend state for premultiplied over: D = L + (1 - L.a)·D for color and alpha alike.
+pub(crate) fn premultiplied_over(d: &ID3D11Device) -> Result<ID3D11BlendState, RenderError> {
+    let mut blend = D3D11_BLEND_DESC::default();
+    blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D11_BLEND_ONE,
+        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ONE,
+        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut over = None;
+    // SAFETY: a valid descriptor.
+    unsafe { d.CreateBlendState(&blend, Some(&mut over))? };
+    Ok(over.expect("blend state"))
+}
+
 impl Pipeline {
     /// Waits for the shader compiler if [`warm_compositing`] hasn't finished.
     pub(crate) fn new(d: &ID3D11Device) -> Result<Pipeline, RenderError> {
@@ -377,19 +396,6 @@ impl Pipeline {
         // SAFETY: bytecode compiled for vs_5_0.
         unsafe { d.CreateVertexShader(&code.vs, None, Some(&mut vs))? };
 
-        // Premultiplied over: D = L + (1 - L.a)·D for color and alpha alike.
-        let mut blend = D3D11_BLEND_DESC::default();
-        blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D11_BLEND_ONE,
-            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D11_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D11_BLEND_ONE,
-            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-            BlendOpAlpha: D3D11_BLEND_OP_ADD,
-            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-        let mut over = None;
         // The default rasterizer state with the scissor test on (and no culling).
         let raster = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID,
@@ -404,17 +410,14 @@ impl Pipeline {
             AntialiasedLineEnable: false.into(),
         };
         let mut scissor = None;
-        // SAFETY: valid descriptors.
-        unsafe {
-            d.CreateBlendState(&blend, Some(&mut over))?;
-            d.CreateRasterizerState(&raster, Some(&mut scissor))?;
-        }
+        // SAFETY: a valid descriptor.
+        unsafe { d.CreateRasterizerState(&raster, Some(&mut scissor))? };
         Ok(Pipeline {
             vs: vs.expect("vertex shader"),
             group: pixel(&code.group)?,
             group_finish: pixel(&code.group_finish)?,
             finish: pixel(&code.finish)?,
-            over: over.expect("blend state"),
+            over: premultiplied_over(d)?,
             scissor: scissor.expect("rasterizer state"),
             dummy_planes: dummy_plane_array(d)?,
             dummy_2d: create_texture_2d(d, (1, 1), DXGI_FORMAT_R16G16B16A16_UNORM, &[0; 8], 8)?,
