@@ -773,6 +773,13 @@ fn open_audio(
         if r < 0 {
             return Err(err("set up AAC encoder", r));
         }
+        // At a bit rate held on average (ABR), not in every moment: what differs between left
+        // and right (rooms, stereo music) is otherwise dropped where it is soft, however many
+        // bits there are.
+        let r = ffi::av_opt_set(c.priv_data, c"aac_rc".as_ptr(), c"abr".as_ptr(), 0);
+        if r < 0 {
+            return Err(err("set up AAC encoder", r));
+        }
         let r = ffi::avcodec_open2(enc.0, codec, ptr::null_mut());
         if r < 0 {
             return Err(err("open AAC encoder", r));

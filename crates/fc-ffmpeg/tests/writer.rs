@@ -433,6 +433,70 @@ fn sound_comes_back_as_it_was_written() {
     }
 }
 
+/// What differs between left and right is soft in most sound: a room around a voice. FFmpeg
+/// 9.1's AAC encoder lost a sixth of it at any bit rate while it held that in every moment.
+#[test]
+fn the_room_around_a_voice_comes_back() {
+    const RATE: usize = 48_000;
+    let len = 3 * RATE;
+    // A voice's overtones, gliding up and down.
+    let mut phase = 0.0;
+    let voice: Vec<f64> = (0..len)
+        .map(|n| {
+            let t = n as f64 / RATE as f64;
+            phase += (140.0 + 15.0 * (4.4 * t).sin()) / RATE as f64;
+            let sum =
+                |sum, k| sum + (std::f64::consts::TAU * phase * f64::from(k)).sin() / f64::from(k);
+            0.2 * (1..60).fold(0.0, sum)
+        })
+        .collect();
+    // Echoes, 16 dB softer, with the other sign on the other side.
+    let echoes = [(311, 0.8), (733, 0.6), (1201, -0.7), (1777, 0.5)];
+    let room = |n: usize| {
+        let echo =
+            |(late, level): (usize, f64)| n.checked_sub(late).map_or(0.0, |n| level * voice[n]);
+        0.16 * echoes.into_iter().map(echo).sum::<f64>()
+    };
+    let stereo: Vec<f32> = (0..len)
+        .flat_map(|n| [(voice[n] + room(n)) as f32, (voice[n] - room(n)) as f32])
+        .collect();
+    let mut s = spec(
+        VideoCodec::ProRes(ProResProfile::Proxy),
+        64,
+        64,
+        10,
+        ChromaSubsampling::Cs422,
+    );
+    s.audio.as_mut().unwrap().bitrate = 320_000;
+    let path = out_dir().join("room.mov");
+    let mut w = registry()
+        .create_writer(&path, &s, &EncodePreferences::default())
+        .unwrap();
+    let picture = Rgba16Picture {
+        width: 64,
+        height: 64,
+        pixels: &solid(64, 64, [0.5; 3]),
+    };
+    w.write_video(Time::ZERO, picture).unwrap();
+    w.write_audio(&stereo).unwrap();
+    w.finish().unwrap();
+
+    let (_, got) = every_channel(&path, AudioFormat::STEREO_48K);
+    assert_eq!(got.len(), stereo.len());
+    let (mut error, mut level) = (0.0, 0.0);
+    let sides = |s: &[f32]| -> Vec<f64> {
+        let (pairs, _) = s.as_chunks::<2>();
+        pairs.iter().map(|[l, r]| f64::from(l - r)).collect()
+    };
+    for (got, want) in sides(&got).into_iter().zip(sides(&stereo)) {
+        error += (got - want).powi(2);
+        level += want.powi(2);
+    }
+    let off = (error / level).sqrt();
+    assert!(off < 0.1, "the room is off by {off:.3} of its level");
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn video_times_must_advance() {
     let s = spec(
@@ -660,6 +724,13 @@ fn picture_times(path: &Path) -> (Vec<Time>, Option<Time>) {
 
 /// All samples of the first channel of `path`'s sound, and when they start.
 fn sound(path: &Path, format: AudioFormat) -> (Time, Vec<f32>) {
+    let (start, samples) = every_channel(path, format);
+    let one = samples.into_iter().step_by(format.channels.into());
+    (start, one.collect())
+}
+
+/// [`sound`] of all channels, interleaved.
+fn every_channel(path: &Path, format: AudioFormat) -> (Time, Vec<f32>) {
     let mut s = FfmpegProvider::new()
         .open_audio_with(path, 1, format, DamagePolicy::Report)
         .unwrap();
@@ -667,9 +738,10 @@ fn sound(path: &Path, format: AudioFormat) -> (Time, Vec<f32>) {
     while let Some(b) = s.next_block().unwrap() {
         let from = *start.get_or_insert(b.start);
         let rate = Rational::from_int(i64::from(format.sample_rate));
-        let at = from + Time::from_seconds(Rational::from_int(samples.len() as i64) / rate);
+        let frames = samples.len() / usize::from(format.channels);
+        let at = from + Time::from_seconds(Rational::from_int(frames as i64) / rate);
         assert_eq!(b.start, at, "sound has no gaps");
-        samples.extend(b.samples.iter().step_by(format.channels as usize));
+        samples.extend(b.samples.iter());
     }
     (start.expect("some sound"), samples)
 }
