@@ -479,6 +479,8 @@ impl Workspace {
         if applied && ripple && edge == Edge::In {
             // The frame under the playhead is the clip's first now: the playhead stays on it.
             self.return_playhead_to(origin);
+            // The start may be far to the left of what is in view: the clip would be gone.
+            self.reveal_playhead();
         }
     }
 
