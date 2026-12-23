@@ -933,17 +933,26 @@ unsafe fn rotation(par: *const ffi::AVCodecParameters) -> u16 {
     }
     // SAFETY: a live side data entry.
     let sd = unsafe { &*sd };
-    if sd.size < 9 * 4 || sd.data.is_null() {
+    if sd.size < size_of::<[i32; 9]>() || sd.data.is_null() {
         return 0;
     }
-    // `av_display_rotation_get` is counterclockwise; negate for the clockwise display turn.
     // SAFETY: display matrix side data holds nine i32 values (size checked).
-    let ccw = unsafe { ffi::av_display_rotation_get(sd.data as *const i32) };
-    if ccw.is_nan() {
+    upright(unsafe { sd.data.cast::<[i32; 9]>().read_unaligned() })
+}
+
+/// The clockwise turn that puts a picture shown through `matrix` upright.
+///
+/// A phone that mirrors its front camera flips the picture in the matrix, left to right on the
+/// screen. Mirrored pictures are shown as they were stored, but not upside down: the turn is
+/// where the matrix leaves the picture's top (its second column), which such a flip doesn't
+/// change. `av_display_rotation_get` goes by the picture's side, and calls a flip half a turn.
+fn upright(matrix: [i32; 9]) -> u16 {
+    let [a, b, _, c, d, ..] = matrix.map(i64::from);
+    if a * d == b * c {
         return 0;
     }
-    let cw = (-ccw).round() as i64;
-    (((cw % 360) + 360) % 360) as u16 / 90 * 90
+    let clockwise = (b as f64).atan2(d as f64).to_degrees().round() as i64;
+    clockwise.rem_euclid(360) as u16 / 90 * 90
 }
 
 /// From when on `st` is missing because its file is only `size` bytes long. The sample index of

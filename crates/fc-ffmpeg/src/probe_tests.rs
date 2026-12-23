@@ -13,7 +13,7 @@ use ffmpeg_next::ffi;
 
 use super::{
     ProbePath, probe, probe_full, probe_with_mode, read_before, replay_stream_info,
-    sample_microseconds,
+    sample_microseconds, upright,
 };
 
 /// RAII temporary directory removed when the test exits.
@@ -1295,6 +1295,59 @@ fn fast_probe_matches_full_with_a_timecode_track() {
     );
     assert_probes_equal(spec.filename, &fast, &full);
     assert_eq!(mode, ProbePath::Fast);
+}
+
+/// Turned pictures are turned back whether or not a phone mirrored them too, and nobody ends
+/// up on their head.
+#[test]
+fn mirrored_pictures_stay_upright() {
+    const ONE: i32 = 1 << 16;
+    let matrix = |a, b, c, d| [a * ONE, b * ONE, 0, c * ONE, d * ONE, 0, 0, 0, 1 << 30];
+    // Where the stored picture's right and bottom go on the screen, whose y points down.
+    let turns = [
+        (matrix(1, 0, 0, 1), 0),
+        (matrix(0, 1, -1, 0), 90),
+        (matrix(-1, 0, 0, -1), 180),
+        (matrix(0, -1, 1, 0), 270),
+    ];
+    for (m, turn) in turns {
+        // SAFETY: nine values, as it reads.
+        let ffmpeg = unsafe { ffi::av_display_rotation_get(m.as_ptr()) };
+        assert_eq!((-ffmpeg).rem_euclid(360.0) as u16, turn);
+        assert_eq!(upright(m), turn);
+        // The same with left and right of the screen swapped.
+        let mirrored = [-m[0], m[1], 0, -m[3], m[4], 0, 0, 0, 1 << 30];
+        assert_eq!(upright(mirrored), turn, "{turn} mirrored");
+    }
+    assert_eq!(upright([0; 9]), 0, "no picture at all");
+
+    // A recording held sideways and mirrored, as the file has it.
+    let dir = TempDir::new("probe-mirrored");
+    let spec = SynthFile {
+        filename: "mirrored.mov",
+        format: "mov",
+        video: Some(prores_noise(320, 192, 4)),
+        audio: None,
+    };
+    let Some(path) = generate_file(dir.path(), &spec, &Extras::default()) else {
+        eprintln!("skipping: no ProRes encoder");
+        return;
+    };
+    crate::testutil::edit(&path, |b| {
+        let track = b.windows(4).position(|w| w == b"tkhd").unwrap() + 4;
+        // After the times, the length and what else version 0 has.
+        assert_eq!(b[track], 0);
+        let first = track + 40;
+        assert_eq!(b[first..first + 4], ONE.to_be_bytes());
+        b[first..first + 4].copy_from_slice(&(-ONE).to_be_bytes());
+    });
+    let both = [
+        probe(&path, "test".into()).unwrap(),
+        probe_full(&path, "test".into()).unwrap(),
+    ];
+    for found in both {
+        assert_eq!(found.video().unwrap().1.rotation, 0);
+    }
 }
 
 /// Groups that only say one track refers to another (timed metadata describing a video
