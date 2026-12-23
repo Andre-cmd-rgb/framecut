@@ -591,6 +591,42 @@ fn thumbnails_follow_priority_power_and_cancellation() {
     assert_eq!(events.try_iter().count(), 1);
 }
 
+/// Another file is at a source's path for a while, and pictures are asked for before the
+/// catalog knows. They must not come back as the source's own once it is there again.
+#[test]
+fn a_picture_of_another_file_is_not_kept_as_the_source_s() {
+    let (folder, cache) = (TempDir::new("replaced"), TempDir::new("cache"));
+    let path = folder.join("shot.mov");
+    let shot = |luma| Fake {
+        color: rec709_tags(),
+        yuv: [luma, 128, 128],
+        ..Fake::video(64, 36, 4)
+    };
+    shot(235).write(&path);
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    let id = by_name(&catalog, "shot.mov");
+    let (registry, _) = fake_registry();
+    let (thumbs, events) = Thumbnailer::new(registry, Some(cache.path()), &on_battery());
+    let first_pixel = || {
+        let spec = catalog.thumbnail_spec(id, &s.profiles, None, ThumbnailSize::DEFAULT);
+        let _ticket = thumbs.request(spec.unwrap(), ThumbnailPriority::Visible);
+        thumbs.wait_idle();
+        match events.try_iter().last() {
+            Some(ThumbnailEvent::Ready { thumbnail, .. }) => thumbnail.rgba[0],
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let own = folder.join("elsewhere.mov");
+    std::fs::rename(&path, &own).unwrap();
+    shot(16).write(&path);
+    assert_eq!(first_pixel(), 0, "what is there now");
+    std::fs::rename(&own, &path).unwrap();
+    assert_eq!(first_pixel(), 255, "the source is back");
+}
+
 #[test]
 fn cancelling_an_import_finishes_promptly() {
     let (folder, cache) = (TempDir::new("cancel"), TempDir::new("cache"));

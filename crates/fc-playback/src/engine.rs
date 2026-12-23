@@ -2298,6 +2298,7 @@ mod tests {
     use fc_timeline::{Edit, NewClip, Project, TrackKind};
 
     use super::*;
+    use crate::resolve::AudioSource;
     use crate::test_support::source;
 
     const RATE: FrameRate = FrameRate::FPS_60;
@@ -2636,6 +2637,12 @@ mod tests {
         }
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
         }
     }
 
@@ -3919,6 +3926,12 @@ mod tests {
         }
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
         }
     }
 

@@ -1189,7 +1189,11 @@ impl ThumbShared {
                 }));
                 match res {
                     Ok(r) => r.map(|t| {
-                        let _ = self.cache.store(&key, &t);
+                        // Another file may be at the path by now: its picture must not be
+                        // found under this one's size and time once this one is back.
+                        if FileStamp::read(&job.spec.path).is_ok_and(|s| s == job.spec.stamp) {
+                            let _ = self.cache.store(&key, &t);
+                        }
                         (t, false)
                     }),
                     Err(panic) => {
