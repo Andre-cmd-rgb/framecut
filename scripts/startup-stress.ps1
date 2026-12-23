@@ -163,13 +163,16 @@ function Start-Once([string]$folder, [int]$limit) {
     }
     if ($null -ne $result.Code -and $result.Code -ne 0) {
         $result.Problem = "exit code $(Format-Code $result.Code) $($result.Problem)".Trim()
+    } elseif (-not $result.Problem -and $null -eq $result.Code) {
+        # PowerShell gives $null, not an error, for a property that can't be read.
+        $result.Problem = 'its exit code could not be read'
     } elseif (-not $result.Problem -and (Get-Session $folder) -notmatch 'ended cleanly') {
         $result.Problem = 'its log does not end cleanly'
     }
     return $result
 }
 function Format-Code($code) {
-    if ($null -eq $code) { return 'none (killed)' }
+    if ($null -eq $code) { return 'none' }
     return '0x{0:X8}' -f $code
 }
 function Format-Seconds($seconds) {
