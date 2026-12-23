@@ -27,10 +27,10 @@ use std::sync::mpsc::Receiver;
 
 use fc_catalog::import::verification_preferences;
 use fc_catalog::{
-    Catalog, CatalogEntry, IdentityCheck, IdentityDifference, ImportControl, ImportEvent,
-    ImportJob, ImportOptions, ImportedClip, Importer, PairingStatus, ProbeCache, SavedSource,
-    SourceFile, SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket,
-    Thumbnailer,
+    Catalog, CatalogEntry, FailureKind, IdentityCheck, IdentityDifference, ImportControl,
+    ImportEvent, ImportJob, ImportOptions, ImportedClip, Importer, PairingStatus, ProbeCache,
+    SavedSource, SourceFile, SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize,
+    ThumbnailTicket, Thumbnailer,
 };
 use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
@@ -40,6 +40,7 @@ use fc_render::PlaneSetup;
 use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
 
+use crate::imports::failure_reason;
 use crate::media::{Incomplete, MediaItem};
 use crate::profiles::color_note;
 use crate::work_shares::Asked;
@@ -793,6 +794,10 @@ pub fn unusable(file: &SourceFile) -> Option<String> {
     let desc = &file.description;
     match (desc.video(), desc.audio()) {
         (Some((_, video)), _) if PlaneSetup::for_layout(&video.pixel).is_some() => None,
+        // Nothing of them is there to tell, only the header.
+        (Some((_, video)), _) if video.pixel.bit_depth == 0 && desc.cut_off().is_some() => {
+            Some(failure_reason(Some(FailureKind::Damaged)).into())
+        }
         (Some((stream, video)), _) => {
             let kind = match &video.pixel {
                 p if p.alpha => "they have transparent parts".to_string(),
@@ -994,6 +999,17 @@ mod tests {
         assert!(rgb.contains("bgr24") && rgb.contains("Convert it"), "{rgb}");
         // A codec nothing decodes has no format to speak of.
         assert!(with(&|p| p.bit_depth = 0).contains("(prores)"));
+        // Neither has one of which only the file's header was copied.
+        let mut header = whole.clone();
+        for s in &mut header.description.streams {
+            s.cut_off = Some(Time::ZERO);
+            if let StreamKind::Video(v) = &mut s.kind {
+                v.pixel.bit_depth = 0;
+                v.pixel.format = "unknown".into();
+            }
+        }
+        let why = unusable(&header).expect("refused");
+        assert!(why.contains("incomplete"), "{why}");
 
         let mut sound = whole.clone();
         let is_sound = |k: &StreamKind| matches!(k, StreamKind::Audio(_));
