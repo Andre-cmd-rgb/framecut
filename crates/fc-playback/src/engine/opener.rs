@@ -16,6 +16,7 @@ use fc_media::DecodeControl;
 use fc_power::PreviewCeiling;
 
 use super::Shared;
+use crate::grade::same_lut;
 use crate::plan::{OpenJob, OpenReply, RunId, open_run};
 use crate::resolve::{ResolvedSource, SourceResolver};
 
@@ -293,10 +294,16 @@ pub(super) fn lut_loop(shared: &Shared) {
     let _gone = Gone(shared);
     while let Some(path) = shared.opener.next_lut() {
         // Unreadable is an answer too: the grade goes on without its LUT.
-        let _ = shared.luts.get(&path);
+        let before = shared.luts.peek(&path);
+        let now = shared.luts.get(&path);
+        let is_news = !before.is_some_and(|b| same_lut(b.as_ref(), now.as_ref()));
         {
             let mut desk = shared.opener.desk();
             desk.luts.retain(|p| *p != path);
+            if !is_news {
+                // Whoever waits for it asked before it was loaded first, and was told.
+                continue;
+            }
             desk.replies.push(Reply::LutLoaded);
         }
         shared.opener.answered.notify_all();

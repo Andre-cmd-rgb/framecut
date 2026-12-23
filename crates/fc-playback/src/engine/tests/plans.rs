@@ -827,6 +827,46 @@ fn a_lut_that_comes_back_is_used_from_the_next_seek_or_edit() {
     }
 }
 
+#[test]
+fn a_lut_replaced_on_disk_shows_when_the_user_is_back() {
+    let lut = lut_file("replaced.cube");
+    let mut tl = Tl::new(1);
+    let clip = tl.place(0, "a.mov", 0, 0, 6000);
+    let graded = GradeParams {
+        lut: Some(lut.clone()),
+        ..exposed(1.0)
+    };
+    tl.edit(Edit::SetOperations {
+        clip,
+        operations: vec![graded.to_operation(1)],
+    });
+    let r = rig();
+    tl.set(&r);
+    shown_first(&r);
+    let decoded = r.counts.decoded.load(Ordering::SeqCst);
+    let shared = &r.engine.shared;
+    let loaded = || {
+        let st = shared.lock();
+        let stage = st.stage.as_ref().unwrap();
+        let look = stage.looks.get(stage.program.look_of(clip).unwrap());
+        Arc::clone(&look.unwrap().grade.lut.as_ref().unwrap().lut)
+    };
+    // Most of the time nothing changed: nothing is read or drawn again.
+    let first = loaded();
+    r.engine.look_at_luts();
+    wait_until("the look at the file", || !shared.opener.loads_lut(&lut));
+    assert!(!shared.lock().redraw && Arc::ptr_eq(&loaded(), &first));
+
+    let mut text = std::fs::read_to_string(&lut).unwrap();
+    text.insert_str(0, "TITLE \"new\"\n");
+    std::fs::write(&lut, text).unwrap();
+    r.engine.look_at_luts();
+    r.screen.wait(|s| s.len() == 2);
+    assert_eq!(loaded().title(), Some("new"));
+    assert_eq!(r.counts.decoded.load(Ordering::SeqCst), decoded);
+    let _ = std::fs::remove_file(lut);
+}
+
 // ----------------------------------------------------------------------------------------
 // Edits while playing
 // ----------------------------------------------------------------------------------------

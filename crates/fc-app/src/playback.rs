@@ -526,6 +526,11 @@ impl PlaybackHub {
         }
     }
 
+    /// Shows the LUT files as they are now, if another program replaced one.
+    pub fn look_at_luts(&self) {
+        self.engine.look_at_luts();
+    }
+
     /// Calls `listener` from the engine's threads when what the viewer shows changes: at once,
     /// also when no position comes with it (a frame passed in a drag, the paused picture drawn
     /// again by a viewer that works again). Not for every frame. It must not wait.

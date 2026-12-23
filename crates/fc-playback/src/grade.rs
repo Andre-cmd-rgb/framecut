@@ -6,11 +6,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::SystemTime;
 
 use fc_color::{CubeLut, Look, Lut3d};
 use fc_render::{GradeSettings, LutInput, LutSetup};
 use fc_timeline::Operation;
+
+use crate::resolve::FileVersion;
 use serde::{Deserialize, Serialize};
 
 pub const GRADE_KIND: &str = "framecut.grade";
@@ -73,9 +74,9 @@ impl GradeParams {
     }
 }
 
-/// Loads LUT files once and shares them. One that can't be used is tried again once its file
-/// is there or has changed. No lock is held while a file is read: a thread that must not wait
-/// asks with [`LutCache::try_settings`].
+/// Loads LUT files once and shares them, and again when a file has changed. No lock is held
+/// while a file is looked at or read: a thread that must not wait asks with
+/// [`LutCache::try_settings`].
 #[derive(Debug, Default)]
 pub struct LutCache {
     luts: Mutex<HashMap<PathBuf, Loaded>>,
@@ -86,17 +87,21 @@ pub struct LutCache {
 
 #[derive(Debug)]
 enum Loaded {
-    Lut(Arc<Lut3d>),
-    /// What was there when it could not be used.
-    Failed(FileState),
+    /// An export's: it stays, whatever the file holds.
+    Kept(Arc<Lut3d>),
+    File {
+        /// The last one the file held, if it ever held one.
+        lut: Option<Arc<Lut3d>>,
+        /// What was there when it was read last.
+        version: Option<FileVersion>,
+        /// Whether that was a LUT.
+        usable: bool,
+    },
 }
 
-/// A file's size and modified time; `None` without a file.
-type FileState = Option<(u64, Option<SystemTime>)>;
-
-fn file_state(path: &Path) -> FileState {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+/// Whether both are the same loaded LUT, or none.
+pub(crate) fn same_lut(a: Option<&Arc<Lut3d>>, b: Option<&Arc<Lut3d>>) -> bool {
+    a.map(Arc::as_ptr) == b.map(Arc::as_ptr)
 }
 
 /// Ends the load of a file when dropped, even by a panic, so nobody waits for it for ever.
@@ -119,44 +124,61 @@ impl LutCache {
     /// LUTs once, strictly, and keeps them for the whole job.
     pub fn insert(&self, path: impl Into<PathBuf>, lut: Arc<Lut3d>) {
         let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(path.into(), Loaded::Lut(lut));
+        map.insert(path.into(), Loaded::Kept(lut));
     }
 
-    /// The LUT in the file at `path`, loaded now if it wasn't yet (waiting when another thread
-    /// is loading it). `None` when it can't be read or holds no 3D LUT; the file is looked at
-    /// again the next time.
+    /// The LUT in the file at `path`, read now if it wasn't yet or has changed since (waiting
+    /// when another thread is reading it). While the file is gone or holds no 3D LUT (another
+    /// program may be writing it), the one it held before; `None` if there was none.
     pub fn get(&self, path: &Path) -> Option<Arc<Lut3d>> {
         let mut loading = self.loading.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
-        loop {
-            match self.peek(path) {
-                Some(Some(lut)) => return Some(lut),
-                // The thread that was loading it has just looked.
-                Some(None) if waited => return None,
-                _ => {}
-            }
-            if loading.insert(path.to_path_buf()) {
-                break;
-            }
+        while !loading.insert(path.to_path_buf()) {
             loading = self.loaded.wait(loading).unwrap_or_else(|e| e.into_inner());
             waited = true;
         }
         drop(loading);
         let _done = Loading { cache: self, path };
-        // Looked at before the file is read: one replaced meanwhile is tried again.
-        let state = file_state(path);
-        if matches!(self.luts().get(path), Some(Loaded::Failed(then)) if *then == state) {
-            return None;
+        if waited && let Some(lut) = self.peek(path) {
+            // The thread that was loading it has just looked.
+            return lut;
         }
-        let (loaded, lut) = match CubeLut::load(path) {
-            Ok(CubeLut::ThreeD(l)) => {
-                let lut = Arc::new(l);
-                (Loaded::Lut(Arc::clone(&lut)), Some(lut))
-            }
-            _ => (Loaded::Failed(state), None),
+        // Looked at before the file is read: one replaced meanwhile is read again.
+        let version = FileVersion::read(path);
+        let before = match self.luts().get(path) {
+            Some(Loaded::Kept(lut)) => return Some(Arc::clone(lut)),
+            Some(Loaded::File {
+                lut, version: then, ..
+            }) if *then == version => return lut.clone(),
+            Some(Loaded::File { lut, .. }) => lut.clone(),
+            None => None,
+        };
+        let read = match CubeLut::load(path) {
+            Ok(CubeLut::ThreeD(l)) => Some(Arc::new(l)),
+            _ => None,
+        };
+        let usable = read.is_some();
+        let lut = read.or(before);
+        let loaded = Loaded::File {
+            lut: lut.clone(),
+            version,
+            usable,
         };
         self.luts().insert(path.to_path_buf(), loaded);
         lut
+    }
+
+    /// Every file loaded so far, or tried.
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        self.luts().keys().cloned().collect()
+    }
+
+    /// Whether the file at `path` held no LUT when it was read last.
+    pub(crate) fn has_failed(&self, path: &Path) -> bool {
+        matches!(
+            self.luts().get(path),
+            Some(Loaded::File { usable: false, .. })
+        )
     }
 
     /// Keeps the file at `path` from being loaded until the answer is dropped.
@@ -175,8 +197,8 @@ impl LutCache {
     /// file or waits.
     pub(crate) fn peek(&self, path: &Path) -> Option<Option<Arc<Lut3d>>> {
         self.luts().get(path).map(|loaded| match loaded {
-            Loaded::Lut(lut) => Some(Arc::clone(lut)),
-            Loaded::Failed(_) => None,
+            Loaded::Kept(lut) => Some(Arc::clone(lut)),
+            Loaded::File { lut, .. } => lut.clone(),
         })
     }
 
@@ -302,6 +324,30 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let again = cache.get(&path).expect("kept");
         assert!(Arc::ptr_eq(&lut, &again), "loaded once");
+    }
+
+    #[test]
+    fn a_lut_replaced_on_disk_is_read_again() {
+        let path = std::env::temp_dir().join(format!("framecut-new-{}.cube", std::process::id()));
+        let write = |v: &str| {
+            let rows = format!("{v} {v} {v}\n").repeat(8);
+            std::fs::write(&path, format!("TITLE \"{v}\"\nLUT_3D_SIZE 2\n{rows}")).unwrap();
+        };
+        let cache = LutCache::default();
+        write("0.0");
+        let old = cache.get(&path).unwrap();
+        // Half written: the old one until all of it is there.
+        std::fs::write(&path, "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+        assert!(Arc::ptr_eq(&cache.get(&path).unwrap(), &old));
+        assert!(cache.has_failed(&path));
+        write("0.123456");
+        let new = cache.get(&path).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new), "the old LUT is kept");
+        assert!(!cache.has_failed(&path));
+        // An export keeps the one it started with.
+        cache.insert(&path, Arc::clone(&old));
+        assert!(Arc::ptr_eq(&cache.get(&path).unwrap(), &old));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

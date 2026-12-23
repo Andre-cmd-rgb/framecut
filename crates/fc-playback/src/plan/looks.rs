@@ -10,7 +10,7 @@ use fc_render::{ColorSetup, GradeSettings};
 
 use super::program::next_rev;
 use super::{Input, LookIx, Program, ProgramId, Slot, SourceEntry, SourceId, Sources};
-use crate::grade::{GradeParams, LutCache};
+use crate::grade::{GradeParams, LutCache, same_lut};
 
 /// Identity of a loaded 3D LUT's contents, for a backend's LUT cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,13 +175,13 @@ impl LookTable {
         luts: &LutCache,
     ) -> bool {
         let entry = self.entries[look.0 as usize].as_ref();
-        // Made while its LUT couldn't be read, which is there now.
+        // Its file may hold another LUT by now, or one at last.
         let lut = grade.and_then(|g| g.lut.as_deref());
-        let lacks_lut = |a: &Appearance| {
-            a.grade.lut.is_none()
-                && lut.is_some_and(|path| matches!(luts.peek(path), Some(Some(_))))
+        let has_lut = |a: &Appearance| {
+            let now = lut.and_then(|path| luts.peek(path));
+            now.is_none_or(|now| same_lut(a.grade.lut.as_ref().map(|l| &l.lut), now.as_ref()))
         };
-        entry.is_some_and(|a| a.source == source && a.rev == rev && !lacks_lut(a))
+        entry.is_some_and(|a| a.source == source && a.rev == rev && has_lut(a))
     }
 
     /// `settings` turns a grade into settings, or says `None` to keep the look the clip has.

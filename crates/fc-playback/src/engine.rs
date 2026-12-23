@@ -912,6 +912,14 @@ impl Engine {
         self.change_grades(|st| st.grades.end(st.timeline_gen));
     }
 
+    /// Another program may have replaced LUT files: looks at those of the grades so far, off
+    /// this thread, and shows what they hold now.
+    pub fn look_at_luts(&self) {
+        for lut in self.shared.luts.files() {
+            self.shared.opener.load_lut(lut);
+        }
+    }
+
     /// Shows every clip without its grade (and without previewed ones), to compare.
     pub fn set_grade_bypass(&self, bypass: bool) {
         self.change_grades(|st| {

@@ -100,11 +100,14 @@ fn in_use_text(used: &[(String, usize)]) -> String {
 }
 
 impl Workspace {
-    /// The user came back to the window: looks whether the project's files are still what was
-    /// read. One look at a time; it ends on its own.
+    /// The user came back to the window: looks whether the project's files, LUTs included, are
+    /// still what was read. One look at a time; it ends on its own.
     pub(crate) fn look_at_sources(&mut self, cx: &mut Context<Self>) {
         if self.bin.missing_lut.is_some() {
             self.check_luts(cx);
+        }
+        if let Some(hub) = &self.hub {
+            hub.look_at_luts();
         }
         let watched: Vec<Watched> = self
             .media

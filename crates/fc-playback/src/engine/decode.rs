@@ -928,10 +928,11 @@ impl<'a> Decoder<'a> {
     }
 
     /// Has the opener look again for the program's LUTs that couldn't be read, after an edit, a
-    /// seek or a start: their files may be there by now.
+    /// seek or a start: their files may be there by now. ([`Engine::look_at_luts`] looks for
+    /// changed ones.)
     fn look_for_luts(&self, program: &Program) {
         for lut in program.grades().filter_map(|g| g.lut.as_ref()) {
-            if matches!(self.shared.luts.peek(lut), Some(None)) {
+            if self.shared.luts.has_failed(lut) {
                 self.shared.opener.load_lut(lut.clone());
             }
         }
