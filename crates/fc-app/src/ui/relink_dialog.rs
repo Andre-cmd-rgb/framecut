@@ -66,6 +66,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let media = row.media;
+        let none_found = row
+            .none_found()
+            .filter(|_| row.options.is_empty() && !searching);
         let options = row.options.iter().enumerate().map(|(i, o)| {
             dialog::choice(
                 ("relink-option", media.0 * 1000 + i as u64),
@@ -134,18 +137,13 @@ impl Workspace {
                     ),
             )
             .children(options)
-            .when(row.options.is_empty() && !searching, |d| {
+            .when_some(none_found, |d, text| {
                 d.child(
                     div()
                         .px_2()
                         .text_size(px(TEXT_XS))
                         .text_color(theme.text_dim)
-                        .child(match row.incomplete {
-                            true => {
-                                "No whole copy found yet. Search the folder or disk it may be on."
-                            }
-                            false => "Not found yet. Search the folder or disk it may be on.",
-                        }),
+                        .child(text),
                 )
             })
             .when_some(row.error.clone(), |d, e| {

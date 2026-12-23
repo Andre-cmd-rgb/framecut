@@ -213,6 +213,15 @@ impl RelinkRow {
         row
     }
 
+    /// What to say while there is no file to offer. A file that is fine needs none.
+    pub fn none_found(&self) -> Option<&'static str> {
+        match (self.incomplete, self.in_use) {
+            (true, _) => Some("No whole copy found yet. Search the folder or disk it may be on."),
+            (false, false) => Some("Not found yet. Search the folder or disk it may be on."),
+            (false, true) => None,
+        }
+    }
+
     /// Whether `option` would change nothing about what is wrong.
     fn is_pointless(&self, option: &RelinkOption) -> bool {
         let same = option.identical && !option.longer;
@@ -1151,6 +1160,7 @@ mod tests {
         item.state = SourceState::Ready;
         assert!(!review.sources_changed(&HashSet::new(), std::slice::from_ref(&item), &project));
         assert_eq!((review.rows.len(), &review.message), (1, &None));
+        assert!(review.rows[0].none_found().is_some());
 
         // Another file has taken its place: that is said, it can be chosen, and the source is
         // looked for once more.
@@ -1168,6 +1178,7 @@ mod tests {
         let mut review = open(&item);
         assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
         assert_eq!(review.rows.len(), 1);
+        assert_eq!(review.rows[0].none_found(), None, "nothing is missing");
         // Removed from the project.
         assert!(!review.sources_changed(&changed, &[], &project));
         assert!(review.rows.is_empty());
