@@ -32,6 +32,11 @@ const MIN_PREROLL_SAMPLES: i64 = 2048;
 /// it, which at the lowest usual bit rates is several frames back.
 const MP3_PREROLL_FRAMES: i64 = 10;
 
+/// Opus samples (it always has 48 a millisecond) decoded before a seek target. A frame says how
+/// much louder or quieter it is than the one before. After the 80 ms that files ask for, a tone
+/// can still be off by a sixth, and by 1/14 of that with every 80 ms more.
+const OPUS_PREROLL_SAMPLES: i64 = 4 * 3840;
+
 /// How much further back, in seconds, a seek is made again that landed after its target, or where nothing
 /// says when the sound is. Ogg pages, which carry the times, last a second.
 const FURTHER_BACK: i64 = 2;
@@ -212,6 +217,8 @@ impl FfmpegAudioSession {
             let overlap = if codec == ffi::AVCodecID::AV_CODEC_ID_MP3 as i32 {
                 // Containers that aren't MP3 files needn't say how long its frames are.
                 MP3_PREROLL_FRAMES * i64::from(par.frame_size.max(1152))
+            } else if codec == ffi::AVCodecID::AV_CODEC_ID_OPUS as i32 {
+                OPUS_PREROLL_SAMPLES
             } else {
                 2 * i64::from(par.frame_size)
             };
@@ -788,8 +795,8 @@ mod tests {
     #[test]
     fn a_seek_in_matroska_lands_on_the_sample() {
         use crate::testutil::tone_in;
-        // Frames of 85.33 ms.
-        for (encoder, frame, near) in [(c"flac", 4096, 0.0)] {
+        // Frames of 85.33 ms, and of 20 ms after a first one that is cut to 13.5.
+        for (encoder, frame, near) in [(c"flac", 4096, 0.0), (c"libopus", 0, 1e-3)] {
             let name = format!("rounded-{frame}.mka");
             let Some(file) = tone_in(encoder, frame, c"matroska", &name) else {
                 continue;
