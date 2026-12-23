@@ -1046,8 +1046,23 @@ impl Workspace {
     /// Applies one edit as one undo step. Says why in the status bar and returns `None` if
     /// refused.
     pub fn apply_edit(&mut self, edit: Edit, cx: &mut Context<Self>) -> Option<Created> {
+        self.apply_edit_as(None, edit, cx)
+    }
+
+    /// [`Workspace::apply_edit`], where undo calls the step `label` if one is given: what the
+    /// user did, when that isn't what the edit is called.
+    pub fn apply_edit_as(
+        &mut self,
+        label: Option<&'static str>,
+        edit: Edit,
+        cx: &mut Context<Self>,
+    ) -> Option<Created> {
         self.commit_title_draft(cx);
-        match self.project.apply(self.seq, edit.clone()) {
+        let applied = match label {
+            Some(label) => self.project.apply_as(label, self.seq, edit.clone()),
+            None => self.project.apply(self.seq, edit.clone()),
+        };
+        match applied {
             Ok(created) => {
                 self.after_project_change(cx);
                 if let Some(text) = crate::transitions::removed_notice(&edit, &created) {

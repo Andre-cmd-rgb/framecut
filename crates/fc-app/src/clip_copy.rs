@@ -361,7 +361,7 @@ impl Workspace {
             with_linked: false,
         };
         // Refused (a locked track), what was copied before is still there to paste.
-        let Some(created) = self.apply_edit(edit, cx) else {
+        let Some(created) = self.apply_edit_as(Some("Cut"), edit, cx) else {
             return;
         };
         self.selection.clear();
@@ -479,7 +479,7 @@ impl Workspace {
             return;
         };
         let (edit, how) = duplicate(seq, copied.clipping, start);
-        let Some(created) = self.apply_edit(edit, cx) else {
+        let Some(created) = self.apply_edit_as(Some("Duplicate"), edit, cx) else {
             return;
         };
         self.show_placed(created.clips.clone(), cx);

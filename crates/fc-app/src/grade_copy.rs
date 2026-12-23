@@ -162,6 +162,7 @@ impl Workspace {
             return;
         };
         self.change_grades(
+            "Paste grade",
             |clip| copied.edit(clip),
             &format!("Pasted the grade of {} onto", copied.from),
             |n| match n {
@@ -175,6 +176,7 @@ impl Workspace {
     /// Takes the grade off every selected video clip, else the shot being graded.
     pub fn reset_grade(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.change_grades(
+            "Reset grade",
             |clip| grade_edit(clip, &GradeParams::default()),
             "Reset the grade of",
             |n| match n {
@@ -185,10 +187,12 @@ impl Workspace {
         );
     }
 
-    /// Changes the grade of the clips meant as one undo step and says what was done: `done`
-    /// before what the clips are called, or `unchanged` after it when `edit` changes none.
+    /// Changes the grade of the clips meant as one undo step called `label` and says what was
+    /// done: `done` before what the clips are called, or `unchanged` after it when `edit`
+    /// changes none.
     fn change_grades(
         &mut self,
+        label: &'static str,
         edit: impl Fn(&Clip) -> Option<Edit>,
         done: &str,
         unchanged: impl Fn(usize) -> &'static str,
@@ -220,7 +224,7 @@ impl Workspace {
         let text = format!("{done} {}{left_alone}", self.called(&changed));
         // Comparing with the ungraded picture would hide the change.
         self.set_grade_bypass(false);
-        if self.apply_edit(step, cx).is_some() {
+        if self.apply_edit_as(Some(label), step, cx).is_some() {
             let notice = Notice::info(text).with_action("Undo", Workspace::undo);
             self.show_notice(notice, cx);
         }
