@@ -111,6 +111,37 @@ fn whole_movies_in_fragments_are_not_cut_off() {
     }
 }
 
+/// The last picture is the last whole one, also when the file ends in a keyframe, or in the
+/// second picture of all.
+#[test]
+fn a_file_ends_with_its_last_whole_picture() {
+    let clips = [
+        (Container::Avi, Encoder::H264),
+        (Container::Mov, Encoder::H264),
+        (Container::Mov, Encoder::ProRes),
+        (Container::Mxf, Encoder::ProRes),
+    ];
+    for (container, encoder) in clips {
+        let clip = Clip {
+            container,
+            ..Clip::new(encoder)
+        };
+        let Some(whole) = clip.write(&format!("last-whole-{container:?}")) else {
+            continue;
+        };
+        let bytes = std::fs::read(&*whole).unwrap();
+        let all = packets(&whole, 0);
+        let extension = whole.extension().unwrap().to_str().unwrap();
+        let cut = TempFile::new(&format!("last-whole-part.{extension}"));
+        for (i, p) in all.iter().enumerate().skip(1) {
+            std::fs::write(&*cut, &bytes[..p.pos + p.size / 2]).unwrap();
+            let found = crate::times::stream_times(&cut, 0, None).unwrap();
+            let last = at(i as i64 - 1);
+            assert_eq!(found.last, last, "{container:?}, {encoder:?}, picture {i}");
+        }
+    }
+}
+
 /// Why these aren't said to be cut off: what is left of them is a whole file, as long as its
 /// pictures go. The catalog takes a length the stream declares, or measures it as here.
 #[test]

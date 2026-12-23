@@ -32,7 +32,7 @@ struct Span {
     first: Option<i64>,
     /// Latest pts and that packet's duration.
     last: Option<(i64, i64)>,
-    /// A picture was shown of a group read from its keyframe on.
+    /// A whole picture was shown of a group read from its keyframe on.
     group: bool,
 }
 
@@ -83,21 +83,21 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
         let p = unsafe { &*packet.as_ptr() };
         let pts = if p.pts != NOPTS { p.pts } else { p.dts };
         let shown = pts != NOPTS && p.flags & ffi::AV_PKT_FLAG_DISCARD == 0;
+        let whole = p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0;
         if p.flags & ffi::AV_PKT_FLAG_KEY != 0 {
             started = true;
             keyframes += 1;
             if one_group && keyframes > 1 {
                 // The next group starts here; it can still be the latest picture.
-                if shown && span.last.is_none_or(|(l, _)| pts > l) {
+                if shown && whole && span.last.is_none_or(|(l, _)| pts > l) {
                     span.last = Some((pts, p.duration));
                 }
                 return Ok(span);
             }
         }
         if shown {
-            let whole = p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0;
             span.add(pts, p.duration, whole);
-            span.group |= started;
+            span.group |= started && whole;
         }
         // No picture is shown before it is decoded.
         if one_group
