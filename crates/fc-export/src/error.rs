@@ -30,7 +30,7 @@ pub enum ExportError {
     Decode { path: PathBuf, message: String },
     #[error("rendering: {0}")]
     Render(String),
-    #[error("writing: {0}")]
+    #[error("{}", writing(.0))]
     Write(#[from] MediaError),
     /// The file was written but doesn't match what was asked for; it was deleted.
     #[error("the written file failed validation: {0}")]
@@ -43,6 +43,21 @@ pub enum ExportError {
     },
     #[error("export cancelled")]
     Cancelled,
+}
+
+/// A disk that filled up while the export ran is said in words, before the long path.
+fn writing(e: &MediaError) -> String {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    match e {
+        MediaError::Io { path, source } if matches!(source.kind(), StorageFull | QuotaExceeded) => {
+            let folder = path.parent().unwrap_or(path);
+            format!(
+                "the disk is full: free some space or export to another one ({})",
+                folder.display()
+            )
+        }
+        e => format!("writing: {e}"),
+    }
 }
 
 fn lines(problems: &[Problem]) -> String {
@@ -69,5 +84,30 @@ impl ExportError {
         } else {
             ExportError::Problems(problems)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_full_disk_is_said_first() {
+        let failed = |kind| {
+            let path = PathBuf::from("films").join("Trip.framecut-partial-1.mp4");
+            ExportError::from(MediaError::Io {
+                path,
+                source: Error::from(kind),
+            })
+            .to_string()
+        };
+        for full in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            assert_eq!(
+                failed(full),
+                "the disk is full: free some space or export to another one (films)"
+            );
+        }
+        assert!(failed(ErrorKind::PermissionDenied).starts_with("writing: I/O error on films"));
     }
 }
