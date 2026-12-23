@@ -128,8 +128,9 @@ function Start-Once([string]$folder, [int]$limit) {
             $window = $app.MainWindowHandle
             if (-not $raised -and $window -ne [IntPtr]::Zero) {
                 # Framecut draws no video while another window covers it. -1 is HWND_TOPMOST;
-                # 0x13 keeps size, position and focus.
-                [void][FramecutStress]::SetWindowPos($window, [IntPtr](-1), 0, 0, 0, 0, 0x13)
+                # 0x13 keeps size, position and focus, and 0x4000 (SWP_ASYNCWINDOWPOS) doesn't
+                # wait for the app, which may hang.
+                [void][FramecutStress]::SetWindowPos($window, [IntPtr](-1), 0, 0, 0, 0, 0x4013)
                 $raised = $true
             }
             $session = Get-Session $folder
