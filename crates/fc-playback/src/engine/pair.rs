@@ -8,9 +8,9 @@
 //! other frames are asked for, or when the timeline changes under it, is finished and shown on
 //! the way, so both halves keep moving however fast an edge is dragged.
 //!
-//! The playhead stays where it is and no position is reported. Everything that moves it, plays,
-//! edits another way, hides the video or loses the device ends the pair ([`State::stop_run`]),
-//! and the frame at the playhead is shown again.
+//! The playhead stays where it is and no position is reported. An edit keeps the pair, with the
+//! frames of the new timeline. Everything that moves the playhead, plays, hides the video or
+//! loses the device ends it ([`State::stop_run`]), and the frame at the playhead is shown again.
 
 use std::sync::Arc;
 
@@ -125,9 +125,9 @@ impl Engine {
     /// that did; only the latest counts. The playhead stays, and nothing is reported.
     ///
     /// It ends with [`Engine::seek`] or anything else that moves the playhead, with
-    /// [`Engine::play`], when video is hidden, when the device is lost and when a timeline of
-    /// another frame rate is set. The single frame is on screen until the first of the two is
-    /// there.
+    /// [`Engine::play`] and [`Engine::end_pair`], when video is hidden, when the device is lost
+    /// and when a timeline of another frame rate is set. The single frame is on screen until the
+    /// first of the two is there.
     ///
     /// Returns false, changing nothing, when two frames can't be shown: while playing or
     /// hidden, without a timeline or a device, or in a sink that shows one picture at a time
@@ -163,6 +163,18 @@ impl Engine {
         drop(st);
         shared.wake_all();
         true
+    }
+
+    /// Shows the frame at the playhead again if two are shown side by side: before a timeline
+    /// that isn't an edit of this one.
+    pub fn end_pair(&self) {
+        let mut st = self.shared.lock();
+        if st.pair.is_none() {
+            return;
+        }
+        st.leave_pair(&self.shared);
+        drop(st);
+        self.shared.wake_all();
     }
 }
 

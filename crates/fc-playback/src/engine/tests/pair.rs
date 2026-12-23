@@ -300,7 +300,8 @@ fn an_edit_shows_the_frames_of_the_new_timeline_and_no_single_picture_between() 
 fn everything_else_brings_the_single_picture_back() {
     type End = fn(&Lab);
     let at = |n: i64| RATE.time_of_frame(n);
-    let ends: [(&str, End, i64); 8] = [
+    let ends: [(&str, End, i64); 9] = [
+        ("ending it", |r| r.engine.end_pair(), 110),
         ("a seek", |r| r.engine.seek(RATE.time_of_frame(10)), 110),
         (
             "a drag of the playhead",
