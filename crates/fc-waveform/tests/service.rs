@@ -467,6 +467,26 @@ fn cancelling_a_running_job_stops_it_and_caches_nothing() {
     assert!(rx.try_recv().is_err());
 }
 
+/// The file is replaced while it is summarized: what was read is not kept as the summary of
+/// the file that was there first, which may come back.
+#[test]
+fn a_file_replaced_while_it_is_read_leaves_nothing_in_the_cache() {
+    let dir = TempDir::new("replaced");
+    let cache = TempDir::new("replaced-cache");
+    let fake = FakeProvider::new("1");
+    let path = dir.join("a.mov");
+    fake.add(&path, Synth::tones(2));
+    let opened = fake.on_open();
+    fake.gate.close();
+    let (service, rx) = WaveformService::new(fake.registry(), Some(cache.path()), &plugged_in());
+    let ticket = service.request(spec(&path), WaveformPriority::Visible);
+    opened.recv_timeout(Duration::from_secs(10)).unwrap();
+    std::fs::write(&path, b"fake audio of another file").unwrap();
+    fake.gate.open();
+    assert!(!ready(&rx, ticket.id()).1);
+    assert_eq!(cache_files(&cache), 0);
+}
+
 #[test]
 fn progress_comes_before_the_result() {
     let dir = TempDir::new("progress");

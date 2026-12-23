@@ -126,7 +126,10 @@ fn lines(checked: Option<&Checked>, unavailable: Option<Option<(String, String)>
             Line::wait(p.text())
         } else {
             Line {
-                relink: matches!(p, Problem::Offline(_) | Problem::Unreadable(_)),
+                relink: matches!(
+                    p,
+                    Problem::Offline(_) | Problem::Replaced(_) | Problem::Unreadable(_)
+                ),
                 ..Line::error(p.text())
             }
         }
