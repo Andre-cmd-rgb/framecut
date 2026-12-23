@@ -19,12 +19,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CStr;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::raw::c_int;
 use std::path::Path;
 use std::ptr;
 
-use fc_core::{Time, TimeBase};
+use fc_core::{Rational, Time, TimeBase};
 use fc_media::{
     AudioStreamInfo, MediaError, SourceDescription, StreamDescription, StreamKind, VideoStreamInfo,
 };
@@ -963,20 +963,86 @@ unsafe fn samples_cut_off(st: *mut ffi::AVStream, size: i64, tb: TimeBase) -> Op
     convert::ts(missing.min()?, tb)
 }
 
-/// Whether the WAV file at `path`, `size` bytes long, says it is longer. FFmpeg then takes the
-/// sound that is there for all of it.
-fn wav_cut_off(path: &Path, size: i64) -> bool {
+/// How many bytes of sound the WAV file `f` holds, if it says that there are more. FFmpeg takes
+/// such a file for whole, or for as long as it should be, depending on what else its header says.
+///
+/// Only the sound counts: a chunk with pictures or notes that is cut off behind it takes nothing
+/// away, and neither does a file size that some program didn't update.
+fn wav_cut_off(mut f: impl Read + Seek) -> std::io::Result<Option<u64>> {
     // Some programs miscount by a few bytes.
-    const SLACK: i64 = 1024;
-    let mut head = [0; 8];
-    let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
-    let claimed = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-    // Numbers about as large as they can be say that the size isn't known (a recording through
-    // a pipe) or is elsewhere (RF64).
-    let placeholder = [i32::MAX as u32, u32::MAX]
-        .iter()
-        .any(|top| claimed.abs_diff(*top) <= 0x1_0000);
-    read.is_ok() && &head[..4] == b"RIFF" && !placeholder && i64::from(claimed) > size + SLACK
+    const SLACK: u64 = 1024;
+    // The sound is behind a handful of chunks; a file of nothing but empty ones ends the search.
+    const CHUNKS: usize = 256;
+    let size = f.seek(SeekFrom::End(0))?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = [0; 12];
+    f.read_exact(&mut head)?;
+    // RF64 and BW64 are for more than 4 GB: the real sizes are in a chunk of their own.
+    let large = matches!(&head[..4], b"RF64" | b"BW64");
+    if !(large || head.starts_with(b"RIFF")) {
+        return Ok(None);
+    }
+    let mut large_size = None;
+    let mut at = head.len() as u64;
+    for _ in 0..CHUNKS {
+        let mut chunk = [0; 8];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut chunk)?;
+        at += chunk.len() as u64;
+        let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        match &chunk[..4] {
+            b"ds64" if large => {
+                let mut sizes = [0; 16];
+                f.read_exact(&mut sizes)?;
+                let data = sizes.last_chunk().copied().unwrap_or_default();
+                large_size = Some(u64::from_le_bytes(data));
+            }
+            b"data" => {
+                // Numbers about as large as they can be say that the size isn't known, as when
+                // a recording is sent through a pipe. So does none at all.
+                let unknown = [0, i32::MAX as u32, u32::MAX];
+                let claimed = match large_size {
+                    Some(large) => large,
+                    None if unknown.iter().any(|u| len.abs_diff(*u) <= 0x1_0000) => {
+                        return Ok(None);
+                    }
+                    None => u64::from(len),
+                };
+                let there = size.saturating_sub(at);
+                return Ok((claimed > there.saturating_add(SLACK)).then_some(there));
+            }
+            _ => {}
+        }
+        at += u64::from(len) + u64::from(len % 2);
+    }
+    Ok(None)
+}
+
+/// From when on the sound of the WAV file at `path` is missing, `st` being its stream.
+///
+/// # Safety
+///
+/// `st` is a stream of an open format context.
+unsafe fn wav_sound_cut_off(path: &Path, st: *mut ffi::AVStream) -> Option<Time> {
+    let there = match std::fs::File::open(path).and_then(wav_cut_off) {
+        Ok(there) => i64::try_from(there?).ok()?,
+        // The header ends with the file: FFmpeg has said what it makes of that.
+        Err(e) => {
+            ::log::debug!("{}: {e}", path.display());
+            return None;
+        }
+    };
+    // SAFETY: per the contract.
+    let (bits, rate, block) = unsafe {
+        let par = (*st).codecpar;
+        ((*par).bit_rate, (*par).sample_rate, (*par).block_align)
+    };
+    if bits <= 0 || rate <= 0 {
+        return None;
+    }
+    let whole = there - there % i64::from(block.max(1));
+    let seconds = Rational::new(whole.checked_mul(8)?, bits);
+    Some(Time::from_seconds(seconds))
 }
 
 fn describe(
@@ -991,7 +1057,7 @@ fn describe(
         if pb.is_null() { 0 } else { ffi::avio_size(pb) }
     };
     let is_mov = container.as_bytes() == MOV_DEMUXER.to_bytes();
-    let is_short_wav = container == "wav" && size > 0 && wav_cut_off(path, size);
+    let is_wav = container == "wav";
     // SAFETY: the format context is valid while `input` lives.
     let raw_duration = unsafe { (*input.as_ptr()).duration };
     let duration = convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64));
@@ -1069,9 +1135,14 @@ fn describe(
         let cut_off = if is_mov && size > 0 {
             // SAFETY: a stream of the open MOV `input`.
             unsafe { samples_cut_off(stream.as_ptr().cast_mut(), size, tb) }
-        } else if is_short_wav {
-            duration.map(|d| start.unwrap_or_default() + d)
+        } else if is_wav && matches!(kind, StreamKind::Audio(_)) {
+            // SAFETY: a stream of the open `input`.
+            unsafe { wav_sound_cut_off(path, stream.as_ptr().cast_mut()) }
         } else {
+            // Half-copied files of other containers aren't noticed. MPEG-TS has no length to
+            // compare with. Matroska may say how large it should be, but not where the pictures
+            // stop, which takes reading the rest of the file. Neither freezes or fails: what is
+            // left is as long as its pictures go, for FFmpeg or the catalog's measuring.
             None
         };
         streams.push(StreamDescription {

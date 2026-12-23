@@ -62,8 +62,9 @@ pub struct StreamDescription {
     pub frame_count: Option<u64>,
     /// The file ends before the stream does, as a copy that stopped halfway leaves it: from
     /// this presentation time on, its data is not there. `duration` and `frame_count` are what
-    /// the file says all the same. `None` when nothing is missing, as far as the container
-    /// tells without reading the media.
+    /// the file says all the same. It may name a time a few pictures early where they are stored
+    /// out of order, never one that is too late. `None` when nothing is missing, as far as the
+    /// container tells without reading the media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_off: Option<Time>,
     /// Codec short name as the provider reports it, for example `hevc`, `h264`, `prores`.
