@@ -50,7 +50,7 @@ pub(crate) const PROVIDER: &str = "ffmpeg";
 
 /// Bump when probing or stream timing code changes what it reports for the same file, so
 /// probe caches keyed by [`MediaProvider::version`] are rebuilt.
-pub const PROBE_REVISION: u32 = 2;
+pub const PROBE_REVISION: u32 = 3;
 
 /// `AVERROR(EAGAIN)` with this platform's `EAGAIN` (11 on Windows and Linux, 35 on macOS).
 pub(crate) const AVERROR_EAGAIN: i32 = ffi::AVERROR(ffmpeg_next::util::error::EAGAIN);
