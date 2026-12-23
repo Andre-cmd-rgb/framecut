@@ -774,6 +774,41 @@ impl<F: FnOnce()> FrameRenderer for Meanwhile<F> {
     }
 }
 
+/// Something gave a source a new date while the export ran (a sync tool, a drive that keeps
+/// local time): it is the same footage, and the film is done.
+#[test]
+fn a_source_with_a_new_date_is_still_the_source() {
+    let dir = scratch("touched");
+    let path = small("only.mov", 6).write(&dir);
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let media = e.media(&path);
+    e.place(&[v1], media, 0, 0, 6);
+    let (seq, ctx) = e.finish();
+    let ctx = ExportContext {
+        providers: providers(),
+        ..ctx
+    };
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut renderer = Meanwhile {
+        cpu: CpuFrameRenderer::new(1),
+        then: Some(|| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let hour = std::time::Duration::from_secs(3600);
+            file.set_modified(before + hour).unwrap();
+        }),
+    };
+    let out = dir.join("film.mov");
+    let cancel = CancelToken::new();
+    let r = fc_export::export(&job(&seq, &out), &ctx, &mut renderer, None, &cancel);
+    assert_eq!(r.unwrap().output, out);
+    assert_ne!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The other file has the same shape, so it opens and decodes like the source.
 #[test]
 fn a_source_replaced_during_an_export_is_not_exported() {

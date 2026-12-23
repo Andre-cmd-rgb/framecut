@@ -7,6 +7,8 @@
 //! spinning. Nothing polls: both sides block on the queue.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
@@ -326,12 +328,61 @@ fn open_originals(
     Ok(any)
 }
 
-/// The files an export reads, as they were before it opened the first: how large each is and
-/// when it was changed. A file put in a source's place before the export gets to its clip opens
-/// like the source, and nothing in its pictures says that they are of something else.
+/// The files an export reads, as they were before it opened the first. A file put in a source's
+/// place before the export gets to its clip opens like the source, and nothing in its pictures
+/// says that they are of something else.
 struct Originals(Vec<(PathBuf, ClipId, FileState)>);
 
-type FileState = (u64, Option<SystemTime>);
+struct FileState {
+    len: u64,
+    changed: Option<SystemTime>,
+    /// A hash of its first and last [`FileState::END`] bytes; none if they can't be read.
+    ends: Option<u64>,
+}
+
+impl FileState {
+    /// Read at each end: the header, the index and pictures, which differ between any two
+    /// recordings (as `fc-catalog` tells sources apart).
+    const END: u64 = 64 * 1024;
+
+    fn of(path: &Path) -> Option<FileState> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileState {
+            len: meta.len(),
+            changed: meta.modified().ok(),
+            ends: FileState::ends(path, meta.len()).ok(),
+        })
+    }
+
+    fn ends(path: &Path, len: u64) -> std::io::Result<u64> {
+        let mut file = std::fs::File::open(path)?;
+        let mut end = Vec::new();
+        let mut hash = DefaultHasher::new();
+        for from in [0, len.saturating_sub(FileState::END)] {
+            file.seek(SeekFrom::Start(from))?;
+            end.clear();
+            file.by_ref().take(FileState::END).read_to_end(&mut end)?;
+            hash.write(&end);
+        }
+        Ok(hash.finish())
+    }
+
+    /// Whether the file at `path` is still this one. Its size and time say so in one look. A new
+    /// time alone doesn't make it another file (synchronizing, a drive that keeps local time):
+    /// then its ends are compared, so that hours of work aren't thrown away for nothing. One
+    /// that is gone was read to its end: reading from a disk that is disconnected fails by
+    /// itself.
+    fn is_at(&self, path: &Path) -> bool {
+        let Ok(now) = std::fs::metadata(path) else {
+            return true;
+        };
+        now.len() == self.len
+            && (now.modified().ok() == self.changed
+                || self.ends.is_some_and(|before| {
+                    FileState::ends(path, self.len).is_ok_and(|now| now == before)
+                }))
+    }
+}
 
 impl Originals {
     fn of(ready: &Ready) -> Originals {
@@ -347,7 +398,7 @@ impl Originals {
         for (path, clip) in shown.chain(heard) {
             // One that isn't there fails when it is opened.
             if !files.iter().any(|(p, ..)| p == path)
-                && let Some(state) = Originals::state(path)
+                && let Some(state) = FileState::of(path)
             {
                 files.push((path.to_path_buf(), clip, state));
             }
@@ -355,16 +406,10 @@ impl Originals {
         Originals(files)
     }
 
-    fn state(path: &Path) -> Option<FileState> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some((meta.len(), meta.modified().ok()))
-    }
-
-    /// Fails if a file is another one now. One that is gone was read to its end: reading
-    /// from a disk that is disconnected fails by itself.
+    /// Fails if a file is another one now.
     fn unchanged(&self, job: &ExportJob, ctx: &ExportContext) -> Result<(), ExportError> {
         for (path, clip, before) in &self.0 {
-            if Originals::state(path).is_some_and(|now| now != *before) {
+            if !before.is_at(path) {
                 return Err(ExportError::Decode {
                     path: path.clone(),
                     message: format!(
