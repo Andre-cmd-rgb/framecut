@@ -187,6 +187,8 @@ pub struct PlaybackEvents {
     pub status: UnboundedSender<(Slot, TransportStatus)>,
     pub health: UnboundedSender<PlaybackHealth>,
     pub devices: UnboundedSender<DeviceReport>,
+    /// The viewer shows something else, maybe without a new position.
+    pub shown: UnboundedSender<()>,
 }
 
 /// The two programs, playing into one surface.
@@ -231,6 +233,10 @@ impl Playback {
             let tx = events.devices.clone();
             h.on_devices(move |report| {
                 let _ = tx.unbounded_send(report);
+            });
+            let tx = events.shown.clone();
+            h.on_shown(move || {
+                let _ = tx.unbounded_send(());
             });
         }
         let mut subscriptions = Vec::new();

@@ -13,34 +13,37 @@
 //!   generation). The UI thread changes it, held for a few instructions and never across a
 //!   device, DXGI or window call.
 //! - `Presenter` owns the swap chain and the renderer. Whoever draws holds it, also while
-//!   `Present` waits: the engine's present thread, a regrade thread, and the viewer's own
-//!   thread (`framecut-viewer`). It is taken before `Wanted`, never after it.
+//!   `Present` waits: the engine's present thread and the viewer's own thread
+//!   (`framecut-viewer`). It is taken before `Wanted`, never after it.
 //!
-//! The viewer's own thread sleeps until something is asked of it. It redraws the held frame
-//! after a resize or when the viewer is shown, one redraw for however many requests came in
-//! meanwhile, and it repairs what failed: a swap chain that wouldn't resize, a lost device
-//! (see [`Viewer::set_on_target_change`]). Nothing joins it. It ends once the viewer is
-//! dropped, after the draw it may be in; the window is gone by then, which Direct3D reports
-//! as an error, not a crash.
+//! The viewer holds no picture: whoever binds frame plans retains theirs and shows it again
+//! when asked ([`Viewer::set_on_target_change`]). Only the background, for a gap, is the
+//! viewer's own to draw again.
+//!
+//! The viewer's own thread sleeps until something is asked of it. It draws a gap again after a
+//! resize or when the viewer is shown, once for however many requests came in meanwhile, and
+//! it repairs what failed: a swap chain that wouldn't resize, a lost device. Nothing joins it.
+//! It ends once the viewer is dropped, after the draw it may be in; the window is gone by
+//! then, which Direct3D reports as an error, not a crash.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
 use std::time::{Duration, Instant};
 
-use fc_media::{DeviceLossKind, VideoFrame};
+use fc_media::DeviceLossKind;
 use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target};
-use fc_render::{OutputEncoding, RenderLook};
+use fc_render::OutputEncoding;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_FRAME_STATISTICS, DXGI_MWA_FLAGS,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_MWA_FLAGS, DXGI_MWA_NO_ALT_ENTER,
+    DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -83,7 +86,7 @@ const SOFTWARE_AFTER: u32 = 8;
 /// in a row again. (A present that succeeds says little: the GPU may yet hang on it.)
 const RECOVERED_AFTER: Duration = Duration::from_secs(60);
 
-/// What one `show` did, for playback traces.
+/// What one [`Viewer::show_plan`] did, for playback traces.
 #[derive(Debug, Clone, Copy)]
 pub struct PresentInfo {
     pub render: RenderStats,
@@ -111,7 +114,7 @@ struct Wanted {
     /// bound for ([`Target::surface`]).
     surface: u64,
     visible: bool,
-    /// Draw the held frame again.
+    /// Draw the gap again, if one is shown.
     redraw: bool,
     /// Make a working swap chain, on a new device if this one is lost.
     repair: bool,
@@ -133,19 +136,6 @@ impl Wanted {
         }
         changed
     }
-}
-
-/// What the swap chain shows, to draw it again.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per viewer, replaced with every frame shown the old way"
-)]
-enum Shown {
-    /// Nothing yet, or a plan's frame, which the engine retains.
-    Nothing,
-    Frame(VideoFrame, RenderLook),
-    /// The background (a gap).
-    Gap,
 }
 
 /// A swap chain with its back buffer's view.
@@ -269,7 +259,9 @@ struct Presenter {
     renderer: Renderer,
     /// Or why there is none.
     chain: windows::core::Result<Chain>,
-    shown: Shown,
+    /// The background is shown (a gap), and drawn again here. Otherwise nothing yet, or a
+    /// plan's frame.
+    gap: bool,
     /// When the renderer's device took the place of a lost one.
     replaced: Option<Instant>,
 }
@@ -401,10 +393,10 @@ impl ViewerWindow {
 
 impl Drop for ViewerWindow {
     fn drop(&mut self) {
-        // The last reference often goes on a playback or regrade thread, where DestroyWindow
-        // fails (only the creating thread may destroy a window) and the child, possibly still
-        // visible with its last picture, would stay over the UI. There, ask the owner thread
-        // to close it: WM_CLOSE's default handling destroys the window. Posting never blocks.
+        // The last reference often goes on a playback thread, where DestroyWindow fails (only
+        // the creating thread may destroy a window) and the child, possibly still visible with
+        // its last picture, would stay over the UI. There, ask the owner thread to close it:
+        // WM_CLOSE's default handling destroys the window. Posting never blocks.
         // SAFETY: our own window; both calls are allowed from any thread.
         unsafe {
             let owner = GetWindowThreadProcessId(self.hwnd(), None);
@@ -527,36 +519,27 @@ impl Inner {
         result
     }
 
-    /// Draws the frame or gap the viewer holds, if it holds one and is on screen.
-    fn draw_shown(&self, p: &mut Presenter) -> Result<Option<PresentInfo>, RenderError> {
+    /// Draws the background if a gap is shown and the viewer is on screen.
+    fn draw_gap(&self, p: &mut Presenter) -> Result<Option<PresentInfo>, RenderError> {
         let start = Instant::now();
+        if !p.gap {
+            return Ok(None);
+        }
         let (size, visible) = {
             let w = self.wanted();
             (w.size, w.visible)
-        };
-        let shown = match &p.shown {
-            Shown::Nothing => return Ok(None),
-            Shown::Frame(frame, look) => Some((frame.clone(), look.clone())),
-            Shown::Gap => None,
         };
         if !visible && p.can_skip() {
             // Drawn when it is shown again (`set_visible`).
             return Ok(Some(skipped(start)));
         }
-        self.present(p, size, start, |renderer, rtv| match &shown {
-            Some((frame, look)) => {
-                let stats = renderer.draw(frame, look, rtv, size, Some(8), BACKGROUND)?;
-                renderer.hold_until_drawn(frame);
-                Ok(stats)
+        self.present(p, size, start, |renderer, rtv| {
+            // SAFETY: clearing our own back buffer.
+            unsafe {
+                let context = &renderer.device().context;
+                context.ClearRenderTargetView(rtv, &BACKGROUND);
             }
-            None => {
-                // SAFETY: clearing our own back buffer.
-                unsafe {
-                    let context = &renderer.device().context;
-                    context.ClearRenderTargetView(rtv, &BACKGROUND);
-                }
-                Ok(RenderStats::default())
-            }
+            Ok(RenderStats::default())
         })
         .map(Some)
     }
@@ -567,7 +550,7 @@ impl Inner {
         if !std::mem::take(&mut self.wanted().redraw) {
             return;
         }
-        if let Err(e) = self.draw_shown(&mut p) {
+        if let Err(e) = self.draw_gap(&mut p) {
             let again = p.keeps_trying(self.repairs.load(Ordering::Relaxed));
             let mut w = self.wanted();
             // Repairs that don't help end here, or this redraw would ask for them forever.
@@ -579,7 +562,7 @@ impl Inner {
     }
 
     /// Makes the viewer able to present again, then has its picture drawn: by whoever binds
-    /// frame plans, or here for a frame it holds itself.
+    /// frame plans, the background here meanwhile.
     fn repair(self: &Arc<Inner>) {
         let pause = self.presenter().hang_pause();
         if pause.is_some() {
@@ -627,10 +610,7 @@ impl Inner {
         let (old, lost) = {
             let mut p = self.presenter();
             let Presenter {
-                renderer,
-                chain,
-                shown,
-                ..
+                renderer, chain, ..
             } = &mut *p;
             let device = Arc::clone(renderer.device());
             let lost = device.lost().is_some();
@@ -651,9 +631,6 @@ impl Inner {
             if lost {
                 // Decoders and frames of the old device are of no use anymore.
                 renderer.release_all();
-                if matches!(shown, Shown::Frame(frame, _) if frame.is_gpu()) {
-                    *shown = Shown::Gap;
-                }
             }
             release_deferred(&device);
             (device, lost)
@@ -697,11 +674,8 @@ impl Inner {
         p.chain = chain;
         let failed = p.chain.as_ref().err().cloned();
         if failed.is_none() {
-            if matches!(p.shown, Shown::Nothing) {
-                // Until the plan's frame is bound again, the background, not an undefined
-                // buffer.
-                p.shown = Shown::Gap;
-            }
+            // Until the plan's frame is bound again, the background, not an undefined buffer.
+            p.gap = true;
             self.repaired();
         }
         if lost {
@@ -829,7 +803,7 @@ impl Viewer {
             presenter: Mutex::new(Presenter {
                 renderer,
                 chain: Ok(chain),
-                shown: Shown::Nothing,
+                gap: false,
                 replaced: None,
             }),
             repairs: AtomicU32::new(0),
@@ -849,8 +823,8 @@ impl Viewer {
     }
 
     /// Places the viewer in physical pixels relative to the parent's client area. The current
-    /// picture is presented again at the new size, soon and off this thread. Call only when
-    /// the bounds change.
+    /// picture is asked for again at the new size ([`Viewer::set_on_target_change`]). Call only
+    /// when the bounds change.
     pub fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32) {
         let (w, h) = (width.max(1), height.max(1));
         // SAFETY: moving our own child window.
@@ -876,16 +850,14 @@ impl Viewer {
         }
     }
 
-    /// Renders the frames that follow at `quality` (see [`PreviewQuality`]); with `redraw`,
-    /// the current picture is presented again too, soon and off this thread. Reduced, the swap
+    /// Renders the frames that follow at `quality` (see [`PreviewQuality`]). Reduced, the swap
     /// chain's buffer shrinks and the compositor scales it to the window, which costs nothing
     /// here.
-    pub fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) {
+    pub fn set_preview_quality(&self, quality: PreviewQuality) {
         let mut changed = false;
         self.inner.ask(|wanted| {
             wanted.quality = quality;
             changed = wanted.update_size();
-            wanted.redraw |= changed && redraw;
         });
         if changed {
             self.inner.on_target_change.notify();
@@ -893,7 +865,7 @@ impl Viewer {
     }
 
     /// Shows or hides the viewer. While hidden, shows draw nothing; shown again, the current
-    /// picture is presented, soon and off this thread.
+    /// picture is asked for again ([`Viewer::set_on_target_change`]).
     pub fn set_visible(&self, visible: bool) {
         let mut shown = false;
         self.inner.ask(|wanted| {
@@ -964,8 +936,7 @@ impl Viewer {
             }
             w.visible
         };
-        // A frame shown the old way is no longer what the viewer holds.
-        p.shown = Shown::Nothing;
+        p.gap = false;
         if !visible && p.can_skip() {
             // `set_visible` has the engine show it when the viewer is shown again.
             return Ok(skipped(start));
@@ -975,75 +946,20 @@ impl Viewer {
         })
     }
 
-    /// Releases every GPU resource the viewer's renderer holds (see [`Renderer::release_all`])
-    /// and the frame it holds.
-    pub fn release_all(&self) {
+    /// Shows only the background (a gap in the timeline) and releases every GPU resource the
+    /// viewer's renderer holds (see [`Renderer::release_all`]).
+    pub fn show_gap(&self) -> Result<PresentInfo, RenderError> {
+        let start = Instant::now();
         let mut p = self.inner.presenter();
-        p.shown = Shown::Nothing;
+        p.gap = true;
         p.renderer.release_all();
-    }
-
-    /// Draws `frame` and presents it at the next vertical blank. While the viewer is hidden,
-    /// only keeps it.
-    pub fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<PresentInfo, RenderError> {
-        let start = Instant::now();
-        let mut p = self.inner.presenter();
-        p.shown = Shown::Frame(frame, look);
-        let info = self.inner.draw_shown(&mut p)?;
-        Ok(info.unwrap_or_else(|| skipped(start)))
-    }
-
-    /// Re-presents the current frame with a new look, for grading while paused. While playing,
-    /// give the look to the engine instead: a regrade presents an extra frame between the
-    /// engine's, off the source cadence.
-    pub fn regrade(&self, look: RenderLook) -> Result<Option<PresentInfo>, RenderError> {
-        let mut p = self.inner.presenter();
-        let Shown::Frame(_, shown) = &mut p.shown else {
-            return Ok(None);
-        };
-        *shown = look;
-        self.inner.draw_shown(&mut p)
-    }
-
-    /// Shows only the background (a gap in the timeline) and drops the held frame, and the
-    /// views that keep decoder surfaces alive.
-    pub fn clear(&self) -> Result<PresentInfo, RenderError> {
-        let start = Instant::now();
-        let mut p = self.inner.presenter();
-        p.shown = Shown::Gap;
-        p.renderer.release_decoder_views();
-        let info = self.inner.draw_shown(&mut p)?;
+        let info = self.inner.draw_gap(&mut p)?;
         Ok(info.unwrap_or_else(|| skipped(start)))
     }
 
     /// The device the viewer draws on now. Another one after a loss.
     pub fn device(&self) -> Arc<D3d11Device> {
         Arc::clone(&self.inner.wanted().gpu.device)
-    }
-
-    /// Drops the held frame so its decoder surface can be reused, and the cached views that
-    /// would keep closed decoders' surfaces alive.
-    pub fn release_frame(&self) {
-        let mut p = self.inner.presenter();
-        p.shown = Shown::Nothing;
-        p.renderer.release_decoder_views();
-    }
-
-    /// Present statistics from DXGI: present count, refresh count and the QPC time of the
-    /// last vertical blank. Fails while the window is not on screen.
-    pub fn frame_statistics(&self) -> Option<(u32, u32, i64)> {
-        let p = self.inner.presenter();
-        let mut stats = DXGI_FRAME_STATISTICS::default();
-        // SAFETY: plain out-parameter call.
-        unsafe {
-            let chain = p.chain.as_ref().ok()?;
-            chain.swapchain.GetFrameStatistics(&mut stats).ok()?;
-        }
-        Some((
-            stats.PresentCount,
-            stats.PresentRefreshCount,
-            stats.SyncQPCTime,
-        ))
     }
 }
 
@@ -1076,14 +992,12 @@ impl fc_playback::VideoSink for Viewer {
     }
 
     fn show_gap(&self) -> Result<fc_playback::SinkPresent, fc_playback::SinkError> {
-        let info = self.clear()?;
-        self.release_all();
-        Ok(info.into())
+        Ok(Viewer::show_gap(self)?.into())
     }
 
     fn set_preview_quality(&self, quality: PreviewQuality, _: bool) -> bool {
         // The engine redraws: the viewer holds no frame of a plan.
-        Viewer::set_preview_quality(self, quality, false);
+        Viewer::set_preview_quality(self, quality);
         true
     }
 
@@ -1126,7 +1040,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        HiddenWindow, PATIENCE, cpu_frame, look, pump, wait_for, wait_until, warp, warp_as_a_card,
+        HiddenWindow, PATIENCE, pump, solid, wait_for, wait_until, warp, warp_as_a_card,
     };
 
     /// The parent, declared after the viewer in each test so that it goes last.
@@ -1140,6 +1054,12 @@ mod tests {
         let w = viewer.inner.wanted();
         let chain = p.chain.as_ref().ok()?;
         (chain.presented && !w.redraw && !w.repair).then_some(chain.size)
+    }
+
+    /// Shows a plan's picture, bound for the viewer as it is now.
+    fn show(viewer: &Viewer) -> Result<PresentInfo, RenderError> {
+        let target = viewer.target(OutputEncoding::Rec709);
+        solid(target, |plan| viewer.show_plan(plan))
     }
 
     fn presents(viewer: &Viewer) -> u32 {
@@ -1168,7 +1088,7 @@ mod tests {
         for i in 1..=20 {
             viewer.set_bounds(0, 0, 64 + i, 48);
             viewer.set_visible(i % 2 == 0);
-            viewer.set_preview_quality(PreviewQuality::Full, true);
+            viewer.set_preview_quality(PreviewQuality::Full);
             assert_eq!(viewer.target(OutputEncoding::Rec709).width, 64 + i);
             let _ = viewer.device();
         }
@@ -1177,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn bounds_quality_and_visibility_redraw_the_picture_off_the_ui_thread() {
+    fn whoever_binds_plans_hears_of_every_new_target_and_a_gap_follows_by_itself() {
         let parent = HiddenWindow::new();
         let Some(viewer) = viewer(&parent) else {
             return;
@@ -1187,7 +1107,7 @@ mod tests {
         viewer.set_visible(true);
         viewer.set_bounds(0, 0, 64, 48);
         assert_eq!(changes.try_iter().count(), 2);
-        assert!(viewer.show(cpu_frame(32), look()).unwrap().render.layers == 1);
+        assert_eq!(show(&viewer).unwrap().render.layers, 1);
         assert_eq!(presented_size(&viewer), Some((64, 48)));
 
         // Moved but not resized: nothing to draw, nothing to bind again.
@@ -1195,21 +1115,29 @@ mod tests {
         viewer.set_bounds(5, 5, 64, 48);
         assert_eq!(viewer.target(OutputEncoding::Rec709), target);
         assert_eq!(changes.try_iter().count(), 0);
-        assert_eq!(presents(&viewer), before);
 
         for i in 1..=30 {
             viewer.set_bounds(0, 0, 64 + i, 48);
         }
         assert_eq!(changes.try_iter().count(), 30);
-        wait_until("the picture at the new size", || {
-            presented_size(&viewer) == Some((94, 48))
-        });
-        viewer.set_preview_quality(PreviewQuality::Reduced, true);
+        // The plan's frame is its owner's to draw again, for the new target.
+        let old = solid(target, |plan| viewer.show_plan(plan));
+        assert!(matches!(old, Err(RenderError::TargetChanged)));
+        assert_eq!(presents(&viewer), before);
+        show(&viewer).unwrap();
+        assert_eq!(presented_size(&viewer), Some((94, 48)));
+        viewer.set_preview_quality(PreviewQuality::Reduced);
+        assert_eq!(changes.try_iter().count(), 1);
         let reduced = PreviewQuality::Reduced.render_size((94, 48));
-        wait_until("the picture at reduced quality", || {
-            presented_size(&viewer) == Some(reduced)
+        show(&viewer).unwrap();
+        assert_eq!(presented_size(&viewer), Some(reduced));
+
+        viewer.set_preview_quality(PreviewQuality::Full);
+        viewer.show_gap().unwrap();
+        viewer.set_bounds(0, 0, 80, 60);
+        wait_until("the background at the new size", || {
+            presented_size(&viewer) == Some((80, 60))
         });
-        assert_eq!(viewer.target(OutputEncoding::Rec709).width, reduced.0);
     }
 
     #[test]
@@ -1218,22 +1146,43 @@ mod tests {
         let Some(viewer) = viewer(&parent) else {
             return;
         };
-        let first = viewer.show(cpu_frame(32), look()).unwrap();
+        let first = show(&viewer).unwrap();
         assert_eq!(first.render.layers, 1, "ready before the window appears");
         let before = presents(&viewer);
         for _ in 0..3 {
-            let hidden = viewer.show(cpu_frame(32), look()).unwrap();
+            let hidden = show(&viewer).unwrap();
             assert_eq!((hidden.render.layers, hidden.present_count), (0, None));
         }
-        viewer.clear().unwrap();
-        viewer.show(cpu_frame(32), look()).unwrap();
+        viewer.show_gap().unwrap();
+        show(&viewer).unwrap();
         assert_eq!(presents(&viewer), before);
-        // Shown again, it catches up by itself, once.
+        // Shown again, whoever binds plans is asked for the picture.
+        let (tx, changes) = mpsc::channel();
+        viewer.set_on_target_change(move || tx.send(()).unwrap());
         viewer.set_visible(true);
-        wait_until("the picture after showing the viewer", || {
+        assert_eq!(changes.try_iter().count(), 1);
+        assert_eq!(show(&viewer).unwrap().render.layers, 1);
+        assert_eq!(presents(&viewer), before + 1);
+    }
+
+    /// The swap chain still has the last picture: a gap that came while the viewer was hidden
+    /// must cover it.
+    #[test]
+    fn a_gap_shown_while_hidden_is_there_when_the_viewer_is_shown() {
+        let parent = HiddenWindow::new();
+        let Some(viewer) = viewer(&parent) else {
+            return;
+        };
+        viewer.set_visible(true);
+        show(&viewer).unwrap();
+        viewer.set_visible(false);
+        let before = presents(&viewer);
+        fc_playback::VideoSink::show_gap(&*viewer).unwrap();
+        assert_eq!(presents(&viewer), before);
+        viewer.set_visible(true);
+        wait_until("the background in place of the old picture", || {
             presents(&viewer) == before + 1
         });
-        assert!(presented_size(&viewer).is_some());
     }
 
     #[test]
@@ -1243,7 +1192,7 @@ mod tests {
             return;
         };
         viewer.set_visible(true);
-        viewer.show(cpu_frame(32), look()).unwrap();
+        viewer.show_gap().unwrap();
         // The first time the resize itself works again, then only a new swap chain does.
         for (fails, size) in [(1, (80, 60)), (2, (90, 60))] {
             let (tx, changes) = mpsc::channel();
@@ -1260,7 +1209,7 @@ mod tests {
             viewer.set_bounds(0, 0, size.0, size.1);
             wait_for(&changes, "the change of bounds");
             wait_for(&changes, "word of the repair, for whoever binds plans");
-            wait_until("the picture after a failed resize", || {
+            wait_until("the background after a failed resize", || {
                 presented_size(&viewer) == Some(size)
             });
             assert!(!viewer.inner.presenter().broken());
@@ -1276,7 +1225,7 @@ mod tests {
         let (tx, changes) = mpsc::channel();
         viewer.set_visible(true);
         viewer.set_bounds(0, 0, 64, 48);
-        viewer.show(cpu_frame(32), look()).unwrap();
+        show(&viewer).unwrap();
         viewer.set_on_target_change(move || tx.send(()).unwrap());
         for (code, kind) in [
             (DXGI_ERROR_DEVICE_HUNG, DeviceLossKind::Hung),
@@ -1294,11 +1243,11 @@ mod tests {
             assert_eq!(viewer.device().id(), after.device);
             assert_eq!(viewer.device().lost(), None);
             assert_eq!(old.lost().unwrap().kind, kind);
-            // The software frame it held draws on the new device without being asked for.
-            wait_until("the picture on the new device", || {
+            // The background until whoever binds plans has the picture again.
+            wait_until("the background on the new device", || {
                 presented_size(&viewer) == Some((64, 48))
             });
-            assert_eq!(viewer.regrade(look()).unwrap().unwrap().render.layers, 1);
+            assert_eq!(show(&viewer).unwrap().render.layers, 1);
             // Nothing of the viewer keeps the old device alive.
             let kept = Arc::downgrade(&old);
             drop(old);
@@ -1331,7 +1280,7 @@ mod tests {
         assert_eq!(repairs, 1);
         let drawable = wait_for(&changes, "word that it can be drawn on");
         assert_eq!(drawable, (device, 4));
-        assert!(viewer.clear().is_ok());
+        assert!(viewer.show_gap().is_ok());
     }
 
     /// Playing, the next frame's resize often works before the repair gets its turn.
@@ -1342,7 +1291,7 @@ mod tests {
             return;
         };
         viewer.set_visible(true);
-        viewer.show(cpu_frame(32), look()).unwrap();
+        viewer.show_gap().unwrap();
         // Holding the lock keeps the repair out until the second draw is through.
         let mut p = viewer.inner.presenter();
         p.chain
@@ -1350,9 +1299,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"))
             .fail_resizes = 1;
         viewer.set_bounds(0, 0, 80, 60);
-        viewer.inner.draw_shown(&mut p).unwrap_err();
+        viewer.inner.draw_gap(&mut p).unwrap_err();
         assert!(p.broken());
-        viewer.inner.draw_shown(&mut p).unwrap();
+        viewer.inner.draw_gap(&mut p).unwrap();
         assert!(!p.broken(), "it just presented");
     }
 
@@ -1398,7 +1347,7 @@ mod tests {
         // Found by a draw while the device's thread sleeps (it looks around once it starts).
         std::thread::sleep(Duration::from_millis(100));
         second.watch().pretend_lost_unheard(DXGI_ERROR_DEVICE_HUNG);
-        viewer.clear().unwrap_err();
+        viewer.show_gap().unwrap_err();
         let mut due = None;
         wait_until("a time to replace it", || {
             due = viewer.inner.wanted().repair_after;
@@ -1411,7 +1360,7 @@ mod tests {
         // Lost for another reason, the next one comes without that pause.
         third.watch().pretend_lost(DXGI_ERROR_DEVICE_RESET);
         wait_for(&changes, "the third replacement");
-        assert!(viewer.clear().is_ok());
+        assert!(viewer.show_gap().is_ok());
         assert_eq!(viewer.inner.wanted().repair_after, None);
     }
 
@@ -1471,12 +1420,12 @@ mod tests {
             // The repair waits for this lock, as for any draw.
             let mut p = viewer.inner.presenter();
             viewer.device().watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
-            p.shown = Shown::Gap;
-            viewer.inner.draw_shown(&mut p).unwrap_err()
+            p.gap = true;
+            viewer.inner.draw_gap(&mut p).unwrap_err()
         };
         assert!(matches!(e, RenderError::DeviceLost(_)), "{e}");
         assert!(e.to_string().contains("stopped responding"), "{e}");
-        wait_until("a working viewer", || viewer.clear().is_ok());
+        wait_until("a working viewer", || viewer.show_gap().is_ok());
     }
 
     #[test]
@@ -1498,7 +1447,7 @@ mod tests {
             viewer.device().watch().pretend_lost(DXGI_ERROR_DEVICE_HUNG);
             let draws = std::thread::spawn({
                 let viewer = Arc::clone(&viewer);
-                move || (0..5).filter(|_| viewer.clear().is_ok()).count()
+                move || (0..5).filter(|_| viewer.show_gap().is_ok()).count()
             });
             let deadline = Instant::now() + PATIENCE;
             while !draws.is_finished() {
@@ -1524,17 +1473,20 @@ mod tests {
             let hwnd = viewer.window.hwnd();
             let inner = Arc::downgrade(&viewer.inner);
             let stop = Arc::new(AtomicBool::new(false));
-            let draw = |regrade: bool| {
+            let draw = |gaps: bool| {
                 let (viewer, stop) = (Arc::clone(&viewer), Arc::clone(&stop));
                 std::thread::spawn(move || {
                     let mut drawn = 0;
                     while !stop.load(Ordering::Relaxed) || drawn == 0 {
-                        let result = if regrade {
-                            viewer.regrade(look()).map(|_| ())
+                        let result = if gaps {
+                            viewer.show_gap()
                         } else {
-                            viewer.show(cpu_frame(32), look()).map(|_| ())
+                            show(&viewer)
                         };
-                        result.expect("a draw while the viewer resizes");
+                        // Resized since the plan was bound: the next one fits.
+                        if !matches!(result, Err(RenderError::TargetChanged)) {
+                            result.expect("a draw while the viewer resizes");
+                        }
                         drawn += 1;
                     }
                 })

@@ -73,11 +73,13 @@ impl Shown {
 }
 
 type OnDevices = Box<dyn Fn(DeviceReport) + Send + Sync>;
+type OnShown = Arc<dyn Fn() + Send + Sync>;
 
 /// What is known of the viewer, shared by the engine's threads and the UI.
 #[derive(Default)]
 struct SinkState {
     shown: Mutex<Option<Shown>>,
+    on_shown: Mutex<Option<OnShown>>,
     trouble: Mutex<Trouble>,
     /// The viewer shows no video: [`Trouble`] of either kind.
     failing: AtomicBool,
@@ -100,6 +102,17 @@ struct StatusSink {
 }
 
 impl SinkState {
+    /// Takes note of what is on screen now, and tells whoever asked when that changed.
+    fn set_shown(&self, shown: Shown) {
+        let before = lock(&self.shown).replace(shown);
+        if before != Some(shown) {
+            let listener = lock(&self.on_shown).clone();
+            if let Some(tell) = listener {
+                tell();
+            }
+        }
+    }
+
     /// Takes note of a picture that was drawn, or why it wasn't.
     fn note(&self, result: &Result<SinkPresent, SinkError>) {
         let why = result.as_ref().err().map(SinkError::to_string);
@@ -151,14 +164,14 @@ impl VideoSink for StatusSink {
         // For another target nothing was drawn: the engine draws it again.
         if !matches!(result, Err(SinkError::TargetChanged)) {
             let shown = result.as_ref().map_or(Shown::Gap, |_| Shown::of(plan));
-            *lock(&self.state.shown) = Some(shown);
+            self.state.set_shown(shown);
             self.state.note(&result);
         }
         result
     }
 
     fn show_gap(&self) -> Result<SinkPresent, SinkError> {
-        *lock(&self.state.shown) = Some(Shown::Gap);
+        self.state.set_shown(Shown::Gap);
         let result = self.inner.show_gap();
         self.state.note(&result);
         result
@@ -511,6 +524,13 @@ impl PlaybackHub {
         if let Some(l) = reload {
             self.engine.set_timeline(l.seq, l.resolver);
         }
+    }
+
+    /// Calls `listener` from the engine's threads when what the viewer shows changes: at once,
+    /// also when no position comes with it (a frame passed in a drag, the paused picture drawn
+    /// again by a viewer that works again). Not for every frame. It must not wait.
+    pub fn on_shown(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.sink.on_shown) = Some(Arc::new(listener));
     }
 
     /// What the viewer shows now, if anything was presented yet.
@@ -935,6 +955,28 @@ mod tests {
         }
     }
 
+    /// `len` frames of a color from frame `at` on, nothing before it.
+    fn color(rate: FrameRate, at: i64, len: i64) -> Sequence {
+        let mut p = Project::new();
+        let seq = p.add_sequence("t", rate);
+        let add = Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: None,
+        };
+        let track = p.apply(seq, add).unwrap().track.unwrap();
+        p.apply(
+            seq,
+            Edit::PlaceGenerator {
+                tracks: vec![track],
+                placement: fc_timeline::Placement::Overwrite(rate.time_of_frame(at)),
+                generator: fc_timeline::Generator::solid_color([1.0, 0.0, 0.0]),
+                duration: rate.time_of_frame(len),
+            },
+        )
+        .unwrap();
+        p.sequence(seq).unwrap().clone()
+    }
+
     #[test]
     fn titles_and_colors_alone_are_something_to_show() {
         let profile = decide(
@@ -953,25 +995,8 @@ mod tests {
             },
         );
         let rate = FrameRate::FPS_24;
-        let mut p = Project::new();
-        let seq = p.add_sequence("t", rate);
-        let add = Edit::AddTrack {
-            kind: TrackKind::Video,
-            index: None,
-        };
-        let track = p.apply(seq, add).unwrap().track.unwrap();
-        p.apply(
-            seq,
-            Edit::PlaceGenerator {
-                tracks: vec![track],
-                placement: fc_timeline::Placement::Overwrite(rate.time_of_frame(10)),
-                generator: fc_timeline::Generator::solid_color([1.0, 0.0, 0.0]),
-                duration: rate.time_of_frame(10),
-            },
-        )
-        .unwrap();
         let timeline = hub.transport(Slot::Timeline);
-        timeline.load(Program::Timeline(p.sequence(seq).unwrap().clone()));
+        timeline.load(Program::Timeline(color(rate, 10, 10)));
         timeline.activate();
         let shows = |what: Shown| {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -994,6 +1019,10 @@ mod tests {
         device: AtomicU64,
         /// Pictures and gaps it was given.
         asked: AtomicU64,
+        /// It has a device but can't draw.
+        undrawable: AtomicBool,
+        /// Who draws again when it is asked to.
+        listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
     impl VideoSink for FragileSink {
         fn target(&self, output: OutputEncoding) -> Target {
@@ -1010,10 +1039,70 @@ mod tests {
             self.asked.fetch_add(1, Ordering::SeqCst);
             if broken {
                 Err(SinkError::DeviceLost("the graphics card was reset".into()))
+            } else if self.undrawable.load(Ordering::SeqCst) {
+                Err(SinkError::Failed("no swap chain".into()))
             } else {
                 Ok(SinkPresent::default())
             }
         }
+        fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+            *lock(&self.listener) = Some(listener);
+        }
+    }
+
+    /// What is shown can change without a position: the viewer repaired itself and drew the
+    /// paused frame again, or a drag passes frames on its way to the one wanted.
+    #[test]
+    fn a_picture_that_comes_back_without_a_position_is_told() {
+        let sink = Arc::new(FragileSink::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let (tx, changes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        hub.on_shown(move || {
+            let _ = lock(&tx).send(());
+        });
+        let told = |what: Shown| {
+            changes.recv_timeout(Duration::from_secs(10)).expect("word");
+            assert_eq!(hub.shown(), Some(what));
+        };
+        let positions = recorder(&hub.routing, Slot::Timeline);
+        let rate = FrameRate::FPS_24;
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(color(rate, 0, 10)));
+        timeline.activate();
+        told(Shown::Graphics);
+        sink.undrawable.store(true, Ordering::SeqCst);
+        timeline.seek(rate.time_of_frame(5));
+        told(Shown::Gap);
+        while positions
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a position")
+            .time
+            != rate.time_of_frame(5)
+        {}
+
+        sink.undrawable.store(false, Ordering::SeqCst);
+        let redraw = lock(&sink.listener).clone().expect("the engine listens");
+        redraw();
+        told(Shown::Graphics);
+        assert!(positions.try_recv().is_err());
+        // The same again is nothing new.
+        timeline.seek(rate.time_of_frame(6));
+        assert!(positions.recv_timeout(Duration::from_secs(10)).is_ok());
+        assert!(changes.try_recv().is_err());
     }
 
     /// The viewer says once that it fails and once that it works again, and asking for the

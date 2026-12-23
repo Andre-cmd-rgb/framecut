@@ -276,11 +276,6 @@ impl OffscreenSink {
         }
         self.draw(s, |renderer, rtv, _| renderer.draw_plan(plan, rtv, BLACK))
     }
-
-    /// Releases every GPU resource the sink's renderer holds (see [`Renderer::release_all`]).
-    pub fn release_all(&self) {
-        self.lock().renderer.release_all();
-    }
 }
 
 impl fc_playback::VideoSink for OffscreenSink {
@@ -304,11 +299,12 @@ impl fc_playback::VideoSink for OffscreenSink {
         self.set_on_target_change(move || listener());
     }
 
-    /// Clears the target and drops the views that keep decoder surfaces alive.
+    /// Clears the target and releases everything the renderer holds
+    /// ([`Renderer::release_all`]).
     fn show_gap(&self) -> Result<SinkPresent, SinkError> {
         self.draw(self.lock(), |renderer, rtv, _| {
-            // The flush that follows also has D3D11 destroy the released views.
-            renderer.release_decoder_views();
+            // The flush that follows also has D3D11 destroy what was released.
+            renderer.release_all();
             // SAFETY: clearing our own target.
             unsafe {
                 let context = &renderer.device().context;
@@ -376,6 +372,18 @@ mod tests {
         assert_eq!(VideoSink::device(&*sink).unwrap().lost(), None);
         assert!(show(&sink).is_ok());
         assert!(sink.show_gap().is_ok());
+    }
+
+    /// A closed timeline's LUTs and titles go with it, not only its frames.
+    #[test]
+    fn a_closed_timeline_leaves_nothing_on_the_device() {
+        let Some(dev) = warp() else { return };
+        let sink = OffscreenSink::new(dev, (64, 48)).unwrap();
+        let lut = Arc::new(fc_color::Lut3d::from_fn(2, |rgb| rgb).unwrap());
+        sink.lock().renderer.assets.lut(&lut).unwrap();
+        assert_eq!(sink.resources().luts, 1);
+        sink.show_gap().unwrap();
+        assert_eq!(sink.resources().luts, 0);
     }
 
     /// The same with a device Direct3D itself removes.

@@ -415,10 +415,12 @@ impl Workspace {
         let (status_tx, status_rx) = mpsc::unbounded::<(Slot, TransportStatus)>();
         let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
         let (devices_tx, mut devices_rx) = mpsc::unbounded::<DeviceReport>();
+        let (shown_tx, mut shown_rx) = mpsc::unbounded::<()>();
         let playback_events = PlaybackEvents {
             status: status_tx,
             health: health_tx,
             devices: devices_tx,
+            shown: shown_tx,
         };
         let playback = Playback::new(
             &surface,
@@ -459,6 +461,22 @@ impl Workspace {
             while let Some(report) = devices_rx.next().await {
                 if this
                     .update(cx, |this, cx| this.device_report(report, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let shown_task = cx.spawn(async move |this, cx| {
+            while shown_rx.next().await.is_some() {
+                while shown_rx.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| {
+                        if this.refresh_shown() {
+                            cx.notify();
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -644,6 +662,7 @@ impl Workspace {
                 library_task,
                 health_task,
                 devices_task,
+                shown_task,
             ],
             _appearance: appearance,
             _visibility: visibility,
@@ -981,14 +1000,20 @@ impl Workspace {
             changed |= self.source_rate != s.rate;
             self.source_rate = s.rate;
         }
-        let shown = self.hub.as_ref().and_then(|h| h.shown());
-        changed |= shown != self.shown;
-        self.shown = shown;
-        self.note_decode(shown);
+        changed |= self.refresh_shown();
         if changed {
             cx.notify();
         }
         !self.timeline_rate.is_zero() || !self.source_rate.is_zero()
+    }
+
+    /// Takes over what the viewer shows now. Returns whether that is something else.
+    fn refresh_shown(&mut self) -> bool {
+        let shown = self.hub.as_ref().and_then(|h| h.shown());
+        let changed = shown != self.shown;
+        self.shown = shown;
+        self.note_decode(shown);
+        changed
     }
 
     pub(crate) fn reload_timeline_program(&mut self) {
@@ -1087,6 +1112,10 @@ impl Workspace {
         self.values.drop_scrub();
         self.live = LiveEdit::default();
         self.reload_timeline_program();
+        // Once the engine has the new timeline, so the picture goes straight to it.
+        if self.grade.drag.is_some() {
+            self.cancel_grade_drag();
+        }
         self.project_changed(cx);
         cx.notify();
     }
