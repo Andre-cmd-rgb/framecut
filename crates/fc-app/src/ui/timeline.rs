@@ -28,6 +28,7 @@ mod trim_view;
 mod trims;
 mod zones;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,7 +36,7 @@ use std::time::Instant;
 use fc_core::{ClipId, MediaId, Time, TrackId};
 use fc_timeline::TrackKind;
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, IntoElement, MouseButton,
+    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, Hsla, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, PinchEvent, Pixels, Point, RenderImage, ScrollDelta,
     ScrollEvent, Styled, Window, canvas, div, fill, point, prelude::*, px, quad, size,
     transparent_black,
@@ -44,6 +45,7 @@ use gpui::{
 use crate::commands;
 use crate::icons::Icon;
 use crate::library::{HeadKey, Library};
+use crate::media::MediaItem;
 use crate::stats;
 use crate::theme::Theme;
 use crate::timecode::timecode;
@@ -144,6 +146,29 @@ impl Workspace {
         }
         Head::None
     }
+}
+
+/// The sources whose clips can't be shown: nothing at their path, or not what the project
+/// knows.
+fn offline_sources(media: &[MediaItem]) -> HashSet<MediaId> {
+    let offline = media.iter().filter(|m| m.state.is_offline());
+    offline.map(|m| m.id).collect()
+}
+
+fn clip_color(
+    kind: TrackKind,
+    generator: bool,
+    offline: bool,
+    selected: bool,
+    theme: &Theme,
+) -> Hsla {
+    let (plain, chosen) = match kind {
+        _ if offline => (theme.clip_offline, theme.clip_offline_selected),
+        TrackKind::Video if generator => (theme.clip_title, theme.clip_title_selected),
+        TrackKind::Video => (theme.clip_video, theme.clip_video_selected),
+        TrackKind::Audio => (theme.clip_audio, theme.clip_audio_selected),
+    };
+    if selected { chosen } else { plain }
 }
 
 /// The scroll offset that keeps `0..content` inside a view `view` tall.
@@ -410,6 +435,7 @@ impl Workspace {
         head: Head,
         opacity: f32,
         interactive: bool,
+        offline: &HashSet<MediaId>,
         theme: &Theme,
     ) -> Option<ClipPaint> {
         let b = clip_box(
@@ -451,14 +477,8 @@ impl Workspace {
                 theme,
             )
         });
-        let color = match (kind, clip.generator, selected) {
-            (TrackKind::Video, true, false) => theme.clip_title,
-            (TrackKind::Video, true, true) => theme.clip_title_selected,
-            (TrackKind::Video, false, false) => theme.clip_video,
-            (TrackKind::Video, false, true) => theme.clip_video_selected,
-            (TrackKind::Audio, _, false) => theme.clip_audio,
-            (TrackKind::Audio, _, true) => theme.clip_audio_selected,
-        };
+        let offline = !clip.generator && offline.contains(&clip.media);
+        let color = clip_color(kind, clip.generator, offline, selected, theme);
         let bounds = Bounds::new(
             point(px(b.left), px(top + 3.0)),
             size(px(b.width), px(b.height)),
@@ -530,6 +550,8 @@ impl Workspace {
         let mac = self.is_mac(cx);
         self.refresh_lane_cache();
         self.begin_waves();
+        // Usually none, and looked up once for all clips.
+        let offline = offline_sources(&self.media);
         let width = (self.timeline_width(window) - HEADER_W - 1.0).max(0.0) as f64;
         let scale = self.tl.scale;
         let placements = self.drag_placements();
@@ -597,6 +619,7 @@ impl Workspace {
                     head,
                     opacity,
                     interactive,
+                    &offline,
                     &theme,
                 );
                 if let Some(clip) = painted.as_ref().filter(|_| interactive && !dragging) {
@@ -624,9 +647,9 @@ impl Workspace {
                 let head = self
                     .head_frame(c.media, c.source_in, false)
                     .map_or(Head::None, Head::Image);
-                clips.extend(
-                    self.clip_paint(&c, *p, track.kind, top, h, width, head, dim, false, &theme),
-                );
+                clips.extend(self.clip_paint(
+                    &c, *p, track.kind, top, h, width, head, dim, false, &offline, &theme,
+                ));
             }
             let before = known.iter().find(|t| t.id == track.id);
             let removing = &self.tl.edit.removing;
@@ -1069,5 +1092,34 @@ mod tests {
         assert_eq!(clamp_scroll(150.0, 300.0, 200.0), 100.0);
         assert_eq!(clamp_scroll(-5.0, 300.0, 200.0), 0.0);
         assert_eq!(clamp_scroll(40.0, 100.0, 200.0), 0.0, "nothing to scroll");
+    }
+
+    #[test]
+    fn clips_of_offline_sources_look_different() {
+        use crate::media::SourceState;
+        let with = |id, state| MediaItem {
+            state,
+            ..MediaItem::new(MediaId(id), "C0075.MOV")
+        };
+        let media = [
+            with(1, SourceState::Ready),
+            with(2, SourceState::Checking),
+            with(3, SourceState::Missing),
+            with(4, SourceState::Unreadable("It is damaged.".into())),
+            with(5, SourceState::Changed(Vec::new())),
+        ];
+        let offline = offline_sources(&media);
+        let marked = media.each_ref().map(|m| offline.contains(&m.id));
+        assert_eq!(marked, [false, false, true, true, true]);
+        for theme in [Theme::dark(), Theme::light()] {
+            for kind in [TrackKind::Video, TrackKind::Audio] {
+                for selected in [false, true] {
+                    assert_ne!(
+                        clip_color(kind, false, true, selected, &theme),
+                        clip_color(kind, false, false, selected, &theme)
+                    );
+                }
+            }
+        }
     }
 }
