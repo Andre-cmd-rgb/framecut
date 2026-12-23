@@ -220,11 +220,13 @@ header says how to run it on a computer with a graphics card and a real project.
 
 **Clean machine.** `scripts/sandbox-test.ps1` runs the same test in Windows Sandbox (a clean,
 offline Windows; default install folder; the app launched) and copies the log and the
-screenshots to `target\sandbox\out`. Windows Sandbox must be enabled once by an administrator, then reboot:
+screenshots to `target\sandbox\out`. Windows Sandbox must be enabled once by an administrator, then reboot.
+Without `-Dist` it takes the repository's `dist`, which exists only where the package was built:
 
 ```text
 Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
-scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/sandbox-test.ps1
+scripts/remote.sh --artifact package
+scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/sandbox-test.ps1 -Dist target/remote-artifacts/package-<id>
 ```
 
 Still manual: the dialogs themselves (install, update, repair, the launcher's messages), an

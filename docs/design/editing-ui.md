@@ -147,7 +147,7 @@ A transition is a chip across the bottom of its two clips, over `Track::transiti
 - Fill `clip_text` at 0.16, 1 px border `overlay_line`, radius 2. A 1 px vertical line at the cut, `clip_text` at 0.6.
 - Glyph, painted in a `canvas`, 1 px `clip_text` at 0.8: cross-dissolve is one diagonal from bottom-left to top-right; dip to black is a `V` whose point sits at the turn (`TransitionLayer::turn` position); dip to white is a `Λ`. On audio rows every kind draws an `╳` (crossfade) or `V` (dip, fade through silence).
 - Label inside the chip when it is at least 64 px wide (video rows only): `Dissolve 1:00`, `Dip black 1:00`, `Dip white 1:00`, 10 px, `clip_text`. A kind this build doesn't know (`TransitionKind::Other`) reads `Transition 1:00`.
-- Narrower than 9 px (zoomed out): a 3 px wide tick at the cut, chip height, `clip_text` at 0.6.
+- Narrower than 9 px (zoomed out): a 3 px wide tick at the cut, chip height, `clip_text` at 0.6. One less than 2 px from the tick before it is left out, unless it is selected or would be removed.
 
 | State | Look |
 |---|---|
@@ -825,6 +825,8 @@ Today: autosave writes a recovery copy to `project_file::autosave_dir()` (`…/F
 ### 8.1 What counts as recoverable
 
 A recovery copy exists and is newer than the saved project file (or the project was never saved). A copy older than its saved file is stale: delete it quietly at startup.
+
+Text still being typed into a title counts as a change: the copy holds it as far as it is typed, though the project gets it only when it is committed. Text taken back with `Esc` leaves no copy of its own.
 
 **Missing (app side, `project_file.rs`):**
 
