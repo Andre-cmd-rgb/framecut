@@ -12,7 +12,14 @@ _Last updated: 2026-12-23. Every item was checked against the code and its tests
 
 Ordered by how much it would hurt a user.
 
-- [ ] **Rare startup crash** (heap corruption 0xc0000374 about 1 s after launch, 2 in ~45 launches in December, never reproduced since). The unsafe boundaries it could have come from are checked now, but nothing proves that was the cause. 👤 Launch the packaged app 50 times; with `Help: Write crash dumps (on / off)` on, a crash leaves a dump that the diagnostic report can carry. `scripts/startup-stress.ps1` does the launches (written on `lane/crash`, not merged or run yet)
+- [ ] **Rare startup crash** (heap corruption 0xc0000374 about 1 s after launch, 2 in ~45 launches in December, never reproduced since). **The cause was not found.** Two independent readings of our unsafe code and of most of what GPUI, cpal and FFmpeg run at startup found no defect that explains it. The best lead then (the renderer made views of textures of FFmpeg's own device) can't happen any more: the decoder and the renderer both refuse it (`frames_may_stay_on_gpu`, `another_devices_texture_is_refused_not_drawn`), but nothing proves that was it. Valgrind finds nothing in the audio and FFmpeg tests on Linux. The AMD driver can't be checked by reading. `scripts/startup-stress.ps1` starts the packaged app many times, the last ones under page heap; the package check does it 30 times without a graphics card (never run on Windows yet: watch its first run)
+  - 👤 On the laptop with the AMD graphics, plugged in, Framecut closed, in a Git Bash started as administrator, with a project that starts with footage. It takes up to an hour, opens windows, leaves the project and Framecut's settings alone, and puts Windows' crash settings back at the end:
+    ```
+    scripts/remote.sh --artifact package
+    powershell Expand-Archive target/remote-artifacts/package-<id>/Framecut-windows-x64.zip target/stress
+    scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/startup-stress.ps1 -Dir target/stress/Framecut -Project '<project>.framecut' -Work target/stress/work -Launches 100 -PageHeap 40 -LimitSec 3600 -FullDumps
+    ```
+    The last line says PASS or FAIL; the log and crash dumps are in `target/stress/work/out` (whole-memory dumps hold pictures and paths: keep them private). At December's rate 100 clean launches would be luck in 1 of 100 tries. If the window is closed in the middle, the script's header says what to put back
 - [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `a901f63`
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
