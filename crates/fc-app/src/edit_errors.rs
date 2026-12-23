@@ -2,6 +2,8 @@
 //! (`clip#12`); these name them as the timeline does (`A001_06150832_C075`, `V1`) and say
 //! what to do about it.
 
+use std::collections::HashSet;
+
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, TrackId};
 use fc_timeline::{Edit, EditError, Project, Sequence, TrackKind};
 
@@ -57,10 +59,6 @@ impl ErrorNames<'_> {
         } else {
             label
         }
-    }
-
-    fn track_of(&self, clip: ClipId) -> Option<TrackId> {
-        self.sequence()?.track_of(clip).map(|t| t.id())
     }
 }
 
@@ -119,9 +117,11 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
     let rate = names.rate();
     match e {
         EditError::TrackLocked(t) => {
-            let follower = !tracks.contains(t)
-                && !clips.is_empty()
-                && clips.iter().all(|c| names.track_of(*c) != Some(*t));
+            let ids: HashSet<ClipId> = clips.iter().copied().collect();
+            let on_it = seq
+                .and_then(|s| s.track(*t))
+                .is_some_and(|t| t.clips().iter().any(|c| ids.contains(&c.id)));
+            let follower = !tracks.contains(t) && !clips.is_empty() && !on_it;
             let track = names.track(*t);
             if follower {
                 let what = match seq.and_then(|s| s.track(*t)).map(|t| t.kind()) {
@@ -148,13 +148,12 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             names.track(*track)
         ),
         EditError::OutsideMedia { media, .. } => {
-            let clip = clips
-                .iter()
-                .find(|c| {
-                    seq.and_then(|s| s.clip(**c))
-                        .is_some_and(|c| c.media == *media)
+            let clip = seq
+                .and_then(|s| {
+                    let there = s.clips_of(&clips);
+                    there.into_iter().find(|(_, c)| c.media == *media)
                 })
-                .and_then(|c| names.clip(*c))
+                .and_then(|(_, c)| names.clip(c.id))
                 .or_else(|| names.media(*media))
                 .unwrap_or_else(|| "The clip".into());
             if clips.is_empty() {

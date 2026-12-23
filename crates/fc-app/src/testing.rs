@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fc_catalog::{Importer, ProbeCache};
 use fc_color::ProfileRegistry;
@@ -14,6 +15,7 @@ use fc_media::{
     ColorTags, Container, EncodePreferences, MatrixCoefficients, ProResProfile, ProviderRegistry,
     RateControl, Rgba16Picture, TransferCharacteristic, VideoCodec, VideoEncoding, WriterSpec,
 };
+use fc_timeline::{Edit, NewClip, Project, TrackKind};
 
 /// Clips the app's tests use, each with its camera proxy.
 const CLIPS: &[&str] = &[
@@ -86,6 +88,41 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
         }
         std::thread::park_timeout(std::time::Duration::from_secs(1));
     }
+}
+
+/// Checks that `work`, which says how long it took for a number of items, grows in proportion
+/// to them: for four times as many it takes about four times as long, not sixteen. A busy
+/// machine gets more tries.
+pub fn assert_linear(items: usize, work: impl Fn(usize) -> Duration) {
+    let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+    for _ in 0..10 {
+        few = few.min(work(items));
+        many = many.min(work(4 * items));
+        if many < few * 7 {
+            return;
+        }
+    }
+    panic!("{items} take {few:?} but {} take {many:?}", 4 * items);
+}
+
+/// A film of `shots` shots, each a picture and its sound, one after the other.
+pub fn long_film(shots: usize) -> Project {
+    let mut p = Project::new();
+    let media = p.add_media("a001.mov");
+    p.add_sequence("Film", FrameRate::FPS_24);
+    let mut track = |kind| {
+        let add = Edit::AddTrack { kind, index: None };
+        p.apply(0, add).unwrap().track.unwrap()
+    };
+    let tracks = vec![track(TrackKind::Video), track(TrackKind::Audio)];
+    let second = Time::from_secs_int(1);
+    let edits = (0..shots).map(|_| Edit::Append {
+        tracks: tracks.clone(),
+        clip: NewClip::new(media, second, second),
+    });
+    let edits = edits.collect();
+    p.apply(0, Edit::Batch { edits }).unwrap();
+    p
 }
 
 /// A fresh folder under the system temp dir, removed on drop.

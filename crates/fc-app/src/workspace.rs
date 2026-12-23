@@ -19,7 +19,7 @@ use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
-    Clip, Created, Edit, EditError, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
+    Clip, Created, Edit, EditError, LinkGroup, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
@@ -1991,24 +1991,21 @@ impl Workspace {
 
 /// `clips` in order, without repeats and, when `linked`, with one clip per link group: an edit
 /// with `with_linked` acts on the whole group, and naming a partner again would be refused.
+/// One pass over the timeline however many there are.
 pub fn one_per_group(
     seq: &Sequence,
     linked: bool,
     clips: impl IntoIterator<Item = ClipId>,
 ) -> Vec<ClipId> {
-    let mut seen: Vec<ClipId> = Vec::new();
-    let mut out = Vec::new();
-    for id in clips {
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id);
-        if linked {
-            seen.extend(seq.linked(id));
-        }
-        out.push(id);
-    }
-    out
+    let mut clips: Vec<ClipId> = clips.into_iter().collect();
+    let there = seq.clips_of(if linked { &clips } else { &[] });
+    let group_of: HashMap<ClipId, LinkGroup> =
+        (there.iter().filter_map(|(_, c)| Some((c.id, c.link?)))).collect();
+    let (mut seen, mut groups) = (HashSet::new(), HashSet::new());
+    clips.retain(|id| {
+        seen.insert(*id) && group_of.get(id).is_none_or(|group| groups.insert(*group))
+    });
+    clips
 }
 
 /// `edits` as one undo step: the edit itself when there is one, a batch for more.
@@ -2078,6 +2075,24 @@ mod tests {
         assert!(project.undo());
         assert_eq!(project.to_json().unwrap(), before, "one undo restores all");
         assert!(one_step(Vec::new()).is_none());
+    }
+
+    /// Thousands of selected clips are gone through once.
+    #[test]
+    fn many_clips_are_named_in_one_pass() {
+        let all = |seq: &Sequence| -> Vec<ClipId> {
+            seq.tracks().flat_map(|t| t.clips()).map(|c| c.id).collect()
+        };
+        crate::testing::assert_linear(500, |shots| {
+            let film = crate::testing::long_film(shots);
+            let seq = film.sequence(0).unwrap();
+            let clips = all(seq);
+            let began = std::time::Instant::now();
+            let named = one_per_group(seq, true, clips.iter().copied());
+            let took = began.elapsed();
+            assert_eq!(named, clips[..shots]);
+            took
+        });
     }
 
     #[test]
