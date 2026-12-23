@@ -51,6 +51,12 @@ impl Opacity {
             .into()
     }
 
+    /// The opacity `operation` sets, or `None` if it isn't a valid `video.opacity` operation of
+    /// version 1. For checks that must not fall back to opaque, such as an export's.
+    pub fn from_operation(operation: &Operation) -> Option<Opacity> {
+        OPACITY.read_valid(operation).map(Opacity::from)
+    }
+
     fn level(self) -> Level {
         Level {
             value: self.value,
@@ -121,6 +127,12 @@ impl Gain {
         GAIN.read(operations)
             .unwrap_or_else(|| GAIN.default_level())
             .into()
+    }
+
+    /// The gain `operation` sets, or `None` if it isn't a valid `audio.gain` operation of
+    /// version 1. For checks that must not fall back to unity, such as an export's.
+    pub fn from_operation(operation: &Operation) -> Option<Gain> {
+        GAIN.read_valid(operation).map(Gain::from)
     }
 
     /// The gain as a factor on sample values.
@@ -227,6 +239,16 @@ impl LevelKind {
             None => Some(self.default_level()),
             Some(i) => self.parse(&operations[i].params),
         }
+    }
+
+    /// The level of one operation, if it is this kind in version 1 and valid.
+    fn read_valid(&self, operation: &Operation) -> Option<Level> {
+        if operation.kind != self.kind || operation.version != 1 {
+            return None;
+        }
+        let level = self.parse(&operation.params)?;
+        let fades = !level.fade_in.is_negative() && !level.fade_out.is_negative();
+        ((self.valid)(level.value) && fades).then_some(level)
     }
 
     fn parse(&self, params: &Value) -> Option<Level> {
@@ -360,4 +382,33 @@ pub(crate) fn opacity_level(o: &Opacity) -> Level {
 
 pub(crate) fn gain_level(g: &Gain) -> Level {
     g.level()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn strict_reading_falls_back_to_nothing() {
+        let op = |kind: &str, version, params| Operation::new(1, kind, version, params);
+        let half = op(Opacity::KIND, 1, json!({ "opacity": 0.5, "later": true }));
+        assert_eq!(Opacity::from_operation(&half), Some(Opacity::new(0.5)));
+        assert_eq!(Gain::from_operation(&half), None, "another kind");
+        let quiet = op(Gain::KIND, 1, json!({ "gain_db": -6.0 }));
+        assert_eq!(Gain::from_operation(&quiet), Some(Gain::new(-6.0)));
+
+        // What the tolerant readers show at full opacity or unity gain.
+        for bad in [
+            op(Opacity::KIND, 2, json!({ "opacity": 0.5 })),
+            op(Opacity::KIND, 1, json!({ "opacity": 1.5 })),
+            op(Opacity::KIND, 1, json!({ "opacity": "half" })),
+            op(Gain::KIND, 2, json!({ "gain_db": -6.0 })),
+            op(Gain::KIND, 1, json!({ "gain_db": 100.0 })),
+        ] {
+            assert_eq!(Opacity::from_operation(&bad), None, "{bad:?}");
+            assert_eq!(Gain::from_operation(&bad), None, "{bad:?}");
+        }
+    }
 }

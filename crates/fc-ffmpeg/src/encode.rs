@@ -26,7 +26,7 @@ use fc_media::{
 use ffmpeg_next::ffi;
 use ffmpeg_next::ffi::AVPixelFormat as Pix;
 
-use crate::convert::cstr;
+use crate::convert::{self, cstr};
 use crate::frames::OwnedFrame;
 use crate::{PROVIDER, av_err, log};
 
@@ -119,26 +119,26 @@ pub(crate) fn pix_name(p: Pix) -> String {
     cstr(unsafe { ffi::av_get_pix_fmt_name(p) }).unwrap_or_else(|| format!("pixfmt{}", p as i32))
 }
 
-/// Pixel formats the encoder accepts, or `None` when it doesn't say.
-fn supported_formats(codec: *const ffi::AVCodec) -> Option<Vec<Pix>> {
+/// The numbers of the pixel formats, color ranges, ... the encoder accepts, or `None` when it
+/// doesn't say.
+fn supported(codec: *const ffi::AVCodec, what: ffi::AVCodecConfig) -> Option<Vec<i32>> {
     let mut out: *const std::ffi::c_void = ptr::null();
     let mut n = 0;
     // SAFETY: querying a valid codec without a context; FFmpeg owns the returned array.
-    let r = unsafe {
-        ffi::avcodec_get_supported_config(
-            ptr::null(),
-            codec,
-            ffi::AVCodecConfig::AV_CODEC_CONFIG_PIX_FORMAT,
-            0,
-            &mut out,
-            &mut n,
-        )
-    };
+    let r =
+        unsafe { ffi::avcodec_get_supported_config(ptr::null(), codec, what, 0, &mut out, &mut n) };
     if r < 0 || out.is_null() {
         return None;
     }
-    // SAFETY: `n` pixel formats.
-    Some(unsafe { std::slice::from_raw_parts(out as *const Pix, n.max(0) as usize) }.to_vec())
+    // SAFETY: `n` values of a C enum (what is asked for here is one), read as the integers
+    // they are.
+    Some(unsafe { std::slice::from_raw_parts(out as *const i32, n.max(0) as usize) }.to_vec())
+}
+
+/// Pixel formats the encoder accepts, or `None` when it doesn't say.
+fn supported_formats(codec: *const ffi::AVCodec) -> Option<Vec<Pix>> {
+    let formats = supported(codec, ffi::AVCodecConfig::AV_CODEC_CONFIG_PIX_FORMAT)?;
+    Some(formats.into_iter().map(convert::pix_fmt).collect())
 }
 
 /// The input layout to feed `codec` for this bit depth and chroma format.
@@ -224,12 +224,17 @@ pub(crate) fn range(c: ColorRange) -> ffi::AVColorRange {
     }
 }
 
-/// `swscale` coefficient table for the tagged matrix.
-pub(crate) fn sws_matrix(c: &ColorTags) -> i32 {
+/// `swscale` coefficient table for the tagged matrix, BT.709 for streams without a tag, which
+/// is how players show those. `None` for what isn't one matrix on display values (constant
+/// luminance) or not known: converting with another one would show wrong colors.
+pub(crate) fn sws_matrix(c: &ColorTags) -> Option<i32> {
     match c.matrix {
-        MatrixCoefficients::Bt601 => ffi::SWS_CS_SMPTE170M,
-        MatrixCoefficients::Bt2020Ncl | MatrixCoefficients::Bt2020Cl => ffi::SWS_CS_BT2020,
-        _ => ffi::SWS_CS_ITU709,
+        MatrixCoefficients::Bt709 | MatrixCoefficients::Unknown => Some(ffi::SWS_CS_ITU709),
+        MatrixCoefficients::Bt601 => Some(ffi::SWS_CS_SMPTE170M),
+        MatrixCoefficients::Bt2020Ncl => Some(ffi::SWS_CS_BT2020),
+        MatrixCoefficients::Bt2020Cl | MatrixCoefficients::Rgb | MatrixCoefficients::Other(_) => {
+            None
+        }
     }
 }
 
@@ -405,12 +410,24 @@ pub(crate) fn open_encoder(
         ));
     }
     let pix = pick_format(codec, video)?;
+    // ProRes has no place to say that a picture uses the full range, and players take it for
+    // the limited one.
+    if video.color.range == ColorRange::Full
+        && let Some(ranges) = supported(codec, ffi::AVCodecConfig::AV_CODEC_CONFIG_COLOR_RANGE)
+        && !ranges.contains(&(range(ColorRange::Full) as i32))
+    {
+        return Err("takes no full-range pictures".into());
+    }
     // SAFETY: allocation; null is checked.
     let ctx = CodecCtx(unsafe { ffi::avcodec_alloc_context3(codec) });
     if ctx.0.is_null() {
         return Err("out of memory".into());
     }
     let rate = video.frame_rate.as_rational();
+    let (Ok(rate_num), Ok(rate_den)) = (i32::try_from(rate.num()), i32::try_from(rate.den()))
+    else {
+        return Err(format!("no encoder counts {rate} frames per second"));
+    };
     let mut opts = Dict::new();
     // SAFETY: configuring a fresh, unopened context.
     unsafe {
@@ -419,12 +436,12 @@ pub(crate) fn open_encoder(
         c.height = video.height as i32;
         c.pix_fmt = pix;
         c.time_base = ffi::AVRational {
-            num: rate.den() as i32,
-            den: rate.num() as i32,
+            num: rate_den,
+            den: rate_num,
         };
         c.framerate = ffi::AVRational {
-            num: rate.num() as i32,
-            den: rate.den() as i32,
+            num: rate_num,
+            den: rate_den,
         };
         c.sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
         c.color_primaries = primaries(&video.color.primaries);
@@ -434,7 +451,7 @@ pub(crate) fn open_encoder(
         // H.264, HEVC and ProRes site subsampled chroma with the left luma sample.
         c.chroma_sample_location = ffi::AVChromaLocation::AVCHROMA_LOC_LEFT;
         if video.keyframe_interval > 0 {
-            c.gop_size = video.keyframe_interval as i32;
+            c.gop_size = i32::try_from(video.keyframe_interval).unwrap_or(i32::MAX);
         }
         if let RateControl::Vbr {
             average_bps,
@@ -555,12 +572,19 @@ fn verify(cand: &Candidate, video: &VideoEncoding) -> Result<(), String> {
 }
 
 /// What decides whether an encoder works with some settings: the codec, picture size and
-/// rate, bit depth, chroma and kind of rate control. Bitrates, keyframe spacing and color
-/// tags don't, so changing them doesn't cost another test encode. (If an encoder did reject
-/// a bitrate, opening the writer would still fail with that encoder's message.)
+/// rate, bit depth, chroma, full range and kind of rate control. Bitrates, keyframe spacing
+/// and the other color tags don't, so changing them doesn't cost another test encode. (If an
+/// encoder did reject a bitrate, opening the writer would still fail with that encoder's
+/// message.)
 fn probe_key(video: &VideoEncoding) -> VideoEncoding {
     VideoEncoding {
-        color: ColorTags::UNKNOWN,
+        color: ColorTags {
+            range: match video.color.range {
+                ColorRange::Full => ColorRange::Full,
+                ColorRange::Limited | ColorRange::Unknown => ColorRange::Unknown,
+            },
+            ..ColorTags::UNKNOWN
+        },
         rate: match video.rate {
             RateControl::Vbr { .. } => RateControl::Vbr {
                 average_bps: 0,

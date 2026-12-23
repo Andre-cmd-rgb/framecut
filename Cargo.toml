@@ -48,10 +48,14 @@ todo = "warn"
 [profile.release]
 debug = "line-tables-only"
 
-# Tests that run CPU pixel loops (fc-render's shader mirror) or rasterize text (fc-titles)
-# take seconds unoptimized and a fraction of that optimized; everything else stays at the
-# dev profile's opt-level 0 for fast builds.
+# Tests that run CPU pixel loops (fc-render's shader mirror, fc-export's CPU renderer with
+# fc-color's LUTs) or rasterize text (fc-titles) take seconds unoptimized and a fraction of
+# that optimized; everything else stays at the dev profile's opt-level 0 for fast builds.
 [profile.dev.package.fc-render]
+opt-level = 2
+[profile.dev.package.fc-export]
+opt-level = 2
+[profile.dev.package.fc-color]
 opt-level = 2
 [profile.dev.package.ab_glyph_rasterizer]
 opt-level = 2

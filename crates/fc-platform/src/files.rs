@@ -4,6 +4,8 @@
 //!   while its handle is open (on Windows; other systems have no such lock). Other programs,
 //!   and this one by path (a codec library opening it to write), can still open it to read
 //!   and write, so they always reach this file and never one put in its place.
+//!   [`release_hold`] ends the hold to rename the file, and [`remove_unused`] deletes one a
+//!   crashed program left behind, never one still in use.
 //! - [`rename_no_replace`] moves a file to a name that must be free, atomically: it never
 //!   replaces anything, even a file that appears at the last moment.
 //! - [`rename_checked`] moves the file a handle is open on, and only that file: if its name
@@ -11,6 +13,10 @@
 //!   letting go of the hold first (it keeps out the rename too); this closes that gap.
 //! - [`FileId`] tells which file a path names, whatever its spelling: case, 8.3 short names,
 //!   hard links, symbolic links and junctions, mapped drives and UNC paths.
+//! - [`user_on_machine`] tells this user on this computer from all others, to know one's own
+//!   files on a shared folder, where other computers' holds may not be seen.
+//! - [`free_space`] says how much a folder's volume still takes, to refuse a job that can't fit
+//!   before it starts.
 
 use std::fs::File;
 use std::io;
@@ -76,7 +82,9 @@ impl FileId {
 /// Creates `path` as a new file, failing with [`io::ErrorKind::AlreadyExists`] if anything is
 /// there, and returns it open for reading and writing. While the handle is open nobody can
 /// delete, rename or replace the file on Windows; it can still be opened by path to read and
-/// write. Close the handle before renaming or deleting it yourself.
+/// write. Elsewhere nothing prevents that, but an exclusive advisory lock marks the file as in
+/// use for [`remove_unused`]. Close the handle before renaming or deleting it yourself, or end
+/// the hold with [`release_hold`].
 pub fn create_held(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -84,8 +92,74 @@ pub fn create_held(path: &Path) -> io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(windows::SHARE_READ_WRITE);
+        options.open(path)
     }
-    options.open(path)
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        match file.try_lock() {
+            // Between creating and locking, `remove_unused` may have taken it for a leftover:
+            // still at it, or done and the name gone.
+            Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::AlreadyExists.into()),
+            Ok(()) if !names(path, &file) => Err(io::ErrorKind::AlreadyExists.into()),
+            // A file system without locks: `remove_unused` can't lock there either and leaves
+            // the file alone.
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => Ok(file),
+        }
+    }
+}
+
+/// Whether `path` itself (not where a link there leads) is the file `file` is open on.
+#[cfg(not(windows))]
+fn names(path: &Path, file: &File) -> bool {
+    let named = std::fs::symlink_metadata(path).and_then(|m| FileId::of_metadata(&m));
+    match (named, FileId::of_file(file)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Ends the hold `held` from [`create_held`] keeps on the file at `path`, so it can be
+/// renamed, and returns a handle on the same file for [`rename_checked`]. To
+/// [`remove_unused`] the file stays in use throughout.
+pub fn release_hold(held: File, path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        // Opened while the hold still keeps the name ours. It shares everything, so it keeps
+        // nobody from renaming, but it is open.
+        let file = File::open(path)?;
+        drop(held);
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        // The handle keeps nobody from renaming here, and closing it would drop the lock.
+        let _ = path;
+        Ok(held)
+    }
+}
+
+/// Deletes `path`, a file a program made with [`create_held`], unless it is still in use:
+/// returns false, and leaves it, when any handle on it is open (Windows) or its maker still
+/// holds it (elsewhere, by its lock). A program that ended, however it ended, holds nothing.
+/// Links and folders stay too.
+pub fn remove_unused(path: &Path) -> io::Result<bool> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        windows::delete_unshared(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let file = File::open(path)?;
+        if file.try_lock().is_err() || !names(path, &file) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+        Ok(true)
+    }
 }
 
 /// Moves the file at `from` to `to`, which must not exist: fails with
@@ -172,25 +246,129 @@ pub fn rename_checked(file: &File, from: &Path, to: &Path, replace: bool) -> io:
     }
 }
 
+/// A number for this user on this computer: the same in every program and after a restart, and
+/// another for other users and other computers. `None` when the system doesn't tell. It is 64
+/// bits of a hash, to compare and nothing else.
+pub fn user_on_machine() -> Option<u64> {
+    #[cfg(windows)]
+    let parts = windows::user_on_machine()?;
+    #[cfg(unix)]
+    let parts = {
+        // SAFETY: has no arguments and always succeeds.
+        let user = unsafe { libc::geteuid() };
+        [machine()?, user.to_le_bytes().to_vec()]
+    };
+    #[cfg(not(any(unix, windows)))]
+    let parts: [Vec<u8>; 0] = return None;
+    // FNV-1a, each part closed off by its length.
+    let bytes = parts
+        .iter()
+        .flat_map(|p| p.iter().copied().chain((p.len() as u64).to_le_bytes()));
+    Some(bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    }))
+}
+
+/// What the system calls this computer and no other.
+#[cfg(unix)]
+fn machine() -> Option<Vec<u8>> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut id = [0u8; 16];
+        let now = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        // SAFETY: room for the 16 bytes of a UUID, and a timeout that outlives the call.
+        let ok = unsafe { libc::gethostuuid(id.as_mut_ptr(), &now) } == 0;
+        (ok && id != [0; 16]).then(|| id.to_vec())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // Written once when the system is installed; images meant for copying leave it empty.
+        let id = std::fs::read("/etc/machine-id").ok()?;
+        let id = id.trim_ascii();
+        (id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit)).then(|| id.to_vec())
+    }
+}
+
+/// Bytes this user can still write on the volume that holds `folder`, which must exist (quotas
+/// and space reserved for the system count as taken).
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        windows::free_space(folder)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
+        // `statfs` counts blocks in 64 bits on macOS, where `statvfs` has only 32.
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: a NUL-terminated path and room for the result.
+            if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: filled in by the call, which succeeded.
+            let info = unsafe { info.assume_init() };
+            Ok(info.f_bavail.saturating_mul(u64::from(info.f_bsize)))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        #[allow(
+            clippy::useless_conversion,
+            reason = "the fields' widths differ per system"
+        )]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: a NUL-terminated path and room for the result.
+            if unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: filled in by the call, which succeeded.
+            let info = unsafe { info.assume_init() };
+            Ok(u64::from(info.f_bavail).saturating_mul(u64::from(info.f_frsize)))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = folder;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
 
     use windows_sys::Win32::Foundation::{
         ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo,
-        FileRenameInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
         SYNCHRONIZE, SetFileInformationByHandle,
     };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalNetBIOS, GetComputerNameExW,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::FileId;
 
@@ -262,6 +440,103 @@ mod windows {
         Ok(out)
     }
 
+    /// This installation of Windows (`MachineGuid`, with the computer's name, since copied disks
+    /// share the first), and the account.
+    pub fn user_on_machine() -> Option<[Vec<u8>; 3]> {
+        Some([machine_guid()?, computer_name()?, account()?])
+    }
+
+    fn machine_guid() -> Option<Vec<u8>> {
+        let utf16 = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let key = utf16(r"SOFTWARE\Microsoft\Cryptography");
+        let value = utf16("MachineGuid");
+        let mut text = [0u8; 256];
+        let mut len = text.len() as u32;
+        // SAFETY: NUL-terminated names, and a buffer with its length in bytes.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                std::ptr::null_mut(),
+                text.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        // At least a character and the terminator, both of two bytes.
+        (r == ERROR_SUCCESS && len > 2).then(|| text[..len as usize].to_vec())
+    }
+
+    fn computer_name() -> Option<Vec<u8>> {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        // SAFETY: a buffer with its length in characters.
+        let ok =
+            unsafe { GetComputerNameExW(ComputerNamePhysicalNetBIOS, name.as_mut_ptr(), &mut len) };
+        let name = name
+            .get(..len as usize)
+            .filter(|n| ok != 0 && !n.is_empty())?;
+        Some(name.iter().flat_map(|c| c.to_le_bytes()).collect())
+    }
+
+    /// The security identifier of the account this process runs as.
+    fn account() -> Option<Vec<u8>> {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: the current process' own pseudo handle and an out-parameter.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        // SAFETY: opened above and owned by nobody else; closed when dropped.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        // Aligned for TOKEN_USER; an identifier is at most 68 bytes.
+        let mut user = [0u64; 32];
+        let mut len = 0;
+        // SAFETY: a buffer with its length in bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                size_of_val(&user) as u32,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: the call filled in a TOKEN_USER, whose identifier lies in the same buffer.
+        unsafe {
+            let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let len = GetLengthSid(sid) as usize;
+            Some(std::slice::from_raw_parts(sid.cast::<u8>(), len).to_vec())
+        }
+    }
+
+    pub fn free_space(folder: &Path) -> io::Result<u64> {
+        let mut path = wide(folder)?;
+        // A share's root needs its trailing backslash here; other folders may have one.
+        let slash = u16::from(b'\\');
+        let end = path.len() - 1;
+        if end > 0 && path[end - 1] != slash {
+            path.insert(end, slash);
+        }
+        let mut free = 0u64;
+        // SAFETY: a NUL-terminated path and one output; the others may be null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(free)
+    }
+
     pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (wide(from)?, wide(to)?);
         // SAFETY: NUL-terminated paths. Without MOVEFILE_REPLACE_EXISTING an existing target
@@ -282,6 +557,25 @@ mod windows {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
+    }
+
+    /// Deletes the file `path` itself names, not where a link there leads, if nobody has it
+    /// open: opening it without sharing anything fails while any handle is open, and keeps
+    /// everyone out until it is gone.
+    pub fn delete_unshared(path: &Path) -> io::Result<bool> {
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path);
+        match opened {
+            Ok(file) => {
+                drop(file);
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Renames the file `file` is open on (with delete access) to `to`, replacing a file there
@@ -404,6 +698,45 @@ mod tests {
     }
 
     #[test]
+    fn only_files_nobody_uses_are_removed() {
+        let dir = scratch("unused");
+        let path = dir.join("partial.mov");
+        let held = create_held(&path).unwrap();
+        std::fs::write(&path, b"frames").unwrap();
+        assert!(!remove_unused(&path).unwrap(), "held");
+        // Still in use while it is being published, and under its new name.
+        let ours = release_hold(held, &path).unwrap();
+        assert!(!remove_unused(&path).unwrap(), "released to rename");
+        let out = dir.join("film.mov");
+        rename_checked(&ours, &path, &out, false).unwrap();
+        assert!(!remove_unused(&out).unwrap(), "just published");
+        assert_eq!(std::fs::read(&out).unwrap(), b"frames");
+        drop(ours);
+
+        // Its maker is gone, however it ended: a leftover.
+        drop(create_held(&path).unwrap());
+        assert!(remove_unused(&path).unwrap());
+        assert!(!path.exists());
+        assert!(remove_unused(&path).is_err(), "nothing there");
+        // The name is free again.
+        drop(create_held(&path).unwrap());
+        assert!(out.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_leftovers() {
+        let dir = scratch("unused-link");
+        let (file, link) = (dir.join("film.mov"), dir.join("partial.mov"));
+        std::fs::write(&file, b"kept").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(!remove_unused(&link).unwrap());
+        assert!(link.exists() && file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn renaming_never_replaces() {
         let dir = scratch("rename");
         let (from, to) = (dir.join("new.mov"), dir.join("taken.mov"));
@@ -504,6 +837,32 @@ mod tests {
             assert_eq!(id, FileId::of_path(&dir.join("CLIP.MOV")).unwrap());
         }
         assert!(FileId::of_path(&dir.join("missing.mov")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn this_user_here_keeps_one_number() {
+        // Only where the system has an identity: a container may not.
+        let me = user_on_machine();
+        assert_eq!(me, user_on_machine());
+        if cfg!(any(windows, target_vendor = "apple")) {
+            assert!(me.is_some());
+        }
+    }
+
+    #[test]
+    fn free_space_is_told_for_folders_that_exist() {
+        let dir = scratch("space");
+        let free = free_space(&dir).unwrap();
+        assert!(free > 0);
+        // The same volume by another spelling: other programs may write meanwhile, so the two
+        // are only close.
+        let again = free_space(&dir.join(".")).unwrap();
+        assert!(
+            free.abs_diff(again) < free / 2 + (1 << 30),
+            "{free} {again}"
+        );
+        assert!(free_space(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

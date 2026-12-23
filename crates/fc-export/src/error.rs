@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
-use fc_core::MediaId;
 use fc_media::MediaError;
+
+use crate::{ExportJob, Problem, ProblemKind};
 
 /// Why an export did not produce a file. Messages are for people; match on the variant.
 #[derive(Debug, thiserror::Error)]
@@ -14,13 +15,17 @@ pub enum ExportError {
     },
     #[error("nothing to export: the range holds no frames")]
     EmptyRange,
-    /// The original of a clip in the range can't be found. Relink it, then export again.
-    #[error("the original of {0} is offline; relink it before exporting")]
-    MediaOffline(MediaId),
     #[error("{0} already exists")]
     OutputExists(PathBuf),
     #[error("refusing to write over source media {0}")]
     WouldOverwriteSource(PathBuf),
+    /// The timeline can't be exported as it is, or the file can't go there: everything the
+    /// check before the export found ([`crate::preflight`]), one per line. Nothing was
+    /// written.
+    #[error("{}", lines(.0))]
+    Problems(Vec<Problem>),
+    /// A picture or sound of a source couldn't be read while exporting. The message names the
+    /// clip and the timeline time.
     #[error("decoding {path}: {message}")]
     Decode { path: PathBuf, message: String },
     #[error("rendering: {0}")]
@@ -38,4 +43,31 @@ pub enum ExportError {
     },
     #[error("export cancelled")]
     Cancelled,
+}
+
+fn lines(problems: &[Problem]) -> String {
+    let lines: Vec<String> = problems.iter().map(Problem::to_string).collect();
+    lines.join("\n")
+}
+
+impl ExportError {
+    /// The error for a job whose preflight found `problems` (at least one). One with the job
+    /// itself has its own variant and comes first: it stands whatever is on the timeline.
+    pub(crate) fn refused(job: &ExportJob, problems: Vec<Problem>) -> ExportError {
+        let of = |kind| problems.iter().find(|p| p.kind == kind);
+        if of(ProblemKind::EmptyRange).is_some() {
+            ExportError::EmptyRange
+        } else if of(ProblemKind::OverwritesSource).is_some() {
+            ExportError::WouldOverwriteSource(job.output.clone())
+        } else if of(ProblemKind::OutputExists).is_some() {
+            ExportError::OutputExists(job.output.clone())
+        } else if let Some(p) = of(ProblemKind::Encoder) {
+            ExportError::PresetUnavailable {
+                preset: job.preset.label(),
+                reason: p.message.clone(),
+            }
+        } else {
+            ExportError::Problems(problems)
+        }
+    }
 }

@@ -3,6 +3,7 @@
 //! platform: Windows presents through Direct3D 11, other platforms keep the stub surface (and
 //! the placeholder transport) until their adapter exists.
 
+use crate::export_run::Launch;
 use crate::viewer::VideoSurfaceFactory;
 
 /// The video surface factory for this platform.
@@ -10,6 +11,21 @@ use crate::viewer::VideoSurfaceFactory;
 pub const VIDEO_SURFACE: VideoSurfaceFactory = d3d11::surface;
 #[cfg(not(windows))]
 pub const VIDEO_SURFACE: VideoSurfaceFactory = crate::viewer::stub_surface;
+
+/// Starts an export with this platform's renderer.
+#[cfg(windows)]
+pub const LAUNCH_EXPORT: Launch = |job, context| {
+    fc_export::ExportHandle::spawn(job, context, fc_export::d3d11::D3d11FrameRenderer::new)
+};
+
+/// No GPU renderer for this platform yet: the CPU draws the same pictures, slowly.
+#[cfg(not(windows))]
+pub const LAUNCH_EXPORT: Launch = |job, context| {
+    let threads = fc_export::export_threads(&context.profile);
+    fc_export::ExportHandle::spawn(job, context, move || {
+        Ok(fc_export::CpuFrameRenderer::new(threads))
+    })
+};
 
 /// The operating system and its version, for logs and diagnostic reports:
 /// `Windows 10.0.26300 (Windows 11)`.
