@@ -5,6 +5,7 @@
 //!                [--label NAME] [--profile auto|battery|plugged] [--size 1280x720] [--silent]
 //!                [--headless] [--edit-every SECONDS] [--idle-seconds 5] [--strict]
 //!                [--control LABEL | --no-control] [--seed N] [--seek-only] [--originals]
+//!                [--drags] [--file PATH]...
 //!
 //! Scripts: cuts, single:<clip>, dissolves, dissolve-cuts, same-file, dips, titles, opacity,
 //! mixed-rate (24 fps sources; run at --fps 60), handles, film (the release gate's film; run
@@ -12,11 +13,14 @@
 //!
 //! `scrub` seeks and drags over the cuts timeline (always headless; `--seed` picks the
 //! requests, `--seek-only` sends every move as an exact seek, as the app did before scrub
-//! intents, `--originals` scrubs the camera files instead of proxies) and reports
-//! request-to-picture latencies, decoder work per request and CPU in
-//! `traces/<label>.scrub.json`, with the interaction trace in
-//! `traces/<label>.interactions.jsonl`. It exits with code 2 when a final picture is missing
-//! or wrong; it keeps no baseline (compare labels by hand).
+//! intents, `--originals` scrubs the camera files instead of proxies, `--drags` makes only
+//! the long drags) and reports request-to-picture latencies, what was on screen while
+//! dragging, decoder work per request and CPU in `traces/<label>.scrub.json`, with the
+//! interaction trace in `traces/<label>.interactions.jsonl` and every move and picture of the
+//! long drags in `traces/<label>.drags.jsonl`. It exits with code 2 when a final picture is
+//! missing or wrong; it keeps no baseline (compare labels by hand). `--file` scrubs over
+//! files of your own instead of the test media (repeat it for several). The scrub script also
+//! runs where there is no renderer yet, decoding in software and drawing nothing.
 //!
 //! `--headless` renders offscreen with no window and no sound (safe while someone uses the
 //! machine); presentation timing then excludes the display. `--edit-every` edits the timeline
@@ -52,9 +56,12 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod check;
+mod drags;
 mod energy;
+mod screen;
 mod script;
 mod scrub;
+mod scrub_run;
 
 use std::path::{Path, PathBuf};
 
@@ -85,6 +92,10 @@ struct Args {
     seek_only: bool,
     /// Scrub the original files instead of the profile's preview choice (proxies).
     originals: bool,
+    /// Scrub with the long drags only.
+    drags_only: bool,
+    /// Scrub over these files instead of the test media.
+    files: Vec<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -104,6 +115,8 @@ fn parse_args() -> Result<Args, String> {
         seed: 1,
         seek_only: false,
         originals: false,
+        drags_only: false,
+        files: Vec::new(),
     };
     let mut strict = false;
     let mut control: Option<Option<String>> = None;
@@ -140,6 +153,8 @@ fn parse_args() -> Result<Args, String> {
             "--seed" => a.seed = v()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--seek-only" => a.seek_only = true,
             "--originals" => a.originals = true,
+            "--drags" => a.drags_only = true,
+            "--file" => a.files.push(v()?.into()),
             "--idle-seconds" => {
                 a.idle_seconds = v()?.parse().map_err(|e| format!("--idle-seconds: {e}"))?;
                 if !(a.idle_seconds >= 0.0 && a.idle_seconds <= 600.0) {
@@ -551,8 +566,6 @@ fn conclude(
 
 #[cfg(windows)]
 mod run;
-#[cfg(windows)]
-mod scrub_run;
 
 fn main() {
     let args = match parse_args() {
@@ -562,11 +575,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if args.script == "scrub" {
+        std::process::exit(scrub_run::run(&args));
+    }
+    if !args.files.is_empty() || args.drags_only {
+        eprintln!("framecut-bench: --file and --drags belong to --script scrub");
+        std::process::exit(1);
+    }
     #[cfg(windows)]
     {
-        if args.script == "scrub" {
-            std::process::exit(scrub_run::run(&args));
-        }
         let (report, events) = match run::run(&args) {
             Ok(r) => r,
             Err(e) => {

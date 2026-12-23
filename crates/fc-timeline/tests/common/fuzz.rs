@@ -269,7 +269,7 @@ pub fn generator(rng: &mut Rng) -> Generator {
     }
 }
 
-fn transition(rng: &mut Rng, seq: &Sequence) -> TransitionSpec {
+pub fn transition(rng: &mut Rng, seq: &Sequence) -> TransitionSpec {
     let kind = match rng.below(5) {
         0 => TransitionKind::DipToBlack,
         1 => TransitionKind::DipToWhite,

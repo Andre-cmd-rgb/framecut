@@ -5,12 +5,13 @@
 //! its in point. Clips used whole have no such spare frames, so the commands shorten the
 //! transition, or move it to one side of the cut, and say what they did and why.
 
-use std::collections::HashMap;
+use std::cell::LazyCell;
+use std::collections::{HashMap, HashSet};
 
 use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{
-    Alignment, Clip, Created, Edge, Edit, Project, Sequence, TransitionId, TransitionKind,
-    TransitionSpec,
+    Alignment, Clip, Created, Edge, Edit, LinkGroup, Project, Sequence, Track, Transition,
+    TransitionId, TransitionKind, TransitionSpec,
 };
 
 use crate::edit_errors::ErrorNames;
@@ -53,18 +54,21 @@ pub fn target_cuts(
         return selection.cut(seq).into_iter().collect();
     }
     let mut cuts: Vec<ClipId> = Vec::new();
-    let mut covered: Vec<ClipId> = Vec::new();
-    for track in seq.tracks() {
+    let selected: HashSet<ClipId> = selection.clips().iter().copied().collect();
+    let film = LazyCell::new(|| Film::new(seq));
+    let mut covered: HashSet<ClipId> = HashSet::new();
+    let tracks = seq.tracks().filter(|_| selected.len() > 1);
+    for track in tracks {
         for pair in track.clips().windows(2) {
-            if selection.contains_clip(pair[0].id)
-                && selection.contains_clip(pair[1].id)
+            if selected.contains(&pair[0].id)
+                && selected.contains(&pair[1].id)
                 && pair[0].timeline_end() == pair[1].timeline_start
                 && !covered.contains(&pair[0].id)
             {
                 cuts.push(pair[0].id);
                 if linked {
                     let cut = (pair[0].id, pair[1].id);
-                    covered.extend(cut_group(seq, cut, true).iter().map(|c| c.0));
+                    covered.extend(film.cut_group(cut, true).iter().map(|c| c.0));
                 }
             }
         }
@@ -116,28 +120,78 @@ pub fn nearest_cut(seq: &Sequence, track: Option<TrackId>, at: Time) -> Option<(
         .min_by_key(|(_, away)| *away)
 }
 
-/// `cut` (its outgoing and its incoming clip) and, with `linked`, the cuts on other tracks
-/// between clips linked to the two: where the model adds the same transition.
-fn cut_group(seq: &Sequence, cut: (ClipId, ClipId), linked: bool) -> Vec<(ClipId, ClipId)> {
-    let mut group = vec![cut];
-    let link = |id| seq.clip(id).and_then(|c| c.link);
-    if let (true, Some(a), Some(b)) = (linked, link(cut.0), link(cut.1)) {
+/// A clip and what transition commands ask about it.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    track: &'a Track,
+    clip: &'a Clip,
+    /// The clip that starts where it ends.
+    next: Option<&'a Clip>,
+    /// The transitions at its in point and its out point.
+    before: Option<&'a Transition>,
+    after: Option<&'a Transition>,
+}
+
+/// Every clip of a sequence, and every cut between linked clips by the link groups before and
+/// after it, in track order. Found in one pass: a command on every cut of a film would read
+/// all of it again for each to look them up one by one.
+struct Film<'a> {
+    clips: HashMap<ClipId, Place<'a>>,
+    cuts: HashMap<(LinkGroup, LinkGroup), Vec<(ClipId, ClipId)>>,
+}
+
+impl<'a> Film<'a> {
+    fn new(seq: &'a Sequence) -> Film<'a> {
+        let mut film = Film {
+            clips: HashMap::new(),
+            cuts: HashMap::new(),
+        };
         for track in seq.tracks() {
-            group.extend(
-                track
-                    .clips()
-                    .windows(2)
-                    .filter(|p| {
-                        p[0].link == Some(a)
-                            && p[1].link == Some(b)
-                            && p[0].id != cut.0
-                            && p[0].timeline_end() == p[1].timeline_start
-                    })
-                    .map(|p| (p[0].id, p[1].id)),
-            );
+            for (i, clip) in track.clips().iter().enumerate() {
+                let next = track.clips().get(i + 1);
+                let next = next.filter(|n| n.timeline_start == clip.timeline_end());
+                let place = Place {
+                    track,
+                    clip,
+                    next,
+                    before: None,
+                    after: None,
+                };
+                film.clips.insert(clip.id, place);
+                if let Some(next) = next
+                    && let (Some(a), Some(b)) = (clip.link, next.link)
+                {
+                    let cuts = film.cuts.entry((a, b)).or_default();
+                    cuts.push((clip.id, next.id));
+                }
+            }
+            for tr in track.transitions() {
+                if let Some(from) = film.clips.get_mut(&tr.from) {
+                    from.after = Some(tr);
+                }
+                if let Some(to) = film.clips.get_mut(&tr.to) {
+                    to.before = Some(tr);
+                }
+            }
         }
+        film
     }
-    group
+
+    fn place(&self, id: ClipId) -> Option<Place<'a>> {
+        self.clips.get(&id).copied()
+    }
+
+    /// `cut` (its outgoing and its incoming clip) and, with `linked`, the cuts on other tracks
+    /// between clips linked to the two: where the model adds the same transition.
+    fn cut_group(&self, cut: (ClipId, ClipId), linked: bool) -> Vec<(ClipId, ClipId)> {
+        let mut group = vec![cut];
+        let link = |id| self.place(id).and_then(|p| p.clip.link);
+        if let (true, Some(a), Some(b)) = (linked, link(cut.0), link(cut.1)) {
+            let cuts = self.cuts.get(&(a, b)).into_iter().flatten();
+            group.extend(cuts.filter(|c| c.0 != cut.0));
+        }
+        group
+    }
 }
 
 /// Timeline time `clip` could still play before its in point (`Edge::In`) or after its out
@@ -200,23 +254,23 @@ type Taken = HashMap<ClipId, (Time, Time)>;
 /// further than the tightest allows.
 fn rooms(
     project: &Project,
-    seq: &Sequence,
+    film: &Film<'_>,
     group: &[(ClipId, ClipId)],
     taken: &Taken,
 ) -> [Room; 2] {
     let mut out: Option<[Room; 2]> = None;
     for &(from, to) in group {
-        let (Some(track), Some(a), Some(b)) = (seq.track_of(from), seq.clip(from), seq.clip(to))
-        else {
+        let (Some(out_of), Some(into)) = (film.place(from), film.place(to)) else {
             continue;
         };
+        let (a, b) = (out_of.clip, into.clip);
         // What the clips' other transitions already cover.
-        let head = track
-            .transition_to(from)
+        let head = out_of
+            .before
             .map_or(Time::ZERO, |tr| tr.around_cut().1)
             .max(taken.get(&from).map_or(Time::ZERO, |t| t.0));
-        let tail = track
-            .transition_from(to)
+        let tail = into
+            .after
             .map_or(Time::ZERO, |tr| tr.around_cut().0)
             .max(taken.get(&to).map_or(Time::ZERO, |t| t.1));
         let length = |clip: &Clip, used: Time| Room {
@@ -440,23 +494,26 @@ pub fn plan_add(
         });
     }
     let want = default_spec(kind.clone(), rate);
+    let film = Film::new(seq);
     let mut taken = Taken::new();
-    let (mut edits, mut added, mut notices) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut edits, mut added) = (Vec::new(), Vec::new());
+    // How many aren't as asked, and what to say if there is only one cut.
+    let (mut changed, mut only) = (0, None);
     let mut short = Vec::new();
     let mut existing = None;
     for &from in cuts {
-        let Some(to) = next_clip(seq, from).map(|c| c.id) else {
+        let Some((at, to)) = film.place(from).and_then(|p| Some((p, p.next?.id))) else {
             continue;
         };
-        if let Some(tr) = seq.track_of(from).and_then(|t| t.transition_from(from)) {
+        if let Some(tr) = at.after {
             existing = Some(tr.id);
             continue;
         }
-        let group = cut_group(seq, (from, to), with_linked);
-        let locked = group
-            .iter()
-            .any(|(a, _)| seq.track_of(*a).is_some_and(|t| t.flags().locked));
-        let fitted = match fit(&want, rooms(names.project, seq, &group, &taken), rate, true) {
+        let group = film.cut_group((from, to), with_linked);
+        let locked =
+            (group.iter().filter_map(|(a, _)| film.place(*a))).any(|p| p.track.flags().locked);
+        let room = rooms(names.project, &film, &group, &taken);
+        let fitted = match fit(&want, room, rate, true) {
             Ok(f) => f,
             // The model refuses it by name, whatever would fit.
             Err(_) if locked => Fitted {
@@ -474,7 +531,12 @@ pub fn plan_add(
             taken.entry(a).or_default().1 = before;
             taken.entry(b).or_default().0 = after;
         }
-        notices.extend(fitted.notice(names, rate));
+        if fitted.shortened.is_some() || fitted.one_side.is_some() {
+            changed += 1;
+            if cuts.len() == 1 {
+                only = fitted.notice(names, rate);
+            }
+        }
         added.push(from);
         edits.push(Edit::AddTransition {
             clip: from,
@@ -482,9 +544,8 @@ pub fn plan_add(
             with_linked,
         });
     }
-    let changed = notices.len();
     let notice = match (cuts.len(), short.len()) {
-        (0 | 1, _) => notices.pop(),
+        (0 | 1, _) => only,
         (_, 0) if changed == 0 => None,
         (_, left) => Some(several_notice(added.len(), changed, left)),
     };
@@ -580,13 +641,10 @@ pub fn plan_change(
     };
     let rate = seq.frame_rate();
     // Only linked cuts that have a transition of their own change along.
-    let group: Vec<_> = cut_group(seq, (tr.from, tr.to), with_linked)
-        .into_iter()
-        .filter(|(a, _)| {
-            seq.track_of(*a)
-                .is_some_and(|t| t.transition_from(*a).is_some())
-        })
-        .collect();
+    let film = Film::new(seq);
+    let group = film.cut_group((tr.from, tr.to), with_linked);
+    let has_one = |(a, _): &(ClipId, ClipId)| film.place(*a).is_some_and(|p| p.after.is_some());
+    let group: Vec<_> = group.into_iter().filter(has_one).collect();
     // A transition that keeps its reach stays, whatever the media says now.
     let shorter = parts(&want).0 <= tr.around_cut().0 && parts(&want).1 <= tr.around_cut().1;
     let (spec, notice) = if shorter {
@@ -594,7 +652,7 @@ pub fn plan_change(
     } else {
         match fit(
             &want,
-            rooms(names.project, seq, &group, &Taken::new()),
+            rooms(names.project, &film, &group, &Taken::new()),
             rate,
             false,
         ) {
@@ -654,6 +712,9 @@ pub fn removed_text(created: &Created) -> Option<String> {
     };
     Some(format!("removed {n} whose clips no longer meet"))
 }
+
+#[cfg(test)]
+mod one_by_one;
 
 #[cfg(test)]
 mod tests {
@@ -836,9 +897,10 @@ mod tests {
                 )
                 .unwrap();
                 let seq = p.sequence(0).unwrap();
-                let group = cut_group(seq, (v[0], v[1]), true);
+                let film = Film::new(seq);
+                let group = film.cut_group((v[0], v[1]), true);
                 assert_eq!(group.len(), 2);
-                let [before, after] = rooms(&p, seq, &group, &Taken::new());
+                let [before, after] = rooms(&p, &film, &group, &Taken::new());
                 for n in 1..60 {
                     for alignment in [
                         Alignment::Center,
@@ -951,6 +1013,182 @@ mod tests {
                  out; 1 cut has no spare frames."
             )
         );
+    }
+
+    /// A film of `shots` on V1 with linked sound on A1 and cutaways without on V2, with gaps
+    /// between some, used whole or not, and cut into pieces of their own now and then. Some
+    /// play at another speed, and media lasts as long as it does, not whole frames.
+    fn random_film(shots: usize, below: &mut impl FnMut(u64) -> u64) -> Project {
+        let mut p = Project::new();
+        let rate = [(24, 1), (24000, 1001), (30000, 1001), (60, 1)][below(4) as usize];
+        let rate = FrameRate::new(rate.0, rate.1);
+        let frames = |n| rate.time_of_frame(n);
+        let seq = p.add_sequence("S", rate);
+        let mut track = |kind| {
+            let made = p.apply(seq, Edit::AddTrack { kind, index: None }).unwrap();
+            made.track.unwrap()
+        };
+        let (v1, v2) = (track(TrackKind::Video), track(TrackKind::Video));
+        let a1 = track(TrackKind::Audio);
+        let media: Vec<_> = (0..4)
+            .map(|n| {
+                let id = p.add_media(format!("{n}.mov"));
+                let spare = Time::from_seconds(Rational::new(below(50) as i64, 1000));
+                p.media_mut(id).unwrap().duration = (n > 0).then(|| frames(60 + 20 * n) + spare);
+                id
+            })
+            .collect();
+        let mut edits = Vec::new();
+        let mut ends = [0, 0];
+        for _ in 0..shots {
+            let (source_in, len) = ([0, 0, 3, 12, 30][below(5) as usize], 1 + below(40) as i64);
+            let clip = NewClip::new(media[below(4) as usize], frames(source_in), frames(len));
+            let on = usize::from(below(4) == 0);
+            let at = ends[on] + if below(6) == 0 { 5 } else { 0 };
+            ends[on] = at + len;
+            edits.push(Edit::Overwrite {
+                tracks: if on == 0 { vec![v1, a1] } else { vec![v2] },
+                at: frames(at),
+                clip,
+            });
+        }
+        p.apply(seq, Edit::Batch { edits }).unwrap();
+        for _ in 0..shots / 8 {
+            // The pieces after a cut are linked among themselves.
+            let at = frames(below(ends[0].max(1) as u64) as i64);
+            let v = p.sequence(0).unwrap().track(v1).unwrap();
+            if let Some(clip) = v.clip_at(at).map(|c| c.id) {
+                let with_linked = below(4) > 0;
+                let _ = p.apply(
+                    seq,
+                    Edit::Split {
+                        clip,
+                        at,
+                        with_linked,
+                    },
+                );
+            }
+            let clip = p.sequence(0).unwrap().track(v1).unwrap().clips().first();
+            if let Some(clip) = clip.map(|c| c.id).filter(|_| below(3) == 0) {
+                let speed = [Rational::new(1, 2), Rational::new(3, 2)][below(2) as usize];
+                let _ = p.apply(
+                    seq,
+                    Edit::SetSpeed {
+                        clip,
+                        speed,
+                        ripple: below(2) == 0,
+                        with_linked: true,
+                    },
+                );
+            }
+        }
+        p
+    }
+
+    /// Reading the timeline once comes to the same as looking up every clip.
+    #[test]
+    fn plans_are_those_of_looking_clips_up_one_by_one() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut planned, mut refused, mut changed, mut applied) = (0, 0, 0, 0);
+        for _ in 0..400 {
+            let shots = 2 + below(24) as usize;
+            let mut p = random_film(shots, &mut below);
+            let all: Vec<ClipId> = {
+                let seq = p.sequence(0).unwrap();
+                seq.tracks().flat_map(|t| t.clips()).map(|c| c.id).collect()
+            };
+            // Some have transitions already, and a track may be locked.
+            for _ in 0..below(4) {
+                let clip = all[below(all.len() as u64) as usize];
+                let kind = TransitionKind::DipToBlack;
+                if let Ok(plan) = plan_add(&names(&p), &[clip], &kind, below(2) == 0) {
+                    let _ = p.apply(0, plan.edit);
+                }
+            }
+            if below(4) == 0 {
+                let tracks: Vec<_> = p.sequence(0).unwrap().tracks().map(|t| t.id()).collect();
+                let flags = TrackFlags {
+                    locked: true,
+                    ..TrackFlags::default()
+                };
+                let track = tracks[below(3) as usize];
+                p.apply(0, Edit::SetTrackFlags { track, flags }).unwrap();
+            }
+            let seq = p.sequence(0).unwrap();
+            let share = 1 + below(4);
+            let picked = all.iter().copied().filter(|_| below(4) < share).collect();
+            let selection = TimelineSelection::clips_from(picked);
+            for linked in [true, false] {
+                let focus = seq.tracks().next().map(Track::id);
+                let cuts = target_cuts(seq, &selection, focus, Time::ZERO, linked);
+                let by_one = one_by_one::target_cuts(seq, &selection, focus, Time::ZERO, linked);
+                assert_eq!(cuts, by_one);
+                let kind = TransitionKind::CrossDissolve;
+                for cuts in [&cuts[..], &all[..], &all[..1]] {
+                    let plan = plan_add(&names(&p), cuts, &kind, linked);
+                    assert_eq!(plan, one_by_one::plan_add(&names(&p), cuts, &kind, linked));
+                    match plan {
+                        Ok(plan) => {
+                            planned += 1;
+                            changed += usize::from(plan.notice.is_some());
+                            // One step to undo, whatever it adds.
+                            let mut edited = p.clone();
+                            if edited.apply(0, plan.edit).is_ok() {
+                                assert_ne!(edited.sequence(0), p.sequence(0));
+                                assert!(edited.undo());
+                                assert_eq!(edited.sequence(0), p.sequence(0));
+                                applied += 1;
+                            }
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            }
+        }
+        assert!(planned > 500 && refused > 100 && changed > 200);
+        assert!(applied > planned / 2, "{applied} of {planned}");
+    }
+
+    /// Planning transitions for every cut of a film takes as long for each however long the film
+    /// is: reading it from its start for every cut took seconds.
+    #[test]
+    fn a_long_film_takes_transitions_on_every_cut_at_once() {
+        let time = |shots: usize| {
+            let mut p = project(&[(300, 50, 48)]);
+            let seq = p.sequence(0).unwrap();
+            let append = Edit::Append {
+                tracks: seq.tracks().map(Track::id).collect(),
+                clip: NewClip::new(
+                    seq.tracks().next().unwrap().clips()[0].media,
+                    frames(50),
+                    frames(48),
+                ),
+            };
+            let edits = vec![append; shots - 1];
+            p.apply(0, Edit::Batch { edits }).unwrap();
+            let (v, a) = (clips(&p, TrackKind::Video), clips(&p, TrackKind::Audio));
+            let all = TimelineSelection::Clips(v.iter().chain(&a).copied().collect());
+            let seq = p.sequence(0).unwrap();
+            let once = || {
+                let start = std::time::Instant::now();
+                let cuts = target_cuts(seq, &all, None, Time::ZERO, true);
+                assert_eq!(cuts, v[..shots - 1]);
+                let plan = plan_add(&names(&p), &cuts, &TransitionKind::CrossDissolve, true);
+                assert_eq!(plan.unwrap().cuts.len(), shots - 1);
+                start.elapsed()
+            };
+            // The quickest: anything else on the machine only makes it slower.
+            (0..5).map(|_| once()).min().unwrap()
+        };
+        // Four times the film, and sixteen times as long if every cut read all of it.
+        let (short, long) = (time(1000), time(4000));
+        assert!(long < 9 * short, "{short:?}, then {long:?}");
     }
 
     /// A locked sound track stops the transition of the picture it is linked to, and the
