@@ -174,6 +174,7 @@ pub(super) fn landing(seq: &Sequence, from: TrackId, to: TrackId) -> HashMap<Tra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Dice;
     use fc_core::{FrameRate, MediaId};
     use fc_timeline::{NewClip, Project, TrackFlags, TrackKind, TransitionKind, TransitionSpec};
 
@@ -285,19 +286,6 @@ mod tests {
             }
         }
         Some(project)
-    }
-
-    /// Repeatable numbers below `n`.
-    struct Dice(u64);
-
-    impl Dice {
-        fn roll(&mut self, n: i64) -> i64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            ((self.0 >> 33) as i64) % n
-        }
     }
 
     /// Random films and selections: the batch does what single moves do when each waits until

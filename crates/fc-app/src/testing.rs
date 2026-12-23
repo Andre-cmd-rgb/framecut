@@ -133,6 +133,19 @@ pub fn long_film(shots: usize) -> Project {
     p
 }
 
+/// Repeatable numbers from 0, below the one asked for.
+pub struct Dice(pub u64);
+
+impl Dice {
+    pub fn roll(&mut self, n: i64) -> i64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ((self.0 >> 33) as i64) % n
+    }
+}
+
 /// A fresh folder under the system temp dir, removed on drop.
 pub struct TempDir(PathBuf);
 

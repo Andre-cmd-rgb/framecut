@@ -2,17 +2,20 @@
 //! dropping them there does (`ui/timeline/media_drag.rs`).
 //!
 //! Which tracks a clip goes to follows from what it has: a picture goes to the first video
-//! track that isn't locked and its sound, linked, to the audio track of the same number; music
-//! and voice go to audio tracks only, and a clip without sound leaves the audio tracks alone.
-//! Nothing is dropped silently: if a clip's sound has nowhere to go, the edit is refused with
-//! the reason. A drop names the track: a picture goes on a video track there, its sound where
-//! the commands put it, and an audio track takes the sound alone.
+//! track that isn't locked and its sound, linked, to the audio track of the same number, or to
+//! another where it would cut into other sound (`sound_room.rs`); music and voice go to audio
+//! tracks only, and a clip without sound leaves the audio tracks alone. Nothing is dropped
+//! silently: if a clip's sound has nowhere to go, the edit is refused with the reason. A drop
+//! names the track: a video track takes the picture, with its sound where the commands put it,
+//! and an audio track the sound alone.
 //!
 //! The first clip with a picture also sets the timeline's frame rate, in the same undo step,
 //! unless the user chose one before ([`Workspace::choose_rate`]), which the project remembers.
 //! Music or a title placed before it takes the rate from the first clip in the browser, if there
 //! is one, and moves to the frames of the first shot's rate when that comes. So do the playhead
 //! and the marks, and the timeline keeps the same time in view.
+
+use std::borrow::Cow;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, Time, TrackId};
 use fc_timeline::{Edit, NewClip, Project, Sequence, Track, TrackKind};
@@ -21,6 +24,7 @@ use gpui::{ClickEvent, Context, Window};
 use crate::commands;
 use crate::media::{Marks, MediaItem, SourceState, whole_frames};
 use crate::selection::TimelineSelection;
+use crate::sound_room::sound_track;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::workspace::{ViewerMode, Workspace, clip_rate, one_step};
 
@@ -49,27 +53,30 @@ impl Place {
 /// The track clips from the browser are meant for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Onto {
-    /// Those [`target_tracks`] chooses.
+    /// The first that aren't locked (see [`target_tracks`]).
     Free,
-    /// This one (see [`tracks_on`]).
     Track(TrackId),
     /// A new video track over the others, or a new audio track under them.
     NewTrack(TrackKind),
 }
 
-/// A track clips are dropped on, once it is there.
+/// The tracks clips are placed on, once they are there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lane {
+    /// A video track for the pictures, or an audio track for the sound alone.
     pub track: TrackId,
-    /// The audio track made with it for the sound of the pictures it gets; `None` when that
-    /// goes to one there is.
+    /// Where the sound of the pictures on a video track goes.
     pub sound: Option<TrackId>,
+    /// Where clips that are only sound go, meant for a video track.
+    pub music: Option<TrackId>,
 }
 
 /// Clips from the browser on their way to the timeline: the edit, and what is said about it.
 #[derive(Debug)]
 pub(crate) struct Placing {
     pub edit: Edit,
+    /// The track the sound goes on, in words, when it isn't the one of the picture's number.
+    pub sound: Option<String>,
     place: Place,
     /// The rate the timeline gets with the first of them, and the clip that is from.
     new_rate: Option<(FrameRate, String)>,
@@ -103,6 +110,17 @@ impl std::fmt::Display for Refused {
 pub struct Streams {
     pub video: bool,
     pub audio: bool,
+}
+
+impl Streams {
+    pub const PICTURE: Streams = Streams {
+        video: true,
+        audio: false,
+    };
+    pub const SOUND: Streams = Streams {
+        video: false,
+        audio: true,
+    };
 }
 
 /// The frame rates a sequence can have, in the order of the commands that choose them.
@@ -211,7 +229,7 @@ fn is_free_sound(track: &Track, seq: &Sequence) -> bool {
 }
 
 /// The tracks of `kind` that aren't locked, each with its number from 0.
-fn open_tracks(seq: &Sequence, kind: TrackKind) -> Vec<(usize, &Track)> {
+pub(crate) fn open_tracks(seq: &Sequence, kind: TrackKind) -> Vec<(usize, &Track)> {
     let tracks = seq.tracks_of(kind).enumerate();
     tracks.filter(|(_, t)| !t.flags().locked).collect()
 }
@@ -260,64 +278,28 @@ pub fn target_tracks(seq: &Sequence, streams: Streams) -> Result<Vec<TrackId>, &
     Ok(tracks)
 }
 
-/// The tracks a clip with `streams` goes to when it is dropped on `lane`. A video track takes
-/// the picture, with its sound where the commands put it; music and voice held over one go to
-/// the audio track they would have gone to. An audio track takes the sound alone. Whether the
-/// track is locked is for the edit to say.
-pub fn tracks_on(
-    seq: &Sequence,
-    streams: Streams,
-    lane: Lane,
-) -> Result<Vec<TrackId>, &'static str> {
-    let kind = seq.track(lane.track).map(Track::kind);
-    if kind == Some(TrackKind::Audio) {
+/// The tracks of `lane` a clip with `streams` goes to: on a video track its picture there and
+/// its sound beside it, on an audio track the sound alone. Whether the track is locked is for
+/// the edit to say.
+fn tracks_on(seq: &Sequence, streams: Streams, lane: Lane) -> Result<Vec<TrackId>, &'static str> {
+    if seq.track(lane.track).map(Track::kind) == Some(TrackKind::Audio) {
         return if streams.audio {
             Ok(vec![lane.track])
         } else {
             Err("it has no sound")
         };
     }
-    if !streams.video {
-        return target_tracks(seq, streams);
-    }
-    let mut tracks = vec![lane.track];
+    let mut tracks = Vec::new();
+    tracks.extend(streams.video.then_some(lane.track));
     if streams.audio {
-        let number = seq.tracks_of(TrackKind::Video);
-        let number = number.take_while(|t| t.id() != lane.track).count();
-        tracks.push(match lane.sound {
-            Some(sound) => sound,
-            None => sound_beside(seq, number)?,
-        });
+        let sound = if streams.video {
+            lane.sound
+        } else {
+            lane.music
+        };
+        tracks.push(sound.ok_or_else(|| no_audio(seq))?);
     }
     Ok(tracks)
-}
-
-/// The edits that make a new track of `kind` for clips with `streams`. A new video track comes
-/// with an audio track for their sound unless the one of its number is there, open and empty:
-/// on a new track they replace nothing.
-fn new_tracks(seq: &Sequence, kind: TrackKind, streams: &[Streams]) -> Vec<Edit> {
-    let mut edits = vec![Edit::AddTrack { kind, index: None }];
-    let number = seq.tracks_of(TrackKind::Video).count();
-    let there = seq.tracks_of(TrackKind::Audio).nth(number);
-    let there = there.is_some_and(|t| !t.flags().locked && t.clips().is_empty());
-    if kind == TrackKind::Video && !there && streams.iter().any(|s| s.video && s.audio) {
-        edits.push(Edit::AddTrack {
-            kind: TrackKind::Audio,
-            index: None,
-        });
-    }
-    edits
-}
-
-/// The track of `kind` in `seq` that `new_tracks` made, `before` being the sequence without.
-fn made_lane(before: &Sequence, seq: &Sequence, kind: TrackKind) -> Option<Lane> {
-    let new = |kind| {
-        let mut tracks = seq.tracks_of(kind).map(Track::id);
-        tracks.find(|id| before.track(*id).is_none())
-    };
-    let track = new(kind)?;
-    let sound = new(TrackKind::Audio).filter(|_| kind == TrackKind::Video);
-    Some(Lane { track, sound })
 }
 
 /// The part of a clip that is placed: its marks, or all of it, in whole frames of `rate` so
@@ -381,39 +363,119 @@ pub fn placement(
     Ok(edits)
 }
 
-/// [`placement`] on sequence `seq` of `project` for each [`Onto`], with the edits that make the
-/// tracks it needs.
-fn placement_onto(
+/// What [`placement_onto`] plans.
+#[derive(Debug)]
+pub(crate) struct Planned {
+    pub edits: Vec<Edit>,
+    /// See [`Placing::sound`].
+    pub sound: Option<String>,
+}
+
+/// [`placement`] on sequence `seq` of `project` for each [`Onto`], after the edits `first` and
+/// those that make the tracks it needs. The sound of pictures cuts into no other sound; without
+/// room for it, it gets a new track.
+pub(crate) fn placement_onto(
     project: &Project,
     seq: usize,
+    first: Vec<Edit>,
     parts: &[(Streams, NewClip)],
     onto: Onto,
     place: Place,
-) -> Result<Vec<Edit>, (usize, String)> {
-    let because = |why: &str| (0, why.to_string());
-    let there = project.sequence(seq);
-    let there = there.ok_or_else(|| because("there is no timeline"))?;
+) -> Result<Planned, (usize, String)> {
+    let because = |why: String| (0, why);
     let words = |(i, why): (usize, &str)| (i, why.to_string());
-    let kind = match onto {
-        Onto::Free => return placement(there, parts, None, place).map_err(words),
-        Onto::Track(track) => {
-            let lane = Lane { track, sound: None };
-            return placement(there, parts, Some(lane), place).map_err(words);
+    let mut edits = first;
+    let there = after(project, seq, &edits).map_err(because)?;
+    let mut heard = Cow::Borrowed(parts);
+    let mut music = None;
+    let (track, kind) = match onto {
+        Onto::Free => {
+            let usual = placement(&there, parts, None, place).map_err(words)?;
+            // What is only sound goes over the music track, as asked: only pictures bring sound
+            // to a track nobody sees chosen.
+            for (streams, _) in heard.to_mut() {
+                streams.audio &= streams.video;
+            }
+            if place == Place::Append || !heard.iter().any(|(s, _)| s.audio) {
+                edits.extend(usual);
+                return Ok(Planned { edits, sound: None });
+            }
+            let first_of = |s| Some(*target_tracks(&there, s).ok()?.first()?);
+            music = first_of(Streams::SOUND);
+            (first_of(Streams::PICTURE), TrackKind::Video)
         }
-        Onto::NewTrack(kind) => kind,
+        // One that isn't there is refused by the edit.
+        Onto::Track(id) => {
+            let kind = there.track(id).map(Track::kind);
+            (Some(id), kind.unwrap_or(TrackKind::Video))
+        }
+        Onto::NewTrack(kind) => (None, kind),
     };
-    let streams: Vec<Streams> = parts.iter().map(|(s, _)| *s).collect();
-    let mut edits = new_tracks(there, kind, &streams);
-    let adds = Edit::Batch {
-        edits: edits.clone(),
+    let add = |kind| Edit::AddTrack { kind, index: None };
+    let mut adds = Vec::new();
+    if track.is_none() {
+        adds.push(add(kind));
+    }
+    let beside = kind == TrackKind::Video && heard.iter().any(|(s, _)| s.audio);
+    let mut sound = None;
+    if beside {
+        sound = sound_track(&there, track, &heard, place);
+        if sound.is_none() {
+            adds.push(add(TrackKind::Audio));
+        }
+    }
+    let with = if adds.is_empty() {
+        Cow::Borrowed(&*there)
+    } else {
+        edits.extend(adds);
+        // The tracks get the same IDs again when the whole step is made.
+        after(project, seq, &edits).map_err(because)?
     };
-    // The tracks get the same IDs again when the whole step is made.
-    let made = project.preview(seq, &adds);
-    let (with, _) = made.map_err(|e| because(&e.to_string()))?;
-    let lane = made_lane(there, &with, kind);
-    let lane = lane.ok_or_else(|| because("there is no track to put it on"))?;
+    let new = |kind| {
+        let mut tracks = with.tracks_of(kind).map(Track::id);
+        tracks.find(|id| there.track(*id).is_none())
+    };
+    let track = track.or_else(|| new(kind));
+    let track = track.ok_or_else(|| because("there is no track to put it on".to_string()))?;
+    let sound = sound.or_else(|| new(TrackKind::Audio).filter(|_| beside));
+    let lane = Lane {
+        track,
+        sound,
+        music: music.or(sound),
+    };
     edits.extend(placement(&with, parts, Some(lane), place).map_err(words)?);
-    Ok(edits)
+    let sound = sound.filter(|id| number(&with, *id) != number(&with, track));
+    let sound = sound.map(|id| {
+        let title = crate::names::track_title(&with, id);
+        match there.track(id) {
+            Some(_) => title,
+            None => format!("a new track, {title}"),
+        }
+    });
+    Ok(Planned { edits, sound })
+}
+
+/// Sequence `seq` of `project` as `edits` would leave it.
+fn after<'a>(
+    project: &'a Project,
+    seq: usize,
+    edits: &[Edit],
+) -> Result<Cow<'a, Sequence>, String> {
+    if edits.is_empty() {
+        let there = project.sequence(seq).map(Cow::Borrowed);
+        return there.ok_or_else(|| "there is no timeline".to_string());
+    }
+    let edits = edits.to_vec();
+    match project.preview(seq, &Edit::Batch { edits }) {
+        Ok((seq, _)) => Ok(Cow::Owned(seq)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The place of `track` among those of its kind, from 0.
+fn number(seq: &Sequence, track: TrackId) -> Option<usize> {
+    let kind = seq.track(track)?.kind();
+    seq.tracks_of(kind).position(|t| t.id() == track)
 }
 
 impl Workspace {
@@ -551,15 +613,16 @@ impl Workspace {
         };
         let parts = self.media_parts(items, rate);
         let parts = parts.map_err(|(i, why)| refused(i, why.to_string()))?;
-        let mut edits: Vec<Edit> = new_rate
+        let first = new_rate
             .iter()
             .map(|(rate, _)| Edit::SetFrameRate { rate: *rate })
             .collect();
-        let placed = placement_onto(&self.project, self.seq, &parts, onto, place);
-        edits.extend(placed.map_err(|(i, why)| refused(i, why))?);
+        let planned = placement_onto(&self.project, self.seq, first, &parts, onto, place);
+        let Planned { edits, sound } = planned.map_err(|(i, why)| refused(i, why))?;
         let edit = one_step(edits).ok_or_else(|| refused(0, "there is nothing to place".into()))?;
         Ok(Placing {
             edit,
+            sound,
             place,
             new_rate,
             stays,
@@ -588,6 +651,10 @@ impl Workspace {
             Place::Overwrite(_) => "Placed",
         };
         let mut text = format!("{done} {what}");
+        if let Some(track) = placing.sound.filter(|_| items.iter().any(|m| m.has_video)) {
+            let whose = if items.len() == 1 { "its" } else { "their" };
+            text.push_str(&format!(" \u{b7} {whose} sound is on {track}"));
+        }
         if let Some((rate, from)) = placing.new_rate {
             let like = match items {
                 [one] if one.has_video => "the clip".to_string(),
@@ -707,14 +774,8 @@ mod tests {
         video: true,
         audio: true,
     };
-    const PICTURE: Streams = Streams {
-        video: true,
-        audio: false,
-    };
-    const SOUND: Streams = Streams {
-        video: false,
-        audio: true,
-    };
+    const PICTURE: Streams = Streams::PICTURE;
+    const SOUND: Streams = Streams::SOUND;
 
     fn labels(seq: &Sequence, streams: Streams) -> Result<Vec<String>, &'static str> {
         let tracks = target_tracks(seq, streams)?;
@@ -970,46 +1031,99 @@ mod tests {
         tracks.nth(index).unwrap().id()
     }
 
+    /// The tracks with the clips that dropping one with `streams` adds, 1 s in, and what is said
+    /// about its sound.
+    fn dropped(
+        p: &Project,
+        streams: Streams,
+        onto: Onto,
+    ) -> Result<(Vec<String>, Option<String>), String> {
+        let mut p = Project::from_json(&p.to_json().unwrap()).unwrap();
+        let part = (streams, media(&mut p, "new.mov"));
+        let at = Place::Overwrite(Time::from_secs_int(1));
+        let planned = placement_onto(&p, 0, Vec::new(), &[part], onto, at);
+        let planned = planned.map_err(|(_, why)| why)?;
+        let made = p.apply(0, one_step(planned.edits).unwrap());
+        let made = made.map_err(|e| e.to_string())?;
+        let seq = p.sequence(0).unwrap();
+        let on = |c: &ClipId| crate::names::track_label(seq, seq.track_of(*c).unwrap().id());
+        Ok((made.clips.iter().map(on).collect(), planned.sound))
+    }
+
     #[test]
     fn a_track_takes_the_picture_or_the_sound_dropped_on_it() {
         use TrackKind::{Audio, Video};
         let mut p = crate::demo::empty();
         let on = |p: &Project, s, (kind, index)| {
-            let track = track(p, kind, index);
-            let seq = p.sequence(0).unwrap();
-            let tracks = tracks_on(seq, s, Lane { track, sound: None })?;
-            let labels = tracks.iter().map(|t| crate::names::track_label(seq, *t));
-            Ok::<_, &str>(labels.collect::<Vec<_>>())
+            let (tracks, elsewhere) = dropped(p, s, Onto::Track(track(p, kind, index)))?;
+            Ok::<_, String>((tracks.join(" "), elsewhere))
         };
-        assert_eq!(on(&p, BOTH, (Video, 0)).unwrap(), ["V1", "A1"]);
-        assert_eq!(on(&p, BOTH, (Video, 1)).unwrap(), ["V2", "A2"]);
-        assert_eq!(on(&p, PICTURE, (Video, 1)).unwrap(), ["V2"]);
+        let beside = |tracks: &str| Ok((tracks.to_string(), None));
+        let on_other = |tracks: &str, sound: &str| Ok((tracks.to_string(), Some(sound.into())));
+        assert_eq!(on(&p, BOTH, (Video, 0)), beside("V1 A1"));
+        assert_eq!(on(&p, BOTH, (Video, 1)), beside("V2 A2"));
+        assert_eq!(on(&p, PICTURE, (Video, 1)), beside("V2"));
         // Music has no picture for a video track: it goes where the commands put it.
-        assert_eq!(on(&p, SOUND, (Video, 0)).unwrap(), ["A2"]);
+        assert_eq!(on(&p, SOUND, (Video, 0)), on_other("A2", "A2"));
         for index in [0, 1] {
             let label = format!("A{}", index + 1);
             for s in [BOTH, SOUND] {
-                assert_eq!(on(&p, s, (Audio, index)).unwrap(), [label.as_str()]);
+                assert_eq!(on(&p, s, (Audio, index)), beside(&label));
             }
         }
-        assert_eq!(on(&p, PICTURE, (Audio, 0)), Err("it has no sound"));
+        let silent = on(&p, PICTURE, (Audio, 0));
+        assert_eq!(silent, Err("it has no sound".to_string()));
         // The sound finds another track, but the one under the pointer stays the one meant.
         lock(&mut p, Audio, 1);
-        assert_eq!(on(&p, BOTH, (Video, 1)).unwrap(), ["V2", "A1"]);
-        assert_eq!(on(&p, SOUND, (Audio, 1)).unwrap(), ["A2"]);
+        assert_eq!(on(&p, BOTH, (Video, 1)), on_other("V2 A1", "A1"));
+        let refused = on(&p, SOUND, (Audio, 1)).unwrap_err();
+        assert!(refused.contains("locked"), "{refused}");
+        // Never without its sound.
         lock(&mut p, Audio, 0);
         assert_eq!(
             on(&p, BOTH, (Video, 1)),
-            Err("every audio track is locked"),
-            "never without its sound"
+            on_other("V2 A3", "a new track, A3")
         );
         lock(&mut p, Video, 0);
-        let onto = Onto::Track(track(&p, Video, 0));
-        let shot = media(&mut p, "shot.mov");
-        let at = Place::Overwrite(Time::ZERO);
-        let edits = placement_onto(&p, 0, &[(PICTURE, shot)], onto, at).unwrap();
-        let refused = p.apply(0, one_step(edits).unwrap()).unwrap_err();
-        assert!(matches!(refused, fc_timeline::EditError::TrackLocked(_)));
+        for s in [PICTURE, BOTH] {
+            let refused = on(&p, s, (Video, 0)).unwrap_err();
+            assert!(refused.contains("locked"), "{refused}");
+        }
+    }
+
+    /// Music under the picture is the normal case: the sound of a clip put over it, by a drop
+    /// or a command, leaves it whole.
+    #[test]
+    fn sound_makes_way_for_music() {
+        use TrackKind::{Audio, Video};
+        let mut p = crate::demo::empty();
+        let (shot, song) = (media(&mut p, "shot.mov"), media(&mut p, "song.wav"));
+        let (v1, v2) = (track(&p, Video, 0), track(&p, Video, 1));
+        for part in [(BOTH, shot), (SOUND, song)] {
+            let edits = placement(p.sequence(0).unwrap(), &[part], None, Place::Append).unwrap();
+            p.apply(0, one_step(edits).unwrap()).unwrap();
+        }
+        let on = |p: &Project, onto| {
+            let (tracks, elsewhere) = dropped(p, BOTH, onto).unwrap();
+            (tracks.join(" "), elsewhere)
+        };
+        let new_a3 = Some("a new track, A3".to_string());
+        // The shot goes, and its sound with it.
+        assert_eq!(on(&p, Onto::Track(v1)), ("V1 A1".to_string(), None));
+        assert_eq!(on(&p, Onto::Free), ("V1 A1".to_string(), None));
+        // The song on A2 and the shot's sound on A1 stay.
+        let above = ("V2 A3".to_string(), new_a3);
+        assert_eq!(on(&p, Onto::Track(v2)), above);
+        assert_eq!(on(&p, Onto::NewTrack(Video)), ("V3 A3".to_string(), None));
+        lock(&mut p, Video, 0);
+        assert_eq!(on(&p, Onto::Free), above, "the command, with V1 locked");
+        // A song is meant to go over the one there, as a command and on its track.
+        let a2 = Onto::Track(track(&p, Audio, 1));
+        for onto in [Onto::Free, a2] {
+            assert_eq!(dropped(&p, SOUND, onto).unwrap().0, ["A2"]);
+        }
+        // Over a picture nobody points at the song there.
+        assert_eq!(dropped(&p, SOUND, Onto::Track(v2)).unwrap().0, ["A3"]);
     }
 
     /// Clips on a new video track replace nothing: not the sound of what is under them.
@@ -1022,8 +1136,8 @@ mod tests {
         };
         let drop = |p: &mut Project, parts: &[(Streams, NewClip)], kind| {
             let at = Place::Overwrite(Time::from_secs_int(1));
-            let edits = placement_onto(p, 0, parts, Onto::NewTrack(kind), at).unwrap();
-            let edit = one_step(edits).unwrap();
+            let planned = placement_onto(p, 0, Vec::new(), parts, Onto::NewTrack(kind), at);
+            let edit = one_step(planned.unwrap().edits).unwrap();
             let (seen, _) = p.preview(0, &edit).unwrap();
             p.apply(0, edit).unwrap();
             assert_eq!(p.sequence(0).unwrap(), &seen, "shown as it is dropped");
@@ -1038,19 +1152,24 @@ mod tests {
         );
         drop(&mut p, &[(BOTH, a.clone()), (PICTURE, b.clone())], Video);
         assert_eq!(clips(&p, Video), [0, 0, 2]);
-        assert_eq!(clips(&p, Audio), [0, 0, 1], "with a track for the sound");
+        assert_eq!(clips(&p, Audio), [1, 0], "the sound where there is room");
         // A silent one needs none.
         drop(&mut p, &[(PICTURE, b)], Video);
         assert_eq!(clips(&p, Video), [0, 0, 2, 1]);
-        assert_eq!(clips(&p, Audio), [0, 0, 1]);
+        assert_eq!(clips(&p, Audio), [1, 0]);
         drop(&mut p, &[(SOUND, a.clone())], Audio);
-        assert_eq!(clips(&p, Audio), [0, 0, 1, 1]);
-        drop(&mut p, &[(BOTH, a.clone())], Video);
-        assert_eq!(clips(&p, Video), [0, 0, 2, 1, 1]);
-        assert_eq!(clips(&p, Audio), [0, 0, 1, 1, 1]);
+        assert_eq!(clips(&p, Audio), [1, 0, 1]);
+        for (audio, why) in [
+            (&[1, 1, 1][..], "there is room on A2"),
+            (&[1, 1, 1, 1], "with a track for the sound"),
+        ] {
+            drop(&mut p, &[(BOTH, a.clone())], Video);
+            assert_eq!(clips(&p, Audio), audio, "{why}");
+        }
+        assert_eq!(clips(&p, Video), [0, 0, 2, 1, 1, 1]);
         // An audio track takes the sound alone.
         drop(&mut p, &[(BOTH, a.clone())], Audio);
-        assert_eq!(clips(&p, Audio), [0, 0, 1, 1, 1, 1]);
+        assert_eq!(clips(&p, Audio), [1; 5]);
         while p.sequence(0).unwrap().tracks().count() > before.tracks().count() {
             assert!(p.undo(), "each drop is one step");
         }

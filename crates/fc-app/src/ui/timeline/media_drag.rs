@@ -41,6 +41,8 @@ pub struct MediaDrag {
     insert: bool,
     /// Why they can't go there, to read under their name.
     refused: Option<String>,
+    /// The track their sound would go on, when it isn't beside the picture.
+    sound: Option<String>,
 }
 
 /// What is held, as far as it decides where it can go.
@@ -138,6 +140,7 @@ impl Workspace {
             over: Over::Away,
             insert: false,
             refused: None,
+            sound: None,
         }));
     }
 
@@ -211,8 +214,8 @@ impl Workspace {
         if read || now != was || met != self.tl.edit.snapped {
             self.preview_media(cx);
             self.tl.edit.snapped = met;
-        } else if !self.media_lands() {
-            // The name follows the pointer.
+        } else if !self.media_lands() || self.held_media().is_some_and(|d| d.sound.is_some()) {
+            // What is said next to the pointer follows it.
             cx.notify();
         }
     }
@@ -233,9 +236,12 @@ impl Workspace {
     /// Draws the lanes as a drop would leave them, or says why it is refused.
     fn preview_media(&mut self, cx: &mut Context<Self>) {
         let plan = self.held_media().and_then(|drag| self.plan_held(drag));
-        let refused = plan.as_ref().and_then(|plan| plan.as_ref().err()).cloned();
         if let Some(TimelineDrag::Media(drag)) = &mut self.tl.drag {
-            drag.refused = refused.map(|r| under_name(&r, drag.items.len()));
+            (drag.refused, drag.sound) = match &plan {
+                Some(Ok(placing)) => (None, placing.sound.clone()),
+                Some(Err(refused)) => (Some(under_name(refused, drag.items.len())), None),
+                None => (None, None),
+            };
         }
         match plan {
             None => self.preview_edit(None, cx),
@@ -307,7 +313,8 @@ impl Workspace {
     }
 
     /// The pointer while clips are held, and their name until they are over a place that takes
-    /// them, with the reason where one doesn't.
+    /// them, with the reason where one doesn't. There, the lanes show them; the track their
+    /// sound goes on is named if it isn't the one beside the picture, as it may be out of view.
     pub(super) fn render_held_media(
         &self,
         theme: &Theme,
@@ -315,6 +322,13 @@ impl Workspace {
     ) -> Option<(CursorStyle, Option<Div>)> {
         let drag = self.held_media()?;
         let lands = self.media_lands();
+        if lands {
+            let name = drag.sound.as_ref().map(|track| {
+                let text = format!("Sound on {track}");
+                name_at(drag.at, Icon::Music, text, None, false, theme, window)
+            });
+            return Some((drop_cursor(false, true), name));
+        }
         let why = drag.refused.as_deref().or(self.tl.edit.limit());
         let note = match why {
             Some(why) => why.to_string(),
@@ -322,7 +336,7 @@ impl Workspace {
             _ if drag.holds.sound && !drag.holds.picture => "Drop on an audio track".to_string(),
             _ => "Drop on a track".to_string(),
         };
-        let name = (!lands).then(|| {
+        let name = {
             let label = match drag.items.as_slice() {
                 [one] => self.media_item(*one).map(|m| m.name.clone()),
                 many => Some(format!("{} clips", many.len())),
@@ -342,8 +356,8 @@ impl Workspace {
                 theme,
                 window,
             )
-        });
-        Some((drop_cursor(drag.over == Over::Away, lands), name))
+        };
+        Some((drop_cursor(drag.over == Over::Away, false), Some(name)))
     }
 }
 

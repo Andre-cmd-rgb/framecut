@@ -2,9 +2,10 @@
 
 mod common;
 
+use common::fuzz::{self, Rng};
 use common::{Fx, secs, t};
-use fc_core::{FrameRate, Rational, Rounding, Time};
-use fc_timeline::{Edit, Layer, NewClip, TrackFlags};
+use fc_core::{ClipId, FrameRate, Rational, Rounding, Time, TrackId};
+use fc_timeline::{Edit, Layer, NewClip, Track, TrackFlags};
 
 /// Source frame indices shown at timeline frames `frames`, for a source at `source_rate`.
 fn source_frames(fx: &Fx, source_rate: FrameRate, frames: std::ops::Range<i64>) -> Vec<i64> {
@@ -296,4 +297,50 @@ fn a_frame_exists_when_it_starts_before_the_last_clip_ends() {
         assert_eq!(seq.frame_range(cut..cut), 5..5);
         assert!(seq.frame_range(grid..cut).is_empty());
     }
+}
+
+/// The tracks an insert is said to move are those it changes, and no others: on each that has
+/// something after the point, it moves.
+#[test]
+fn the_tracks_an_insert_moves_are_known_before() {
+    let mut linked = 0;
+    for seed in fuzz::seeds(400) {
+        let rng = &mut Rng::new(seed ^ 0x1235);
+        let mut p = fuzz::project(rng);
+        for _ in 0..rng.below(60) {
+            let edit = fuzz::edit(rng, &p, p.sequence(0).unwrap());
+            let _ = p.apply(0, edit);
+        }
+        let seq = p.sequence(0).unwrap();
+        let tracks: Vec<TrackId> = seq.tracks().map(|t| t.id()).collect();
+        let Some(media) = p.media().first().map(|m| m.id()) else {
+            continue;
+        };
+        for track in tracks {
+            let at = fuzz::place(rng, seq);
+            let insert = Edit::Insert {
+                tracks: vec![track],
+                at,
+                clip: NewClip::new(media, Time::ZERO, Time::from_secs_int(1)),
+            };
+            let Ok((after, created)) = p.preview(0, &insert) else {
+                continue;
+            };
+            let moved = seq.moved_by_insert(&[track], at).unwrap();
+            linked += usize::from(moved.len() > 1);
+            for before in seq.tracks() {
+                let places = |t: &Track| -> Vec<(ClipId, Time, Time)> {
+                    let clips = t.clips().iter().filter(|c| !created.clips.contains(&c.id));
+                    clips
+                        .map(|c| (c.id, c.timeline_start, c.duration))
+                        .collect()
+                };
+                let changed = places(before) != places(after.track(before.id()).unwrap());
+                let later = before.clips().iter().any(|c| c.timeline_end() > at);
+                let told = moved.contains(&before.id());
+                assert_eq!(changed, told && later, "seed {seed}: {:?}", before.id());
+            }
+        }
+    }
+    assert!(linked > 50, "{linked} moved linked clips on other tracks");
 }

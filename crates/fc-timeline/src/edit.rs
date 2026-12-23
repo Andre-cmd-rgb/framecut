@@ -1769,6 +1769,13 @@ impl Sequence {
         Ok(out)
     }
 
+    /// The tracks on which [`Edit::Insert`] into `tracks` at `at` splits the clip there and moves
+    /// later ones: `tracks`, and those of clips linked to one that ends later, and so on.
+    pub fn moved_by_insert(&self, tracks: &[TrackId], at: Time) -> Result<Vec<TrackId>, EditError> {
+        let moved = self.ripple_tracks(&self.target_tracks(tracks)?, at)?;
+        Ok(moved.into_iter().map(|ti| self.tracks[ti].id).collect())
+    }
+
     /// (track index, clip index) of clip `id`.
     fn locate(&self, id: ClipId) -> Result<(usize, usize), EditError> {
         self.tracks

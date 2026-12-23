@@ -68,6 +68,7 @@ mod resolver;
 mod safe_guides;
 mod selection;
 mod settings;
+mod sound_room;
 mod source_frames;
 mod sources;
 mod start;
