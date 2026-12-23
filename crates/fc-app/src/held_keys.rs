@@ -1,18 +1,26 @@
-//! Which transport keys are held down.
+//! Which keys of some commands are held down.
 //!
 //! GPUI repeats an action while its key is held. For the transport that would turn a held L
 //! into 8× within a second, and a held Space into a stutter, so repeats of those are told
 //! from presses. And with K held, J and L step single frames.
+//!
+//! A held key also cuts, or pastes a grade, a second time, when there is nothing left to do:
+//! that is not worth a message, which would replace the one about what was done.
+//!
+//! macOS doesn't say when a key is let go of while Cmd is down. So for commands with Cmd, being
+//! held may only decide what is said, never whether the command runs.
 //!
 //! Only keys are followed, not actions run from the palette or a button: those end by
 //! themselves.
 
 use gpui::{Action, Context, KeyUpEvent, KeystrokeEvent, Window};
 
-use crate::commands::{PlayPause, ShuttleForward, ShuttleReverse, ShuttleStop};
+use crate::commands::{
+    CutClips, PasteGrade, PlayPause, ShuttleForward, ShuttleReverse, ShuttleStop,
+};
 use crate::workspace::Workspace;
 
-/// The transport actions whose key is down, each with its key.
+/// The actions followed whose key is down, each with its key.
 #[derive(Debug, Default)]
 pub struct HeldKeys(Vec<(&'static str, String)>);
 
@@ -49,6 +57,8 @@ impl Workspace {
             ShuttleReverse::name_for_type(),
             ShuttleStop::name_for_type(),
             ShuttleForward::name_for_type(),
+            CutClips::name_for_type(),
+            PasteGrade::name_for_type(),
         ];
         if let Some(action) = followed.into_iter().find(|f| *f == action) {
             self.held_keys.pressed(action, &e.keystroke.key);

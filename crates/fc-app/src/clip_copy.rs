@@ -393,6 +393,9 @@ impl Workspace {
 
     /// Copies the selected clips and deletes them, leaving a gap.
     pub fn cut_clips(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.clips().is_empty() && self.held_keys.holds::<commands::CutClips>() {
+            return;
+        }
         let Some(copied) = self.copied("cut", cx) else {
             return;
         };

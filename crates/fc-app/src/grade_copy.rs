@@ -222,6 +222,9 @@ impl Workspace {
         let left_alone = locked.map_or(String::new(), |l| format!("; {l} and left as before"));
         let (changed, edits) = targets.changed(seq, edit);
         let Some(step) = one_step(edits) else {
+            if self.held_keys.holds::<commands::PasteGrade>() {
+                return false;
+            }
             let all: Vec<&Clip> = targets.clips(seq).collect();
             let text = format!("{} {}{left_alone}", self.called(&all), unchanged(all.len()));
             self.show_message(text, false, cx);
