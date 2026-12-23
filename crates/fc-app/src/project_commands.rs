@@ -296,12 +296,13 @@ impl Workspace {
         let chosen =
             cx.prompt_for_new_path(&self.project_dir(), Some(&self.file.suggested_file_name()));
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(chosen))) = chosen.await {
-                let (path, to) = project_save::save_as_target(chosen);
-                let _ = this.update_in(cx, move |this, window, cx| {
-                    this.write_project(path, to, None, then, window, cx)
-                });
-            }
+            let chosen = chosen.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                if let Some(chosen) = this.picked(chosen, cx) {
+                    let (path, to) = project_save::save_as_target(chosen);
+                    this.write_project(path, to, None, then, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -330,13 +331,13 @@ impl Workspace {
                     prompt: Some("Open".into()),
                 });
                 cx.spawn_in(window, async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = chosen.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_project_at(path, window, cx)
-                        });
-                    }
+                    let chosen = chosen.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let paths = this.picked(chosen, cx).unwrap_or_default();
+                        if let Some(path) = paths.into_iter().next() {
+                            this.open_project_at(path, window, cx);
+                        }
+                    });
                 })
                 .detach();
             }),

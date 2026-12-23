@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use fc_catalog::{FailureKind, ImportSummary};
 use fc_core::MediaId;
+use futures::channel::oneshot::Canceled;
 use gpui::{Context, PathPromptOptions, Window};
 
 use crate::notice::Notice;
@@ -306,19 +307,33 @@ impl Workspace {
             multiple: true,
             prompt: Some("Import".into()),
         });
-        cx.spawn(async move |this, cx| match chosen.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update(cx, |this, cx| this.import_paths(&paths, cx));
-            }
-            Ok(Err(e)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.show_message(format!("The file picker didn't open: {e}"), true, cx)
-                });
-            }
-            // Closed without a choice.
-            Ok(Ok(None)) | Err(_) => {}
+        cx.spawn(async move |this, cx| {
+            let chosen = chosen.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(paths) = this.picked(chosen, cx) {
+                    this.import_paths(&paths, cx);
+                }
+            });
         })
         .detach();
+    }
+
+    /// What was chosen in a file picker; `None` when it was closed without a choice. One that
+    /// failed (it didn't open, or gave something that is no file) is said in the status bar.
+    pub(crate) fn picked<T>(
+        &mut self,
+        answer: Result<gpui::Result<Option<T>>, Canceled>,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
+        match answer {
+            Ok(Ok(chosen)) => chosen,
+            Ok(Err(e)) => {
+                log::warn!("the file picker failed: {e:#}");
+                self.show_message(format!("The file picker didn't work: {e}"), true, cx);
+                None
+            }
+            Err(Canceled) => None,
+        }
     }
 
     /// Files dropped on the window: a project alone opens, anything else is imported.

@@ -213,7 +213,9 @@ impl Workspace {
             prompt: Some("Use LUT".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
+            let chosen = chosen.await;
+            let paths = this.update(cx, |this, cx| this.picked(chosen, cx));
+            if let Ok(Some(paths)) = paths
                 && let Some(path) = paths.into_iter().next()
             {
                 // Check the file before it goes into the project: the engine skips unreadable
