@@ -18,20 +18,23 @@ use crate::ui::menu::{MenuItem, MenuRow};
 use crate::workspace::{Page, Workspace, one_step};
 
 /// A grade to paste, and the clip it came from as messages name it. It outlives the project it
-/// was copied in: a grade names nothing of its project.
+/// was copied in: a grade names nothing of its project, only its LUT's file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CopiedGrade {
     grade: Operation,
     from: String,
+    /// That project ([`crate::project_file::ProjectFile::id`]).
+    project: u64,
 }
 
 impl CopiedGrade {
     /// The grade in effect on `clip` (the last one), if it has one.
-    fn of(clip: &Clip, name: String) -> Option<CopiedGrade> {
+    fn of(clip: &Clip, name: String, project: u64) -> Option<CopiedGrade> {
         let grade = clip.operations.iter().rfind(|o| o.kind == GRADE_KIND)?;
         Some(CopiedGrade {
             grade: grade.clone(),
             from: name,
+            project,
         })
     }
 
@@ -142,7 +145,7 @@ impl Workspace {
             return;
         };
         let name = self.clip_name(clip);
-        match CopiedGrade::of(clip, name.clone()) {
+        match CopiedGrade::of(clip, name.clone(), self.file.id()) {
             Some(grade) => {
                 self.copied_grade = Some(grade);
                 self.show_message(format!("Copied the grade of {name}"), false, cx);
@@ -161,7 +164,7 @@ impl Workspace {
             self.show_message(text, true, cx);
             return;
         };
-        self.change_grades(
+        let pasted = self.change_grades(
             "Paste grade",
             |clip| copied.edit(clip),
             &format!("Pasted the grade of {} onto", copied.from),
@@ -171,6 +174,9 @@ impl Workspace {
             },
             cx,
         );
+        if pasted && self.file.id() != copied.project {
+            self.check_luts(cx);
+        }
     }
 
     /// Takes the grade off every selected video clip, else the shot being graded.
@@ -189,7 +195,7 @@ impl Workspace {
 
     /// Changes the grade of the clips meant as one undo step called `label` and says what was
     /// done: `done` before what the clips are called, or `unchanged` after it when `edit`
-    /// changes none.
+    /// changes none. Returns whether it changed any.
     fn change_grades(
         &mut self,
         label: &'static str,
@@ -197,7 +203,7 @@ impl Workspace {
         done: &str,
         unchanged: impl Fn(usize) -> &'static str,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let targets = self.grade_targets();
         let seq = self.sequence();
         let locked = targets.locked_text(seq);
@@ -211,7 +217,7 @@ impl Workspace {
                 None => "Only video clips have a grade, not titles, colors or sound".into(),
             };
             self.show_message(text, true, cx);
-            return;
+            return false;
         }
         let left_alone = locked.map_or(String::new(), |l| format!("; {l} and left as before"));
         let (changed, edits) = targets.changed(seq, edit);
@@ -219,15 +225,17 @@ impl Workspace {
             let all: Vec<&Clip> = targets.clips(seq).collect();
             let text = format!("{} {}{left_alone}", self.called(&all), unchanged(all.len()));
             self.show_message(text, false, cx);
-            return;
+            return false;
         };
         let text = format!("{done} {}{left_alone}", self.called(&changed));
         // Comparing with the ungraded picture would hide the change.
         self.set_grade_bypass(false);
-        if self.apply_edit_as(Some(label), step, cx).is_some() {
+        let done = self.apply_edit_as(Some(label), step, cx).is_some();
+        if done {
             let notice = Notice::info(text).with_action("Undo", Workspace::undo);
             self.show_notice(notice, cx);
         }
+        done
     }
 
     /// One clip by its name, several by their number.
@@ -331,7 +339,7 @@ mod tests {
         let grade = Operation::new(7, GRADE_KIND, GRADE_VERSION, params);
         set(&mut p, shots[0], vec![grade]);
         let from = seq(&p).clip(shots[0]).unwrap();
-        let copied = CopiedGrade::of(from, "Arrival".into()).unwrap();
+        let copied = CopiedGrade::of(from, "Arrival".into(), 1).unwrap();
         (p, shots, copied)
     }
 
@@ -400,7 +408,7 @@ mod tests {
     fn an_ungraded_clip_has_nothing_to_copy() {
         let (p, shots, _) = graded();
         let clip = seq(&p).clip(shots[1]).unwrap();
-        assert_eq!(CopiedGrade::of(clip, "Market".into()), None);
+        assert_eq!(CopiedGrade::of(clip, "Market".into(), 1), None);
     }
 
     #[test]
