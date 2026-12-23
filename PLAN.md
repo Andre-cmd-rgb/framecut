@@ -111,7 +111,7 @@ Build the timeline model for multiple tracks from the start. Use stable clip IDs
 - [ ] Cut from v1: generate proxies for footage without camera proxies. Plugged in, generate them in the background. On battery, generate only on request, for clips on the timeline.
 - [ ] Add append, insert, split, trim, ripple delete, reorder, snapping, markers, track locks, mute and solo. Keep music anchored when picture edits ripple. Make the behavior of linked sound visible. *Open: markers.*
 - [x] Add cross-dissolves, dips to black, titles and lower thirds. Limit transitions to available source handles. Composite titles after the picture grade. Include audio gain and fades.
-- [ ] Add a shared film look with per-shot corrections and copy/paste. Keep browser, viewer, inspector and timeline resizable with remembered layouts and keyboard focus. *Open: the shared look and copy/paste. The layout is done.*
+- [ ] Add a shared film look with per-shot corrections and copy/paste. Keep browser, viewer, inspector and timeline resizable with remembered layouts and keyboard focus. *Open: the shared look. Copy and paste, and the layout, are done.*
 - [x] Evaluate only layers visible at the playhead. Skip fully covered video while preserving audible tracks. Decode both shots near a dissolve and release unneeded surfaces after the join.
 
 **Pass when** a real multi-clip film with B-roll, transitions, titles and mixed audio survives close and reopen, relinking and export. Run the playback matrix again with one, two and four visible layers in both power profiles. Document the maximum sustained workload at each rate and preview resolution.
