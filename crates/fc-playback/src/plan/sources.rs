@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use fc_core::{MediaId, Rational, Time};
+use fc_core::{MediaId, Time};
 use fc_power::PreviewCeiling;
 
 use super::{Input, PicIx, PictureState, Request, Slot, SourceId};
@@ -26,17 +26,15 @@ pub struct SourceEntry {
 }
 
 impl SourceEntry {
-    /// The media time to ask a decoder for, to show `source_time` of a clip playing at `speed`.
+    /// The media time to ask a decoder for, to show `source_time` of a clip.
     /// Playback, export and the pictures prepared ahead of a cut all go by it. It allows for
     /// rounded timestamps ([`RoundedTimes::time_for`]).
     ///
     /// [`RoundedTimes::time_for`]: crate::RoundedTimes::time_for
-    pub fn media_time(&self, source_time: Time, speed: Rational) -> Time {
+    pub fn media_time(&self, source_time: Time) -> Time {
         let at = self.resolved.start + source_time;
         let rounded = &self.resolved.rounded;
-        rounded
-            .as_ref()
-            .map_or(at, |times| times.time_for(at, speed))
+        rounded.as_ref().map_or(at, |times| times.time_for(at))
     }
 }
 
@@ -159,9 +157,7 @@ impl Sources {
                 };
                 let entry = self.resolve(*media, resolver);
                 let source = entry.map(|e| e.id);
-                *wanted_pts = entry.map_or(side.source_time, |e| {
-                    e.media_time(side.source_time, side.speed)
-                });
+                *wanted_pts = entry.map_or(side.source_time, |e| e.media_time(side.source_time));
                 let request = Request {
                     run: *run,
                     clip: side.clip,

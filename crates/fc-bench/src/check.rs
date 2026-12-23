@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use fc_core::{MediaId, Rational, Time};
+use fc_core::{MediaId, Time};
 use fc_playback::{RoundedTimes, TraceEvent};
 use fc_timeline::{ClipSource, LayerContent, Sequence, TrackKind, TransitionKind};
 use serde::{Deserialize, Serialize};
@@ -275,10 +275,10 @@ fn pair(events: &[TraceEvent], shown: &[Shown]) -> Vec<Option<Option<Picture>>> 
         .collect()
 }
 
-/// The media, source time and speed of the topmost file seen at timeline frame `index`: what traces
+/// The media and source time of the topmost file seen at timeline frame `index`: what traces
 /// name and [`Picture`]s come from. In a transition the outgoing clip comes first, for as long
 /// as it has any weight.
-pub fn top_file(seq: &Sequence, index: i64) -> Option<(MediaId, Time, Rational)> {
+pub fn top_file(seq: &Sequence, index: i64) -> Option<(MediaId, Time)> {
     for layer in &seq.composite_at_frame(index).layers {
         let sides = match &layer.content {
             LayerContent::Clip(c) => [Some((c, 1.0)), None],
@@ -290,7 +290,7 @@ pub fn top_file(seq: &Sequence, index: i64) -> Option<(MediaId, Time, Rational)>
         let seen = || sides.iter().flatten().filter(|(_, weight)| *weight > 0.0);
         for (c, _) in seen().filter(|(c, _)| c.opacity > 0.0) {
             if let ClipSource::Media(media) = c.source {
-                return Some((media, c.source_time, c.speed));
+                return Some((media, c.source_time));
             }
         }
         // Colors that hide what is below, a dip's too.
@@ -322,7 +322,7 @@ pub fn check_frames(
     let expected: Vec<Wanted> = events
         .iter()
         .map(|e| {
-            let Some((media, source_time, speed)) = top_file(seq, e.index) else {
+            let Some((media, source_time)) = top_file(seq, e.index) else {
                 return Some(None);
             };
             let r = resolved
@@ -330,7 +330,7 @@ pub fn check_frames(
                 .or_insert_with(|| resolve(media))
                 .clone()?;
             let at = r.start + source_time;
-            let wanted = r.rounded.map_or(at, |times| times.time_for(at, speed));
+            let wanted = r.rounded.map_or(at, |times| times.time_for(at));
             Some(Some((Arc::from(r.name), wanted)))
         })
         .collect();
@@ -488,7 +488,7 @@ pub(crate) fn test_event(index: i64, source: &str) -> TraceEvent {
 mod tests {
     use super::*;
     use crate::script;
-    use fc_core::{FrameRate, Rounding, TimeBase};
+    use fc_core::{FrameRate, Rational, Rounding, TimeBase};
     use fc_media::{
         ChromaSubsampling, ColorTags, PixelLayout, StreamDescription, StreamKind, VideoStreamInfo,
     };
@@ -511,7 +511,7 @@ mod tests {
         let mut events = Vec::new();
         let mut shown = Vec::new();
         for i in 0..n {
-            let Some((media, source_time, _)) = top_file(&seq, i) else {
+            let Some((media, source_time)) = top_file(&seq, i) else {
                 events.push(event(i, ""));
                 shown.push((i, None));
                 continue;
@@ -635,7 +635,7 @@ mod tests {
         let s = script::build_unchecked("dissolves", rate, 24.0, Path::new("m"), false).unwrap();
         let seq = s.project.sequence(s.sequence).unwrap();
         let at = |index: i64| {
-            let (media, time, _) = top_file(seq, index)?;
+            let (media, time) = top_file(seq, index)?;
             Some((
                 source(&s, media).0,
                 rate.frame_at(time, fc_core::Rounding::Down),

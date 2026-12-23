@@ -1059,7 +1059,6 @@ fn fractional_speed_handles_use_the_first_contributing_pts() {
     let incoming = runs.iter().find(|r| r.clip == y).unwrap();
     assert_eq!(incoming.frame, 22);
     assert_eq!(incoming.source_time, tl.f(100) - tl.f(2).scale(speed));
-    assert_eq!(incoming.speed, speed);
     let mut sources = Sources::new(Resolve::Original);
     let (providers, _) = tl.providers();
     let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
@@ -2652,21 +2651,18 @@ fn rounded_timestamps_show_every_picture_in_turn() {
 }
 
 #[test]
-fn exact_and_variable_timestamps_and_other_speeds_show_what_their_stamps_say() {
+fn exact_and_variable_timestamps_show_what_their_stamps_say() {
     let film = FrameRate::new(24000, 1001);
     let ms = TimeBase::new(1, 1000);
     let last_by =
         |stamp: Stamps<'_>, t: Time| (0..).take_while(|&n| stamp(n) <= t).last().unwrap_or(0);
     let exact = |n| film.time_of_frame(n);
     let uneven = |n: i64| Time::from_ticks(n * 41 + n * n % 23, ms);
-    let rounded = |n| Time::from_ticks(film.time_of_frame(n).to_ticks(ms, Rounding::Nearest), ms);
     let half = Rational::new(1, 2);
-    let cases: [(&str, Stamps<'_>, _, Rational); 5] = [
+    let cases: [(&str, Stamps<'_>, _, Rational); 3] = [
         ("exact", &exact, TimeBase::new(1, 24000), Rational::ONE),
         ("exact, slowed down", &exact, TimeBase::new(1, 24000), half),
         ("variable", &uneven, ms, Rational::ONE),
-        ("rounded, slowed down", &rounded, ms, half),
-        ("rounded, sped up", &rounded, ms, Rational::new(5, 4)),
     ];
     for (what, stamp, base, speed) in cases {
         for timeline in [film, FrameRate::FPS_24, FrameRate::FPS_30] {
@@ -2682,6 +2678,23 @@ fn exact_and_variable_timestamps_and_other_speeds_show_what_their_stamps_say() {
                 .collect();
             assert_eq!(shown, expected, "{what} at {timeline:?}");
         }
+    }
+}
+
+/// In slow motion every picture is held for as many frames, and sped up as many are left out each
+/// time, as if the file's timestamps were exact.
+#[test]
+fn rounded_timestamps_keep_an_even_step_at_every_speed() {
+    let film = FrameRate::new(24000, 1001);
+    let ms = TimeBase::new(1, 1000);
+    for rounding in [Rounding::Nearest, Rounding::Down] {
+        let stamp = |n| Time::from_ticks(film.time_of_frame(n).to_ticks(ms, rounding), ms);
+        let shown = |speed| pictures_shown(film, film, ms, &stamp, speed, 600);
+        let every = |n: i64, d| (0..600).map(|f| f * n / d).collect::<Vec<i64>>();
+        assert_eq!(shown(Rational::new(1, 2)), every(1, 2), "{rounding:?}");
+        assert_eq!(shown(Rational::new(1, 4)), every(1, 4), "{rounding:?}");
+        assert_eq!(shown(Rational::from_int(2)), every(2, 1), "{rounding:?}");
+        assert_eq!(shown(Rational::new(5, 4)), every(5, 4), "{rounding:?}");
     }
 }
 

@@ -63,17 +63,11 @@ impl RoundedTimes {
         })
     }
 
-    /// The time to ask for the picture a clip playing at `speed` shows at media time `t`: `t`,
-    /// or when a picture is due within a unit of `t`, the latest its timestamp can be. A first
-    /// timestamp and a picture's are each rounded by up to half a unit (or both down by less
-    /// than one), so they are never more than a unit out of step.
-    ///
-    /// Only in real time does a clip step from picture to picture. At another speed it samples
-    /// the file, and gets the timestamps as they are.
-    pub fn time_for(&self, t: Time, speed: Rational) -> Time {
-        if speed != Rational::ONE {
-            return t;
-        }
+    /// The time to ask for the picture that shows at media time `t`: `t`, or when a picture is
+    /// due within a unit of `t`, the latest its timestamp can be. A first timestamp and a
+    /// picture's are each rounded by up to half a unit (or both down by less than one), so they
+    /// are never more than a unit out of step.
+    pub fn time_for(&self, t: Time) -> Time {
         // Only times far beyond any file can't be represented; they are asked for as they are.
         self.latest_stamp(t).map_or(t, |stamp| t.max(stamp))
     }
@@ -220,11 +214,10 @@ mod tests {
                 due,
                 late - Time::from_ticks(1, TimeBase::new(1, 9000)),
             ] {
-                assert_eq!(times.time_for(near, Rational::ONE), late, "picture {k}");
-                assert_eq!(times.time_for(near, Rational::new(1, 2)), near);
+                assert_eq!(times.time_for(near), late, "picture {k}");
             }
             for far in [late, due + ms(20), due + ms(40)] {
-                assert_eq!(times.time_for(far, Rational::ONE), far, "picture {k}");
+                assert_eq!(times.time_for(far), far, "picture {k}");
             }
         }
     }
@@ -234,7 +227,7 @@ mod tests {
         let times = of(&described(ntsc_60(), 90_000)).unwrap();
         for t in [i64::MAX, i64::MAX - 1, i64::MIN + 1] {
             let t = Time::from_seconds(Rational::from_int(t));
-            assert_eq!(times.time_for(t, Rational::ONE), t);
+            assert_eq!(times.time_for(t), t);
         }
     }
 
@@ -265,13 +258,13 @@ mod tests {
                     d.streams[0].start = Some(stamp(0));
                     let times = of(&d).unwrap();
                     for n in 0..3000 {
-                        let asked = times.time_for(stamp(0) + rate.time_of_frame(n), Rational::ONE);
+                        let asked = times.time_for(stamp(0) + rate.time_of_frame(n));
                         assert!(
                             stamp(n) <= asked && asked < stamp(n + 1),
                             "picture {n} of {rate:?} in 1/{tick} from {start}, {rounding:?}"
                         );
                         // The picture's own timestamp asks for it too.
-                        let asked = times.time_for(stamp(n), Rational::ONE);
+                        let asked = times.time_for(stamp(n));
                         assert!(stamp(n) <= asked && asked < stamp(n + 1));
                     }
                 }
