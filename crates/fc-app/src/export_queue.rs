@@ -7,10 +7,12 @@
 //! the running one reports ([`ExportQueue::apply`]) and what the power source does
 //! ([`ExportQueue::power_changed`]).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use fc_export::{ExportEvent, ExportProgress, ExportReport, Preset};
+
+pub use crate::imports::display_name as name_of;
 
 /// One export in the queue. Never reused, so a late event can't reach another export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -570,14 +572,6 @@ pub fn quit_question<S>(queue: &ExportQueue<S>, checked: bool) -> Option<QuitQue
         text,
         answers: [stay, "Quit"],
     })
-}
-
-/// The file name of `path`, for messages.
-pub fn name_of(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 #[cfg(test)]
