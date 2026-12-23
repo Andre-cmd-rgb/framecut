@@ -203,6 +203,12 @@ a log without Framecut errors and no crash marker. It needs nothing from the app
 Settings and logs go to the scratch folder (`FRAMECUT_DATA_DIR`), except with `-DefaultDir`, which
 is for machines that are thrown away.
 
+`scripts/startup-stress.ps1` looks for crashes that only happen now and then while the app starts.
+It starts the installed app many times (30 in CI, the last 8 under Windows' full page heap),
+closes each once its first decoded frame is drawn, prints every exit code, and fails on one other
+than 0, a start that hangs, a crash dump or an error Windows reported for `framecut.exe`. Its
+header says how to run it on a computer with a graphics card and a real project.
+
 **Clean machine.** `scripts/sandbox-test.ps1` runs the same test in Windows Sandbox (a clean,
 offline Windows; default install folder; the app launched) and copies the log and the
 screenshots to `target\sandbox\out`. Windows Sandbox must be enabled once by an administrator, then reboot:
