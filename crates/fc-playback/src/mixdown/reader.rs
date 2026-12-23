@@ -56,7 +56,8 @@ pub(crate) enum Reach {
 
 impl Reader {
     pub fn open(providers: &ProviderRegistry, source: Arc<Source>) -> Result<Reader, MediaError> {
-        let session = providers.open_audio(&source.path, source.stream, source.format)?;
+        let session =
+            providers.open_audio_with(&source.path, source.stream, source.format, source.damage)?;
         Ok(Reader {
             channels: usize::from(source.format.channels.max(1)),
             rate: i64::from(source.format.sample_rate.max(1)),

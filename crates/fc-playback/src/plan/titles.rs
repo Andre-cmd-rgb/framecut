@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use fc_render::PixelRect;
 use fc_titles::{PixelFormat, Pixels, TitleCache, TitleImage, TitleSpec};
 
-use super::{Program, ProgramId, TitleAsset, TitleId, crop_of};
+use super::{Program, ProgramId, Slot, TitleAsset, TitleId, crop_of};
 
 /// Identity of a rasterized title: how it looks, at which size, with which fonts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,6 +48,40 @@ impl TitleBindings {
     /// No titles (a program without any, or before any is ready).
     pub fn empty() -> TitleBindings {
         TitleBindings::default()
+    }
+
+    /// The titles `slot` of `program` shows, rasterized on this thread unless `cache` holds
+    /// them: for export, which waits for each title instead of drawing a frame without it.
+    /// Holds no other titles, so a film with hundreds of them needs no more memory than the
+    /// cache's budget.
+    pub fn for_slot(
+        program: &Program,
+        slot: &Slot,
+        width: u32,
+        height: u32,
+        cache: &TitleCache,
+    ) -> TitleBindings {
+        let mut images = vec![None; program.titles().len()];
+        for id in slot.titles() {
+            if let (Some(image), Some(asset)) = (images.get_mut(id.0 as usize), program.title(id)) {
+                *image = Some(cache.get(&asset.spec, width, height, PixelFormat::Rgba16));
+            }
+        }
+        TitleBindings {
+            program: program.id(),
+            width,
+            height,
+            generation: 0,
+            images,
+        }
+    }
+
+    /// Whether every title `slot` shows has its image (empty ones count).
+    pub fn cover(&self, slot: &Slot) -> bool {
+        slot.titles().all(|id| {
+            self.program == slot.program
+                && self.images.get(id.0 as usize).is_some_and(Option::is_some)
+        })
     }
 
     pub fn program(&self) -> ProgramId {
