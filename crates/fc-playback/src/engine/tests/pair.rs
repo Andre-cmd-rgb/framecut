@@ -10,11 +10,23 @@ use super::*;
 type Halves = [Option<DrawnFrame>; 2];
 
 /// A viewer that can show two pictures side by side: each half is a [`Screen`] of its own.
-struct Split {
+pub(super) struct Split {
     single: Sink,
     half: Sink,
     pairs: Mutex<Vec<Halves>>,
     changed: Condvar,
+}
+
+impl Split {
+    /// Shows single pictures on `screen` and halves on `half`.
+    pub fn of(screen: Arc<Screen>, half: Arc<Screen>) -> Split {
+        Split {
+            single: Sink(screen),
+            half: Sink(half),
+            pairs: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
 }
 
 impl VideoSink for Split {
@@ -703,5 +715,47 @@ fn anything_in_any_order_ends_with_the_pair_or_the_picture_asked_for_last() {
         drop(r);
         assert_eq!(counts.sessions.load(Ordering::SeqCst), 0);
         assert_eq!(counts.live.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Four translucent layers, cut together from one format to another, so that no decoder serves
+/// both sides: the pictures of a few moves, held by a viewer that takes long to draw, leave no
+/// room for as many decoders as a side has layers.
+#[test]
+fn a_viewer_behind_the_edge_costs_no_layer() {
+    let mut tl = Tl::new(4);
+    for t in 0..4 {
+        let from = 200 * t as i64;
+        let left = tl.place(t, "a.mov", 100 + from, 0, 60);
+        let right = tl.place(t, "b.alt", 500 + from, 60, 60);
+        for clip in [left, right] {
+            tl.edit(Edit::SetOpacity {
+                clip,
+                opacity: fc_timeline::Opacity::new(0.5),
+            });
+        }
+    }
+    let r = lab_on(Screen::default());
+    tl.set_in(&r.engine);
+    assert!(r.show(20, 80));
+    r.wait_whole();
+    let half = &r.split.half.0;
+    half.gate.hold_from(half.shown().len() as i64);
+    for n in 1..=4 {
+        assert!(r.show(20 + n, 80 + n));
+        wait_until("the draw", || half.gate.waiting() == 1);
+        wait_until("both sides decoded", || {
+            let st = r.engine.shared.lock();
+            let sides = st.pair.as_ref().map(|p| &p.sides);
+            sides.is_some_and(|sides| {
+                let index = |i: usize| sides[i].as_ref().map(|s| s.slot.index);
+                (index(0), index(1)) == (Some(20 + n), Some(80 + n))
+            })
+        });
+    }
+    half.gate.open();
+    r.wait_pairs(|p| p.last() == Some(&[Some((1, 724)), Some((2, 1124))]));
+    for (n, layers) in half.plans.lock().unwrap().iter() {
+        assert_eq!(*layers, tl.expected(*n), "frame {n}");
     }
 }

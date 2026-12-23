@@ -109,6 +109,17 @@ struct Queued {
 }
 
 type PositionListener = Arc<dyn Fn(Time, PlaybackState) + Send + Sync>;
+
+/// A position for the listener, made under the state's lock and delivered without it by
+/// [`Shared::report`].
+struct Report {
+    listener: PositionListener,
+    /// Counts up from 1: a later report has a higher number.
+    nth: u64,
+    time: Time,
+    state: PlaybackState,
+}
+
 type HealthListener = Arc<dyn Fn(PlaybackHealth) + Send + Sync>;
 type DeviceListener = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
@@ -233,6 +244,8 @@ struct State {
     /// (see [`pair`]).
     pair: Option<Pair>,
     listener: Option<PositionListener>,
+    /// Position reports made so far (see [`Report`]).
+    reports: u64,
     health: Health,
     health_listener: Option<HealthListener>,
 }
@@ -255,6 +268,19 @@ impl State {
         self.queue.clear();
         self.drag = None;
         self.pair = None;
+    }
+
+    /// Where the playhead is, for [`Shared::report`] once the lock is let go; `None` when
+    /// nobody listens.
+    fn report(&mut self, time: Time, state: PlaybackState) -> Option<Report> {
+        let listener = self.listener.clone()?;
+        self.reports += 1;
+        Some(Report {
+            listener,
+            nth: self.reports,
+            time,
+            state,
+        })
     }
 
     /// Whether video is decoded and drawn: it can be seen, on a device that works.
@@ -352,6 +378,9 @@ struct Shared {
     /// Held while asking the sink which device it has and taking the answer in, so that an
     /// older answer never replaces a newer one.
     device_check: Mutex<()>,
+    /// The last position report delivered. Held while the listener is called: the present
+    /// thread and whoever pauses both report, and the listener goes by the last one.
+    reported: Mutex<u64>,
     /// Runs on the decode thread between decoding a frame and publishing it.
     #[cfg(test)]
     publish_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -376,6 +405,17 @@ impl Shared {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Calls the position listener, without the state's lock held, unless it was told
+    /// something newer meanwhile.
+    fn report(&self, report: Option<Report>) {
+        let Some(report) = report else { return };
+        let mut last = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        if report.nth > *last {
+            *last = report.nth;
+            (report.listener)(report.time, report.state);
+        }
     }
 
     /// Stops decoding work in flight (see `cancel_generation`) and wakes the decode thread if
@@ -474,9 +514,10 @@ impl Shared {
 
 /// Plays a timeline into a [`VideoSink`]. Dropping it stops every thread.
 ///
-/// Control calls never wait for the decoder, the viewer or the audio device. The position
-/// and health listeners are called without engine locks held, so they may call back into the
-/// engine, but they must not drop the last handle to it.
+/// Control calls never wait for the decoder, the viewer or the audio device. The health and
+/// device listeners are called without engine locks held, so they may call back into the
+/// engine, but they must not drop the last handle to it. The position listener must do neither
+/// ([`Engine::on_position`]).
 pub struct Engine {
     /// Dropped (and its worker joined) before `shared`, which the worker calls back into.
     _titles: Arc<TitlePrep>,
@@ -578,6 +619,7 @@ impl Engine {
                 waits: None,
                 pair: None,
                 listener: None,
+                reports: 0,
                 health: Health::default(),
                 health_listener: None,
             }),
@@ -592,6 +634,7 @@ impl Engine {
             run_generation: Arc::new(AtomicU64::new(0)),
             opener: Opener::default(),
             device_check: Mutex::new(()),
+            reported: Mutex::new(0),
             #[cfg(test)]
             publish_hook: Mutex::new(None),
             #[cfg(test)]
@@ -783,13 +826,11 @@ impl Engine {
             let at = at.clamp(0, st.last());
             restart_from(&self.shared, &mut st, at);
         }
-        let listener = st.listener.clone();
-        let (time, state) = (Self::time_of(&st, st.playhead), PlaybackState::Paused);
+        let time = Self::time_of(&st, st.playhead);
+        let report = st.report(time, PlaybackState::Paused);
         drop(st);
         self.shared.wake_all();
-        if let Some(l) = listener {
-            l(time, state);
-        }
+        self.shared.report(report);
     }
 
     pub fn toggle(&self) {
@@ -1080,8 +1121,9 @@ impl Engine {
         self.shared.wake_all();
     }
 
-    /// Called from the present thread after every presented frame and on pause. Keep it
-    /// cheap; the UI should throttle its own redraws.
+    /// Called from the present thread after every presented frame, and on pause from the thread
+    /// that pauses; one call at a time, the newest position last. Keep it cheap, and don't call
+    /// the engine from it; the UI should throttle its own redraws.
     pub fn on_position(&self, listener: impl Fn(Time, PlaybackState) + Send + Sync + 'static) {
         self.shared.lock().listener = Some(Arc::new(listener));
     }
