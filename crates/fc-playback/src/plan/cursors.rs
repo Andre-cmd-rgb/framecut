@@ -338,7 +338,6 @@ impl RunCursor {
         // A held bracket needs neither a pull nor a VideoFrame clone. Drop the cursor's
         // reference before counting the surfaces that would survive advancing it.
         if let Some((lease, key)) = &self.held
-            && key.pts <= wanted
             && self.cursor.still_shows(wanted)
         {
             return Ok(Some((lease.clone(), *key)));

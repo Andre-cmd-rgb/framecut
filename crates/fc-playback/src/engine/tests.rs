@@ -129,6 +129,8 @@ struct Counts {
     /// Files list keyframes by when they are decoded, so many frames before they show, which a
     /// session finds out when it reads one.
     listed_early: AtomicI64,
+    /// The first frame there is a picture for, a keyframe: nothing decodes before it.
+    first: AtomicI64,
     /// The keyframes decoded alone, by source and frame.
     keys: Mutex<Vec<(u32, i64)>>,
     /// Decoding a frame moves this timer on by so much.
@@ -152,6 +154,7 @@ impl Default for Counts {
             keyframes: AtomicBool::new(false),
             damaged_key: AtomicI64::new(-1),
             listed_early: AtomicI64::new(0),
+            first: AtomicI64::new(0),
             keys: Mutex::default(),
             takes: Mutex::default(),
         }
@@ -250,7 +253,8 @@ impl VideoSession for Session {
             return Ok(());
         }
         self.counts.seeks.fetch_add(1, Ordering::SeqCst);
-        self.next = target - target % self.gop();
+        let first = self.counts.first.load(Ordering::SeqCst);
+        self.next = (target - target % self.gop()).max(first);
         self.landed = true;
         self.target = Some(target);
         Ok(())
@@ -870,6 +874,34 @@ fn a_frame_reported_late_does_not_undo_the_pause() {
     let reports = reports.lock().unwrap();
     assert!(reports.contains(&PlaybackState::Playing));
     assert_eq!(reports.last(), Some(&PlaybackState::Paused), "{reports:?}");
+}
+
+/// A recording cut out of a longer one starts in the middle of a group: a second of sound may
+/// go by before its first picture, which is shown meanwhile. It is looked for once.
+#[test]
+fn a_first_picture_that_comes_late_is_looked_for_once() {
+    let r = rig();
+    r.counts.first.store(40, Ordering::SeqCst);
+    let (seq, resolver) = timeline(&[("a.mov", 60)]);
+    r.engine.set_timeline(seq, resolver);
+    r.screen.wait(|s| s.len() == 1);
+    r.engine.play();
+    wait_until("the end", || r.engine.state() == PlaybackState::Paused);
+    assert_eq!(r.screen.shown().first(), Some(&Some((1, 40))));
+    assert_eq!(r.screen.shown().last(), Some(&Some((1, 59))));
+    let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+    let (seeks, decoded) = (count(&r.counts.seeks), count(&r.counts.decoded));
+    // One for the still. Frames 40 to 60, and what a stall of this machine skips.
+    assert_eq!((seeks, decoded), (1, 21));
+    // Going back before it is another seek, and forward to it none.
+    r.engine.seek(RATE.time_of_frame(10));
+    shown_request(&r.engine, last_id(&r.engine));
+    r.engine.seek(RATE.time_of_frame(39));
+    shown_request(&r.engine, last_id(&r.engine));
+    r.engine.seek(RATE.time_of_frame(41));
+    shown_request(&r.engine, last_id(&r.engine));
+    assert_eq!(count(&r.counts.seeks), 2);
+    assert_eq!(r.screen.shown().last(), Some(&Some((1, 41))));
 }
 
 /// The app plays for hours and reads no trace: what is on screen is the same without one.
