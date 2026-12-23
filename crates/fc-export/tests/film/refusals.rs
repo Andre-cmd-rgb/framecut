@@ -499,6 +499,28 @@ fn the_output_is_checked_before_anything_is_written() {
     assert_eq!(kinds(&master, &full), [ProblemKind::DiskSpace]);
     assert!(kinds(&fine, &full).is_empty(), "a small one fits");
 
+    // Room enough, on a memory card whose files end just below 4 GiB.
+    let card = ExportContext {
+        files: ExportFiles {
+            free_space: |_| Ok(u64::MAX),
+            largest_file: |folder| {
+                assert!(folder.is_dir());
+                Ok(Some(u64::from(u32::MAX)))
+            },
+            ..FILES
+        },
+        ..ctx.clone()
+    };
+    assert!(kinds(&master, &card).is_empty(), "90 MB fit");
+    let mut long = master.clone();
+    long.range = Time::ZERO..Time::from_secs_int(60);
+    let text = refused(&long, &card).to_string();
+    assert!(
+        text.contains("too large for the disk") && text.contains("at most 4.3 GB"),
+        "{text}"
+    );
+    assert_eq!(kinds(&long, &card), [ProblemKind::FileSize]);
+
     // Each with its own error, whatever else is wrong.
     std::fs::write(&out, b"someone's").unwrap();
     assert_eq!(kinds(&fine, &ctx), [ProblemKind::OutputExists]);

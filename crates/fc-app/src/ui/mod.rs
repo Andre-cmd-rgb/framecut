@@ -27,6 +27,7 @@ pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
+mod tooltip_place;
 mod transition_panel;
 pub mod value_field;
 pub mod value_keys;
@@ -48,6 +49,7 @@ use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
 use focus::{Control, icon_name};
 use panel::{KeyHasher, PanelKind, Panels};
+use tooltip_place::{BesideVideo, VideoArea};
 
 pub const TOP_BAR: f32 = 40.0;
 pub const STATUS_BAR: f32 = 26.0;
@@ -73,7 +75,7 @@ pub struct TooltipView {
 impl Render for TooltipView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        div()
+        let tip = div()
             .flex()
             .items_center()
             .gap_2()
@@ -88,7 +90,8 @@ impl Render for TooltipView {
             .text_color(theme.text)
             // Long ones (why an export failed) wrap.
             .child(div().max_w(px(420.)).child(self.text.clone()))
-            .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)))
+            .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)));
+        BesideVideo::new(tip)
     }
 }
 
@@ -820,20 +823,20 @@ impl Workspace {
                 )),
             )
             // The viewer's header shows and switches the preview quality.
-            .when_some(self.decode_label(), |d, label| {
-                let gpu = self
-                    .surface
-                    .adapter_name()
-                    .map_or_else(String::new, |a| format!(" on {a}"));
+            .when_some(self.decode_status(), |d, status| {
                 d.child(
                     div()
                         .id("decode-status")
                         .px_1p5()
                         .whitespace_nowrap()
-                        .text_color(theme.text_dim)
-                        .child(label)
+                        .text_color(if status.dropping {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        })
+                        .child(status.text())
                         .tooltip(tooltip(
-                            format!("The frame on screen: its source and how it was decoded{gpu}"),
+                            status.help(self.surface.adapter_name().as_deref()),
                             None,
                         )),
                 )
@@ -1209,13 +1212,13 @@ impl Render for Workspace {
             .menu
             .as_ref()
             .is_some_and(|m| m.bounds().intersects(&viewer));
-        self.surface.set_visible(
-            self.palette.is_none()
-                && self.report.is_none()
-                && self.bin.dialog.is_none()
-                && !menu_over_video
-                && self.viewer_has_picture(),
-        );
+        let video_shows = self.palette.is_none()
+            && self.report.is_none()
+            && self.bin.dialog.is_none()
+            && !menu_over_video
+            && self.viewer_has_picture();
+        self.surface.set_visible(video_shows);
+        VideoArea::set(video_shows.then_some(viewer), cx);
         let title = self.file.window_title();
         if title != self.window_title {
             window.set_window_title(&title);

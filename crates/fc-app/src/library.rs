@@ -1308,6 +1308,43 @@ mod tests {
         );
     }
 
+    /// Nothing is left for when the power is back: packet timestamps are enough to check a
+    /// proxy, and reading them costs little.
+    #[test]
+    fn a_proxy_is_checked_by_its_import_on_battery() {
+        use futures::StreamExt;
+
+        let dir = TempDir::new("battery-proxy");
+        std::fs::create_dir(dir.path().join("Proxy")).unwrap();
+        let clip = SampleClip::default();
+        write_clip(&dir.path().join("a.mov"), &clip);
+        let small = SampleClip {
+            width: 160,
+            height: 90,
+            ..clip
+        };
+        write_clip(&dir.path().join("Proxy").join("a.mov"), &small);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut library = Library::new(crate::testing::registry(), &on_battery(), tx, None);
+        library.import(vec![dir.path().to_path_buf()]);
+        let summary = crate::testing::block_on(async {
+            loop {
+                if let LibraryEvent::Import {
+                    event: ImportEvent::Finished(s),
+                    ..
+                } = rx.next().await.expect("import events")
+                {
+                    break s;
+                }
+            }
+        });
+        assert_eq!(
+            (summary.proxies, summary.verified, summary.deferred),
+            (1, 1, 0),
+            "{summary:?}"
+        );
+    }
+
     /// A project saved before its media was read (or with a proxy that turned out not to be
     /// usable) learns its lengths when it is opened. That alone is nothing to save.
     #[test]

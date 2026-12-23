@@ -187,7 +187,7 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             clip_or(*clip, "the clip")
         ),
         EditError::SequenceNotEmpty => {
-            "The frame rate is fixed once there are clips on the timeline.".to_string()
+            "The frame rate is fixed once there are shots on the timeline.".to_string()
         }
         EditError::EmptyClip => "A clip must keep at least one frame.".to_string(),
         EditError::EmptyTransition => "A transition must last at least one frame.".to_string(),

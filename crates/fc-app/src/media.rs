@@ -276,6 +276,18 @@ impl Marks {
         };
         (end > start).then_some((start, end))
     }
+
+    /// The marks on the nearest frames of `rate`, with at least one frame between them.
+    pub fn on_frames(self, rate: FrameRate) -> Marks {
+        let nearest = |t| rate.frame_at(t, Rounding::Nearest);
+        let first = self.mark_in.map(nearest);
+        let end = self.mark_out.map(nearest);
+        let end = end.map(|end| end.max(first.unwrap_or(0) + 1));
+        Marks {
+            mark_in: first.map(|f| rate.time_of_frame(f)),
+            mark_out: end.map(|f| rate.time_of_frame(f)),
+        }
+    }
 }
 
 /// How many frames of `rate` a marked range fills: the nearest number, at least one. Files
@@ -301,6 +313,29 @@ mod tests {
             day: day.into(),
             ..MediaItem::new(MediaId(1), name)
         }
+    }
+
+    #[test]
+    fn marks_move_to_the_frames_of_another_rate() {
+        let (old, new) = (FrameRate::FPS_60, FrameRate::new(24_000, 1001));
+        let marks = |a: Option<i64>, b: Option<i64>, rate: FrameRate| Marks {
+            mark_in: a.map(|f| rate.time_of_frame(f)),
+            mark_out: b.map(|f| rate.time_of_frame(f)),
+        };
+        assert_eq!(Marks::default().on_frames(new), Marks::default());
+        let moved = marks(Some(600), Some(1203), old).on_frames(new);
+        assert_eq!(moved, marks(Some(240), Some(481), new));
+        // A frame of 60 is less than half of one of 24, but something stays marked.
+        let one = marks(Some(600), Some(601), old).on_frames(new);
+        assert_eq!(one, marks(Some(240), Some(241), new));
+        assert_eq!(
+            marks(None, Some(1), old).on_frames(new),
+            marks(None, Some(1), new)
+        );
+        assert_eq!(
+            marks(Some(600), None, old).on_frames(new),
+            marks(Some(240), None, new)
+        );
     }
 
     #[test]

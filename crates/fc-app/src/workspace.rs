@@ -29,6 +29,7 @@ use gpui::{
 };
 
 use crate::commands;
+use crate::decode_status::DecodeStatus;
 use crate::delivery::Deliver;
 use crate::demo;
 use crate::devices::{DeviceReport, Devices, Playback, PlaybackEvents};
@@ -883,14 +884,14 @@ impl Workspace {
         }
     }
 
-    /// How the frame on screen was decoded, for the status bar: `Proxy · GPU decode`.
-    pub fn decode_label(&self) -> Option<String> {
-        let shown = self.shown?;
-        let (gpu, width, height) = match shown {
+    /// The frame on screen and how it was decoded, for the status bar.
+    pub fn decode_status(&self) -> Option<DecodeStatus> {
+        let (gpu, width, height) = match self.shown? {
             Shown::Gap | Shown::Graphics => return None,
             Shown::Frame { gpu, width, height } => (gpu, width, height),
         };
-        let source = self.viewed_media().and_then(|m| {
+        let media = self.viewed_media();
+        let source = media.and_then(|m| {
             let proxy = self.resolver.previews_proxy(m, self.power.preview)?;
             Some(match (proxy, self.original_note(m)) {
                 (true, _) => "Proxy".to_string(),
@@ -898,13 +899,16 @@ impl Workspace {
                 (false, None) => "Original".to_string(),
             })
         });
-        let decode = if gpu { "GPU decode" } else { "CPU decode" };
-        let preview = self
-            .reduced_preview()
-            .map_or_else(String::new, |(_, h)| format!(" · preview {h}p"));
-        Some(match source {
-            Some(s) => format!("{s} {width}×{height} · {decode}{preview}"),
-            None => format!("{width}×{height} · {decode}{preview}"),
+        let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
+        let entry = media.and_then(|m| self.library.catalog.get(m));
+        Some(DecodeStatus {
+            source,
+            size: (width, height),
+            gpu,
+            preview: self.reduced_preview().map(|(_, h)| h),
+            dropping: playing && self.health.dropping,
+            proxy_at_hand: self.effective_quality() == Quality::Original
+                && entry.is_some_and(|e| e.usable_proxy().is_some()),
         })
     }
 
@@ -1083,8 +1087,7 @@ impl Workspace {
             self.notice_task = None;
         }
         self.prune_head_frames();
-        // An empty timeline can take another frame rate.
-        self.tl.scale.rate = self.rate();
+        self.follow_rate();
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();
@@ -1879,7 +1882,6 @@ impl Workspace {
         self.thumbnails.clear();
         self.head_frames.clear();
         self.bin.clear();
-        self.bin.rate_chosen = crate::append::rate_kept(self.sequence());
         self.deliver.project_replaced();
         self.shots_shown = None;
         self.library.clear();

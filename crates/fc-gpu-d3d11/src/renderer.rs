@@ -44,6 +44,9 @@ pub enum RenderError {
     /// sink has now. Nothing was drawn and the previous picture stays; bind the frame again
     /// with the sink's current target.
     TargetChanged,
+    /// An export picture for which there was nothing to draw for this many sides it shows (see
+    /// [`RenderStats::missing`]). A film must not go without them.
+    Incomplete(u16),
 }
 
 impl std::fmt::Display for RenderError {
@@ -55,6 +58,12 @@ impl std::fmt::Display for RenderError {
             RenderError::DeviceLost(loss) => write!(f, "{loss}"),
             RenderError::TargetChanged => {
                 write!(f, "the frame was bound for a target the sink no longer has")
+            }
+            RenderError::Incomplete(n) => {
+                write!(
+                    f,
+                    "{n} of the pictures or titles the frame shows can't be drawn"
+                )
             }
         }
     }
@@ -96,7 +105,8 @@ pub struct RenderStats {
     /// The frame went through the accumulator (several groups).
     pub intermediate: bool,
     /// Sides the plan shows that the renderer had nothing to draw for (a file without a
-    /// look, a title whose image doesn't match its crop): drawn as transparent.
+    /// look, a title whose image doesn't match its crop): drawn as transparent. Never in an
+    /// export ([`RenderError::Incomplete`]).
     pub missing: u16,
 }
 

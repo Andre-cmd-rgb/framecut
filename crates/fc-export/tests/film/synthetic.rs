@@ -332,6 +332,7 @@ pub const FILES: ExportFiles = ExportFiles {
     // The same everywhere: a container may have no identity.
     maker: || Some(1),
     free_space: fc_platform::free_space,
+    largest_file: fc_platform::largest_file,
 };
 
 pub fn context(resolver: Arc<dyn SourceResolver>) -> ExportContext {

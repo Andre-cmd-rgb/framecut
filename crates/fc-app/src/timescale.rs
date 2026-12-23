@@ -30,6 +30,14 @@ impl TimeScale {
         }
     }
 
+    /// Counts in frames of `rate` from now on, with the same stretch of time in view.
+    pub fn set_rate(&mut self, rate: FrameRate) {
+        let frames = rate.as_f64() / self.rate.as_f64();
+        self.rate = rate;
+        self.px_per_frame = (self.px_per_frame / frames).clamp(MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+        self.scroll_frames *= frames;
+    }
+
     /// `time` in (fractional) frames. Display only.
     pub fn frames_f64(&self, time: Time) -> f64 {
         (time.seconds() * self.rate.as_rational()).to_f64()
@@ -200,6 +208,19 @@ mod tests {
 
     fn secs(s: i64) -> Time {
         Time::from_secs_int(s)
+    }
+
+    #[test]
+    fn another_rate_keeps_the_same_time_in_view() {
+        let mut s = TimeScale::new(FrameRate::FPS_24);
+        s.scroll_frames = 240.0;
+        let (left, second) = (s.x_of(secs(10)), s.width_of(secs(1)));
+        for rate in [FrameRate::FPS_60, FrameRate::new(24_000, 1001)] {
+            s.set_rate(rate);
+            assert_eq!(s.rate, rate);
+            assert!((s.x_of(secs(10)) - left).abs() < 1e-6, "{s:?}");
+            assert!((s.width_of(secs(1)) - second).abs() < 1e-6, "{s:?}");
+        }
     }
 
     #[test]
