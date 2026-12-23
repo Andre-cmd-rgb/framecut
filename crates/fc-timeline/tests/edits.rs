@@ -4,7 +4,10 @@ mod common;
 
 use common::{Fx, secs, t};
 use fc_core::{ClipId, FrameRate, Rational, Time, TrackId};
-use fc_timeline::{Clip, Edge, Edit, EditError, NewClip, Operation, TrackFlags, TrackKind};
+use fc_timeline::{
+    Clip, Edge, Edit, EditError, Generator, NewClip, Opacity, Operation, Placement, Project,
+    TrackFlags, TrackKind,
+};
 use serde_json::json;
 
 fn fx() -> Fx {
@@ -1317,4 +1320,74 @@ fn undo_and_redo_never_reuse_ids() {
         .unwrap()
         .clips[0];
     assert!(b > a);
+}
+
+/// An edit that would leave a project impossible to save is refused when it is made: what a
+/// file holds at most can be set, saved and opened, and nothing beyond it.
+#[test]
+fn operations_beyond_what_a_file_holds_are_refused() {
+    let mut fx = fx();
+    let (clip, _) = fx.append_av(0, 4);
+    let title = fx
+        .edit(Edit::PlaceGenerator {
+            tracks: vec![fx.v2],
+            placement: Placement::Append,
+            generator: Generator::title(1, json!({})),
+            duration: secs(4),
+        })
+        .clips[0];
+    let nested = |levels: usize| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+    let set = |operations| Edit::SetOperations { clip, operations };
+    let op = |id, params| Operation::new(id, "effect.blur", 1, params);
+    let many = |n| set((0..n).map(|id| op(id, json!(1))).collect());
+    let generator = |levels| Edit::SetGenerator {
+        clip: title,
+        generator: Generator::title(1, nested(levels)),
+    };
+    let place = |levels| Edit::PlaceGenerator {
+        tracks: vec![fx.v2],
+        placement: Placement::Append,
+        generator: Generator::title(1, nested(levels)),
+        duration: secs(1),
+    };
+    let nesting = EditError::TooComplex {
+        what: "levels of nesting",
+        limit: 64,
+    };
+    let count = EditError::TooComplex {
+        what: "operations on a clip",
+        limit: 1000,
+    };
+    for (most, beyond, error) in [
+        (many(1000), many(1001), count.clone()),
+        (
+            set(vec![op(1, nested(55))]),
+            set(vec![op(1, nested(56))]),
+            nesting.clone(),
+        ),
+        (generator(56), generator(57), nesting.clone()),
+        (place(56), place(57), nesting),
+    ] {
+        let mut fx = Fx {
+            p: fx.p.clone(),
+            ..fx
+        };
+        fx.edit(most);
+        let json = fx.p.to_json().unwrap();
+        assert_eq!(
+            *Project::from_json(&json).unwrap().sequences(),
+            *fx.p.sequences()
+        );
+        fx.refuse(beyond, error);
+    }
+    // A level is one more operation.
+    fx.edit(many(1000));
+    let faded = Opacity::new(0.5);
+    fx.refuse(
+        Edit::SetOpacity {
+            clip,
+            opacity: faded,
+        },
+        count,
+    );
 }

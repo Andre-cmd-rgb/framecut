@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
+use serde_json::Value;
 
+use crate::file::{LoadLimits, NESTING, OPERATIONS};
 use crate::generator::NO_MEDIA;
 use crate::levels::check_levels;
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackKind};
@@ -93,9 +95,41 @@ fn check_source(track: &Track, clip: &Clip, known: &HashSet<MediaId>) -> Result<
     }
 }
 
-/// Operation IDs are unique within a clip, and the opacity and gain this build reads are
-/// valid.
+/// Levels of objects and arrays around the parameters of an operation in a project file.
+pub(crate) const AROUND_OPERATION: u32 = 9;
+/// Levels of objects and arrays around the parameters of a generator in a project file.
+pub(crate) const AROUND_GENERATOR: u32 = 8;
+
+/// A project file holding `params` inside `around` levels is not nested too deep to open.
+/// Checked where an edit brings parameters, not for every clip after every edit.
+pub(crate) fn check_nesting(params: &Value, around: u32) -> Result<(), EditError> {
+    fn fits(value: &Value, levels: u32) -> bool {
+        match value {
+            Value::Array(items) => levels > 0 && items.iter().all(|v| fits(v, levels - 1)),
+            Value::Object(fields) => levels > 0 && fields.values().all(|v| fits(v, levels - 1)),
+            _ => true,
+        }
+    }
+    let limit = LoadLimits::DEFAULT.max_depth;
+    if !fits(params, limit - around) {
+        return Err(EditError::TooComplex {
+            what: NESTING,
+            limit: limit.into(),
+        });
+    }
+    Ok(())
+}
+
+/// There are no more operations than a project file may hold for one clip, their IDs are
+/// unique, and the opacity and gain this build reads are valid.
 pub(crate) fn check_operations(clip: ClipId, operations: &[Operation]) -> Result<(), EditError> {
+    let limit = LoadLimits::DEFAULT.max_operations;
+    if u64::try_from(operations.len()).unwrap_or(u64::MAX) > limit {
+        return Err(EditError::TooComplex {
+            what: OPERATIONS,
+            limit,
+        });
+    }
     // Pairwise for the few a clip usually has; a set for long lists from a file.
     if operations.len() <= 32 {
         for (i, op) in operations.iter().enumerate() {

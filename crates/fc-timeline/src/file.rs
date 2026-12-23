@@ -162,6 +162,10 @@ impl Project {
     }
 }
 
+// What `TooComplex` errors count, where edits check it too.
+pub(crate) const NESTING: &str = "levels of nesting";
+pub(crate) const OPERATIONS: &str = "operations on a clip";
+
 /// How much of a file is read first to tell a project from something else.
 const HEAD: u64 = 4096;
 
@@ -266,7 +270,7 @@ pub(crate) fn scan<'a>(bytes: &'a [u8], limits: &LoadLimits) -> Result<&'a str, 
                 depth += 1;
                 if depth > limits.max_depth {
                     return Err(FileError::TooComplex {
-                        what: "levels of nesting",
+                        what: NESTING,
                         limit: limits.max_depth.into(),
                     });
                 }
@@ -279,13 +283,13 @@ pub(crate) fn scan<'a>(bytes: &'a [u8], limits: &LoadLimits) -> Result<&'a str, 
         }
         if values > limits.max_values {
             return Err(FileError::TooComplex {
-                what: "JSON values",
+                what: "saved values",
                 limit: limits.max_values,
             });
         }
         if objects > limits.max_objects {
             return Err(FileError::TooComplex {
-                what: "JSON objects",
+                what: "saved items",
                 limit: limits.max_objects,
             });
         }
@@ -355,7 +359,7 @@ fn check_counts(project: &Value, limits: &LoadLimits) -> Result<(), FileError> {
             at_most("clips and transitions", clips, limits.max_clips)?;
             for clip in on_track {
                 let operations = items(clip, "operations").len();
-                at_most("operations on a clip", operations, limits.max_operations)?;
+                at_most(OPERATIONS, operations, limits.max_operations)?;
             }
         }
     }
@@ -412,7 +416,7 @@ mod tests {
         assert!(matches!(
             scan(br#"{"a": [1, 2, 3, 4, 5]}"#, &limits),
             Err(FileError::TooComplex {
-                what: "JSON values",
+                what: "saved values",
                 ..
             })
         ));

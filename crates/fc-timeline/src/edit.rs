@@ -30,8 +30,8 @@ use crate::levels::{
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionSpec};
 use crate::validate::{
-    check_clip_shape, check_frame_rate, check_handles, check_locks, check_operations, check_range,
-    check_sequence, check_sync,
+    AROUND_GENERATOR, AROUND_OPERATION, check_clip_shape, check_frame_rate, check_handles,
+    check_locks, check_nesting, check_operations, check_range, check_sequence, check_sync,
 };
 use crate::{EditError, math};
 
@@ -884,6 +884,9 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         }
         Edit::SetOperations { clip, operations } => {
             check_operations(*clip, operations)?;
+            for op in operations {
+                check_nesting(&op.params, AROUND_OPERATION)?;
+            }
             let (ti, ci) = cx.seq.locate(*clip)?;
             if cx.seq.tracks[ti].clips[ci].operations != *operations {
                 cx.seq.track_mut(ti).clips[ci].operations = operations.clone();
@@ -959,6 +962,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
                 return Err(EditError::NotAGenerator(*clip));
             }
             generator.check()?;
+            check_nesting(&generator.params, AROUND_GENERATOR)?;
             if current.as_ref() != Some(generator) {
                 cx.seq.track_mut(ti).clips[ci].generator = Some(generator.clone());
             }
@@ -1157,7 +1161,10 @@ impl<'a> Placed<'a> {
         let targets = cx.seq.target_tracks(tracks)?;
         let clip = &self.clip;
         match self.generator {
-            Some(generator) => generator.check()?,
+            Some(generator) => {
+                generator.check()?;
+                check_nesting(&generator.params, AROUND_GENERATOR)?;
+            }
             None => {
                 find_media(cx.media, clip.media)?;
             }
