@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::commands;
-use crate::delivery::{chroma_label, preset_summary};
+use crate::delivery::{cannot_write, chroma_label, preset_summary};
 use crate::export_checks::{Checked, Problem, Taken};
 use crate::export_queue::size_label;
 use crate::icons::Icon;
@@ -70,8 +70,8 @@ pub fn section(theme: &Theme) -> Div {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     text: String,
-    /// More about it, which may be long: cut to two lines, all of it in the tooltip.
-    detail: Option<String>,
+    /// More about it, under it, and what its tooltip says.
+    detail: Option<(String, String)>,
     /// Stops the export. Without it the line only informs.
     blocks: bool,
     error: bool,
@@ -103,12 +103,12 @@ impl Line {
 }
 
 /// What the page says about the export it describes. `unavailable` is why this machine can't
-/// write the preset, `Some(None)` while that isn't known yet.
-fn lines(checked: Option<&Checked>, unavailable: Option<Option<String>>) -> Vec<Line> {
+/// write the preset, for the user and in full, `Some(None)` while that isn't known yet.
+fn lines(checked: Option<&Checked>, unavailable: Option<Option<(String, String)>>) -> Vec<Line> {
     let mut lines = Vec::new();
     match unavailable {
-        Some(Some(reason)) => lines.push(Line {
-            detail: Some(reason),
+        Some(Some(why)) => lines.push(Line {
+            detail: Some(why),
             ..Line::error("This computer can't write this preset.")
         }),
         Some(None) => lines.push(Line::wait("Checking encoders\u{2026}")),
@@ -194,7 +194,7 @@ impl Workspace {
         let chosen = self.deliver.preset();
         let unavailable = match self.deliver.presets.status(chosen, rate) {
             None => Some(None),
-            Some(s) if !s.is_available() => Some(Some(s.reason())),
+            Some(s) if !s.is_available() => Some(Some((cannot_write(s, rate), s.reason()))),
             Some(_) => None,
         };
         let lines = lines(self.deliver.checked.as_ref(), unavailable);
@@ -276,7 +276,11 @@ impl Workspace {
                             if e.hardware { "hardware" } else { "software" }
                         )),
                     ),
-                    None => ("Unavailable".to_string(), theme.error, Some(s.reason())),
+                    None => (
+                        "Unavailable".to_string(),
+                        theme.error,
+                        Some(format!("{}\n{}", cannot_write(s, rate), s.reason())),
+                    ),
                 },
             };
             let hover = theme.hover;
@@ -524,22 +528,21 @@ impl Workspace {
             .flex_col()
             .gap(px(3.))
             .text_size(px(TEXT_XS))
-            .children(lines.iter().map(|l| {
-                div()
+            .children(lines.iter().enumerate().map(|(i, l)| {
+                let line = div()
                     .text_color(if l.error { theme.error } else { theme.text_dim })
-                    .child(l.text.clone())
-            }))
-            .children(lines.iter().enumerate().filter_map(|(i, l)| {
-                let detail = l.detail.clone()?;
-                Some(
-                    div()
-                        .id(("export-line-detail", i))
-                        .text_ellipsis()
-                        .line_clamp(2)
-                        .text_color(theme.text_dim)
-                        .child(detail.clone())
-                        .tooltip(tooltip(detail, None)),
-                )
+                    .child(l.text.clone());
+                div()
+                    .child(line)
+                    .when_some(l.detail.clone(), |d, (detail, all)| {
+                        d.child(
+                            div()
+                                .id(("export-line-detail", i))
+                                .text_color(theme.text_dim)
+                                .child(detail)
+                                .tooltip(tooltip(all, None)),
+                        )
+                    })
             }))
             .when_some(there, |d, there| {
                 d.child(
@@ -816,12 +819,13 @@ mod tests {
         let mut c = checked();
         c.problems = vec![Problem::Offline(vec!["a.mov".into()]), Problem::Reading(2)];
         c.assumed = vec!["b.mov".into(), "c.mov".into()];
-        let all = lines(Some(&c), Some(Some("no encoder".into())));
+        let why = ("No card.".to_string(), "x265: no encoder".to_string());
+        let all = lines(Some(&c), Some(Some(why.clone())));
         let blocks: Vec<bool> = all.iter().map(|l| l.blocks).collect();
         let errors: Vec<bool> = all.iter().map(|l| l.error).collect();
         assert_eq!(blocks, [true, true, true, false]);
         assert_eq!(errors, [true, true, false, false]);
-        assert_eq!(all[0].detail.as_deref(), Some("no encoder"));
+        assert_eq!(all[0].detail, Some(why));
         assert_eq!(all[3].text, "The colors of 2 clips are a guess.");
         // Not known yet: no error, but no export either.
         let all = lines(Some(&checked()), Some(None));

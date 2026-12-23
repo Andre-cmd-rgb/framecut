@@ -716,7 +716,7 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 
 | Control | Behavior |
 |---|---|
-| Preset | As today. Add `↑`/`↓` when the list has focus. `NextExportPreset` stays. |
+| Preset | As today. Until the user chooses one, the first this computer can write. Add `↑`/`↓` when the list has focus. `NextExportPreset` stays. |
 | Range | `In to out` is disabled without marks (0.6 opacity; tooltip `Mark a range with I and O on the timeline.`). With marks it is chosen by default. Replaces the header note as the control; the note still echoes the choice. |
 | Folder | Default: the last folder used (new field in `Settings`), else the project file's folder, else the user's Videos folder. `Choose…` opens the OS folder dialog (`cx.prompt_for_paths` with `directories: true`). Command: `Deliver: choose folder…`. |
 | Name | Default `{project} — {sequence}`. Characters a file name can't hold are refused as typed. |
@@ -729,7 +729,7 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 | Name taken while exporting | The finished file goes to the next free name; the notice adds `The name {Trip.mp4} was taken meanwhile.` |
 | Folder missing or read-only | (error) `Can't write to this folder. Choose another.` |
 | Output would be a project source | (error) `That file is one of this project's sources. Choose another name.` (fc-export refuses this too; say it before the click.) |
-| Preset unavailable | (error) `This computer can't write this preset.`, with `PresetStatus::reason()` verbatim below it (two lines at most, all of it in the tooltip). |
+| Preset unavailable | (error) `This computer can't write this preset.`, with why in plain words below it (`cannot_write`): it takes a graphics card that can write it, for example. What each encoder said (`PresetStatus::reason()`) is in the tooltip and the log. |
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
 | Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them in Media.` |

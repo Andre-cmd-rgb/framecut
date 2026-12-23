@@ -24,6 +24,7 @@ use fc_export::{
 };
 use fc_media::{ChromaSubsampling, EncodePreferences, ProviderRegistry};
 use fc_playback::SourceResolver;
+use fc_power::PowerProfile;
 use fc_timeline::Project;
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -102,6 +103,40 @@ pub fn preset_summary(preset: Preset, rate: FrameRate) -> String {
     )
 }
 
+fn encode_preferences(profile: &PowerProfile) -> EncodePreferences {
+    EncodePreferences {
+        max_threads: export_threads(profile),
+        ..Default::default()
+    }
+}
+
+/// The index in [`Preset::ALL`] of the first preset this machine can write, or the first of all.
+fn first_writable(statuses: &[PresetStatus]) -> usize {
+    let writable = |p: &Preset| statuses.iter().any(|s| s.preset == *p && s.is_available());
+    Preset::ALL.iter().position(writable).unwrap_or_default()
+}
+
+/// Why this machine can't write the preset of `status`, in words for the user. What each
+/// encoder said ([`PresetStatus::reason`]) goes to the log and the tooltip.
+pub fn cannot_write(status: &PresetStatus, rate: FrameRate) -> String {
+    let video = status.preset.writer_spec(rate).video;
+    let what = match video.bit_depth {
+        8 => video.codec.to_string(),
+        bits => format!("{bits}-bit {}", video.codec),
+    };
+    let tried = &status.probe.tried;
+    if tried.is_empty() {
+        format!("This version of Framecut has no encoder for {what}.")
+    } else if tried.iter().any(|c| c.encoder.hardware) {
+        format!(
+            "It takes a graphics card that can write {what}, and this computer's can't. A newer \
+             driver may help."
+        )
+    } else {
+        format!("None of Framecut's encoders for {what} works on this computer.")
+    }
+}
+
 pub fn chroma_label(chroma: ChromaSubsampling) -> &'static str {
     match chroma {
         ChromaSubsampling::Cs420 => "4:2:0",
@@ -117,7 +152,7 @@ pub fn chroma_label(chroma: ChromaSubsampling) -> &'static str {
 pub struct ExportChoices {
     /// The folder of the last export.
     pub folder: Option<PathBuf>,
-    /// [`Preset::id`] of the chosen preset.
+    /// [`Preset::id`] of the chosen preset; none until the user chose one.
     pub preset: Option<String>,
     /// The last name typed, and the project (its id) it was for.
     pub name: Option<(String, String)>,
@@ -196,6 +231,9 @@ type OwnFiles = ((u64, u64, u64), Arc<[PathBuf]>);
 pub struct Deliver {
     /// Index into [`Preset::ALL`].
     preset: usize,
+    /// The user chose it, now or in an earlier session. Until then it is the first one this
+    /// machine can write, once that is known.
+    preset_chosen: bool,
     /// Which presets this machine can export, checked when the page opens.
     pub presets: PresetCheck,
     preset_task: Option<Task<()>>,
@@ -272,6 +310,7 @@ impl Deliver {
                 .iter()
                 .position(|p| Some(*p) == preset)
                 .unwrap_or_default(),
+            preset_chosen: preset.is_some(),
             presets: PresetCheck::default(),
             preset_task: None,
             entire_for: None,
@@ -317,7 +356,7 @@ impl Deliver {
         ExportChoices {
             // JSON holds text only: a folder whose name isn't text is not remembered.
             folder: self.folder.clone().filter(|f| f.to_str().is_some()),
-            preset: Some(self.preset().id().to_string()),
+            preset: self.preset_chosen.then(|| self.preset().id().to_string()),
             name: self.last_name.clone(),
         }
     }
@@ -374,6 +413,12 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 // A newer check for another rate replaces this one.
                 if matches!(this.deliver.presets, PresetCheck::Checking(r) if r == rate) {
+                    for s in statuses.iter().filter(|s| !s.is_available()) {
+                        log::info!("{} can't be exported here: {}", s.preset, s.reason());
+                    }
+                    if !this.deliver.preset_chosen {
+                        this.deliver.preset = first_writable(&statuses);
+                    }
                     this.deliver.presets = PresetCheck::Done { rate, statuses };
                     cx.notify();
                 }
@@ -383,10 +428,7 @@ impl Workspace {
 
     fn probe_presets(&self, rate: FrameRate, cx: &Context<Self>) -> Task<Vec<PresetStatus>> {
         let providers = self.deliver.providers.clone();
-        let prefs = EncodePreferences {
-            max_threads: export_threads(&self.power),
-            ..Default::default()
-        };
+        let prefs = encode_preferences(&self.power);
         cx.background_executor()
             .spawn(async move { available_presets(&providers, rate, &prefs) })
     }
@@ -402,8 +444,8 @@ impl Workspace {
     /// Chooses the preset at `index` of [`Preset::ALL`]; past an end, that end.
     pub fn set_export_preset(&mut self, index: usize, cx: &mut Context<Self>) {
         let index = index.min(Preset::ALL.len() - 1);
-        if self.deliver.preset != index {
-            self.deliver.preset = index;
+        if self.deliver.preset != index || !self.deliver.preset_chosen {
+            (self.deliver.preset, self.deliver.preset_chosen) = (index, true);
             self.save_settings();
             cx.notify();
         }
@@ -723,19 +765,26 @@ impl Workspace {
         // A title being typed is in the film as it is on the screen.
         self.commit_title_draft(cx);
         let rate = self.rate();
-        let request = self.export_request();
+        let mut request = self.export_request();
         let preset = request.preset;
         let unavailable = self.deliver.presets.status(preset, rate);
         if let Some(status) = unavailable.filter(|s| !s.is_available()) {
-            let why = status.reason();
+            let why = cannot_write(status, rate);
             self.show_export_notice(Notice::error(why), cx);
             return;
         }
+        // Asked for from another page, before the presets were ever looked at.
+        let pick = !self.deliver.preset_chosen && unavailable.is_none();
         let cache = Arc::clone(&self.deliver.cache);
         let on_battery = when.on_battery(self.exports_on_battery());
         let (providers, profile) = (self.deliver.providers.clone(), self.power);
         let asked = self.check_key();
         let checking = cx.background_executor().spawn(async move {
+            if pick {
+                let prefs = encode_preferences(&profile);
+                let found = available_presets(&providers, rate, &prefs);
+                request.preset = Preset::ALL[first_writable(&found)];
+            }
             let mut checked = {
                 let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 export_checks::check(&request, &mut cache, true)
@@ -1208,6 +1257,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fc_media::{EncoderCheck, EncoderInfo, EncoderProbe};
 
     #[test]
     fn preset_summaries_name_size_codec_and_container() {
@@ -1216,6 +1266,70 @@ mod tests {
         let s = preset_summary(Preset::MasterProRes422Hq, FrameRate::FPS_24);
         assert!(s.ends_with("ProRes 422 HQ \u{00b7} MOV"), "{s}");
         assert_eq!(chroma_label(ChromaSubsampling::Cs422), "4:2:2");
+    }
+
+    #[test]
+    fn the_first_preset_this_machine_can_write_is_the_first_choice() {
+        let status = |preset, works: bool| PresetStatus {
+            preset,
+            probe: EncoderProbe {
+                tried: vec![check(true, works)],
+            },
+        };
+        let at = |works: &[usize]| {
+            let all = Preset::ALL.iter().enumerate();
+            let statuses: Vec<_> = all.map(|(i, p)| status(*p, works.contains(&i))).collect();
+            first_writable(&statuses)
+        };
+        assert_eq!(at(&[0, 1, 2]), 0);
+        assert_eq!(at(&[2, 3]), 2);
+        assert_eq!(at(&[]), 0);
+        assert_eq!(first_writable(&[]), 0);
+    }
+
+    fn check(hardware: bool, works: bool) -> EncoderCheck {
+        EncoderCheck {
+            encoder: EncoderInfo {
+                provider: "test",
+                name: "hevc_card".into(),
+                hardware,
+            },
+            result: if works {
+                Ok(())
+            } else {
+                Err("could not open: Unknown error occurred".into())
+            },
+        }
+    }
+
+    #[test]
+    fn why_a_preset_cant_be_written_is_said_in_plain_words() {
+        let why = |tried: Vec<EncoderCheck>| {
+            let status = PresetStatus {
+                preset: Preset::Master4kHevc10,
+                probe: EncoderProbe { tried },
+            };
+            cannot_write(&status, FrameRate::FPS_24)
+        };
+        let none = why(Vec::new());
+        assert_eq!(
+            none,
+            "This version of Framecut has no encoder for 10-bit HEVC."
+        );
+        // A card would do, whatever a software encoder made of it.
+        let cards = why(vec![check(true, false), check(false, false)]);
+        assert!(
+            cards.contains("graphics card that can write 10-bit HEVC"),
+            "{cards}"
+        );
+        let all = why(vec![check(false, false)]);
+        assert!(all.starts_with("None of Framecut's encoders"), "{all}");
+        for text in [none, cards, all] {
+            assert!(
+                !text.contains("hevc_card") && !text.contains("error"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
