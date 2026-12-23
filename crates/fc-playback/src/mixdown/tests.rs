@@ -874,6 +874,41 @@ fn holes_are_silent_and_move_nothing() {
 }
 
 #[test]
+fn a_clip_stays_with_its_decoder() {
+    // Matroska rounds times to milliseconds, so decoders of one file that sought to different
+    // places can be up to one apart. A clip that plays through a moment which another clip of
+    // that file has shown before must not go over to that clip's decoder: that is a click.
+    const IN: i64 = 54_720;
+    let value: Value = |n, _| (n % 9973) as f32 * 5e-5;
+    let mut rig = Rig::new([(
+        "a",
+        File {
+            value,
+            coarse: true,
+            ..File::default()
+        },
+    )]);
+    let (long, early) = (rig.track(), rig.track());
+    rig.append(long, "a", samples(IN), secs(3, 1));
+    // Half a second from later in the file, over the long clip's start.
+    rig.append(early, "a", secs(2, 1), secs(1, 2));
+    for block in [960, 2002] {
+        let out = left(&rig.render(0, 120_000, &[block]));
+        let out = &out[24_000..];
+        // How far from its place each sample is.
+        let shift = |i: usize, s: f32| {
+            let n = IN + 24_000 + i as i64;
+            (-48..=48).find(|k| value(n + k, 0) == s)
+        };
+        let first = shift(0, out[0]);
+        assert!(first.is_some());
+        for (i, &s) in out.iter().enumerate() {
+            assert_eq!(shift(i, s), first, "sample {i} in blocks of {block}");
+        }
+    }
+}
+
+#[test]
 fn loud_mixes_are_limited_once() {
     let mut rig = tones(&[("f", 0, 9600)]);
     let two = rig.track();

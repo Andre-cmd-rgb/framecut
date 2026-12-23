@@ -5,6 +5,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use fc_audio::SourceMap;
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{AudioBlock, AudioSession, MediaError, ProviderRegistry};
 
@@ -43,6 +44,8 @@ pub(crate) struct Reader {
     ended: bool,
     /// When this was last used, by the owner's count.
     pub used: u64,
+    /// The part it was last used for: its map and its extent.
+    pub part: Option<(SourceMap, Range<Time>)>,
 }
 
 /// How a reader would get to a position, cheapest first.
@@ -72,6 +75,7 @@ impl Reader {
             fresh: true,
             ended: false,
             used: 0,
+            part: None,
         })
     }
 
