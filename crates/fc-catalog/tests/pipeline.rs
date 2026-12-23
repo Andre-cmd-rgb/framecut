@@ -746,6 +746,42 @@ fn a_drop_of_files_and_folders_is_one_import() {
     assert_eq!((summary.clips, summary.failed), (3, 2), "{summary:?}");
 }
 
+/// A project can't hold a path that isn't valid Unicode, so such a file is refused by name, on
+/// its own and in a folder, and the rest is imported.
+#[cfg(unix)]
+#[test]
+fn files_named_outside_unicode_are_refused_for_their_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let (folder, cache) = (TempDir::new("names"), TempDir::new("cache"));
+    let good = folder.join("caf\u{e9}.mov");
+    let bad = folder
+        .join("")
+        .join(std::ffi::OsStr::from_bytes(b"caf\xe9.mov"));
+    for path in [&good, &bad] {
+        Fake::video(64, 36, 4).write(path);
+    }
+    let s = setup(&cache);
+    for paths in [
+        vec![folder.path().to_path_buf()],
+        vec![bad.clone(), good.clone()],
+    ] {
+        let events = s
+            .importer
+            .import_paths(paths, &plugged_in(), ImportOptions::default())
+            .wait();
+        let failed = events.iter().filter_map(|e| match e {
+            ImportEvent::Failed { path, kind, .. } => Some((path, *kind)),
+            _ => None,
+        });
+        assert_eq!(failed.collect::<Vec<_>>(), [(&bad, FailureKind::Name)]);
+        let clips = events.iter().filter_map(|e| match e {
+            ImportEvent::Clip { clip, .. } => Some(clip.path()),
+            _ => None,
+        });
+        assert_eq!(clips.collect::<Vec<_>>(), [good.as_path()]);
+    }
+}
+
 #[test]
 fn a_control_cancels_the_import_whose_events_another_thread_reads() {
     let (folder, cache) = (TempDir::new("control"), TempDir::new("cache"));

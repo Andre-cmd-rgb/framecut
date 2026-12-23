@@ -287,6 +287,36 @@ fn new_ids_never_repeat_a_saved_one() {
     }
 }
 
+/// A file name that isn't valid Unicode costs the project that file's place, never the save.
+#[test]
+fn a_media_path_that_is_not_unicode_can_be_saved() {
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"shots/caf\xe9.mov").to_owned()
+    };
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = "shots/caf".encode_utf16().chain([0xD800]).collect();
+        let mut name = std::ffi::OsString::from_wide(&wide);
+        name.push(".mov");
+        name
+    };
+    let mut fx = sample();
+    let path = PathBuf::from(name);
+    assert!(path.to_str().is_none());
+    let shot = fx.p.media()[0].id();
+    let media = fx.p.media_mut(shot).unwrap();
+    media.proxy = Some(path.clone());
+    media.path = path;
+    let mut loaded = Project::from_json(&fx.p.to_json().unwrap()).unwrap();
+    assert_eq!(loaded.sequences(), fx.p.sequences());
+    let media = loaded.media_mut(shot).unwrap();
+    assert_eq!(media.path, PathBuf::from("shots/caf\u{fffd}.mov"));
+    assert_eq!(media.proxy.as_ref(), Some(&media.path));
+}
+
 #[test]
 fn inconsistent_projects_are_refused() {
     let base: Value = serde_json::from_str(&sample().p.to_json().unwrap()).unwrap();

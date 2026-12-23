@@ -142,6 +142,8 @@ pub enum FailureKind {
     Unsupported,
     /// A provider recognized the format but could not read the file: damaged or incomplete.
     Damaged,
+    /// Its name, or a folder's, is not valid Unicode: a project could not be saved with it.
+    Name,
     /// A bug in Framecut or a provider.
     Internal,
 }
@@ -160,6 +162,7 @@ impl FailureKind {
                 | MediaError::Cancelled => FailureKind::Damaged,
             },
             CatalogError::Io { .. } => FailureKind::Unreadable,
+            CatalogError::NotUnicode(_) => FailureKind::Name,
             CatalogError::NotMedia(_)
             | CatalogError::NoVideo(_)
             | CatalogError::PixelLayout(_)
@@ -522,6 +525,9 @@ impl Importer {
             bundled_cache,
             identify,
         } = steps;
+        if original.to_str().is_none() {
+            return Err(CatalogError::NotUnicode(original.to_path_buf()));
+        }
         let (mut file, mut orig_dirty) = self.probe_file_staged(
             original,
             original_stamp,

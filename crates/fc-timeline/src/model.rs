@@ -6,11 +6,11 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::file::DroppedTransition;
@@ -303,10 +303,13 @@ fn default_sample_rate() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRef {
     pub(crate) id: MediaId,
-    /// The original file.
+    /// The original file. JSON holds only Unicode: any other part of a path is saved as
+    /// U+FFFD, so the file is missing when the project is opened again and can be relinked,
+    /// rather than the whole project being impossible to save.
+    #[serde(serialize_with = "path_text")]
     pub path: PathBuf,
     /// A proxy paired with the original by the media catalog.
-    #[serde(default)]
+    #[serde(default, serialize_with = "proxy_text")]
     pub proxy: Option<PathBuf>,
     /// Length from the first presentation time, when known. Edits keep the source ranges
     /// they create or extend inside it.
@@ -317,6 +320,14 @@ pub struct MediaRef {
     pub metadata: Value,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
+}
+
+fn path_text<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
+}
+
+fn proxy_text<S: Serializer>(proxy: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    proxy.as_deref().map(Path::to_string_lossy).serialize(s)
 }
 
 impl MediaRef {
