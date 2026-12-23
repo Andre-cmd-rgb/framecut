@@ -62,13 +62,14 @@ pub fn harden_dll_search() -> Result<(), String> {
 }
 
 /// Tells the user something while Framecut has no window: a message box of Windows', until it is
-/// closed. Elsewhere (no packaged builds yet) only the terminal hears it.
+/// closed. Elsewhere (no packaged builds yet), and where nobody could see or close the box, only
+/// the terminal hears it.
 pub fn tell(text: &str) {
     use std::io::Write as _;
     // Not eprintln!, which panics on a closed stderr.
     let _ = writeln!(std::io::stderr(), "framecut: {text}");
     #[cfg(windows)]
-    {
+    if has_desktop() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
         };
@@ -91,6 +92,29 @@ pub fn tell(text: &str) {
             let _ = shown.join();
         }
     }
+}
+
+/// Whether this process's windows are on a desktop somebody can see. Those of a service, a
+/// scheduled task that runs without its user, or a login over SSH aren't: a message box there
+/// would wait forever.
+#[cfg(windows)]
+fn has_desktop() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE;
+    let mut flags = USEROBJECTFLAGS::default();
+    // SAFETY: the station is the process's own (never closed here); `flags` takes the size passed.
+    let known = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation(),
+            UOI_FLAGS,
+            (&raw mut flags).cast(),
+            size_of::<USEROBJECTFLAGS>() as u32,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    known && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
 /// Calls `ended` when the user's session ends (sign-out, shutdown, restart) and the system is
