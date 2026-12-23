@@ -8,7 +8,8 @@
 //!    or `home` becomes `<user>`, and every other component that isn't on a short list of
 //!    well-known, impersonal names (`AppData`, `Program Files`, `Framecut`, …) becomes a
 //!    placeholder `<name-1a2b3c>`, keeping a media extension (`<name-1a2b3c>.mov`).
-//! 2. **Media file names** standing alone (`decoding C0075.MP4`), recognized by extension.
+//! 2. **Media file names** standing alone (`decoding C0075.MP4`), recognized by extension. Of
+//!    names of several words only those the app registered are found whole, so they go first.
 //! 3. **Words the app registers**: the user and computer names, clip names from the catalog.
 //!
 //! Placeholders are stable within one [`Redactor`] (the same name always gives the same
@@ -234,8 +235,9 @@ impl Redactor {
     /// Redacts `text`. See the module docs.
     pub fn redact(&self, text: &str) -> String {
         let pass1 = self.redact_paths(text);
-        let pass2 = self.redact_media_names(&pass1);
-        self.redact_words(&pass2)
+        let known = self.redact_words(&pass1, true);
+        let pass2 = self.redact_media_names(&known);
+        self.redact_words(&pass2, false)
     }
 
     fn keep_component(&self, c: &str) -> bool {
@@ -524,7 +526,7 @@ impl Redactor {
             }
         };
         for ch in text.chars() {
-            if ch.is_whitespace() || "\"'`()[]{}<>,;=|*".contains(ch) {
+            if between_names(ch) {
                 flush(&mut token, &mut out);
                 out.push(ch);
             } else {
@@ -573,7 +575,10 @@ impl Redactor {
 
     // ---- pass 3: registered words --------------------------------------------------------
 
-    fn redact_words(&self, text: &str) -> String {
+    /// With `files`, only whole names of media files (registered with their extension or not):
+    /// the pass over media file names would replace their last word alone, and the rest would
+    /// stay.
+    fn redact_words(&self, text: &str, files: bool) -> String {
         if self.words.is_empty() {
             return text.to_owned();
         }
@@ -584,6 +589,7 @@ impl Redactor {
             for (word, placeholder) in &self.words {
                 let whole = |k: usize| chars.get(k).is_none_or(|ch| !ch.is_alphanumeric());
                 if starts_with_ci(&chars[i..], word)
+                    && (!files || file_name_at(&chars, i, word))
                     && (word.len() >= WHOLE_WORD_BELOW
                         || (i.checked_sub(1).is_none_or(whole) && whole(i + word.len())))
                 {
@@ -732,6 +738,29 @@ fn split_ext(name: &str) -> (&str, Option<&str>) {
             }
         }
         _ => (name, None),
+    }
+}
+
+/// Whether `ch` separates words when looking for media file names in text.
+fn between_names(ch: char) -> bool {
+    ch.is_whitespace() || "\"'`()[]{}<>,;=|*".contains(ch)
+}
+
+/// Whether `word`, found at `i`, is a whole media file name there, with its extension or before it.
+fn file_name_at(c: &[char], i: usize, word: &[char]) -> bool {
+    let begins = |ch: char| between_names(ch) || matches!(ch, ':' | '“' | '‘' | '„' | '«');
+    if !i.checked_sub(1).is_none_or(|k| begins(c[k])) {
+        return false;
+    }
+    let media = |ext: &[char]| {
+        let ext = lower(&String::from_iter(ext));
+        MEDIA_EXTENSIONS.contains(&ext.as_str())
+    };
+    let after = c.get(i + word.len()..).unwrap_or_default();
+    let letters = |s: &[char]| s.iter().take_while(|ch| ch.is_alphanumeric()).count();
+    match word.iter().rposition(|ch| *ch == '.') {
+        Some(dot) if media(&word[dot + 1..]) => letters(after) == 0,
+        _ => after.first() == Some(&'.') && media(&after[1..=letters(&after[1..])]),
     }
 }
 
@@ -1010,6 +1039,36 @@ mod tests {
             assert!(r().redact(&line).ends_with("the end"), "{words}");
         }
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn registered_file_names_of_several_words() {
+        let red = r().names(["Trip to Rome, day 2.mov", "Anna and Tom"]);
+        for (line, expected) in [
+            (
+                "copied Trip to Rome, day 2.mov twice",
+                "copied <>.mov twice",
+            ),
+            ("“trip to rome, day 2.MOV” is gone", "“<>.MOV” is gone"),
+            (
+                "exporting Anna and Tom.mp4 failed",
+                "exporting <>.mp4 failed",
+            ),
+            ("exporting Anna and Tom failed", "exporting <> failed"),
+        ] {
+            let out = red.redact(line);
+            let mut parts = out.split("<name-");
+            let mut shape = parts.next().unwrap().to_owned();
+            for p in parts {
+                shape.push_str("<>");
+                shape.push_str(p.split_once('>').unwrap().1);
+            }
+            assert_eq!(shape.to_lowercase(), expected.to_lowercase(), "{out}");
+        }
+        // The same placeholder as in a path.
+        let path = red.redact("/films/Anna and Tom.mp4");
+        let bare = red.redact("Anna and Tom.mp4");
+        assert!(path.ends_with(&bare), "{path} vs {bare}");
     }
 
     #[test]
