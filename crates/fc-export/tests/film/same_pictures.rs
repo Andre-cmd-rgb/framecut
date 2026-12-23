@@ -77,6 +77,7 @@ impl Clip {
             time_base: base,
             start: Some(stamps[0]),
             duration: None,
+            cut_off: None,
             frame_count: Some(stamps.len() as u64),
             codec: "test".into(),
             profile: None,

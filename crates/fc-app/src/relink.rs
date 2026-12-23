@@ -25,7 +25,7 @@ use fc_timeline::{MediaRef, Project, TrackKind};
 use gpui::{Context, PathPromptOptions, Window};
 
 use crate::imports::display_name;
-use crate::media::{SourceState, differences_text};
+use crate::media::{MediaItem, SourceState, differences_text};
 use crate::media_bin::MediaDialog;
 use crate::names::short_folder;
 use crate::notice::Notice;
@@ -94,10 +94,16 @@ fn misfit(clip: &ImportedClip, needs: &SourceNeeds) -> Option<String> {
     }
     let length = clip.original.duration()?;
     (needs.until > length + length_slack()).then(|| {
+        let [needed, there] = [needs.until, length].map(short_duration);
+        if needed == there {
+            let missing = (needs.until - length).as_secs_f64();
+            return format!(
+                "It is too short: the timeline uses {missing:.1} s more of this clip than it has."
+            );
+        }
         format!(
-            "It is too short: the timeline uses this clip up to {}, and the file ends at {}.",
-            short_duration(needs.until),
-            short_duration(length)
+            "It is too short: the timeline uses this clip up to {needed}, and the file ends at \
+             {there}."
         )
     })
 }
@@ -108,6 +114,8 @@ pub struct RelinkOption {
     pub path: PathBuf,
     /// Its content is the source's.
     pub identical: bool,
+    /// It also has what the source lacks, a copy that stopped halfway.
+    pub longer: bool,
     /// How it compares, in plain words.
     pub note: String,
 }
@@ -117,6 +125,7 @@ impl RelinkOption {
         let note = match c.quality {
             MatchQuality::Exact => "The same file".to_string(),
             MatchQuality::Renamed => "The same file, renamed".to_string(),
+            MatchQuality::Longer => LONGER.to_string(),
             MatchQuality::Alike => ALIKE.to_string(),
             MatchQuality::NameOnly => UNCONFIRMED.to_string(),
             MatchQuality::Different => {
@@ -125,7 +134,8 @@ impl RelinkOption {
         };
         RelinkOption {
             path: c.path.clone(),
-            identical: c.is_identical(),
+            identical: c.is_identical() || c.quality == MatchQuality::Longer,
+            longer: c.quality == MatchQuality::Longer,
             note,
         }
     }
@@ -133,6 +143,7 @@ impl RelinkOption {
 
 const UNCONFIRMED: &str =
     "Same name. The project can't tell whether it is the same file: check it.";
+const LONGER: &str = "The same file, and more of it than before";
 const ALIKE: &str = "Another name, but as long and with the same start and end: listen to it.";
 
 /// One source with a problem.
@@ -151,6 +162,10 @@ pub struct RelinkRow {
     pub chosen: Option<usize>,
     /// Why the file last chosen can't be used.
     pub error: Option<String>,
+    /// Its file is in use as it is, so that same file is no answer.
+    in_use: bool,
+    /// Its file ends before it should: another copy of just as much is no answer either.
+    pub incomplete: bool,
 }
 
 impl RelinkRow {
@@ -168,6 +183,7 @@ impl RelinkRow {
                 vec![RelinkOption {
                     path: media.path.clone(),
                     identical: false,
+                    longer: false,
                     note: format!("The file there now: {}", differences_text(d)),
                 }],
             ),
@@ -182,14 +198,54 @@ impl RelinkRow {
             options,
             chosen: None,
             error: None,
+            in_use: *state == SourceState::Ready,
+            incomplete: false,
         }
     }
 
+    /// The row of `media` as the browser has it.
+    fn of(media: &MediaRef, item: &MediaItem) -> RelinkRow {
+        let mut row = RelinkRow::new(media, &item.state);
+        if item.incomplete.is_some() {
+            row.incomplete = true;
+            row.problem = item.problem().unwrap_or(row.problem);
+        }
+        row
+    }
+
+    /// What to say while there is no file to offer. A file that is fine needs none.
+    pub fn none_found(&self) -> Option<&'static str> {
+        match (self.incomplete, self.in_use) {
+            (true, _) => Some("No whole copy found yet. Search the folder or disk it may be on."),
+            (false, false) => Some("Not found yet. Search the folder or disk it may be on."),
+            (false, true) => None,
+        }
+    }
+
+    /// Whether `option` would change nothing about what is wrong.
+    fn is_pointless(&self, option: &RelinkOption) -> bool {
+        let same = option.identical && !option.longer;
+        same && (self.incomplete || self.in_use && option.path == self.was)
+    }
+
     /// Adds `option` unless its file is listed already (identical files go first). Returns
-    /// where it is.
+    /// where it is. One that is listed as another file and turned out to be the source moves up.
     fn offer(&mut self, option: RelinkOption) -> usize {
         if let Some(i) = self.options.iter().position(|o| o.path == option.path) {
-            return i;
+            if self.options[i].identical || !option.identical {
+                return i;
+            }
+            self.options.remove(i);
+            let was_chosen = self.chosen == Some(i);
+            self.chosen = self.chosen.filter(|_| !was_chosen);
+            if let Some(c) = self.chosen.as_mut().filter(|c| **c > i) {
+                *c -= 1;
+            }
+            let at = self.offer(option);
+            if was_chosen {
+                self.chosen = Some(at);
+            }
+            return at;
         }
         let at = if option.identical {
             self.options.iter().take_while(|o| o.identical).count()
@@ -243,6 +299,50 @@ impl RelinkReview {
 
     fn row(&mut self, media: MediaId) -> Option<&mut RelinkRow> {
         self.rows.iter_mut().find(|r| r.media == media)
+    }
+
+    /// The sources in `changed` have a new state. A row whose file can be used again (its disk
+    /// was connected) goes; another says what is wrong with its file now. Returns whether to
+    /// look for files again, as one of them may have been put in place.
+    fn sources_changed(
+        &mut self,
+        changed: &HashSet<MediaId>,
+        media: &[MediaItem],
+        project: &Project,
+    ) -> bool {
+        let before = self.rows.len();
+        let mut again = false;
+        self.rows.retain_mut(|row| {
+            if !changed.contains(&row.media) {
+                return true;
+            }
+            let item = media.iter().find(|m| m.id == row.media);
+            let Some((item, source)) = item.zip(project.media_ref(row.media)) else {
+                return false;
+            };
+            if item.state == SourceState::Checking {
+                return true;
+            }
+            let now = RelinkRow::of(source, item);
+            if now.in_use && !now.incomplete && !row.in_use {
+                return false;
+            }
+            row.problem = now.problem;
+            (row.in_use, row.incomplete) = (now.in_use, now.incomplete);
+            for option in now.options {
+                row.offer(option);
+            }
+            again |= (!row.in_use || row.incomplete) && !row.has_identical();
+            true
+        });
+        if self.rows.is_empty() && before > 0 {
+            self.stop_search();
+            self.message = Some(match before {
+                1 => "The file is back and in use again.".to_string(),
+                _ => "The files are back and in use again.".to_string(),
+            });
+        }
+        again
     }
 
     /// Sources no identical file was found for yet.
@@ -337,6 +437,7 @@ fn look_at(
         Ok(Some(RelinkOption {
             path: path.to_path_buf(),
             identical,
+            longer: false,
             note,
         }))
     };
@@ -362,6 +463,14 @@ fn look_at(
             log::warn!("{} can't be used: {e}", path.display());
             Err("Framecut can't read that file.".to_string())
         }
+        SourceCheck::Changed { .. } if identity.is_start_of(path).unwrap_or(false) => {
+            Ok(Some(RelinkOption {
+                path: path.to_path_buf(),
+                identical: true,
+                longer: true,
+                note: LONGER.to_string(),
+            }))
+        }
         SourceCheck::Changed { differences, .. } => option(
             false,
             format!("Another file: {}", differences_text(&differences)),
@@ -373,7 +482,7 @@ fn look_at(
 
 /// Looks for `lost` where they may have moved together with the files in `near`, then in their
 /// old folders. Reads files: runs off the UI thread.
-fn search_likely(
+pub(crate) fn search_likely(
     importer: &Importer,
     lost: &[LostSource],
     near: &[PathBuf],
@@ -384,6 +493,16 @@ fn search_likely(
     let mut found = Vec::new();
     let mut unsolved: Vec<LostSource> = Vec::new();
     for l in lost {
+        if cancelled.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        // Copied again where it was, after a copy that stopped halfway.
+        if let Ok(Some(option)) = look_at(importer, l, &l.path)
+            && option.longer
+        {
+            found.push((l.media, option));
+            continue;
+        }
         let mut same = false;
         for path in moved_paths(&l.path, &bases) {
             if cancelled.load(Ordering::Acquire) {
@@ -482,30 +601,52 @@ impl Workspace {
         let rows: Vec<RelinkRow> = media
             .iter()
             .filter_map(|id| Some((self.project.media_ref(*id)?, self.media_item(*id)?)))
-            .map(|(m, item)| RelinkRow::new(m, &item.state))
+            .map(|(m, item)| RelinkRow::of(m, item))
             .collect();
         if rows.is_empty() {
             self.show_message("Select a clip in the media browser first", true, cx);
             return;
         }
-        let any_offline = media
-            .iter()
-            .any(|id| self.media_item(*id).is_some_and(|m| m.state.is_offline()));
+        let any_broken = media.iter().any(|id| {
+            self.media_item(*id)
+                .is_some_and(|m| m.state.is_offline() || m.incomplete.is_some())
+        });
         self.open_media_dialog(MediaDialog::Relink(RelinkReview::new(rows)), window, cx);
-        if any_offline {
-            let mut near: Vec<PathBuf> = self.bin.found.values().cloned().collect();
-            // One file of each folder with sources that are there says where the others may be.
-            let mut dirs: HashSet<PathBuf> = HashSet::new();
-            for m in self.media.iter().filter(|m| m.state == SourceState::Ready) {
-                if let Some(dir) = m.path.parent()
-                    && dirs.len() < 16
-                    && dirs.insert(dir.to_path_buf())
-                {
-                    near.push(m.path.clone());
-                }
-            }
-            self.search_likely_places(near, cx);
+        if any_broken {
+            self.search_near_sources(cx);
         }
+    }
+
+    /// The review follows the sources in `changed`, which have a new state.
+    pub(crate) fn review_changed_sources(
+        &mut self,
+        changed: &HashSet<MediaId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(MediaDialog::Relink(review)) = &mut self.bin.dialog else {
+            return;
+        };
+        let again = review.sources_changed(changed, &self.media, &self.project);
+        // A search that is running looks at the files as they are now, or was asked for.
+        if again && !review.is_searching() {
+            self.search_near_sources(cx);
+        }
+    }
+
+    /// Looks where missing sources are likely to be, starting next to those that are there.
+    fn search_near_sources(&mut self, cx: &mut Context<Self>) {
+        let mut near: Vec<PathBuf> = self.bin.found.values().cloned().collect();
+        // One file of each folder with sources that are there says where the others may be.
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        for m in self.media.iter().filter(|m| m.state == SourceState::Ready) {
+            if let Some(dir) = m.path.parent()
+                && dirs.len() < 16
+                && dirs.insert(dir.to_path_buf())
+            {
+                near.push(m.path.clone());
+            }
+        }
+        self.search_likely_places(near, cx);
     }
 
     fn review(&mut self) -> Option<&mut RelinkReview> {
@@ -562,7 +703,8 @@ impl Workspace {
         search: impl FnOnce(&Importer, &[LostSource], &AtomicBool) -> SearchResult + Send + 'static,
     ) {
         let importer = self.library.importer().clone();
-        let Some(review) = self.review() else {
+        // The files that were chosen are being read; a search would take the place of that.
+        let Some(review) = self.review().filter(|r| !r.applying) else {
             return;
         };
         review.stop_search();
@@ -813,7 +955,7 @@ impl RelinkReview {
         let mut solved: HashSet<MediaId> = HashSet::new();
         let mut similar: HashSet<MediaId> = HashSet::new();
         for (id, option) in found {
-            let Some(row) = self.row(id) else {
+            let Some(row) = self.row(id).filter(|r| !r.is_pointless(&option)) else {
                 continue;
             };
             if option.identical {
@@ -936,6 +1078,112 @@ mod tests {
         assert!(review.chosen().is_empty());
     }
 
+    /// A copy that stopped halfway, copied again where it was: the whole file is found and
+    /// chosen, whether Framecut still uses the half (`Ready`) or has noticed that the file is
+    /// another one.
+    #[test]
+    fn a_file_copied_again_in_place_is_taken_for_the_half_it_was() {
+        let dir = TempDir::new("relink-whole");
+        let path = dir.path().join("Card/Coast.mov");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_clip(&path, &clip(48, [0.2, 0.4, 0.6]));
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let (project, id) = project_with(&path);
+        let media = project.media_ref(id).unwrap();
+        let half = importer().relink_clip(&path).unwrap().original;
+        let mut item = MediaItem::new(id, &path);
+        item.incomplete = crate::library::incomplete(&half);
+        assert!(item.incomplete.is_some());
+
+        let search = |row: &RelinkRow| {
+            let lost = std::slice::from_ref(&row.lost);
+            let found = search_likely(&importer(), lost, &[], None, &AtomicBool::new(false));
+            let mut review = RelinkReview::new(vec![row.clone()]);
+            review.search_ended(found, None);
+            review
+        };
+        let row = RelinkRow::of(media, &item);
+        assert!(row.problem.contains("is incomplete"), "{}", row.problem);
+        // Not itself, nor another copy of only that much.
+        std::fs::copy(&path, dir.path().join("Card/Copy.mov")).unwrap();
+        assert_eq!(search(&row).rows[0].options, []);
+
+        // Something else is no answer to choose without asking.
+        write_clip(&path, &clip(72, [0.9, 0.1, 0.1]));
+        assert_eq!(search(&row).chosen(), []);
+
+        std::fs::write(&path, &whole).unwrap();
+        item.incomplete = None;
+        item.state = SourceState::Changed(Vec::new());
+        for row in [row, RelinkRow::of(media, &item)] {
+            let review = search(&row);
+            let chosen = review.chosen();
+            assert_eq!(chosen.len(), 1);
+            assert_eq!(chosen[0].1.path, path);
+            assert_eq!(chosen[0].1.note, LONGER);
+            assert_eq!(review.rows[0].options.len(), 1, "listed once");
+        }
+        let now = relinked(media, &importer().relink_clip(&path).unwrap());
+        assert_eq!(now.duration, Some(Time::from_secs_int(2)));
+        assert!(media.duration.unwrap() < Time::from_secs_int(2));
+
+        // The whole file in another folder is found by its name.
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let backup = dir.path().join("Card/Backup/Coast.mov");
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, &whole).unwrap();
+        item.incomplete = crate::library::incomplete(&half);
+        item.state = SourceState::Ready;
+        let chosen = search(&RelinkRow::of(media, &item)).chosen();
+        assert_eq!((chosen.len(), &chosen[0].1.path), (1, &backup));
+    }
+
+    #[test]
+    fn an_open_review_follows_its_sources() {
+        let dir = TempDir::new("relink-follows");
+        let path = dir.path().join("Coast.mov");
+        write_clip(&path, &clip(24, [0.2, 0.4, 0.6]));
+        let (project, id) = project_with(&path);
+        let source = project.media_ref(id).unwrap();
+        let changed = HashSet::from([id]);
+        let mut item = MediaItem::new(id, &path);
+        let open = |item: &MediaItem| RelinkReview::new(vec![RelinkRow::of(source, item)]);
+
+        item.state = SourceState::Missing;
+        let mut review = open(&item);
+        let missing = review.rows[0].problem.clone();
+        // Not while it is being read, nor for another source.
+        item.state = SourceState::Checking;
+        assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert_eq!(review.rows[0].problem, missing);
+        item.state = SourceState::Ready;
+        assert!(!review.sources_changed(&HashSet::new(), std::slice::from_ref(&item), &project));
+        assert_eq!((review.rows.len(), &review.message), (1, &None));
+        assert!(review.rows[0].none_found().is_some());
+
+        // Another file has taken its place: that is said, it can be chosen, and the source is
+        // looked for once more.
+        item.state = SourceState::Changed(Vec::new());
+        assert!(review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert_ne!(review.rows[0].problem, missing);
+        assert_eq!(review.rows[0].options.len(), 1);
+        // Back as it was.
+        item.state = SourceState::Ready;
+        assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert!(review.rows.is_empty());
+        assert!(review.message.as_ref().unwrap().contains("is back"));
+
+        // A review of a file that is fine, to use another one, stays.
+        let mut review = open(&item);
+        assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert_eq!(review.rows.len(), 1);
+        assert_eq!(review.rows[0].none_found(), None, "nothing is missing");
+        // Removed from the project.
+        assert!(!review.sources_changed(&changed, &[], &project));
+        assert!(review.rows.is_empty());
+    }
+
     #[test]
     fn a_choice_survives_better_files_arriving() {
         let dir = TempDir::new("relink-order");
@@ -950,6 +1198,7 @@ mod tests {
         let option = |path: &str, identical| RelinkOption {
             path: p(path),
             identical,
+            longer: false,
             note: String::new(),
         };
         assert_eq!(row.offer(option("/x/same.mov", true)), 0);
@@ -1001,7 +1250,18 @@ mod tests {
         );
         let read = |p: &Path| importer().relink_clip(p).unwrap();
         assert_eq!(misfit(&read(&long), &needs), None);
-        assert!(misfit(&read(&short), &needs).unwrap().contains("too short"));
+        let why = misfit(&read(&short), &needs).unwrap();
+        assert!(
+            why.contains("up to 0:02, and the file ends at 0:01"),
+            "{why}"
+        );
+        // Lengths that read the same say nothing.
+        let little = SourceNeeds {
+            until: Time::from_seconds(Rational::new(7, 10)),
+            ..needs
+        };
+        let why = misfit(&read(&short), &little).unwrap();
+        assert!(why.contains("0.2 s more"), "{why}");
         assert!(misfit(&read(&silent), &needs).unwrap().contains("no sound"));
         assert!(
             misfit(&read(&music), &needs)

@@ -66,6 +66,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let media = row.media;
+        let none_found = row
+            .none_found()
+            .filter(|_| row.options.is_empty() && !searching);
         let options = row.options.iter().enumerate().map(|(i, o)| {
             dialog::choice(
                 ("relink-option", media.0 * 1000 + i as u64),
@@ -134,13 +137,13 @@ impl Workspace {
                     ),
             )
             .children(options)
-            .when(row.options.is_empty() && !searching, |d| {
+            .when_some(none_found, |d, text| {
                 d.child(
                     div()
                         .px_2()
                         .text_size(px(TEXT_XS))
                         .text_color(theme.text_dim)
-                        .child("Not found yet. Search the folder or disk it may be on."),
+                        .child(text),
                 )
             })
             .when_some(row.error.clone(), |d, e| {
@@ -163,6 +166,8 @@ impl Workspace {
             return None;
         };
         let searching = review.is_searching();
+        // Every file came back by itself.
+        let done = review.rows.is_empty();
         let chosen = review.chosen().len();
         let ready = chosen > 0 && !review.applying;
         let rows: Vec<_> = review
@@ -175,13 +180,21 @@ impl Workspace {
         } else {
             review.message.clone()
         };
+        let tip = "Look in a folder and everything below it for all files not found yet";
+        let label = "Search a folder\u{2026}";
+        let search = labeled_button("relink-search", Icon::Search, label, theme)
+            .role(Role::Button)
+            .tooltip(tooltip(tip, None))
+            .on_click(cx.listener(|this, _, _, cx| this.search_relink_folder(cx)));
         let panel = dialog::panel("relink-dialog", "Relink media", 620., theme)
             .key_context("MediaDialog")
             .track_focus(&self.bin.dialog_focus)
             .on_key_down(cx.listener(Self::relink_key))
-            .child(div().flex_none().text_color(theme.text_muted).child(
-                "Choose the file for each clip. Your edits, marks and color stay as they are.",
-            ))
+            .when(!done, |d| {
+                d.child(div().flex_none().text_color(theme.text_muted).child(
+                    "Choose the file for each clip. Your edits, marks and color stay as they are.",
+                ))
+            })
             .child(
                 div()
                     .id("relink-rows")
@@ -197,20 +210,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        labeled_button(
-                            "relink-search",
-                            Icon::Search,
-                            "Search a folder\u{2026}",
-                            theme,
-                        )
-                        .role(Role::Button)
-                        .tooltip(tooltip(
-                            "Look in a folder and everything below it for all files not found yet",
-                            None,
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.search_relink_folder(cx))),
-                    )
+                    .when(!done, |d| d.child(search))
                     .child(
                         div()
                             .flex_1()
@@ -233,23 +233,31 @@ impl Workspace {
                         )
                     })
                     .child(
-                        button("relink-cancel", "Cancel", theme)
-                            .role(Role::Button)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_media_dialog(window, cx)
-                            })),
-                    )
-                    .child(
-                        primary_button(
-                            "relink-apply",
-                            None,
-                            relink_label(chosen, review.applying),
+                        button(
+                            "relink-cancel",
+                            if done { "Close" } else { "Cancel" },
                             theme,
                         )
                         .role(Role::Button)
-                        .when(!ready, |d| d.opacity(0.5).cursor_default())
-                        .on_click(cx.listener(|this, _, window, cx| this.apply_relink(window, cx))),
-                    ),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_media_dialog(window, cx)),
+                        ),
+                    )
+                    .when(!done, |d| {
+                        d.child(
+                            primary_button(
+                                "relink-apply",
+                                None,
+                                relink_label(chosen, review.applying),
+                                theme,
+                            )
+                            .role(Role::Button)
+                            .when(!ready, |d| d.opacity(0.5).cursor_default())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.apply_relink(window, cx)),
+                            ),
+                        )
+                    }),
             );
         Some(dialog::over_window(panel, theme, cx))
     }
@@ -266,6 +274,7 @@ mod tests {
         let option = |name: &str| RelinkOption {
             path: folder.join(name),
             identical: true,
+            longer: false,
             note: String::new(),
         };
         let place = folder.display().to_string();

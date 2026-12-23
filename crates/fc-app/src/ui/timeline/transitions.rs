@@ -10,7 +10,7 @@ use super::zones::Zone;
 use crate::commands::{self, Command, command_for};
 use crate::notice::Notice;
 use crate::selection::{EditSide, TimelineSelection, next_clip, previous_clip};
-use crate::transitions::{Plan, Refusal, plan_add, plan_change, target_cuts};
+use crate::transitions::{Plan, Refusal, cuts_to_join, plan_add, plan_change, target_cuts};
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::value_field::{ValueKey, ValueSpec};
 use crate::workspace::{InspectorTab, ViewerMode, Workspace};
@@ -168,7 +168,7 @@ impl Workspace {
     fn add_transition(&mut self, kind: TransitionKind, cx: &mut Context<Self>) {
         let at = self.live_time(ViewerMode::Timeline);
         let linked = self.tl.linked;
-        let cuts = target_cuts(
+        let cuts = cuts_to_join(
             self.sequence(),
             &self.selection,
             self.focus_track(),

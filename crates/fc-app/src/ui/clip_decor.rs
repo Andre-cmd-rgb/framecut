@@ -1,13 +1,16 @@
 //! What a clip shows on the timeline besides its name and the picture at its head: a solid
-//! color's swatch, its opacity or gain when it is not the usual one, its sound and its fades. The lanes
+//! color's swatch, a sign when its file can't be used, its opacity or gain when it is not the
+//! usual one, its sound and its fades. The lanes
 //! read it once per change to the project ([`ClipExtras`]) and place it when they are rebuilt
 //! ([`ClipDecor`], [`crate::ui::wave_tiles`], [`crate::ui::fades`]).
 
 use fc_timeline::{Clip, TrackKind};
 use gpui::{
-    App, Bounds, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, fill, point, px, rgb, size,
+    App, Bounds, Hsla, Pixels, SharedString, TextAlign, TextRun, TransformationMatrix, Window,
+    fill, point, px, rgb, size,
 };
 
+use crate::icons::Icon;
 use crate::levels;
 use crate::theme::{Theme, mono_font};
 use crate::titles;
@@ -22,6 +25,8 @@ const MAX_LEAD: f32 = 28.0;
 /// The swatch's side, and the space from it to the name.
 const SWATCH: f32 = 9.0;
 const SWATCH_GAP: f32 = 4.0;
+/// The side of the sign on clips without their file.
+const SIGN: f32 = 11.0;
 /// Clips narrower than this keep their label strip for the name.
 const BADGE_MIN_CLIP: f32 = 96.0;
 const BADGE_H: f32 = 12.0;
@@ -67,6 +72,9 @@ pub(crate) struct ClipDecor {
     /// How far everything in the label strip moves right, clear of a fade's handle.
     lead: f32,
     swatch: Option<Hsla>,
+    /// Its file can't be used. The sign says so without the clip's color, which not everybody
+    /// can tell from the others.
+    offline: bool,
     badge: Option<(SharedString, f32)>,
     line: Hsla,
     text: Hsla,
@@ -79,6 +87,7 @@ impl ClipDecor {
         ClipDecor {
             lead: 0.0,
             swatch: extras.swatch.map(paint_color),
+            offline: false,
             badge: extras
                 .badge
                 .clone()
@@ -93,6 +102,12 @@ impl ClipDecor {
         }
     }
 
+    /// With the sign of a clip whose file can't be used, if it is one.
+    pub fn offline(mut self, offline: bool) -> ClipDecor {
+        self.offline = offline;
+        self
+    }
+
     /// Makes room for the handle of a fade in whose right side is `at` from the clip's left
     /// side, when it is about where the name starts.
     pub fn clear_of(mut self, at: Option<f32>) -> ClipDecor {
@@ -104,12 +119,12 @@ impl ClipDecor {
 
     /// How far the name moves right to make room.
     pub fn before_label(&self) -> f32 {
-        self.lead
-            + if self.swatch.is_some() {
-                SWATCH + SWATCH_GAP
-            } else {
-                0.0
-            }
+        let before = match (self.offline, &self.swatch) {
+            (true, _) => SIGN + SWATCH_GAP,
+            (false, Some(_)) => SWATCH + SWATCH_GAP,
+            (false, None) => 0.0,
+        };
+        self.lead + before
     }
 
     /// The room taken from the name, on both sides.
@@ -125,6 +140,17 @@ impl ClipDecor {
                 size(px(SWATCH), px(SWATCH)),
             );
             window.paint_quad(fill(b, color).border_widths(px(1.)).border_color(self.line));
+        }
+        if self.offline {
+            // In the middle of a clip too narrow for the usual place.
+            let middle = (f32::from(inner.size.width) - SIGN) / 2.0;
+            let x = (LABEL_X + self.lead).min(middle.max(0.0));
+            let b = Bounds::new(
+                inner.origin + point(px(x), px(2.)),
+                size(px(SIGN), px(SIGN)),
+            );
+            let unmoved = TransformationMatrix::unit();
+            let _ = window.paint_svg(b, Icon::Warning.path(), None, unmoved, self.text, cx);
         }
         if let Some((text, w)) = &self.badge {
             let b = Bounds::new(
@@ -171,6 +197,10 @@ mod tests {
         let wide = ClipDecor::new(&extras, 96.0, &theme);
         assert!(wide.label_inset() > 40.0);
         assert_eq!(wide.before_label(), 0.0);
+        // A clip without its file has its sign at any width, and the name after it.
+        let offline = ClipDecor::new(&extras, 20.0, &theme).offline(true);
+        assert_eq!(offline.before_label(), SIGN + SWATCH_GAP);
+        assert_eq!(offline.offline(false).before_label(), 0.0);
         let color = ClipExtras {
             swatch: Some(fc_titles::Color::WHITE),
             ..ClipExtras::default()

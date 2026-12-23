@@ -31,6 +31,7 @@ pub(crate) fn video_desc(
             start: Some(Time::ZERO),
             duration: Some(duration),
             frame_count: Some(frames),
+            cut_off: None,
             codec: "hevc".into(),
             profile: None,
             codec_tag: None,

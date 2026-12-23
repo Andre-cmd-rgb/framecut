@@ -108,6 +108,11 @@ pub struct Slices {
 pub fn read_slices(path: &Path) -> std::io::Result<Slices> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
+    slices_of_start(&mut file, size)
+}
+
+/// [`read_slices`] of the first `size` bytes of `file`, as if it ended there.
+fn slices_of_start(file: &mut std::fs::File, size: u64) -> std::io::Result<Slices> {
     let mut h = Fnv128::new();
     h.update(&IDENTITY_FORMAT.to_le_bytes());
     h.update(&size.to_le_bytes());
@@ -254,6 +259,17 @@ impl SourceIdentity {
     /// Whether `slices` are this identity's (same recipe, size and hash).
     pub fn same_slices(&self, slices: &Slices) -> bool {
         self.format == IDENTITY_FORMAT && self.size == slices.size && self.slices == slices.hash
+    }
+
+    /// Whether the file at `path` is longer than this source was and begins with it: the source
+    /// is a copy that stopped halfway, and this is the whole file or more of it. The same two
+    /// slices are read that identify the source, at the places they were taken from.
+    pub fn is_start_of(&self, path: &Path) -> std::io::Result<bool> {
+        let mut file = std::fs::File::open(path)?;
+        if self.format != IDENTITY_FORMAT || file.metadata()?.len() <= self.size {
+            return Ok(false);
+        }
+        Ok(self.same_slices(&slices_of_start(&mut file, self.size)?))
     }
 
     /// Whether both identities were taken with the same recipe from the same size and end
@@ -437,6 +453,47 @@ mod tests {
         (0..len)
             .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[1] ^ seed)
             .collect()
+    }
+
+    #[test]
+    fn a_copy_that_stopped_halfway_is_the_start_of_the_whole_file() {
+        let dir = temp("start");
+        let path = dir.join("a.mov");
+        let slice = SLICE_BYTES as usize;
+        let whole = bytes(5 * slice, 0);
+        let desc = video_desc(64, 36, 48, FrameRate::FPS_24);
+        // A cut in a small file, which is hashed as a whole, and in a large one.
+        for cut in [slice / 2, 2 * slice, 2 * slice + 1, 4 * slice + 7] {
+            std::fs::write(&path, &whole[..cut]).unwrap();
+            let half = SourceIdentity::read(&path, &desc).unwrap();
+            let is_start = |b: &[u8]| {
+                std::fs::write(&path, b).unwrap();
+                half.is_start_of(&path).unwrap()
+            };
+            assert!(is_start(&whole), "cut at {cut}");
+            assert!(is_start(&whole[..cut + 1]), "still being copied");
+            assert!(!is_start(&whole[..cut]), "nothing was added");
+            assert!(!is_start(&whole[..cut - 1]));
+            let mut other = whole.clone();
+            other[cut - 1] ^= 1;
+            assert!(!is_start(&other), "another file");
+            other[cut - 1] ^= 1;
+            other[0] ^= 1;
+            assert!(!is_start(&other));
+            let older = SourceIdentity {
+                format: 0,
+                ..half.clone()
+            };
+            std::fs::write(&path, &whole).unwrap();
+            assert!(!older.is_start_of(&path).unwrap(), "can't be compared");
+        }
+        assert!(
+            SourceIdentity::read(&path, &desc)
+                .unwrap()
+                .is_start_of(&dir.join("gone"))
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
