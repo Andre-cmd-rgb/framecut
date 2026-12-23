@@ -43,7 +43,7 @@ fn length_slack() -> Time {
 const MAX_KEPT_FOLDERS: usize = 5;
 
 /// What the timeline uses of a source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceNeeds {
     pub video: bool,
     pub audio: bool,
@@ -83,6 +83,20 @@ pub fn source_needs(project: &Project) -> HashMap<MediaId, SourceNeeds> {
         }
     }
     needs
+}
+
+/// What the timeline uses of any of `sources`, which are one file; `None` if there are none.
+pub fn needs_of(project: &Project, sources: &[MediaId]) -> Option<SourceNeeds> {
+    if sources.is_empty() {
+        return None;
+    }
+    let needs = source_needs(project);
+    let used = sources.iter().filter_map(|id| needs.get(id));
+    Some(used.fold(SourceNeeds::default(), |a, b| SourceNeeds {
+        video: a.video || b.video,
+        audio: a.audio || b.audio,
+        until: a.until.max(b.until),
+    }))
 }
 
 /// Why `clip` can't stand in for a source the timeline uses as `needs` says.
@@ -829,10 +843,11 @@ impl Workspace {
             chosen
                 .into_iter()
                 .map(|(id, option)| {
-                    let needs = needs.remove(&id).filter(|_| !option.identical);
+                    let used = needs.remove(&id);
+                    let needs = used.filter(|_| !option.identical);
                     let read =
                         match importer.relink_clip(&option.path) {
-                            Ok(clip) => match library::unusable(&clip.original)
+                            Ok(clip) => match library::unusable(&clip.original, || used)
                                 .or_else(|| needs.and_then(|n| misfit(&clip, &n)))
                             {
                                 Some(why) => Err(why),
@@ -1243,6 +1258,8 @@ mod tests {
         };
         project.apply(seq, append).unwrap();
         let needs = source_needs(&project)[&id];
+        assert_eq!(needs_of(&project, &[id]), Some(needs));
+        assert_eq!(needs_of(&project, &[]), None, "a file it doesn't have");
         assert_eq!(
             needs,
             SourceNeeds {

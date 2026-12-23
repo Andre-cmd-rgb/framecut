@@ -20,7 +20,7 @@ use crate::library::{self, Arrival, Footage, LibraryEvent, ON_DEMAND, Reconciled
 use crate::lut_files::BadLuts;
 use crate::media::{MediaItem, SourceState};
 use crate::profiles::ProfileDialog;
-use crate::relink::RelinkReview;
+use crate::relink::{RelinkReview, needs_of};
 use crate::transport::Transport as _;
 use crate::workspace::{ViewerMode, Workspace};
 
@@ -340,7 +340,11 @@ impl Workspace {
         match event {
             ImportEvent::Clip { clip, .. } => {
                 let path = clip.path().to_path_buf();
-                if let Some(reason) = library::unusable(&clip.original) {
+                let used = || {
+                    let same = self.media.iter().filter(|m| m.path == path);
+                    needs_of(&self.project, &same.map(|m| m.id).collect::<Vec<_>>())
+                };
+                if let Some(reason) = library::unusable(&clip.original, used) {
                     log::warn!("cannot use {}: {reason}", path.display());
                     let state = SourceState::Unreadable(reason.clone());
                     return self.file_refused(job, path, state, &reason, batch);
