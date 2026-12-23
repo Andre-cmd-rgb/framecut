@@ -115,11 +115,18 @@ fn placing_time(seq: &Sequence, shown: Time, at_end: Option<Time>) -> Time {
     let rate = seq.frame_rate();
     let end = rate.frame_at(seq.duration(), Rounding::Up);
     let there = at_end.is_some_and(|t| rate.frame_at(t, Rounding::Up) == end);
-    if there && rate.frame_at(shown, Rounding::Down) == end - 1 {
+    if there && rate.frame_at(shown, Rounding::Down) >= end - 1 {
         rate.time_of_frame(end)
     } else {
         shown
     }
+}
+
+/// The end of `seq` when it isn't after the playhead on `shown`: the timeline got shorter there
+/// (a cut, an undo). The playhead then shows the last frame, as if sent to the end.
+fn end_reached(seq: &Sequence, shown: Time) -> Option<Time> {
+    let end = seq.frame_rate().time_of_frame(seq.frames());
+    (shown >= end).then_some(end)
 }
 
 /// The clip whose rate a timeline without shots takes when `placed` go on it: the first with a
@@ -418,6 +425,17 @@ impl Workspace {
         }
     }
 
+    /// After every change to the project: where the playhead stands past the end now, clips go
+    /// after the last frame, not over it.
+    pub(crate) fn follow_end(&mut self) {
+        // Playing, the engine says where it is.
+        if self.timeline_rate.is_zero()
+            && let Some(end) = end_reached(self.sequence(), self.playhead)
+        {
+            self.tl.at_end = Some(end);
+        }
+    }
+
     /// Gives a timeline without shots this frame rate; the first one then doesn't change it.
     pub fn choose_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         if let Some(why) = self.rate_fixed_because() {
@@ -542,6 +560,39 @@ mod tests {
         assert_eq!(at(&p, last, Some(last)), last);
         let empty = crate::demo::empty();
         assert_eq!(at(&empty, Time::ZERO, Some(Time::ZERO)), Time::ZERO);
+    }
+
+    #[test]
+    fn a_timeline_that_gets_shorter_leaves_the_playhead_at_its_end() {
+        let rate = FrameRate::FPS_24;
+        let mut p = crate::demo::demo().project;
+        let frame = rate.frame_duration();
+        let short = p.sequence(0).unwrap().duration();
+        let v1 = p.sequence(0).unwrap().tracks().next().unwrap().id();
+        let shot = NewClip::new(p.media()[0].id(), Time::ZERO, rate.time_of_frame(48));
+        let made = p.apply(
+            0,
+            Edit::Overwrite {
+                tracks: vec![v1],
+                at: short,
+                clip: shot,
+            },
+        );
+        made.unwrap();
+        let shown = p.sequence(0).unwrap().duration() - frame;
+        assert_eq!(end_reached(p.sequence(0).unwrap(), shown), None);
+
+        // The clip under the playhead is undone. What the engine shows then is the last frame.
+        assert!(p.undo());
+        let seq = p.sequence(0).unwrap();
+        let at_end = end_reached(seq, shown);
+        assert_eq!(at_end, Some(short));
+        for shown in [shown, short - frame] {
+            assert_eq!(placing_time(seq, shown, at_end), short);
+        }
+        // A playhead on what is left stays where it is.
+        assert_eq!(end_reached(seq, short - frame), None);
+        assert_eq!(end_reached(seq, short), Some(short));
     }
 
     fn reopened(p: &Project) -> Project {

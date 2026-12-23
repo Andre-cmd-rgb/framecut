@@ -175,8 +175,8 @@ pub struct TimelineUi {
     pub pending_seek: Option<Time>,
     /// The last seek sent: engine positions for other frames are stale until it shows.
     pub seek_target: Option<Time>,
-    /// The timeline's end, when the playhead was last sent there: it shows the last frame, but
-    /// the next clip goes after it.
+    /// The timeline's end, when the playhead was last sent there or the timeline got shorter
+    /// under it: it shows the last frame, but the next clip goes after it.
     pub at_end: Option<Time>,
     /// What the playhead snaps to during a scrub, collected when it starts.
     pub scrub_targets: Vec<Time>,
@@ -1100,6 +1100,7 @@ impl Workspace {
         }
         self.prune_head_frames();
         self.follow_rate();
+        self.follow_end();
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();
