@@ -404,20 +404,20 @@ pub fn packet_frame_span(
     Ok(registry.stream_times(path, stream)?.into())
 }
 
-/// First and last presentation times of a video stream: reads packet timestamps via
-/// [`packet_frame_span`] when a provider supports them, and falls back to
-/// [`decode_frame_span`] only when no provider supports packet-time scanning.
+/// First and last presentation times of a video stream, and whether it ends early: reads
+/// packet timestamps when a provider supports them, and falls back to [`decode_frame_span`]
+/// only when no provider supports packet-time scanning.
 pub fn read_frame_span(
     registry: &ProviderRegistry,
     path: &Path,
     stream: u32,
     end_hint: Option<Time>,
     prefs: &DecodePreferences,
-) -> Result<FrameSpan, MediaError> {
-    match packet_frame_span(registry, path, stream) {
-        Ok(span) => Ok(span),
+) -> Result<StreamTimes, MediaError> {
+    match registry.stream_times(path, stream) {
+        Ok(times) => Ok(times),
         Err(MediaError::Unsupported(_)) => {
-            decode_frame_span(registry, path, stream, end_hint, prefs)
+            Ok(decode_frame_span(registry, path, stream, end_hint, prefs)?.into())
         }
         Err(e) => Err(e),
     }
