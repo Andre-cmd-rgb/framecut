@@ -104,18 +104,38 @@ impl SourceFile {
     /// longer audio tail, common in Matroska, whose video streams declare no duration of
     /// their own), the pictures bound it instead: the last one's time plus a frame at the
     /// stream's average rate, so a clip never runs past the last picture.
+    ///
+    /// A file that was cut off is as long as what is left of it.
     pub fn duration(&self) -> Option<Time> {
-        let declared = self
-            .video()
-            .and_then(|(s, _)| s.duration)
-            .or(self.description.duration);
-        let Some((pictures, frame)) = self.picture_duration() else {
-            return declared;
+        let declared = self.declared_duration();
+        let length = match (declared, self.picture_duration()) {
+            (Some(d), Some((pictures, frame)))
+                if d >= pictures - frame && d <= pictures + frame =>
+            {
+                Some(d)
+            }
+            (_, Some((pictures, _))) => Some(pictures),
+            (_, None) => declared,
         };
-        match declared {
-            Some(d) if d >= pictures - frame && d <= pictures + frame => Some(d),
-            _ => Some(pictures),
+        match self.kept() {
+            Some(kept) => Some(length.map_or(kept, |l| l.min(kept))),
+            None => length,
         }
+    }
+
+    /// How long the file says it is.
+    pub fn declared_duration(&self) -> Option<Time> {
+        self.video()
+            .and_then(|(s, _)| s.duration)
+            .or(self.description.duration)
+    }
+
+    /// How much of the file is there, from source time zero, if it was cut off: up to where
+    /// its picture ends or, without one, its sound. Sound may still be missing before.
+    pub fn kept(&self) -> Option<Time> {
+        let picture = self.video().map(|(s, _)| s);
+        let main = picture.or_else(|| self.description.audio().map(|(s, _)| s))?;
+        Some((main.cut_off? - main.start.unwrap_or_default()).max(Time::ZERO))
     }
 
     /// From source time zero to the end of the last picture, by the measured span, and the
@@ -168,6 +188,25 @@ mod tests {
 
     fn span(first: Time, last: Time) -> Option<FrameSpan> {
         Some(FrameSpan { first, last })
+    }
+
+    #[test]
+    fn a_file_that_was_cut_off_is_as_long_as_what_is_left() {
+        let two = secs(2, 1);
+        let mut f = file(None);
+        assert_eq!((f.duration(), f.kept()), (Some(two), None));
+        f.description.streams[0].cut_off = Some(secs(5, 4));
+        assert_eq!(f.kept(), Some(secs(5, 4)));
+        assert_eq!(f.duration(), Some(secs(5, 4)));
+        assert_eq!(f.declared_duration(), Some(two));
+        // Its pictures were measured, whatever they said.
+        f.frame_span = span(Time::ZERO, secs(47, 24));
+        assert_eq!(f.duration(), Some(secs(5, 4)));
+        // From the first picture on, which may not be at zero.
+        f.description.streams[0].start = Some(secs(1, 4));
+        assert_eq!(f.kept(), Some(secs(1, 1)));
+        f.description.streams[0].cut_off = Some(Time::ZERO);
+        assert_eq!(f.duration(), Some(Time::ZERO), "nothing is left");
     }
 
     #[test]

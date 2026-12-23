@@ -38,6 +38,18 @@ impl SourceDescription {
             _ => None,
         })
     }
+
+    /// From when on a picture or sound is missing at the end of the file, if one is (see
+    /// [`StreamDescription::cut_off`]).
+    pub fn cut_off(&self) -> Option<Time> {
+        let played =
+            |s: &&StreamDescription| matches!(s.kind, StreamKind::Video(_) | StreamKind::Audio(_));
+        self.streams
+            .iter()
+            .filter(played)
+            .filter_map(|s| s.cut_off)
+            .min()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +60,12 @@ pub struct StreamDescription {
     pub start: Option<Time>,
     pub duration: Option<Time>,
     pub frame_count: Option<u64>,
+    /// The file ends before the stream does, as a copy that stopped halfway leaves it: from
+    /// this presentation time on, its data is not there. `duration` and `frame_count` are what
+    /// the file says all the same. `None` when nothing is missing, as far as the container
+    /// tells without reading the media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_off: Option<Time>,
     /// Codec short name as the provider reports it, for example `hevc`, `h264`, `prores`.
     pub codec: String,
     pub profile: Option<String>,

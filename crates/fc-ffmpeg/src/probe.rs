@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CStr;
+use std::io::Read;
 use std::os::raw::c_int;
 use std::path::Path;
 use std::ptr;
@@ -945,12 +946,52 @@ unsafe fn rotation(par: *const ffi::AVCodecParameters) -> u16 {
     (((cw % 360) + 360) % 360) as u16 / 90 * 90
 }
 
+/// From when on `st` is missing because its file is only `size` bytes long. The sample index of
+/// a MOV or MP4 file says where every sample should be.
+///
+/// # Safety
+///
+/// `st` is a stream of an open format context of the MOV demuxer.
+unsafe fn samples_cut_off(st: *mut ffi::AVStream, size: i64, tb: TimeBase) -> Option<Time> {
+    // SAFETY: per the contract.
+    let entries = unsafe { ffi::avformat_index_get_entries_count(st) };
+    let missing = (0..entries).filter_map(|i| {
+        // SAFETY: per the contract.
+        let (pos, time, len) = unsafe { index_entry(st, i) }.ok()?;
+        (pos.saturating_add(len) > size).then_some(time)
+    });
+    convert::ts(missing.min()?, tb)
+}
+
+/// Whether the WAV file at `path`, `size` bytes long, says it is longer. FFmpeg then takes the
+/// sound that is there for all of it.
+fn wav_cut_off(path: &Path, size: i64) -> bool {
+    // Some programs miscount by a few bytes.
+    const SLACK: i64 = 1024;
+    let mut head = [0; 8];
+    let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
+    let claimed = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    // Numbers about as large as they can be say that the size isn't known (a recording through
+    // a pipe) or is elsewhere (RF64).
+    let placeholder = [i32::MAX as u32, u32::MAX]
+        .iter()
+        .any(|top| claimed.abs_diff(*top) <= 0x1_0000);
+    read.is_ok() && &head[..4] == b"RIFF" && !placeholder && i64::from(claimed) > size + SLACK
+}
+
 fn describe(
     input: &ffmpeg_next::format::context::Input,
     path: &Path,
     probed_by: String,
 ) -> SourceDescription {
     let container = input.format().name().to_string();
+    // SAFETY: the format context is valid while `input` lives, and so is the file it reads.
+    let size = unsafe {
+        let pb = (*input.as_ptr()).pb;
+        if pb.is_null() { 0 } else { ffi::avio_size(pb) }
+    };
+    let is_mov = container.as_bytes() == MOV_DEMUXER.to_bytes();
+    let is_short_wav = container == "wav" && size > 0 && wav_cut_off(path, size);
     // SAFETY: the format context is valid while `input` lives.
     let raw_duration = unsafe { (*input.as_ptr()).duration };
     let duration = convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64));
@@ -1023,12 +1064,23 @@ fn describe(
         };
 
         let frames = stream.frames();
+        let start = convert::ts(stream.start_time(), tb);
+        let duration = convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO);
+        let cut_off = if is_mov && size > 0 {
+            // SAFETY: a stream of the open MOV `input`.
+            unsafe { samples_cut_off(stream.as_ptr().cast_mut(), size, tb) }
+        } else if is_short_wav {
+            duration.map(|d| start.unwrap_or_default() + d)
+        } else {
+            None
+        };
         streams.push(StreamDescription {
             index: stream.index() as u32,
             time_base: tb,
-            start: convert::ts(stream.start_time(), tb),
-            duration: convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO),
+            start,
+            duration,
             frame_count: (frames > 0).then_some(frames as u64),
+            cut_off,
             codec: raw::codec_name(id),
             profile: raw::profile_name(id, profile),
             codec_tag,
