@@ -205,7 +205,7 @@ is for machines that are thrown away.
 
 `scripts/startup-stress.ps1` looks for crashes that only happen now and then while the app starts.
 It starts the installed app many times (30 in CI, the last 8 under Windows' full page heap),
-closes each once its first decoded frame is drawn, prints every exit code, and fails on one other
+closes each a few seconds after its first decoded frame, prints every exit code, and fails on one other
 than 0, a start that hangs, a crash dump or an error Windows reported for `framecut.exe`. Its
 header says how to run it on a computer with a graphics card and a real project.
 

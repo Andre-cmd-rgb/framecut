@@ -1,6 +1,7 @@
 # Starts an installed Framecut many times in a row, to catch crashes that only happen now and
 # then while it starts. Each launch opens a project, waits until its first decoded frame has been
-# drawn and closes the window. Fails when a launch ends with an exit code other than 0, by itself
+# drawn, stays open for -StaySec more (the crash it was written for came about a second after the
+# start) and closes the window. Fails when a launch ends with an exit code other than 0, by itself
 # or without a clean end in its log, when it hangs, and when Windows wrote a crash dump or
 # reported an error of framecut.exe meanwhile. Prints every exit code.
 #
@@ -44,6 +45,8 @@ param(
     # How many of them run under full page heap.
     [int]$PageHeap = 8,
     [int]$LimitSec = 420,
+    # Seconds a launch stays open after its first frame, while the rest of the start goes on.
+    [int]$StaySec = 3,
     # Whole memory in the dumps instead of the threads' stacks: hundreds of megabytes each.
     [switch]$FullDumps
 )
@@ -168,6 +171,11 @@ function Start-Once([string]$folder, [int]$limit) {
         }
         if (-not $result.Problem) {
             $result.Shown = $clock.Elapsed.TotalSeconds
+            if ($app.WaitForExit($StaySec * 1000)) {
+                $result.Problem = "ended by itself within $StaySec s after its first frame"
+            }
+        }
+        if (-not $result.Problem) {
             # Windows loads it for its page heap, and only then.
             $result.Heap = @($app.Modules | Where-Object { $_.ModuleName -eq 'verifier.dll' }).Count -gt 0
             $asked = $app.CloseMainWindow()
