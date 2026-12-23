@@ -282,8 +282,9 @@ impl Workspace {
             }
         };
 
-        // Without a picture the viewer says where it is; with one, the native surface covers
-        // all of this. The viewer stays dark in both themes, like a monitor.
+        // Without a picture the viewer says where it is. Not beside one: in a low viewer the
+        // words are wider than the native surface over them. The viewer stays dark in both
+        // themes, like a monitor.
         let offline = self
             .selected_item()
             .and_then(|m| m.state.explanation(&m.name));
@@ -336,6 +337,7 @@ impl Workspace {
             )
             .map(|d| match start {
                 Some(start) => d.child(start),
+                None if self.surface.is_visible() => d,
                 None => d
                     .when_some(headline, |d, tc| {
                         d.child(

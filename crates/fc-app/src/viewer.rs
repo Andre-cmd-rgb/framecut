@@ -192,6 +192,11 @@ impl SurfaceLink {
         }
     }
 
+    /// Whether the surface covers what GPUI draws where the picture goes.
+    pub fn is_visible(&self) -> bool {
+        self.visible.get() == Some(true)
+    }
+
     /// Shows the guides of a title over the picture, or none.
     pub fn set_guides(&self, title: Option<TitleGuides>) {
         if self.guides.borrow().title != title {
@@ -336,9 +341,12 @@ mod tests {
             fn set_guides(&self, _: Option<ViewerGuides>) {}
         }
         let link = SurfaceLink::new(Box::new(Counting));
+        assert!(!link.is_visible());
         link.set_visible(true);
         link.set_visible(true);
+        assert!(link.is_visible());
         link.set_visible(false);
+        assert!(!link.is_visible());
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
         assert!(link.sink().is_none());
     }
