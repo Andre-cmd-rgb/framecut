@@ -650,18 +650,22 @@ impl Feeder {
             }
             AudioCmd::Pause => self.pause(),
             AudioCmd::Try => {
-                let asks = self.mode == Mode::Stopped;
+                if self.mode != Mode::Stopped {
+                    // One that failed while it plays is replaced where it stopped, by the tick
+                    // that follows: opened here, it would wait to be told to play.
+                    if self.output.as_ref().is_some_and(|o| !o.broken()) {
+                        self.works();
+                    }
+                    return;
+                }
                 let Some(o) = self.output() else {
                     return;
                 };
-                let mut answer = Ok(());
-                if asks {
-                    // One that opened may still refuse to play. Emptied, it makes no sound.
-                    let at = o.clock().now();
-                    o.flush_to(at);
-                    answer = o.play();
-                    let _ = o.pause();
-                }
+                // One that opened may still refuse to play. Emptied, it makes no sound.
+                let at = o.clock().now();
+                o.flush_to(at);
+                let answer = o.play();
+                let _ = o.pause();
                 match answer {
                     Ok(()) => self.works(),
                     Err(e) => self.unavailable(&e),
@@ -796,12 +800,18 @@ impl Feeder {
     fn recover(&mut self) {
         self.failures += 1;
         self.steady_wakes = 0;
-        // The clock holds from here on.
-        let playing = self.failures <= MAX_FAILURES && self.reopen() && {
-            let at = self.output.as_ref().map(|o| o.clock().now());
-            self.start_at(at.unwrap_or(self.next))
-        };
-        if playing {
+        if self.failures > MAX_FAILURES || !self.reopen() {
+            return self.output_failed();
+        }
+        // The clock held meanwhile, unless opening took longer than video waits.
+        if self.link.went_on(self.generation) {
+            if !self.start_joining() {
+                self.output_failed();
+            }
+            return;
+        }
+        let at = self.output.as_ref().map(|o| o.clock().now());
+        if self.start_at(at.unwrap_or(self.next)) {
             self.set_playing(true);
         } else {
             self.output_failed();
@@ -1005,14 +1015,13 @@ mod tests {
     use fc_timeline::{Edit, NewClip, Project, TrackKind};
 
     use super::*;
-    use crate::clock::{Clock, EngineClock};
+    use crate::clock::{Clock, EngineClock, Timer};
     use crate::resolve::{AudioSource, ResolvedSource};
 
     mod late;
 
     const STEREO: AudioFormat = AudioFormat::STEREO_48K;
 
-    #[derive(Debug)]
     struct DeviceState {
         format: AudioFormat,
         /// Frames queued and not yet "played".
@@ -1027,6 +1036,8 @@ mod tests {
         play_works: bool,
         reopen_format: AudioFormat,
         reopens: u32,
+        /// What happens while it opens again.
+        during_reopen: Option<Box<dyn FnMut() + Send>>,
         /// Calls to play that fail from now on, breaking the stream.
         refuse_plays: u32,
         /// The queue has no room for a replacement.
@@ -1055,6 +1066,7 @@ mod tests {
                 play_works: true,
                 reopen_format: STEREO,
                 reopens: 0,
+                during_reopen: None,
                 refuse_plays: 0,
                 full: false,
                 period: Time::ZERO,
@@ -1144,6 +1156,10 @@ mod tests {
             self.st().broken
         }
         fn reopen(&mut self) -> Result<AudioFormat, AudioError> {
+            let during = self.st().during_reopen.take();
+            if let Some(mut during) = during {
+                during();
+            }
             let mut s = self.st();
             s.reopens += 1;
             if !s.reopen_works {
@@ -1415,6 +1431,33 @@ mod tests {
     }
 
     #[test]
+    fn trying_the_sound_as_its_output_fails_keeps_it_playing() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        let mut heard = heard(&clock);
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        {
+            let mut s = device.st();
+            (s.clock, s.broken) = (ms(800), true);
+        }
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        feeder.tick(false);
+        let s = device.st();
+        assert!(s.playing && !s.broken);
+        assert_eq!((s.reopens, s.flushes.last()), (1, Some(&ms(800))));
+        drop(s);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        // Nothing wrong with it: it just says so.
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        assert!(device.st().playing && device.st().flushes.len() == 2);
+    }
+
+    #[test]
     fn seeks_flush_and_answer() {
         let device = Device::new();
         let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
@@ -1463,6 +1506,48 @@ mod tests {
         drop(s);
         assert!(clock.audio_driven());
         assert_eq!(clock.now(), ms(800));
+    }
+
+    #[test]
+    fn a_device_that_takes_long_to_reopen_joins_video_where_that_went() {
+        let device = Device::new();
+        let timer = Timer::by_hand();
+        let link = Arc::new(ClockLink::by(timer.clone()));
+        let providers = ProviderRegistry::new();
+        let (mut feeder, clock, _, rx) = rig_with(Some(device.clone()), providers, link.clone());
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(clock.now(), Time::ZERO);
+        {
+            let mut s = device.st();
+            (s.clock, s.broken) = (ms(800), true);
+            // Wireless headphones that take three seconds to hand over, while video looks at
+            // the clock and goes on after one.
+            let (link, timer) = (link.clone(), timer.clone());
+            s.during_reopen = Some(Box::new(move || {
+                for _ in 0..30 {
+                    link.now();
+                    timer.advance(Duration::from_millis(100));
+                }
+            }));
+        }
+        assert_eq!(clock.now(), ms(800));
+        feeder.tick(true);
+        let shown = clock.now();
+        assert!(shown > ms(2000), "video went on: {shown:?}");
+        {
+            let s = device.st();
+            let from = *s.flushes.last().unwrap();
+            assert!(
+                shown - from < ms(1),
+                "sound from {from:?}, video at {shown:?}"
+            );
+            assert_eq!(s.flushes.len(), 2, "never from where video isn't any more");
+        }
+        device.st().clock += ms(10);
+        feeder.tick(true);
+        assert!(clock.audio_driven() && feeder.mode == Mode::Playing);
+        assert!(clock.now() >= shown);
     }
 
     #[test]

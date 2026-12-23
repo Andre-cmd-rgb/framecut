@@ -36,6 +36,9 @@ pub(crate) struct Cursor {
     /// session may change it (hardware turned down).
     info: Arc<VideoSessionInfo>,
     current: Option<VideoFrame>,
+    /// The time sought when that found `current`, a later picture: there is none before it, so
+    /// it is the answer from here on.
+    sought: Option<Time>,
     next: Option<VideoFrame>,
     /// `next` hasn't been read yet (a cancelled read): read it before using it.
     need_next: bool,
@@ -76,6 +79,7 @@ impl Cursor {
             session,
             info,
             current: None,
+            sought: None,
             next: None,
             need_next: false,
             next_error: None,
@@ -108,6 +112,7 @@ impl Cursor {
         self.seeks += 1;
         self.at_end = false;
         self.current = self.pull(control)?;
+        self.sought = Some(t);
         self.need_next = true;
         Ok(())
     }
@@ -115,6 +120,7 @@ impl Cursor {
     /// Forgets the position: the next answer needs a seek.
     fn forget(&mut self) {
         self.current = None;
+        self.sought = None;
         self.next = None;
         self.need_next = false;
         self.next_error = None;
@@ -127,9 +133,18 @@ impl Cursor {
         end.is_some_and(|end| t < end)
     }
 
-    /// Whether the last answer is known to be the answer at `t` too, for `t` not before its
-    /// frame, without reading on.
+    /// Whether `t` is before the current frame and that is the answer all the same: a seek to
+    /// `t` or before found nothing earlier.
+    fn before_first(&self, t: Time) -> bool {
+        let current = self.current.as_ref();
+        current.is_some_and(|c| t < c.pts) && self.sought.is_some_and(|sought| sought <= t)
+    }
+
+    /// Whether the last answer is known to be the answer at `t` too, without reading on.
     pub fn still_shows(&self, t: Time) -> bool {
+        if self.current.as_ref().is_none_or(|c| t < c.pts) {
+            return self.before_first(t);
+        }
         match &self.next {
             Some(next) => t < next.pts,
             None if self.next_error.is_some() => self.within_current(t),
@@ -175,6 +190,9 @@ impl Cursor {
 
     /// How much there is to decode from here to `t` without a seek; `None` when it takes one.
     pub fn ahead(&self, t: Time) -> Option<Time> {
+        if self.before_first(t) {
+            return Some(Time::ZERO);
+        }
         let ahead = t - self.current.as_ref()?.pts;
         (!ahead.is_negative() && ahead.seconds() <= MAX_DECODE_THROUGH).then_some(ahead)
     }
@@ -235,6 +253,7 @@ impl Cursor {
             };
             // A consistent pair at every point a cancellation can stop this.
             let before = std::mem::replace(&mut self.current, self.next.take());
+            self.sought = None;
             self.need_next = true;
             if let Some(before) = before {
                 passed(before, next, &self.info);
