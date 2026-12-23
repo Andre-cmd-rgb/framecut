@@ -629,6 +629,22 @@ impl Workspace {
         self.end_drags(window, cx);
     }
 
+    /// Hears of the button's release wherever the pointer is. An element doesn't while it is
+    /// outside the window, nor after a key until it moves: what was let go stayed held.
+    fn watch_release(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let released = cx.listener(Self::root_mouse_up);
+        let listen = move |window: &mut Window| {
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase.bubble() && e.button == MouseButton::Left {
+                    released(e, window, cx);
+                }
+            });
+        };
+        gpui::canvas(|_, _, _| {}, move |_, _, window, _| listen(window))
+            .absolute()
+            .size_0()
+    }
+
     fn end_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_key_steps(cx);
         if self.divider_drag.take().is_some() {
@@ -1300,7 +1316,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::leave_control))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_modifiers_changed(cx.listener(Self::trim_modifiers_changed))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
+            .child(self.watch_release(cx))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx)
             }))
