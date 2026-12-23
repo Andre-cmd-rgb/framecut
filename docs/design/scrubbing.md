@@ -60,15 +60,41 @@ Expected: nearby reverse steps and repeated sweeps hit with zero decoder work. T
 
 ## 4. Keyframes while dragging fast
 
-Optional provider operation `preview_keyframe(target, control)` returning a picture with its real PTS; `VideoSession::seek` stays exact. In FFmpeg: backward seek, decode until a usable keyframe is verified; learn keyframe spacing from observed timestamps and index entries; prefer the closest known usable keyframe, else the preceding one; keep the B-frame correction for the exact refinement.
+Built and measured on 2026-12-23; this section says what it does, not what was guessed before.
 
-Heuristics to measure:
-- Prefer an exact history hit or a cheap sequential advance.
-- Approximate after two moving requests above 4× timeline speed when predicted exact work exceeds one input interval (cost from observed GOP spacing, distance, decode timings).
-- Leave below 2×, on release, or after 40–60 ms without movement (one interruptible condvar deadline).
-- Reuse the same preview within a GOP. Requested playhead and displayed PTS stay separate. An approximate picture never satisfies exact routing and never becomes the frame playback resumes from.
+**What a provider offers.** `VideoSession::seek` stays exact. Two optional operations, which providers without them answer with `None`: `keyframes_around(time)`, about when the keyframes before and after a time show, from the file's index and without reading anything; and `keyframe_with(near, control)`, the keyframe nearest to a time decoded alone, with its real time. FFmpeg looks the places up in the demuxer's index, sends the decoder one packet and drains it, which gives the picture out at once, in software and on the renderer's device alike. Files without an index by time (transport streams) offer nothing, and dragging over them is as it was; one whose keyframe can't be decoded alone falls back to exact pictures.
 
-Tests: rapid reversals, cuts, long/short GOPs, missing indexes, release during decode, exact recovery; measure preview freshness apart from refinement latency.
+**Where keyframes are shown.** Only while the playhead is dragged (`SeekIntent::Dragging`, paused), and only where the exact picture takes long:
+
+- How much video a decoder gets through in a second is measured whenever it decodes 8 pictures or more, per kind of stream (decoder, path, picture size). Half a group of pictures at that speed is what a picture takes on average. Where that is less than 60 ms, as with intra codecs, pictures are always exact. So are those of proxies, which are made to be fast enough, whatever else the machine is doing. Before anything is measured, pictures are exact, which measures it.
+- Keyframes are shown when the playhead crosses more timeline in a second, over the last 100 ms, than the source decodes, and until it is half as fast as that. The design's "above 4×, below 2×" was wrong: what counts is the decoder. At drag speed *v*, decoder speed *s* and a group *G* long, exact pictures are about *v·G/2s* behind when they come, and the nearest keyframe is *G/4* away, so keyframes are nearer from *v = s/2* on and come more often than exact pictures from about *2s*. In between, *v = s*, is the limit, whatever the group. Over several layers it is one over the sum of their clip speeds by their decoders' speeds.
+- Where the decoder only has to read on to the picture, less than half a group, the limit is as much higher as there is less to decode: a drag forward at about the decoder's speed shows picture after picture until it has fallen back. What takes less than 60 ms is always exact.
+- The first move of a drag over a slow source waits for the second, or for the pause below: one move says nothing about speed, and an exact picture begun for it would only be cancelled, which takes as long as a few keyframes. A single slow move is up to 50 ms later for it, of the 300 ms and more it takes.
+
+**When the exact picture comes.** On release at once, when the drag is slow enough, or when the playhead didn't move for 50 ms: pointers report every 8 to 17 ms while they move. That is one deadline on the decode thread's condition variable; without a drag there is none, and after the exact picture nothing is decoded.
+
+**Which keyframe.** The nearest by source time. One before the clip's in point is shown: it is what the camera saw just before, and all there is of a short clip in a long group. One at or after the out point isn't, though it may be nearer: encoders start groups where the scene changes, so in a film cut into its shots it is the next shot's first picture. The picture of the same clip on screen stays when it is as near, so a slow part of the drag doesn't step back to a keyframe. A picture from the history is exact and is shown, except when it lies before the keyframe on screen that the playhead is coming to.
+
+**What it never does.** A keyframe is a preview like the pictures of section 1: the playhead and the time code stay where the pointer is, no position is reported, it doesn't answer the request, isn't kept in the history, isn't on screen for `play`, and is only drawn while the playhead is over the same clips it was made for. Every layer is filled in, exact or near, and drawn with its grade, title and transition at the time asked for.
+
+**Measured** with `framecut-bench --headless --script scrub --drags --file <film>` on 90 s of 4K 30p (the proxy 1080p) in 13 shots, 24 drags of 1.2 s at 0.5× to 64×, forward, back, to and fro, with stops and homing in, decoding in software on four cores shared with other work. "Before → after"; times are medians, the distance is the mean over the time dragged, on the timeline and whatever the shot:
+
+| Film (keyframe every) | First new picture, ms | New pictures a second | Longest wait, ms | Picture to playhead, s | Release to exact, ms | Pictures decoded a move | Cores |
+|---|---|---|---|---|---|---|---|
+| H.264, 0.5 s | 139 → 102 | 7.8 → 11.7 | 369 → 193 | 4.5 → 2.2 | 250 → 238 | 1.2 → 0.5 | 2.4 → 1.3 |
+| H.264, 1 s, open | 148 → 115 | 7.0 → 9.5 | 437 → 267 | 5.8 → 2.6 | 327 → 270 | 1.4 → 0.6 | 2.6 → 1.5 |
+| H.264, 2 s | 161 → 111 | 7.1 → 9.3 | 537 → 363 | 6.1 → 2.4 | 345 → 412 | 1.8 → 0.9 | 2.7 → 1.6 |
+| H.264, 10 s | 88 → 114 | 5.4 → 7.8 | 887 → 448 | 8.2 → 3.0 | 895 → 844 | 3.2 → 2.1 | 3.1 → 2.1 |
+| HEVC 10-bit, 0.5 s | 158 → 128 | 5.5 → 8.0 | 402 → 251 | 5.6 → 3.9 | 324 → 346 | 0.9 → 0.4 | 2.8 → 1.5 |
+| HEVC 10-bit, 1 s, open | 224 → 144 | 4.3 → 6.0 | 558 → 290 | 6.7 → 3.7 | 484 → 493 | 1.0 → 0.5 | 2.8 → 1.5 |
+| HEVC 10-bit, 2 s | 258 → 137 | 2.8 → 5.5 | 840 → 417 | 8.8 → 3.7 | 934 → 1451 | 1.2 → 0.7 | 2.3 → 1.3 |
+| HEVC 10-bit, 10 s | 52 → 284 | 4.1 → 4.1 | 1133 → 599 | 8.4 → 3.8 | 2795 → 3370 | 2.8 → 2.0 | 3.0 → 1.5 |
+| 1080p H.264, 1 s | 26 → 27 | 33.0 → 32.7 | 89 → 94 | 0.9 → 0.9 | 11 → 4 | 4.3 → 4.3 | 1.7 → 1.7 |
+| ProRes LT | 57 → 51 | 10.2 → 12.7 | 236 → 119 | 3.3 → 2.9 | 109 → 96 | 0.8 → 0.9 | 1.9 → 2.1 |
+
+All drags ended with the exact picture. The first new picture is of the drags that showed one: before, over groups of ten seconds, only 15 to 18 of the 24 did, so the medians there say less than the rest. Release to exact is the same work as before, half a group, and differs as the machine was busy. ProRes and the 1080p file showed no keyframes. The only steps back were to an exact picture where the drag stopped for a moment. `traces/<label>.drags.jsonl` has every move and picture of a run.
+
+Not measured: hardware decoding. The speeds were measured with software decoding; on a hardware decoder pictures are timed as they are handed out, which includes waiting for the device, so look at the same bench with a camera's own files there.
 
 J/K/L: `fc-app/src/workspace.rs:1315` maps J to a one-second back step and L to 1×; keep that until native rates exist, then rational-rate scheduling, reverse by decoding a GOP forward into bounded history, cancel on direction change, and advertise only implemented rates via `supports_rate`.
 
@@ -108,6 +134,6 @@ Report p50/p95, preview gaps, cancellation latency, decodes per request. Headles
 5. Present-time grades and structural queue reuse.
 6. Adaptive keyframe previews, then native shuttle rates.
 
-Landed: 1 to 5. The history (`fc-playback/src/plan/history.rs`) keeps every picture a decoder returned or the cursor went past; the hidden preroll of a seek isn't in it yet, because providers don't hand it out, so the first step back over a stretch that was never shown still decodes.
+Landed: 1 to 5, and the keyframes of 6. The history (`fc-playback/src/plan/history.rs`) keeps every picture a decoder returned or the cursor went past; the hidden preroll of a seek isn't in it yet, because providers don't hand it out, so the first step back over a stretch that was never shown still decodes.
 
 After each engine stage run the exclusive 90 s `cuts` benches at 24 and 60 fps; for the final candidate, three warm passes per profile plus a sustained run.
