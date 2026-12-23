@@ -795,6 +795,39 @@ pub fn move_recovery(from: &Path, to: &Path) -> std::io::Result<()> {
     ])
 }
 
+/// `aside` was just moved aside from the name `copy`. If the session that wrote it is still
+/// running (the project is open in two Framecuts, and each autosave finds the other's copy),
+/// the copies of the project it wrote before, moved aside earlier, hold nothing it doesn't:
+/// they are deleted, or one would be left behind at every autosave. Copies of sessions that
+/// ended all stay for the user to decide about.
+pub fn drop_older_asides(copy: &Path, aside: &Path) {
+    let (Some(dir), Some(newest)) = (copy.parent(), read_sidecar(aside)) else {
+        return;
+    };
+    let Some(id) = newest.project_id else {
+        return;
+    };
+    if !aside.is_file() || !session_is_running(dir, &newest.session) {
+        return;
+    }
+    let newest_is = Snapshot {
+        id,
+        revision: newest.revision,
+    };
+    let prefix = format!("{}.recovered-", name_of(copy));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let named = entry.file_name().to_string_lossy().starts_with(&prefix)
+            && path.extension().is_some_and(|e| e == EXTENSION);
+        if named
+            && path != aside
+            && read_sidecar(&path).is_some_and(|s| save_holds(&s, newest_is, id, &newest.session))
+        {
+            remove_recovery(&path);
+        }
+    }
+}
+
 /// Brings a discarded copy and its sidecar back under their names. A copy that took the
 /// name meanwhile (another running Framecut autosaved the same project) is not replaced:
 /// the discarded one stays discarded, and this fails.
@@ -1905,6 +1938,47 @@ mod tests {
         set_modified(&lock, SystemTime::now() - Duration::from_secs(3600));
         assert_eq!(names(list_recoveries(tmp.path(), NOW)), ["Wedding"]);
         assert!(lock.exists() && session_is_running(tmp.path(), other));
+    }
+
+    /// One project open in two Framecuts, both autosaving: each moves the other's copy aside
+    /// every time. Of a running session's copies only the newest stays; an ended session's,
+    /// and those of other projects, are never touched.
+    #[test]
+    fn copies_of_a_running_session_do_not_pile_up() {
+        let tmp = TempDir::new("two-running");
+        let mut project = crate::demo::demo().project;
+        let copy = tmp.path().join("Trip.framecut");
+        let now = UNIX_EPOCH + Duration::from_secs(1_797_516_720);
+        let other = "1797516720000-4242";
+        let lock = lock_session(tmp.path(), other).unwrap();
+        let mut move_aside = |session: &str, change: bool| {
+            if change {
+                project.add_sequence("Another", fc_core::FrameRate::FPS_24);
+            }
+            autosave_copy(&project, &copy, None, "Trip", session);
+            let aside = free_aside_path(&copy, now);
+            move_recovery(&copy, &aside).unwrap();
+            drop_older_asides(&copy, &aside);
+            aside
+        };
+        let ended = [move_aside(EARLIER, false), move_aside(EARLIER, true)];
+        let elsewhere = tmp.path().join("Trip.recovered-1.framecut");
+        autosave_copy(&crate::demo::empty(), &elsewhere, None, "Trip", other);
+
+        let mut last = move_aside(other, true);
+        for _ in 0..3 {
+            let newer = move_aside(other, true);
+            assert!(newer.exists() && written_by(&newer, other));
+            assert!(!last.exists() && !sidecar_path(&last).exists());
+            last = newer;
+        }
+        assert!(ended.iter().all(|c| c.exists() && written_by(c, EARLIER)));
+        assert!(elsewhere.exists(), "another project's");
+
+        // Once it ended, everything it left is the user's to decide about.
+        drop(lock);
+        move_aside(other, true);
+        assert!(last.exists());
     }
 
     /// Moving a copy aside, discarding one and bringing one back never replace another

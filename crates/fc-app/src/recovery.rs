@@ -188,6 +188,7 @@ impl Workspace {
         let aside = project_file::free_aside_path(copy, SystemTime::now());
         match project_file::move_recovery(copy, &aside) {
             Ok(()) => {
+                project_file::drop_older_asides(copy, &aside);
                 if let Some(row) = row {
                     row.recovery.copy = aside;
                 }
