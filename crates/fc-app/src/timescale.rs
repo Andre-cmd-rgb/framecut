@@ -202,6 +202,17 @@ pub fn snap_to(candidate: Time, targets: &[Time], threshold: Time) -> (Time, boo
     }
 }
 
+/// How far things dragged together go so that one of their `edges` meets a target, and that
+/// target. The edge that needs the smallest move wins, the earlier one of equals.
+pub fn snap_edges(edges: &[Time], targets: &[Time], threshold: Time) -> Option<(Time, Time)> {
+    let away = |by: Time| if by < Time::ZERO { -by } else { by };
+    let hits = edges.iter().filter_map(|&edge| {
+        let (to, hit) = snap_to(edge, targets, threshold);
+        hit.then(|| (to - edge, to))
+    });
+    hits.min_by_key(|(by, _)| away(*by))
+}
+
 /// Snaps a dragged range `start..start + len` so either end meets a target. Returns the new
 /// start and the target it met. The end that needs the smaller move wins.
 pub fn snap_range(
@@ -210,16 +221,9 @@ pub fn snap_range(
     targets: &[Time],
     threshold: Time,
 ) -> (Time, Option<Time>) {
-    let (s, s_hit) = snap_to(start, targets, threshold);
-    let end = start + len;
-    let (e, e_hit) = snap_to(end, targets, threshold);
-    let ds = if s > start { s - start } else { start - s };
-    let de = if e > end { e - end } else { end - e };
-    match (s_hit, e_hit) {
-        (true, true) if de < ds => (e - len, Some(e)),
-        (true, _) => (s, Some(s)),
-        (false, true) => (e - len, Some(e)),
-        (false, false) => (start, None),
+    match snap_edges(&[start, start + len], targets, threshold) {
+        Some((by, target)) => (start + by, Some(target)),
+        None => (start, None),
     }
 }
 
@@ -248,6 +252,22 @@ mod tests {
             assert!((s.x_of(secs(10)) - left).abs() < 1e-6, "{s:?}");
             assert!((s.width_of(secs(1)) - second).abs() < 1e-6, "{s:?}");
         }
+    }
+
+    /// Of a grabbed clip and all that moves with it, whichever edge is closest to something.
+    #[test]
+    fn of_several_edges_the_closest_snaps() {
+        let edges = [secs(10), secs(12), secs(4), secs(30)];
+        let ms = |n| Time::from_seconds(Rational::new(n, 1000));
+        let near = ms(500);
+        let snap = |targets: &[Time]| snap_edges(&edges, targets, near);
+        assert_eq!(snap(&[secs(20)]), None);
+        let (a, b) = (ms(4_300), ms(29_900));
+        assert_eq!(snap(&[a]), Some((ms(300), a)));
+        assert_eq!(snap(&[a, b]), Some((ms(-100), b)));
+        // As close: the grabbed clip's.
+        let c = ms(9_900);
+        assert_eq!(snap(&[b, c]), Some((ms(-100), c)));
     }
 
     #[test]

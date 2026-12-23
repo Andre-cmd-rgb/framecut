@@ -243,7 +243,8 @@ Commands (palette and Toolbox rows): `Title: add title`, `Title: add lower third
 - **Edit:** `Edit::PlaceGenerator { tracks: vec![track], placement: Placement::Overwrite(playhead), generator, duration }`, or `Edit::PlaceGeneratorOnNewTrack` when no track is free: one undo step either way. Duration 4 s for titles, 5 s for a solid color, snapped to frames.
 - **Spec:** `TitleSpec::new(template, lines)` (it sets the template's backing or shadow and half-second fades). Starting lines: Title `["Title"]`; Lower third `["Name", "Role"]`; Place and date: filled from the clip underneath (2.5).
 - **Then:** select the new clip, switch the inspector to the Title tab (open the inspector if closed), focus the first text field with all text selected. Typing replaces the placeholder at once.
-- **Drag from the Toolbox:** dropping on a video lane places the clip with its start at the pointer on that track, over what is there (`Placement::Overwrite`). Its start or its end snaps like a dragged clip's (`Alt` flips snapping). While a title or a color is held, a 16 px strip stands between the ruler and the top video lane with `New video track` (10 px) in the header column; over it or the ruler it lights up `accent_soft` with the clip drawn at its time, and a drop adds a track on top. The tracks keep their height and move down by the strip. A locked track refuses it in the usual words; on an audio track: `Drop titles and colors on a video track.` The rest is as for the commands, except that the playhead stays where it is.
+- **Drag from the Toolbox:** dropping on a video lane places the clip with its start at the pointer on that track, over what is there (`Placement::Overwrite`). Its start or its end snaps like a dragged clip's (`Alt` flips snapping). While a title or a color is held, a 16 px strip stands between the ruler and the top video lane with `New video track` (10 px) in the header column; over it or the ruler it lights up `accent_soft` with the clip drawn at its time, and a drop adds a track on top. The tracks keep their height and move down by the strip. A locked track refuses it in the usual words; on an audio track: `Drop titles and colors on a video track.` The rest is as for the commands.
+- **The playhead:** a new title is seen while its text is typed. Where it doesn't show at the playhead (it was dropped elsewhere, or is on the first frames of its fade-in, as when it is added at the playhead), playback pauses and the playhead goes to its first frame at full strength. Undo leaves the playhead there.
 
 ### 2.2 On the timeline
 
@@ -510,6 +511,8 @@ TimelineDrag::Slip { clip, start_x, delta, limit: Option<EditError> }
 3. Preview passes: keep the delta, draw the clips from the preview sequence, clear `limit`.
 4. Preview fails: keep the last delta that passed; store the error in `limit`. The moving edge draws a 2 px `error` bar and the status bar shows the reason (0.3 G) for as long as the pointer is past the limit. Typical: `{clip} has no more frames on that side.`
 5. Release: apply the edit with the kept delta. Zero delta: nothing, no undo step.
+
+**Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. Pressing on a selected clip without dragging keeps the selection.
 
 This replaces the hand-written clamps in `timeline_drag_move` (media length, neighbor, one frame minimum): the model's own checks decide, including handles under a transition, which the hand-written clamps don't know.
 
@@ -917,6 +920,8 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `ChooseExportFolder` | `Deliver: choose folder…` | |
 | `RestoreRecovery` / `DiscardRecovery` / `ShowRecoveries` (context `WORKSPACE`) | `Recovery: restore autosaved copy` / `discard autosaved copy` / `show autosaved copies` | |
 
+**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
+
 Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors in 1.4 and 4.5. `display_keys` needs `,` `.` `[` `]` and `f2` to print as themselves (`F2`).
 
 ---
@@ -984,7 +989,7 @@ Code: `fc-app/src/grade_copy.rs`. `Alt+C` and `Alt+V`, as Resolve pastes attribu
 
 - **Copy** takes the whole grade (balance, look, LUT, and fields a newer Framecut added) of the clip the Color inspector shows: the first selected video clip, else on the Color page the shot under the playhead. Not the input profile: it says how a file was recorded and belongs to the media.
 - **Paste** and **Reset** change every selected video clip as one undo step, or that one shot when none is selected. The pasted grade replaces the clip's own; its other effects stay.
-- The strip selects several shots as the media browser does: `Ctrl`-click adds or removes one, `Shift`-click takes every shot up to it. The shot being graded keeps its accent frame, the others get it at 55 %, and the header counts them (`· 5 selected`). A plain click goes to one shot again.
+- The strip selects several shots as the media browser does: `Ctrl`-click adds or removes one, `Shift`-click takes every shot up to it. The shot being graded keeps its accent frame, the others get it at 55 %, and the header counts them (`· 5 selected`). A plain click goes to one shot again. A window too low for the viewer, the strip and the timeline shows no strip: the timeline has the same shots, and the picture being graded needs the height.
 - Right-click on a clip or on a shot: **Copy grade**, **Paste grade**, **Reset grade**. A row that can do nothing is disabled and its tooltip says why.
 
 Copy: `Copied the grade of {Coast}` · `Pasted the grade of {Coast} onto {4 clips}` with `Undo` · `Reset the grade of {Market}`. When nothing changes, why: `{Market} already has this grade`, `{Market} has no grade to copy`, `Only video clips have a grade, not titles, colors or sound`, `{V1} is locked. Unlock to change its grades`. Clips on a locked track stay as they are while the others change, and the message ends with `; {V1} is locked and left as before`.

@@ -699,13 +699,21 @@ pub fn removed_notice(edit: &Edit, created: &Created) -> Option<String> {
     if removes_by_name(edit) {
         return None;
     }
-    let removed = removed_text(created)?;
+    // Clips moved together take the transitions between them along: those were made again.
+    let moved = matches!(edit, Edit::Batch { edits }
+        if edits.iter().any(|e| matches!(e, Edit::Move { .. })));
+    let again = if moved { created.transitions.len() } else { 0 };
+    let removed = removed_count(created.removed_transitions.len().saturating_sub(again))?;
     Some(format!("{}: {removed}.", edit.label()))
 }
 
 /// The transitions an edit took along, for a message about the edit; `None` if there are none.
 pub fn removed_text(created: &Created) -> Option<String> {
-    let n = match created.removed_transitions.len() {
+    removed_count(created.removed_transitions.len())
+}
+
+fn removed_count(n: usize) -> Option<String> {
+    let n = match n {
         0 => return None,
         1 => "1 transition".to_string(),
         n => format!("{n} transitions"),

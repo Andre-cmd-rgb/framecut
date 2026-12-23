@@ -21,6 +21,7 @@ mod edge;
 mod headers;
 mod lanes;
 mod marks;
+mod move_drag;
 mod paint;
 mod scrub;
 mod tool_drag;
@@ -67,7 +68,7 @@ use drag::Placement;
 pub use drag::{EditUi, TimelineDrag};
 use headers::{OFF, is_off};
 pub use lanes::LaneCache;
-use lanes::{LaneClip, LaneTrack, drawn_transitions, visible};
+use lanes::{LaneClip, LaneTrack, LaneTransition, drawn_transitions, visible};
 use paint::{
     ClipBox, ClipPaint, LaneColors, LanePixel, LanesPaint, Promote, RowPaint, Target, clip_box,
     paint_lanes, paint_ruler, prepaint_lanes,
@@ -581,6 +582,7 @@ impl Workspace {
         let width = self.track_area_width(window);
         let scale = self.tl.scale;
         let placements = self.drag_placements();
+        let (moved, moved_by) = self.moved_transitions();
         let margin = CULL_MARGIN_PX / scale.px_per_frame;
         let from = scale.scroll_frames - margin;
         let to = scale.scroll_frames + width / scale.px_per_frame + margin;
@@ -694,31 +696,37 @@ impl Workspace {
             }
             let before = known.iter().find(|t| t.id == track.id);
             let removing = &self.tl.edit.removing;
-            chips.extend(
-                drawn_transitions(track, before.map(Rc::as_ref), removing, from, to).filter_map(
-                    |(tr, removed)| {
-                        let look = if removed {
-                            ChipLook::Removed
-                        } else if selected_chip == Some(tr.id) {
-                            ChipLook::Selected
-                        } else {
-                            ChipLook::Normal
-                        };
-                        let interactive = !dragging && !flags.locked;
-                        ChipPaint::new(
-                            tr,
-                            &scale,
-                            track.kind,
-                            top,
-                            h,
-                            width,
-                            look,
-                            dim,
-                            interactive,
-                        )
-                    },
-                ),
-            );
+            // Those between dragged clips go with them.
+            let along: Vec<LaneTransition> = (tracks.iter().filter(|_| !moved.is_empty()))
+                .flat_map(|t| &t.transitions)
+                .filter(|tr| moved.get(&tr.id) == Some(&track.id))
+                .map(|tr| tr.moved(moved_by, scale.rate))
+                .collect();
+            let here = drawn_transitions(track, before.map(Rc::as_ref), removing, from, to);
+            let here = here.filter(|(tr, _)| !moved.contains_key(&tr.id));
+            chips.extend(here.chain(along.iter().map(|tr| (tr, false))).filter_map(
+                |(tr, removed)| {
+                    let look = if removed {
+                        ChipLook::Removed
+                    } else if selected_chip == Some(tr.id) {
+                        ChipLook::Selected
+                    } else {
+                        ChipLook::Normal
+                    };
+                    let interactive = !dragging && !flags.locked;
+                    ChipPaint::new(
+                        tr,
+                        &scale,
+                        track.kind,
+                        top,
+                        h,
+                        width,
+                        look,
+                        dim,
+                        interactive,
+                    )
+                },
+            ));
             rows.push(RowPaint {
                 track: track.id,
                 top,
