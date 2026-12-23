@@ -665,10 +665,10 @@ impl Importer {
             .duration
             .or(file.description.duration)
             .map(|d| stream.start.unwrap_or_default().max(fc_core::Time::ZERO) + d);
-        let span = read_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
-        file.frame_span = Some(span);
+        let times = read_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
+        file.measured(times);
         self.store_source_file(file, bundled_cache);
-        Ok((span, true))
+        Ok((times.into(), true))
     }
 
     /// Stage 2 of pairing: decodes (or reads from the cache) the first and last timestamps of

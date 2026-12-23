@@ -986,6 +986,17 @@ fn clips_end_at_the_last_picture_whatever_the_file_declares() {
         assert_eq!(entry.original.description.cut_off(), one);
         assert_eq!(counters.stream_times(), 2);
     }
+    // So does a file first measured to compare it with another one.
+    f.write(&half.join("proxy.mxf"));
+    let probe = || {
+        importer
+            .probe_file(&half.join("proxy.mxf"), true)
+            .unwrap()
+            .0
+    };
+    let prefs = fc_media::DecodePreferences::default();
+    assert!(importer.frame_span(&mut probe(), &prefs).unwrap().1);
+    assert_eq!(probe().description.cut_off(), one);
 }
 
 #[test]
