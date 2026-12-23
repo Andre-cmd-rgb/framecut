@@ -292,6 +292,50 @@ impl RelinkReview {
         self.rows.iter_mut().find(|r| r.media == media)
     }
 
+    /// The sources in `changed` have a new state. A row whose file can be used again (its disk
+    /// was connected) goes; another says what is wrong with its file now. Returns whether to
+    /// look for files again, as one of them may have been put in place.
+    fn sources_changed(
+        &mut self,
+        changed: &HashSet<MediaId>,
+        media: &[MediaItem],
+        project: &Project,
+    ) -> bool {
+        let before = self.rows.len();
+        let mut again = false;
+        self.rows.retain_mut(|row| {
+            if !changed.contains(&row.media) {
+                return true;
+            }
+            let item = media.iter().find(|m| m.id == row.media);
+            let Some((item, source)) = item.zip(project.media_ref(row.media)) else {
+                return false;
+            };
+            if item.state == SourceState::Checking {
+                return true;
+            }
+            let now = RelinkRow::of(source, item);
+            if now.in_use && !now.incomplete && !row.in_use {
+                return false;
+            }
+            row.problem = now.problem;
+            (row.in_use, row.incomplete) = (now.in_use, now.incomplete);
+            for option in now.options {
+                row.offer(option);
+            }
+            again |= (!row.in_use || row.incomplete) && !row.has_identical();
+            true
+        });
+        if self.rows.is_empty() && before > 0 {
+            self.stop_search();
+            self.message = Some(match before {
+                1 => "The file is back and in use again.".to_string(),
+                _ => "The files are back and in use again.".to_string(),
+            });
+        }
+        again
+    }
+
     /// Sources no identical file was found for yet.
     fn unsolved(&self) -> Vec<LostSource> {
         self.rows
@@ -560,19 +604,40 @@ impl Workspace {
         });
         self.open_media_dialog(MediaDialog::Relink(RelinkReview::new(rows)), window, cx);
         if any_broken {
-            let mut near: Vec<PathBuf> = self.bin.found.values().cloned().collect();
-            // One file of each folder with sources that are there says where the others may be.
-            let mut dirs: HashSet<PathBuf> = HashSet::new();
-            for m in self.media.iter().filter(|m| m.state == SourceState::Ready) {
-                if let Some(dir) = m.path.parent()
-                    && dirs.len() < 16
-                    && dirs.insert(dir.to_path_buf())
-                {
-                    near.push(m.path.clone());
-                }
-            }
-            self.search_likely_places(near, cx);
+            self.search_near_sources(cx);
         }
+    }
+
+    /// The review follows the sources in `changed`, which have a new state.
+    pub(crate) fn review_changed_sources(
+        &mut self,
+        changed: &HashSet<MediaId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(MediaDialog::Relink(review)) = &mut self.bin.dialog else {
+            return;
+        };
+        let again = review.sources_changed(changed, &self.media, &self.project);
+        // A search that is running looks at the files as they are now, or was asked for.
+        if again && !review.is_searching() {
+            self.search_near_sources(cx);
+        }
+    }
+
+    /// Looks where missing sources are likely to be, starting next to those that are there.
+    fn search_near_sources(&mut self, cx: &mut Context<Self>) {
+        let mut near: Vec<PathBuf> = self.bin.found.values().cloned().collect();
+        // One file of each folder with sources that are there says where the others may be.
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        for m in self.media.iter().filter(|m| m.state == SourceState::Ready) {
+            if let Some(dir) = m.path.parent()
+                && dirs.len() < 16
+                && dirs.insert(dir.to_path_buf())
+            {
+                near.push(m.path.clone());
+            }
+        }
+        self.search_likely_places(near, cx);
     }
 
     fn review(&mut self) -> Option<&mut RelinkReview> {
@@ -629,7 +694,8 @@ impl Workspace {
         search: impl FnOnce(&Importer, &[LostSource], &AtomicBool) -> SearchResult + Send + 'static,
     ) {
         let importer = self.library.importer().clone();
-        let Some(review) = self.review() else {
+        // The files that were chosen are being read; a search would take the place of that.
+        let Some(review) = self.review().filter(|r| !r.applying) else {
             return;
         };
         review.stop_search();
@@ -1062,6 +1128,49 @@ mod tests {
         item.state = SourceState::Ready;
         let chosen = search(&RelinkRow::of(media, &item)).chosen();
         assert_eq!((chosen.len(), &chosen[0].1.path), (1, &backup));
+    }
+
+    #[test]
+    fn an_open_review_follows_its_sources() {
+        let dir = TempDir::new("relink-follows");
+        let path = dir.path().join("Coast.mov");
+        write_clip(&path, &clip(24, [0.2, 0.4, 0.6]));
+        let (project, id) = project_with(&path);
+        let source = project.media_ref(id).unwrap();
+        let changed = HashSet::from([id]);
+        let mut item = MediaItem::new(id, &path);
+        let open = |item: &MediaItem| RelinkReview::new(vec![RelinkRow::of(source, item)]);
+
+        item.state = SourceState::Missing;
+        let mut review = open(&item);
+        let missing = review.rows[0].problem.clone();
+        // Not while it is being read, nor for another source.
+        item.state = SourceState::Checking;
+        assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert_eq!(review.rows[0].problem, missing);
+        item.state = SourceState::Ready;
+        assert!(!review.sources_changed(&HashSet::new(), std::slice::from_ref(&item), &project));
+        assert_eq!((review.rows.len(), &review.message), (1, &None));
+
+        // Another file has taken its place: that is said, it can be chosen, and the source is
+        // looked for once more.
+        item.state = SourceState::Changed(Vec::new());
+        assert!(review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert_ne!(review.rows[0].problem, missing);
+        assert_eq!(review.rows[0].options.len(), 1);
+        // Back as it was.
+        item.state = SourceState::Ready;
+        assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert!(review.rows.is_empty());
+        assert!(review.message.as_ref().unwrap().contains("is back"));
+
+        // A review of a file that is fine, to use another one, stays.
+        let mut review = open(&item);
+        assert!(!review.sources_changed(&changed, std::slice::from_ref(&item), &project));
+        assert_eq!(review.rows.len(), 1);
+        // Removed from the project.
+        assert!(!review.sources_changed(&changed, &[], &project));
+        assert!(review.rows.is_empty());
     }
 
     #[test]

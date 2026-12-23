@@ -473,6 +473,7 @@ impl Workspace {
         });
         self.refresh_resolver(Some(changed));
         self.refresh_media_alert();
+        self.review_changed_sources(changed, cx);
         let first = self.media.first().map(|m| m.id);
         let moved =
             self.selected_media != first && (self.selected_media.is_none() || !self.is_in_use());
