@@ -216,7 +216,11 @@ pub fn source_uv(
         u0[0] * q[0] + u0[1] * q[1] + u0[2],
         u1[0] * q[0] + u1[1] * q[1] + u1[2],
     ];
-    Some((uv, [uv[0] + u0[3], uv[1] + u1[3]]))
+    let held = |uv: [f32; 2], b: [f32; 4]| [uv[0].clamp(b[0], b[2]), uv[1].clamp(b[1], b[3])];
+    Some((
+        held(uv, source.0[idx::LUMA_BOX]),
+        held([uv[0] + u0[3], uv[1] + u1[3]], source.0[idx::CHROMA_BOX]),
+    ))
 }
 
 /// The crop texel a title side reads at `pixel` (`title_side`), or `None` outside the crop,
@@ -602,7 +606,7 @@ mod tests {
             grade,
             output,
             UvTransform::new(0, (1.0, 1.0)),
-            (960, 540),
+            (1920, 1080),
             None,
         )
         .unwrap()
@@ -867,7 +871,7 @@ mod tests {
             &GradeSettings::default(),
             OutputEncoding::Rec709,
             UvTransform::new(0, (1.0, 1.0)),
-            (960, 540),
+            (1920, 1080),
             None,
         )
         .unwrap();
@@ -886,7 +890,7 @@ mod tests {
                 &GradeSettings::default(),
                 OutputEncoding::Rec709,
                 UvTransform::new(0, (1.0, 1.0)),
-                (960, 540),
+                (1920, 1080),
                 bits,
             )
             .unwrap()
@@ -965,7 +969,7 @@ mod tests {
                     grade,
                     OutputEncoding::Rec709,
                     UvTransform::new(0, (1.0, 1.0)),
-                    (960, 540),
+                    (1920, 1080),
                     None,
                 )
                 .unwrap();
@@ -1002,7 +1006,7 @@ mod tests {
             &grade,
             OutputEncoding::Rec709,
             UvTransform::new(0, (1.0, 1.0)),
-            (960, 540),
+            (1920, 1080),
             None,
         )
         .unwrap();
@@ -1036,7 +1040,7 @@ mod tests {
             &half,
             OutputEncoding::Rec709,
             UvTransform::new(0, (1.0, 1.0)),
-            (960, 540),
+            (1920, 1080),
             None,
         )
         .unwrap();
@@ -1059,7 +1063,7 @@ mod tests {
             &GradeSettings::default(),
             OutputEncoding::Rec709,
             UvTransform::new(0, (1.0, 1.0)),
-            (960, 540),
+            (1920, 1080),
             None,
         )
         .unwrap();

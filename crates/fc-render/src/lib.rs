@@ -44,11 +44,11 @@
 //!
 //!    | Binding | Contents | |
 //!    |---|---|---|
-//!    | 0 (`b0`) | side A's [`ShaderParams`], from [`source_params`] | 400 bytes |
+//!    | 0 (`b0`) | side A's [`ShaderParams`], from [`source_params`] | 432 bytes |
 //!    | 1–3 (`t1`–`t3`) | side A's planes, `texture_2d_array`, as [`PlaneSetup`] says | |
 //!    | 4 (`t4`) | side A's 3D LUT (RGBA32F) | |
 //!    | 5 (`s5`) | the shared linear clamp sampler | |
-//!    | 6 (`b6`) | side B's [`ShaderParams`] | 400 bytes |
+//!    | 6 (`b6`) | side B's [`ShaderParams`] | 432 bytes |
 //!    | 7–9 (`t7`–`t9`) | side B's planes | |
 //!    | 10 (`t10`) | side B's 3D LUT | |
 //!    | 11 (`b11`) | [`CompositeParams`] ([`CompositeParams::as_bytes`]) | 128 bytes |
@@ -91,7 +91,8 @@ pub use composite::{
 };
 pub use convert::{ConvertError, ConvertParams, MAX_CONVERT_SIZE, Yuv420};
 pub use geometry::{
-    PixelRect, Placement, UvTransform, VIEWER_BACKGROUND, fit_rect, place, side_by_side,
+    PixelRect, Placement, UvTransform, VIEWER_BACKGROUND, exact_shape, fit_rect, place,
+    side_by_side,
 };
 pub use guides::{FILLS_PER_DRAW, Fill, FillParams, GuideRect, GuideStyle, ViewerGuides};
 pub use params::{

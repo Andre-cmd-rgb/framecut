@@ -20,6 +20,7 @@
 
 use std::time::{Duration, Instant};
 
+use fc_render::exact_shape;
 use serde::{Deserialize, Serialize};
 
 /// How the viewer renders frames during playback.
@@ -35,7 +36,8 @@ pub enum PreviewQuality {
 
 impl PreviewQuality {
     /// The size to render a viewer of `full` size at: itself at full quality; reduced, two
-    /// thirds of it and at most 720 lines, keeping its shape.
+    /// thirds of it and at most 720 lines, keeping its shape: a simple one, like the film's
+    /// 16:9, exactly, so that titles break their lines as at full quality.
     pub fn render_size(self, full: (u32, u32)) -> (u32, u32) {
         match self {
             PreviewQuality::Full => full,
@@ -44,7 +46,8 @@ impl PreviewQuality {
                 // Two thirds, or 720 lines when that is less: scale = min(2/3, 720/h).
                 let (num, den) = if 720 * 3 < h * 2 { (720, h) } else { (2, 3) };
                 let scale = |v: u64| ((v * num + den / 2) / den).max(1) as u32;
-                (scale(w), scale(h))
+                let size = (scale(w), scale(h));
+                exact_shape(full, size).unwrap_or(size)
             }
         }
     }
@@ -211,6 +214,8 @@ impl RiskMonitor {
 
 #[cfg(test)]
 mod tests {
+    use fc_titles::{Template, TitleSpec, layout};
+
     use super::*;
 
     const CAPACITY: usize = 18;
@@ -396,11 +401,30 @@ mod tests {
         let reduced = PreviewQuality::Reduced;
         assert_eq!(full.render_size((1920, 1080)), (1920, 1080));
         assert_eq!(reduced.render_size((1920, 1080)), (1280, 720));
-        assert_eq!(reduced.render_size((1280, 720)), (853, 480));
+        // 853 x 480 isn't quite 16:9.
+        assert_eq!(reduced.render_size((1280, 720)), (848, 477));
+        assert_eq!(reduced.render_size((1279, 720)), (853, 480));
         // A tall 4K viewer goes down to 720 lines, not just two thirds.
         assert_eq!(reduced.render_size((3840, 2160)), (1280, 720));
         assert_eq!(reduced.render_size((1, 1)), (1, 1));
         assert_eq!(reduced.render_size((0, 0)), (1, 1));
+    }
+
+    /// Whether a title's last word still fits on a line can hang on a thousandth of the shape.
+    #[test]
+    fn titles_break_their_lines_alike_at_reduced_quality() {
+        let text = "desert The to Morocco to Amina and";
+        let mut title = TitleSpec::new(Template::CenteredTitle, [text]);
+        title.lines[0].size = Some(0.097);
+        let lines = |(width, height)| {
+            let lines = layout(&title, width, height).lines;
+            lines.into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        for units in 20..=240 {
+            let full = (units * 16, units * 9);
+            let reduced = PreviewQuality::Reduced.render_size(full);
+            assert_eq!(lines(reduced), lines(full), "{full:?} at {reduced:?}");
+        }
     }
 
     #[test]
