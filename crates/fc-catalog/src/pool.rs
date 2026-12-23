@@ -15,6 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 type RunFn<J, S> = dyn Fn(J, &WorkPool<J, S>, &mut S) + Send + Sync;
+type Listener = dyn Fn(&[usize]) + Send + Sync;
 
 pub(crate) struct WorkPool<J: Send + 'static, S: Default + 'static = ()> {
     inner: Arc<Inner<J, S>>,
@@ -58,6 +59,25 @@ struct State<J> {
     lanes: Vec<Lane<J>>,
     threads: usize,
     max_threads: usize,
+    /// Hears how many jobs each lane has, waiting or running, whenever that changes.
+    listener: Option<Box<Listener>>,
+    /// What it heard last. Counts stop at `most`: a longer queue is no news.
+    told: Vec<usize>,
+    most: usize,
+}
+
+impl<J> State<J> {
+    fn tell(&mut self) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        let most = self.most;
+        let jobs = |l: &Lane<J>| (l.queue.len() + l.running).min(most);
+        if !self.lanes.iter().map(jobs).eq(self.told.iter().copied()) {
+            self.told = self.lanes.iter().map(jobs).collect();
+            listener(&self.told);
+        }
+    }
 }
 
 struct Lane<J> {
@@ -98,6 +118,9 @@ impl<J: Send + 'static, S: Default + 'static> WorkPool<J, S> {
                         .collect(),
                     threads: 0,
                     max_threads: 0,
+                    listener: None,
+                    told: Vec::new(),
+                    most: 0,
                 }),
                 changed: Condvar::new(),
                 run: Box::new(run),
@@ -120,6 +143,17 @@ impl<J: Send + 'static, S: Default + 'static> WorkPool<J, S> {
         self.spawn_needed(&mut s);
     }
 
+    /// Calls `listener` with the jobs each lane has, waiting or running, now and whenever
+    /// that changes. Counts stop at `most`. It is called with the pool locked: it must not
+    /// wait or call the pool.
+    pub fn on_jobs(&self, most: usize, listener: impl Fn(&[usize]) + Send + Sync + 'static) {
+        let mut s = self.lock();
+        s.listener = Some(Box::new(listener));
+        s.most = most;
+        s.told = Vec::new();
+        s.tell();
+    }
+
     /// Queues a job at the back (or front) of a lane.
     pub fn push(&self, lane: usize, job: J, front: bool) {
         let mut s = self.lock();
@@ -129,13 +163,20 @@ impl<J: Send + 'static, S: Default + 'static> WorkPool<J, S> {
         } else {
             queue.push_back(job);
         }
+        s.tell();
         self.spawn_needed(&mut s);
     }
 
     /// Takes queued jobs for which `take` returns true out of every lane. Running jobs are
     /// not affected.
-    pub fn take_where(&self, mut take: impl FnMut(&J) -> bool) -> Vec<J> {
+    pub fn take_where(&self, take: impl FnMut(&J) -> bool) -> Vec<J> {
         let mut s = self.lock();
+        let taken = self.take(&mut s, take);
+        s.tell();
+        taken
+    }
+
+    fn take(&self, s: &mut State<J>, mut take: impl FnMut(&J) -> bool) -> Vec<J> {
         let mut taken = Vec::new();
         for lane in &mut s.lanes {
             let mut kept = VecDeque::with_capacity(lane.queue.len());
@@ -161,17 +202,19 @@ impl<J: Send + 'static, S: Default + 'static> WorkPool<J, S> {
         if !taken.is_empty() {
             self.inner.changed.notify_all();
         }
+        s.tell();
         taken
     }
 
     /// Moves queued jobs matching `pred` to the front of `lane`, keeping their order.
     pub fn move_to_front(&self, lane: usize, pred: impl FnMut(&J) -> bool) -> usize {
-        let moved = self.take_where(pred);
-        let n = moved.len();
         let mut s = self.lock();
+        let moved = self.take(&mut s, pred);
+        let n = moved.len();
         for job in moved.into_iter().rev() {
             s.lanes[lane].queue.push_front(job);
         }
+        s.tell();
         self.spawn_needed(&mut s);
         n
     }
@@ -283,6 +326,7 @@ fn worker<J: Send + 'static, S: Default + 'static>(pool: WorkPool<J, S>) {
         }
         s = pool.lock();
         s.lanes[lane].running -= 1;
+        s.tell();
         pool.inner.changed.notify_all();
     }
 }
@@ -343,6 +387,67 @@ mod tests {
         pool.set_limits(1, &[1, 1]);
         pool.wait_idle();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![12, 1, 2, 10]);
+    }
+
+    #[test]
+    fn lowering_lets_running_jobs_finish_and_raising_starts_at_once() {
+        let (started, starts) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let pool = WorkPool::new("test", 2, move |n: u32, _| {
+            started.send(n).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        });
+        let next = || starts.recv_timeout(std::time::Duration::from_secs(10));
+        pool.set_limits(2, &[2, 0]);
+        for n in 1..=4 {
+            pool.push(0, n, false);
+        }
+        assert_eq!([next(), next()].map(Result::unwrap).iter().sum::<u32>(), 3);
+        // None may start; the two that run finish.
+        pool.set_limits(0, &[0, 0]);
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        pool.wait_idle();
+        assert_eq!((pool.queued(), pool.threads()), (2, 0));
+        assert!(starts.try_recv().is_err());
+        // One, then a second while the first still runs.
+        pool.set_limits(1, &[1, 0]);
+        assert_eq!(next().unwrap(), 3);
+        assert_eq!(pool.threads(), 1);
+        pool.set_limits(2, &[2, 0]);
+        assert_eq!(next().unwrap(), 4);
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        pool.wait_idle();
+    }
+
+    #[test]
+    fn jobs_are_told_when_their_number_changes() {
+        let pool = WorkPool::new("test", 2, |n: u32, _| assert_ne!(n, 3, "on purpose"));
+        let (tx, jobs) = mpsc::channel();
+        pool.on_jobs(2, move |jobs| tx.send(jobs.to_vec()).unwrap());
+        let told = || jobs.try_iter().collect::<Vec<_>>();
+        assert_eq!(told(), [[0, 0]]);
+        for n in 1..=5 {
+            pool.push(1, n, false);
+        }
+        assert_eq!(told(), [[0, 1], [0, 2]], "a longer queue is no news");
+        // Moving is one change, not two.
+        pool.move_to_front(0, |&n| n == 5);
+        assert_eq!(told(), [[1, 2]]);
+        pool.take_where(|&n| n == 1);
+        assert_eq!(told(), Vec::<Vec<usize>>::new());
+        pool.take_where(|&n| n == 2);
+        assert_eq!(told(), [[1, 2]; 0]);
+        pool.take_where(|&n| n == 4);
+        assert_eq!(told(), [[1, 1]]);
+        pool.take_lane(0);
+        assert_eq!(told(), [[0, 1]]);
+        // The last job crashes: nobody goes on asking for a worker.
+        pool.set_limits(1, &[1, 1]);
+        pool.wait_idle();
+        assert_eq!(told(), [[0, 0]]);
     }
 
     /// What jobs leave in worker state (an open decoder) is gone once the pool is idle.

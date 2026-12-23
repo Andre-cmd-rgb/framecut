@@ -225,6 +225,7 @@ impl Workspace {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if readable {
+                        this.lut_was_read(&path, cx);
                         this.change_grade(cx, |g| g.lut = Some(path));
                     } else {
                         let text = format!("{} is not a 3D .cube LUT", path.display());

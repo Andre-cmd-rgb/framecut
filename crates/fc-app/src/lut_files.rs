@@ -1,7 +1,7 @@
 //! The LUT files of the project's grades: noticing the ones that can't be used, and putting
 //! another file in the place of one on every clip that has it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use fc_color::{CubeError, CubeLut};
@@ -45,50 +45,84 @@ pub fn lut_problem(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// LUT files that can't be used, with why ([`lut_problem`]). Those that no grade uses any more
+/// stay known: an undo can bring them back.
+pub type BadLuts = BTreeMap<PathBuf, &'static str>;
+
+/// The first of the `bad` LUTs that the project's grades use, why it can't be, and by how many
+/// clips. Reads no file.
+fn first_bad(bad: &BadLuts, project: &Project) -> Option<(PathBuf, &'static str, usize)> {
+    if bad.is_empty() {
+        return None;
+    }
+    let users = lut_users(project);
+    let used = |(path, why): (&PathBuf, &&'static str)| {
+        let clips = users.get(path)?.len();
+        Some((path.clone(), *why, clips))
+    };
+    bad.iter().find_map(used)
+}
+
 impl Workspace {
-    /// Looks off this thread whether the LUT files of the project's grades are there, and
-    /// shows an alert for the first that isn't. Asked when a project opens and when a LUT was
-    /// chosen again.
+    /// Looks off this thread whether the LUT files of the project's grades can be used, and
+    /// shows an alert for the first that can't. Asked when a project opens, and when the user
+    /// comes back to the window while one can't.
     pub(crate) fn check_luts(&mut self, cx: &mut Context<Self>) {
-        let users = lut_users(&self.project);
-        if users.is_empty() {
-            self.bin.missing_lut = None;
-            if self.alerts.clear(AlertKind::MissingLut) {
-                cx.notify();
-            }
+        let mut files: BTreeSet<PathBuf> = lut_users(&self.project).into_keys().collect();
+        files.extend(self.bin.bad_luts.keys().cloned());
+        if files.is_empty() {
             return;
         }
         let looking = cx.background_executor().spawn(async move {
-            users
-                .into_iter()
-                .find_map(|(path, clips)| Some((lut_problem(&path)?, path, clips.len())))
+            let problem = |path: PathBuf| lut_problem(&path).map(|why| (path, why));
+            files.into_iter().filter_map(problem).collect::<BadLuts>()
         });
         self.bin.lut_task = Some(cx.spawn(async move |this, cx| {
-            let missing = looking.await;
+            let bad = looking.await;
             let _ = this.update(cx, |this, cx| {
-                match missing {
-                    Some((why, path, clips)) => {
-                        this.alerts
-                            .set(AlertKind::MissingLut, missing_lut_text(&path, why, clips));
-                        this.bin.missing_lut = Some(path);
-                    }
-                    None => {
-                        this.alerts.clear(AlertKind::MissingLut);
-                        if this.bin.missing_lut.take().is_some() {
-                            // It is there again: the pictures are drawn with it.
-                            this.refresh_resolver(None);
-                        }
-                    }
+                let before = std::mem::replace(&mut this.bin.bad_luts, bad);
+                if before
+                    .keys()
+                    .any(|path| !this.bin.bad_luts.contains_key(path))
+                {
+                    // It is there again: the pictures are drawn with it.
+                    this.refresh_resolver(None);
                 }
-                cx.notify();
+                this.follow_bad_luts(cx);
             });
         }));
     }
 
+    /// Keeps the alert about a LUT that can't be used to what the project's grades use now.
+    /// Called after every change to the project: it reads no file, and looks through the clips
+    /// only while there is such a LUT.
+    pub(crate) fn follow_bad_luts(&mut self, cx: &mut Context<Self>) {
+        let changed = match first_bad(&self.bin.bad_luts, &self.project) {
+            Some((path, why, clips)) => self
+                .alerts
+                .set(AlertKind::MissingLut, missing_lut_text(&path, why, clips)),
+            None => self.alerts.clear(AlertKind::MissingLut),
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// The LUT `path` was just read and can be used: every clip that has it shows with it
+    /// again. Returns whether it couldn't be used before.
+    pub(crate) fn lut_was_read(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let back = self.bin.bad_luts.remove(path).is_some();
+        if back {
+            self.refresh_resolver(None);
+            self.follow_bad_luts(cx);
+        }
+        back
+    }
+
     /// The alert's action: chooses the missing LUT's file again.
     pub fn replace_missing_lut(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        match self.bin.missing_lut.clone() {
-            Some(path) => self.replace_lut(path, cx),
+        match first_bad(&self.bin.bad_luts, &self.project) {
+            Some((path, ..)) => self.replace_lut(path, cx),
             None => self.show_message("No LUT is missing", false, cx),
         }
     }
@@ -123,6 +157,8 @@ impl Workspace {
         .detach();
     }
 
+    /// Puts `new`, which was just read and can be used, in the place of `old`. They are the
+    /// same when the user put a missing file back.
     fn use_lut_instead(&mut self, old: &Path, new: &Path, cx: &mut Context<Self>) {
         self.commit_title_draft(cx);
         let mut changed = 0;
@@ -135,11 +171,13 @@ impl Workspace {
                 }
             }
         }
+        let back = self.lut_was_read(new, cx);
         if changed > 0 {
             self.after_project_change(cx);
+        }
+        if changed > 0 || back {
             self.show_message(format!("Using the LUT {}", display_name(new)), false, cx);
         }
-        self.check_luts(cx);
     }
 }
 
@@ -180,6 +218,7 @@ fn lut_edits(project: &Project, old: &Path, new: &Path) -> Vec<(usize, Edit)> {
 mod tests {
     use super::*;
     use crate::testing::TempDir;
+    use fc_playback::grade::GradeParams;
     use fc_timeline::TrackKind;
 
     fn cube(path: &Path) {
@@ -196,6 +235,39 @@ mod tests {
         grade.lut = Some(lut.to_path_buf());
         let edit = crate::grade::grade_edit(c, &grade).unwrap();
         p.apply(0, edit).unwrap();
+    }
+
+    /// The alert is about grades as they are now: it goes with the last one that uses the
+    /// file, comes back with an undo, and makes room for the next file. No file is read.
+    #[test]
+    fn the_alert_goes_with_the_last_grade_that_uses_the_file() {
+        let (a, b) = (PathBuf::from("/luts/A.cube"), PathBuf::from("/luts/B.cube"));
+        let mut p = crate::demo::demo().project;
+        let clips: Vec<ClipId> = {
+            let seq = p.sequence(0).unwrap();
+            let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+            v1.clips().iter().map(|c| c.id).collect()
+        };
+        with_lut(&mut p, clips[0], &a);
+        with_lut(&mut p, clips[1], &a);
+        with_lut(&mut p, clips[2], &b);
+        assert_eq!(first_bad(&BadLuts::new(), &p), None);
+        let bad = BadLuts::from([(a.clone(), "is missing"), (b.clone(), "can't be read")]);
+        assert_eq!(first_bad(&bad, &p), Some((a.clone(), "is missing", 2)));
+
+        // One clip's grade is reset, the other clip is deleted.
+        let clip = p.sequence(0).unwrap().clip(clips[0]).unwrap();
+        let reset = crate::grade::grade_edit(clip, &GradeParams::default()).unwrap();
+        p.apply(0, reset).unwrap();
+        assert_eq!(first_bad(&bad, &p), Some((a.clone(), "is missing", 1)));
+        let delete = Edit::Delete {
+            clips: vec![clips[1]],
+            with_linked: false,
+        };
+        p.apply(0, delete).unwrap();
+        assert_eq!(first_bad(&bad, &p), Some((b, "can't be read", 1)));
+        assert!(p.undo());
+        assert_eq!(first_bad(&bad, &p), Some((a, "is missing", 1)));
     }
 
     /// One LUT on two clips is one undo step to replace, and its file is judged by content.

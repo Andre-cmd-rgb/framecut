@@ -4,7 +4,8 @@
 //! each original frame, renders it and mixes its sound; an encode thread converts and
 //! encodes it. A bounded queue of three pictures between them keeps memory flat (a 4K
 //! 16-bit picture is 66 MB) and makes the faster side wait for the slower one instead of
-//! spinning. Nothing polls: both sides block on the queue.
+//! spinning. Nothing polls: both sides block on the queue. Before each picture both look at
+//! the threads the export has by now ([`crate::ExportShare`]).
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -32,12 +33,12 @@ use fc_titles::TitleCache;
 
 use crate::coverage::{Span, coverage_gap};
 use crate::files::{TempFile, file_name, publish_job, remove_temp, reserve_temp, sync_parent};
-use crate::job::sample_at;
+use crate::job::{Division, sample_at};
 use crate::preflight::{Ready, clip_name, in_parallel, preflight, timeline_time};
 use crate::validate::{Validation, validate};
 use crate::{
     CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, ExportWork, FrameRenderer,
-    Preset, export_threads, sweep_leftovers,
+    Preset, sweep_leftovers,
 };
 
 /// Progress, sent while an export runs.
@@ -48,6 +49,8 @@ pub enum ExportEvent {
         frames: u64,
         encoder: EncoderInfo,
         pixel_format: String,
+        /// What it does on the CPU.
+        work: ExportWork,
     },
     Progress(ExportProgress),
     /// All frames are encoded; the file is being finished and checked.
@@ -113,7 +116,7 @@ pub struct ExportReport {
     /// How each source was decoded.
     pub decode: Vec<String>,
     pub renderer: String,
-    /// How CPU threads were shared between decoding and encoding.
+    /// How CPU threads were shared between decoding and encoding when it started.
     pub threads: ExportThreads,
     /// Encoder options the writer set beyond the preset, for reports.
     pub encoder_options: Vec<(String, String)>,
@@ -201,7 +204,12 @@ impl Drop for EncodeThread {
     }
 }
 
-fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64) -> EncodeThread {
+fn spawn_encoder(
+    mut writer: Box<dyn MediaWriter>,
+    size: (u32, u32),
+    frames: u64,
+    division: Division,
+) -> EncodeThread {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(3);
     let (back_tx, back) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
@@ -213,8 +221,14 @@ fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64
                 finish: Duration::ZERO,
                 done: Vec::with_capacity(frames.min(1 << 20) as usize),
             };
+            let mut threads = division.opened().encode;
             for msg in rx {
                 let t = Instant::now();
+                let now = division.now().threads.encode;
+                if threads != now {
+                    threads = now;
+                    writer.set_threads(now);
+                }
                 let r = match msg {
                     Msg::Video(pts, pixels) => {
                         let r = writer.write_video(
@@ -482,9 +496,8 @@ pub fn export(
         software_decode: open_originals(job, ctx, &*renderer, &ready, cancel)?,
         software_encode: !check.encoder.is_some_and(|e| e.hardware),
     };
-    let threads = ctx
-        .threads
-        .unwrap_or_else(|| ExportThreads::split(export_threads(&ctx.profile), work));
+    let division = Division::new(ctx, work);
+    let threads = division.opened();
     let prefs = EncodePreferences {
         max_threads: threads.encode,
         ..prefs
@@ -509,12 +522,13 @@ pub fn export(
             frames: count,
             encoder: info.video_encoder.clone(),
             pixel_format: info.pixel_format.clone(),
+            work,
         },
     );
 
     let size = (spec.video.width, spec.video.height);
     // Declared after `guard`, so it is dropped (stopped and joined) first.
-    let mut enc = spawn_encoder(writer, size, count);
+    let mut enc = spawn_encoder(writer, size, count, division.clone());
     let run = Run {
         job,
         ctx,
@@ -524,7 +538,7 @@ pub fn export(
         count,
         size,
         started,
-        threads,
+        division,
     };
     let result = run.render_frames(renderer, ready);
     let (times, sources) = match result {
@@ -643,7 +657,7 @@ struct Run<'a> {
     count: u64,
     size: (u32, u32),
     started: Instant,
-    threads: ExportThreads,
+    division: Division,
 }
 
 /// Time left at the pace of the last while. The pace changes along a film (a cut to a source
@@ -691,7 +705,9 @@ struct Emitter<'a> {
     /// The file's sound format; `None` writes no sound.
     audio_format: Option<AudioFormat>,
     audio: Vec<f32>,
+    /// Picture buffers there are, and those that came back from the encode thread.
     buffers: usize,
+    spare: Vec<Vec<u16>>,
     /// First timeline frame.
     first: i64,
     last_progress: Instant,
@@ -702,24 +718,34 @@ impl Emitter<'_> {
     /// A picture buffer: a returned one, a new one while fewer than four exist, or wait for
     /// the encode thread to return one.
     fn buffer(&mut self, times: &mut StageTimes) -> Result<Vec<u16>, ExportError> {
+        if let Some(b) = self.spare.pop() {
+            return Ok(b);
+        }
         match self.run.enc.back.try_recv() {
             Ok(b) => Ok(b),
             Err(TryRecvError::Empty) if self.buffers < 4 => {
                 self.buffers += 1;
                 Ok(Vec::new())
             }
-            Err(_) => {
-                let t = Instant::now();
-                let b = self
-                    .run
-                    .enc
-                    .back
-                    .recv()
-                    .map_err(|_| ExportError::Render("encode thread stopped".into()))?;
-                times.waiting_for_encoder += t.elapsed();
-                Ok(b)
-            }
+            Err(_) => self.returned(times),
         }
+    }
+
+    /// Waits for the encode thread to be done with a picture.
+    fn returned(&mut self, times: &mut StageTimes) -> Result<Vec<u16>, ExportError> {
+        let t = Instant::now();
+        let back = self.run.enc.back.recv();
+        times.waiting_for_encoder += t.elapsed();
+        back.map_err(|_| ExportError::Render("encode thread stopped".into()))
+    }
+
+    /// Waits until the encode thread is done with every picture it has.
+    fn settle(&mut self, times: &mut StageTimes) -> Result<(), ExportError> {
+        while self.spare.len() < self.buffers {
+            let back = self.returned(times)?;
+            self.spare.push(back);
+        }
+        Ok(())
     }
 
     /// Sends output frame `i` and its sound.
@@ -852,6 +878,8 @@ impl Emitter<'_> {
 struct Decoders<'a> {
     run: &'a Run<'a>,
     pool: CursorPool,
+    /// Clips that show at once, most of the time: they share the decoding threads.
+    usual_runs: u16,
     /// Where the pictures of each source start and end.
     spans: &'a HashMap<MediaId, Span>,
     /// The last hole found between two pictures of each source that the file itself has. A
@@ -880,16 +908,23 @@ impl<'a> Decoders<'a> {
             .held_per_run(1)
             .saturating_mul(sessions)
             .saturating_add(drawn);
-        let threads = (run.threads.decode / ready.usual_runs).max(1);
+        let threads = (run.division.opened().decode / ready.usual_runs).max(1);
         let mut pool = CursorPool::new(limits, 1, decode_preferences(renderer, threads));
         pool.begin(ready.program.id(), 0);
         Decoders {
             run,
             pool,
+            usual_runs: ready.usual_runs,
             spans: &ready.spans,
             holes: HashMap::new(),
             used: Vec::new(),
         }
+    }
+
+    /// Decoders opened from now on share `threads` threads.
+    fn set_threads(&mut self, threads: u16, renderer: &dyn FrameRenderer) {
+        let each = (threads / self.usual_runs).max(1);
+        self.pool.set_prefs(decode_preferences(renderer, each));
     }
 
     /// Decodes every picture `slot` needs, each the one its source shows at exactly that time.
@@ -1069,13 +1104,24 @@ impl Run<'_> {
             audio_format: self.job.writer_spec().audio.map(|a| a.format),
             audio: Vec::new(),
             buffers: 0,
+            spare: Vec::new(),
             first: ready.first,
             last_progress: Instant::now(),
             pace: Pace::default(),
         };
+        let mut portion = self.division.start();
         for i in 0..self.count as i64 {
             if self.cancel.is_cancelled() {
                 return Err(ExportError::Cancelled);
+            }
+            let now = self.division.now();
+            if portion != now {
+                portion = now;
+                decoders.set_threads(now.threads.decode, renderer);
+                renderer.set_threads(now.total);
+            }
+            if portion.turns {
+                out.settle(&mut times)?;
             }
             evaluator.evaluate_into(ready.first + i, 0, &mut slot);
             if slot.is_empty() {

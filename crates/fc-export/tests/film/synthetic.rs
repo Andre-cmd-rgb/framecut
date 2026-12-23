@@ -360,6 +360,7 @@ pub fn context(resolver: Arc<dyn SourceResolver>) -> ExportContext {
             fc_power::MachineInfo::detect(),
         ),
         excluded_encoders: Vec::new(),
+        share: Default::default(),
         threads: None,
     }
 }

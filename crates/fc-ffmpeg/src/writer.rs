@@ -12,7 +12,8 @@ use std::time::Instant;
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{
     AudioCodec, ChromaSubsampling, Container, EncodePreferences, EncoderInfo, MediaError,
-    MediaWriter, Rgba16Picture, VideoCodec, WriteSummary, WriterInfo, WriterSpec, WriterTimes,
+    MediaWriter, Rgba16Picture, VideoCodec, VideoEncoding, WriteSummary, WriterInfo, WriterSpec,
+    WriterTimes,
 };
 use ffmpeg_next::ffi;
 
@@ -104,7 +105,10 @@ struct VideoOut {
     scratch: Vec<u16>,
     /// Threads that scale pictures, started with the first RGB picture.
     gain: Option<GainPool>,
+    /// Threads that convert pictures; `sws` and `gain` are made for them.
     threads: u16,
+    encoding: VideoEncoding,
+    coefficients: i32,
 }
 
 /// Index of a picture buffer in `pictures` the encoder no longer holds, to convert the next
@@ -267,14 +271,14 @@ fn mux_error(out: &Output, path: &Path, context: &str, code: i32) -> MediaError 
     }
 }
 
-/// Conversion to `pix` with the matrix `coefficients`, one of `swscale`'s tables.
+/// Conversion to `pix` with the matrix `coefficients`, one of `swscale`'s tables. The pictures
+/// don't depend on `threads`.
 fn scaler(
-    spec: &WriterSpec,
+    v: &VideoEncoding,
     pix: ffi::AVPixelFormat,
     coefficients: i32,
     threads: u16,
 ) -> Result<Scaler, MediaError> {
-    let v = &spec.video;
     // SAFETY: allocate, configure the public fields, then initialize.
     unsafe {
         let s = Scaler(ffi::sws_alloc_context());
@@ -417,7 +421,7 @@ impl FfmpegWriter {
             Some(a) => Some(open_audio(oc, a, global)?),
         };
 
-        let sws = scaler(spec, pix, coefficients, threads)?;
+        let sws = scaler(v, pix, coefficients, threads)?;
         let format = PictureFormat {
             width: v.width as i32,
             height: v.height as i32,
@@ -495,6 +499,8 @@ impl FfmpegWriter {
                 scratch: Vec::new(),
                 gain: None,
                 threads,
+                encoding: v.clone(),
+                coefficients,
             },
             audio,
             pkt: Packet::alloc(),
@@ -780,6 +786,21 @@ impl MediaWriter for FfmpegWriter {
         self.wrote(result)
     }
 
+    fn set_threads(&mut self, threads: u16) {
+        let v = &mut self.video;
+        let threads = threads.max(1);
+        if threads == v.threads {
+            return;
+        }
+        // One can't be made only when memory is out: then the one there is goes on.
+        if let Ok(sws) = scaler(&v.encoding, v.format.pix, v.coefficients, threads) {
+            v.sws = sws;
+            // Its threads start with the next picture.
+            v.gain = None;
+            v.threads = threads;
+        }
+    }
+
     fn finish(mut self: Box<Self>) -> Result<WriteSummary, MediaError> {
         self.unbroken()?;
         // Flushing is timed by the caller as a whole.
@@ -844,8 +865,7 @@ impl MediaWriter for FfmpegWriter {
 mod tests {
     use super::*;
     use fc_core::FrameRate;
-    use fc_media::{AudioEncoding, AudioFormat, ColorTags, HardwarePreference};
-    use fc_media::{RateControl, VideoEncoding};
+    use fc_media::{AudioEncoding, AudioFormat, ColorTags, HardwarePreference, RateControl};
 
     use crate::testutil::TempFile;
 
@@ -881,7 +901,7 @@ mod tests {
         let pixels = &scratch[..];
         // Two threads, so slice boundaries are exercised as in the writer.
         let coefficients = encode::sws_matrix(&v.color).unwrap();
-        let sws = scaler(spec, pix, coefficients, 2).unwrap();
+        let sws = scaler(v, pix, coefficients, 2).unwrap();
         let frame = OwnedFrame::alloc();
         // SAFETY: a frame sized for the conversion.
         unsafe {
@@ -1175,6 +1195,25 @@ mod tests {
             pixels: &pixels,
         };
         w.write_video(FrameRate::FPS_24.time_of_frame(n), picture)
+    }
+
+    /// The threads pictures are converted with change nothing in the file.
+    #[test]
+    fn the_file_is_the_same_whatever_threads_converted_its_pictures() {
+        let written = |threads: &[u16]| {
+            let (file, mut w) = open("threads.mp4", &[])?;
+            for n in 0..24 {
+                if let Some(&threads) = threads.get(n as usize / 4) {
+                    w.set_threads(threads);
+                    assert_eq!(w.video.threads, threads.max(1));
+                }
+                write_noise(&mut w, n).unwrap();
+            }
+            w.write_audio(&[0.1; 2 * 48_000]).unwrap();
+            w.finish().unwrap();
+            Some(std::fs::read(&*file).unwrap())
+        };
+        assert!(written(&[]) == written(&[3, 1, 7, 7, 0, 2]));
     }
 
     #[test]

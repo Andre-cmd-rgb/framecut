@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use common::*;
 use fc_core::{Rational, Time};
 use fc_media::AudioFormat;
+use fc_power::Workers;
 use fc_waveform::summary::{peak_value, quantize_peak};
 use fc_waveform::{
     Channels, WAVEFORM_DIR, WaveformEvent, WaveformOptions, WaveformPriority, WaveformService,
@@ -24,6 +25,13 @@ fn spec(path: &std::path::Path) -> WaveformSpec {
     WaveformSpec {
         format: Some(AudioFormat::STEREO_48K),
         ..WaveformSpec::new(path, 0)
+    }
+}
+
+fn workers(on_screen: u16, background: u16) -> Workers {
+    Workers {
+        on_screen,
+        background,
     }
 }
 
@@ -253,12 +261,11 @@ fn battery_runs_visible_requests_and_holds_background_ones() {
     assert_eq!(service.queued(), 1);
     assert_eq!(fake.opens(&a), 0);
 
-    // Plugged in, but a playback frame is at risk: still held.
-    service.set_background_paused(true);
-    service.set_power_profile(&plugged_in());
+    // More workers, but none for background work: still held.
+    service.set_workers(workers(4, 0));
     service.wait_idle();
     assert_eq!((service.queued(), fake.opens(&a)), (1, 0));
-    service.set_background_paused(false);
+    service.set_workers(workers(4, 1));
     ready(&rx, background.id());
     service.wait_idle();
     assert_eq!((service.queued(), service.threads()), (0, 0));
@@ -291,8 +298,8 @@ fn visible_first_then_background_with_promotion_and_cancel() {
     assert_eq!(order, [t0.id(), t2.id(), t4.id()]);
     service.wait_idle();
     assert_eq!(service.queued(), 1);
-    // Plugged in, the background job runs.
-    service.set_power_profile(&one_at_a_time());
+    // Given a worker, the background job runs.
+    service.set_workers(workers(1, 1));
     assert_eq!(next_result(&rx).ticket(), t1.id());
     service.wait_idle();
     assert!(rx.try_recv().is_err());
@@ -337,12 +344,12 @@ fn running_background_jobs_park_while_background_work_is_held() {
     fake.add(&paths[1], Synth::tones(1));
     let (service, rx) = WaveformService::new(fake.registry(), None, &one_at_a_time());
 
-    // Started, then a playback frame is at risk: it parks after its current block.
+    // Started, then the service loses its background worker: it parks after its block.
     let opened = fake.on_open();
     fake.gate.close();
     let background = service.request(spec(&paths[0]), WaveformPriority::Background);
     opened.recv_timeout(Duration::from_secs(10)).unwrap();
-    service.set_background_paused(true);
+    service.set_workers(workers(1, 0));
     fake.gate.open();
     service.wait_idle();
     assert_eq!(service.threads(), 1, "parked, not exited");
@@ -351,20 +358,20 @@ fn running_background_jobs_park_while_background_work_is_held() {
     let visible = service.request(spec(&paths[1]), WaveformPriority::Visible);
     ready(&rx, visible.id());
     // Allowed again: it finishes without starting over.
-    service.set_background_paused(false);
+    service.set_workers(workers(1, 1));
     assert!(!ready(&rx, background.id()).1);
     assert_eq!(fake.opens(&paths[0]), 1);
     service.wait_idle();
     assert_eq!(service.threads(), 0);
 
-    // Unplugged mid-decode: parks; raising the ticket to visible lets it finish.
+    // Parked again: raising the ticket to visible lets it finish.
     let park = |path: &std::path::Path| {
-        service.set_power_profile(&plugged_in());
+        service.set_workers(workers(4, 4));
         let opened = fake.on_open();
         fake.gate.close();
         let ticket = service.request(spec(path), WaveformPriority::Background);
         opened.recv_timeout(Duration::from_secs(10)).unwrap();
-        service.set_power_profile(&on_battery());
+        service.set_workers(workers(4, 0));
         fake.gate.open();
         service.wait_idle();
         assert_eq!(service.threads(), 1);
@@ -389,6 +396,117 @@ fn running_background_jobs_park_while_background_work_is_held() {
         rx.recv_timeout(Duration::from_secs(10)),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+/// Fewer workers stop work on screen as well, all of it if need be, and nothing that was
+/// started is thrown away.
+#[test]
+fn fewer_workers_park_the_latest_jobs_and_more_go_on_at_once() {
+    let dir = TempDir::new("fewer");
+    let fake = FakeProvider::new("1");
+    let paths: Vec<_> = (0..4).map(|i| dir.join(&format!("{i}.mov"))).collect();
+    for p in &paths {
+        fake.add(p, Synth::tones(5));
+    }
+    let (service, rx) = WaveformService::new(fake.registry(), None, &plugged_in());
+    service.set_workers(workers(2, 1));
+    let opened = fake.on_open();
+    fake.gate.close();
+    let first = service.request(spec(&paths[0]), WaveformPriority::Visible);
+    opened.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second = service.request(spec(&paths[1]), WaveformPriority::Visible);
+    opened.recv_timeout(Duration::from_secs(10)).unwrap();
+    let waiting = service.request(spec(&paths[2]), WaveformPriority::Visible);
+
+    // None at all: both park, and the third doesn't start.
+    service.set_workers(workers(0, 0));
+    fake.gate.open();
+    service.wait_idle();
+    assert_eq!((service.threads(), service.queued()), (2, 1));
+    assert!(rx.try_recv().is_err());
+
+    // One: the first goes on, then the second, then the third; nothing is read twice.
+    service.set_workers(workers(1, 0));
+    let order: Vec<u64> = (0..3).map(|_| next_result(&rx).ticket()).collect();
+    assert_eq!(order, [first.id(), second.id(), waiting.id()]);
+    service.wait_idle();
+    assert_eq!(service.threads(), 0);
+    assert!(paths[..3].iter().all(|p| fake.opens(p) == 1));
+
+    // A request made while there is no worker starts as soon as there is one.
+    service.set_workers(workers(0, 0));
+    let late = service.request(spec(&paths[3]), WaveformPriority::Visible);
+    service.wait_idle();
+    assert_eq!((service.threads(), service.queued()), (0, 1));
+    service.set_workers(workers(1, 0));
+    ready(&rx, late.id());
+}
+
+/// The owner of the CPU budget hears how many workers the service could use, only when that
+/// changes, and back to none after a cancel or a crash.
+#[test]
+fn demand_is_told_when_it_changes() {
+    let dir = TempDir::new("demand");
+    let fake = FakeProvider::new("1");
+    let paths: Vec<_> = (0..7).map(|i| dir.join(&format!("{i}.mov"))).collect();
+    let signal: common::Signal = Arc::new(|_, _| panic!("a decoder bug"));
+    fake.add(
+        &paths[0],
+        Synth {
+            signal,
+            ..Synth::tones(1)
+        },
+    );
+    for p in &paths[1..] {
+        fake.add(p, Synth::tones(20));
+    }
+    let (service, rx) = WaveformService::new(fake.registry(), None, &plugged_in());
+    service.set_workers(workers(0, 0));
+    let (tx, demand) = std::sync::mpsc::channel();
+    service.on_demand(move |w| tx.send(w).unwrap());
+    let told = || demand.try_iter().collect::<Vec<_>>();
+    assert_eq!(told(), [workers(0, 0)]);
+
+    // Seven jobs, but no service uses more than four workers. Asking twice changes nothing.
+    let mut tickets: Vec<_> = paths
+        .iter()
+        .map(|p| service.request(spec(p), WaveformPriority::Background))
+        .collect();
+    tickets.push(service.request(spec(&paths[0]), WaveformPriority::Background));
+    assert_eq!(told(), [1, 2, 3, 4].map(|n| workers(0, n)));
+    service.set_workers(workers(0, 0));
+    assert_eq!(told(), []);
+    // One comes on screen; its other ticket doesn't hold it back.
+    tickets[0].set_priority(WaveformPriority::Visible);
+    assert_eq!(told(), [workers(1, 4)]);
+    // Cancelled down to three, one of them on screen.
+    for t in &tickets[3..7] {
+        t.cancel();
+    }
+    assert_eq!(told(), [3, 2].map(|n| workers(1, n)));
+
+    // The one on screen crashes: not wanted any more.
+    service.set_workers(workers(1, 0));
+    for _ in 0..2 {
+        assert!(matches!(next_result(&rx), WaveformEvent::Failed { .. }));
+    }
+    service.wait_idle();
+    assert_eq!(told(), [workers(0, 2)]);
+
+    // Cancelled while it runs: not wanted from then on, before its worker noticed.
+    let opened = fake.on_open();
+    fake.gate.close();
+    service.set_workers(workers(0, 1));
+    opened.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(told(), []);
+    tickets[1].cancel();
+    assert_eq!(told(), [workers(0, 1)]);
+    tickets[2].cancel();
+    assert_eq!(told(), [workers(0, 0)]);
+    fake.gate.open();
+    service.wait_idle();
+    assert_eq!(told(), []);
+    assert_eq!(service.threads(), 0);
 }
 
 #[test]
@@ -565,7 +683,7 @@ fn background_work_can_be_withdrawn_and_dropping_the_service_stops_everything() 
     assert_eq!(service.queued(), 2);
     service.cancel_background();
     assert_eq!(service.queued(), 0);
-    service.set_power_profile(&plugged_in());
+    service.set_workers(workers(4, 4));
     service.wait_idle();
     assert!(rx.try_recv().is_err());
 

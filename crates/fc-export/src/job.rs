@@ -5,7 +5,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{EncodePreferences, ProviderRegistry, WriterSpec};
@@ -202,8 +202,11 @@ pub struct ExportContext {
     pub profile: PowerProfile,
     /// Encoders the user turned off, by name. Presets that need them fail clearly.
     pub excluded_encoders: Vec<String>,
+    /// The part of the machine the export has while it runs, which may change. The profile
+    /// alone decides what the encoder is opened with.
+    pub share: ExportShare,
     /// A split of CPU threads to use instead of the profile's budget split by
-    /// [`ExportThreads::split`] (for measurements).
+    /// [`ExportThreads::split`] (for measurements). It stays, whatever `share` says.
     pub threads: Option<ExportThreads>,
 }
 
@@ -285,6 +288,110 @@ impl ExportThreads {
     /// Both sides together, saturating at `u16::MAX`.
     pub fn total(self) -> u16 {
         self.decode.saturating_add(self.encode)
+    }
+}
+
+/// The CPU threads an export has now, both sides of its pipeline together. Clones share the
+/// number: whoever divides the machine between its work keeps one and changes it at any time,
+/// before the export runs too, and the export follows with its next picture. What it writes
+/// doesn't depend on it.
+///
+/// Fixed while they are open, whatever this says: the threads of a software encoder and of
+/// software decoders. An encoder stays open for the whole film and a decoder for as long as the
+/// film shows its file, so both are opened with at least what the profile allows: an export
+/// that starts beside playback is as fast as any other once that stops. While they are too many
+/// for what the export has now, its two sides take turns instead of running at the same time.
+#[derive(Debug, Clone, Default)]
+pub struct ExportShare(Arc<AtomicU16>);
+
+impl ExportShare {
+    /// Gives the export `threads` threads, at least one.
+    pub fn set(&self, threads: u16) {
+        self.0.store(threads.max(1), Ordering::Relaxed);
+    }
+
+    /// What it was given; `None` until then: the export uses what the profile allows.
+    pub fn threads(&self) -> Option<u16> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+}
+
+/// How a running export divides its [`ExportShare`] between its sides.
+#[derive(Debug, Clone)]
+pub(crate) struct Division {
+    share: ExportShare,
+    work: ExportWork,
+    /// What it was opened with.
+    opened: ExportThreads,
+    /// `opened` is what somebody measures: it stays.
+    fixed: bool,
+}
+
+/// What both sides may use for the next picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Portion {
+    /// The export's threads in all.
+    pub total: u16,
+    /// For the decoders opened from now on, and for converting pictures.
+    pub threads: ExportThreads,
+    /// One side waits while the other works.
+    pub turns: bool,
+}
+
+impl Division {
+    pub fn new(ctx: &ExportContext, work: ExportWork) -> Division {
+        let opened = ctx
+            .threads
+            .unwrap_or_else(|| ExportThreads::split(export_threads(&ctx.profile), work));
+        Division {
+            share: ctx.share.clone(),
+            work,
+            opened,
+            fixed: ctx.threads.is_some(),
+        }
+    }
+
+    pub fn opened(&self) -> ExportThreads {
+        self.opened
+    }
+
+    /// What it starts with, and keeps while nobody gives it a share.
+    pub fn start(&self) -> Portion {
+        Portion {
+            total: self.opened.total(),
+            threads: self.opened,
+            turns: false,
+        }
+    }
+
+    pub fn now(&self) -> Portion {
+        let Some(total) = self.share.threads().filter(|_| !self.fixed) else {
+            return self.start();
+        };
+        let mut threads = ExportThreads::split(total, self.work);
+        if self.work.software_decode {
+            threads.decode = threads.decode.max(self.opened.decode);
+        }
+        let encode = match self.work.software_encode {
+            true => threads.encode.max(self.opened.encode),
+            false => threads.encode,
+        };
+        // At the same time the sides use `both` threads, in turns those of the larger one. They
+        // take turns when that is closer to what the export has: a thread too many is no reason
+        // to leave half of them idle.
+        let [both, larger] = [
+            u32::from(threads.decode) + u32::from(encode),
+            u32::from(threads.decode.max(encode)),
+        ];
+        Portion {
+            total,
+            threads,
+            // Two sides are two threads at least, on the smallest share.
+            turns: both + larger > 2 * u32::from(total.max(2)),
+        }
     }
 }
 
@@ -446,5 +553,72 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_running_export_divides_the_share_it_has_now() {
+        let opened = ExportThreads::split(8, WORK[3]);
+        let division = Division {
+            share: ExportShare::default(),
+            work: WORK[3],
+            opened,
+            fixed: false,
+        };
+        let now = |share: u16| {
+            division.share.set(share);
+            division.now()
+        };
+        // Nobody gave it a share: what it was opened with.
+        assert_eq!(division.now(), division.start());
+        assert_eq!(division.start().threads, opened);
+        // The same share as the profile's budget is no change.
+        assert_eq!(now(8), division.start());
+
+        // The encoder and the decoders have 4 threads each whatever the export has: beside
+        // playback the sides take turns, and with a thread less than all they don't. More than
+        // they were opened with goes to the next decoders and to converting pictures.
+        for (share, decode, encode, turns) in [
+            (7, 4, 4, false),
+            (5, 4, 3, true),
+            (2, 4, 1, true),
+            (1, 4, 1, true),
+            (12, 6, 6, false),
+        ] {
+            let portion = Portion {
+                total: share,
+                threads: ExportThreads { decode, encode },
+                turns,
+            };
+            assert_eq!(now(share), portion);
+        }
+        // Nothing at all is no share: an export always gets on.
+        assert_eq!(now(0).total, 1);
+
+        // Decoders and an encoder on the GPU have none that stay, so the sides never have to
+        // take turns. Decoders on the CPU have, beside such an encoder too.
+        for (work, share, decode, turns) in [
+            (WORK[0], 1, 1, false),
+            (WORK[0], 2, 1, false),
+            (WORK[1], 2, 5, true),
+            (WORK[1], 8, 5, false),
+        ] {
+            let division = Division {
+                share: ExportShare::default(),
+                work,
+                opened: ExportThreads::split(8, work),
+                fixed: false,
+            };
+            division.share.set(share);
+            let portion = division.now();
+            assert_eq!((portion.threads.decode, portion.turns), (decode, turns));
+        }
+
+        // A split somebody measures stays.
+        let measured = Division {
+            fixed: true,
+            ..division
+        };
+        measured.share.set(1);
+        assert_eq!(measured.now(), measured.start());
     }
 }
