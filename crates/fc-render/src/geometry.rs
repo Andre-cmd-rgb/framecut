@@ -29,6 +29,26 @@ pub fn fit_rect(image: (u32, u32), area: (u32, u32)) -> PixelRect {
     }
 }
 
+/// Where two pictures go side by side in `area` with at least `gutter` pixels between them,
+/// left and right: both of one size and of the area's own shape, so that each looks like the
+/// one picture that fills the area, only smaller. `None` when there is no room for them.
+pub fn side_by_side(area: (u32, u32), gutter: u32) -> Option<[PixelRect; 2]> {
+    let width = area.0.checked_sub(gutter)? / 2;
+    if width == 0 || area.1 == 0 {
+        return None;
+    }
+    let fit = fit_rect(area, (width, area.1));
+    let left = PixelRect {
+        height: fit.height.max(1),
+        ..fit
+    };
+    let right = PixelRect {
+        x: (area.0 - width) as i32,
+        ..left
+    };
+    Some([left, right])
+}
+
 /// Affine map from output uv (top-left origin, over the displayed picture) to source
 /// texture uv: `u = a·qx + b·qy + tx`, `v = c·qx + d·qy + ty`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,6 +132,39 @@ pub fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_pictures_share_the_area_with_a_gutter() {
+        let rect = |x, y, width, height| PixelRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let halves = side_by_side((1928, 1080), 8).unwrap();
+        assert_eq!(halves, [rect(0, 271, 960, 538), rect(968, 271, 960, 538)]);
+        for area in [(1280, 720), (641, 361), (300, 900), (2000, 90), (12, 3)] {
+            for gutter in [0, 1, 8, 9] {
+                let [l, r] = side_by_side(area, gutter).unwrap();
+                assert_eq!((l.width, l.height, l.y), (r.width, r.height, r.y));
+                // Each at its edge, and an odd pixel goes to the gutter.
+                assert_eq!((l.x, r.x + r.width as i32), (0, area.0 as i32));
+                let between = r.x - l.width as i32 - gutter as i32;
+                assert!((0..=1).contains(&between), "{area:?} {gutter}: {between}");
+                // In the middle, whole, and of the area's shape to the nearest pixel.
+                let below = area.1 as i32 - l.y - l.height as i32;
+                assert!(l.y >= 0 && (0..=1).contains(&(below - l.y)), "{l:?}");
+                let height = f64::from(l.width) * f64::from(area.1) / f64::from(area.0);
+                assert!((f64::from(l.height) - height).abs() <= 0.5 || l.height == 1);
+            }
+        }
+        for (area, gutter) in [((8, 8), 8), ((9, 8), 8), ((4, 8), 8), ((0, 0), 0)] {
+            assert_eq!(side_by_side(area, gutter), None, "{area:?}");
+        }
+        assert_eq!(side_by_side((100, 0), 8), None);
+        let huge = side_by_side((u32::MAX, u32::MAX), 1).unwrap();
+        assert_eq!(huge[0].width, u32::MAX / 2);
+    }
 
     #[test]
     fn placement_fits_the_displayed_shape_and_reads_the_visible_texels() {

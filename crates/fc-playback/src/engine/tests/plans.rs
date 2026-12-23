@@ -77,7 +77,7 @@ impl Tl {
         .clips[0]
     }
 
-    fn generator(&mut self, t: usize, generator: Generator, at: i64, frames: i64) -> ClipId {
+    pub fn generator(&mut self, t: usize, generator: Generator, at: i64, frames: i64) -> ClipId {
         self.edit(Edit::PlaceGenerator {
             tracks: vec![self.v[t]],
             placement: Placement::Overwrite(RATE.time_of_frame(at)),
@@ -121,7 +121,11 @@ impl Tl {
     }
 
     pub fn set(&self, r: &Rig) {
-        r.engine.set_timeline(self.seq(), self.names());
+        self.set_in(&r.engine);
+    }
+
+    pub fn set_in(&self, engine: &Engine) {
+        engine.set_timeline(self.seq(), self.names());
     }
 
     /// The layers frame `n` has to be drawn with, from the timeline's own composite query.
@@ -173,7 +177,7 @@ impl Tl {
     }
 }
 
-fn title(text: &str) -> Generator {
+pub(super) fn title(text: &str) -> Generator {
     let mut spec = TitleSpec::new(Template::LowerThird, [text, "Guide"]);
     spec.fade_in = Time::ZERO;
     spec.fade_out = Time::ZERO;

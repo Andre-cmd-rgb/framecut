@@ -27,6 +27,7 @@ mod anything;
 mod devices;
 mod history;
 mod paced;
+mod pair;
 mod plans;
 mod quitting;
 mod waiting;

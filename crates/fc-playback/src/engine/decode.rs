@@ -15,6 +15,7 @@ use fc_media::{DecodeControl, DecodePreferences, GpuDevice, HardwarePreference};
 use fc_power::{PowerProfile, Pressure, composition_limits};
 
 use super::opener::{Lookup, Reply, Waited, lut_loop, opener_loop};
+use super::pair::PairJob;
 use super::stage::Stage;
 use super::{Inflight, Queued, Shared, State, restart_at_clock};
 use crate::clock::Clock;
@@ -26,6 +27,8 @@ use crate::plan::{
 use crate::resolve::SourceResolver;
 use crate::sink::{SinkError, VideoSink};
 use crate::trace::{Fate, Interaction, Names};
+
+mod pair;
 
 pub(super) fn decode_loop(shared: &Arc<Shared>, titles: &TitlePrep) {
     std::thread::scope(|scope| {
@@ -115,6 +118,8 @@ enum Work {
     /// Video can't be seen: the pictures kept to show again go.
     Forget,
     Frame(Job),
+    /// One of two frames shown side by side.
+    PairSide(PairJob),
 }
 
 /// Cancelled in the middle of a frame.
@@ -259,6 +264,9 @@ impl<'a> Decoder<'a> {
                 Work::Frame(job) => {
                     self.frame(job, &timeline, &program, &mut eval, &mut horizon);
                 }
+                Work::PairSide(job) => {
+                    self.pair_side(job, &timeline, &program, &mut eval, &mut horizon);
+                }
                 other => self.upkeep(other),
             }
         }
@@ -290,6 +298,9 @@ impl<'a> Decoder<'a> {
                     seq,
                     resolver,
                 }));
+            }
+            if let Some(job) = st.next_of_pair(shared) {
+                return Work::PairSide(job);
             }
             if let Some(job) = self.next_frame(&mut st) {
                 return Work::Frame(job);
@@ -392,7 +403,7 @@ impl<'a> Decoder<'a> {
             }
             Work::Sweep => self.sweep(),
             Work::Forget => self.pool.retain_pictures(|_| false),
-            Work::Exit | Work::Timeline(_) | Work::Frame(_) => {}
+            Work::Exit | Work::Timeline(_) | Work::Frame(_) | Work::PairSide(_) => {}
         }
     }
 
@@ -563,6 +574,19 @@ impl<'a> Decoder<'a> {
 
     // -- frames ----------------------------------------------------------------------------
 
+    /// Starts `run` at frame `index`, unless this thread is in it already.
+    fn enter_run(&mut self, run: u64, index: i64, program: &Arc<Program>, horizon: &mut Horizon) {
+        if self.run != Some(run) {
+            self.run = Some(run);
+            self.pool.begin(program.id(), run);
+            horizon.seed(run, index);
+            self.upcoming.clear();
+            self.handed.clear();
+            self.skipped = 0;
+            self.look_for_luts(program);
+        }
+    }
+
     /// Decodes and publishes one frame. Stops early, publishing nothing, once its control is
     /// cancelled: around resolving media, opening a decoder and between decoded pictures.
     fn frame(
@@ -575,15 +599,7 @@ impl<'a> Decoder<'a> {
     ) {
         let timer = &self.shared.timer;
         let start = timer.now();
-        if self.run != Some(job.run) {
-            self.run = Some(job.run);
-            self.pool.begin(program.id(), job.run);
-            horizon.seed(job.run, job.index);
-            self.upcoming.clear();
-            self.handed.clear();
-            self.skipped = 0;
-            self.look_for_luts(program);
-        }
+        self.enter_run(job.run, job.index, program, horizon);
         self.skipped += job.skipped;
         if self.target.is_none() || self.target_gen != job.target_gen {
             self.target_gen = job.target_gen;
@@ -946,7 +962,8 @@ impl<'a> Decoder<'a> {
         let slots: Vec<Arc<Slot>> = {
             let st = self.shared.lock();
             let queued = st.queue.iter().map(|q| &q.slot);
-            queued.chain(&st.on_air).cloned().collect()
+            let paired = st.pair.iter().flat_map(|p| p.slots());
+            queued.chain(&st.on_air).chain(paired).cloned().collect()
         };
         let looks = self.stage.as_ref().map(|s| Arc::clone(&s.looks));
         for slot in &slots {
