@@ -16,7 +16,6 @@
 //! and the marks, and the timeline keeps the same time in view.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, Time, TrackId};
 use fc_timeline::{Edit, NewClip, Project, Sequence, Track, TrackKind};
@@ -392,7 +391,6 @@ pub(crate) fn placement_onto(
     let there = after(project, seq, &edits).map_err(because)?;
     let mut heard = Cow::Borrowed(parts);
     let mut music = None;
-    let mut theirs = HashSet::new();
     let (track, kind) = match onto {
         Onto::Free => {
             // What is only sound goes over the music track, as asked: only pictures bring sound
@@ -408,8 +406,6 @@ pub(crate) fn placement_onto(
             music = first_of(Streams::SOUND).ok().flatten();
             let shown = parts.iter().position(|(s, _)| s.video).unwrap_or(0);
             let track = first_of(Streams::PICTURE).map_err(|why| words((shown, why)))?;
-            let shots = track.and_then(|id| there.track(id)).map(Track::clips);
-            theirs.extend(shots.into_iter().flatten().filter_map(|c| c.link));
             (track, TrackKind::Video)
         }
         // One that isn't there is refused by the edit.
@@ -427,7 +423,7 @@ pub(crate) fn placement_onto(
     let beside = kind == TrackKind::Video && heard.iter().any(|(s, _)| s.audio);
     let mut sound = None;
     if beside {
-        sound = sound_track(&there, track, &heard, place, theirs);
+        sound = sound_track(&there, track, &heard, place);
         if sound.is_none() {
             adds.push(add(TrackKind::Audio));
         }
