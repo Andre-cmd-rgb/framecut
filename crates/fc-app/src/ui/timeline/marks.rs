@@ -243,10 +243,13 @@ impl Workspace {
                 }
             }
         }
-        for &clip in refused {
-            if let (Some(row), Some(c)) = (row(clip), seq.clip(clip)) {
-                let bar = cut_bar(scale.x_of(c.timeline_end()), row.clips());
-                marks.bars.push((bar, theme.error));
+        // As many as there are cuts, when a command was used on the whole film.
+        for (track, clip) in seq.clips_of(refused) {
+            let x = scale.x_of(clip.timeline_end());
+            if (-1.0..=lanes_w + 1.0).contains(&x)
+                && let Some(row) = rows.iter().find(|r| r.track == track.id())
+            {
+                marks.bars.push((cut_bar(x, row.clips()), theme.error));
             }
         }
         if let Some(Over::Cut(cut)) = self.held_tool().map(|drag| drag.over)

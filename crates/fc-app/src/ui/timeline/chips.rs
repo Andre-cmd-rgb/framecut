@@ -22,6 +22,8 @@ const CHIP_AUDIO_H: f32 = 10.0;
 /// Narrower than this, a chip is a tick of [`TICK_W`] at the cut.
 const CHIP_MIN_W: f64 = 9.0;
 const TICK_W: f32 = 3.0;
+/// What stays free between two ticks.
+const TICK_GAP: f32 = 2.0;
 /// A chip this wide names itself.
 const LABEL_MIN_W: f64 = 64.0;
 /// The grab zone at each end of a chip.
@@ -271,6 +273,31 @@ impl ChipPaint {
     }
 }
 
+/// The last tick drawn on a lane. Zoomed far out, a film's many transitions have less room than
+/// their ticks: drawn over each other they were one black bar along the clips.
+#[derive(Default)]
+pub(super) struct LaneTicks(Option<f32>);
+
+impl LaneTicks {
+    /// Whether `chip`, the next of its lane, is a tick without a gap to the one before. Those
+    /// that stand out are always drawn.
+    pub fn crowded(&mut self, chip: &ChipPaint) -> bool {
+        self.crowds(&chip.at, chip.look)
+    }
+
+    fn crowds(&mut self, at: &ChipBox, look: ChipLook) -> bool {
+        if !at.tick {
+            return false;
+        }
+        let near = |last: f32| (at.left - last).abs() < TICK_W + TICK_GAP;
+        if look == ChipLook::Normal && self.0.is_some_and(near) {
+            return true;
+        }
+        self.0 = Some(at.left);
+        false
+    }
+}
+
 /// The colors chips are drawn in.
 #[derive(Clone, Copy)]
 pub(super) struct ChipColors {
@@ -408,6 +435,30 @@ mod tests {
         };
         let span = (at(88), at(100), at(112));
         chip_box(scale, span, at(100), kind, 50.0, row, LANES_W)
+    }
+
+    /// Ticks keep a gap between them, but the selected one is never left out.
+    #[test]
+    fn crowded_ticks_are_left_out() {
+        let s = scale(0.02, 0.0);
+        let tick = |frame: i64| {
+            let span = (at(frame - 6), at(frame), at(frame + 6));
+            let video = TrackKind::Video;
+            chip_box(&s, span, at(frame), video, 0.0, VIDEO_ROW, LANES_W).unwrap()
+        };
+        let mut lane = LaneTicks::default();
+        // A dissolve every 2 px.
+        let mut drawn = Vec::new();
+        for i in 1..=7 {
+            let look = match i {
+                5 => ChipLook::Selected,
+                _ => ChipLook::Normal,
+            };
+            if !lane.crowds(&tick(100 * i), look) {
+                drawn.push(i);
+            }
+        }
+        assert_eq!(drawn, [1, 4, 5]);
     }
 
     /// At every zoom a chip covers its transition's span to the pixel, meets its clips' boxes

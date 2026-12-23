@@ -4,8 +4,8 @@
 //! into 8× within a second, and a held Space into a stutter, so repeats of those are told
 //! from presses. And with K held, J and L step single frames.
 //!
-//! A held key also cuts, or pastes a grade, a second time, when there is nothing left to do:
-//! that is not worth a message, which would replace the one about what was done.
+//! A held key also cuts, deletes, or pastes a grade, a second time, when there is nothing left
+//! to do: that is not worth a message, which would replace the one about what was done.
 //!
 //! macOS doesn't say when a key is let go of while Cmd is down. So for commands with Cmd, being
 //! held may only decide what is said, never whether the command runs.
@@ -16,7 +16,8 @@
 use gpui::{Action, Context, KeyUpEvent, KeystrokeEvent, Window};
 
 use crate::commands::{
-    CutClips, PasteGrade, PlayPause, ShuttleForward, ShuttleReverse, ShuttleStop,
+    CutClips, DeleteSelection, PasteGrade, PlayPause, RemoveMedia, RippleDelete, ShuttleForward,
+    ShuttleReverse, ShuttleStop,
 };
 use crate::workspace::Workspace;
 
@@ -39,6 +40,13 @@ impl HeldKeys {
     pub fn holds<A: Action>(&self) -> bool {
         self.0.iter().any(|(a, _)| *a == A::name_for_type())
     }
+
+    /// Whether a key that deletes was already down before this press.
+    pub fn holds_delete(&self) -> bool {
+        self.holds::<DeleteSelection>()
+            || self.holds::<RippleDelete>()
+            || self.holds::<RemoveMedia>()
+    }
 }
 
 impl Workspace {
@@ -59,6 +67,9 @@ impl Workspace {
             ShuttleForward::name_for_type(),
             CutClips::name_for_type(),
             PasteGrade::name_for_type(),
+            DeleteSelection::name_for_type(),
+            RippleDelete::name_for_type(),
+            RemoveMedia::name_for_type(),
         ];
         if let Some(action) = followed.into_iter().find(|f| *f == action) {
             self.held_keys.pressed(action, &e.keystroke.key);
@@ -79,6 +90,22 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_held_on_deletes_once() {
+        let mut keys = HeldKeys::default();
+        assert!(!keys.holds_delete());
+        for action in [
+            DeleteSelection::name_for_type(),
+            RippleDelete::name_for_type(),
+            RemoveMedia::name_for_type(),
+        ] {
+            keys.pressed(action, "delete");
+            assert!(keys.holds_delete(), "{action}");
+            keys.released("delete");
+            assert!(!keys.holds_delete(), "{action}");
+        }
+    }
 
     #[test]
     fn a_key_counts_as_held_until_it_is_let_go() {

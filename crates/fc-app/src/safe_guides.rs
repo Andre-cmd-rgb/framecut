@@ -81,12 +81,16 @@ fn guided(seq: &Sequence, clips: &[ClipId], playhead: Time, viewing: Viewing) ->
     if !(viewing.wanted && viewing.at_playhead && viewing.paused) {
         return None;
     }
-    let inside = |id: &ClipId| {
-        seq.clip(*id).is_some_and(|c| {
-            c.contains(playhead) && c.generator.as_ref().is_some_and(Generator::is_title)
-        })
-    };
-    clips.iter().copied().filter(inside).find(|id| {
+    // Asked for on every drawn frame, however much is selected: from the few clips under the
+    // playhead, not by looking up each selected one.
+    let mut inside: Vec<(usize, ClipId)> = seq
+        .tracks()
+        .filter_map(|t| t.clip_at(playhead))
+        .filter(|c| c.generator.as_ref().is_some_and(Generator::is_title))
+        .filter_map(|c| Some((clips.iter().position(|id| *id == c.id)?, c.id)))
+        .collect();
+    inside.sort_unstable();
+    inside.into_iter().map(|(_, id)| id).find(|id| {
         let picture = seq.composite_at(playhead);
         let mut drawn = picture.layers.iter().flat_map(|l| l.clips());
         drawn.any(|c| c.clip == *id)
@@ -285,6 +289,21 @@ mod tests {
         film.project.apply(0, hide).unwrap();
         assert!(!inside(&film, 72));
     }
+
+    /// Of two titles in one picture the one selected first has the guides, whichever track it
+    /// is on, and one that ended there has none.
+    #[test]
+    fn the_title_selected_first_has_the_guides() {
+        let mut film = film();
+        let spec = TitleSpec::new(Template::LowerThird, ["Amina Haddad"]);
+        let above = film.place(2, 3, 3, title_generator(&spec));
+        let title = film.title;
+        assert_eq!(film.title_at(&[title, above], 72), Some(title));
+        assert_eq!(film.title_at(&[above, title], 72), Some(above));
+        assert_eq!(film.title_at(&[title, above], 96), Some(above));
+        assert_eq!(film.title_at(&[above, title], 60), Some(title));
+    }
+
     #[test]
     fn guides_show_only_paused_at_the_playhead_and_if_wanted() {
         let film = film();

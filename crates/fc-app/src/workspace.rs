@@ -1363,6 +1363,17 @@ impl Workspace {
         if self.page == page {
             return;
         }
+        // A key changed the page while the mouse holds something: it would be dropped out of
+        // sight. A value a held key changes is made, as with anything else that happens then.
+        self.end_key_steps(cx);
+        self.cancel_drag(cx);
+        self.cancel_level(cx);
+        if self.scrubbing_source {
+            self.end_source_scrub();
+        }
+        if self.divider_drag.take().is_some() {
+            self.save_settings();
+        }
         let before = self.effective_viewer();
         self.page = page;
         if self.effective_viewer() != before {
@@ -1395,6 +1406,9 @@ impl Workspace {
             self.source_transport.seek(Time::ZERO);
         }
         self.verify_when_opened(id);
+        // One selection at a time: `Del` after a click here isn't about the clip selected on
+        // the timeline before.
+        self.selection.clear();
         self.set_viewer_mode(ViewerMode::Source, cx);
         cx.notify();
     }
@@ -1785,7 +1799,10 @@ impl Workspace {
                 transition,
                 with_linked,
             },
-            TimelineSelection::None | TimelineSelection::EditPoint { .. } => return,
+            TimelineSelection::None | TimelineSelection::EditPoint { .. } => {
+                self.say_nothing_to_delete(cx);
+                return;
+            }
         };
         if self.apply_edit(edit, cx).is_some() {
             self.selection.clear();
@@ -1805,10 +1822,19 @@ impl Workspace {
             .map(|clip| Edit::RippleDelete { clip, with_linked })
             .collect();
         let Some(edit) = one_step(edits) else {
+            self.say_nothing_to_delete(cx);
             return;
         };
         if self.apply_edit(edit, cx).is_some() {
             self.selection.clear();
+        }
+    }
+
+    fn say_nothing_to_delete(&mut self, cx: &mut Context<Self>) {
+        // Held on, the key had something to delete before.
+        if !self.held_keys.holds_delete() {
+            let text = "Select the clips to delete on the timeline first";
+            self.show_message(text, true, cx);
         }
     }
 
@@ -1863,8 +1889,15 @@ impl Workspace {
         } else {
             width / 2.0
         };
-        self.tl.scale.zoom_around(factor, anchor);
+        self.zoom_timeline(factor, anchor, width);
         cx.notify();
+    }
+
+    /// Zooms the timeline, `width` wide, around `anchor`: out until all of the film shows.
+    pub(crate) fn zoom_timeline(&mut self, factor: f64, anchor: f64, width: f64) {
+        let film = self.sequence().duration();
+        let narrowest = self.tl.scale.narrowest(film, width);
+        self.tl.scale.zoom_around(factor, anchor, narrowest);
     }
 
     pub fn zoom_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {

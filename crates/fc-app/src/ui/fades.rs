@@ -108,6 +108,13 @@ impl FadePaint {
         }
     }
 
+    /// Whether there is room for a handle: not on the thousands of clips of a long film in view.
+    pub fn has_handles(&self) -> bool {
+        self.edges()
+            .iter()
+            .any(|(_, fade)| fade.is_some_and(|f| f.handle.is_some()))
+    }
+
     /// The right side of the fade in's handle.
     pub fn first_handle(&self) -> Option<f32> {
         self.fade_in?.handle.map(|x| x + HANDLE / 2.0)
@@ -237,8 +244,8 @@ impl FadeHandles {
 }
 
 impl Workspace {
-    /// The handles over the painted lanes: `clips` are those that take presses, with their
-    /// boxes and fades.
+    /// The handles over the painted lanes: `clips` are those that take presses and have room for
+    /// handles, with their boxes and fades.
     pub(crate) fn fade_handles(
         &self,
         clips: Vec<(Bounds<Pixels>, FadePaint)>,
@@ -537,9 +544,11 @@ mod tests {
         assert_eq!(p.fade_in.unwrap().handle, Some(40.0 + 48.0));
         assert_eq!(p.fade_out.unwrap().handle, Some(440.0 - 4.0));
         assert_eq!(p.ramps().collect::<Vec<_>>(), [(40.0, 88.0)]);
+        assert!(p.has_handles());
         // A clip narrower than 48 px has none, but still shows its fade.
         let p = paint(&fades, TrackKind::Video, 20, 11);
         assert_eq!(p.fade_in.unwrap().handle, None);
+        assert!(!p.has_handles());
         assert_eq!(p.ramps().count(), 1);
         assert!(
             paint(&fades, TrackKind::Video, 20, 12)

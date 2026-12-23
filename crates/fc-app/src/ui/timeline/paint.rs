@@ -75,6 +75,30 @@ pub(super) fn clip_box(
     })
 }
 
+/// The last pixel of a lane that was painted. Zoomed far out, many clips share one: the first
+/// of those that look the same stands for all of them, and a selected one is not painted over.
+#[derive(Default)]
+pub(super) struct LanePixel(Option<(f32, bool, [bool; 3])>);
+
+impl LanePixel {
+    /// Whether the clip in `b`, the next of its lane, has nothing to add to a pixel already
+    /// painted: a clip with the same `look`, or a selected one, has it.
+    pub fn covers(&mut self, b: &ClipBox, selected: bool, look: [bool; 3]) -> bool {
+        if b.width > 1.0 {
+            self.0 = None;
+            return false;
+        }
+        if let Some((left, by_selected, last)) = self.0
+            && left == b.left
+            && (by_selected || (!selected && look == last))
+        {
+            return true;
+        }
+        self.0 = Some((b.left, selected, look));
+        false
+    }
+}
+
 /// One clip as the lanes paint it, worked out when the lanes are rebuilt.
 pub(super) struct ClipPaint {
     pub id: ClipId,
@@ -520,6 +544,33 @@ mod tests {
     use super::super::VIDEO_ROW;
     use super::*;
     use fc_core::FrameRate;
+
+    /// All of a long film in view: what is painted depends on the pixels, not on the clips.
+    #[test]
+    fn clips_in_one_pixel_are_painted_once() {
+        let rate = FrameRate::FPS_24;
+        let mut scale = TimeScale::new(rate);
+        let shot = Time::from_secs_int(3);
+        let painted = |scale: &TimeScale, clips: i64, special: i64| {
+            let mut pixel = LanePixel::default();
+            let shown = |i: &i64| {
+                let start = Time::from_secs_int(3 * i);
+                clip_box(scale, start, shot, TrackKind::Video, 1275.0, VIDEO_ROW)
+                    .is_some_and(|b| !pixel.covers(&b, *i == special, [false; 3]))
+            };
+            (0..clips).filter(shown).collect::<Vec<_>>()
+        };
+        scale.fit(Time::from_secs_int(3 * 5000), 1275.0);
+        let all = painted(&scale, 5000, 2501);
+        assert!((1200..=1280).contains(&all.len()), "{}", all.len());
+        assert!(all.contains(&2501), "a selected one shows");
+        let px = |i: i64| scale.x_of(Time::from_secs_int(3 * i)).round();
+        let over = all.iter().find(|i| **i > 2501 && px(**i) == px(2501));
+        assert_eq!(over, None, "and is not painted over");
+        // Clips with a pixel of their own all show.
+        scale.fit(Time::from_secs_int(3 * 300), 1275.0);
+        assert_eq!(painted(&scale, 300, 0).len(), 300);
+    }
 
     #[test]
     fn touching_clips_show_their_cut_and_heads_need_room() {

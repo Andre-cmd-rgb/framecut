@@ -253,6 +253,12 @@ impl Workspace {
         let Some(track) = self.focus_track() else {
             return;
         };
+        // From a double click on another track's name, the field hears too late that the
+        // keyboard left it.
+        if let Some(typed) = self.tl.edit.renaming.take() {
+            let name = typed_name(typed.input.read(cx).text());
+            self.name_track(typed.track, name, cx);
+        }
         let name = self
             .sequence()
             .track(track)
@@ -295,10 +301,14 @@ impl Workspace {
             window.focus(&self.editor_focus, cx);
         }
         cx.notify();
+        if let Some(name) = renamed {
+            self.name_track(track, name, cx);
+        }
+    }
+
+    fn name_track(&mut self, track: TrackId, name: Option<String>, cx: &mut Context<Self>) {
         let was = self.sequence().track(track).map(|t| t.name());
-        if let Some(name) = renamed
-            && was.is_some_and(|was| was != name.as_deref())
-        {
+        if was.is_some_and(|was| was != name.as_deref()) {
             self.apply_edit(Edit::RenameTrack { track, name }, cx);
         }
     }

@@ -940,6 +940,7 @@ impl Workspace {
         let hint = |text: &'static str, keys: Option<String>| {
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_1p5()
                 .child(text)

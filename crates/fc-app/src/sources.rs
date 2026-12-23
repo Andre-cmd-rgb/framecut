@@ -168,6 +168,10 @@ impl Workspace {
     /// Takes the clips selected in the media browser out of the project, as one undo step.
     /// Their files stay where they are. Those the timeline uses are refused by name.
     pub fn remove_media(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        // A key held on removed what it was pressed for: not the clips selected after that.
+        if self.held_keys.holds_delete() {
+            return;
+        }
         let chosen = self.chosen_media();
         let name = |id: MediaId| {
             self.media_item(id)
