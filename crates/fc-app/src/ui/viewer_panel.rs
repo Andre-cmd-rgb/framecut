@@ -327,8 +327,7 @@ impl Workspace {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        viewer_cell.set(bounds);
-                        surface.update_bounds(bounds, window)
+                        viewer_cell.set(surface.update_bounds(bounds, window));
                     },
                     |_, _, _, _| {},
                 )
