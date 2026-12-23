@@ -280,6 +280,8 @@ impl<F: Fn() + Send + Sync + 'static> MediaProvider for OnValidation<F> {
         spec: &WriterSpec,
         prefs: &EncodePreferences,
     ) -> Result<Box<dyn MediaWriter>, MediaError> {
+        // Or finishing would move the whole file to make room for its index.
+        assert_eq!(prefs.pictures, Some(3), "it knows how long the film is");
         self.inner.create_writer(path, spec, prefs)
     }
 }

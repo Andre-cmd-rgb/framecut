@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fc_core::{FrameRate, Rational, Time};
+use fc_core::{FrameRate, Rational, Rounding, Time, TimeBase};
 use fc_ffmpeg::FfmpegProvider;
 use fc_media::{
     AudioCodec, AudioEncoding, AudioFormat, ChromaSubsampling, ColorPrimaries, ColorRange,
@@ -438,8 +438,8 @@ fn hardware_preference_is_honored() {
     );
 }
 
-/// Top-level box types of an MP4 or MOV file, in order.
-fn top_level_boxes(path: &Path) -> Vec<String> {
+/// Top-level box types of an MP4 or MOV file, in order, with where they start.
+fn top_level_boxes(path: &Path) -> Vec<(String, usize)> {
     let data = std::fs::read(path).unwrap();
     let mut boxes = Vec::new();
     let mut at = 0usize;
@@ -451,7 +451,7 @@ fn top_level_boxes(path: &Path) -> Vec<String> {
             0 => (data.len() - at) as u64,
             s => s,
         };
-        boxes.push(kind);
+        boxes.push((kind, at));
         if size < 8 {
             break;
         }
@@ -474,10 +474,79 @@ fn fast_start_puts_the_index_first() {
         let path = out_dir().join(format!("faststart-{fast}.mov"));
         write(&path, &s, 12, [0.5, 0.5, 0.5]).unwrap();
         let boxes = top_level_boxes(&path);
-        let moov = boxes.iter().position(|b| b == "moov").expect("moov");
-        let mdat = boxes.iter().position(|b| b == "mdat").expect("mdat");
-        assert_eq!(moov < mdat, fast, "{boxes:?}");
+        let at = |kind| boxes.iter().find(|b| b.0 == kind).expect(kind).1;
+        assert_eq!(at("moov") < at("mdat"), fast, "{boxes:?}");
         check_file(&path, &s, 12);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// With the number of pictures known, finishing only fills in the index: a film's gigabytes
+/// aren't read and written once more, for minutes in which nobody can cancel. Whatever the
+/// index has to list fits its room, and the file takes nothing that wouldn't.
+#[test]
+fn the_index_of_a_known_number_of_pictures_has_its_room_at_the_front() {
+    let prores = VideoCodec::ProRes(ProResProfile::Proxy);
+    let reg = registry();
+    for (codec, chroma, depth, pictures) in [
+        (prores, ChromaSubsampling::Cs422, 10, 1),
+        (prores, ChromaSubsampling::Cs422, 10, 7),
+        (VideoCodec::H264, ChromaSubsampling::Cs420, 8, 2000),
+        (VideoCodec::Hevc, ChromaSubsampling::Cs420, 8, 500),
+    ] {
+        let mut s = spec(codec, 320, 184, depth, chroma);
+        s.video.frame_rate = FrameRate::new(24_000, 1001);
+        if !reg
+            .probe_encoder(&s.video, &Default::default())
+            .is_available()
+        {
+            eprintln!("skipping {codec}: no encoder");
+            continue;
+        }
+        let path = out_dir().join(format!("room-{pictures}.{}", s.container.extension()));
+        let prefs = EncodePreferences {
+            max_threads: 2,
+            pictures: Some(pictures),
+            ..Default::default()
+        };
+        let mut w = reg.create_writer(&path, &s, &prefs).unwrap();
+        let pixels = solid(320, 184, [0.5, 0.4, 0.3]);
+        let picture = Rgba16Picture {
+            width: 320,
+            height: 184,
+            pixels: &pixels,
+        };
+        let time = |n: u64| s.video.frame_rate.time_of_frame(n as i64);
+        let second = TimeBase::new(1, 48_000);
+        for n in 0..pictures {
+            w.write_video(time(n), picture).unwrap();
+            let samples =
+                time(n + 1).to_ticks(second, Rounding::Up) - time(n).to_ticks(second, Rounding::Up);
+            w.write_audio(&vec![0.0; samples as usize * 2]).unwrap();
+        }
+        // More than was said is refused, and harms nothing.
+        let more = w.write_video(time(pictures), picture);
+        assert!(matches!(more, Err(MediaError::Unsupported(_))), "{more:?}");
+        let more = w.write_audio(&vec![0.0; 48_000]);
+        assert!(matches!(more, Err(MediaError::Unsupported(_))), "{more:?}");
+
+        let on_disk = std::fs::read(&path).unwrap();
+        let before = on_disk.windows(4).position(|w| w == b"mdat");
+        w.finish().unwrap();
+        let boxes = top_level_boxes(&path);
+        let kinds: Vec<&str> = boxes.iter().map(|b| b.0.as_str()).collect();
+        assert!(kinds.starts_with(&["ftyp", "moov", "free"]), "{kinds:?}");
+        let (last, at) = boxes.last().unwrap();
+        assert_eq!(last, "mdat");
+        // The first pictures of a short film may not be on the disk yet.
+        match before {
+            Some(before) => assert_eq!(before, at + 4, "{codec}: the pictures moved"),
+            None => assert!(pictures < 10, "{codec}: nothing written yet"),
+        }
+        let desc = FfmpegProvider::new().probe(&path).unwrap();
+        let (vs, _) = desc.video().unwrap();
+        assert_eq!(vs.frame_count, Some(pictures), "{codec}");
+        assert_eq!(vs.duration, Some(time(pictures)), "{codec}");
         let _ = std::fs::remove_file(path);
     }
 }
