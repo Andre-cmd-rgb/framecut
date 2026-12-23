@@ -159,6 +159,23 @@ fn edit_point_at(
         .or_else(|| seq.tracks_of(TrackKind::Audio).find_map(on))
 }
 
+/// The clip a trim to `at` means: the one there on track `focus`, unless another clip there is
+/// selected and that one isn't.
+fn clip_to_trim(
+    seq: &Sequence,
+    selection: &TimelineSelection,
+    focus: Option<TrackId>,
+    at: Time,
+) -> Option<ClipId> {
+    let focused = focus.and_then(|t| seq.track(t)?.clip_at(at)).map(|c| c.id);
+    if focused.is_some_and(|c| selection.contains_clip(c)) {
+        return focused;
+    }
+    let mut there = seq.tracks().filter_map(|t| t.clip_at(at)).map(|c| c.id);
+    let selected = there.find(|c| selection.contains_clip(*c));
+    selected.or(focused)
+}
+
 impl Workspace {
     /// The two modes, at the left of the timeline's header.
     pub(super) fn mode_switch(
@@ -430,7 +447,8 @@ impl Workspace {
         self.nudge(LONG_NUDGE, cx);
     }
 
-    /// Trims the clip under the playhead on the focus track to the playhead.
+    /// Trims the clip under the playhead to the playhead: the selected one, else the one on
+    /// the focus track.
     fn trim_to_playhead(&mut self, edge: Edge, ripple: bool, cx: &mut Context<Self>) {
         if self.tl.drag.is_some() {
             return;
@@ -438,8 +456,7 @@ impl Workspace {
         let at = self.live_time(ViewerMode::Timeline);
         let track = self.focus_track();
         let seq = self.sequence();
-        let under = track.and_then(|t| seq.track(t)?.clip_at(at)).map(|c| c.id);
-        let Some(clip) = under else {
+        let Some(clip) = clip_to_trim(seq, &self.selection, track, at) else {
             let track = track.map(|t| self.track_title(t)).unwrap_or_default();
             let text = format!("No clip under the playhead on {track}.");
             return self.show_message(text, true, cx);
@@ -499,6 +516,35 @@ mod tests {
         let v1 = p.sequence(0).unwrap().tracks_of(TrackKind::Video).next();
         let ids = v1.unwrap().clips().iter().map(|c| c.id).collect();
         (p, ids)
+    }
+
+    /// Music that was just appended is selected, on a track the keyboard isn't on.
+    #[test]
+    fn a_trim_to_the_playhead_takes_the_selected_clip_there() {
+        let (p, _) = demo();
+        let seq = p.sequence(0).unwrap();
+        let track = |kind| seq.tracks_of(kind).next().unwrap();
+        let (video, sound) = (track(TrackKind::Video), track(TrackKind::Audio));
+        let at = video.clips()[0]
+            .timeline_start
+            .max(sound.clips()[0].timeline_start);
+        let on = |t: &fc_timeline::Track| t.clip_at(at).unwrap().id;
+        let trimmed =
+            |selection: &TimelineSelection, at| clip_to_trim(seq, selection, Some(video.id()), at);
+        let one = |clip| TimelineSelection::Clips(vec![clip]);
+        assert_eq!(trimmed(&one(on(sound)), at), Some(on(sound)));
+        assert_eq!(trimmed(&TimelineSelection::None, at), Some(on(video)));
+        let both = TimelineSelection::Clips(vec![on(sound), on(video)]);
+        assert_eq!(
+            trimmed(&both, at),
+            Some(on(video)),
+            "the focus track's first"
+        );
+        // Selected, but somewhere else.
+        let elsewhere = one(video.clips()[1].id);
+        assert_eq!(trimmed(&elsewhere, at), Some(on(video)));
+        let end = seq.tracks().map(|t| t.end()).max().unwrap();
+        assert_eq!(trimmed(&one(on(sound)), end), None);
     }
 
     /// Applies the nudge of `selection`: the project after it.

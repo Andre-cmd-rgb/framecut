@@ -38,6 +38,8 @@ pub struct ImportProgress {
     /// New clips, and files the project already had (also as a copy elsewhere).
     added: usize,
     known: usize,
+    /// How many of them end before they should.
+    incomplete: usize,
     /// Copies of sources the project is missing: where they were found.
     pub found_lost: Vec<(MediaId, PathBuf)>,
     pub stopping: bool,
@@ -149,6 +151,7 @@ impl Imports {
             read: 0,
             added: 0,
             known: 0,
+            incomplete: 0,
             found_lost: Vec::new(),
             stopping: false,
         });
@@ -179,6 +182,13 @@ impl Imports {
             } else {
                 j.known += 1;
             }
+        }
+    }
+
+    /// A clip that `job` read ends before it should.
+    pub fn incomplete(&mut self, job: u64) {
+        if let Some(j) = self.job(job) {
+            j.incomplete += 1;
         }
     }
 
@@ -266,10 +276,15 @@ pub fn import_message(job: &ImportProgress, s: &ImportSummary) -> (String, bool)
             }
         }
     }
+    match job.incomplete {
+        0 => {}
+        1 => text.push_str(" \u{b7} 1 file is incomplete"),
+        n => text.push_str(&format!(" \u{b7} {n} files are incomplete")),
+    }
     if s.failed > 0 {
         text.push_str(&format!(" \u{b7} {} could not be read", s.failed));
     }
-    (text, nothing && !s.cancelled)
+    (text, (nothing && !s.cancelled) || job.incomplete > 0)
 }
 
 impl Workspace {
@@ -504,6 +519,7 @@ mod tests {
             read: added + known,
             added,
             known,
+            incomplete: 0,
             found_lost: Vec::new(),
             stopping: false,
         };
@@ -528,6 +544,17 @@ mod tests {
             (
                 "Everything in iphone is already in this project".to_string(),
                 false
+            )
+        );
+        let short = ImportProgress {
+            incomplete: 1,
+            ..job(2, 0)
+        };
+        assert_eq!(
+            import_message(&short, &plain),
+            (
+                "Imported 2 clips from iphone \u{b7} 1 file is incomplete".to_string(),
+                true
             )
         );
         let failed = ImportSummary {

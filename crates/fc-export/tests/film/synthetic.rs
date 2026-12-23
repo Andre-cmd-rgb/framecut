@@ -360,6 +360,11 @@ pub fn scratch(name: &str) -> PathBuf {
 
 /// Every picture of `path`, decoded in software.
 pub fn pictures(path: &Path) -> Vec<VideoFrame> {
+    decoded(path).collect()
+}
+
+/// The pictures of `path` one after another, for films too long to hold.
+pub fn decoded(path: &Path) -> impl Iterator<Item = VideoFrame> {
     let prefs = DecodePreferences {
         hardware: HardwarePreference::Avoid,
         max_threads: 2,
@@ -369,7 +374,7 @@ pub fn pictures(path: &Path) -> Vec<VideoFrame> {
     let provider = FfmpegProvider::new();
     let stream = provider.probe(path).unwrap().video().unwrap().0.index;
     let mut session = provider.open_video(path, stream, &prefs).unwrap();
-    std::iter::from_fn(|| session.next_frame().unwrap()).collect()
+    std::iter::from_fn(move || session.next_frame().unwrap())
 }
 
 /// The left channel of `path` from time zero.

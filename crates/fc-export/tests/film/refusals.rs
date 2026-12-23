@@ -389,6 +389,48 @@ fn everything_wrong_with_a_film_is_reported_at_once() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A copy that stopped halfway says it is as long as the whole file. What it still holds can be
+/// exported; what it lacks is named, instead of a frozen picture and silence.
+#[test]
+fn a_half_copied_original_is_refused_where_it_ends() {
+    let dir = scratch("half-copied");
+    let whole = small("whole.mov", 48).write(&dir);
+    let half = dir.join("half.mov");
+    let bytes = std::fs::read(&whole).unwrap();
+    std::fs::write(&half, &bytes[..bytes.len() * 3 / 5]).unwrap();
+    let found = providers().probe(&half).unwrap();
+    let last = found.cut_off().expect("it says where it ends");
+    let frames = RATE.frame_at(last, fc_core::Rounding::Down);
+    assert!((12..40).contains(&frames), "{frames} frames are left");
+
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let a1 = e.track(TrackKind::Audio);
+    let media = e.media(&half);
+    e.place(&[v1, a1], media, 0, 0, frames);
+    e.place(&[v1, a1], media, 0, 100, 48);
+    let (seq, ctx) = e.finish();
+    let mut job = job(&seq, &dir.join("film.mov"));
+    job.range = f(0)..f(frames);
+    let check = preflight(&job, &ctx, &CancelToken::new()).unwrap();
+    assert_eq!(check.problems, [], "all of this is there");
+
+    job.range = f(0)..f(148);
+    let problems = preflight(&job, &ctx, &CancelToken::new()).unwrap().problems;
+    let kinds: Vec<_> = problems.iter().map(|p| p.kind).collect();
+    // By time: the sound is refused for the clip as a whole.
+    assert_eq!(kinds, [ProblemKind::Sound, ProblemKind::Coverage]);
+    assert_eq!(problems[0].at, Some(f(100)));
+    let shown = RATE.frame_at(problems[1].at.unwrap(), fc_core::Rounding::Nearest);
+    assert!((0..=2).contains(&(shown - 100 - frames)), "frame {shown}");
+    for p in &problems {
+        let text = p.to_string();
+        assert!(text.starts_with("half.mov at "), "{text}");
+        assert!(text.contains("is incomplete: the file ends at "), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_output_is_checked_before_anything_is_written() {
     let dir = scratch("output");

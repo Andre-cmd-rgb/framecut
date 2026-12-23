@@ -839,17 +839,12 @@ impl Workspace {
         }
     }
 
-    /// What the viewer shows clips from: camera proxies are preferred, but a clip without a
-    /// usable one shows its original.
-    pub fn quality_label(&self) -> &'static str {
-        let proxy = || {
-            self.viewed_media()
-                .and_then(|m| self.resolver.previews_proxy(m, self.power.preview))
-        };
-        match self.effective_quality() {
-            Quality::Proxy if proxy() != Some(false) => "Camera proxy",
-            _ => "Original media",
-        }
+    /// What the picture in the viewer comes from: camera proxies are preferred, but a clip
+    /// without a usable one shows its original. `None` where no file's picture is shown: music,
+    /// a title, a gap, no clip.
+    pub fn quality_label(&self) -> Option<&'static str> {
+        self.resolver
+            .shown_from(self.viewed_media()?, self.power.preview)
     }
 
     /// The source of the picture under the viewer's playhead.
@@ -1295,6 +1290,7 @@ impl Workspace {
         }
         if page == Page::Color {
             self.inspector_tab = InspectorTab::Color;
+            self.show_grade_target(cx);
         } else if self.inspector_tab == InspectorTab::Color && page == Page::Edit {
             self.inspector_tab = InspectorTab::Cut;
         }

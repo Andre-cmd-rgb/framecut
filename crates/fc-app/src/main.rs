@@ -31,6 +31,8 @@ mod edit_preview;
 mod export_checks;
 mod export_queue;
 mod export_run;
+#[cfg(test)]
+mod film_test;
 mod grade;
 mod grading;
 mod held_keys;

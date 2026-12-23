@@ -101,6 +101,34 @@ pub struct ColorNote {
     pub text: String,
 }
 
+/// A file that ends before it should, as a copy that was interrupted does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Incomplete {
+    /// How long its picture (of music: its sound) goes on.
+    pub until: Time,
+    /// How long it should be, if the file says so.
+    pub whole: Option<Time>,
+    /// Its picture is there, and only sound is missing from some point on.
+    pub only_sound: bool,
+}
+
+impl Incomplete {
+    /// What the browser and an export say about it.
+    pub fn explanation(&self, name: &str) -> String {
+        let until = crate::timecode::short_duration(self.until);
+        let whole = self.whole.map(crate::timecode::short_duration);
+        let what = match whole.filter(|w| *w != until) {
+            _ if self.only_sound => format!("its sound ends at {until}"),
+            Some(whole) => format!("only the first {until} of {whole} are there"),
+            None => format!("it breaks off at {until}"),
+        };
+        format!(
+            "{name} is incomplete: {what}. A copy was probably interrupted. Copy the file again, \
+             then relink it."
+        )
+    }
+}
+
 /// One clip in the media browser.
 #[derive(Debug, Clone)]
 pub struct MediaItem {
@@ -108,8 +136,11 @@ pub struct MediaItem {
     pub id: MediaId,
     pub path: PathBuf,
     pub name: String,
-    /// Unknown until the catalog has probed the file.
+    /// Unknown until the catalog has probed the file. Of an [`incomplete`](Self::incomplete)
+    /// one, what can be used.
     pub duration: Option<Time>,
+    /// The file ends before it should.
+    pub incomplete: Option<Incomplete>,
     /// Recording day, `YYYY-MM-DD`, used for grouping.
     pub day: String,
     /// For example "Camera proxy", "Proxy queued", "No proxy". Empty until it is known.
@@ -131,6 +162,7 @@ impl MediaItem {
             name: crate::project_file::name_of(&path),
             path,
             duration: None,
+            incomplete: None,
             day: UNKNOWN_DAY.into(),
             proxy_status: String::new(),
             state: SourceState::default(),
@@ -138,6 +170,13 @@ impl MediaItem {
             has_audio: true,
             color: None,
         }
+    }
+
+    /// What is wrong with the file and what to do, if anything is.
+    pub fn problem(&self) -> Option<String> {
+        self.state
+            .explanation(&self.name)
+            .or_else(|| self.incomplete.as_ref().map(|i| i.explanation(&self.name)))
     }
 
     /// Whether it is known to be music or another recording without a picture.
@@ -158,9 +197,10 @@ impl MediaItem {
         let length = self
             .duration
             .map_or_else(|| "--:--".to_string(), crate::timecode::short_duration);
-        let status = match self.state.label() {
-            Some(label) => label,
-            None => &self.proxy_status,
+        let status = match (self.state.label(), &self.incomplete) {
+            (Some(label), _) => label,
+            (None, Some(_)) => INCOMPLETE,
+            (None, None) => &self.proxy_status,
         };
         let mut text = length;
         if !status.is_empty() {
@@ -173,6 +213,9 @@ impl MediaItem {
         text
     }
 }
+
+/// What the browser calls a file that ends before it should.
+pub const INCOMPLETE: &str = "Incomplete file";
 
 /// Sources that can't be used, so their recording day was never read: they come first.
 const OFFLINE_DAY: &str = "!offline";
@@ -258,6 +301,34 @@ mod tests {
             day: day.into(),
             ..MediaItem::new(MediaId(1), name)
         }
+    }
+
+    #[test]
+    fn an_incomplete_file_says_what_is_left_of_it() {
+        let mut m = item("2026-08-05", "IMG_0123.MOV");
+        m.duration = Some(Time::from_secs_int(7));
+        m.proxy_status = "No proxy".into();
+        assert_eq!(m.problem(), None);
+        let mut i = Incomplete {
+            until: Time::from_secs_int(7),
+            whole: Some(Time::from_secs_int(12)),
+            only_sound: false,
+        };
+        m.incomplete = Some(i);
+        assert_eq!(m.detail(), "0:07 \u{b7} Incomplete file");
+        assert_eq!(
+            m.problem().unwrap(),
+            "IMG_0123 is incomplete: only the first 0:07 of 0:12 are there. A copy was probably \
+             interrupted. Copy the file again, then relink it."
+        );
+        i.whole = None;
+        assert!(i.explanation("Song").contains("it breaks off at 0:07"));
+        i.only_sound = true;
+        assert!(i.explanation("Song").contains("its sound ends at 0:07"));
+        // A file that is gone has a more urgent problem.
+        m.state = SourceState::Missing;
+        assert!(m.problem().unwrap().contains("not where it was"));
+        assert_eq!(m.detail(), "0:07 \u{b7} Missing");
     }
 
     #[test]

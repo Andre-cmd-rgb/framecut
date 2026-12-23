@@ -1,0 +1,87 @@
+//! Movies that were cut off and store their pictures out of order (B-frames), with and without
+//! an edit list. `tests/cut_off.rs` has the other files.
+
+use fc_core::Time;
+
+use crate::convert;
+use crate::testutil::{Clip, Container, Encoder, TempFile, at, packets};
+
+/// The place named is never after the first picture that is missing, so nothing is promised that
+/// isn't there, and hardly before it.
+#[test]
+fn pictures_stored_out_of_order_are_missing_from_the_first_one_on() {
+    let hevc = |params: &str| Clip::new(Encoder::Hevc).option("kvazaar-params", params);
+    let clips = [
+        ("in-order", Clip::new(Encoder::H264), 0),
+        ("deep", hevc("gop=8,period=16,owf=0"), 8),
+    ];
+    for (name, clip, reordered) in clips {
+        for hidden in [0, 5] {
+            let clip = Clip {
+                hidden,
+                ..clip.clone()
+            };
+            let Some(whole) = clip.write(&format!("cut-off-{name}-{hidden}")) else {
+                continue;
+            };
+            let probed = |path| crate::probe::probe(path, "test".into()).unwrap();
+            let desc = probed(&whole);
+            assert_eq!(desc.cut_off(), None);
+            let tb = desc.streams[0].time_base;
+            let all = packets(&whole, 0);
+            let bytes = std::fs::read(&*whole).unwrap();
+            let cut = TempFile::new(&format!("cut-off-{name}-{hidden}-part.mov"));
+            for p in &all {
+                // In the middle of this picture's data.
+                std::fs::write(&*cut, &bytes[..p.pos + p.size / 2]).unwrap();
+                let missing = all.iter().filter(|q| q.pos >= p.pos).map(|q| q.pts);
+                let missing = convert::time(missing.min().unwrap(), tb).unwrap();
+                let found = probed(&cut).streams[0].cut_off.expect("it is cut off");
+                let early = missing - found;
+                assert!(
+                    early >= Time::ZERO && early <= at(reordered),
+                    "{name}, {hidden} hidden: {found} for {missing}"
+                );
+            }
+        }
+    }
+}
+
+/// Why these aren't said to be cut off: what is left of them is a whole file, as long as its
+/// pictures go. The catalog takes a length the stream declares, or measures it as here.
+#[test]
+fn half_copied_streams_are_as_long_as_what_is_left() {
+    for container in [Container::Matroska, Container::MpegTs] {
+        let clip = Clip {
+            container,
+            frames: 96,
+            ..Clip::new(Encoder::H264)
+        };
+        let Some(whole) = clip.write(&format!("half-stream-{container:?}")) else {
+            return;
+        };
+        let bytes = std::fs::read(&*whole).unwrap();
+        let extension = whole.extension().unwrap().to_str().unwrap();
+        let cut = TempFile::new(&format!("half-stream-{container:?}-part.{extension}"));
+        std::fs::write(&*cut, &bytes[..bytes.len() * 3 / 5]).unwrap();
+        let desc = crate::probe::probe(&cut, "test".into()).unwrap();
+        assert_eq!(desc.cut_off(), None);
+        let stream = &desc.streams[0];
+        let start = stream.start.unwrap_or_default();
+        let length = match stream.duration {
+            Some(length) => length,
+            None => {
+                let times = crate::times::stream_times(&cut, 0, None).unwrap();
+                times.last + at(1) - start
+            }
+        };
+        let there = packets(&cut, 0).iter().map(|p| p.pts).max().unwrap();
+        let there = convert::time(there, stream.time_base).unwrap() + at(1) - start;
+        assert!(there > at(24) && there < at(72), "{there} of it is there");
+        let off = length - there;
+        assert!(
+            off <= at(1) && -off <= at(1),
+            "{container:?}: {length} for {there}"
+        );
+    }
+}

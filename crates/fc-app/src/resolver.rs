@@ -60,6 +60,14 @@ impl CatalogResolver {
         }
     }
 
+    /// What the picture of `media` would preview from under `ceiling`, if it has one to show.
+    pub fn shown_from(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<&'static str> {
+        Some(match self.previews_proxy(media, ceiling)? {
+            true => "Camera proxy",
+            false => "Original media",
+        })
+    }
+
     /// Whether `media` would preview from its proxy under `ceiling`.
     pub fn previews_proxy(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<bool> {
         self.preview(media, ceiling).map(|s| s.is_proxy)
@@ -352,6 +360,7 @@ mod tests {
         let r = CatalogResolver::build(&catalog, &profiles(), false);
         let id = catalog.entries().next().unwrap().id;
         assert!(r.preview(id, PreviewCeiling::ProxyAtViewerSize).is_none());
+        assert_eq!(r.shown_from(id, PreviewCeiling::ProxyAtViewerSize), None);
         assert!(r.original(id).is_none());
         for original in [false, true] {
             let sound = r.audio(id, original).expect("its sound");
@@ -378,6 +387,11 @@ mod tests {
         let catalog = catalog_of_files(&[(&original, Some(&proxy))]);
         let entry = catalog.entries().next().unwrap();
         assert!(entry.usable_proxy().is_some(), "{:?}", entry.proxy);
+        let full = PreviewCeiling::OriginalsAtViewerSize;
+        for (originals, label) in [(false, "Camera proxy"), (true, "Original media")] {
+            let r = CatalogResolver::build(&catalog, &profiles(), originals);
+            assert_eq!(r.shown_from(entry.id, full), Some(label));
+        }
         let r = CatalogResolver::build(&catalog, &profiles(), false);
         let shown = r
             .preview(entry.id, PreviewCeiling::ProxyAtViewerSize)
