@@ -443,7 +443,7 @@ impl Shared {
     }
 }
 
-/// Plays a timeline into a [`VideoSink`]. Dropping it stops and joins every thread.
+/// Plays a timeline into a [`VideoSink`]. Dropping it stops every thread.
 ///
 /// Control calls never wait for the decoder, the viewer or the audio device. The position
 /// and health listeners are called without engine locks held, so they may call back into the
@@ -452,9 +452,8 @@ pub struct Engine {
     /// Dropped (and its worker joined) before `shared`, which the worker calls back into.
     _titles: Arc<TitlePrep>,
     shared: Arc<Shared>,
-    present_thread: Option<JoinHandle<()>>,
-    /// The threads that read files: decode (which ends after its opener) and audio.
-    readers: Vec<JoinHandle<()>>,
+    /// Present, decode (which ends after its opener's) and audio.
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -593,8 +592,10 @@ impl Engine {
         Engine {
             _titles: titles,
             shared,
-            present_thread: Some(present_thread),
-            readers: std::iter::once(decode_thread).chain(audio_thread).collect(),
+            threads: [present_thread, decode_thread]
+                .into_iter()
+                .chain(audio_thread)
+                .collect(),
         }
     }
 
@@ -1111,17 +1112,19 @@ fn listen(shared: &Arc<Shared>, sink: &dyn VideoSink) {
     engine.target_changed();
 }
 
-/// How long the end of an engine waits for the threads that read files. Work in flight is
-/// cancelled, so they end within a call into a decoder, unless the system holds up a read.
+/// How long the end of an engine waits for its threads, all together. Work in flight is
+/// cancelled, so they end within a refresh of the display or a call into a decoder, unless the
+/// graphics driver hangs or the system holds up a read.
 const LEAVE_AFTER: Duration = Duration::from_secs(2);
 
 impl Drop for Engine {
-    /// Waits for the threads. The app does this when it quits, on its UI thread, and it has to:
-    /// a process that ends while its threads are inside a graphics driver or a codec library
-    /// can hang or crash. The present thread is in a draw at most (one refresh of the
-    /// display). The others may be reading from a network drive that is gone, which nothing
-    /// can interrupt and may take minutes: they are left behind after [`LEAVE_AFTER`], and
-    /// clean up on their own if the read ever ends.
+    /// Waits for the threads. The app does this when it quits or restarts the viewer, on its UI
+    /// thread, and it has to: a process that ends while its threads are inside a graphics driver
+    /// or a codec library can hang or crash. But a thread that never ends must not keep a closed
+    /// app running, with its files in use, or freeze an open one. One may be in a draw that a
+    /// hung driver never finishes, or reading from a network drive that is gone, which nothing
+    /// can interrupt: such a thread is left behind after [`LEAVE_AFTER`]. It holds everything it
+    /// uses, and cleans up on its own if the call ever ends.
     fn drop(&mut self) {
         {
             let mut st = self.shared.lock();
@@ -1131,11 +1134,8 @@ impl Drop for Engine {
         }
         self.shared.wake_all();
         self.shared.clock.shutdown();
-        if let Some(t) = self.present_thread.take() {
-            let _ = t.join();
-        }
-        if !ended_within(std::mem::take(&mut self.readers), LEAVE_AFTER) {
-            log::warn!("playback ends while a file is still being read (is its drive gone?)");
+        if !ended_within(std::mem::take(&mut self.threads), LEAVE_AFTER) {
+            log::warn!("playback ends while a drive or the graphics driver doesn't answer");
         }
     }
 }

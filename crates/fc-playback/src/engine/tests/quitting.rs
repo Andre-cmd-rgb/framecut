@@ -57,18 +57,17 @@ fn quitting_leaves_a_file_behind_that_never_opens() {
     all_closed(&counts);
 }
 
-/// The process must not end while a thread is inside the graphics driver.
 #[test]
-fn quitting_waits_for_a_draw_however_long_it_takes() {
+fn quitting_leaves_a_draw_behind_that_never_ends() {
     let r = rig();
     let (seq, resolver) = timeline(&[("a.mov", 6000)]);
     r.screen.gate.hold_from(0);
     r.engine.set_timeline(seq, resolver);
     wait_until("the draw", || r.screen.gate.waiting() == 1);
     let (screen, counts, quit) = quit(r);
-    let early = quit.recv_timeout(LEAVE_AFTER + Duration::from_millis(500));
-    assert!(early.is_err(), "it didn't wait");
-    screen.gate.open();
     quit.recv_timeout(PATIENCE).expect("quitting ends");
+    assert_eq!(screen.gate.waiting(), 1);
+    // The driver was reset: the thread cleans up.
+    screen.gate.open();
     all_closed(&counts);
 }
