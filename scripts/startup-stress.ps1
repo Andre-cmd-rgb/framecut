@@ -8,10 +8,20 @@
 # first frame), even ones share one (all of that is cached). The last ones (-PageHeap) run under
 # full page heap, where Windows stops the program at the very instruction that writes past a heap
 # block or uses one that was freed. That needs an administrator; without, they run as usual and
-# the output says so. Windows' settings are put back at the end.
+# the output says so.
 #
 # It can't hang: every wait has a limit, and after -LimitSec no launch starts any more. A computer
 # too slow for all of them passes with those it made, and the output says how many.
+#
+# Windows' settings are put back at the end, also after an error or Ctrl+C. If the PowerShell
+# window is closed in the middle or the computer goes off, they stay: every start of Framecut runs
+# under page heap (slow, and it takes far more memory), its crash dumps go to -Out, and Windows
+# shows no dialog when a program of this user crashes. This removes them (as an administrator):
+#   $k = 'Software\Microsoft\Windows\Windows Error Reporting'
+#   Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\framecut.exe' -Recurse
+#   Remove-Item "HKLM:\$k\LocalDumps\framecut.exe" -Recurse
+#   Remove-ItemProperty "HKCU:\$k" DontShowUI
+# "HKLM:\$k\LocalDumps" is left too if this computer had none; remove it if it is empty.
 #
 # .github/workflows/package.yml runs it on a fresh machine with the smoke test's movie:
 #   powershell -ExecutionPolicy Bypass -File scripts/startup-stress.ps1 -Dir <installation> `
@@ -54,9 +64,12 @@ $CloseLimit = 30
 # Under page heap every allocation takes a page of its own.
 $PageHeapStartLimit = 90
 
-$WerKey = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\framecut.exe'
+$DumpsKey = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+$WerKey = "$DumpsKey\framecut.exe"
 $HeapKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\framecut.exe'
 $UserWerKey = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting'
+# Framecut's own setting for crash dumps (off in the empty data folders: a launch removes it).
+$UserDumpKey = "$UserWerKey\LocalDumps\framecut.exe"
 $UserDumps = Join-Path $env:LOCALAPPDATA 'CrashDumps'
 
 Add-Type @"
@@ -97,11 +110,11 @@ function Get-SessionId([string]$session) {
     return ''
 }
 
-# Changes a registry key that must not exist yet, so that removing it puts everything back.
+# Sets up a registry key that must not exist yet, so that removing it puts everything back.
 # Returns whether it did.
 function Set-OwnKey([string]$key, [hashtable]$values, [string]$what) {
     if (Test-Path $key) {
-        Write-Note "$what is already set up on this computer ($key); left as it is"
+        Write-Note "$what is already set up on this computer ($key), maybe by a run that was cut off (see this script's header); left as it is"
         return $false
     }
     try {
@@ -115,6 +128,12 @@ function Set-OwnKey([string]$key, [hashtable]$values, [string]$what) {
         Write-Note "no $what`: $($_.Exception.Message)"
         if (Test-Path $key) { Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue }
         return $false
+    }
+}
+# Puts one setting back. A failure doesn't keep the others from being put back, and is reported.
+function Restore-Setting([string]$what, [scriptblock]$undo) {
+    try { & $undo } catch {
+        [void]$problems.Add("$what could not be put back, see this script's header: $($_.Exception.Message)")
     }
 }
 
@@ -191,8 +210,11 @@ $start = Get-Date
 $savedDataDir = $env:FRAMECUT_DATA_DIR
 $savedNoUi = $null
 $ownNoUi = $false
-$ownWer = $false
 $ownHeap = $false
+$hadHeapKey = Test-Path $HeapKey
+$hadDumpsKey = Test-Path $DumpsKey
+$hadWerKey = Test-Path $WerKey
+$hadUserDumpKey = Test-Path $UserDumpKey
 $problems = New-Object System.Collections.ArrayList
 $codes = New-Object System.Collections.ArrayList
 $heapRuns = 0
@@ -217,7 +239,7 @@ try {
     Set-ItemProperty $UserWerKey -Name DontShowUI -Value 1 -Type DWord
     $ownNoUi = $true
     $type = if ($FullDumps) { 2 } else { 1 }
-    $ownWer = Set-OwnKey $WerKey @{ DumpFolder = $Dumps; DumpType = $type; DumpCount = 10 } 'crash dumps by Windows Error Reporting'
+    $null = Set-OwnKey $WerKey @{ DumpFolder = $Dumps; DumpType = $type; DumpCount = 10 } 'crash dumps by Windows Error Reporting'
 
     for ($n = 1; $n -le $Launches; $n++) {
         $heap = $n -gt $Launches - $PageHeap
@@ -268,11 +290,22 @@ try {
 } catch {
     [void]$problems.Add("the stress run stopped: $($_.Exception.Message)")
 } finally {
-    if ($ownHeap) { Remove-Item $HeapKey -Recurse -Force -ErrorAction Continue }
-    if ($ownWer) { Remove-Item $WerKey -Recurse -Force -ErrorAction Continue }
-    if ($ownNoUi) {
-        if ($null -eq $savedNoUi) { Remove-ItemProperty $UserWerKey -Name DontShowUI -ErrorAction Continue }
-        else { Set-ItemProperty $UserWerKey -Name DontShowUI -Value $savedNoUi -Type DWord -ErrorAction Continue }
+    Restore-Setting 'page heap' {
+        if (-not $hadHeapKey -and (Test-Path $HeapKey)) { Remove-Item $HeapKey -Recurse -Force }
+    }
+    Restore-Setting 'the crash dump settings' {
+        if (-not $hadWerKey -and (Test-Path $WerKey)) { Remove-Item $WerKey -Recurse -Force }
+        # It is for every program: gone again if this run made it and nobody else uses it.
+        if (-not $hadDumpsKey -and (Test-Path $DumpsKey) -and -not (Test-Path "$DumpsKey\*")) { Remove-Item $DumpsKey -Force }
+    }
+    Restore-Setting "Framecut's own crash dump setting" {
+        if ($hadUserDumpKey -and -not (Test-Path $UserDumpKey)) { New-Item -Path $UserDumpKey -Force | Out-Null }
+    }
+    Restore-Setting "Windows' crash dialogs" {
+        if ($ownNoUi) {
+            if ($null -eq $savedNoUi) { Remove-ItemProperty $UserWerKey -Name DontShowUI }
+            else { Set-ItemProperty $UserWerKey -Name DontShowUI -Value $savedNoUi -Type DWord }
+        }
     }
     $env:FRAMECUT_DATA_DIR = $savedDataDir
 }
