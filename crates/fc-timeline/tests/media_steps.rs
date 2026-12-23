@@ -5,7 +5,7 @@ mod common;
 use common::{Fx, secs};
 use fc_core::{FrameRate, MediaId, Rounding, Time};
 use fc_timeline::{
-    Clip, Edit, EditError, Generator, MediaRef, NewClip, Placement, Project, TrackFlags,
+    Clip, Edit, EditError, Generator, MediaRef, NewClip, Placement, Project, TrackFlags, TrackKind,
 };
 
 fn at(p: &Project, id: MediaId, path: &str) -> MediaRef {
@@ -223,6 +223,64 @@ fn titles_and_sound_leave_the_rate_free() {
     });
     let on = Edit::SetFrameRate { rate: new };
     assert_eq!(fx.apply(on), Err(EditError::SequenceNotEmpty));
+}
+
+/// A song in three pieces on one track and all of it on another: whatever the rate, it is heard
+/// without a skip at the cuts, and as one.
+#[test]
+fn a_song_in_pieces_plays_on_through_another_rate() {
+    let old = FrameRate::FPS_24;
+    // At `old`: where the song starts on the timeline, how far into its file, how long it is.
+    for (at, into, frames) in [(0, 0, 200), (37, 0, 200), (41, 7, 193), (38, 0, 199)] {
+        let mut fx = Fx::new(old);
+        let song = fx.p.add_media("song.wav");
+        fx.p.media_mut(song).unwrap().duration = Some(old.time_of_frame(into + frames));
+        let frame = |n: i64| old.time_of_frame(n);
+        let a2 = fx.edit(Edit::AddTrack {
+            kind: TrackKind::Audio,
+            index: None,
+        });
+        let a2 = a2.track.unwrap();
+        for (track, cuts) in [(fx.a1, vec![0, 61, 62, frames]), (a2, vec![0, frames])] {
+            for piece in cuts.windows(2) {
+                let (from, to) = (piece[0], piece[1]);
+                fx.edit(Edit::Overwrite {
+                    tracks: vec![track],
+                    at: frame(at + from),
+                    clip: NewClip::new(song, frame(into + from), frame(to - from)),
+                });
+            }
+        }
+        for rate in [
+            FrameRate::new(24_000, 1001),
+            FrameRate::FPS_25,
+            FrameRate::new(30_000, 1001),
+            FrameRate::FPS_60,
+        ] {
+            fx.edit(Edit::SetFrameRate { rate });
+            let begins = |c: &Clip| c.timeline_start - c.source_in;
+            let seq = fx.seq();
+            let (cut, whole) = (seq.track(fx.a1).unwrap(), seq.track(a2).unwrap());
+            let whole = &whole.clips()[0];
+            let what = format!("{at} {into} {rate:?}");
+            for pair in cut.clips().windows(2) {
+                assert_eq!(pair[0].timeline_end(), pair[1].timeline_start, "{what}");
+                assert_eq!(pair[0].source_out(), pair[1].source_in, "a skip: {what}");
+            }
+            assert_eq!(begins(&cut.clips()[0]), begins(whole), "{what}");
+            let last = cut.clips().last().unwrap();
+            assert!(last.source_out() <= frame(into + frames), "{what}");
+            // It is heard when it was, and none of its start is missing.
+            let shift = begins(whole) - (frame(at) - frame(into));
+            assert!(shift <= Time::ZERO, "{what}");
+            assert!(-shift - shift <= rate.frame_duration(), "{what}: {shift}");
+            assert!(
+                into > 0 || whole.source_in < rate.frame_duration(),
+                "{what}"
+            );
+            assert!(fx.p.undo());
+        }
+    }
 }
 
 #[test]
