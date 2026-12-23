@@ -347,6 +347,8 @@ fn a_seek_cut_short_turns_back_exactly() {
 
 /// The file is out of reach for a moment (a network drive) just when it has to be opened
 /// again: that is an error, and reading goes on exactly where it was once the file is back.
+/// The session is sent to a path with nothing at it instead of moving the file, which Windows
+/// refuses while the session has it open.
 #[test]
 fn a_file_that_comes_back_goes_on_where_it_was() {
     let Some(f) = Clip::new(Encoder::H264).write("away") else {
@@ -366,12 +368,12 @@ fn a_file_that_comes_back_goes_on_where_it_was() {
             17
         };
         s.lose_place();
-        std::fs::rename(&*f, &away).unwrap();
+        s.path = away.clone();
         for _ in 0..2 {
             let e = s.next_frame().unwrap_err();
             assert!(matches!(e, MediaError::NotFound(_)), "{e}");
         }
-        std::fs::rename(&away, &*f).unwrap();
+        s.path = f.to_path_buf();
         assert_eq!(rest(&mut s), reference[next..], "seek {seek}");
     }
 }

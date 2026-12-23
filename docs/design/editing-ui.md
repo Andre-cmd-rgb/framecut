@@ -885,7 +885,7 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `NudgeLeft` / `NudgeRight` | `Nudge one frame left` / `right` | `,` / `.` |
 | `NudgeLeftMany` / `NudgeRightMany` | `Nudge five frames left` / `right` | `shift-,` / `shift-.` |
 | `TrimStartToPlayhead` / `TrimEndToPlayhead` | `Trim start to playhead` / `Trim end to playhead` | `shift-[` / `shift-]` |
-| `RippleStartToPlayhead` / `RippleEndToPlayhead` | `Ripple start to playhead` / `Ripple end to playhead` | `secondary-shift-[` / `secondary-shift-]` |
+| `RippleStartToPlayhead` / `RippleEndToPlayhead` | `Ripple start to playhead` / `Ripple end to playhead` | `shift-q` or `secondary-shift-[` / `shift-w` or `secondary-shift-]` (the brackets can't be typed with Ctrl on an Italian keyboard) |
 | `AddCrossDissolve` | `Transition: add cross-dissolve` | `secondary-t` |
 | `AddDipToBlack` / `AddDipToWhite` | `Transition: add dip to black` / `to white` | |
 | `TransitionCenter` / `TransitionEndAtCut` / `TransitionStartAtCut` | `Transition: center on cut` / `end at cut` / `start at cut` | |
