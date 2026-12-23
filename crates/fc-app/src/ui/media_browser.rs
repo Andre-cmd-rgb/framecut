@@ -26,8 +26,9 @@ use crate::ui::focus::Control;
 use crate::ui::media_keys::ClipLines;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::ui::{
-    TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, accent_text_button, action_tooltip, button, fit_name,
-    header_note, header_title, icon, icon_button, labeled_button, panel_header, tooltip,
+    STATUS_BAR, TEXT, TEXT_SMALL, TEXT_TINY, TEXT_XS, TOP_BAR, accent_text_button, action_tooltip,
+    button, fit_name, header_note, header_title, icon, icon_button, labeled_button, panel_header,
+    tooltip,
 };
 use crate::workspace::Workspace;
 
@@ -40,6 +41,8 @@ const CAPTION_H: f32 = 20.0;
 /// A day's heading and a clip's row in the list.
 const DAY_H: f32 = 32.0;
 const ROW_H: f32 = 47.0;
+/// Lower than this, header included, the browser says what is wrong with a clip in one line.
+const LOW_BROWSER: f32 = 280.0;
 /// Average glyph width of captions, for choosing a name that fits.
 const NAME_CHAR_W: f64 = 6.7;
 /// Behind the badge of a clip with a problem, dark enough for white text in both themes.
@@ -731,8 +734,9 @@ impl Workspace {
             )
     }
 
-    /// What is wrong with the clip in the source viewer, and the button that solves it.
-    fn media_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+    /// What is wrong with the clip in the source viewer, and the button that solves it. In a
+    /// `low` browser one line of it: all of it would take the room of every clip.
+    fn media_footer(&self, low: bool, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let item = self.selected_item()?;
         let (text, problem) = match (item.problem(), &item.color) {
             (Some(text), _) => (text, true),
@@ -794,10 +798,28 @@ impl Workspace {
                             )
                             .mt(px(1.)),
                         )
-                        .child(div().flex_1().min_w_0().child(text)),
+                        .child(
+                            div()
+                                .id("footer-text")
+                                .flex_1()
+                                .min_w_0()
+                                .when(low, |d| {
+                                    d.overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .tooltip(tooltip(text.clone(), None))
+                                })
+                                .child(text),
+                        ),
                 )
                 .child(actions.flex().justify_end().gap_1()),
         )
+    }
+
+    /// Whether the list beside the viewer is so low that notes take the room of its clips.
+    fn browser_is_low(&self, window_h: f32) -> bool {
+        let timeline = self.timeline_shown_height(self.frame_layout.timeline_height);
+        window_h - TOP_BAR - STATUS_BAR - self.bars_height() - timeline < LOW_BROWSER
     }
 
     /// The browser, `width` wide, in a window `window_h` high (it is never taller than that).
@@ -914,7 +936,7 @@ impl Workspace {
             .bg(theme.panel)
             .child(header)
             .child(body)
-            .children(self.media_footer(theme, cx))
+            .children(self.media_footer(!grid && self.browser_is_low(window_h), theme, cx))
             .children(self.render_import_strip(theme, cx))
     }
 }
