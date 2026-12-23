@@ -59,7 +59,9 @@ use crate::title_editor::TitleEditor;
 use crate::transport::{
     Program, Slot, Transport, TransportStatus, TransportSubscription, judge, pump_updates, shuttle,
 };
+use crate::ui::inspector::InspectorUi;
 use crate::ui::menu::Menu;
+use crate::ui::palette::PaletteState;
 use crate::ui::panel::Panels;
 use crate::ui::timecode_entry::TimecodeEntry;
 use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
@@ -178,11 +180,6 @@ pub struct TimelineUi {
     pub edit: EditUi,
 }
 
-pub struct PaletteState {
-    pub query: String,
-    pub selected: usize,
-}
-
 pub struct WorkspaceInit {
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
@@ -202,7 +199,6 @@ pub struct WorkspaceInit {
 
 pub struct Workspace {
     pub editor_focus: FocusHandle,
-    pub palette_focus: FocusHandle,
     pub project: Project,
     /// Where the project is saved and whether it has unsaved changes.
     pub file: ProjectFile,
@@ -226,6 +222,8 @@ pub struct Workspace {
     pub bin: MediaBin,
     /// The Color page's shot strip: its scroll, and the shot it last brought into view.
     pub shots_scroll: ScrollHandle,
+    /// The keyboard's place on the strip, which the current shot has.
+    pub shots_focus: FocusHandle,
     pub shots_shown: Option<ClipId>,
     pub tl: TimelineUi,
     pub layout: Layout,
@@ -259,9 +257,9 @@ pub struct Workspace {
     /// The open right-click menu, which has the keyboard while open.
     pub menu: Option<Menu>,
     pub menu_focus: FocusHandle,
-    /// The value field that is scrubbed, typed into or has focus.
+    /// The value field that is scrubbed or typed into, and what keys change.
     pub values: ValueEdit,
-    pub value_focus: FocusHandle,
+    pub inspector_ui: InspectorUi,
     /// The cached panels: lanes, media browser, inspector, shot strip.
     pub panels: Panels,
     /// Bumped when the catalog reports anything the panels show (names, thumbnails, proxy
@@ -328,7 +326,6 @@ pub struct Workspace {
     _tasks: Vec<Task<()>>,
     _appearance: Subscription,
     _visibility: Subscription,
-    _value_blur: Subscription,
     _focus_lost: Subscription,
     _keys: [Subscription; 2],
     _quit: Subscription,
@@ -348,9 +345,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, init: WorkspaceInit) -> Workspace {
         let editor_focus = cx.focus_handle();
-        let palette_focus = cx.focus_handle();
         let menu_focus = cx.focus_handle();
-        let value_focus = cx.focus_handle();
         let report_focus = cx.focus_handle();
         window.focus(&editor_focus, cx);
 
@@ -496,21 +491,11 @@ impl Workspace {
         let keys = cx.observe_keystrokes(Self::key_pressed);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.forget_held_keys();
+            this.end_key_steps(cx);
             // Files may have been replaced or put back in another program.
             if window.is_window_active() {
                 this.look_at_sources(cx);
                 this.exports_window_activated(cx);
-            }
-        });
-
-        // A value field that loses the keyboard stops drawing as focused. When it is gone with
-        // what it edited, nothing took the keyboard: it goes back to the editor.
-        let value_blur = cx.on_blur(&value_focus, window, |this, window, cx| {
-            if this.value_focus.is_focused(window) {
-                window.focus(&this.editor_focus, cx);
-            }
-            if this.values.focused.take().is_some() {
-                cx.notify();
             }
         });
         let focus_lost = cx.on_focus_lost(window, Self::focus_lost);
@@ -539,7 +524,6 @@ impl Workspace {
         let deliver = Deliver::new(&init.settings.export, init.export_providers, cx);
         let mut ws = Workspace {
             editor_focus,
-            palette_focus,
             project,
             file,
             seq: 0,
@@ -558,6 +542,7 @@ impl Workspace {
             head_frames: ImageCache::new(HEAD_FRAME_BYTES),
             bin,
             shots_scroll: ScrollHandle::new(),
+            shots_focus: cx.focus_handle().tab_stop(true),
             shots_shown: None,
             tl: TimelineUi {
                 scale: TimeScale::new(rate),
@@ -598,7 +583,7 @@ impl Workspace {
             menu: None,
             menu_focus,
             values: ValueEdit::default(),
-            value_focus,
+            inspector_ui: InspectorUi::new(cx),
             panels,
             library_rev: 0,
             marks_rev: 0,
@@ -645,7 +630,6 @@ impl Workspace {
             ],
             _appearance: appearance,
             _visibility: visibility,
-            _value_blur: value_blur,
             _focus_lost: focus_lost,
             _keys: [keys, activation],
             _quit: quit,
@@ -1454,19 +1438,6 @@ impl Workspace {
     }
 
     // ----- Commands (see commands.rs for keys) ----------------------------------------------
-
-    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() {
-            window.focus(&self.editor_focus, cx);
-        } else {
-            self.palette = Some(PaletteState {
-                query: String::new(),
-                selected: 0,
-            });
-            window.focus(&self.palette_focus, cx);
-        }
-        cx.notify();
-    }
 
     pub fn show_media_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_page(Page::Media, window, cx);

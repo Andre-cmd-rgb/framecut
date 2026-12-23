@@ -16,7 +16,7 @@ use gpui::{Bounds, Context, Pixels, Window};
 use crate::timecode::{copy_time, nominal_fps};
 use crate::titles::{self, editable_title, title_generator};
 use crate::ui::fades::FadeHandles;
-use crate::ui::value_field::{ValueSpec, parse_number};
+use crate::ui::value_field::{ValueKey, ValueSpec, parse_number};
 use crate::workspace::{ViewerMode, Workspace, one_step};
 
 /// The slider's range; a typed gain may go lower (the sound is all but gone by −48 dB).
@@ -619,7 +619,7 @@ impl LevelEditor {
 
 impl Workspace {
     /// The clips `field` acts on now.
-    fn level_targets(&self, kind: TrackKind) -> Vec<ClipId> {
+    pub(crate) fn level_targets(&self, kind: TrackKind) -> Vec<ClipId> {
         targets(self.sequence(), self.selection.clips(), kind)
     }
 
@@ -730,11 +730,13 @@ impl Workspace {
         click_count: usize,
         cx: &mut Context<Self>,
     ) {
+        let key = ValueKey::Level(field);
         if click_count >= 2 {
             self.end_level(false, cx);
-            self.reset_level_fields(&[field], cx);
+            self.reset_slider(key, cx);
             return;
         }
+        self.slider_pressed(key);
         if self.begin_level(field, cx) {
             self.level_slider_move(x, cx);
         }
