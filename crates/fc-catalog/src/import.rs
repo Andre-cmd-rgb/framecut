@@ -153,10 +153,10 @@ impl FailureKind {
                 MediaError::NotFound(_) => FailureKind::NotFound,
                 MediaError::Io { .. } => FailureKind::Unreadable,
                 MediaError::Unsupported(_) => FailureKind::Unsupported,
-                MediaError::PathUnavailable { .. }
+                MediaError::Damaged { .. }
+                | MediaError::PathUnavailable { .. }
                 | MediaError::NoSuchStream { .. }
                 | MediaError::Provider { .. }
-                | MediaError::Damaged { .. }
                 | MediaError::Cancelled => FailureKind::Damaged,
             },
             CatalogError::Io { .. } => FailureKind::Unreadable,

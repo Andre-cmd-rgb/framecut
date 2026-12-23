@@ -78,6 +78,141 @@ fn seeks_find_every_picture() {
     }
 }
 
+/// Containers without an index land seeks anywhere: inside a group of pictures, even the
+/// last one, so that nothing decodes up to the end, or never on the first packet, or refuse.
+/// Whatever has to be decoded again for it, the pictures are the right ones, and what couldn't
+/// be decoded on the way is no damage.
+#[test]
+fn seeks_without_an_index_find_every_picture() {
+    let hevc = |params: &str| Clip::new(Encoder::Hevc).option("kvazaar-params", params);
+    let streams = [
+        ("h264", Clip::new(Encoder::H264)),
+        ("hevc", hevc("gop=8,period=16,owf=0")),
+        ("hevc-in-order", hevc("gop=0,period=12,owf=0")),
+        ("hevc-long", hevc("gop=0,period=40,owf=0")),
+    ];
+    for (name, clip) in streams {
+        for container in [
+            Container::MpegTs,
+            Container::MpegPs,
+            Container::Avi,
+            Container::Matroska,
+            Container::Raw,
+        ] {
+            // The oldest ones aren't made for HEVC.
+            let new = matches!(container, Container::MpegTs | Container::Raw);
+            if !new && name != "h264" {
+                continue;
+            }
+            let clip = Clip {
+                container,
+                ..clip.clone()
+            };
+            let what = format!("{name} in {container:?}");
+            let Some(f) = clip.write(&format!("no-index-{name}")) else {
+                continue;
+            };
+            let reference = rest(&mut open(&f, 1));
+            assert_eq!(reference.len(), 48, "{what}");
+            assert!(
+                reference.is_sorted_by(|a, b| a < b),
+                "{what}: {reference:?}"
+            );
+            for (threads, damage) in [(1, DamagePolicy::Tolerate), (4, DamagePolicy::Report)] {
+                let prefs = DecodePreferences {
+                    damage,
+                    ..software(threads)
+                };
+                let mut s = FfmpegVideoSession::open(&f, 0, &prefs).unwrap();
+                // Without times every seek decodes from the start.
+                let step = if container == Container::Raw { 7 } else { 1 };
+                for (i, &t) in reference.iter().enumerate().rev().step_by(step) {
+                    let what = format!("{what}, {threads} threads, {damage:?}, picture {i}");
+                    s.seek(t).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    for t in reference[i..].iter().take(2) {
+                        let next = s.next_frame().unwrap_or_else(|e| panic!("{what}: {e}"));
+                        assert_eq!(next.map(|f| f.pts), Some(*t), "{what}");
+                    }
+                }
+                s.seek(Time::from_secs_int(-5)).unwrap();
+                assert_eq!(rest(&mut s), reference, "{what}: from before the start");
+            }
+        }
+    }
+}
+
+/// The first packet of a transport stream can lack a decode time (it isn't written where it
+/// equals the presentation time, and pictures that come later are reordered). Seeks never
+/// land on it.
+#[test]
+fn seeks_find_pictures_only_the_first_packet_leads_to() {
+    let clip = |params: &str, name: &str| {
+        let clip = Clip {
+            container: Container::MpegTs,
+            ..Clip::new(Encoder::Hevc).option("kvazaar-params", params)
+        };
+        clip.write(name)
+    };
+    let (Some(in_order), Some(reordered)) = (
+        clip("gop=0,period=40,owf=0,vps-period=1", "in-order"),
+        clip("gop=8,period=16,owf=0,vps-period=1", "reordered"),
+    ) else {
+        return;
+    };
+    let f = join(&[&in_order, &reordered], "first-packet");
+    for threads in [1, 3] {
+        let mut s = open(&f, threads);
+        let reference = rest(&mut s);
+        assert_eq!(reference.len(), 96);
+        for (i, &t) in reference.iter().enumerate().rev() {
+            s.seek(t).unwrap();
+            let got = s.next_frame().unwrap().map(|f| f.pts);
+            assert_eq!(got, Some(t), "picture {i}, {threads} threads");
+        }
+    }
+}
+
+/// Decoders refuse pictures whose parameter sets they were never given. In the middle of a
+/// long group that is every picture up to the next one, more than a damaged file may have.
+#[test]
+fn a_seek_goes_back_for_the_parameter_sets() {
+    let clip = Clip {
+        container: Container::MpegTs,
+        gop: 60,
+        frames: 120,
+        ..Clip::new(Encoder::H264)
+    };
+    let Some(f) = clip.write("sets") else {
+        return;
+    };
+    let reference = rest(&mut open(&f, 1));
+    // Opening the file finds the first picture parameter set. That and all others but the
+    // second get another number: 1 (`010`) instead of 0 (`1`). They end in a byte with room
+    // for two more bits.
+    edit(&f, |b| {
+        let sets: Vec<_> = (0..b.len() - 4)
+            .filter(|&i| b[i..i + 4] == [0, 0, 1, 0x68])
+            .map(|i| i + 4)
+            .collect();
+        assert!(sets.len() > 1);
+        for (_, &at) in sets.iter().enumerate().filter(|&(n, _)| n != 1) {
+            let end = at + b[at..].iter().position(|&x| x == 0x80).unwrap();
+            assert!(end - at < 7 && b[at] & 0x80 != 0);
+            let bits = b[at..=end].iter().fold(0, |n, &x| n << 8 | u64::from(x));
+            let top = 1 << (8 * (end - at) + 7);
+            let bits = (bits & !top) >> 2 | top >> 1;
+            for (i, x) in b[at..=end].iter_mut().rev().enumerate() {
+                *x = (bits >> (8 * i)) as u8;
+            }
+        }
+    });
+    for threads in [1, 3] {
+        let mut s = open(&f, threads);
+        s.seek(reference[75]).unwrap();
+        assert_eq!(rest(&mut s), reference[75..], "{threads} threads");
+    }
+}
+
 /// FFmpeg doesn't always say that it was interrupted: a read cut short can come back as a
 /// packet with half its data, as the end of the file or as invalid data, and a file can open
 /// with half its header.
@@ -357,6 +492,67 @@ fn a_rejection_is_found_once_and_loses_nothing() {
     }
 }
 
+/// A GPU decoder fails on a picture with the codes a damaged one has: when the device is lost
+/// that is why, and otherwise a software decoder says whether it is the file.
+#[test]
+fn a_failing_device_is_not_damage() {
+    #[derive(Debug)]
+    struct Device(Option<DeviceLoss>);
+    // SAFETY: nothing uses the handle.
+    unsafe impl fc_media::GpuDevice for Device {
+        fn api(&self) -> fc_media::GpuApi {
+            fc_media::GpuApi::D3D11
+        }
+        fn native_handle(&self) -> *mut c_void {
+            ptr::null_mut()
+        }
+        fn lost(&self) -> Option<DeviceLoss> {
+            self.0
+        }
+    }
+    let Some(f) = Clip::new(Encoder::H264).write("device") else {
+        return;
+    };
+    let reference = rest(&mut open(&f, 2));
+    let loss = DeviceLoss {
+        kind: fc_media::DeviceLossKind::Hung,
+        code: -1,
+    };
+    // A lost device turns down streams it could decode; its replacement isn't to know.
+    let (mut s, key) = turned_down(&f, HardwarePreference::Prefer);
+    s.prefs.device = Some(Arc::new(Device(Some(loss))));
+    for _ in 0..2 {
+        let e = s.next_frame().unwrap_err();
+        assert!(e.to_string().contains("stopped responding"), "{e}");
+    }
+    assert!(!hw::was_rejected(key, s.decoder.format.unwrap()));
+    for damage in [DamagePolicy::Tolerate, DamagePolicy::Report] {
+        // What a decoder's refusal of an intact packet looks like.
+        let refusing = |loss| {
+            let (mut s, _) = turned_down(&f, HardwarePreference::Prefer);
+            s.prefs.damage = damage;
+            s.prefs.device = Some(Arc::new(Device(loss)));
+            s.strict = (damage == DamagePolicy::Report).then(|| Strict::new(&mut s.decoder));
+            s.verified = true;
+            s.seek(reference[20]).unwrap();
+            assert_eq!(s.next_frame().unwrap().unwrap().pts, reference[20]);
+            s
+        };
+        let mut s = refusing(Some(loss));
+        let e = s.skip_damage("decode", -1, &mut 0).unwrap_err();
+        assert!(
+            !e.is_damage() && e.to_string().contains("stopped responding"),
+            "{e}"
+        );
+        assert_eq!(rest(&mut s), reference[21..], "its place isn't lost");
+        let mut s = refusing(None);
+        s.skip_damage("decode", -1, &mut 0).unwrap();
+        assert_eq!(rest(&mut s), reference[21..]);
+        let software = matches!(s.info().path, DecodePath::Software { .. });
+        assert!(software || damage == DamagePolicy::Tolerate);
+    }
+}
+
 #[test]
 fn a_required_device_that_rejects_never_gives_software_frames() {
     let Some(f) = Clip::new(Encoder::H264).write("required") else {
@@ -452,4 +648,23 @@ fn a_seek_turns_back_only_as_far_as_it_landed() {
     assert!(!s.go_on_toward(at(35)));
     assert!(s.go_on_toward(at(36)));
     assert_eq!(s.next_frame().unwrap().unwrap().pts, at(36));
+}
+
+/// Old containers give reordered pictures no presentation time, and decoders none to one that
+/// comes out last. The pictures before it tell when it is shown.
+#[test]
+fn a_seek_never_starts_with_a_picture_without_a_time() {
+    let Some(f) = Clip::new(Encoder::H264).write("untimed") else {
+        return;
+    };
+    let mut s = open(&f, 1);
+    let landing = |s: &FfmpegVideoSession| s.seek.as_ref().unwrap().landing.unwrap().pts;
+    s.start_seek(Goal::At(at(44)));
+    s.restore(&DecodeControl::none()).unwrap();
+    assert_eq!(landing(&s), Some(at(36)));
+    // As if the picture that comes out next had none.
+    s.untimed = true;
+    assert_eq!(s.next_frame().unwrap().unwrap().pts, at(44));
+    assert!(s.after > Some(0) && !s.untimed);
+    assert!(s.counters().frames > 12, "decoded from an earlier keyframe");
 }
