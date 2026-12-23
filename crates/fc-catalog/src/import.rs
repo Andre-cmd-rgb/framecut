@@ -1037,7 +1037,7 @@ impl Shared {
             s.probed += stats.probed;
             s.cache_hits += stats.cache_hits;
             s.decoded_spans += spans_measured;
-            if stats.probed > 0 && s.probed % 256 < stats.probed {
+            if flush_due(s.probed - stats.probed, s.probed) {
                 drop(s);
                 self.importer.cache().flush_bundles();
             }
@@ -1236,5 +1236,26 @@ impl ImportJob {
 impl Drop for ImportJob {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// Whether the probe cache is written now that an import has probed `after` files, `before` of
+/// them earlier: after 256, and then each time there are twice as many. A folder's results are
+/// one file, and writing it every so many clips took longer with each one.
+fn flush_due(before: usize, after: usize) -> bool {
+    let doubled = |n: usize| (n / 256).checked_ilog2();
+    doubled(after) > doubled(before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flush_due;
+
+    /// Two at a time, as an original and its proxy are.
+    #[test]
+    fn a_folder_twice_as_large_is_written_once_more() {
+        let times = |n: usize| (0..n / 2).filter(|i| flush_due(2 * i, 2 * i + 2)).count();
+        assert_eq!([100, 256, 511, 1000, 20_000].map(times), [0, 1, 1, 2, 7]);
+        assert!(!flush_due(300, 300), "nothing new");
     }
 }
