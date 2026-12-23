@@ -192,6 +192,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Selects every clip in the browser. The one in the source viewer stays there.
+    pub fn select_all_media(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let order = self.browser_order();
+        let Some(first) = self.selected_media.or(order.first().copied()) else {
+            return;
+        };
+        self.select_media(first, cx);
+        self.bin.also = order.into_iter().filter(|id| *id != first).collect();
+        cx.notify();
+    }
+
     /// Clips as the browser shows them: day by day.
     pub(crate) fn browser_order(&self) -> Vec<MediaId> {
         crate::media::group_by_day(&self.media)

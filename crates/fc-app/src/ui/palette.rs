@@ -114,7 +114,8 @@ impl Workspace {
     fn run_command(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_palette(window, cx);
         if let Some(cmd) = COMMANDS.get(index) {
-            (cmd.run)(self, window, cx);
+            let run = self.on_this_page((cmd.action)().name(), cmd.run);
+            run(self, window, cx);
         }
     }
 

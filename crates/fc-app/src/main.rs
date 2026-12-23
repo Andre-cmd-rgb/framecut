@@ -49,6 +49,7 @@ mod live_edit;
 mod lut_files;
 mod media;
 mod media_bin;
+mod media_page;
 mod names;
 mod notice;
 mod paths;
