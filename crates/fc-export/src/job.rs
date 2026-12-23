@@ -296,10 +296,11 @@ impl ExportThreads {
 /// before the export runs too, and the export follows with its next picture. What it writes
 /// doesn't depend on it.
 ///
-/// Fixed while they are open, whatever this says: the threads of a software encoder (opened
-/// with what the profile allows, so that it speeds up again) and of a software decoder (each
-/// clip's gets what the export has when it opens). When they are more than the export has
-/// now, its two sides take turns instead of running at the same time.
+/// Fixed while they are open, whatever this says: the threads of a software encoder and of
+/// software decoders. An encoder stays open for the whole film and a decoder for as long as the
+/// film shows its file, so both are opened with at least what the profile allows: an export
+/// that starts beside playback is as fast as any other once that stops. While they are too many
+/// for what the export has now, its two sides take turns instead of running at the same time.
 #[derive(Debug, Clone, Default)]
 pub struct ExportShare(Arc<AtomicU16>);
 
@@ -334,6 +335,7 @@ pub(crate) struct Division {
 pub(crate) struct Portion {
     /// The export's threads in all.
     pub total: u16,
+    /// For the decoders opened from now on, and for converting pictures.
     pub threads: ExportThreads,
     /// One side waits while the other works.
     pub turns: bool,
@@ -369,16 +371,26 @@ impl Division {
         let Some(total) = self.share.threads().filter(|_| !self.fixed) else {
             return self.start();
         };
-        let threads = ExportThreads::split(total, self.work);
+        let mut threads = ExportThreads::split(total, self.work);
+        if self.work.software_decode {
+            threads.decode = threads.decode.max(self.opened.decode);
+        }
         let encode = match self.work.software_encode {
             true => threads.encode.max(self.opened.encode),
             false => threads.encode,
         };
+        // At the same time the sides use `both` threads, in turns those of the larger one. They
+        // take turns when that is closer to what the export has: a thread too many is no reason
+        // to leave half of them idle.
+        let [both, larger] = [
+            u32::from(threads.decode) + u32::from(encode),
+            u32::from(threads.decode.max(encode)),
+        ];
         Portion {
             total,
             threads,
             // Two sides are two threads at least, on the smallest share.
-            turns: threads.decode.saturating_add(encode) > total.max(2),
+            turns: both + larger > 2 * u32::from(total.max(2)),
         }
     }
 }
@@ -562,11 +574,16 @@ mod tests {
         // The same share as the profile's budget is no change.
         assert_eq!(now(8), division.start());
 
-        // The encoder stays open with its 4 threads: with less than those and a decoder's,
-        // the sides take turns. More than it was opened with goes to the decoders and to
-        // converting pictures.
-        for (share, decode, encode, turns) in [(6, 3, 3, true), (2, 1, 1, true), (12, 6, 6, false)]
-        {
+        // The encoder and the decoders have 4 threads each whatever the export has: beside
+        // playback the sides take turns, and with a thread less than all they don't. More than
+        // they were opened with goes to the next decoders and to converting pictures.
+        for (share, decode, encode, turns) in [
+            (7, 4, 4, false),
+            (5, 4, 3, true),
+            (2, 4, 1, true),
+            (1, 4, 1, true),
+            (12, 6, 6, false),
+        ] {
             let portion = Portion {
                 total: share,
                 threads: ExportThreads { decode, encode },
@@ -577,18 +594,23 @@ mod tests {
         // Nothing at all is no share: an export always gets on.
         assert_eq!(now(0).total, 1);
 
-        // An encoder on the GPU has none that stay, so the sides never have to take turns.
-        for (work, share) in WORK[..2].iter().zip([1, 2]) {
+        // Decoders and an encoder on the GPU have none that stay, so the sides never have to
+        // take turns. Decoders on the CPU have, beside such an encoder too.
+        for (work, share, decode, turns) in [
+            (WORK[0], 1, 1, false),
+            (WORK[0], 2, 1, false),
+            (WORK[1], 2, 5, true),
+            (WORK[1], 8, 5, false),
+        ] {
             let division = Division {
                 share: ExportShare::default(),
-                work: *work,
-                opened: ExportThreads::split(8, *work),
+                work,
+                opened: ExportThreads::split(8, work),
                 fixed: false,
             };
             division.share.set(share);
             let portion = division.now();
-            assert!(!portion.turns, "{portion:?}");
-            assert_eq!((portion.threads.decode, portion.threads.encode), (1, 1));
+            assert_eq!((portion.threads.decode, portion.turns), (decode, turns));
         }
 
         // A split somebody measures stays.

@@ -789,7 +789,7 @@ One job runs at a time, in order. Rows are 48 px, two lines; a running job has a
 **Power changes** (driven by `Workspace::set_power_profile`, which already receives every change; no polling):
 
 - Battery → plugged in: waiting jobs start in order. Notice (info): `Plugged in: exporting {file}.`
-- Plugged in → battery: the running job keeps going with the smaller budget, from its next picture on (`ExportShare`; a software encoder keeps the threads it was opened with, so its side and the decoding side take turns). Jobs behind it become Waiting for power when their turn comes. No notice. Plugged in again, it speeds up.
+- Plugged in → battery: the running job keeps going with the smaller budget, from its next picture on (`ExportShare`; an encoder and decoders on the CPU keep the threads they were opened with, so the encoding side and the decoding side take turns). Jobs behind it become Waiting for power when their turn comes. No notice. Plugged in again, it speeds up.
 
 **Beside other work.** While something plays, the export gives way: `fc-app`'s `work_shares.rs` divides the CPU between playback, the export, thumbnails, waveforms and imports whenever one of them starts or stops (`fc_power::WorkBudget`), and the export takes its new share the same way. Its file is the same whatever it had.
 

@@ -256,9 +256,10 @@ fn a_share_that_changes_on_the_way_changes_nothing_in_the_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Given little before it starts, it starts with that.
+/// Given little before it starts, it starts with that. Its decoders and its encoder, which stay
+/// open, are ready for more: nothing else speeds it up once playback stops.
 #[test]
-fn an_export_beside_playback_starts_small() {
+fn an_export_that_starts_small_is_ready_for_more() {
     let dir = scratch("small-share");
     let film = film(&dir);
     let share = ExportShare::default();
@@ -273,9 +274,11 @@ fn an_export_beside_playback_starts_small() {
         &mut |_| {},
     );
     done.unwrap();
-    assert_eq!((told.writer, told.renderer), (vec![1], vec![2]));
+    assert_eq!((&told.writer[..], &told.renderer[..]), (&[1][..], &[2][..]));
     // The last two are the shots'; the checks before opened others.
-    assert!(told.decoders.ends_with(&[1, 1]), "{:?}", told.decoders);
+    let allowed = ALLOWED / 2;
+    assert!(told.decoders.ends_with(&[allowed; 2]), "{told:?}");
+    assert_eq!(told.encoder, allowed);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

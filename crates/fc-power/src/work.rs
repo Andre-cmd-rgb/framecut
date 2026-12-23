@@ -8,7 +8,8 @@
 //! 1. Playback's presentation and audio threads ([`PLAYBACK_RESERVED`]), while playback runs.
 //! 2. One thread per running session of playback and export, so neither ever stops.
 //! 3. One worker for thumbnails and waveforms on screen, so they still appear beside
-//!    playback and an export.
+//!    playback or an export. Beside both, four threads in all are taken by 1 and 2: there they
+//!    appear once playback stops.
 //! 4. Playback's decoders, up to what they can use.
 //! 5. Export, up to what it can use.
 //! 6. More on-screen work, then other background jobs.
@@ -44,7 +45,9 @@
 //! - Beside five thumbnails at once, as many as the profile alone allows there, playback
 //!   dropped up to two thirds of its frames; beside the one the split allows, none.
 //! - Beside an export with a thread per core it dropped up to 11 of 120 frames and hitched;
-//!   beside one with its floor, none. That export was a third slower meanwhile.
+//!   beside one with its floor, none. That export was up to a third slower meanwhile. Its
+//!   decoders keep all their threads there: with one each it lost another quarter, and
+//!   playback gained nothing (16 rounds in turn, no frame dropped in either).
 //! - An export alone was as fast as before.
 //!
 //! That supports the order. [`PLAYBACK_RESERVED`], the lean total, one thread per physical core
