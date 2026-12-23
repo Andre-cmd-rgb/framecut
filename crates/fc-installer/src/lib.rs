@@ -51,6 +51,10 @@ pub mod exit {
     pub const BAD_FOLDER: i32 = 8;
 }
 
+/// The app's exit code when it ended before its window opened and told the user why itself
+/// (`fc-app`, `no_window.rs`).
+pub const APP_EXPLAINED: u32 = 70;
+
 /// Process exit codes of the launcher when `FRAMECUT_LAUNCHER_REPORT` names a report file.
 pub mod launcher_exit {
     /// Started Framecut (or, with `FRAMECUT_LAUNCHER_CHECK_ONLY`, found every file).

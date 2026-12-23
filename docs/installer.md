@@ -88,6 +88,7 @@ loader error:
   box doesn't come first.
 - *the app stopped right after starting* (an error exit within those ten seconds, say a
   panic): says so, with the exit code, instead of nothing happening.
+  Except with exit code 70: the app couldn't open its window and has said so itself.
 
 Repair runs `uninstall.exe --repair --dir <this installation>`, which restores files from
 `setup\Framecut-Setup.exe`.

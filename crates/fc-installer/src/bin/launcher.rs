@@ -163,6 +163,11 @@ mod app {
                 }
                 exit::LOADER_FAILED
             }
+            // It couldn't open its window, and said so.
+            Some(code) if code == fc_installer::APP_EXPLAINED => {
+                out.report(&[format!("exited 0x{code:08X}")]);
+                exit::EXITED
+            }
             // Ended by itself within seconds: say so, or the user sees nothing happen.
             Some(code) if code != 0 => {
                 let status = format!("0x{code:08X}");

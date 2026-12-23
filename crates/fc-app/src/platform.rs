@@ -61,6 +61,38 @@ pub fn harden_dll_search() -> Result<(), String> {
     Ok(())
 }
 
+/// Tells the user something while Framecut has no window: a message box of Windows', until it is
+/// closed. Elsewhere (no packaged builds yet) only the terminal hears it.
+pub fn tell(text: &str) {
+    use std::io::Write as _;
+    // Not eprintln!, which panics on a closed stderr.
+    let _ = writeln!(std::io::stderr(), "framecut: {text}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        let (text, title) = (wide(&text.replace('\0', "")), wide("Framecut"));
+        // On a thread of its own: the box runs a message loop, which on the main thread would
+        // go on running the app that just failed.
+        let shown = std::thread::Builder::new().spawn(move || {
+            // SAFETY: NUL-terminated strings that outlive the call; no owner window.
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                )
+            }
+        });
+        if let Ok(shown) = shown {
+            let _ = shown.join();
+        }
+    }
+}
+
 /// Calls `ended` when the user's session ends (sign-out, shutdown, restart) and the system is
 /// about to end Framecut, on a thread of its own: Windows sends `WM_ENDSESSION` to a hidden
 /// window that thread owns, which sleeps in the message loop until then. Elsewhere the app's
