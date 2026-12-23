@@ -1,9 +1,8 @@
 //! Applying edits, undo and redo.
 //!
-//! Each step keeps the sequence as it was before the edit. Tracks are shared copy-on-write, so
-//! a step only holds copies of the tracks that edit changed. A step that changed media
-//! references ([`Project::update_media`], [`Project::remove_media`]) keeps those references
-//! instead.
+//! Each step keeps what the edit changed ([`Patch`]), so a long history of a large film stays
+//! small. A step that changed media references ([`Project::update_media`],
+//! [`Project::remove_media`]) keeps those references instead.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -12,6 +11,7 @@ use fc_core::MediaId;
 
 use crate::edit;
 use crate::model::{MediaRef, Project, Sequence};
+use crate::patch::Patch;
 use crate::{Created, Edit, EditError};
 
 /// Undo steps kept by default.
@@ -30,13 +30,13 @@ struct Step {
     change: Change,
 }
 
-/// What a step changed, holding its other state: before the edit on the undo stack, after it
-/// on the redo stack.
+/// What a step changed, leading to its other state: before the edit on the undo stack, after
+/// it on the redo stack.
 #[derive(Clone)]
 enum Change {
     Sequence {
         index: usize,
-        state: Sequence,
+        patch: Patch,
     },
     Media(Vec<MediaRef>),
     /// References that are out of the project, with their places in its list.
@@ -94,12 +94,13 @@ impl Project {
             return Ok(created);
         }
         let label = edit.label_on(old);
-        let before = std::mem::replace(&mut self.sequences[sequence], work);
+        let patch = Patch::between(old, &work);
+        self.sequences[sequence] = work;
         self.record(
             label,
             Change::Sequence {
                 index: sequence,
-                state: before,
+                patch,
             },
         );
         Ok(created)
@@ -201,8 +202,11 @@ impl Project {
 
     fn swap(&mut self, change: &mut Change) {
         match change {
-            Change::Sequence { index, state } => {
-                std::mem::swap(&mut self.sequences[*index], state);
+            Change::Sequence { index, patch } => {
+                let now = &mut self.sequences[*index];
+                let other = patch.apply(now);
+                *patch = Patch::between(now, &other);
+                *now = other;
             }
             Change::Media(media) => self.swap_media(media),
             Change::Removed(refs) => {

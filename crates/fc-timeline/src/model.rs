@@ -18,6 +18,7 @@ use crate::generator::{ClipSource, Generator, is_no_media, no_media};
 use crate::history::History;
 use crate::identity::ProjectId;
 use crate::levels::{Gain, Opacity};
+use crate::operations::Operations;
 use crate::transition::{Transition, TransitionId};
 use crate::{EditError, NewClip, math};
 
@@ -278,7 +279,7 @@ impl Project {
                     });
                 }
             }
-            crate::validate::check_sequence(seq, &self.media)?;
+            crate::validate::check_sequence(None, seq, &self.media)?;
         }
         self.dropped = dropped;
         self.ids.observe(max);
@@ -601,8 +602,8 @@ pub struct Clip {
     pub link: Option<LinkGroup>,
     /// Effects and grades in order, including the clip's opacity ([`Opacity`]) and gain
     /// ([`Gain`]). Unknown kinds are kept unchanged.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "no_operations")]
+    pub operations: Operations,
     /// What a generator clip draws instead of decoding `media`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generator: Option<Generator>,
@@ -612,6 +613,10 @@ pub struct Clip {
 
 fn one() -> Rational {
     Rational::ONE
+}
+
+fn no_operations(operations: &Operations) -> bool {
+    operations.is_empty()
 }
 
 impl Clip {
@@ -630,7 +635,7 @@ impl Clip {
             source_in: spec.source_in,
             speed: spec.speed,
             link,
-            operations: Vec::new(),
+            operations: Operations::default(),
             generator: generator.cloned(),
             extra: Map::new(),
         }
@@ -689,6 +694,32 @@ impl Clip {
     pub(crate) fn map_to_source(&self, t: Time) -> Option<Time> {
         let offset = math::sub(t, self.timeline_start).ok()?;
         math::add(self.source_in, math::mul(offset, self.speed).ok()?).ok()
+    }
+
+    /// Equal in everything but where it is on the timeline. Destructures so a new field cannot
+    /// be missed.
+    pub(crate) fn eq_ignoring_start(&self, other: &Clip) -> bool {
+        let Clip {
+            id,
+            media,
+            timeline_start: _,
+            duration,
+            source_in,
+            speed,
+            link,
+            operations,
+            generator,
+            extra,
+        } = self;
+        *id == other.id
+            && *media == other.media
+            && *duration == other.duration
+            && *source_in == other.source_in
+            && *speed == other.speed
+            && *link == other.link
+            && *operations == other.operations
+            && *generator == other.generator
+            && *extra == other.extra
     }
 
     /// Equal in everything but the link group. Destructures so a new field cannot be missed.

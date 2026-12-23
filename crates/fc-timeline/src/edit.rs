@@ -496,15 +496,27 @@ pub(crate) fn apply_checked(
         created
             .removed_transitions
             .extend(work.reconcile_transitions());
-        work.normalize_links();
+        if links_changed(old, &work) {
+            work.normalize_links();
+        }
         check_locks(old, &work)?;
-        check_sequence(&work, media)?;
+        check_sequence(Some(old), &work, media)?;
         check_handles(old, &work, media)?;
         if let Some(named) = rippled(old, edit)? {
             check_sync(old, &work, &named)?;
         }
     }
     Ok((work, created))
+}
+
+/// Whether a clip was added, removed, reordered or linked otherwise. A link group can only
+/// have become lonely if so: every edit and loading leave none.
+fn links_changed(old: &Sequence, new: &Sequence) -> bool {
+    old.tracks.len() != new.tracks.len()
+        || old.tracks.iter().zip(&new.tracks).any(|(a, b)| {
+            !Arc::ptr_eq(a, b)
+                && !(a.clips.iter().map(|c| c.link)).eq(b.clips.iter().map(|c| c.link))
+        })
 }
 
 /// For an edit that ripples later material, the clips it changes on purpose (which may move
@@ -884,7 +896,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             check_operations(*clip, operations)?;
             let (ti, ci) = cx.seq.locate(*clip)?;
             if cx.seq.tracks[ti].clips[ci].operations != *operations {
-                cx.seq.track_mut(ti).clips[ci].operations = operations.clone();
+                cx.seq.track_mut(ti).clips[ci].operations = operations.clone().into();
             }
             Ok(Created::default())
         }
@@ -1487,7 +1499,7 @@ impl Sequence {
             return Err(EditError::InvalidFade { clip: id });
         }
         let mut operations = clip.operations.clone();
-        level_kind.write(&mut operations, level);
+        operations.edit(|list| level_kind.write(list, level));
         if operations != clip.operations {
             self.track_mut(ti).clips[ci].operations = operations;
         }
