@@ -177,6 +177,68 @@ fn a_keyframe_cut_short_changes_nothing() {
     assert!(all_cuts > 20, "{all_cuts}");
 }
 
+/// Seeks, keyframes and pictures one after another in any order and cut short at any point: what
+/// comes is always what the file shows there.
+#[test]
+fn keyframes_between_seeks_cut_short_change_nothing() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let (mut shown, mut cuts) = (0, 0);
+    for (name, clip) in clips() {
+        let Some((f, all, keys)) = written(name, &clip) else {
+            continue;
+        };
+        for threads in [1, 3] {
+            let mut s = open(&f, threads);
+            // The picture that comes next.
+            let mut next = 0;
+            let mut done = Vec::new();
+            for _ in 0..100 {
+                let (what, to) = (below(4), below(all.len()));
+                let cut = if below(2) == 0 { 0 } else { 1 + below(8) };
+                done.push((what, to, cut));
+                s.interrupt.cancel_at.store(cut as u32, Ordering::Release);
+                let control = DecodeControl::current(&Arc::new(AtomicU64::new(0)));
+                let near = all[to].0;
+                let result = match what {
+                    0 => s.seek_with(near, &control).map(|()| next = to),
+                    1 => s.keyframe_with(near, &control).map(|got| {
+                        let got = got.map(|f| seen(&f));
+                        let known = got.iter().all(|g| keys.iter().any(|&k| all[k] == *g));
+                        assert!(known, "{name}, {threads} threads, {done:?}: {got:?}");
+                    }),
+                    _ => s.next_frame_with(&control).map(|got| {
+                        let got = got.map(|f| seen(&f));
+                        assert_eq!(
+                            got.as_ref(),
+                            all.get(next),
+                            "{name}, {threads} threads, {done:?}"
+                        );
+                        next = (next + 1).min(all.len());
+                        shown += 1;
+                    }),
+                };
+                s.interrupt.cancel_at.store(0, Ordering::Release);
+                if let Err(e) = result {
+                    assert!(e.is_cancelled(), "{name}, {done:?}: {e}");
+                    cuts += 1;
+                    if what == 0 {
+                        // Whether it had begun isn't told: ask again.
+                        s.seek(near).unwrap();
+                        next = to;
+                    }
+                }
+            }
+        }
+    }
+    assert!(shown == 0 || (shown > 300 && cuts > 50), "{shown}, {cuts}");
+}
+
 /// Containers without an index don't know their keyframes, and a session that reports
 /// damage can't leave out what is around one.
 #[test]
