@@ -1,6 +1,6 @@
 # Framecut TODO
 
-The live tracker. `[x]` done and proven by a test (named where it isn't obvious) · `[ ]` to do · 👤 needs the owner: a real graphics card, screen, sound output, footage, battery, certificate or a decision.
+The live tracker. `[x]` done, and tested where a test can reach it (the test is named where it isn't obvious; how the window itself looks and behaves was only looked at) · `[ ]` to do · 👤 needs the owner: a real graphics card, screen, sound output, footage, battery, certificate or a decision.
 
 The coordinator keeps this file current as work lands; agents report back instead of editing it. Milestones follow [PLAN.md](PLAN.md); rules are in [AGENTS.md](AGENTS.md). Workflow: implementation agent → one review agent that fixes and commits → done.
 
@@ -13,7 +13,7 @@ _Last updated: 2026-12-23. Every item was checked against the code and its tests
 Ordered by how much it would hurt a user.
 
 - [ ] **Rare startup crash** (heap corruption 0xc0000374 about 1 s after launch, 2 in ~45 launches in December, never reproduced since). The unsafe boundaries it could have come from are checked now, but nothing proves that was the cause. 👤 Launch the packaged app 50 times; with `Help: Write crash dumps (on / off)` on, a crash leaves a dump that the diagnostic report can carry. `scripts/startup-stress.ps1` does the launches (written on `lane/crash`, not merged or run yet)
-- [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `23493cf`
+- [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `a901f63`
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
 - [ ] Grades and clips can't be copied from one shot to others: every shot is graded by hand
@@ -43,7 +43,7 @@ Nothing compiles on the owner's PC: `scripts/remote.sh --artifact release` (or `
 
 ## Production readiness
 
-The audit of 2026-12-18 ([docs/production-readiness.md](docs/production-readiness.md)) said to hold the beta; each blocker there has a dated status. Its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged. The middle of it, from import to both exports, is a test now (`fc-app/src/film_test`, with footage made for it).
+The audit of 2026-12-18 ([docs/production-readiness.md](docs/production-readiness.md)) said to hold the beta; each blocker there has a dated status. Its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged. From import to both exports it is a test now (`fc-app/src/film_test`, with footage made for it), except for interrupting and recovering, which have tests of their own (`fc-app/src/project_file.rs`).
 
 - [x] 1. Project saves can't overwrite footage
 - [x] 2. Save, Quit and recovery are lossless
@@ -136,7 +136,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 
 **Editing**
 - [x] Multitrack timeline: append, insert, overwrite, split, trim, ripple, roll, slip, delete, move; linked sound; lock, mute, solo; undo and redo
-- [x] Source and track targeting, music without a picture, timeline rate from the first shot (also after a title or music: `titles_and_sound_leave_the_rate_free`)
+- [x] Source and track targeting, music without a picture, timeline rate from the first shot (also after a title or music: `titles_and_sound_leave_the_rate_free`) or as chosen, which the project remembers
 - [x] Transitions: cross-dissolve, dip to black and white, chips, durations, handle limits, removed ones are reported, also on opening a project
 - [x] Titles (`fc-titles`): Inter, lower thirds, place and date, safe areas, fades, right-to-left text, fallback fonts for Arabic and Tifinagh
 - [x] Opacity, gain and fades; fade handles and badges on clips
@@ -155,7 +155,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Recovery bar for autosaved copies; crash notice
 - [x] Alerts when video or sound stops working, with Try again
 - [x] Tab, arrows and Enter reach panels, lists, sliders and fields; visible focus; names for screen readers (no real screen reader tried)
-- [x] No video drawn while minimized or covered; an idle window redraws nothing
+- [x] No video drawn while minimized or covered; an idle window asks for no redraw (read in the code, not tested)
 - [ ] Toolbox, safe-area guides, two-up pictures, resizable track headers, coordinates helper, reason for CPU decoding ([editing-ui.md](docs/design/editing-ui.md), section 9)
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
 - [ ] Changing the power source doesn't change the thread budget of an export that runs

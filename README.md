@@ -74,7 +74,7 @@ Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to pla
 
 **Frame rates** — A 60 fps project keeps 60 fps motion. A 24 fps project can use a 60 fps shot at real speed; at 40%, for smooth slow motion, once the app can change a clip's speed (playback and export can).
 
-**Export** — Render from the originals to a 4K 10-bit HEVC master a 1080p H.264 sharing copy or a ProRes 422 HQ master, all SDR Rec.709 with AAC audio. Use the GPU's hardware encoder when available. On battery, offer to queue the export until the machine is plugged in. Keep footage read-only and save edits in a separate project.
+**Export** — Render from the originals to a 4K 10-bit HEVC master, a 1080p H.264 sharing copy or a ProRes 422 HQ master, all SDR Rec.709 with AAC audio. Use the GPU's hardware encoder when available. On battery, offer to queue the export until the machine is plugged in. Keep footage read-only and save edits in a separate project.
 
 ## Installation and distribution
 
