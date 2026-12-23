@@ -230,10 +230,11 @@ pub(crate) fn stream_times(
             .and_then(|st| convert::frame_rate(st.avg_frame_rate().into()));
         let length = times.last_length(usual.map(FrameRate::frame_duration));
         let declared = time(end)?;
-        times.cut_off = length.is_some_and(|length| {
+        let ends_early = length.is_some_and(|length| {
             (times.last.checked_add(length))
                 .is_ok_and(|last_end| StreamTimes::is_cut_off(last_end, length, declared))
         });
+        times.cut_off = ends_early && !has_mxf_end(&mut input)?;
     }
     Ok(times)
 }
@@ -247,6 +248,31 @@ fn is_mxf(input: &Input) -> bool {
     // SAFETY: an open input, whose format is a static description with a name.
     let name = unsafe { convert::cstr((*(*input.as_ptr()).iformat).name) };
     name.as_deref() == Some("mxf")
+}
+
+/// Whether an MXF file ends as whole ones do, with the list of its parts and the size of that
+/// (SMPTE ST 377-1, "random index pack"; a few writers leave it out). Then nothing is missing,
+/// whatever the file says. Moves the reading place.
+fn has_mxf_end(input: &mut Input) -> Result<bool, MediaError> {
+    const KEY: [u8; 16] = [
+        0x06, 0x0e, 0x2b, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0d, 0x01, 0x02, 0x01, 0x01, 0x11, 0x01,
+        0x00,
+    ];
+    const SEEK_SET: i32 = 0;
+    let mut key = [0; KEY.len()];
+    // SAFETY: an open input, whose demuxer reads from `pb`; `key` holds what is read.
+    unsafe {
+        let pb = (*input.as_mut_ptr()).pb;
+        let size = ffi::avio_size(pb);
+        ffi::avio_seek(pb, size.saturating_sub(4), SEEK_SET);
+        let list = i64::from(ffi::avio_rb32(pb));
+        ffi::avio_seek(pb, size.saturating_sub(list), SEEK_SET);
+        ffi::avio_read(pb, key.as_mut_ptr(), key.len() as i32);
+    }
+    match io_failure(input) {
+        Some(code) => Err(ff_err("read the end", av_err(code))),
+        None => Ok(key == KEY),
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::path::Path;
 use fc_core::Time;
 
 use crate::convert;
-use crate::testutil::{Clip, Container, Encoder, TempFile, at, packets};
+use crate::testutil::{Clip, Container, Encoder, TempFile, at, edit, packets};
 
 /// The place named is never after the first picture that is missing, so nothing is promised that
 /// isn't there, and hardly before it.
@@ -109,6 +109,34 @@ fn whole_movies_in_fragments_are_not_cut_off() {
         assert_eq!(all.len(), 48);
         assert_eq!((found.last, found.cut_off), (last, false), "{name}");
     }
+}
+
+/// What a whole MXF file ends with was copied last. Then nothing is missing, however long the
+/// file says its pictures are, as a part of a longer recording may.
+#[test]
+fn an_mxf_file_with_its_end_is_not_cut_off() {
+    let clip = Clip {
+        container: Container::Mxf,
+        ..Clip::new(Encoder::ProRes)
+    };
+    let Some(file) = clip.write("says-too-much") else {
+        return;
+    };
+    edit(&file, |b| {
+        let lengths: Vec<usize> = (0..b.len() - 12)
+            .filter(|&i| b[i..i + 12] == [2, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 48])
+            .collect();
+        assert!(lengths.len() > 4, "{lengths:?}");
+        for i in lengths {
+            b[i + 11] = 96;
+        }
+    });
+    let desc = crate::probe::probe(&file, "test".into()).unwrap();
+    assert_eq!(desc.duration, Some(at(96)));
+    let times = || crate::times::stream_times(&file, 0, None).unwrap();
+    assert_eq!((times().last, times().cut_off), (at(47), false));
+    edit(&file, |b| b.truncate(b.len() - 1));
+    assert_eq!((times().last, times().cut_off), (at(47), true));
 }
 
 /// The last picture is the last whole one, also when the file ends in a keyframe, or in the
