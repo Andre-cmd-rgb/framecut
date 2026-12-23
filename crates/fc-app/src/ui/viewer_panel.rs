@@ -228,7 +228,9 @@ impl Workspace {
                 d.child(header_note(t.title.clone(), theme).text_color(theme.text))
             })
             .child(div().flex_1());
-        if self.page == Page::Color {
+        // On the other pages only while it is on (`Shift+D` works there too, and it stays on
+        // from page to page): the film must not look as if its grades were gone.
+        if self.page == Page::Color || (self.grade.bypass && mode == ViewerMode::Timeline) {
             let compare = if self.grade.bypass {
                 accent_button("grade-compare", Icon::Compare, "Ungraded", true, theme)
             } else {
