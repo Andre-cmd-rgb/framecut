@@ -61,6 +61,8 @@ mod windows_device;
 mod windows_emi;
 #[cfg(windows)]
 mod windows_memory;
+#[cfg(windows)]
+mod windows_screen;
 
 /// The power monitor for this platform.
 pub fn power_monitor() -> Box<dyn PowerMonitor> {
@@ -123,6 +125,33 @@ pub fn energy_meter() -> EnergyMeter {
         sources.extend(energy::BatterySource::open(macos::battery));
     }
     EnergyMeter::from_sources(sources)
+}
+
+/// Keeps the screen on, and with it the computer awake, while the user watches without touching
+/// anything. Until dropped. Closing the lid still puts the computer to sleep.
+#[derive(Debug)]
+pub struct ScreenOn {
+    #[cfg(windows)]
+    _request: windows_screen::ScreenRequest,
+}
+
+impl ScreenOn {
+    /// `reason` is what the OS tells people who ask what keeps their screen on. `None` where
+    /// it can't be done: on Windows the log says why, other platforms have no adapter yet.
+    pub fn hold(reason: &str) -> Option<ScreenOn> {
+        #[cfg(windows)]
+        {
+            windows_screen::ScreenRequest::new(reason)
+                .inspect_err(|e| log::warn!("the screen may turn off during playback: {e}"))
+                .ok()
+                .map(|request| ScreenOn { _request: request })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = reason;
+            None
+        }
+    }
 }
 
 /// Crash dumps of this app, written by the OS when the process crashes, to diagnose a crash
