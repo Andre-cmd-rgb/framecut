@@ -290,11 +290,9 @@ fn show(
                 Shown::Still | Shown::Preview => {}
                 Shown::Playback => {
                     // The picture before stays up; the playhead goes on.
-                    let listener = st.listener.clone().filter(|_| !stale);
+                    let report = (!stale).then(|| st.report(due, PlaybackState::Playing));
                     drop(st);
-                    if let Some(l) = listener {
-                        l(due, PlaybackState::Playing);
-                    }
+                    shared.report(report.flatten());
                 }
             }
             return Showed::NotReady;
@@ -345,20 +343,15 @@ fn show(
         let now = shared.timer.now();
         health = record(&mut st, q, due, clock_at, now, passed, &cost, reused, error);
     }
-    let listener = st
-        .listener
-        .clone()
-        .filter(|_| kind != Shown::Preview && !stale);
     let health_listener = health.and(st.health_listener.clone());
     let state = if st.playing {
         PlaybackState::Playing
     } else {
         PlaybackState::Paused
     };
+    let report = (kind != Shown::Preview && !stale).then(|| st.report(due, state));
     drop(st);
-    if let Some(l) = listener {
-        l(due, state);
-    }
+    shared.report(report.flatten());
     report_health(health_listener, health);
     if kind != Shown::Playback || stale {
         screen.let_go();
@@ -456,12 +449,10 @@ fn stop_at_end(shared: &Shared, mut st: MutexGuard<'_, State>, rate: FrameRate) 
     }
     shared.clock.stop();
     shared.clock.set(rate.time_of_frame(last));
-    let listener = st.listener.clone();
+    let report = st.report(rate.time_of_frame(last), PlaybackState::Paused);
     drop(st);
     shared.decode_cv.notify_all();
-    if let Some(l) = listener {
-        l(rate.time_of_frame(last), PlaybackState::Paused);
-    }
+    shared.report(report);
 }
 
 /// One step while paused: draws the still wanted, a drag's earlier move or the frame on
@@ -658,11 +649,9 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
                 let index = rate.frame_at(now, Rounding::Down).clamp(0, st.last());
                 if told != Some((st.run, index)) {
                     told = Some((st.run, index));
-                    let listener = st.listener.clone();
+                    let report = st.report(rate.time_of_frame(index), PlaybackState::Playing);
                     drop(st);
-                    if let Some(l) = listener {
-                        l(rate.time_of_frame(index), PlaybackState::Playing);
-                    }
+                    shared.report(report);
                     continue;
                 }
                 rest = rest.min(until(rate.time_of_frame(index + 1), now));

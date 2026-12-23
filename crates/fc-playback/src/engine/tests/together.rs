@@ -535,6 +535,8 @@ struct Whole {
     card: Card,
     read_us: Arc<AtomicU64>,
     readers: Arc<AtomicUsize>,
+    /// The last position reported.
+    told: Arc<Mutex<Option<(Time, PlaybackState)>>>,
 }
 
 fn split(screen: &Arc<Screen>, half: &Arc<Screen>) -> Arc<dyn VideoSink> {
@@ -577,6 +579,9 @@ fn whole() -> Whole {
         profile(),
         config,
     );
+    let told = Arc::new(Mutex::new(None));
+    let last = told.clone();
+    engine.on_position(move |t, state| *last.lock().unwrap() = Some((t, state)));
     Whole {
         engine,
         screen,
@@ -585,6 +590,7 @@ fn whole() -> Whole {
         card,
         read_us,
         readers,
+        told,
     }
 }
 
@@ -680,6 +686,10 @@ impl Whole {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+        wait_until(&format!("the position to be told, {what}"), || {
+            let is = (self.engine.position(), PlaybackState::Paused);
+            *self.told.lock().unwrap() == Some(is)
+        });
         wait_until(&format!("the sound to stop, {what}"), || {
             self.card.st().since.is_none()
         });
@@ -938,7 +948,7 @@ fn films_of_any_length_play_to_their_end() {
     r.engine.seek(Time::from_secs_int(5));
     wait_until("it stops", || r.engine.state() == PlaybackState::Paused);
     wait_until("no picture", || {
-        *r.screen.shown.lock().unwrap().last().unwrap() == None
+        r.screen.shown.lock().unwrap().last().unwrap().is_none()
     });
     wait_until("no sound", || r.card.st().since.is_none());
     assert_eq!(r.engine.position(), Time::ZERO);

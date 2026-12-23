@@ -844,6 +844,34 @@ fn paused_seeks_show_exactly_the_requested_frame() {
     assert_eq!(r.engine.trace_summary().frames, 0);
 }
 
+/// The present thread may be held up while it reports a frame. Who listens goes by the last
+/// report: it must not say that a paused film plays.
+#[test]
+fn a_frame_reported_late_does_not_undo_the_pause() {
+    let r = rig();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let (begun, begins) = std::sync::mpsc::channel();
+    let (seen, held) = (reports.clone(), AtomicBool::new(false));
+    r.engine.on_position(move |_, state| {
+        if state == PlaybackState::Playing && !held.swap(true, Ordering::SeqCst) {
+            begun.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        seen.lock().unwrap().push(state);
+    });
+    let (seq, resolver) = timeline(&[("a.mov", 600)]);
+    r.engine.set_timeline(seq, resolver);
+    r.screen.wait(|s| s.len() == 1);
+    r.engine.play();
+    begins.recv_timeout(Duration::from_secs(5)).unwrap();
+    r.engine.pause();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(r.engine.state(), PlaybackState::Paused);
+    let reports = reports.lock().unwrap();
+    assert!(reports.contains(&PlaybackState::Playing));
+    assert_eq!(reports.last(), Some(&PlaybackState::Paused), "{reports:?}");
+}
+
 /// The app plays for hours and reads no trace: what is on screen is the same without one.
 #[test]
 fn a_trace_nobody_reads_is_not_kept() {
