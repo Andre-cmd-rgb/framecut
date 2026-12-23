@@ -279,6 +279,44 @@ fn an_undo_step_stays_small() {
     assert_eq!(film.p.sequence(0).unwrap(), &before);
 }
 
+/// Deleting, nudging or slipping every shot of a film copies its tracks a few times, not once
+/// for each shot.
+#[test]
+fn an_edit_of_every_shot_copies_the_tracks_once() {
+    let with_linked = true;
+    let copied = |clips: usize, edit: &dyn Fn(ClipId, Time) -> Edit| {
+        let mut film = film(clips);
+        let shots = film.p.sequence(0).unwrap().clips_of(&film.pictures);
+        let edits = shots
+            .iter()
+            .rev()
+            .map(|(_, c)| edit(c.id, c.timeline_start));
+        let edits: Vec<Edit> = edits.collect();
+        let shots = edits.len() as u64;
+        let before = BYTES.with(Cell::get);
+        film.p.apply(0, Edit::Batch { edits }).unwrap();
+        (BYTES.with(Cell::get) - before) / shots
+    };
+    let edits: [&dyn Fn(ClipId, Time) -> Edit; 3] = [
+        &|clip, _| Edit::RippleDelete { clip, with_linked },
+        &|clip, start| Edit::Move {
+            clip,
+            to: start + f(1),
+            track: None,
+            with_linked,
+        },
+        &|clip, _| Edit::Slip {
+            clip,
+            delta: f(1),
+            with_linked,
+        },
+    ];
+    for edit in edits {
+        let (short, long) = (copied(200, edit), copied(2000, edit));
+        assert!(long < 2 * short, "{short}, then {long} bytes a shot");
+    }
+}
+
 /// Hundreds of values set at once (a grade pasted on every shot) and hundreds of clips
 /// appended at once are made in one copy of the tracks, not in one copy per step.
 #[test]

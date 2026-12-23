@@ -4,7 +4,8 @@
 //!
 //! While someone types, the title as typed so far shows everywhere it will once it is
 //! committed ([`crate::live_edit`]); `Enter`, a click elsewhere or any other command commits
-//! it as one undo step, `Esc` takes it back.
+//! it as one undo step, `Esc` takes it back. Autosave writes it into the recovery copy
+//! meanwhile ([`Workspace::typing_changed`]).
 
 use fc_catalog::DaySource;
 use fc_core::ClipId;
@@ -547,6 +548,13 @@ impl Workspace {
                 self.finish_live(None, cx);
             }
         }
+        self.typing_changed(self.title.draft.is_some(), cx);
+    }
+
+    /// The edit that commits what is typed so far.
+    pub(crate) fn typed_edit(&self) -> Option<Edit> {
+        let (clip, generator) = (self.title.clip?, self.title.draft.clone()?);
+        Some(Edit::SetGenerator { clip, generator })
     }
 
     /// Makes what is typed so far one undo step, and what a held key changes. Saving, undoing
@@ -568,6 +576,7 @@ impl Workspace {
         {
             self.finish_live(Some(Edit::SetGenerator { clip, generator }), cx);
         }
+        self.typing_changed(false, cx);
     }
 
     /// A mouse button went down at `at`: anywhere but in the field being typed into, that

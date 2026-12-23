@@ -19,7 +19,7 @@ use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
-    Clip, Created, Edit, EditError, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
+    Clip, Created, Edit, EditError, LinkGroup, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
@@ -47,7 +47,7 @@ use crate::media_bin::MediaBin;
 use crate::names;
 use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
-use crate::power::PowerWatch;
+use crate::power::{PowerWatch, ScreenWatch};
 use crate::project_commands::{SaveQueue, Then};
 use crate::project_file::{ProjectFile, RecoveryWriter};
 use crate::recovery::RecoveryBar;
@@ -301,6 +301,7 @@ pub struct Workspace {
     pub waves: Waveforms,
     /// Divides the CPU between playback, the export and the services.
     pub(crate) work: SharedWork,
+    screen: ScreenWatch,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -330,6 +331,8 @@ pub struct Workspace {
     pub(crate) after_saves: Option<Then>,
     pub(crate) window_title: String,
     pub(crate) settings_path: Option<PathBuf>,
+    /// The settings as this Framecut last read or wrote them.
+    settings_known: Settings,
     /// What is known of the graphics device and the sound output.
     pub(crate) devices: Devices,
     pub(crate) playback_events: PlaybackEvents,
@@ -641,6 +644,7 @@ impl Workspace {
             title: TitleEditor::default(),
             waves,
             work,
+            screen: ScreenWatch::default(),
             shown: None,
             resolver,
             hub: playback.hub,
@@ -656,6 +660,7 @@ impl Workspace {
             after_saves: None,
             window_title: String::new(),
             settings_path: init.settings_path,
+            settings_known: Settings::default(),
             devices: Devices::default(),
             playback_events,
             timeline_transport: playback.timeline,
@@ -687,6 +692,7 @@ impl Workspace {
             safe_guides: init.settings.safe_guides,
             decode_detail: None,
         };
+        ws.settings_known = ws.settings();
         ws.note_surface();
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
@@ -1022,7 +1028,14 @@ impl Workspace {
         if changed {
             cx.notify();
         }
-        !self.timeline_rate.is_zero() || !self.source_rate.is_zero()
+        self.note_playing()
+    }
+
+    /// Whether the timeline or a source plays, for the screen to stay on.
+    pub(crate) fn note_playing(&mut self) -> bool {
+        let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
+        self.screen.set_playing(playing);
+        playing
     }
 
     /// Takes over what the viewer shows now. Returns whether that is something else.
@@ -1204,23 +1217,32 @@ impl Workspace {
         if let Some(h) = &self.hub {
             h.set_on_screen(on_screen);
         }
+        self.screen.set_visible(on_screen);
         if on_screen {
             cx.notify();
         }
     }
 
-    pub fn save_settings(&self) {
+    fn settings(&self) -> Settings {
+        // JSON holds text only: a project whose path isn't text is not remembered.
+        let recent = self.bin.recent.iter().filter(|p| p.to_str().is_some());
+        Settings {
+            layout: self.layout,
+            crash_dumps: self.crash_dumps,
+            export: self.deliver.choices(),
+            recent: recent.cloned().collect(),
+            waveforms: self.waves.on,
+            safe_guides: self.safe_guides,
+        }
+    }
+
+    /// Saves what the user changed since the last time.
+    pub fn save_settings(&mut self) {
         if let Some(path) = &self.settings_path {
-            let settings = Settings {
-                layout: self.layout,
-                crash_dumps: self.crash_dumps,
-                export: self.deliver.choices(),
-                recent: self.bin.recent.clone(),
-                waveforms: self.waves.on,
-                safe_guides: self.safe_guides,
-            };
-            if let Err(e) = settings.save(path) {
-                log::warn!("cannot save settings to {}: {e}", path.display());
+            let settings = self.settings();
+            match settings.save(path, &self.settings_known) {
+                Ok(()) => self.settings_known = settings,
+                Err(e) => log::warn!("cannot save settings to {}: {e}", path.display()),
             }
         }
     }
@@ -2017,24 +2039,21 @@ impl Workspace {
 
 /// `clips` in order, without repeats and, when `linked`, with one clip per link group: an edit
 /// with `with_linked` acts on the whole group, and naming a partner again would be refused.
+/// One pass over the timeline however many there are.
 pub fn one_per_group(
     seq: &Sequence,
     linked: bool,
     clips: impl IntoIterator<Item = ClipId>,
 ) -> Vec<ClipId> {
-    let mut seen: Vec<ClipId> = Vec::new();
-    let mut out = Vec::new();
-    for id in clips {
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id);
-        if linked {
-            seen.extend(seq.linked(id));
-        }
-        out.push(id);
-    }
-    out
+    let mut clips: Vec<ClipId> = clips.into_iter().collect();
+    let there = seq.clips_of(if linked { &clips } else { &[] });
+    let group_of: HashMap<ClipId, LinkGroup> =
+        (there.iter().filter_map(|(_, c)| Some((c.id, c.link?)))).collect();
+    let (mut seen, mut groups) = (HashSet::new(), HashSet::new());
+    clips.retain(|id| {
+        seen.insert(*id) && group_of.get(id).is_none_or(|group| groups.insert(*group))
+    });
+    clips
 }
 
 /// `edits` as one undo step: the edit itself when there is one, a batch for more.
@@ -2104,6 +2123,24 @@ mod tests {
         assert!(project.undo());
         assert_eq!(project.to_json().unwrap(), before, "one undo restores all");
         assert!(one_step(Vec::new()).is_none());
+    }
+
+    /// Thousands of selected clips are gone through once.
+    #[test]
+    fn many_clips_are_named_in_one_pass() {
+        let all = |seq: &Sequence| -> Vec<ClipId> {
+            seq.tracks().flat_map(|t| t.clips()).map(|c| c.id).collect()
+        };
+        crate::testing::assert_linear(500, |shots| {
+            let film = crate::testing::long_film(shots);
+            let seq = film.sequence(0).unwrap();
+            let clips = all(seq);
+            let began = std::time::Instant::now();
+            let named = one_per_group(seq, true, clips.iter().copied());
+            let took = began.elapsed();
+            assert_eq!(named, clips[..shots]);
+            took
+        });
     }
 
     #[test]

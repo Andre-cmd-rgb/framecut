@@ -208,3 +208,30 @@ fn half_copied_streams_are_as_long_as_what_is_left() {
         );
     }
 }
+
+/// Of a recording that starts between two keyframes, nothing can be decoded until the next one,
+/// which can be further into the file than FFmpeg looks by itself.
+#[test]
+fn a_recording_can_start_long_before_its_first_keyframe() {
+    let clip = Clip {
+        container: Container::Raw,
+        ..Clip::new(Encoder::H264)
+    };
+    let Some(file) = clip.write("starts-late") else {
+        return;
+    };
+    let whole = crate::probe::probe(&file, "test".into()).unwrap();
+    let all = packets(&file, 0);
+    edit(&file, |bytes| {
+        // A picture of 6 MB, nearly all of it filler (NAL unit type 12).
+        let mut start = bytes[all[1].pos..all[2].pos].to_vec();
+        start.extend([0, 0, 0, 1, 12]);
+        start.resize(6 << 20, 0xff);
+        start.push(0x80);
+        bytes.splice(..all[2].pos, start);
+    });
+    let late = crate::probe::probe(&file, "test".into()).unwrap();
+    let ((_, whole), (_, late)) = (whole.video().unwrap(), late.video().unwrap());
+    assert_eq!((late.width, late.height), (whole.width, whole.height));
+    assert_eq!(late.pixel, whole.pixel);
+}

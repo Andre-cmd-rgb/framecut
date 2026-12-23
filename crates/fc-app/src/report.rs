@@ -109,7 +109,8 @@ impl Workspace {
         let name = diagnostics::report_file_name(&jiff::Zoned::now());
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         self.report_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(chosen))) = chosen.await else {
+            let chosen = chosen.await;
+            let Ok(Some(chosen)) = this.update(cx, |this, cx| this.picked(chosen, cx)) else {
                 return;
             };
             let dest = diagnostics::zip_path(chosen.clone());

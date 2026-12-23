@@ -342,7 +342,7 @@ try {
     }
 
     Test-Step 'a DLL missing from app\ is never taken from PATH or the current folder' {
-        # As above, but the DLL is on PATH and in the folder the app starts in: the app is
+        # As above, but the DLL is on PATH and in the folder it is started from: the app is
         # linked to look only in app\ and System32, so Windows still refuses to load it.
         $manifest = Join-Path $Dir 'manifest.txt'
         Copy-Item $manifest $Aside -Force

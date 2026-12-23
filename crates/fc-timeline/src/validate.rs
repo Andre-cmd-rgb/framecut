@@ -379,7 +379,7 @@ pub(crate) fn stale_transitions(track: &Track) -> Vec<(TransitionId, EditError)>
 
 /// The incoming file clip has `before` of timeline time of source material before its in
 /// point. This does not depend on the catalog: source time 0 is the first frame.
-fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError> {
+pub(crate) fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError> {
     if to.is_generator() || before == Time::ZERO {
         return Ok(());
     }
@@ -428,30 +428,41 @@ pub(crate) fn check_handles(
                 let known = media.iter().filter_map(|m| Some((m.id, m.duration?)));
                 known.collect::<HashMap<MediaId, Time>>()
             });
-            let Some(&duration) = durations.get(&from.media) else {
-                continue;
-            };
-            let (_, after) = tr.try_around_cut()?;
-            let out = from.try_source_out()?;
-            let reach = math::add(out, math::mul(after, from.speed)?)?;
-            // How far the transition reached before the edit; a new one reached nothing past
-            // its clip's out point.
-            let previous = || -> Option<Time> {
-                let (o, f) = before.filter(|(_, f)| f.media == from.media)?;
-                let (_, after) = o.try_around_cut().ok()?;
-                math::add(f.try_source_out().ok()?, math::mul(after, f.speed).ok()?).ok()
-            };
-            if reach > previous().unwrap_or(out) && reach > duration {
-                let available = math::div(math::sub(duration, out)?, from.speed)?;
-                return Err(EditError::NotEnoughHandles {
-                    transition: tr.id,
-                    clip: from.id,
-                    edge: Edge::Out,
-                    needed: after,
-                    available: available.max(Time::ZERO),
-                });
-            }
+            check_tail(before, (tr, from), durations.get(&from.media).copied())?;
         }
+    }
+    Ok(())
+}
+
+/// [`check_handles`] for one transition and its outgoing clip, whose media is `known` to be
+/// that long. `before`: the two before the edit, if the transition was there.
+pub(crate) fn check_tail(
+    before: Option<(&Transition, &Clip)>,
+    (tr, from): (&Transition, &Clip),
+    known: Option<Time>,
+) -> Result<(), EditError> {
+    let Some(duration) = known.filter(|_| !from.is_generator()) else {
+        return Ok(());
+    };
+    let (_, after) = tr.try_around_cut()?;
+    let out = from.try_source_out()?;
+    let reach = math::add(out, math::mul(after, from.speed)?)?;
+    // How far the transition reached before the edit; a new one reached nothing past its
+    // clip's out point.
+    let previous = || -> Option<Time> {
+        let (o, f) = before.filter(|(_, f)| f.media == from.media)?;
+        let (_, after) = o.try_around_cut().ok()?;
+        math::add(f.try_source_out().ok()?, math::mul(after, f.speed).ok()?).ok()
+    };
+    if reach > previous().unwrap_or(out) && reach > duration {
+        let available = math::div(math::sub(duration, out)?, from.speed)?;
+        return Err(EditError::NotEnoughHandles {
+            transition: tr.id,
+            clip: from.id,
+            edge: Edge::Out,
+            needed: after,
+            available: available.max(Time::ZERO),
+        });
     }
     Ok(())
 }

@@ -17,7 +17,9 @@
 //! one batch, leaves a gap between the trims (which removes the transition) or an overlap
 //! (which is refused).
 
+mod batch;
 mod paste;
+mod ripple;
 
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
@@ -1170,41 +1172,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             cx.seq.set_level(*clip, TrackKind::Audio, &GAIN, &level)?;
             Ok(Created::default())
         }
-        Edit::Batch { edits } => {
-            if edits.is_empty() {
-                return Err(EditError::NoTarget);
-            }
-            let mut created = Created::default();
-            let mut left = &edits[..];
-            // How many of them can't be made at once with others.
-            let mut alone = 0;
-            while let Some((edit, rest)) = left.split_first() {
-                if alone == 0 {
-                    let adds = |e: &&Edit| matches!(e, Edit::AddTransition { .. });
-                    let (run, after) = left.split_at(left.iter().take_while(adds).count());
-                    if run.len() > 1
-                        && let Some(step) = add_transitions(cx, run)
-                    {
-                        created.extend(step);
-                        left = after;
-                        continue;
-                    }
-                    alone = run.len();
-                }
-                alone = alone.saturating_sub(1);
-                left = rest;
-                let step = match apply_in_place(cx, edit)? {
-                    Some(step) => step,
-                    None => {
-                        let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
-                        *cx.seq = next;
-                        step
-                    }
-                };
-                created.extend(step);
-            }
-            Ok(created)
-        }
+        Edit::Batch { edits } => batch::apply_all(cx, edits),
     }
 }
 

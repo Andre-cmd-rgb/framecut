@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use fc_timeline::{
-    DiskVersion, Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions, Saved,
+    DiskVersion, Edit, Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions,
+    Saved,
 };
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
@@ -60,6 +61,27 @@ impl Workspace {
         self.schedule_autosave(cx);
     }
 
+    /// The text being typed into a title changed, or it was committed or taken back
+    /// (`typing` is false). A recovery copy holds it as far as it was typed, so typing alone
+    /// makes an autosave follow, and a copy left with text taken back doesn't stay.
+    pub(crate) fn typing_changed(&mut self, typing: bool, cx: &mut Context<Self>) {
+        if typing {
+            self.file.typed();
+        } else {
+            self.file.typing_ended();
+            // A write under way looks at what it left when it ends.
+            if self.autosave_writing.is_none()
+                && let Some(dir) = project_file::autosave_dir()
+            {
+                let now = Snapshot::of(&self.project);
+                let copy = self.file.autosave_path(&dir, now.id);
+                let session = project_file::session();
+                project_file::remove_saved_copy(&mut self.file, &copy, now, session);
+            }
+        }
+        self.schedule_autosave(cx);
+    }
+
     /// Starts the autosave timer, if there are changes no copy holds and neither a timer nor
     /// a write is under way.
     pub(crate) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
@@ -80,7 +102,8 @@ impl Workspace {
         }));
     }
 
-    /// What autosave writes for the project as it is now, and where. A file an earlier
+    /// What autosave writes for the project as it is now, with the text being typed, and
+    /// where. A file an earlier
     /// session or another running Framecut left under the copy's name (the recovery bar may
     /// offer it) moves aside first: autosave writes only over the project's own copy,
     /// written by this session.
@@ -96,7 +119,10 @@ impl Workspace {
                 copy.display()
             ));
         }
+        // The typed text goes into the copy alone: committed or taken back, the project's
+        // revision says whether a save holds the rest.
         let wrote = Snapshot::of(&self.project);
+        let project = with_typed(&self.project, self.seq, self.typed_edit());
         let sidecar = Sidecar::new(
             wrote,
             self.file.path(),
@@ -105,12 +131,12 @@ impl Workspace {
             project_file::session(),
         );
         Ok(RecoveryJob {
-            project: self.project.clone(),
+            project,
             sidecar,
             done: AutosaveDone {
                 copy,
                 file: self.file.id(),
-                generation: self.file.generation(),
+                version: self.file.version(),
                 wrote,
             },
         })
@@ -167,7 +193,7 @@ impl Workspace {
         let AutosaveDone {
             copy,
             file,
-            generation,
+            version,
             wrote,
         } = done;
         let session = project_file::session();
@@ -184,7 +210,7 @@ impl Workspace {
                     .map(|d| self.file.autosave_path(&d, self.project.id()));
                 let safe = project_file::record_autosave(
                     &mut self.file,
-                    generation,
+                    version,
                     &copy,
                     wrote,
                     own.as_deref(),
@@ -200,7 +226,8 @@ impl Workspace {
                 if let Some(dir) = project_file::autosave_dir()
                     && self.file.autosave_path(&dir, self.project.id()) == copy
                 {
-                    project_file::remove_saved_copy(&mut self.file, &copy, session);
+                    let now = Snapshot::of(&self.project);
+                    project_file::remove_saved_copy(&mut self.file, &copy, now, session);
                 }
                 if self.file.needs_autosave() {
                     self.autosave_failed(&e, cx);
@@ -296,12 +323,13 @@ impl Workspace {
         let chosen =
             cx.prompt_for_new_path(&self.project_dir(), Some(&self.file.suggested_file_name()));
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(chosen))) = chosen.await {
-                let (path, to) = project_save::save_as_target(chosen);
-                let _ = this.update_in(cx, move |this, window, cx| {
-                    this.write_project(path, to, None, then, window, cx)
-                });
-            }
+            let chosen = chosen.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                if let Some(chosen) = this.picked(chosen, cx) {
+                    let (path, to) = project_save::save_as_target(chosen);
+                    this.write_project(path, to, None, then, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -330,13 +358,14 @@ impl Workspace {
                     prompt: Some("Open".into()),
                 });
                 cx.spawn_in(window, async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = chosen.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_project_at(path, window, cx)
-                        });
-                    }
+                    let chosen = chosen.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let paths = this.picked(chosen, cx).unwrap_or_default();
+                        match paths.into_iter().next() {
+                            Some(path) => this.open_project_at(path, window, cx),
+                            None => this.stay_open(cx),
+                        }
+                    });
                 })
                 .detach();
             }),
@@ -360,6 +389,8 @@ impl Workspace {
             let (result, backup, gone) = reading.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.open_task = None;
+                // Text typed meanwhile is a change too.
+                this.commit_title_draft(cx);
                 match result {
                     Ok(opened) if (this.file.id(), this.file.generation()) == before => {
                         this.finish_open(path, opened, window, cx)
@@ -376,6 +407,7 @@ impl Workspace {
                         if gone {
                             this.forget_project(&path);
                         }
+                        this.stay_open(cx);
                         let problem = project_save::open_problem(&e, &path, backup);
                         this.show_problem(problem, window, cx);
                     }
@@ -596,9 +628,10 @@ impl Workspace {
                 // What the user asked to do next (quit, open or restore another project)
                 // leaves this one behind, and the file holds it only as it was when the save
                 // began: it goes ahead only if the open project is still the one saved and
-                // nothing changed since. A change made while it was written is asked about
-                // again, not lost.
+                // nothing changed since. A change made while it was written, or text typed, is
+                // asked about again, not lost.
                 if let Some(then) = then {
+                    self.commit_title_draft(cx);
                     let now = Snapshot::of(&self.project);
                     let dirty = self.file.is_dirty();
                     match project_save::after_save((file, snapshot), (self.file.id(), now), dirty) {
@@ -730,6 +763,13 @@ impl Workspace {
         }
     }
 
+    /// The project that was to take this one's place isn't opened. If the user gave this one's
+    /// changes up for it, they are still open and unsaved: they get their recovery copy back.
+    pub(crate) fn stay_open(&mut self, cx: &mut Context<Self>) {
+        self.file.keep();
+        self.autosave_now(cx);
+    }
+
     /// Saves (asking where for a new project), then runs `then` once the file is written. If
     /// the save fails or the user cancels the dialog, `then` never runs.
     fn save_then(&mut self, window: &mut Window, cx: &mut Context<Self>, then: Then) {
@@ -762,6 +802,18 @@ impl Workspace {
     }
 }
 
+/// A copy of `project` with `typed`, the edit that would commit the text being typed. The
+/// project itself gets no step to undo.
+fn with_typed(project: &Project, seq: usize, typed: Option<Edit>) -> Project {
+    let mut copy = project.clone();
+    if let Some(typed) = typed
+        && let Err(e) = copy.apply(seq, typed)
+    {
+        log::warn!("autosave leaves out the text being typed: {e}");
+    }
+    copy
+}
+
 /// What an autosave writes: the project as it is when the write is asked for.
 struct RecoveryJob {
     project: Project,
@@ -774,7 +826,8 @@ struct AutosaveDone {
     copy: PathBuf,
     /// The [`ProjectFile::id`] it belongs to.
     file: u64,
-    generation: u64,
+    /// The [`ProjectFile::version`] the copy holds.
+    version: u64,
     /// The project and revision the copy holds.
     wrote: Snapshot,
 }
@@ -880,6 +933,51 @@ pub(crate) fn write(
 mod tests {
     use super::*;
     use crate::testing::TempDir;
+
+    /// The recovery copy holds a title as far as it is typed; the project doesn't, and has
+    /// nothing to undo.
+    #[test]
+    fn an_autosave_holds_the_text_being_typed() {
+        use crate::titles::{Onto, Title, placement, read_title, title_generator};
+        use fc_core::Time;
+        use fc_titles::{Template, TitleSpec};
+
+        let title = |text: &str| title_generator(&TitleSpec::new(Template::CenteredTitle, [text]));
+        let text_in = |project: &Project| {
+            let seq = project.sequence(0).unwrap();
+            let clip = seq.tracks().flat_map(|t| t.clips()).next().unwrap();
+            match read_title(clip.generator.as_ref().unwrap()) {
+                Some(Title::Editable(spec)) => spec.lines[0].text.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut project = crate::demo::empty();
+        let seq = project.sequence(0).unwrap();
+        let second = Time::from_secs_int(1);
+        let place = placement(seq, Onto::NewTrack, Time::ZERO, title("Fes"), second);
+        let clip = project.apply(0, place).unwrap().clips[0];
+        let before = (Snapshot::of(&project), project.undo_label());
+
+        let generator = title("Fes, Mor");
+        let typed = Edit::SetGenerator { clip, generator };
+        let copy = with_typed(&project, 0, Some(typed));
+        assert_eq!(text_in(&copy), "Fes, Mor");
+        assert_eq!(text_in(&project), "Fes");
+        assert_eq!((Snapshot::of(&project), project.undo_label()), before);
+        assert_eq!(text_in(&with_typed(&project, 0, None)), "Fes");
+        // Text for a title that is gone costs only the text.
+        let gone = Edit::Delete {
+            clips: vec![clip],
+            with_linked: false,
+        };
+        let typed = Edit::SetGenerator {
+            clip,
+            generator: title("Fes, Mor"),
+        };
+        project.apply(0, gone).unwrap();
+        let copy = with_typed(&project, 0, Some(typed));
+        assert_eq!(copy.to_json().unwrap(), project.to_json().unwrap());
+    }
 
     /// Opening a project looks which of its media files exist while it reads the file, off
     /// the UI thread: a folder under a media file's name is not that file, and something

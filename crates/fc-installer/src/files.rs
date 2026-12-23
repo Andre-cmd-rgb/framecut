@@ -13,6 +13,12 @@
 //! left) is used at all ([`foreign_file`]). Links (symbolic links, junctions) inside the folder
 //! are never followed: a file reached through one is neither replaced nor removed.
 //!
+//! A run can end at any step (the power fails, someone ends the setup). `manifest.txt` is
+//! replaced last, in one step, after the old version's files are gone, so there is always one
+//! that knows the installation's files. Those it doesn't know yet, new in the version that was
+//! being installed, are listed by the manifest still waiting in the staging folder: the next run
+//! takes them away again ([`take_back`]) and starts over, whichever version it installs.
+//!
 //! Renaming works even for a running executable, but the caller still asks the user to close
 //! Framecut first (see `win::is_in_use`): a running old version next to new DLLs is no state to
 //! leave anyone in.
@@ -21,6 +27,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::layout::{self, RelPath};
 use crate::manifest::{self, Manifest};
@@ -128,6 +135,7 @@ pub fn install(
     {
         return Err(Error::NotOurs(file));
     }
+    take_back(root, old.as_ref());
     let leftovers = remove_work_folders(root);
     let staging = layout::fixed(layout::STAGING).under(root);
     let backup = backup_folder(root);
@@ -200,15 +208,15 @@ pub fn install(
     // Swap. Every step is a rename recorded in `journal`, undone in reverse on failure.
     let mut journal: Vec<(PathBuf, PathBuf)> = Vec::new();
     if let Err(e) = swap(root, &staging, &backup, &todo, &stale, &mut journal) {
-        let undone = undo(&journal);
-        let _ = fs::remove_dir_all(&staging);
-        if !undone {
-            // Keep what couldn't be put back; the error says where it is.
+        if !undo(&journal) {
+            // Keep what couldn't be put back; the error says where it is. The staging folder
+            // stays too: its manifest tells the next run which of the new files are ours.
             return Err(Error::Incomplete {
                 error: Box::new(e),
                 backup,
             });
         }
+        let _ = fs::remove_dir_all(&staging);
         let _ = fs::remove_dir_all(&backup);
         return Err(e);
     }
@@ -261,7 +269,7 @@ fn preflight(
 fn undo(journal: &[(PathBuf, PathBuf)]) -> bool {
     let mut all = true;
     for (from, to) in journal.iter().rev() {
-        if fs::rename(to, from).is_err() {
+        if rename(to, from).is_err() {
             all = false;
         }
     }
@@ -291,22 +299,60 @@ fn linked_parent(root: &Path, path: &RelPath) -> Option<PathBuf> {
     None
 }
 
+/// The manifest of the version an interrupted run was putting in place, still in its staging
+/// folder. The manifest is the last file that leaves it, so it is there whenever some of that
+/// version's files already are where they belong and the installed manifest isn't the new one.
+fn interrupted(root: &Path) -> Option<Manifest> {
+    let staging = layout::fixed(layout::STAGING).under(root);
+    if is_link(&staging) {
+        return None;
+    }
+    Manifest::read(&staging).ok()
+}
+
+/// Removes the files an interrupted run already put in place that the installed manifest
+/// (`old`) doesn't list, so nothing stays behind that no manifest knows: it would be nobody's
+/// to an uninstall, and somebody else's to the next update. Only files with exactly the
+/// contents that run installed.
+fn take_back(root: &Path, old: Option<&Manifest>) {
+    let Some(new) = interrupted(root) else {
+        return;
+    };
+    for e in &new.entries {
+        if old.is_some_and(|old| old.get(&e.path).is_some())
+            || linked_parent(root, &e.path).is_some()
+        {
+            continue;
+        }
+        let file = e.path.under(root);
+        if !is_link(&file) && manifest::file_matches(&file, e.size, &e.sha256) {
+            // One that stays (it is in use) counts as someone else's from here on.
+            let _ = remove_file(&file);
+        }
+        remove_empty_parents(root, &e.path);
+    }
+}
+
 /// The first thing in `root` that a setup carrying `manifest` didn't put there: anything but
-/// files identical to the manifest's, the cached setup, setup's work folders and empty folders.
+/// files identical to the manifest's (or to those an interrupted run was installing), the cached
+/// setup, setup's work folders and empty folders.
 /// A file named like one of ours with other contents counts (it may be someone's), so do links
 /// and anything that can't be read. `None` for a missing or empty folder, or one holding only
-/// what an interrupted run of this setup left: the only folders setup installs into when no
+/// what an interrupted run of a setup left: the only folders setup installs into when no
 /// `manifest.txt` says what belongs to an installation.
 pub fn foreign_file(root: &Path, manifest: &Manifest) -> Option<PathBuf> {
+    let interrupted = interrupted(root);
     let cache = layout::fixed(layout::SETUP_CACHE);
     let own_manifest = layout::fixed(layout::MANIFEST);
     let ours = |rel: &RelPath, path: &Path| {
         rel.key() == cache.key()
             // A damaged manifest of ours (what Repair is for), not someone's manifest.txt.
             || (rel.key() == own_manifest.key() && looks_like_a_manifest(path))
-            || manifest
-                .get(rel)
-                .is_some_and(|e| manifest::file_matches(path, e.size, &e.sha256))
+            || [Some(manifest), interrupted.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.get(rel))
+                .any(|e| manifest::file_matches(path, e.size, &e.sha256))
     };
     match fs::symlink_metadata(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
@@ -390,6 +436,12 @@ fn stage(
             Source::Packed(packed) => payload.extract(packed, &dest, &mut *progress)?,
             Source::Disk(from) => {
                 fs::copy(from, &dest).map_err(io_err(&dest))?;
+                // On disk before it is renamed into place, like the unpacked files.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dest)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_err(&dest))?;
                 progress(w.size);
             }
         }
@@ -398,7 +450,9 @@ fn stage(
 }
 
 /// Moves the staged files into `root` (the files they replace into `backup`) and the stale
-/// files into `backup`, recording every rename in `journal`.
+/// files into `backup`, recording every rename in `journal`. The manifest comes last and
+/// replaces the old one in one step: it says what belongs to the installation, so the folder
+/// never goes without, and once it is there nothing can fail any more.
 fn swap(
     root: &Path,
     staging: &Path,
@@ -407,7 +461,8 @@ fn swap(
     stale: &[RelPath],
     journal: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), Error> {
-    for w in todo {
+    let is_manifest = |w: &&Work| w.path.key() == layout::MANIFEST;
+    for w in todo.iter().filter(|w| !is_manifest(w)) {
         let target = w.path.under(root);
         if fs::symlink_metadata(&target).is_ok() {
             move_file(&target, &w.path.under(backup), journal)?;
@@ -419,6 +474,10 @@ fn swap(
         if target.is_file() {
             move_file(&target, &path.under(backup), journal)?;
         }
+    }
+    for w in todo.iter().filter(is_manifest) {
+        let target = w.path.under(root);
+        rename(&w.path.under(staging), &target).map_err(io_err(&target))?;
     }
     Ok(())
 }
@@ -477,9 +536,50 @@ fn create_parent(path: &Path) -> Result<(), Error> {
 
 fn move_file(from: &Path, to: &Path, journal: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), Error> {
     create_parent(to)?;
-    fs::rename(from, to).map_err(io_err(from))?;
+    rename(from, to).map_err(io_err(from))?;
     journal.push((from.to_path_buf(), to.to_path_buf()));
     Ok(())
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::power_may_fail();
+    patiently(|| fs::rename(from, to))
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::power_may_fail();
+    patiently(|| fs::remove_file(path))
+}
+
+/// Tries `change` again for about a second while another program holds the file: virus
+/// scanners and indexers open programs that were just written, and Windows neither renames nor
+/// deletes a file somebody has open without sharing that.
+pub(crate) fn patiently<T>(change: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match change() {
+            Err(e) if is_held(&e) && pause < Duration::from_secs(1) => {
+                std::thread::sleep(pause);
+                pause *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether Windows refused because of how others have the file open: a sharing or lock
+/// violation, or access denied (a file being deleted, or replaced while it is open).
+fn is_held(e: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    cfg!(windows)
+        && matches!(
+            e.raw_os_error(),
+            Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)
+        )
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -516,16 +616,18 @@ pub struct Removal {
 /// that isn't empty, and nothing reached through a link inside `root`.
 pub fn remove(root: &Path, manifest: &Manifest) -> Removal {
     let mut out = Removal::default();
+    take_back(root, Some(manifest));
     let mut paths: Vec<RelPath> = manifest.entries.iter().map(|e| e.path.clone()).collect();
-    paths.push(layout::fixed(layout::MANIFEST));
     paths.push(layout::fixed(layout::SETUP_CACHE));
+    // Last: until then an interrupted uninstall can be run again.
+    paths.push(layout::fixed(layout::MANIFEST));
     for path in &paths {
         if let Some(link) = linked_parent(root, path) {
             let why = format!("{} is a link to another place; left alone", link.display());
             out.failed.push((path.clone(), io::Error::other(why)));
             continue;
         }
-        match fs::remove_file(path.under(root)) {
+        match remove_file(&path.under(root)) {
             Ok(()) => out.removed += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => out.failed.push((path.clone(), e)),
@@ -565,6 +667,8 @@ pub fn remove(root: &Path, manifest: &Manifest) -> Removal {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::payload::write_setup;
     use crate::pe::tests::tiny_image;
@@ -976,6 +1080,209 @@ mod tests {
         assert!(!root.join("Framecut.exe").exists());
         remove_dir_link(&root.join("app"));
         assert_eq!(snapshot(&elsewhere), theirs);
+    }
+
+    thread_local! {
+        /// Changes to installed files this thread may still make before the power fails.
+        static CHANGES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct PowerCut;
+
+    /// Called before every change to an installed file: ends the run there, as it stands, when
+    /// a test wants the power to fail.
+    pub(super) fn power_may_fail() {
+        match CHANGES_LEFT.get() {
+            Some(0) => std::panic::resume_unwind(Box::new(PowerCut)),
+            Some(n) => CHANGES_LEFT.set(Some(n - 1)),
+            None => {}
+        }
+    }
+
+    /// Runs `work` until it has made `changes` changes. False when it needed no more.
+    fn cut_off_after(changes: usize, work: impl FnOnce()) -> bool {
+        CHANGES_LEFT.set(Some(changes));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        CHANGES_LEFT.set(None);
+        match result {
+            Ok(()) => false,
+            Err(e) if e.is::<PowerCut>() => true,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    /// The power fails at every step of a first installation, an update and an uninstall. Then
+    /// any setup (that one, the next version's, the one kept for repairs) still installs
+    /// exactly its version, and an uninstall removes everything but the user's file.
+    #[test]
+    fn a_run_cut_off_anywhere_leaves_nothing_a_later_one_cant_handle() {
+        let f = Fixture::new("files-power");
+        let version = |n: &str, dlls: &[&str]| {
+            let owned: Vec<(String, String)> = ["Framecut.exe", "app/framecut.exe"]
+                .iter()
+                .chain(dlls)
+                .map(|p| (p.to_string(), format!("{p} of {n}")))
+                .chain([("app/same.dll".to_string(), "same".to_string())])
+                .collect();
+            let files: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            f.setup(&format!("v{n}"), &format!("{n}.0.0"), &files)
+        };
+        let setups = [
+            version("1", &["app/codec-1.dll", "old/only-1.txt"]),
+            version("2", &["app/codec-2.dll", "app/plugins/new.dll"]),
+            version("3", &["app/codec-2.dll", "app/plugins/new.dll"]),
+        ];
+        let cache = |from: &Path| CopyFile {
+            path: layout::fixed(layout::SETUP_CACHE),
+            from: from.to_path_buf(),
+        };
+        let root = f.dir.join("install");
+        let cached = layout::fixed(layout::SETUP_CACHE).under(&root);
+        // What an installation of a setup holds, besides the user's file.
+        let expected: Vec<_> = setups
+            .iter()
+            .map(|setup| {
+                run(&root, setup, &[cache(setup)]).unwrap();
+                let held = snapshot(&root);
+                fs::remove_dir_all(&root).unwrap();
+                held
+            })
+            .collect();
+        let notes = (root.join("notes.txt"), b"mine".to_vec());
+        let with_notes = |held: &[(PathBuf, Vec<u8>)]| {
+            let mut all = held.to_vec();
+            all.push(notes.clone());
+            all.sort();
+            all
+        };
+
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Setup(usize),
+            Repair,
+            Uninstall,
+        }
+        for update in [false, true] {
+            for then in [
+                Then::Setup(0),
+                Then::Setup(1),
+                Then::Setup(2),
+                Then::Repair,
+                Then::Uninstall,
+            ] {
+                for changes in 0.. {
+                    let _ = fs::remove_dir_all(&root);
+                    if update {
+                        run(&root, &setups[0], &[cache(&setups[0])]).unwrap();
+                        fs::write(&notes.0, &notes.1).unwrap();
+                    }
+                    let cut = cut_off_after(changes, || {
+                        run(&root, &setups[1], &[cache(&setups[1])]).unwrap();
+                    });
+                    let what = format!("update {update}, cut off after {changes}, then {then:?}");
+                    let installed = match then {
+                        Then::Setup(i) => {
+                            run(&root, &setups[i], &[cache(&setups[i])])
+                                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                            Some(i)
+                        }
+                        Then::Repair => {
+                            // Not there yet, or just being replaced: the launcher doesn't offer it.
+                            let Ok(kept) = fs::read(&cached) else {
+                                assert!(cut, "{what}");
+                                continue;
+                            };
+                            run(&root, &cached, &[cache(&cached)])
+                                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                            setups.iter().position(|s| fs::read(s).unwrap() == kept)
+                        }
+                        Then::Uninstall => {
+                            if let Ok(manifest) = Manifest::read(&root) {
+                                let removal = remove(&root, &manifest);
+                                assert!(removal.failed.is_empty(), "{what}: {:?}", removal.failed);
+                                let left = if root.exists() {
+                                    snapshot(&root)
+                                } else {
+                                    vec![]
+                                };
+                                let theirs = if update { vec![notes.clone()] } else { vec![] };
+                                assert_eq!(left, theirs, "{what}");
+                            } else {
+                                assert!(!update && cut, "{what}: no manifest");
+                            }
+                            None
+                        }
+                    };
+                    if let Some(i) = installed {
+                        let should = if update {
+                            with_notes(&expected[i])
+                        } else {
+                            expected[i].clone()
+                        };
+                        let paths = |held: &[(PathBuf, Vec<u8>)]| {
+                            held.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
+                        };
+                        let held = snapshot(&root);
+                        assert_eq!(paths(&held), paths(&should), "{what}");
+                        assert!(held == should, "{what}: contents differ");
+                    }
+                    if !cut {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // An uninstall cut off: run again, or a setup, and nothing of it is left behind.
+        for changes in 0.. {
+            let _ = fs::remove_dir_all(&root);
+            run(&root, &setups[0], &[cache(&setups[0])]).unwrap();
+            let manifest = Manifest::read(&root).unwrap();
+            if !cut_off_after(changes, || drop(remove(&root, &manifest))) {
+                assert!(!root.exists());
+                break;
+            }
+            let manifest = Manifest::read(&root).expect("the manifest goes last");
+            assert!(remove(&root, &manifest).folder_removed, "after {changes}");
+        }
+    }
+
+    /// A virus scanner that looks at a program just written keeps others from renaming it for a
+    /// moment.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_doesnt_stop_setup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let f = Fixture::new("files-held");
+        let v1 = f.setup("v1", "1.0.0", &[("a.exe", "one"), ("b.dll", "one")]);
+        let v2 = f.setup("v2", "2.0.0", &[("a.exe", "two"), ("b.dll", "two")]);
+        let root = f.dir.join("install");
+        run(&root, &v1, &[]).unwrap();
+        let hold = |name: &str| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(root.join(name))
+                .unwrap();
+            assert!(fs::rename(root.join(name), root.join("other")).is_err());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        };
+        let scanner = hold("b.dll");
+        run(&root, &v2, &[]).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(fs::read(root.join("b.dll")).unwrap(), b"two");
+        let scanner = hold("a.exe");
+        let removal = remove(&root, &Manifest::read(&root).unwrap());
+        scanner.join().unwrap();
+        assert!(removal.failed.is_empty(), "{:?}", removal.failed);
+        assert!(removal.folder_removed);
     }
 
     #[test]

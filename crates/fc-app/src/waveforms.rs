@@ -304,9 +304,10 @@ impl WaveformJobs {
             }
             WaveformEvent::Ready { .. } => State::Stored,
             WaveformEvent::Failed { error, .. } => {
+                // The whole path: diagnostic reports recognize one, and leave its names out.
                 log::warn!(
                     "no waveform for {}: {error}",
-                    display_name(&entry.source.spec.path)
+                    entry.source.spec.path.display()
                 );
                 State::Failed(error.into())
             }
@@ -327,13 +328,6 @@ impl WaveformJobs {
             _ => Sound::Line(0.0),
         }
     }
-}
-
-fn display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 /// The timeline's waveforms.
