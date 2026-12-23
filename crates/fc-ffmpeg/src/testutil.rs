@@ -362,7 +362,7 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
         assert!(r >= 0, "{}", av_err(r));
         let st = ffi::avformat_new_stream(oc, ptr::null());
         assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
-        let mut from = 0;
+        let (mut from, mut decoded) = (0, None);
         for (i, file) in files.iter().enumerate() {
             let mut input = crate::open_container(file).unwrap();
             let source = *(*input.as_ptr()).streams;
@@ -377,7 +377,7 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
             // Transport streams don't start at zero.
             let start = packets(file, 0).iter().map(|p| p.pts).min().unwrap();
             let start = ffi::av_rescale_q(start, (*source).time_base, (*st).time_base);
-            let (mut first, mut end) = (i > 0, from);
+            let (mut first, mut end, mut by) = (i > 0, from, None);
             while crate::read_packet(&mut packet, &mut input).is_ok() {
                 let p = packet.as_mut_ptr();
                 if std::mem::take(&mut first) {
@@ -391,8 +391,14 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
                     ptr::copy_nonoverlapping(par.extradata, data, size);
                 }
                 ffi::av_packet_rescale_ts(p, (*source).time_base, (*st).time_base);
-                (*p).pts += from - start;
-                (*p).dts += from - start;
+                // Right after the pictures before, unless decoding would start too early.
+                let by = *by.get_or_insert_with(|| {
+                    let earliest = decoded.map_or(i64::MIN, |t: i64| t + 1 - (*p).dts);
+                    earliest.max(from - start)
+                });
+                (*p).pts += by;
+                (*p).dts += by;
+                decoded = Some((*p).dts);
                 end = end.max((*p).pts + (*p).duration);
                 let r = ffi::av_interleaved_write_frame(oc, p);
                 assert!(r >= 0, "{}", av_err(r));
