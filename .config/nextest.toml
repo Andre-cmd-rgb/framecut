@@ -19,3 +19,9 @@ final-status-level = "slow"
 [[profile.ci.overrides]]
 filter = 'package(fc-gpu-d3d11)'
 success-output = "immediate"
+
+# Whole films through import, edits, export and checks: half a minute alone, but close to the
+# limit above while other tests share a slow runner.
+[[profile.ci.overrides]]
+filter = 'test(/film_test::/) + test(/a_whole_film_exports/)'
+slow-timeout = { period = "30s", terminate-after = 10 }

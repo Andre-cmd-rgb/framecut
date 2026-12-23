@@ -424,18 +424,32 @@ impl Desk {
         }
     }
 
-    /// Presses Export, and waits for the end.
-    fn export(&self, folder: &Path, name: &str, preset: Preset) -> ExportEvent {
+    /// Presses Export, and waits for the end. `part`: the marked frames, if any are.
+    fn export(
+        &self,
+        folder: &Path,
+        name: &str,
+        preset: Preset,
+        part: Option<Range<i64>>,
+    ) -> ExportEvent {
         let (catalog, profiles) = (&self.library.catalog, self.library.profiles());
         let sequence = Arc::new(self.sequence().clone());
+        let marked = part.is_some();
+        let range = match part {
+            Some(p) => {
+                let rate = sequence.frame_rate();
+                rate.time_of_frame(p.start)..rate.time_of_frame(p.end)
+            }
+            None => Time::ZERO..sequence.duration(),
+        };
         let request = Request {
             snapshot: Snapshot {
                 file: 1,
                 generation: 1,
                 taken: "14:32".into(),
-                range: Time::ZERO..sequence.duration(),
+                range,
                 sequence,
-                marked: false,
+                marked,
                 resolver: Arc::new(CatalogResolver::build(catalog, profiles, false)),
                 media: Arc::new(crate::delivery::media_facts(
                     &self.project,
@@ -600,10 +614,11 @@ impl<'a> Look<'a> {
         within(x, self.title.x, self.title.width) && within(y, self.title.y, self.title.height)
     }
 
-    fn check(&mut self, i: i64, frame: &VideoFrame) {
+    /// Checks the picture `frame`, which is number `n` of the export and shows film frame `i`.
+    fn check(&mut self, n: i64, i: i64, frame: &VideoFrame) {
         let film = self.film;
         let near = Time::from_seconds(Rational::new(1, 1000));
-        let at = film.rate.time_of_frame(i);
+        let at = film.rate.time_of_frame(n);
         assert!(
             frame.pts - at < near && at - frame.pts < near,
             "frame {i} is at {}",
@@ -713,14 +728,15 @@ impl<'a> Look<'a> {
     }
 }
 
-fn check_pictures(film: &Film, path: &Path) {
+/// Checks the pictures of the export at `path` of the frames `part` of `film`.
+fn check_pictures(film: &Film, part: Range<i64>, path: &Path) {
     let mut look = Look::new(film);
     let mut frames = 0;
     for frame in synthetic::decoded(path) {
-        look.check(frames, &frame);
+        look.check(frames, part.start + frames, &frame);
         frames += 1;
     }
-    assert_eq!(frames, film.frames());
+    assert_eq!(frames, part.end - part.start);
     let (weight, color) = look.worst;
     eprintln!("{frames} pictures; largest errors: weight {weight:.4}, color {color:.3}");
 }
@@ -918,15 +934,22 @@ fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
     assert_eq!(*desk.sequence(), cut, "relinking edits nothing");
     step("reopened and relinked");
 
-    for name in ["Film", "Film (2)"] {
-        let report = finished(desk.export(dir, "Film", preset));
+    // All of it, and a marked part under the next free name: from inside one transition over a
+    // few cuts.
+    let all = 0..film.frames();
+    let part = film.takes[2].at.start - HALF / 2..film.takes[5].at.start + 5;
+    for (name, marks) in [("Film", None), ("Film (2)", Some(part))] {
+        let report = finished(desk.export(dir, "Film", preset, marks.clone()));
         assert_eq!(report.output.with_extension(""), dir.join(name));
-        assert_eq!(report.frames, film.frames() as u64);
+        let part = marks.clone().unwrap_or(all.clone());
+        assert_eq!(report.frames, (part.end - part.start) as u64);
         let proxy = report.decode.iter().find(|d| d.contains("Proxy"));
         assert_eq!(proxy, None);
         step("exported");
-        check_pictures(&film, &report.output);
-        check_sound(&film, &report.output, &[(250.0, first), (330.0, second)]);
+        check_pictures(&film, part, &report.output);
+        if marks.is_none() {
+            check_sound(&film, &report.output, &[(250.0, first), (330.0, second)]);
+        }
         step("checked");
     }
     let now = contents(&moved);
@@ -940,6 +963,80 @@ fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
 fn a_film_from_a_mixed_card_exports_as_it_was_cut() {
     let dir = TempDir::new("film");
     make_a_film(dir.path(), 7, 12, Preset::MasterProRes422Hq);
+}
+
+/// The checks are only worth something if a film that is wrong fails them: here a right one is
+/// held against lists with one mistake each.
+#[test]
+fn the_checks_notice_every_kind_of_mistake() {
+    let dir = TempDir::new("film-checks");
+    let card = dir.path().join("Card");
+    std::fs::create_dir_all(&card).unwrap();
+    let seconds = 5;
+    let mut shots = reel::shots(seconds);
+    shots.truncate(4);
+    let film = || Film::new(shots.clone(), seconds, 4);
+    let right = film();
+    reel::write_all(&right.shots, &card);
+    let mut desk = Desk::new(crate::demo::empty());
+    let job = desk.library.import(vec![card]);
+    desk.follow(job, true);
+    desk.cut(&right, &[]);
+    let preset = Preset::MasterProRes422Hq;
+    let path = finished(desk.export(dir.path(), "Film", preset, None)).output;
+    let pictures = |film: &Film| check_pictures(film, 0..film.frames(), &path);
+    let sound = |film: &Film| check_sound(film, &path, &[]);
+    pictures(&right);
+    sound(&right);
+
+    let complaint = |check: &dyn Fn(&Film), change: &dyn Fn(&mut Film)| {
+        let mut wrong = film();
+        change(&mut wrong);
+        let run = std::panic::AssertUnwindSafe(|| check(&wrong));
+        match std::panic::catch_unwind(run) {
+            Ok(()) => "nothing".to_string(),
+            Err(e) => *e.downcast::<String>().expect("a message"),
+        }
+    };
+    let expect = |what: &str, found: String, words: &str| {
+        assert!(found.contains(words), "{what}: {found}");
+    };
+    let one = right.rate.time_of_frame(1);
+    assert_eq!(right.takes[2].join, Join::Dissolve);
+    assert_eq!(right.takes[3].join, Join::SoundFirst);
+    for k in 0..4 {
+        let late = |f: &mut Film| f.takes[k].source_in += one;
+        // Inside a dissolve the mixed colors are off, elsewhere the picture is another one.
+        expect("the next picture", complaint(&pictures, &late), "frame ");
+        expect("sound a frame off", complaint(&sound, &late), "flash");
+    }
+    let swapped = |f: &mut Film| {
+        let shot = f.takes[0].shot;
+        f.takes[0].shot = std::mem::replace(&mut f.takes[1].shot, shot);
+    };
+    expect("swapped clips", complaint(&pictures, &swapped), " shows ");
+    expect("swapped sound", complaint(&sound, &swapped), ".MOV at ");
+    let cut = |f: &mut Film| f.takes[2].join = Join::Cut;
+    expect("no dissolve", complaint(&pictures, &cut), "frame ");
+    let dip = |f: &mut Film| f.takes[2].join = Join::Dip;
+    expect("another transition", complaint(&pictures, &dip), "frame ");
+    let together = |f: &mut Film| f.takes[3].join = Join::Cut;
+    expect(
+        "sound with its picture",
+        complaint(&sound, &together),
+        "at ",
+    );
+    assert!(right.takes[1].gray && !right.takes[0].gray);
+    let color = |f: &mut Film| f.takes[1].gray = false;
+    expect("a grade", complaint(&pictures, &color), " at (");
+    let gray = |f: &mut Film| f.takes[0].gray = true;
+    expect("no grade", complaint(&pictures, &gray), "not graded");
+    let untitled = |f: &mut Film| f.title_at.clear();
+    expect("a title", complaint(&pictures, &untitled), " at (");
+    let later = |f: &mut Film| f.title_at[0] = 90..138;
+    expect("no title yet", complaint(&pictures, &later), "frame ");
+    let titled = |f: &mut Film| f.title_at.push(90..138);
+    expect("no second title", complaint(&pictures, &titled), "no title");
 }
 
 /// Files as a bad card, a full disk or an interrupted copy leave them: what can be used is
@@ -1008,7 +1105,7 @@ fn a_card_with_broken_files_imports_what_is_left_of_it() {
         with_linked: true,
     };
     assert!(desk.project.apply(0, longer).is_err());
-    let report = finished(desk.export(dir.path(), "Left", Preset::MasterProRes422Hq));
+    let report = finished(desk.export(dir.path(), "Left", Preset::MasterProRes422Hq, None));
     assert_eq!(report.frames, frames as u64);
     let film = Film {
         takes: vec![Take {
@@ -1023,7 +1120,7 @@ fn a_card_with_broken_files_imports_what_is_left_of_it() {
         title: TitleSpec::new(Template::LowerThird, ["Unused title", "Never shown"]),
         title_at: Vec::new(),
     };
-    check_pictures(&film, &report.output);
+    check_pictures(&film, 0..frames, &report.output);
 }
 
 /// The release gate's film. Takes minutes: run it before a release.
