@@ -140,6 +140,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Photos, album covers and files whose pictures can't be shown are refused with the reason, and folders skip photos quietly (`photos_are_refused_unless_the_project_has_them`, `a_cover_is_no_picture_to_edit`). Projects keep photos they already have
 - [x] Mirrored recordings are upright, and a recording can start long before its first keyframe (`mirrored_pictures_stay_upright`, `a_recording_can_start_long_before_its_first_keyframe`)
 - [x] Sound from MKV and WebM files is exact to the sample after every seek, and Opus is right from the first one (`a_seek_in_matroska_lands_on_the_sample`); Vorbis stays within half a millisecond (`vorbis_in_matroska_is_where_the_container_says`)
+- [ ] Uncompressed sound in an MKV whose blocks differ in length (1601 and 1602 samples, copied from an NTSC MXF) can be about a millisecond off in the first seconds: `on_grid` in `fc-ffmpeg/src/audio.rs` expects one length. Read in the code, not measured
 - [ ] Photos as clips. HEIC was only tried with a relabelled AVIF
 - [ ] ProRes 4444 with transparent parts is refused; a GIF of one frame gets that reason instead of the one for photos
 - [ ] A MOV cut right after its header still imports with no length
