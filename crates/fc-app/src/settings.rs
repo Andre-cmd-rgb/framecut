@@ -141,6 +141,14 @@ impl Settings {
         }
     }
 
+    /// The names of the user's projects and films in here: what a diagnostic report must not say.
+    pub fn names(&self) -> impl Iterator<Item = String> + '_ {
+        let projects = self.recent.iter().filter_map(|p| p.file_stem());
+        projects
+            .map(|n| n.to_string_lossy().into_owned())
+            .chain(self.export.name.iter().map(|(_, name)| name.clone()))
+    }
+
     /// The settings in `fields`, and the names of those that can't be read.
     fn from_fields(fields: &Map<String, Value>) -> (Settings, Vec<String>) {
         let defaults = Settings::default().fields().unwrap_or_default();

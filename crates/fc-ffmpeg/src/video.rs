@@ -511,8 +511,12 @@ fn open_decoder(
     // SAFETY: the context is not open yet. The tags outlive it: it is dropped before them,
     // here when opening fails and in the `Decoder` otherwise.
     unsafe { (*raw).opaque = &raw const tags[0] as *mut c_void };
-    // SAFETY: as above.
-    unsafe { (*raw).max_pixels = MAX_PIXELS };
+    // SAFETY: as above. Without the flag, pictures keep up to 63 columns at the left that the
+    // stream hides, so that rows start where processors like them to.
+    unsafe {
+        (*raw).max_pixels = MAX_PIXELS;
+        (*raw).flags |= ffi::AV_CODEC_FLAG_UNALIGNED as i32;
+    }
     ctx.set_threading(ffmpeg_next::codec::threading::Config {
         kind: ffmpeg_next::codec::threading::Type::Frame,
         count: threads as usize,
@@ -1241,6 +1245,7 @@ impl FfmpegVideoSession {
             .then(|| Time::checked_from_ticks(f.duration, self.tb).ok())
             .flatten();
         let (width, height) = (f.width.max(0) as u32, f.height.max(0) as u32);
+        let visible = visible(f);
         // SAFETY: a live frame; its color fields are read as numbers, not as enums.
         let color = unsafe { convert::frame_color_tags(frame.0) };
 
@@ -1287,12 +1292,7 @@ impl FfmpegVideoSession {
             duration,
             width,
             height,
-            visible: Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
+            visible,
             layout,
             color,
             data,
@@ -1607,6 +1607,25 @@ fn best_ts(f: &ffi::AVFrame) -> Option<i64> {
     [f.pts, f.best_effort_timestamp]
         .into_iter()
         .find(|&t| t != NOPTS)
+}
+
+/// The part of a decoded picture that is to be seen. FFmpeg leaves out what a stream hides at
+/// the edges, but of pictures in a graphics card's memory only the right and the bottom: where
+/// such a one starts is up to who reads it (`av_frame_apply_cropping`).
+pub(crate) fn visible(f: &ffi::AVFrame) -> Rect {
+    let rest = |size: i32, from: usize| {
+        let size = size.max(0) as u32;
+        let from = u32::try_from(from).unwrap_or(size).min(size);
+        (from, size - from)
+    };
+    let (x, width) = rest(f.width, f.crop_left);
+    let (y, height) = rest(f.height, f.crop_top);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// Whether a stream of this profile and pixel layout can be decoded by `ctx`, as far as is

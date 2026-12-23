@@ -124,6 +124,30 @@ pub fn is_intra_only(id: i32) -> bool {
     descriptor(id).is_some_and(|d| unsafe { (*d).props } & ffi::AV_CODEC_PROP_INTRA_ONLY != 0)
 }
 
+/// How many bits a sample of the codec takes, if it is uncompressed sound.
+pub fn bits_per_sample(id: i32) -> Option<i64> {
+    use ffi::AVCodecID as C;
+    const PCM: [C; 14] = [
+        C::AV_CODEC_ID_PCM_S16LE,
+        C::AV_CODEC_ID_PCM_S16BE,
+        C::AV_CODEC_ID_PCM_S24LE,
+        C::AV_CODEC_ID_PCM_S24BE,
+        C::AV_CODEC_ID_PCM_S32LE,
+        C::AV_CODEC_ID_PCM_S32BE,
+        C::AV_CODEC_ID_PCM_F32LE,
+        C::AV_CODEC_ID_PCM_F32BE,
+        C::AV_CODEC_ID_PCM_F64LE,
+        C::AV_CODEC_ID_PCM_F64BE,
+        C::AV_CODEC_ID_PCM_S8,
+        C::AV_CODEC_ID_PCM_U8,
+        C::AV_CODEC_ID_PCM_ALAW,
+        C::AV_CODEC_ID_PCM_MULAW,
+    ];
+    let codec = PCM.into_iter().find(|&c| c as i32 == id)?;
+    // SAFETY: a table lookup.
+    Some(unsafe { ffi::av_get_exact_bits_per_sample(codec) }.into())
+}
+
 /// `avcodec_get_name`: the codec's name, whatever the number.
 pub fn codec_name(id: i32) -> String {
     if id == ffi::AVCodecID::AV_CODEC_ID_NONE as i32 {

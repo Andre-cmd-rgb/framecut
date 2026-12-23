@@ -70,8 +70,13 @@ impl FileStamp {
         }
     }
 
+    /// Only of files: opening what else can have a file's name may never return (a named pipe).
     pub fn read(path: &Path) -> std::io::Result<FileStamp> {
         let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            let kind = std::io::ErrorKind::InvalidInput;
+            return Err(std::io::Error::new(kind, "it is not a file"));
+        }
         Ok(FileStamp::from_metadata(&meta))
     }
 }
@@ -86,7 +91,8 @@ pub struct SourceFile {
     /// when they move. `None` for proxies, and for a file whose content could not be read.
     #[serde(default)]
     pub identity: Option<SourceIdentity>,
-    /// The first and last video frame times, once measured.
+    /// The first and last times of the pictures, or of the sound of a file without any, once
+    /// measured.
     pub frame_span: Option<FrameSpan>,
 }
 
@@ -109,6 +115,12 @@ impl SourceFile {
         self.description.video()
     }
 
+    /// What clips of this file go by: its pictures, or its sound if it has none.
+    pub(crate) fn main_stream(&self) -> Option<&StreamDescription> {
+        let sound = || self.description.audio().map(|(s, _)| s);
+        self.video().map(|(s, _)| s).or_else(sound)
+    }
+
     /// How long clips of this file may be, from source time zero (the video stream's first
     /// presentation time).
     ///
@@ -116,31 +128,66 @@ impl SourceFile {
     /// pictures are ([`SourceFile::frame_span`]). What the file says of itself is only used
     /// until then and for files without pictures: a file cut without encoding holds pictures
     /// past the end it declares or stops before it, and a container's duration may include a
-    /// longer sound track.
+    /// longer sound track. Sound that comes without a length is as long as was measured.
     ///
     /// A file that was cut off is as long as what is left of it.
     pub fn duration(&self) -> Option<Time> {
-        let length = self.picture_duration().or_else(|| self.declared_duration());
+        let length = (self.picture_duration())
+            .or_else(|| self.declared_duration())
+            .or_else(|| self.sound_duration());
         match self.kept() {
             Some(kept) => Some(length.map_or(kept, |l| l.min(kept))),
             None => length,
         }
     }
 
-    /// Takes over where the pictures were found to start and end. A file they end early in was
-    /// cut off there, which the probe of some containers can't tell.
+    /// Takes over where the pictures, or the sound of a file without any, were found to start
+    /// and end. A file they end early in was cut off there, which the probe of some containers
+    /// can't tell.
     pub(crate) fn measured(&mut self, times: StreamTimes) {
         self.frame_span = Some(times.into());
-        let is_video = |s: &&mut StreamDescription| matches!(s.kind, StreamKind::Video(_));
+        let main = self.main_stream().map(|s| s.index);
+        let is_main = |s: &&mut StreamDescription| Some(s.index) == main;
         if times.cut_off
-            && let Some(stream) = self.description.streams.iter_mut().find(is_video)
-            && let StreamKind::Video(video) = &stream.kind
+            && let Some(stream) = self.description.streams.iter_mut().find(is_main)
         {
-            let usual = video.average_rate.or(video.nominal_rate);
+            let usual = match &stream.kind {
+                StreamKind::Video(video) => video.average_rate.or(video.nominal_rate),
+                _ => None,
+            };
             let length = times.last_length(usual.map(FrameRate::frame_duration));
             let end = times.last + length.unwrap_or(Time::ZERO);
             stream.cut_off.get_or_insert(end);
         }
+    }
+
+    /// Leaves out the pictures or the sound that clips would go by, as nothing of it is there.
+    /// False, and nothing changes, if the file has no other.
+    pub(crate) fn leave_out_empty(&mut self) -> bool {
+        let Some(main) = self.main_stream().map(|s| s.index) else {
+            return false;
+        };
+        let mut rest = self.clone();
+        for stream in &mut rest.description.streams {
+            if stream.index == main {
+                stream.kind = StreamKind::Data;
+            }
+        }
+        let has_other = rest.main_stream().is_some();
+        if has_other {
+            *self = rest;
+        }
+        has_other
+    }
+
+    /// Whether what was measured ends a second or more before the file says that it does, as in
+    /// one that was copied up to its first sound, or nothing could be measured.
+    pub(crate) fn stops_early(&self) -> bool {
+        let there = self.picture_duration().or_else(|| self.sound_duration());
+        there.is_none_or(|there| {
+            let said = self.description.duration;
+            said.is_some_and(|said| said >= there + Time::from_secs_int(1))
+        })
     }
 
     /// How long the file says it is.
@@ -156,9 +203,16 @@ impl SourceFile {
     /// sound, or freeze.
     pub fn kept(&self) -> Option<Time> {
         let end = self.description.complete_until()?;
-        let picture = self.video().map(|(s, _)| s);
-        let main = picture.or_else(|| self.description.audio().map(|(s, _)| s))?;
+        let main = self.main_stream()?;
         Some((end - main.start.unwrap_or_default()).max(Time::ZERO))
+    }
+
+    /// From source time zero to the end of a file's sound, by the measured span.
+    fn sound_duration(&self) -> Option<Time> {
+        let span = self.frame_span.filter(|_| self.video().is_none())?;
+        let start = self.main_stream()?.start.unwrap_or(Time::ZERO);
+        let end = span.last - start + span.last_duration.unwrap_or(Time::ZERO);
+        (end > Time::ZERO).then_some(end)
     }
 
     /// From source time zero to the end of the last picture, by the measured span.

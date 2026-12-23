@@ -27,20 +27,23 @@ use std::sync::mpsc::Receiver;
 
 use fc_catalog::import::verification_preferences;
 use fc_catalog::{
-    Catalog, CatalogEntry, IdentityCheck, IdentityDifference, ImportControl, ImportEvent,
-    ImportJob, ImportOptions, ImportedClip, Importer, PairingStatus, ProbeCache, SavedSource,
-    SourceFile, SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket,
-    Thumbnailer,
+    Catalog, CatalogEntry, FailureKind, IdentityCheck, IdentityDifference, ImportControl,
+    ImportEvent, ImportJob, ImportOptions, ImportedClip, Importer, PairingStatus, ProbeCache,
+    SavedSource, SourceFile, SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize,
+    ThumbnailTicket, Thumbnailer,
 };
 use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
 use fc_power::{PowerProfile, Workers};
+use fc_render::PlaneSetup;
 use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
 
+use crate::imports::failure_reason;
 use crate::media::{Incomplete, MediaItem};
 use crate::profiles::color_note;
+use crate::relink::SourceNeeds;
 use crate::work_shares::Asked;
 
 /// What the catalog's workers report, forwarded to the UI.
@@ -785,6 +788,52 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
     }
 }
 
+/// Why `file` can't be part of a film though it could be read, in plain words. Better said when
+/// it is imported than when the film is done.
+///
+/// `used` says what the timeline uses of it if the project has it already, and `None` if not. It
+/// is asked only when it matters. A photo came in once as a clip of one frame, which stays; and
+/// how pictures nobody sees are stored doesn't matter to a film that plays only the sound.
+pub fn unusable(file: &SourceFile, used: impl FnOnce() -> Option<SourceNeeds>) -> Option<String> {
+    let why = unplayable(file);
+    if file.description.photo {
+        return (why.is_some() || used().is_none())
+            .then(|| "Photos can't be used in a film yet.".into());
+    }
+    let sound = file.description.audio();
+    let plays = sound.is_some_and(|(_, sound)| !sound.sample_format.is_empty());
+    why.filter(|_| !(plays && used().is_some_and(|n| n.audio && !n.video)))
+}
+
+/// Neither the viewer nor an export draws pictures stored the way those of `file` are, or nothing
+/// decodes its sound.
+fn unplayable(file: &SourceFile) -> Option<String> {
+    let desc = &file.description;
+    match (desc.video(), desc.audio()) {
+        (Some((_, video)), _) if PlaneSetup::for_layout(&video.pixel).is_some() => None,
+        // Nothing of them is there to tell, only the header.
+        (Some((_, video)), _) if video.pixel.bit_depth == 0 && desc.cut_off().is_some() => {
+            Some(failure_reason(Some(FailureKind::Damaged)).into())
+        }
+        (Some((stream, video)), _) => {
+            let kind = match &video.pixel {
+                p if p.alpha => "they have transparent parts".to_string(),
+                p if p.bit_depth == 0 => stream.codec.clone(),
+                p => format!("{}, {}", stream.codec, p.format),
+            };
+            Some(format!(
+                "Framecut can't show its kind of pictures yet ({kind}). Convert it to ProRes 422 \
+                 or H.264 first."
+            ))
+        }
+        (None, Some((stream, sound))) if sound.sample_format.is_empty() => Some(format!(
+            "Framecut can't play its kind of sound yet ({}). Convert it to WAV or AAC first.",
+            stream.codec
+        )),
+        (None, _) => None,
+    }
+}
+
 /// Whether `file` ends before it should.
 pub(crate) fn incomplete(file: &SourceFile) -> Option<Incomplete> {
     let desc = &file.description;
@@ -936,6 +985,119 @@ mod tests {
         }
         assert_eq!(proxy_status_help("Camera proxy"), None);
         assert_eq!(proxy_status_help("Audio"), None);
+    }
+
+    /// What neither the viewer nor an export can draw or play is refused when it is read, not
+    /// when the film is done.
+    #[test]
+    fn files_nothing_could_show_are_refused_with_the_reason() {
+        use fc_media::{ChromaSubsampling, StreamKind};
+        let dir = TempDir::new("unusable");
+        let path = dir.path().join("clip.mov");
+        write_clip(&path, &SampleClip::default());
+        let new = || None;
+        let whole = importer().import_clip(&path, None).unwrap().original;
+        assert_eq!(unusable(&whole, new), None);
+
+        let with = |change: &dyn Fn(&mut fc_media::PixelLayout)| {
+            let mut file = whole.clone();
+            for s in &mut file.description.streams {
+                if let StreamKind::Video(v) = &mut s.kind {
+                    change(&mut v.pixel);
+                }
+            }
+            unusable(&file, new).expect("refused")
+        };
+        // ProRes 4444 with an alpha channel, and RGB as screen recorders write it.
+        assert!(with(&|p| p.alpha = true).contains("transparent"));
+        let rgb = with(&|p| {
+            p.format = "bgr24".into();
+            p.chroma = ChromaSubsampling::None;
+        });
+        assert!(rgb.contains("bgr24") && rgb.contains("Convert it"), "{rgb}");
+        // A codec nothing decodes has no format to speak of.
+        assert!(with(&|p| p.bit_depth = 0).contains("(prores)"));
+        // Neither has one of which only the file's header was copied.
+        let mut header = whole.clone();
+        for s in &mut header.description.streams {
+            s.cut_off = Some(Time::ZERO);
+            if let StreamKind::Video(v) = &mut s.kind {
+                v.pixel.bit_depth = 0;
+                v.pixel.format = "unknown".into();
+            }
+        }
+        let why = unusable(&header, new).expect("refused");
+        assert!(why.contains("incomplete"), "{why}");
+
+        let mut sound = whole.clone();
+        let is_sound = |k: &StreamKind| matches!(k, StreamKind::Audio(_));
+        sound.description.streams.retain(|s| is_sound(&s.kind));
+        assert_eq!(unusable(&sound, new), None);
+        if let StreamKind::Audio(a) = &mut sound.description.streams[0].kind {
+            a.sample_format.clear();
+        }
+        assert!(unusable(&sound, new).is_some_and(|why| why.contains("sound")));
+    }
+
+    /// Whatever its format: an import takes no photo. A project that has one from before keeps it.
+    #[test]
+    fn photos_are_refused_unless_the_project_has_them() {
+        let dir = TempDir::new("photos");
+        let read = |name: &str| importer().import_clip(&dir.path().join(name), None);
+        // Two rows of two pixels.
+        let bmp = [
+            &b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\x18\0"[..],
+            &[0; 40],
+        ]
+        .concat();
+        std::fs::write(dir.path().join("photo.bmp"), bmp).unwrap();
+        let mut photo = read("photo.bmp").unwrap().original;
+        let refused = Some("Photos can't be used in a film yet.".to_string());
+        assert_eq!(unusable(&photo, || None), refused);
+        // Pictures stored so were never shown.
+        assert_eq!(unusable(&photo, || Some(SourceNeeds::default())), refused);
+
+        // One frame of film is a film, and as good as a JPEG is to one that has it already.
+        let one = SampleClip {
+            frames: 1,
+            ..SampleClip::default()
+        };
+        write_clip(&dir.path().join("frame.mov"), &one);
+        let frame = read("frame.mov").unwrap().original;
+        assert_eq!(unusable(&frame, || None), None);
+        photo.description.streams = frame.description.streams;
+        assert_eq!(unusable(&photo, || None), refused);
+        assert_eq!(unusable(&photo, || Some(SourceNeeds::default())), None);
+    }
+
+    /// Pictures that can't be drawn are no reason to take the sound from a film that plays it.
+    #[test]
+    fn a_source_used_for_its_sound_needs_no_pictures() {
+        use fc_media::StreamKind;
+        let dir = TempDir::new("sound-only");
+        let path = dir.path().join("clip.mov");
+        write_clip(&path, &SampleClip::default());
+        let mut file = importer().import_clip(&path, None).unwrap().original;
+        for s in &mut file.description.streams {
+            if let StreamKind::Video(v) = &mut s.kind {
+                v.pixel.alpha = true;
+            }
+        }
+        let used = |video, audio| {
+            let needs = SourceNeeds {
+                video,
+                audio,
+                until: Time::ZERO,
+            };
+            unusable(&file, || Some(needs)).is_none()
+        };
+        let plays = [
+            used(false, true),
+            used(true, true),
+            used(true, false),
+            used(false, false),
+        ];
+        assert_eq!(plays, [true, false, false, false]);
     }
 
     /// One clip that was read, taken into the project as an import does.

@@ -432,6 +432,34 @@ impl Diagnostics {
         lock(&self.inner.marker).end();
     }
 
+    /// The end of a session that can't go on, for `why`: notes it like a panic, so the next start
+    /// finds a crashed session and its report the reason. Flushes the log (at most 2 s) and stops
+    /// the writer; the session then doesn't end cleanly any more.
+    pub fn end_failed(&self, why: &str) {
+        let i = &self.inner;
+        if i.ended.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let text = format!(
+            "==== gave up · {} · build {} · session {}\n{why}",
+            time::now_iso(),
+            build_id(),
+            i.session_id,
+        );
+        if let Err(e) = crash::append_panic(&i.panic_path, &text) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "framecut: cannot record the failure: {e}"
+            );
+        }
+        i.logger.write_line(format!(
+            "{} ERROR [{}] {why}",
+            time::now_iso(),
+            thread_name()
+        ));
+        i.logger.stop(Duration::from_secs(2));
+    }
+
     /// A bundle with this session's details, the logs of every instance, and the reports of
     /// crashed sessions; dump folders registered with [`Diagnostics::add_crash_dump_dir`].
     /// Add settings, machine information and bench summaries, then
@@ -627,6 +655,26 @@ mod tests {
         let third = Diagnostics::start(config(dir.path()), info()).unwrap();
         assert!(third.previous_crashes().is_empty());
         third.end_session();
+    }
+
+    #[test]
+    fn a_session_that_gave_up_is_reported_next_time_with_its_reason() {
+        let dir = TestDir::new("gave-up");
+        let d = Diagnostics::start(config(dir.path()), info()).unwrap();
+        d.end_failed("no graphics device");
+        d.end_session(); // too late to call it clean
+        let log = fs::read_to_string(d.log_path()).unwrap();
+        assert!(log.contains("no graphics device"), "{log}");
+        assert!(!log.contains("ended cleanly"), "{log}");
+        drop(d);
+        let next = Diagnostics::start(config(dir.path()), info()).unwrap();
+        match next.previous_crashes().as_slice() {
+            [c] => assert!(
+                matches!(&c.kind, CrashKind::Panic(t) if t.contains("no graphics device")),
+                "{c:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
