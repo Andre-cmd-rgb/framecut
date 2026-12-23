@@ -1364,9 +1364,16 @@ impl Workspace {
             return;
         }
         // A key changed the page while the mouse holds something: it would be dropped out of
-        // sight.
+        // sight. A value a held key changes is made, as with anything else that happens then.
+        self.end_key_steps(cx);
         self.cancel_drag(cx);
         self.cancel_level(cx);
+        if self.scrubbing_source {
+            self.end_source_scrub();
+        }
+        if self.divider_drag.take().is_some() {
+            self.save_settings();
+        }
         let before = self.effective_viewer();
         self.page = page;
         if self.effective_viewer() != before {

@@ -65,7 +65,7 @@ use crate::ui::{
 };
 use crate::workspace::{DividerKind, Workspace};
 
-use chips::{ChipColors, ChipLook, ChipPaint};
+use chips::{ChipColors, ChipLook, ChipPaint, LaneTicks};
 use drag::Placement;
 pub use drag::{EditUi, TimelineDrag};
 use headers::{OFF, is_off};
@@ -714,6 +714,7 @@ impl Workspace {
                 .collect();
             let here = drawn_transitions(track, before.map(Rc::as_ref), removing, from, to);
             let here = here.filter(|(tr, _)| !moved.contains_key(&tr.id));
+            let mut ticks = LaneTicks::default();
             chips.extend(here.chain(along.iter().map(|tr| (tr, false))).filter_map(
                 |(tr, removed)| {
                     let look = if removed {
@@ -735,6 +736,7 @@ impl Workspace {
                         dim,
                         interactive,
                     )
+                    .filter(|chip| !ticks.crowded(chip))
                 },
             ));
             rows.push(RowPaint {
@@ -853,7 +855,10 @@ impl Workspace {
         });
         let silent: Vec<_> = silent.collect();
         let fades = painted.clips.iter().filter(|c| c.interactive);
-        let fades = fades.filter_map(|c| Some((c.bounds, c.fades.clone()?)));
+        let fades = fades.filter_map(|c| {
+            let fades = c.fades.as_ref().filter(|f| f.has_handles())?;
+            Some((c.bounds, fades.clone()))
+        });
         let handles = self.fade_handles(fades.collect(), window, cx);
         div()
             .flex_1()

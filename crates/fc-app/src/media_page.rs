@@ -41,6 +41,15 @@ fn on_media_page(name: &str) -> Option<Run> {
     of_the_timeline.then_some(Workspace::say_where_the_timeline_is)
 }
 
+/// The same for one chosen in the palette. Its label says what it does, and "Ripple delete" says
+/// nothing of the media its key removes there; "Media: remove from project" does.
+fn chosen_on_media_page(name: &str) -> Option<Run> {
+    if is_one_of!(name, DeleteSelection RippleDelete) {
+        return Some(Workspace::say_where_the_timeline_is);
+    }
+    on_media_page(name)
+}
+
 impl Workspace {
     /// What the command `name`, which does `run`, does on this page. Nothing when its held key
     /// repeats a command that runs once.
@@ -50,6 +59,14 @@ impl Workspace {
         }
         match self.page {
             Page::Media => on_media_page(name).unwrap_or(run),
+            _ => run,
+        }
+    }
+
+    /// The same for a command chosen by its label.
+    pub(crate) fn chosen_on_this_page(&self, name: &str, run: Run) -> Run {
+        match self.page {
+            Page::Media => chosen_on_media_page(name).unwrap_or(run),
             _ => run,
         }
     }
@@ -80,6 +97,21 @@ mod tests {
             Some(remove)
         );
         assert_eq!(does(commands::RippleDelete::name_for_type()), Some(remove));
+    }
+
+    /// "Ripple delete" chosen in the palette there removed the media selected in the browser.
+    #[test]
+    fn deleting_by_its_label_is_about_the_timeline() {
+        let chosen = |name| chosen_on_media_page(name).map(|run| run as usize);
+        let says = Workspace::say_where_the_timeline_is as Run as usize;
+        let all = Workspace::select_all_media as Run as usize;
+        assert_eq!(
+            chosen(commands::DeleteSelection::name_for_type()),
+            Some(says)
+        );
+        assert_eq!(chosen(commands::RippleDelete::name_for_type()), Some(says));
+        assert_eq!(chosen(commands::RemoveMedia::name_for_type()), None);
+        assert_eq!(chosen(commands::SelectAll::name_for_type()), Some(all));
     }
 
     #[test]

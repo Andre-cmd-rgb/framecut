@@ -91,8 +91,9 @@ pub struct EditUi {
     pub(super) revision: u64,
     /// What the drag snaps to, collected when it starts.
     pub(super) targets: Vec<Time>,
-    /// What was in view when a clip or an edge was last moved with the pointer.
-    held_in: Option<TimeScale>,
+    /// What was in view when a clip or an edge was last moved with the pointer: the zoom and
+    /// the horizontal scroll, and the vertical scroll.
+    held_in: Option<(TimeScale, f32)>,
     /// Linked clips follow the drag: linked selection as it was when it started, so that it
     /// ends as it was shown.
     linked: bool,
@@ -154,6 +155,19 @@ impl EditUi {
     pub fn limit(&self) -> Option<&str> {
         self.limit.as_deref()
     }
+}
+
+/// Where what the mouse took at `start` is, now that the timeline shows `now` and no longer
+/// `was`; the pointer is `at`. All from the lanes' left edge. What `slips` inside its clip stays
+/// as far as it was taken, in frames: it isn't a place on the timeline.
+fn retaken(start: Pixels, at: Pixels, slips: bool, was: &TimeScale, now: &TimeScale) -> Pixels {
+    let x = |p: Pixels| f64::from(f32::from(p));
+    let start = if slips {
+        x(at) - x(at - start) / was.px_per_frame * now.px_per_frame
+    } else {
+        now.x_from(was, x(start))
+    };
+    px(start as f32)
 }
 
 impl Workspace {
@@ -224,7 +238,7 @@ impl Workspace {
             let first = starts.map(|(_, c)| c.timeline_start).min();
             self.tl.edit.targets = self.snap_targets(&moving);
             self.tl.edit.linked = self.tl.linked;
-            self.tl.edit.held_in = Some(self.tl.scale);
+            self.tl.edit.held_in = Some((self.tl.scale, self.tl.scroll_y));
             self.tl.drag = Some(TimelineDrag::Move {
                 clip,
                 start: e.position,
@@ -254,7 +268,7 @@ impl Workspace {
         };
         self.tl.edit.targets = self.snap_targets(&moving);
         self.tl.edit.linked = self.tl.linked;
-        self.tl.edit.held_in = Some(self.tl.scale);
+        self.tl.edit.held_in = Some((self.tl.scale, self.tl.scroll_y));
         self.tl.drag = Some(TimelineDrag::Edge(drag));
         cx.notify();
     }
@@ -265,6 +279,7 @@ impl Workspace {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
+        self.retake_held(pos);
         match self.tl.drag {
             None => {}
             Some(TimelineDrag::Playhead) => self.scrub_move(pos.x, modifiers, cx),
@@ -369,29 +384,39 @@ impl Workspace {
     /// what is held stays under the pointer. So a clip can be taken further than what is in
     /// view. Called once per drawn frame.
     pub(crate) fn follow_held_clip(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let now = self.tl.scale;
-        let Some(was) = self.tl.edit.held_in.filter(|was| *was != now) else {
+        let view = (self.tl.scale, self.tl.scroll_y);
+        if self.tl.edit.held_in.is_some_and(|was| was != view) {
+            self.timeline_drag_move(window.mouse_position(), window.modifiers(), cx);
+        }
+    }
+
+    /// Before a clip or an edge moves with the pointer, now at `pos`: where it was taken is
+    /// somewhere else on the screen if the timeline scrolled or zoomed since. A move of the
+    /// pointer can come before the next frame is drawn.
+    fn retake_held(&mut self, pos: Point<Pixels>) {
+        let (now, scroll_y) = (self.tl.scale, self.tl.scroll_y);
+        let Some((was, _)) = self.tl.edit.held_in else {
             return;
         };
-        self.tl.edit.held_in = Some(now);
         let left = self.tl.lanes.get().left();
-        // Not before it is dragged: a click while the timeline still glides moves nothing. A
-        // slip moves what is inside the clip, not the clip.
-        let start = match &mut self.tl.drag {
-            Some(TimelineDrag::Move {
-                start,
-                active: true,
-                ..
-            }) => &mut start.x,
-            Some(TimelineDrag::Edge(drag))
-                if drag.active && !matches!(drag.kind, EdgeKind::Slip { .. }) =>
+        let far = |d: Pixels| f32::from(d).abs() >= DRAG_START_PX;
+        // Not before it is dragged: a click while the timeline still glides moves nothing.
+        let (start, slips) = match &mut self.tl.drag {
+            Some(TimelineDrag::Move { start, active, .. })
+                if *active || far(pos.x - start.x) || far(pos.y - start.y) =>
             {
-                &mut drag.start_x
+                (&mut start.x, false)
+            }
+            Some(TimelineDrag::Edge(drag)) if drag.active || far(pos.x - drag.start_x) => {
+                let slips = matches!(drag.kind, EdgeKind::Slip { .. });
+                (&mut drag.start_x, slips)
             }
             _ => return,
         };
-        *start = left + px(now.x_from(&was, f64::from(f32::from(*start - left))) as f32);
-        self.timeline_drag_move(window.mouse_position(), window.modifiers(), cx);
+        if was != now {
+            *start = left + retaken(*start - left, pos.x - left, slips, &was, &now);
+        }
+        self.tl.edit.held_in = Some((now, scroll_y));
     }
 
     /// The edge follows the pointer as far as the model allows; past that it stays, and the
@@ -643,5 +668,29 @@ impl Workspace {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fc_core::FrameRate;
+
+    /// A clip taken on frame 100 is held by that frame, whatever is in view by now; a slip goes
+    /// on from the frames it had.
+    #[test]
+    fn what_is_held_keeps_its_place_when_the_timeline_moves() {
+        let mut was = TimeScale::new(FrameRate::FPS_24);
+        was.px_per_frame = 2.0;
+        let (start, at) = (px(200.), px(300.));
+        let mut now = was;
+        now.scroll_by_px(150.0);
+        assert_eq!(retaken(start, at, false, &was, &now), px(50.));
+        assert_eq!(retaken(start, at, true, &was, &now), start);
+        // Zoomed in around the pointer, which is on frame 225 now.
+        now.zoom_around(4.0, 300.0, 0.02);
+        let frames = |start| now.frames_for_dx(f64::from(f32::from(at - start)));
+        assert_eq!(frames(retaken(start, at, false, &was, &now)), 125);
+        assert_eq!(frames(retaken(start, at, true, &was, &now)), 50);
     }
 }
