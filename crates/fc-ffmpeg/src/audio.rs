@@ -1,5 +1,6 @@
 //! Audio decoding sessions, converted to the engine's mix format.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
@@ -27,9 +28,25 @@ const FLUSH_FRAMES: usize = 4096;
 /// Two frames of 1024 samples cover AAC; codecs with a declared pre-roll (Opus) use theirs.
 const MIN_PREROLL_SAMPLES: i64 = 2048;
 
+/// MP3 frames decoded before a seek target: a frame's data can start up to 511 bytes before
+/// it, which at the lowest usual bit rates is several frames back.
+const MP3_PREROLL_FRAMES: i64 = 10;
+
+/// How much further back, in seconds, a seek is made again that landed after its target, or where nothing
+/// says when the sound is. Ogg pages, which carry the times, last a second.
+const FURTHER_BACK: i64 = 2;
+
 /// Damaged packets skipped in a row before decoding gives up: a few minutes of sound at the
 /// usual packet sizes. Past that the file is not worth reading to its end.
 const MAX_SKIPPED: u32 = 8192;
+
+/// Packets read ahead to see whether the file ends inside them: more than one read of any
+/// container holds.
+const MAX_CUT: usize = 256;
+
+/// How much earlier to seek, in seconds, when a container refuses to go where it was asked
+/// (FLAC files can't be sought into their last frames).
+const EARLIER: [i64; 3] = [1, 10, 100];
 
 /// Sample rates sound is recorded at, from telephone lines to DSD. A damaged header can say
 /// anything: one hertz would turn a packet into hours of sound, billions into a filter that
@@ -82,6 +99,8 @@ pub struct FfmpegAudioSession {
     packet: ffmpeg_next::Packet,
     draining: bool,
     seek_target: Option<Time>,
+    /// A seek was made and nothing decoded yet, to see if it landed early enough.
+    landed: bool,
     /// Decoding starts this long before a seek target.
     preroll: Time,
     /// Where the next block starts if its frame carries no timestamp: the end of the last
@@ -97,6 +116,21 @@ pub struct FfmpegAudioSession {
     held: Option<OwnedFrame>,
     /// Sound was decoded since opening or seeking.
     heard: bool,
+    /// Bytes of the smallest piece of sound that can be decoded, where the container says.
+    block: usize,
+    /// Packets read ahead of `packet`.
+    ahead: VecDeque<ffmpeg_next::Packet>,
+    /// The file ends inside `packet`, or inside one of those read with it.
+    cut: bool,
+}
+
+/// When a frame's first sample is, or `NOPTS`.
+fn timestamp(f: &ffi::AVFrame) -> i64 {
+    if f.best_effort_timestamp != NOPTS {
+        f.best_effort_timestamp
+    } else {
+        f.pts
+    }
 }
 
 /// Start of a block whose first decoded sample has timestamp `ts` (`NOPTS` when the frame
@@ -162,12 +196,20 @@ impl FfmpegAudioSession {
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
         let start = convert::ts(st.start_time(), tb).unwrap_or(Time::ZERO);
         let preroll = {
+            let mp3 = codec == ffi::AVCodecID::AV_CODEC_ID_MP3 as i32;
+            // Containers that aren't MP3 files needn't say how long its frames are.
+            let overlap = if mp3 {
+                MP3_PREROLL_FRAMES * i64::from(par.frame_size.max(1152))
+            } else {
+                2 * i64::from(par.frame_size)
+            };
             let samples = i64::from(par.seek_preroll)
-                .max(2 * i64::from(par.frame_size))
+                .max(overlap)
                 .max(MIN_PREROLL_SAMPLES);
             let rate = i64::from(par.sample_rate.max(1));
             Time::from_seconds(Rational::new(samples, rate))
         };
+        let block = par.block_align.max(1) as usize;
         let codec = decoder_for(codec)?;
         let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone())
             .map_err(|e| ff_err("audio decoder context", e))?;
@@ -191,6 +233,7 @@ impl FfmpegAudioSession {
             packet: ffmpeg_next::Packet::empty(),
             draining: false,
             seek_target: None,
+            landed: false,
             preroll,
             next_start: start,
             strict: (damage == DamagePolicy::Report).then(Reading::default),
@@ -198,6 +241,9 @@ impl FfmpegAudioSession {
             unsure: None,
             held: None,
             heard: false,
+            block,
+            ahead: VecDeque::new(),
+            cut: false,
         })
     }
 
@@ -250,12 +296,7 @@ impl FfmpegAudioSession {
                 continue;
             }
             loop {
-                let read = read_packet(&mut self.packet, &mut self.input);
-                if let Some(code) = io_failure(&mut self.input) {
-                    return Err(ff_err("read audio packet", av_err(code)));
-                }
-                match read {
-                    Ok(()) if self.packet.stream() != self.stream => continue,
+                match self.read()? {
                     Ok(()) => {
                         // SAFETY: the packet just read.
                         let packet = unsafe { &*self.packet.as_ptr() };
@@ -266,15 +307,19 @@ impl FfmpegAudioSession {
                         if damage::is_empty(packet) {
                             continue;
                         }
-                        if packet.flags & ffi::AV_PKT_FLAG_CORRUPT != 0 && self.strict.is_some() {
+                        if self.strict.is_some() && self.packet.is_corrupt() && !self.is_last()? {
                             return Err(self.damaged(
                                 DamageKind::Undecodable,
                                 "the file ends inside the packet".into(),
                             ));
                         }
                         // SAFETY: valid decoder and packet.
-                        let r =
-                            unsafe { ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), packet) };
+                        let r = unsafe {
+                            ffi::avcodec_send_packet(
+                                self.decoder.as_mut_ptr(),
+                                self.packet.as_ptr(),
+                            )
+                        };
                         if r < 0 && r != AVERROR_EAGAIN {
                             self.skip_damage(r, &mut skipped)?;
                             continue;
@@ -303,6 +348,50 @@ impl FfmpegAudioSession {
         }
     }
 
+    /// Reads the next packet of the stream into `packet`.
+    fn read(&mut self) -> Result<Result<(), ffmpeg_next::Error>, MediaError> {
+        if let Some(p) = self.ahead.pop_front() {
+            self.packet = p;
+            return Ok(Ok(()));
+        }
+        loop {
+            let read = read_packet(&mut self.packet, &mut self.input);
+            if let Some(code) = io_failure(&mut self.input) {
+                return Err(ff_err("read audio packet", av_err(code)));
+            }
+            if read.is_err() || self.packet.stream() == self.stream {
+                return Ok(read);
+            }
+        }
+    }
+
+    /// Whether `packet`, which was cut, and others cut with it are the last ones, in a
+    /// container that doesn't say how many there should be. That is where a recording was
+    /// stopped, or sound written without its length ends, and what is there is intact.
+    fn is_last(&mut self) -> Result<bool, MediaError> {
+        if self.cut || damage::complete_index(&self.input) {
+            return Ok(self.cut);
+        }
+        let cut = std::mem::replace(&mut self.packet, ffmpeg_next::Packet::empty());
+        let mut ahead = VecDeque::new();
+        let read = loop {
+            let read = self.read();
+            if !matches!(read, Ok(Ok(()))) {
+                break read;
+            }
+            let p = std::mem::replace(&mut self.packet, ffmpeg_next::Packet::empty());
+            let more = !p.is_corrupt() || ahead.len() >= MAX_CUT;
+            ahead.push_back(p);
+            if more {
+                break Ok(Ok(()));
+            }
+        };
+        ahead.append(&mut self.ahead);
+        (self.packet, self.ahead) = (cut, ahead);
+        self.cut = read? == Err(ffmpeg_next::Error::Eof);
+        Ok(self.cut)
+    }
+
     /// The decoder returned `code` for the packet just sent. Damage is skipped (a moment of
     /// silence is better than losing the rest of the sound) or, where it is to be reported,
     /// returned; everything else is an error.
@@ -313,7 +402,9 @@ impl FfmpegAudioSession {
         *skipped += 1;
         if self.strict.is_some() {
             let error = self.damaged(DamageKind::Undecodable, av_err(code));
-            if !self.scanned || *skipped > MAX_SKIPPED {
+            // A few bytes after the last sample are no sound, either.
+            let piece = self.cut || !self.packet.size().is_multiple_of(self.block);
+            if !(self.scanned || piece) || *skipped > MAX_SKIPPED {
                 return Err(error);
             }
             self.unsure.get_or_insert(error);
@@ -427,11 +518,7 @@ impl FfmpegAudioSession {
             let detail = "samples that are no numbers".into();
             return Err(self.damaged(DamageKind::Corrupt, detail));
         }
-        let ts = if f.best_effort_timestamp != NOPTS {
-            f.best_effort_timestamp
-        } else {
-            f.pts
-        };
+        let ts = timestamp(f);
         let rate = self.format.sample_rate;
         let start = block_start(ts, self.tb, delay, rate, self.next_start)?;
         let frames = (out.len() / ch) as i64;
@@ -487,22 +574,14 @@ impl FfmpegAudioSession {
             samples: Arc::from(out),
         }))
     }
-}
 
-impl AudioSession for FfmpegAudioSession {
-    fn format(&self) -> AudioFormat {
-        self.format
-    }
-
-    fn seek(&mut self, time: Time) -> Result<(), MediaError> {
-        // Start early enough that the frame holding `time` decodes correctly; the samples
-        // before `time` are dropped in `next_block`.
-        let mut from = time.checked_sub(self.preroll).unwrap_or(time);
-        if time >= Time::ZERO {
-            // Some demuxers refuse negative seek targets; the stream starts at or after zero
-            // anyway (priming samples come before zero, and they're dropped).
-            from = from.max(Time::ZERO);
-        }
+    /// Goes to `from`, early enough that the frame holding `time` decodes correctly; the
+    /// samples before `time` are dropped in `next_block`. That can be before zero, where
+    /// priming samples are, but some demuxers refuse negative targets.
+    fn seek_from(&mut self, time: Time, from: Time) -> Result<(), MediaError> {
+        let earlier = EARLIER.map(|s| from.checked_sub(Time::from_secs_int(s)).unwrap_or(from));
+        let targets = [from, from.max(Time::ZERO), time].into_iter();
+        let targets = targets.chain(earlier.map(|t| t.max(Time::ZERO)));
         let seek = |input: &mut Input, t: Time| {
             // SAFETY: valid format context and stream index.
             unsafe {
@@ -514,32 +593,67 @@ impl AudioSession for FfmpegAudioSession {
                 )
             }
         };
-        let mut r = seek(&mut self.input, from);
-        if r < 0 && from != time {
-            r = seek(&mut self.input, time);
-            from = time;
-        }
-        if r < 0 {
-            return Err(ff_err("audio seek", av_err(r)));
-        }
+        let mut error = 0;
+        let from = targets
+            .into_iter()
+            .find(|&t| {
+                error = seek(&mut self.input, t);
+                error >= 0
+            })
+            .ok_or_else(|| ff_err("audio seek", av_err(error)))?;
         // SAFETY: valid decoder.
         unsafe { ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr()) };
         self.swr = None;
         self.draining = false;
         self.seek_target = Some(time);
         (self.unsure, self.held, self.heard) = (None, None, false);
+        (self.ahead, self.cut) = (VecDeque::new(), false);
         if let Some(s) = &mut self.strict {
             s.restart(Some(convert::seek_ticks(from, self.tb)));
         }
         // Every packet of an audio stream is a seek point, so decoding resumes at about
         // `from`; the best guess for a first frame without a timestamp.
-        self.next_start = from;
+        self.next_start = if time.is_negative() {
+            from
+        } else {
+            from.max(Time::ZERO)
+        };
+        Ok(())
+    }
+
+    /// Whether `frame`, the first one after a seek, comes after what was asked for, or
+    /// doesn't say when it comes.
+    fn is_late(&self, frame: &ffi::AVFrame) -> bool {
+        let ts = timestamp(frame);
+        let late = |target| convert::ts(ts, self.tb).is_none_or(|t| t > target);
+        self.seek_target.is_some_and(late)
+    }
+}
+
+impl AudioSession for FfmpegAudioSession {
+    fn format(&self) -> AudioFormat {
+        self.format
+    }
+
+    fn seek(&mut self, time: Time) -> Result<(), MediaError> {
+        self.seek_from(time, time.checked_sub(self.preroll).unwrap_or(time))?;
+        self.landed = true;
         Ok(())
     }
 
     fn next_block(&mut self) -> Result<Option<AudioBlock>, MediaError> {
         loop {
-            let mut block = match self.receive()? {
+            let landed = std::mem::take(&mut self.landed);
+            let frame = self.receive()?;
+            if landed
+                && let Some(target) = self.seek_target
+                && frame.as_ref().is_none_or(|f| self.is_late(f.get()))
+            {
+                let from = target.checked_sub(self.preroll.max(Time::from_secs_int(FURTHER_BACK)));
+                self.seek_from(target, from.unwrap_or(target))?;
+                continue;
+            }
+            let mut block = match frame {
                 Some(frame) => self.convert(&frame)?,
                 None => match self.flush()? {
                     Some(tail) => tail,
@@ -752,33 +866,53 @@ mod tests {
     }
 
     #[test]
-    fn damaged_packets_are_skipped_or_reported() {
+    fn mp3_seeks_start_where_the_bits_do() {
         crate::init();
-        // 8192 frames (64 KiB, whole packets) and then a stray byte: a last packet too short
-        // for one sample frame, which the decoder refuses.
-        let samples: Vec<f32> = (0..8192 * 2).map(|i| (i % 7) as f32 / 8.0).collect();
-        let path = temp_wav("damaged");
-        write_wav(&path, 48_000, 2, &samples, 1);
-        let open =
-            |policy| FfmpegAudioSession::open(&path, 0, AudioFormat::STEREO_48K, policy).unwrap();
-        let (skipped, end) = read_all(&mut open(DamagePolicy::Tolerate));
-        let (failed, err) = read_all(&mut open(DamagePolicy::Report));
-        let _ = std::fs::remove_file(&path);
-        // Playback skips it and keeps everything else.
-        end.unwrap();
-        assert_eq!(skipped, samples);
-        // Export hears about it, after every good sample.
-        let err = err.unwrap_err();
-        let MediaError::Damaged {
-            stream: 0,
-            at,
-            kind: DamageKind::Undecodable,
-            ..
-        } = err
-        else {
-            panic!("{err}")
-        };
-        assert_eq!(at, Time::from_seconds(Rational::new(8192, 48_000)));
-        assert_eq!(failed, samples);
+        // MPEG-1 layer III, 32 kbit/s, 44.1 kHz: 104 bytes a frame, whose data may start 511
+        // bytes earlier.
+        let mut frame = [0u8; 104];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x10, 0x00]);
+        let path = crate::testutil::TempFile::new("bits.mp3");
+        std::fs::write(&*path, frame.repeat(100)).unwrap();
+        let format = AudioFormat::STEREO_48K;
+        let s = FfmpegAudioSession::open(&path, 0, format, DamagePolicy::Report).unwrap();
+        assert!(s.preroll >= Time::from_seconds(Rational::new(6 * 1152, 44_100)));
+    }
+
+    /// Recorders that are stopped, and programs that write to a pipe, leave WAV files without
+    /// their real length, and others end with a few stray bytes. Every sample is there.
+    #[test]
+    fn where_uncompressed_sound_ends_is_not_damage() {
+        crate::init();
+        let samples: Vec<f32> = (0..20_001 * 2).map(|i| (i % 7) as f32 / 8.0).collect();
+        let path = crate::testutil::TempFile::new("open-end.wav");
+        let declared = samples.len() as u32 * 4;
+        for (length, stray) in [
+            (declared, 0),
+            (declared + 3, 3),
+            (0, 0),
+            (0, 5),
+            (u32::MAX, 0),
+            (0x7fff_f000, 7),
+        ] {
+            write_wav(&path, 48_000, 2, &samples, stray);
+            let mut bytes = std::fs::read(&*path).unwrap();
+            bytes[40..44].copy_from_slice(&length.to_le_bytes());
+            bytes.truncate(44 + declared as usize + stray);
+            std::fs::write(&*path, bytes).unwrap();
+            let format = AudioFormat::STEREO_48K;
+            for policy in [DamagePolicy::Tolerate, DamagePolicy::Report] {
+                let what = format!("{length:#x} declared, {stray} stray, {policy:?}");
+                let mut s = FfmpegAudioSession::open(&path, 0, format, policy).unwrap();
+                let (heard, end) = read_all(&mut s);
+                assert!(end.is_ok(), "{what}: {end:?}");
+                assert!(heard == samples, "{what}: {} samples", heard.len() / 2);
+                s.seek(Time::from_seconds(Rational::new(19_900, 48_000)))
+                    .unwrap();
+                let (heard, end) = read_all(&mut s);
+                assert!(end.is_ok(), "{what}, after a seek: {end:?}");
+                assert!(heard == samples[19_900 * 2..], "{what}, after a seek");
+            }
+        }
     }
 }
