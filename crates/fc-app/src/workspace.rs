@@ -1083,6 +1083,10 @@ impl Workspace {
         self.values.drop_scrub();
         self.live = LiveEdit::default();
         self.reload_timeline_program();
+        // Once the engine has the new timeline, so the picture goes straight to it.
+        if self.grade.drag.is_some() {
+            self.cancel_grade_drag();
+        }
         self.project_changed(cx);
         cx.notify();
     }
