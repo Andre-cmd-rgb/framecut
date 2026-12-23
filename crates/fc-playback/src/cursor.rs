@@ -32,8 +32,9 @@ pub(crate) struct Cursor {
     /// it keeps the label too.
     pub label: Arc<str>,
     session: Box<dyn VideoSession>,
-    /// The decode path `label` names; a session may change it (hardware turned down).
-    path_shown: DecodePath,
+    /// How the session decoded the last frame read, shared with the pictures it gives. A
+    /// session may change it (hardware turned down).
+    info: Arc<VideoSessionInfo>,
     current: Option<VideoFrame>,
     next: Option<VideoFrame>,
     /// `next` hasn't been read yet (a cancelled read): read it before using it.
@@ -66,13 +67,14 @@ fn label_of(path: &DecodePath) -> Arc<str> {
 
 impl Cursor {
     pub fn new(path: PathBuf, session: Box<dyn VideoSession>) -> Cursor {
-        let label = label_of(&session.info().path);
+        let info = Arc::new(session.info().clone());
+        let label = label_of(&info.path);
         let counted = session.counters();
         Cursor {
             path,
             label,
-            path_shown: session.info().path.clone(),
             session,
+            info,
             current: None,
             next: None,
             need_next: false,
@@ -88,7 +90,9 @@ impl Cursor {
         if self.at_end {
             return Ok(None);
         }
-        let f = self.session.next_frame_with(control)?;
+        let read = self.session.next_frame_with(control);
+        self.look_at_path();
+        let f = read?;
         if f.is_none() {
             self.at_end = true;
         } else {
@@ -146,15 +150,15 @@ impl Cursor {
     /// Stops with [`MediaError::Cancelled`] once `control` is cancelled, keeping what it
     /// decoded: the next call goes on from there.
     ///
-    /// Decoding forward, `passed` gets every frame gone past, with the time of the one after it.
+    /// Decoding forward, `passed` gets every frame gone past, with the time of the one after it
+    /// and how the session decodes.
     pub fn frame_at_with(
         &mut self,
         t: Time,
         control: &DecodeControl,
-        passed: &mut dyn FnMut(VideoFrame, Time),
+        passed: &mut dyn FnMut(VideoFrame, Time, &Arc<VideoSessionInfo>),
     ) -> Result<Option<VideoFrame>, MediaError> {
         let result = self.advance(t, control, passed);
-        self.look_at_path();
         if result.as_ref().is_err_and(|e| !e.is_cancelled()) {
             self.forget();
         }
@@ -163,9 +167,9 @@ impl Cursor {
 
     /// The session may have changed how it decodes (hardware turned the stream down).
     fn look_at_path(&mut self) {
-        if self.session.info().path != self.path_shown {
-            self.path_shown = self.session.info().path.clone();
-            self.label = label_of(&self.path_shown);
+        if self.session.info() != &*self.info {
+            self.info = Arc::new(self.session.info().clone());
+            self.label = label_of(&self.info.path);
         }
     }
 
@@ -202,7 +206,7 @@ impl Cursor {
         &mut self,
         t: Time,
         control: &DecodeControl,
-        passed: &mut dyn FnMut(VideoFrame, Time),
+        passed: &mut dyn FnMut(VideoFrame, Time, &Arc<VideoSessionInfo>),
     ) -> Result<Option<VideoFrame>, MediaError> {
         if self.ahead(t).is_none() {
             self.seek(t, control)?;
@@ -233,15 +237,15 @@ impl Cursor {
             let before = std::mem::replace(&mut self.current, self.next.take());
             self.need_next = true;
             if let Some(before) = before {
-                passed(before, next);
+                passed(before, next, &self.info);
             }
         }
         Ok(self.current.clone())
     }
 
     /// How the session decodes.
-    pub fn info(&self) -> &VideoSessionInfo {
-        self.session.info()
+    pub fn info(&self) -> &Arc<VideoSessionInfo> {
+        &self.info
     }
 
     /// The presentation time of the frame after the current one: with the current frame's,
@@ -389,7 +393,7 @@ mod tests {
     }
 
     fn at(c: &mut Cursor, t: Time) -> Result<Time, String> {
-        match c.frame_at_with(t, &DecodeControl::none(), &mut |_, _| {}) {
+        match c.frame_at_with(t, &DecodeControl::none(), &mut |_, _, _| {}) {
             Ok(frame) => Ok(frame.expect("a picture").pts),
             Err(e) => Err(e.to_string()),
         }

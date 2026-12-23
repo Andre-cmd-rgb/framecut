@@ -52,7 +52,10 @@ pub enum Icon {
     Pointer,
     Trim,
     Transition,
+    DipToBlack,
+    DipToWhite,
     TitleT,
+    SolidColor,
     Plus,
     More,
     FolderOpen,
@@ -111,7 +114,10 @@ impl Icon {
             Icon::Pointer => "icons/pointer.svg",
             Icon::Trim => "icons/trim.svg",
             Icon::Transition => "icons/transition.svg",
+            Icon::DipToBlack => "icons/dip-to-black.svg",
+            Icon::DipToWhite => "icons/dip-to-white.svg",
             Icon::TitleT => "icons/title.svg",
+            Icon::SolidColor => "icons/solid-color.svg",
             Icon::Plus => "icons/plus.svg",
             Icon::More => "icons/more.svg",
             Icon::FolderOpen => "icons/folder-open.svg",
@@ -231,6 +237,16 @@ impl Icon {
             Icon::Transition => {
                 r##"<rect x="1.5" y="3" width="13" height="10" rx="1"/><path d="M2.5 12 13.5 4"/>"##
             }
+            // The lines a dip has on its chip on the timeline: down and up, up and down.
+            Icon::DipToBlack => {
+                r##"<rect x="1.5" y="3" width="13" height="10" rx="1"/><path d="M2.5 4 8 12l5.5-8"/>"##
+            }
+            Icon::DipToWhite => {
+                r##"<rect x="1.5" y="3" width="13" height="10" rx="1"/><path d="M2.5 12 8 4l5.5 8"/>"##
+            }
+            Icon::SolidColor => {
+                r##"<rect x="2" y="3.5" width="12" height="9" rx="1" fill="#000"/>"##
+            }
             Icon::TitleT => r##"<path d="M3.5 3.5h9"/><path d="M8 3.5v9"/><path d="M6 12.5h4"/>"##,
             Icon::Plus => r##"<path d="M8 3v10"/><path d="M3 8h10"/>"##,
             Icon::More => {
@@ -248,7 +264,7 @@ impl Icon {
         }
     }
 
-    pub const ALL: [Icon; 49] = [
+    pub const ALL: [Icon; 52] = [
         Icon::Play,
         Icon::Pause,
         Icon::GoStart,
@@ -292,7 +308,10 @@ impl Icon {
         Icon::Pointer,
         Icon::Trim,
         Icon::Transition,
+        Icon::DipToBlack,
+        Icon::DipToWhite,
         Icon::TitleT,
+        Icon::SolidColor,
         Icon::Plus,
         Icon::More,
         Icon::FolderOpen,

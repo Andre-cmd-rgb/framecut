@@ -45,7 +45,9 @@ const NAME_CHAR_W: f64 = 6.7;
 /// Behind the badge of a clip with a problem, dark enough for white text in both themes.
 const PROBLEM_BADGE: u32 = 0x00b3_2d26;
 /// Below this width the import buttons are icons only.
-const LABELS_FROM: f32 = 236.0;
+const LABELS_FROM: f32 = 330.0;
+/// Below this width a list has no room for the number of clips.
+const COUNT_FROM: f32 = 240.0;
 
 /// Columns and cell width of the media grid in a panel `width` pixels wide.
 pub fn grid_columns(width: f32) -> (usize, f32) {
@@ -807,11 +809,19 @@ impl Workspace {
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> Div {
+        if !grid && self.toolbox.open {
+            return self.render_toolbox(width, theme, cx);
+        }
         let count = self.media.len();
+        let title = if grid {
+            header_title("Media")
+        } else {
+            self.browser_switch(width, theme, cx)
+        };
         let header = panel_header(theme)
-            .child(header_title("Media"))
-            .when(count > 0 && width >= 210.0, |d| {
+            .child(title)
+            .when(count > 0 && (grid || width >= COUNT_FROM), |d| {
                 // Beside the import buttons a list has room for the number alone.
                 let text = match count {
                     _ if !grid => count.to_string(),

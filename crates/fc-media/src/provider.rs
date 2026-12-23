@@ -113,6 +113,44 @@ pub enum DecodePath {
     },
 }
 
+/// What kept a session from the path it prefers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FallbackCause {
+    /// Hardware can't decode the stream: not its codec, or not this profile, bit depth,
+    /// chroma or size.
+    Format,
+    /// No hardware that decodes video could be opened.
+    NoDevice,
+    /// The hardware decoder failed on a picture.
+    Failed,
+    /// Decoders can't use the device the consumer draws with, which could have taken their
+    /// frames where they are.
+    NotShared,
+}
+
+/// Why a session decodes in software, or copies its frames out of the hardware.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Fallback {
+    pub cause: FallbackCause,
+    /// The provider's own words, for logs and reports. The user reads the cause.
+    pub detail: String,
+}
+
+impl Fallback {
+    pub fn new(cause: FallbackCause, detail: impl Into<String>) -> Fallback {
+        Fallback {
+            cause,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoSessionInfo {
     pub provider: &'static str,
@@ -121,7 +159,7 @@ pub struct VideoSessionInfo {
     /// Why the preferred path was not used, if it wasn't: decoding in software, or hardware
     /// frames copied to CPU memory although the consumer asked to keep them on the GPU (a
     /// renderer device decoders can't use, for one).
-    pub fallback_reason: Option<String>,
+    pub fallback_reason: Option<Fallback>,
 }
 
 /// Where a stream's pictures start and end, read from packet timestamps without decoding.

@@ -14,6 +14,7 @@
 //! - [`pairing`]: proxy checks in two stages, metadata then decoded first/last timestamps, and
 //!   the [`TimeMapping`] from original to proxy time once verified.
 //! - [`day`]: the recording day from local-time tags, the camera clip name or UTC tags.
+//! - [`location`]: where a clip was recorded, from the position cameras write into its tags.
 //! - [`suggest`]: input profile suggestion from color tags and raw container tags, and the
 //!   [`ProfileDiagnosis`] that says whether a profile is known, assumed or unsupported (HDR).
 //! - [`thumbnail`]: small display-ready pictures through `fc_color`'s reference pipeline,
@@ -48,6 +49,7 @@ pub mod file;
 mod hash;
 pub mod identity;
 pub mod import;
+pub mod location;
 pub mod pairing;
 mod pool;
 pub mod qoi;
@@ -74,6 +76,7 @@ pub use import::{
     FailureKind, ImportControl, ImportEvent, ImportJob, ImportOptions, ImportSummary, ImportedClip,
     Importer, SkipReason, VerifyPolicy,
 };
+pub use location::Location;
 pub use pairing::{
     FrameSpan, PairingIssue, PairingStatus, PictureShape, ProxyPairing, Side, TimeMapping,
 };

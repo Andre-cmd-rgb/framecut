@@ -320,6 +320,7 @@ impl CursorPool {
                 frame,
                 rotation: source.resolved.rotation,
                 pixel_aspect: source.resolved.pixel_aspect,
+                decoded: Arc::clone(cursor.info()),
             })),
             Err(PictureError::Cancelled) => Err(RunError::Cancelled),
             // Exactly then, now and from now on: that also finds out what is wrong, if

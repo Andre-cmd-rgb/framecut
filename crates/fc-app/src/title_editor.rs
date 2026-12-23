@@ -166,6 +166,8 @@ pub fn with_color(spec: &TitleSpec, color: Color) -> TitleSpec {
 /// One choice made with a button of the Title tab.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Choice {
+    /// Text for the first line of a place-and-date title.
+    Place(String),
     Template(Template),
     Color(Color),
     Align(Option<Align>),
@@ -180,6 +182,7 @@ impl Choice {
     pub fn apply(&self, spec: &TitleSpec) -> TitleSpec {
         let mut next = spec.clone();
         match self {
+            Choice::Place(text) => return with_text(spec, 0, text),
             Choice::Template(t) => return with_template(spec, t.clone()),
             Choice::Color(c) => return with_color(spec, *c),
             Choice::Weight(w) => return with_weight(spec, *w),
@@ -690,6 +693,15 @@ impl Workspace {
         Some((seq.clip(clip)?.timeline_start, seq.track_of(clip)?.id()))
     }
 
+    /// Where the clip under a place-and-date title was recorded, as text for its place, unless
+    /// the place says so already.
+    pub(crate) fn recorded_at(&self, clip: ClipId, spec: &TitleSpec) -> Option<String> {
+        let (start, track) = self.title_place(clip)?;
+        let under = titles::clip_under(self.sequence(), Some(track), start)?;
+        let location = self.library.catalog.get(under.media)?.location()?;
+        Some(titles::coordinates_text(location)).filter(|text| text != row_text(spec, 0))
+    }
+
     /// What to know about the date of a place-and-date title: why there is none, or that it
     /// may be a day off.
     pub(crate) fn date_note(&self, clip: ClipId, spec: &TitleSpec) -> Option<String> {
@@ -793,6 +805,27 @@ mod tests {
         // Choosing the template it has changes nothing, also a box switched off by hand.
         let bare = Choice::Box(false).apply(&spec);
         assert_eq!(with_template(&bare, Template::LowerThird), bare);
+    }
+
+    /// The coordinates offered for the place replace it alone, and count as typed by hand:
+    /// filling the title again leaves them.
+    #[test]
+    fn a_place_from_the_coordinates_stays() {
+        let fill = |place: &str| titles::Fill {
+            place: Some(place.into()),
+            date: Some("10 June 2026".into()),
+        };
+        let spec = titles::new_title(Template::PlaceAndDate, &fill("Marrakech"));
+        let place = "31.51\u{b0} N, 9.76\u{b0} W";
+        let mut used = Choice::Place(place.into()).apply(&spec);
+        assert_eq!(texts(&used), [place, "10 June 2026"]);
+        titles::refill(&mut used, &fill("Essaouira"));
+        assert_eq!(texts(&used), [place, "10 June 2026"]);
+        let empty = titles::new_title(Template::PlaceAndDate, &titles::Fill::default());
+        assert_eq!(
+            row_text(&Choice::Place(place.into()).apply(&empty), 0),
+            place
+        );
     }
 
     #[test]

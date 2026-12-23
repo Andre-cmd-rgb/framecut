@@ -923,6 +923,7 @@ mod tests {
             let spec = TitleSpec::new(Template::CenteredTitle, ["Morocco"]);
             let edit = titles::placement(
                 self.seq(),
+                titles::Onto::Free,
                 Time::ZERO,
                 title_generator(&spec),
                 secs(seconds),

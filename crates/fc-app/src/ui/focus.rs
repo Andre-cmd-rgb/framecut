@@ -375,6 +375,7 @@ pub(super) mod keymap {
         bindings.extend(key_bindings());
         bindings.extend(crate::ui::value_keys::key_bindings());
         bindings.extend(crate::ui::media_keys::key_bindings());
+        bindings.extend(crate::ui::toolbox::key_bindings());
         bindings.extend(crate::ui::deliver::key_bindings());
         let stack: Vec<KeyContext> = contexts
             .iter()

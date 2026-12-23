@@ -371,7 +371,8 @@ impl Desk {
         for at in &film.title_at {
             let [start, length] = [at.start, at.end - at.start].map(|n| film.rate.time_of_frame(n));
             let title = crate::titles::title_generator(&film.title);
-            let edit = crate::titles::placement(self.sequence(), start, title, length);
+            let free = crate::titles::Onto::Free;
+            let edit = crate::titles::placement(self.sequence(), free, start, title, length);
             self.apply(edit);
         }
     }

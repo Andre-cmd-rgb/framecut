@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{
     DamageKind, DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences,
-    DeviceLoss, FrameData, HardwarePreference, Keyframes, MediaError, Rect, VideoFrame,
-    VideoSession, VideoSessionInfo,
+    DeviceLoss, Fallback, FallbackCause, FrameData, HardwarePreference, Keyframes, MediaError,
+    Rect, VideoFrame, VideoSession, VideoSessionInfo,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
@@ -417,7 +417,7 @@ fn open_decoder(
     stream: usize,
     prefs: &DecodePreferences,
     try_hw: bool,
-) -> Result<(Decoder, Option<String>), MediaError> {
+) -> Result<(Decoder, Option<Fallback>), MediaError> {
     let st = input
         .stream(stream)
         .ok_or_else(|| MediaError::Unsupported(format!("stream {stream} missing")))?;
@@ -449,7 +449,10 @@ fn open_decoder(
             .filter(|k| renderer_api.is_none() || k.shared_api() == renderer_api)
             .collect();
         if supported.is_empty() {
-            reason = Some("decoder has no hardware configuration".to_string());
+            reason = Some(Fallback::new(
+                FallbackCause::Format,
+                "decoder has no hardware configuration",
+            ));
         } else {
             format = format_key(&params, codec);
         }
@@ -461,7 +464,10 @@ fn open_decoder(
                     format.is_some_and(|f| hw::was_rejected(DeviceKey::for_prefs(*k, prefs), f));
                 if known_bad {
                     reason.get_or_insert_with(|| {
-                        format!("{REJECTED} (known from an earlier session)")
+                        Fallback::new(
+                            FallbackCause::Format,
+                            format!("{REJECTED} (known from an earlier session)"),
+                        )
                     });
                 }
                 !known_bad
@@ -483,7 +489,12 @@ fn open_decoder(
                 break;
             }
             // The most preferred device's reason explains the most.
-            reason.get_or_insert_with(|| format!("{} device unavailable", kind.name()));
+            reason.get_or_insert_with(|| {
+                Fallback::new(
+                    FallbackCause::NoDevice,
+                    format!("{} device unavailable", kind.name()),
+                )
+            });
         }
     }
 
@@ -546,7 +557,7 @@ fn decode_device(
     kind: HwDeviceKind,
     prefs: &DecodePreferences,
     format: Option<FormatKey>,
-    reason: &mut Option<String>,
+    reason: &mut Option<Fallback>,
 ) -> Option<(HwDevice, bool)> {
     let Some(consumer) = prefs.device.as_deref() else {
         return HwDevice::open(kind)
@@ -565,10 +576,14 @@ fn decode_device(
     };
     log_unshared_once(&why);
     let own = HwDevice::open(kind).filter(|d| !format.is_some_and(|f| hw::was_rejected(d.key, f)));
-    *reason = Some(match &own {
-        Some(_) => format!("{why}; decoding on a separate device, frames copied to memory"),
-        None => format!("{why}; decoding in software"),
-    });
+    let instead = match &own {
+        Some(_) => "decoding on a separate device, frames copied to memory",
+        None => "decoding in software",
+    };
+    *reason = Some(Fallback::new(
+        FallbackCause::NotShared,
+        format!("{why}; {instead}"),
+    ));
     own.map(|d| (d, frames_may_stay_on_gpu(prefs.keep_on_gpu, true, false)))
 }
 
@@ -619,7 +634,7 @@ impl FfmpegVideoSession {
         if prefs.hardware == HardwarePreference::Require && decoder.hw.is_none() {
             return Err(MediaError::PathUnavailable {
                 path: "hardware decode",
-                reason: reason.unwrap_or_else(|| "no device".into()),
+                reason: reason.map_or_else(|| "no device".into(), |r| r.detail),
             });
         }
         let info = session_info(&decoder, prefs.keep_on_gpu, reason);
@@ -1146,7 +1161,7 @@ impl FfmpegVideoSession {
                     // Or the device was too busy, or failed: a software decoder says whether
                     // it is the file.
                     self.start_over();
-                    self.reopen_software(REFUSED)?;
+                    self.reopen_software(Fallback::new(FallbackCause::Failed, REFUSED))?;
                     self.restore(control)?;
                     continue;
                 }
@@ -1197,11 +1212,11 @@ impl FfmpegVideoSession {
                 reason: REJECTED.into(),
             });
         }
-        self.reopen_software(REJECTED)?;
+        self.reopen_software(Fallback::new(FallbackCause::Format, REJECTED))?;
         Ok(None)
     }
 
-    fn reopen_software(&mut self, reason: &str) -> Result<(), MediaError> {
+    fn reopen_software(&mut self, reason: Fallback) -> Result<(), MediaError> {
         let (mut decoder, _) = open_decoder(&self.input, self.stream, &self.prefs, false)?;
         // It starts with the parameter sets in the container's header, the input goes on from
         // the ones it brought last.
@@ -1213,7 +1228,7 @@ impl FfmpegVideoSession {
         self.held = None;
         self.ahead = Ahead::Nothing;
         self.decoder = decoder;
-        self.info = session_info(&self.decoder, false, Some(reason.to_string()));
+        self.info = session_info(&self.decoder, false, Some(reason));
         self.verified = true;
         Ok(())
     }
@@ -1640,7 +1655,7 @@ fn packet_extradata(packet: &ffmpeg_next::Packet) -> Option<&[u8]> {
 fn session_info(
     decoder: &Decoder,
     keep_on_gpu: bool,
-    fallback_reason: Option<String>,
+    fallback_reason: Option<Fallback>,
 ) -> VideoSessionInfo {
     // SAFETY: the codec pointer of an open context is valid.
     let name = unsafe {
@@ -1880,7 +1895,9 @@ mod tests {
             ),
             "{info:?}"
         );
-        let reason = info.fallback_reason.unwrap_or_default();
+        let reason = info.fallback_reason.expect("says why");
+        assert_eq!(reason.cause, FallbackCause::NotShared);
+        let reason = reason.detail;
         assert!(reason.contains("no native handle"), "{reason}");
         for _ in 0..5 {
             assert!(!s.next_frame().unwrap().unwrap().is_gpu());

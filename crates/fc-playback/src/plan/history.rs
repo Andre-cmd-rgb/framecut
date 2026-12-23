@@ -11,9 +11,10 @@
 //! over, and lets go of them before anything else needs one.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use fc_core::Time;
-use fc_media::{FrameData, VideoFrame};
+use fc_media::{FrameData, VideoFrame, VideoSessionInfo};
 
 use super::{FrameLease, SourceId};
 
@@ -33,6 +34,8 @@ struct Entry {
     held: Held,
     /// When the picture after it shows; `None` for the last of the stream.
     until: Option<Time>,
+    /// How it was decoded.
+    decoded: Arc<VideoSessionInfo>,
     last_use: u64,
 }
 
@@ -41,6 +44,7 @@ struct Entry {
 pub(super) struct Found<'a> {
     pub frame: &'a VideoFrame,
     pub until: Option<Time>,
+    pub decoded: &'a Arc<VideoSessionInfo>,
 }
 
 /// The least recently used pictures go first.
@@ -90,14 +94,22 @@ impl History {
                 Held::Surface(lease, _) => lease.frame(),
             },
             until: entry.until,
+            decoded: &entry.decoded,
         })
     }
 
     /// Keeps a picture in memory, shown until `until`.
-    pub fn keep(&mut self, source: SourceId, frame: &VideoFrame, until: Option<Time>) {
+    pub fn keep(
+        &mut self,
+        source: SourceId,
+        frame: &VideoFrame,
+        until: Option<Time>,
+        decoded: &Arc<VideoSessionInfo>,
+    ) {
         let bytes = bytes_of(frame);
         if self.is_on() && bytes <= self.budget {
-            self.insert(source, frame.pts, until, Held::Memory(frame.clone(), bytes));
+            let held = Held::Memory(frame.clone(), bytes);
+            self.insert(source, frame.pts, until, held, decoded);
         }
     }
 
@@ -108,14 +120,22 @@ impl History {
         lease: FrameLease,
         owner: u64,
         until: Option<Time>,
+        decoded: &Arc<VideoSessionInfo>,
     ) {
         if self.is_on() {
             let pts = lease.frame().pts;
-            self.insert(source, pts, until, Held::Surface(lease, owner));
+            self.insert(source, pts, until, Held::Surface(lease, owner), decoded);
         }
     }
 
-    fn insert(&mut self, source: SourceId, pts: Time, until: Option<Time>, held: Held) {
+    fn insert(
+        &mut self,
+        source: SourceId,
+        pts: Time,
+        until: Option<Time>,
+        held: Held,
+        decoded: &Arc<VideoSessionInfo>,
+    ) {
         // Of pictures with the same time only the last one ever shows.
         if until.is_some_and(|until| until <= pts) {
             return;
@@ -127,6 +147,7 @@ impl History {
         let entry = Entry {
             held,
             until,
+            decoded: Arc::clone(decoded),
             last_use: self.clock,
         };
         if let Some(old) = self.entries.insert((source, pts), entry) {
@@ -260,6 +281,15 @@ mod tests {
         }
     }
 
+    fn decoded() -> Arc<VideoSessionInfo> {
+        Arc::new(VideoSessionInfo {
+            provider: "test",
+            decoder: "fake".into(),
+            path: fc_media::DecodePath::Software { threads: 1 },
+            fallback_reason: None,
+        })
+    }
+
     fn found(h: &mut History, source: u32, at: i64) -> Option<Time> {
         h.find(SourceId(source), ms(at)).map(|f| f.frame.pts)
     }
@@ -267,14 +297,14 @@ mod tests {
     #[test]
     fn a_picture_is_found_only_while_it_is_proven_to_show() {
         let mut h = History::default();
-        h.keep(SourceId(1), &picture(ms(0), 0), Some(ms(40)));
+        h.keep(SourceId(1), &picture(ms(0), 0), Some(ms(40)), &decoded());
         assert_eq!(h.len(), 0, "off until it has a budget");
         h.set_budget(1000);
         // Variable frame rate, with a hole after 90 and nothing after 500.
-        h.keep(SourceId(1), &picture(ms(10), 3), Some(ms(40)));
-        h.keep(SourceId(1), &picture(ms(40), 3), Some(ms(90)));
-        h.keep(SourceId(1), &picture(ms(500), 3), None);
-        h.keep(SourceId(3), &picture(ms(0), 3), Some(ms(1000)));
+        h.keep(SourceId(1), &picture(ms(10), 3), Some(ms(40)), &decoded());
+        h.keep(SourceId(1), &picture(ms(40), 3), Some(ms(90)), &decoded());
+        h.keep(SourceId(1), &picture(ms(500), 3), None, &decoded());
+        h.keep(SourceId(3), &picture(ms(0), 3), Some(ms(1000)), &decoded());
         let at = |h: &mut History, t| found(h, 1, t);
         assert_eq!(at(&mut h, 9), None, "before the first");
         assert_eq!(at(&mut h, 10), Some(ms(10)));
@@ -294,13 +324,13 @@ mod tests {
         let mut h = History::default();
         h.set_budget(1000);
         let (first, second) = (picture(ms(20), 3), picture(ms(20), 6));
-        h.keep(SourceId(1), &first, Some(ms(20)));
-        h.keep(SourceId(1), &second, Some(ms(30)));
-        h.keep(SourceId(1), &first, Some(ms(20)));
+        h.keep(SourceId(1), &first, Some(ms(20)), &decoded());
+        h.keep(SourceId(1), &second, Some(ms(30)), &decoded());
+        h.keep(SourceId(1), &first, Some(ms(20)), &decoded());
         assert_eq!((h.len(), h.bytes()), (1, 6));
         assert_eq!(found(&mut h, 1, 25), Some(ms(20)));
         // Decoded again, it replaces itself.
-        h.keep(SourceId(1), &second, Some(ms(30)));
+        h.keep(SourceId(1), &second, Some(ms(30)), &decoded());
         assert_eq!((h.len(), h.bytes()), (1, 6));
     }
 
@@ -309,16 +339,21 @@ mod tests {
         let mut h = History::default();
         h.set_budget(300);
         for n in 0..10 {
-            h.keep(SourceId(1), &picture(ms(n), 90), Some(ms(n + 1)));
+            h.keep(
+                SourceId(1),
+                &picture(ms(n), 90),
+                Some(ms(n + 1)),
+                &decoded(),
+            );
             assert!(h.bytes() <= 300);
         }
         assert_eq!((h.len(), h.bytes()), (3, 270));
         assert_eq!(found(&mut h, 1, 7), Some(ms(7)));
-        h.keep(SourceId(1), &picture(ms(20), 90), Some(ms(21)));
+        h.keep(SourceId(1), &picture(ms(20), 90), Some(ms(21)), &decoded());
         assert_eq!(found(&mut h, 1, 8), None, "7 was used since");
         assert_eq!(found(&mut h, 1, 7), Some(ms(7)));
         // Larger than everything it may take: the others stay.
-        h.keep(SourceId(1), &picture(ms(30), 301), Some(ms(31)));
+        h.keep(SourceId(1), &picture(ms(30), 301), Some(ms(31)), &decoded());
         assert_eq!(h.len(), 3);
         h.set_budget(100);
         assert_eq!((h.len(), h.bytes()), (1, 90));
@@ -332,7 +367,7 @@ mod tests {
         let mut h = History::default();
         h.set_budget(u64::MAX);
         for n in 0..MAX_PICTURES as i64 + 10 {
-            h.keep(SourceId(1), &picture(ms(n), 0), Some(ms(n + 1)));
+            h.keep(SourceId(1), &picture(ms(n), 0), Some(ms(n + 1)), &decoded());
         }
         assert_eq!(h.len(), MAX_PICTURES);
         assert_eq!(found(&mut h, 1, 0), None);
