@@ -30,7 +30,7 @@ Ordered by how much it would hurt a user.
 
 Nothing compiles on the owner's PC: `scripts/remote.sh --artifact release` (or `package`, `tests`) builds on GitHub and downloads the programs. `<id>` is the folder it prints.
 
-- [ ] 👤 The app on the real screen: playback, 100–200% scaling, moving between monitors, minimize, sleep and wake, closing while grading; tooltips and menus over the video; title guides (gone while playing); two pictures while rolling and slipping 4K clips; a tool let go outside the window; the screen stays on while a film plays and may turn off once it is paused
+- [ ] 👤 The app on the real screen: playback, 100–200% scaling, moving between monitors, minimize, sleep and wake, closing while grading; tooltips and menus over the video; title guides (gone while playing); two pictures while rolling and slipping 4K clips; a tool let go outside the window; media dragged from the source viewer's picture onto a track, and the label at the pointer over the video; the screen stays on while a film plays and may turn off once it is paused
 - [ ] 👤 Windowed bench with the real display and battery energy, unplugged: `scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --script cuts --fps 24 --seconds 90` (then `--fps 60`). On a machine that builds: `cargo run --release -p fc-bench -- --script cuts --fps 24 --seconds 90`
 - [ ] 👤 Headless benches on a quiet machine against the saved traces: `scripts/heavy.sh --exclusive scripts/with-ffmpeg.cmd target/remote-artifacts/release-<id>/framecut-bench.exe --headless --script cuts --fps 24 --seconds 90` (then `--fps 60`; the saved 60 fps baseline came from a noisy run)
 - [ ] 👤 GPU and footage tests on the real graphics card: `scripts/remote.sh --artifact tests --crates "fc-gpu-d3d11 fc-ffmpeg fc-export fc-catalog fc-waveform"`, then `scripts/run-tests.sh target/remote-artifacts/tests-<id>`. Clips C075 and C076 matter most: C075 must give 166 pictures
@@ -94,6 +94,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Hidden window: no decode or draw, clock and sound continue
 - [x] The screen stays on while a film plays in a visible window, and only then (`the_screen_stays_on_only_while_a_film_is_watched`)
 - [x] At-risk health with hysteresis; preview steps down on repeated trouble and says so when frames are still dropped; waveforms wait meanwhile
+- [x] Playback beside an export it can't stand settles: the export is held back longer each time (`others_who_come_back_too_early_come_back_later_each_time`)
 - [x] Edits during playback keep queued frames that look the same; sound re-mixed and swapped in without a lock
 - [x] Seeks cancelled inside decoding, history of decoded frames, grades bound at present
 - [x] Two rotating upload textures for software frames
@@ -159,7 +160,11 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Deliver: range, destination, checks, progress, cancel, retry, queue on battery, Show in Folder
 - [x] Copy, cut, paste, paste and move later clips, duplicate (`fc-timeline/src/edit/paste.rs`, `fc-app/src/clip_copy.rs`)
 - [x] Edits of thousands of clips are made in one pass, the same as one by one (`fc-timeline/src/edit/batch.rs`)
-- [ ] Holding Ctrl+V or Ctrl+D makes one undo step per copy
+- [x] Media dragged onto the timeline, over a track or a new one; several selected clips dragged together (`fc-app/src/ui/timeline/media_drag.rs`, `move_drag.rs`; every way a drag ends was tried at random in the app, not in a test that stays)
+- [x] The sound of a placed picture never cuts into music or other shots' sound, by drop, F9 and F10 (`other_sound_stays_as_it_is`)
+- [ ] A shot and a song dropped together over existing shots share one audio track: when that isn't A1, the sound of the replaced shot plays on under the new one
+- [ ] No command moves a clip to another track, picks the track media goes to, or places only a clip's sound: these need the mouse
+- [ ] Clips dragged along the timeline don't scroll it at its edges (the wheel does, while they are held)
 - [ ] Markers
 - [x] Nearest keyframe while dragging fast over files too slow for every picture, the exact one on a pause or release ([scrubbing.md](docs/design/scrubbing.md), section 4). Letting go of the playhead over 4K originals decoded in software still takes 0.2–0.4 s for groups of up to a second, over a second for longer ones; camera proxies about 23 ms
 - [ ] Slipping clips with long groups of pictures is slow: both pictures of the pair share one decoder (`fc-playback/src/plan/cursors.rs`)
