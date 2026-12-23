@@ -39,6 +39,10 @@ fn card(root: &TempDir) {
     .write(&root.join("empty.mov"));
     std::fs::write(root.join("broken.mov"), b"not media").unwrap();
     std::fs::write(root.join("notes.txt"), b"day one").unwrap();
+    // Never opened: their names say enough.
+    for photo in ["IMG_1.HEIC", "IMG_2.jpg", "cover.png"] {
+        std::fs::write(root.join(photo), b"a photo").unwrap();
+    }
     std::fs::write(root.join("._A001_06101310_C053.mov"), b"resource fork").unwrap();
     Fake::video(64, 36, 12)
         .tag("creation_time", "2026-08-01T23:30:00.000000Z")
@@ -109,7 +113,7 @@ fn imports_a_card_pairs_proxies_and_skips_the_rest() {
     assert_eq!(summary.deferred, 0);
     assert_eq!(summary.skipped, 2, "orphan proxy and empty file");
     assert_eq!(summary.failed, 1, "broken.mov");
-    assert_eq!(summary.ignored, 2, "notes.txt and the resource fork");
+    assert_eq!(summary.ignored, 5, "notes, photos and the resource fork");
     assert!(!summary.cancelled);
     assert!(events.iter().any(|e| matches!(
         e,
@@ -1187,6 +1191,11 @@ fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
     write("no times.mp3", sound(), &|f| {
         (unsaid(f), f.untimed = true).1
     });
+    write("photo.mov", video(), &|f| {
+        unsaid(f);
+        f.untimed = true;
+        f.description.photo = true;
+    });
     // Its times can't be read, but it says how long it is: better than nothing.
     write("scratched.mp4", video(), &|f| f.untimed = true);
 
@@ -1221,6 +1230,7 @@ fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
             clips,
             [
                 clip("half.flac", secs(1), secs(1)),
+                clip("photo.mov", None, None),
                 clip("scratched.mp4", secs(2), None),
                 clip("sound only, unsaid.webm", secs(2), None),
                 clip("sound only.webm", secs(2), None),

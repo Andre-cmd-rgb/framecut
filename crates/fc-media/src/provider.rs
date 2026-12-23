@@ -582,6 +582,7 @@ mod tests {
                 Ok(SourceDescription {
                     path: path.into(),
                     container: self.accepts.into(),
+                    photo: false,
                     duration: None,
                     streams: vec![],
                     tags: BTreeMap::new(),

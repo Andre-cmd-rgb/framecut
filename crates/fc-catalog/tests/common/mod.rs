@@ -223,6 +223,7 @@ impl Fake {
             description: SourceDescription {
                 path: PathBuf::new(),
                 container: "fake".into(),
+                photo: false,
                 duration: Some(duration),
                 streams,
                 tags: self.tags.clone(),

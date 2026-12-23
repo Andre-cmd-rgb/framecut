@@ -12,7 +12,7 @@ use fc_media::{MediaError, SourceDescription, StreamDescription, StreamKind};
 use ffmpeg_next::ffi;
 
 use super::{
-    ProbePath, probe, probe_full, probe_with_mode, read_before, replay_stream_info,
+    ProbePath, is_photo, probe, probe_full, probe_with_mode, read_before, replay_stream_info,
     sample_microseconds, upright,
 };
 
@@ -1348,6 +1348,48 @@ fn mirrored_pictures_stay_upright() {
     for found in both {
         assert_eq!(found.video().unwrap().1.rotation, 0);
     }
+}
+
+/// A photo is one by its format, not by having one picture.
+#[test]
+fn formats_for_one_picture_are_photos() {
+    for (container, brand, photo) in [
+        ("jpeg_pipe", None, true),
+        ("jpeg_mpf", None, true),
+        ("webp_pipe", None, true),
+        ("image2", None, true),
+        // An iPhone's photo; the same phone's recording; a burst, which moves.
+        ("mov,mp4,m4a,3gp,3g2,mj2", Some("heic"), true),
+        ("mov,mp4,m4a,3gp,3g2,mj2", Some("qt  "), false),
+        ("mov,mp4,m4a,3gp,3g2,mj2", Some("msf1"), false),
+        ("gif", None, false),
+        ("mjpeg", None, false),
+        ("yuv4mpegpipe", None, false),
+    ] {
+        assert_eq!(is_photo(container, brand), photo, "{container} {brand:?}");
+    }
+
+    let dir = TempDir::new("probe-photos");
+    let is = |path: &Path| probe(path, "test".into()).unwrap().photo;
+    let gray = dir.path().join("gray.pgm");
+    std::fs::write(&gray, [&b"P5 16 16 255\n"[..], &[90; 256]].concat()).unwrap();
+    assert!(is(&gray));
+    let spec = SynthFile {
+        filename: "frame.mov",
+        format: "mov",
+        video: Some(prores_noise(320, 192, 1)),
+        audio: None,
+    };
+    let Some(path) = generate_file(dir.path(), &spec, &Extras::default()) else {
+        eprintln!("skipping: no ProRes encoder");
+        return;
+    };
+    assert!(!is(&path), "one frame of film");
+    crate::testutil::edit(&path, |b| {
+        assert_eq!(b[4..12], *b"ftypqt  ");
+        b[8..12].copy_from_slice(b"avif");
+    });
+    assert!(is(&path));
 }
 
 /// Groups that only say one track refers to another (timed metadata describing a video

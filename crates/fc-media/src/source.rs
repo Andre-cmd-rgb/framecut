@@ -14,6 +14,10 @@ pub struct SourceDescription {
     pub path: PathBuf,
     /// Container short name as the provider reports it, for example `mov,mp4,m4a,3gp,3g2,mj2`.
     pub container: String,
+    /// The file is a photo: a format for one still picture, however it is compressed. It is
+    /// described like a film of one picture; a film that has only one is none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub photo: bool,
     pub duration: Option<Time>,
     pub streams: Vec<StreamDescription>,
     /// Container metadata such as `com.apple.quicktime.make` or `creation_time`.
@@ -306,6 +310,7 @@ mod tests {
             let d = SourceDescription {
                 path: PathBuf::new(),
                 container: "mov".into(),
+                photo: false,
                 duration: None,
                 streams,
                 tags: BTreeMap::new(),

@@ -792,10 +792,14 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
 /// it is imported than when the film is done.
 ///
 /// `used` says what the timeline uses of it if the project has it already, and `None` if not. It
-/// is asked only when it matters: how pictures nobody sees are stored doesn't to a film that plays
-/// only the sound.
+/// is asked only when it matters. A photo came in once as a clip of one frame, which stays; and
+/// how pictures nobody sees are stored doesn't matter to a film that plays only the sound.
 pub fn unusable(file: &SourceFile, used: impl FnOnce() -> Option<SourceNeeds>) -> Option<String> {
     let why = unplayable(file);
+    if file.description.photo {
+        return (why.is_some() || used().is_none())
+            .then(|| "Photos can't be used in a film yet.".into());
+    }
     let sound = file.description.audio();
     let plays = sound.is_some_and(|(_, sound)| !sound.sample_format.is_empty());
     why.filter(|_| !(plays && used().is_some_and(|n| n.audio && !n.video)))
@@ -1033,6 +1037,37 @@ mod tests {
             a.sample_format.clear();
         }
         assert!(unusable(&sound, new).is_some_and(|why| why.contains("sound")));
+    }
+
+    /// Whatever its format: an import takes no photo. A project that has one from before keeps it.
+    #[test]
+    fn photos_are_refused_unless_the_project_has_them() {
+        let dir = TempDir::new("photos");
+        let read = |name: &str| importer().import_clip(&dir.path().join(name), None);
+        // Two rows of two pixels.
+        let bmp = [
+            &b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\x18\0"[..],
+            &[0; 40],
+        ]
+        .concat();
+        std::fs::write(dir.path().join("photo.bmp"), bmp).unwrap();
+        let mut photo = read("photo.bmp").unwrap().original;
+        let refused = Some("Photos can't be used in a film yet.".to_string());
+        assert_eq!(unusable(&photo, || None), refused);
+        // Pictures stored so were never shown.
+        assert_eq!(unusable(&photo, || Some(SourceNeeds::default())), refused);
+
+        // One frame of film is a film, and as good as a JPEG is to one that has it already.
+        let one = SampleClip {
+            frames: 1,
+            ..SampleClip::default()
+        };
+        write_clip(&dir.path().join("frame.mov"), &one);
+        let frame = read("frame.mov").unwrap().original;
+        assert_eq!(unusable(&frame, || None), None);
+        photo.description.streams = frame.description.streams;
+        assert_eq!(unusable(&photo, || None), refused);
+        assert_eq!(unusable(&photo, || Some(SourceNeeds::default())), None);
     }
 
     /// Pictures that can't be drawn are no reason to take the sound from a film that plays it.

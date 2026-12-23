@@ -847,8 +847,12 @@ impl Workspace {
                     let needs = used.filter(|_| !option.identical);
                     let read =
                         match importer.relink_clip(&option.path) {
-                            Ok(clip) => match library::unusable(&clip.original, || used)
-                                .or_else(|| needs.and_then(|n| misfit(&clip, &n)))
+                            Ok(clip) => match library::unusable(&clip.original, || {
+                                // Another photo is a new one.
+                                (option.identical || !clip.original.description.photo)
+                                    .then(|| used.unwrap_or_default())
+                            })
+                            .or_else(|| needs.and_then(|n| misfit(&clip, &n)))
                             {
                                 Some(why) => Err(why),
                                 None => Ok(clip),

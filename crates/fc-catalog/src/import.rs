@@ -569,7 +569,8 @@ impl Importer {
                     | MediaError::Io { .. }
                     | MediaError::NotFound(_)),
                 ) => return Err(e.into()),
-                Err(e) if file.duration().is_none() => {
+                // A photo has no times to be missing.
+                Err(e) if file.duration().is_none() && !file.description.photo => {
                     return Err(match file.video() {
                         Some(_) => CatalogError::NoLength(file.path().to_path_buf()),
                         None => e.into(),

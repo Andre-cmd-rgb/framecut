@@ -1090,6 +1090,28 @@ pub(crate) fn length_is_a_guess(input: &ffmpeg_next::format::context::Input) -> 
     from == AVFMT_DURATION_FROM_BITRATE as i32
 }
 
+/// Whether `container`, FFmpeg's name of a file's format, is one for photos, or the `brand` of an
+/// MP4 file says so: HEIC and AVIF photos are such files (ISO/IEC 23008-12). Sequences of
+/// pictures have brands of their own, and formats for moving ones are none of these.
+fn is_photo(container: &str, brand: Option<&str>) -> bool {
+    const PHOTOS: [&str; 7] = [
+        "image2",
+        "image2pipe",
+        "jpeg_mpf",
+        "ico",
+        "alias_pix",
+        "brender_pix",
+        "fits",
+    ];
+    const BRANDS: [&str; 8] = [
+        "heic", "heix", "heim", "heis", "mif1", "mif2", "avif", "avci",
+    ];
+    // One demuxer for each format: `png_pipe`, `tiff_pipe`.
+    container.ends_with("_pipe")
+        || PHOTOS.contains(&container)
+        || brand.is_some_and(|b| BRANDS.contains(&b.trim_end()))
+}
+
 fn describe(
     input: &ffmpeg_next::format::context::Input,
     path: &Path,
@@ -1221,13 +1243,15 @@ fn describe(
         });
     }
 
+    // SAFETY: the container's metadata, live while `input` lives.
+    let tags = unsafe { tags((*input.as_ptr()).metadata) };
     SourceDescription {
         path: path.to_path_buf(),
+        photo: is_photo(&container, tags.get("major_brand").map(String::as_str)),
         container,
         duration,
         streams,
-        // SAFETY: the container's metadata, live while `input` lives.
-        tags: unsafe { tags((*input.as_ptr()).metadata) },
+        tags,
         probed_by,
     }
 }
