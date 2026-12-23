@@ -227,7 +227,7 @@ fn bytes_of(frame: &VideoFrame) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use fc_media::{ChromaSubsampling, ColorTags, CpuPlanes, PixelLayout, Rect};
@@ -251,12 +251,12 @@ mod tests {
         }
     }
 
-    fn ms(n: i64) -> Time {
+    pub fn ms(n: i64) -> Time {
         Time::from_ticks(n, fc_core::TimeBase::new(1, 1000))
     }
 
     /// A picture of `bytes` bytes shown from `pts`.
-    fn picture(pts: Time, bytes: usize) -> VideoFrame {
+    pub fn picture(pts: Time, bytes: usize) -> VideoFrame {
         VideoFrame {
             stream: 0,
             pts,
@@ -281,7 +281,7 @@ mod tests {
         }
     }
 
-    fn decoded() -> Arc<VideoSessionInfo> {
+    pub fn decoded() -> Arc<VideoSessionInfo> {
         Arc::new(VideoSessionInfo {
             provider: "test",
             decoder: "fake".into(),

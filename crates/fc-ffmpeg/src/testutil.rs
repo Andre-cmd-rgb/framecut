@@ -3,15 +3,16 @@
 //! (B-frames, open groups of pictures, edit lists, missing color tags).
 
 use std::ffi::CStr;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use fc_core::{FrameRate, Time};
 use fc_media::{
-    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, DecodePreferences,
+    ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, DecodePreferences, FrameData,
     HardwarePreference, MatrixCoefficients, ProResProfile, RateControl, TransferCharacteristic,
-    VideoCodec, VideoEncoding,
+    VideoCodec, VideoEncoding, VideoFrame,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::packet::{Mut as _, Ref as _};
@@ -500,6 +501,7 @@ pub struct Pkt {
     pub pts: i64,
     pub pos: usize,
     pub size: usize,
+    pub key: bool,
 }
 
 pub fn packets(path: &Path, stream: usize) -> Vec<Pkt> {
@@ -515,6 +517,7 @@ pub fn packets(path: &Path, stream: usize) -> Vec<Pkt> {
                 pts: p.pts,
                 pos: p.pos as usize,
                 size: p.size as usize,
+                key: p.flags & ffmpeg_next::ffi::AV_PKT_FLAG_KEY != 0,
             });
         }
     }
@@ -545,6 +548,83 @@ pub fn push_box(path: &Path, name: &[u8; 4], at: usize) {
     });
 }
 
+/// The H.264 movie at `from`, not encoded again, whose stream hides this many more pixels at the
+/// left, top, right and bottom. `None` (with a note) when this FFmpeg build can't do that.
+pub fn cropped(from: &Path, name: &str, [l, t, r, b]: [u32; 4]) -> Option<TempFile> {
+    crate::init();
+    let file = TempFile::new(name);
+    let mut input = crate::open_container(from).unwrap();
+    // SAFETY: a filter and a muxer of our own, given the parameters and packets of an open
+    // input; every result is checked.
+    unsafe {
+        let filter = ffi::av_bsf_get_by_name(c"h264_metadata".as_ptr());
+        if filter.is_null() {
+            eprintln!("skipping: no h264_metadata filter");
+            return None;
+        }
+        let ok = |r: i32| assert!(r >= 0, "{}", av_err(r));
+        let mut bsf = ptr::null_mut();
+        ok(ffi::av_bsf_alloc(filter, &mut bsf));
+        let st = input.stream(0).unwrap();
+        let params = st.parameters();
+        ok(ffi::avcodec_parameters_copy((*bsf).par_in, params.as_ptr()));
+        (*bsf).time_base_in = st.time_base().into();
+        for (key, n) in [
+            (c"crop_left", l),
+            (c"crop_top", t),
+            (c"crop_right", r),
+            (c"crop_bottom", b),
+        ] {
+            ok(ffi::av_opt_set_int(
+                (*bsf).priv_data,
+                key.as_ptr(),
+                n.into(),
+                0,
+            ));
+        }
+        ok(ffi::av_bsf_init(bsf));
+        let path = crate::c_path(&file).unwrap();
+        let mut oc = ptr::null_mut();
+        ok(ffi::avformat_alloc_output_context2(
+            &mut oc,
+            ptr::null(),
+            c"mov".as_ptr(),
+            path.as_ptr(),
+        ));
+        let out = ffi::avformat_new_stream(oc, ptr::null());
+        ok(ffi::avcodec_parameters_copy(
+            (*out).codecpar,
+            (*bsf).par_out,
+        ));
+        ((*(*out).codecpar).width, (*(*out).codecpar).height) = (
+            (*(*bsf).par_in).width - (l + r) as i32,
+            (*(*bsf).par_in).height - (t + b) as i32,
+        );
+        (*out).time_base = (*bsf).time_base_in;
+        ok(ffi::avio_open(
+            &mut (*oc).pb,
+            path.as_ptr(),
+            ffi::AVIO_FLAG_WRITE,
+        ));
+        ok(ffi::avformat_write_header(oc, ptr::null_mut()));
+        let mut packet = ffmpeg_next::Packet::empty();
+        while crate::read_packet(&mut packet, &mut input).is_ok() {
+            if packet.stream() != 0 {
+                continue;
+            }
+            ok(ffi::av_bsf_send_packet(bsf, packet.as_mut_ptr()));
+            ok(ffi::av_bsf_receive_packet(bsf, packet.as_mut_ptr()));
+            ffi::av_packet_rescale_ts(packet.as_mut_ptr(), (*bsf).time_base_in, (*out).time_base);
+            ok(ffi::av_interleaved_write_frame(oc, packet.as_mut_ptr()));
+        }
+        ok(ffi::av_write_trailer(oc));
+        ffi::avio_closep(&mut (*oc).pb);
+        ffi::avformat_free_context(oc);
+        ffi::av_bsf_free(&mut bsf);
+    }
+    Some(file)
+}
+
 /// Changes a file's bytes.
 pub fn edit(path: &Path, f: impl FnOnce(&mut Vec<u8>)) {
     let mut bytes = std::fs::read(path).unwrap();
@@ -565,4 +645,26 @@ pub fn software(threads: u16) -> DecodePreferences {
 /// The time of picture `n` in clips without hidden frames.
 pub fn at(n: i64) -> Time {
     FrameRate::FPS_24.time_of_frame(n)
+}
+
+/// Time, color and a hash of the visible samples.
+pub type Seen = (Time, ColorTags, u64);
+
+pub fn seen(f: &VideoFrame) -> Seen {
+    let FrameData::Cpu(planes) = &f.data else {
+        panic!("not a software frame");
+    };
+    let bytes = if f.layout.bit_depth > 8 { 2 } else { 1 };
+    let mut hash = DefaultHasher::new();
+    for i in 0..planes.plane_count() {
+        let half = i > 0 && f.layout.chroma != ChromaSubsampling::Cs444;
+        let w = f.width as usize * bytes / if half { 2 } else { 1 };
+        let mut rows = 0;
+        for row in planes.plane(i).chunks_exact(planes.stride(i).max(1)) {
+            row[..w].hash(&mut hash);
+            rows += 1;
+        }
+        assert!(rows > 0, "plane {i} is empty");
+    }
+    (f.pts, f.color.clone(), hash.finish())
 }

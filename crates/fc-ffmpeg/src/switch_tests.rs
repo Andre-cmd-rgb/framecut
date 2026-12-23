@@ -3,10 +3,7 @@
 
 use super::*;
 use crate::testutil::*;
-use fc_media::{
-    ChromaSubsampling, ColorPrimaries, ColorTags, MatrixCoefficients, TransferCharacteristic,
-};
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use fc_media::{ColorPrimaries, ColorTags, MatrixCoefficients, TransferCharacteristic};
 
 const REC601: ColorTags = ColorTags {
     matrix: MatrixCoefficients::Bt601,
@@ -17,28 +14,6 @@ const REC601: ColorTags = ColorTags {
 
 fn open(path: &Path, threads: u16) -> FfmpegVideoSession {
     FfmpegVideoSession::open(path, 0, &software(threads)).unwrap()
-}
-
-/// Time, color and a hash of the visible samples.
-type Seen = (Time, ColorTags, u64);
-
-fn seen(f: &VideoFrame) -> Seen {
-    let FrameData::Cpu(planes) = &f.data else {
-        panic!("not a software frame");
-    };
-    let bytes = if f.layout.bit_depth > 8 { 2 } else { 1 };
-    let mut hash = DefaultHasher::new();
-    for i in 0..planes.plane_count() {
-        let half = i > 0 && f.layout.chroma != ChromaSubsampling::Cs444;
-        let w = f.width as usize * bytes / if half { 2 } else { 1 };
-        let mut rows = 0;
-        for row in planes.plane(i).chunks_exact(planes.stride(i).max(1)) {
-            row[..w].hash(&mut hash);
-            rows += 1;
-        }
-        assert!(rows > 0, "plane {i} is empty");
-    }
-    (f.pts, f.color.clone(), hash.finish())
 }
 
 fn rest(s: &mut FfmpegVideoSession) -> Vec<Seen> {
