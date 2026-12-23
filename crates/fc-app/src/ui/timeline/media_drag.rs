@@ -213,8 +213,8 @@ impl Workspace {
         }
         self.scroll_at_edges(place.map(|(_, x)| x), cx);
         if read || now != was || met != self.tl.edit.snapped {
-            self.preview_media(cx);
-            self.tl.edit.snapped = met;
+            self.tl.edit.moved_on(met);
+            cx.notify();
         } else if !self.media_lands() || self.held_media().is_some_and(|d| d.sound.is_some()) {
             // What is said next to the pointer follows it.
             cx.notify();
@@ -235,7 +235,7 @@ impl Workspace {
     }
 
     /// Draws the lanes as a drop would leave them, or says why it is refused.
-    fn preview_media(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn preview_media(&mut self, cx: &mut Context<Self>) {
         let plan = self.held_media().and_then(|drag| self.plan_held(drag));
         if let Some(TimelineDrag::Media(drag)) = &mut self.tl.drag {
             (drag.refused, drag.sound) = match &plan {

@@ -159,16 +159,19 @@ impl Workspace {
         }
         self.scroll_at_edges(place.map(|(_, x)| x), cx);
         if first || now != was || met != self.tl.edit.snapped {
-            self.preview_tool(tool, now, cx);
-            self.tl.edit.snapped = met;
+            self.tl.edit.moved_on(met);
+            cx.notify();
         } else if !self.tool_lands() {
             // Its name follows the pointer.
             cx.notify();
         }
     }
 
-    /// Draws the lanes as a drop of `tool` would leave them, or says why it is refused.
-    fn preview_tool(&mut self, tool: Tool, over: Over, cx: &mut Context<Self>) {
+    /// Draws the lanes as a drop of the tool would leave them, or says why it is refused.
+    pub(super) fn preview_tool(&mut self, cx: &mut Context<Self>) {
+        let Some((tool, over)) = self.held_tool().map(|drag| (drag.tool, drag.over)) else {
+            return;
+        };
         match (tool.makes(), over) {
             (Makes::Transition(kind), Over::Cut(cut)) => {
                 let linked = self.tl.linked;

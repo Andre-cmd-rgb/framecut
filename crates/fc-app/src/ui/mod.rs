@@ -1031,7 +1031,9 @@ impl Workspace {
                     .add(self.safe_guides)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
-                    .add(self.tl.edit.revision())
+                    // A dragged transition's own duration shows; nothing else here follows a
+                    // drag, and with thousands of clips selected each time costs.
+                    .add(self.selection.transition().map(|_| self.tl.edit.revision()))
                     .add(self.live.key())
                     .add(self.title.key());
                 if let Some(d) = &self.levels.drag {
@@ -1307,6 +1309,7 @@ impl Render for Workspace {
         }
         self.follow_held(window, cx);
         self.follow_held_clip(window, cx);
+        self.refresh_preview(cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
