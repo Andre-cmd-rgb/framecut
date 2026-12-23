@@ -17,7 +17,7 @@ use gpui::{
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
 use crate::media::{
-    Marks, MediaItem, SOUND_DAY, SourceState, UNKNOWN_DAY, day_label, group_by_day,
+    INCOMPLETE, Marks, MediaItem, SOUND_DAY, SourceState, UNKNOWN_DAY, day_label, group_by_day,
 };
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{picture_out_timecode, picture_timecode, short_duration};
@@ -164,6 +164,9 @@ fn cell_badge(item: &MediaItem) -> Option<(String, bool)> {
     if let Some(label) = item.state.label() {
         return Some((label.to_string(), item.state.is_offline()));
     }
+    if item.incomplete.is_some() {
+        return Some((INCOMPLETE.to_string(), true));
+    }
     if let Some(c) = &item.color {
         return Some((c.label.to_string(), c.unsupported));
     }
@@ -201,7 +204,7 @@ fn clip_tip(item: &MediaItem, marked: Option<&str>) -> String {
         tip.push_str(&facts.join(" \u{b7} "));
     }
     let more = [
-        item.state.explanation(&item.name),
+        item.problem(),
         item.color.as_ref().map(|c| c.text.clone()),
         crate::library::proxy_status_help(&item.proxy_status).map(str::to_string),
     ];
@@ -492,6 +495,7 @@ impl Workspace {
         let thumb = self.thumbnail(item, 64.0, 36.0, theme);
         let hover = theme.hover;
         let offline = item.state.is_offline();
+        let broken = offline || item.incomplete.is_some();
         // Marks take the place of the length and proxy: they are what is appended.
         let detail = match &marked {
             Some(m) if !offline => div()
@@ -501,7 +505,7 @@ impl Workspace {
                 .child(m.clone()),
             _ => div()
                 .text_size(px(TEXT_XS))
-                .text_color(if offline { theme.error } else { theme.text_dim })
+                .text_color(if broken { theme.error } else { theme.text_dim })
                 .child(item.detail()),
         };
         let color = item.color.as_ref().filter(|_| !offline).map(|c| {
@@ -662,14 +666,14 @@ impl Workspace {
     /// What is wrong with the clip in the source viewer, and the button that solves it.
     fn media_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let item = self.selected_item()?;
-        let (text, problem) = match (item.state.explanation(&item.name), &item.color) {
+        let (text, problem) = match (item.problem(), &item.color) {
             (Some(text), _) => (text, true),
             (None, Some(c)) => (c.text.clone(), c.unsupported),
             (None, None) => return None,
         };
-        let offline = item.state.is_offline();
+        let broken = item.state.is_offline() || item.incomplete.is_some();
         let missing = item.state == SourceState::Missing;
-        let actions = if offline {
+        let actions = if broken {
             div()
                 .when(missing, |d| {
                     d.child(
@@ -716,11 +720,7 @@ impl Workspace {
                         .pr_1p5()
                         .child(
                             icon(
-                                if offline {
-                                    Icon::Warning
-                                } else {
-                                    Icon::Palette
-                                },
+                                if broken { Icon::Warning } else { Icon::Palette },
                                 13.,
                                 if problem { theme.error } else { theme.text_dim },
                             )

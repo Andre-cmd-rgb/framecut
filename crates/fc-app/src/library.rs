@@ -29,7 +29,8 @@ use fc_catalog::import::verification_preferences;
 use fc_catalog::{
     Catalog, CatalogEntry, IdentityCheck, IdentityDifference, ImportControl, ImportEvent,
     ImportJob, ImportOptions, ImportedClip, Importer, PairingStatus, ProbeCache, SavedSource,
-    SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket, Thumbnailer,
+    SourceFile, SourceIdentity, ThumbnailEvent, ThumbnailPriority, ThumbnailSize, ThumbnailTicket,
+    Thumbnailer,
 };
 use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
@@ -38,7 +39,7 @@ use fc_power::PowerProfile;
 use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
 
-use crate::media::MediaItem;
+use crate::media::{Incomplete, MediaItem};
 use crate::profiles::color_note;
 
 /// What the catalog's workers report, forwarded to the UI.
@@ -738,6 +739,18 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
     }
 }
 
+/// Whether `file` ends before it should.
+fn incomplete(file: &SourceFile) -> Option<Incomplete> {
+    let kept = file.kept();
+    let start = file.video().and_then(|(s, _)| s.start);
+    let sound = || Some(file.description.cut_off()? - start.unwrap_or_default());
+    Some(Incomplete {
+        until: kept.or_else(sound)?.max(Time::ZERO),
+        whole: file.declared_duration(),
+        only_sound: kept.is_none(),
+    })
+}
+
 /// The browser's view of a catalog entry.
 pub fn media_item(entry: &CatalogEntry, profiles: &ProfileRegistry) -> MediaItem {
     let has_video = entry.video().is_some();
@@ -749,6 +762,7 @@ pub fn media_item(entry: &CatalogEntry, profiles: &ProfileRegistry) -> MediaItem
     };
     MediaItem {
         duration: entry.duration(),
+        incomplete: incomplete(&entry.original),
         day: day.unwrap_or_else(|| crate::media::UNKNOWN_DAY.to_string()),
         proxy_status: proxy_status(entry),
         has_video,
