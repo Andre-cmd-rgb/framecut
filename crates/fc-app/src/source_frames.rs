@@ -372,6 +372,11 @@ impl Transport for SourceTransport {
         self.inner.scrub(to, intent);
     }
 
+    /// Two of its pictures may need two programs ([`SourceTransport::ready_for`]).
+    fn show_pair(&self, _: Time, _: Time) -> bool {
+        false
+    }
+
     fn frame_at(&self, time: Time) -> Time {
         lock(&self.state).grid.picture_at(time)
     }
@@ -726,6 +731,9 @@ mod tests {
         fn scrub(&self, time: Time, intent: SeekIntent) {
             self.seek(time);
             self.intents.borrow_mut().push(intent);
+        }
+        fn show_pair(&self, _: Time, _: Time) -> bool {
+            false
         }
         fn frame_at(&self, time: Time) -> Time {
             time

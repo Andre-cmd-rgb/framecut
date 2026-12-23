@@ -91,6 +91,10 @@ pub trait Transport {
     /// Like the rest of this trait it has no default, so that a transport around another one
     /// can't forget to pass it on.
     fn scrub(&self, time: Time, intent: SeekIntent);
+    /// Shows the frames at `left` and `right` side by side while something is trimmed, until
+    /// the next seek or play; the time stays. Only the latest two asked for count. Returns
+    /// false, changing nothing, where only one picture can be shown.
+    fn show_pair(&self, left: Time, right: Time) -> bool;
     /// The time of the frame a seek to `time` shows: on the program's frame grid and inside
     /// the program. The position reported once that frame is on screen carries this time, so
     /// a caller that waits for its seek waits for this, not for `time`.
@@ -406,6 +410,11 @@ impl Transport for StubTransport {
     /// Every seek shows its frame at once.
     fn scrub(&self, time: Time, _: SeekIntent) {
         self.seek(time);
+    }
+
+    /// There is no picture.
+    fn show_pair(&self, _: Time, _: Time) -> bool {
+        false
     }
 
     fn frame_at(&self, time: Time) -> Time {

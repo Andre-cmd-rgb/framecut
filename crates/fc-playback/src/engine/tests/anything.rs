@@ -6,7 +6,7 @@ use super::plans::{Tl, everything, exposed, last_drawn, unsized_titles};
 use super::*;
 
 /// The same numbers for the same seed.
-struct Random(u64);
+pub(super) struct Random(pub u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -16,13 +16,13 @@ impl Random {
         self.0
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
 /// `everything` as it is, with its first clip deleted, and with all but one clip gone.
-fn versions() -> Vec<Tl> {
+pub(super) fn versions() -> Vec<Tl> {
     let mut shorter = everything();
     let first = shorter.first_clip();
     shorter.edit(Edit::RippleDelete {
@@ -35,7 +35,7 @@ fn versions() -> Vec<Tl> {
 }
 
 /// Layers without their exposures, which grades change while a frame is on its way.
-fn ungraded(layers: &[Drawn]) -> Vec<Drawn> {
+pub(super) fn ungraded(layers: &[Drawn]) -> Vec<Drawn> {
     let mut layers = unsized_titles(layers);
     for (fill, _) in layers.iter_mut().flat_map(|l| &mut l.sides) {
         if let Fill::File(_, _, exposure, _) = fill {
@@ -45,7 +45,7 @@ fn ungraded(layers: &[Drawn]) -> Vec<Drawn> {
     layers
 }
 
-fn constrained() -> PowerProfile {
+pub(super) fn constrained() -> PowerProfile {
     fc_power::decide(
         &PowerObservation::DESKTOP,
         UserOverride::AlwaysBattery,

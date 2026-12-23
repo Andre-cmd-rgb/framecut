@@ -28,6 +28,7 @@ mod devices;
 mod drags;
 mod history;
 mod paced;
+mod pair;
 mod plans;
 mod quitting;
 mod waiting;

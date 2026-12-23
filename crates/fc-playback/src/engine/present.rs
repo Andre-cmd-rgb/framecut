@@ -19,6 +19,8 @@ use crate::plan::{LookTable, Slot, Target, TitleBindings, TitleHolder, TitleId, 
 use crate::sink::{SinkError, SinkPresent, VideoSink};
 use crate::trace::{Fate, TraceEvent};
 
+mod pair;
+
 /// The most a frame is handed to the sink before it is due. A picture can reach the screen
 /// at most this much before its time, so it stays under one refresh of the fastest common
 /// displays (240 Hz): never a whole refresh early, whatever the frame rate (a quarter of a
@@ -81,6 +83,8 @@ struct Screen<'a> {
     target_gen: u64,
     bound: Bound,
     showing: Option<Showing>,
+    /// Two frames side by side instead, while something is trimmed.
+    pair: pair::Halves,
 }
 
 /// The titles bound for the frame drawn last.
@@ -478,6 +482,10 @@ fn paused(
     if st.video_on()
         && let Some(view) = st.view()
     {
+        if st.pair.is_some() {
+            pair::step(screen, st, &view);
+            return;
+        }
         let run = st.run;
         let waits_for = (run, st.titles_ready, st.target_gen);
         let wanted = st.queue.iter().position(|q| q.run == run && !q.preview);
@@ -552,6 +560,7 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
         target_gen: 0,
         bound: Bound::default(),
         showing: None,
+        pair: pair::Halves::default(),
     };
     // The run in which frames are missing at their due times, until one is shown in its own
     // time again: a stall counts once, however many frames it holds up.
@@ -575,6 +584,11 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
             st.blank = false;
             drop(st);
             screen.blank();
+            continue;
+        }
+        if st.pair.is_none() && screen.pair.in_use() {
+            drop(st);
+            screen.leave_pair();
             continue;
         }
 

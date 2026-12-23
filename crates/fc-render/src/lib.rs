@@ -15,6 +15,9 @@
 //! back. [`ConvertParams`] holds its parameters and documents the arithmetic; [`cpu`]
 //! mirrors it bit for bit and holds the exact reference.
 //!
+//! The viewer alone draws lines over the finished picture ([`ViewerGuides`]), with
+//! [`FILLS_WGSL`].
+//!
 //! # Compositing
 //!
 //! A frame is a stack of [`Group`]s: one clip, or both sides of a running transition. Each
@@ -78,6 +81,7 @@ pub mod composite;
 mod convert;
 pub mod cpu;
 mod geometry;
+mod guides;
 mod params;
 mod planes;
 
@@ -86,7 +90,10 @@ pub use composite::{
     PassTarget, Passes, Shape, Side, matte_for, passes, shape, source_params,
 };
 pub use convert::{ConvertError, ConvertParams, MAX_CONVERT_SIZE, Yuv420};
-pub use geometry::{PixelRect, Placement, UvTransform, fit_rect, place};
+pub use geometry::{
+    PixelRect, Placement, UvTransform, VIEWER_BACKGROUND, fit_rect, place, side_by_side,
+};
+pub use guides::{FILLS_PER_DRAW, Fill, FillParams, GuideRect, GuideStyle, ViewerGuides};
 pub use params::{
     ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding, PARAM_VEC4S, ParamsError,
     RenderLook, ShaderParams, build_params, white_balance_gains,
@@ -123,3 +130,12 @@ pub const COMPOSITE_WGSL: &str = concat!(
 /// 1 the finished picture (`texture_2d<f32>`, read with `textureLoad`; no sampler). HLSL
 /// registers: `b0` and `t1`.
 pub const CONVERT_WGSL: &str = include_str!("../shaders/convert.wgsl");
+
+/// The shader for flat rectangles over the presented picture ([`ViewerGuides::fills`]): a
+/// separate module with its own binding, translated like [`GRADE_WGSL`].
+///
+/// Entry points: `vs_fill` (a triangle list, six vertices per rectangle, no vertex buffer) and
+/// `fs_fill`. The viewport covers the target; the blend is premultiplied
+/// over. Binding (group 0): 0 uniform `Fills` ([`FillParams::as_bytes`], for the vertex
+/// shader). HLSL register: `b0`.
+pub const FILLS_WGSL: &str = include_str!("../shaders/fills.wgsl");

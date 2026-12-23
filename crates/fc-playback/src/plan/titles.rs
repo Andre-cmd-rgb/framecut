@@ -129,6 +129,9 @@ pub enum TitleHolder {
     Ahead,
     /// The present thread, for the picture on screen.
     Screen,
+    /// The present thread, for the halves of two pictures side by side.
+    Left,
+    Right,
 }
 
 #[derive(Debug)]
@@ -172,7 +175,7 @@ struct State {
     batch: Option<Batch>,
     resident: HashMap<TitleKey, Resident>,
     /// Keys the newest bindings of each [`TitleHolder`] use: never evicted.
-    pinned: [HashSet<TitleKey>; 2],
+    pinned: [HashSet<TitleKey>; 4],
     bytes: usize,
     clock: u64,
     generation: u64,

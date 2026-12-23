@@ -31,11 +31,13 @@ use crate::trace::{
 };
 use drag::Drag;
 use opener::Opener;
+use pair::Pair;
 use stage::{Grades, Stage};
 
 mod decode;
 mod drag;
 mod opener;
+mod pair;
 mod present;
 mod stage;
 
@@ -227,6 +229,9 @@ struct State {
     /// The run whose exact still isn't decoded before the drag stops: pictures near it were
     /// shown, or the next move tells what to show.
     waits: Option<u64>,
+    /// Two frames shown side by side instead of the one at the playhead, only while paused
+    /// (see [`pair`]).
+    pair: Option<Pair>,
     listener: Option<PositionListener>,
     health: Health,
     health_listener: Option<HealthListener>,
@@ -249,6 +254,7 @@ impl State {
         shared.cancel();
         self.queue.clear();
         self.drag = None;
+        self.pair = None;
     }
 
     /// Whether video is decoded and drawn: it can be seen, on a device that works.
@@ -570,6 +576,7 @@ impl Engine {
                 inflight: None,
                 drag: None,
                 waits: None,
+                pair: None,
                 listener: None,
                 health: Health::default(),
                 health_listener: None,
@@ -677,8 +684,18 @@ impl Engine {
         st.timeline_gen += 1;
         st.blank = false;
         if !st.playing {
-            let at = st.playhead.clamp(0, st.last());
-            restart_from(shared, &mut st, at);
+            let last = st.last();
+            let at = st.playhead.clamp(0, last);
+            match &mut st.pair {
+                // Two frames side by side stay: the timeline as an edge is dragged. The side
+                // being decoded is shown on the way.
+                Some(pair) if same_rate => {
+                    pair.retimed(last);
+                    st.playhead = at;
+                    st.next_decode = at;
+                }
+                _ => restart_from(shared, &mut st, at),
+            }
         } else if !same_rate {
             restart_at_clock(shared, &mut st);
         } else {
@@ -701,6 +718,7 @@ impl Engine {
         }
         let shared = &*self.shared;
         st.want_device(shared);
+        st.leave_pair(shared);
         if st.playhead >= st.end - 1 {
             restart_from(shared, &mut st, 0);
         }
@@ -798,6 +816,7 @@ impl Engine {
         let Some(seq) = st.seq.clone() else { return };
         let shared = &*self.shared;
         st.want_device(shared);
+        st.leave_pair(shared);
         let index = seq
             .frame_rate()
             .frame_at(time, Rounding::Down)
@@ -997,6 +1016,8 @@ impl Engine {
         st.visible = visible;
         if visible {
             st.want_device(&self.shared);
+        } else {
+            st.leave_pair(&self.shared);
         }
         if st.playing && st.seq.is_some() {
             if visible {

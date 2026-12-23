@@ -250,6 +250,7 @@ mod d3d11 {
     use fc_gpu_d3d11::{AdapterPreference, D3d11Device, Viewer};
     use fc_playback::VideoSink;
     use fc_power::{GpuPreference, PowerProfile};
+    use fc_render::ViewerGuides;
     use raw_window_handle::RawWindowHandle;
 
     use crate::viewer::{NoVideo, StubSurface, VideoSurface};
@@ -295,6 +296,10 @@ mod d3d11 {
 
         fn set_visible(&self, visible: bool) {
             self.viewer.set_visible(visible);
+        }
+
+        fn set_guides(&self, guides: Option<ViewerGuides>) {
+            self.viewer.set_guides(guides);
         }
 
         fn sink(&self) -> Option<Arc<dyn VideoSink>> {

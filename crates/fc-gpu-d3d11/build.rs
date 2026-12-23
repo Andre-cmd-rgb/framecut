@@ -1,8 +1,9 @@
 //! Translates the portable WGSL shaders to HLSL (Shader Model 5.0) with naga: the grade
-//! shader (`grade.wgsl`, the direct draw) and the compositing module (`grade.wgsl` followed by
-//! `composite.wgsl`, joined with a newline as fc-render's `COMPOSITE_WGSL` is).
+//! shader (`grade.wgsl`, the direct draw), the compositing module (`grade.wgsl` followed by
+//! `composite.wgsl`, joined with a newline as fc-render's `COMPOSITE_WGSL` is) and the flat
+//! rectangles over the viewer's picture (`fills.wgsl`).
 //!
-//! It also translates both to MSL and SPIR-V and throws the results away, so a shader change
+//! It also translates them to MSL and SPIR-V and throws the results away, so a shader change
 //! that would break a future macOS or Linux backend fails the build on every platform.
 
 use std::path::{Path, PathBuf};
@@ -22,9 +23,11 @@ fn main() {
     let shaders = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fc-render/shaders");
     let grade = read(&shaders, "grade.wgsl");
     let composite = format!("{grade}\n{}", read(&shaders, "composite.wgsl"));
+    let fills = read(&shaders, "fills.wgsl");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     translate("grade.wgsl", &grade, &out, "grade");
     translate("grade.wgsl + composite.wgsl", &composite, &out, "composite");
+    translate("fills.wgsl", &fills, &out, "fills");
 }
 
 /// Writes `<stem>.hlsl` and `<stem>_entry_points.rs` (a `pub const` per entry point, its

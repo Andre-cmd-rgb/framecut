@@ -77,7 +77,7 @@ Compare composition, active appearances and target to the last successful presen
 
 Factor `fc-render/shaders/grade.wgsl:174–237` steps 1–5 into a parameterized source function returning **display-encoded Rec.709**. Each file gets independent planes, `ShaderParams`, profile, grade and 3D LUT. For compositing use `build_params` with `Rec709` and dither `None`. Preserve neutral and log/display LUT order. Generators bypass grading.
 
-Until sequences store canvas size, use the target dimensions. Apply `fit_rect` and `UvTransform` per file, including visible origin, plane padding, pixel aspect, rotation and chroma siting. Files include opaque matte outside the fit, consistent with timeline coverage. Use black for export and offscreen, the inverse monitor transform of the viewer's `BACKGROUND` for preview. Place titles across the canvas. Compare at matching size, matte, sources and encoding.
+Until sequences store canvas size, use the target dimensions. Every export is 16:9, and the app gives the viewer's surface exactly that shape (`picture_rect` in `fc-app/src/viewer.rs`), so titles are laid out alike in both. Apply `fit_rect` and `UvTransform` per file, including visible origin, plane padding, pixel aspect, rotation and chroma siting. Files include opaque matte outside the fit, consistent with timeline coverage. Use black for export and offscreen, the inverse monitor transform of the `VIEWER_BACKGROUND` for preview. Place titles across the canvas. Compare at matching size, matte, sources and encoding.
 
 Multiply **all four channels** of premultiplied A and B by their effective opacity. Files and solids start with alpha one. Titles are already premultiplied. An inactive side is zero.
 
