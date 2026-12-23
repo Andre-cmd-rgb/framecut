@@ -806,8 +806,31 @@ impl Model {
             Edit::SetFrameRate { rate } => {
                 let r = rate.as_rational();
                 ensure(r.num().max(r.den()) < 1 << 31, "bad rate")?;
-                let empty = m.tracks.iter().all(|t| t.clips.is_empty());
-                ensure(empty || m.rate == *rate, "clips at the old rate")?;
+                if m.rate == *rate {
+                    return Ok(m);
+                }
+                for t in m.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
+                    let shots =
+                        t.kind == TrackKind::Video && t.clips.iter().any(|c| c.generator.is_none());
+                    ensure(!shots && t.cuts.is_empty(), "clips at the old rate")?;
+                    ensure(!t.flags.locked, "locked")?;
+                    let mut last = 0;
+                    for c in &mut t.clips {
+                        let start = c.start.frame(*rate, Rounding::Nearest).max(last);
+                        last = c.end().frame(*rate, Rounding::Nearest).max(start + 1);
+                        let old = c.len;
+                        c.start = Time::of_frame(*rate, start);
+                        c.len = Time::of_frame(*rate, last) - c.start;
+                        let length = match c.generator {
+                            Some(_) => None,
+                            None => length_of(media, c.media)?,
+                        };
+                        // Only as much as the file has, if it was not past its end before.
+                        if last > start + 1 && c.len > old && length.is_some_and(|l| c.out() > l) {
+                            c.len = Time::of_frame(*rate, last - 1) - c.start;
+                        }
+                    }
+                }
                 m.rate = *rate;
             }
             Edit::AddTrack { kind, index } => {

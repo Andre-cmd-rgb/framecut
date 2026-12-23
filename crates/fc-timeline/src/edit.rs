@@ -338,10 +338,12 @@ pub enum Edit {
         clip: ClipId,
         gain: Gain,
     },
-    /// Changes the frame rate of a sequence that has no clips: a new timeline takes the rate
-    /// of the first clip placed on it. In a [`Edit::Batch`] with that placement it is one undo
-    /// step, labelled as the placement. Refused once there are clips
-    /// ([`EditError::SequenceNotEmpty`]): their cuts lie on the old rate's frames.
+    /// Changes the frame rate of a sequence without pictures from files: a new timeline takes
+    /// the rate of the first shot placed on it. In a [`Edit::Batch`] with that placement it is
+    /// one undo step, labelled as the placement. Titles, colors and sound that are there
+    /// already move to the nearest frames of the new rate. Refused once there are shots
+    /// ([`EditError::SequenceNotEmpty`]), whose cuts lie on the old rate's frames, and where
+    /// [`Sequence::frame_rate_is_free`] says so.
     SetFrameRate {
         rate: FrameRate,
     },
@@ -838,10 +840,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         Edit::SetFrameRate { rate } => {
             check_frame_rate(*rate)?;
             if cx.seq.frame_rate != *rate {
-                if cx.seq.tracks.iter().any(|t| !t.clips.is_empty()) {
-                    return Err(EditError::SequenceNotEmpty);
-                }
-                cx.seq.frame_rate = *rate;
+                cx.seq.change_rate(*rate, cx.media)?;
             }
             Ok(Created::default())
         }
@@ -1600,7 +1599,7 @@ impl Sequence {
     }
 
     /// Copy-on-write access to a track.
-    fn track_mut(&mut self, ti: usize) -> &mut Track {
+    pub(crate) fn track_mut(&mut self, ti: usize) -> &mut Track {
         Arc::make_mut(&mut self.tracks[ti])
     }
 

@@ -35,6 +35,7 @@ mod levels;
 mod math;
 mod model;
 mod query;
+mod rate;
 mod save;
 mod transition;
 mod validate;

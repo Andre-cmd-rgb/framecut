@@ -8,8 +8,8 @@ use fc_timeline::{Clip, Edit, Generator, Placement, Sequence, TrackKind};
 use fc_titles::{FORMAT_VERSION, Template, TitleLine, TitleSpec};
 use gpui::{Context, Window};
 
+use crate::append::placed_at;
 use crate::selection::TimelineSelection;
-use crate::timescale::snap_to_frame;
 use crate::workspace::{InspectorTab, Page, ViewerMode, Workspace, one_step};
 
 /// How long a new title and a new solid color last, in seconds.
@@ -163,7 +163,7 @@ pub fn placement(seq: &Sequence, at: Time, generator: Generator, duration: Time)
 }
 
 /// [`placement`] for `seconds`. As the first clip on the timeline it also gives it `new_rate`,
-/// that of the footage, in the same undo step: from then on the rate is fixed.
+/// that of the footage, in the same undo step.
 fn placed(
     seq: &Sequence,
     new_rate: Option<FrameRate>,
@@ -172,7 +172,7 @@ fn placed(
     seconds: i64,
 ) -> Option<Edit> {
     let rate = new_rate.unwrap_or(seq.frame_rate());
-    let at = snap_to_frame(at, rate, Rounding::Down);
+    let at = placed_at(at, rate, new_rate);
     let first = new_rate.map(|rate| Edit::SetFrameRate { rate });
     let clip = placement(seq, at, generator, whole_frames(rate, seconds));
     one_step(first.into_iter().chain([clip]).collect())
@@ -327,6 +327,10 @@ impl Workspace {
                 false,
                 cx,
             );
+            // The playhead was on the old rate's frames: it stays on the title's first.
+            if let Some(start) = self.sequence().clip(clip).map(|c| c.timeline_start) {
+                self.seek_timeline(start, cx);
+            }
         }
         self.set_page(Page::Edit, window, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
@@ -551,8 +555,7 @@ mod tests {
         );
     }
 
-    /// The rate is fixed once there is a clip: a film that starts with a title card would
-    /// otherwise stay at 24 fps and every shot after it would stutter.
+    /// A film that starts with a title card is timed like its footage from the start.
     #[test]
     fn a_title_placed_first_takes_the_rate_of_the_footage() {
         let ntsc = FrameRate::new(24000, 1001);
@@ -566,7 +569,7 @@ mod tests {
         assert_eq!(seq.frame_rate(), ntsc);
         let clip = seq.clip(made.clips[0]).unwrap();
         // On its frames.
-        assert_eq!(clip.timeline_start, ntsc.time_of_frame(23));
+        assert_eq!(clip.timeline_start, ntsc.time_of_frame(24));
         assert_eq!(clip.duration, ntsc.time_of_frame(96));
         assert_eq!(project.undo_label(), Some("Add title"));
         // The next one keeps it.

@@ -1,10 +1,12 @@
-//! Undoable changes to media references, and the rate of a timeline without clips.
+//! Undoable changes to media references, and the rate of a timeline without shots.
 
 mod common;
 
 use common::{Fx, secs};
-use fc_core::{FrameRate, MediaId};
-use fc_timeline::{Edit, EditError, MediaRef, NewClip, Project};
+use fc_core::{FrameRate, MediaId, Rounding, Time};
+use fc_timeline::{
+    Clip, Edit, EditError, Generator, MediaRef, NewClip, Placement, Project, TrackFlags,
+};
 
 fn at(p: &Project, id: MediaId, path: &str) -> MediaRef {
     let mut m = p.media_ref(id).unwrap().clone();
@@ -143,6 +145,84 @@ fn the_rate_is_fixed_once_there_are_clips() {
         Fx::new(FrameRate::FPS_24).apply(set(absurd)),
         Err(EditError::InvalidFrameRate(absurd))
     );
+}
+
+#[test]
+fn titles_and_sound_leave_the_rate_free() {
+    let ntsc = FrameRate::new(24_000, 1001);
+    let (old, new) = (FrameRate::FPS_24, FrameRate::FPS_60);
+    let mut fx = Fx::new(old);
+    let v1 = fx.v1;
+    // Two that meet, one frame each, and one apart; music as long as its file.
+    for (at, frames) in [(0, 1), (1, 1), (37, 95)] {
+        fx.edit(Edit::PlaceGenerator {
+            tracks: vec![v1],
+            placement: Placement::Overwrite(old.time_of_frame(at)),
+            generator: Generator::solid_color([0.0; 3]),
+            duration: old.time_of_frame(frames),
+        });
+    }
+    let song = fx.p.add_media("song.wav");
+    let length = secs(4);
+    fx.p.media_mut(song).unwrap().duration = Some(length);
+    fx.edit(Edit::Append {
+        tracks: vec![fx.a1],
+        clip: NewClip::new(song, secs(0), length),
+    });
+    let before = fx.seq().clone();
+    assert!(before.frame_rate_is_free());
+
+    for rate in [new, ntsc, FrameRate::new(10, 1)] {
+        fx.edit(Edit::SetFrameRate { rate });
+        let seq = fx.seq();
+        assert_eq!(seq.frame_rate(), rate);
+        let frames = |c: &Clip| {
+            let frame = |t: Time| {
+                let n = rate.frame_at(t, Rounding::Down);
+                assert_eq!(rate.time_of_frame(n), t, "on a frame of {rate:?}");
+                n
+            };
+            (frame(c.timeline_start), frame(c.timeline_end()))
+        };
+        let v: Vec<_> = seq.track(v1).unwrap().clips().iter().map(frames).collect();
+        let near = |n: i64| rate.frame_at(old.time_of_frame(n), Rounding::Nearest);
+        // At 10 fps two frames of 24 are less than one: each still has one.
+        let second = near(1).max(1);
+        let third = near(2).max(second + 1);
+        assert_eq!(v, [(0, second), (second, third), (near(37), near(132))]);
+        let music = &seq.track(fx.a1).unwrap().clips()[0];
+        frames(music);
+        assert!(music.source_out() <= length, "nothing past the file's end");
+        assert!(music.duration > length - rate.frame_duration());
+        assert!(fx.p.undo());
+        assert_eq!(*fx.seq(), before, "one step back");
+    }
+
+    // In one step with the first shot, which fixes it.
+    let (shot, tracks) = (fx.shot, vec![v1]);
+    let clip = NewClip::new(shot, secs(0), secs(1));
+    fx.edit(Edit::Batch {
+        edits: vec![
+            Edit::SetFrameRate { rate: new },
+            Edit::Append { tracks, clip },
+        ],
+    });
+    assert_eq!(fx.p.undo_label(), Some("Append"));
+    assert!(!fx.seq().frame_rate_is_free());
+    let back = Edit::SetFrameRate { rate: old };
+    assert_eq!(fx.apply(back.clone()), Err(EditError::SequenceNotEmpty));
+    assert!(fx.p.undo());
+    // A locked title stays where it is, and so does the rate.
+    let locked = TrackFlags {
+        locked: true,
+        ..TrackFlags::default()
+    };
+    fx.edit(Edit::SetTrackFlags {
+        track: v1,
+        flags: locked,
+    });
+    let on = Edit::SetFrameRate { rate: new };
+    assert_eq!(fx.apply(on), Err(EditError::SequenceNotEmpty));
 }
 
 #[test]

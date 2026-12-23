@@ -6,10 +6,10 @@
 //! Nothing is dropped silently: if a clip's sound has nowhere to go, the edit is refused with
 //! the reason.
 //!
-//! The first clip with a picture on an empty timeline also sets its frame rate, in the same
-//! undo step, unless the user chose one before ([`Workspace::choose_rate`]). Music or a title
-//! placed first takes it from the first clip in the browser, since the rate is fixed from then
-//! on.
+//! The first clip with a picture also sets the timeline's frame rate, in the same undo step,
+//! unless the user chose one before ([`Workspace::choose_rate`]). Music or a title placed before
+//! it takes the rate from the first clip in the browser, if there is one, and moves to the
+//! frames of the first shot's rate when that comes.
 
 use fc_core::{FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
@@ -70,15 +70,25 @@ pub fn is_empty(seq: &Sequence) -> bool {
     seq.tracks().all(|t| t.clips().is_empty())
 }
 
-/// The rate an empty timeline keeps when its project is opened: one that isn't the default was
-/// chosen.
+/// The rate a timeline without shots keeps when its project is opened: one that isn't the
+/// default was chosen.
 pub fn rate_kept(seq: &Sequence) -> Option<FrameRate> {
     let rate = seq.frame_rate();
-    (is_empty(seq) && rate != FrameRate::FPS_24).then_some(rate)
+    (seq.frame_rate_is_free() && rate != FrameRate::FPS_24).then_some(rate)
 }
 
-/// The clip whose rate an empty timeline takes when `placed` go on it: the first with a picture,
-/// else the first of all in the browser.
+/// Where a clip meant for `at` goes on a timeline that gets `new_rate` with it. What is there
+/// moves to the nearest frames ([`Edit::SetFrameRate`]), and so does the place, so that a clip
+/// put where a title ends still starts there.
+pub(crate) fn placed_at(at: Time, rate: FrameRate, new_rate: Option<FrameRate>) -> Time {
+    match new_rate {
+        Some(new) => crate::timescale::snap_to_frame(at, new, Rounding::Nearest),
+        None => crate::timescale::snap_to_frame(at, rate, Rounding::Down),
+    }
+}
+
+/// The clip whose rate a timeline without shots takes when `placed` go on it: the first with a
+/// picture, else the first of all in the browser.
 fn sets_rate<'a>(placed: &'a [MediaItem], browser: &'a [MediaItem]) -> Option<&'a MediaItem> {
     let shows = |m: &&MediaItem| m.has_video && m.state == SourceState::Ready;
     placed.iter().chain(browser).find(shows)
@@ -212,9 +222,10 @@ impl Workspace {
     }
 
     /// The rate the timeline takes when `items` are the first on it (none: a title or a color
-    /// is), and the clip it is from; `None` when it keeps its own.
+    /// is), or the first after titles and music, and the clip it is from; `None` when it keeps
+    /// its own.
     pub(crate) fn rate_from_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
-        if self.bin.rate_chosen == Some(self.rate()) || !is_empty(self.sequence()) {
+        if self.bin.rate_chosen == Some(self.rate()) || !self.sequence().frame_rate_is_free() {
             return None;
         }
         let first = sets_rate(items, &self.media)?;
@@ -240,8 +251,7 @@ impl Workspace {
         };
         let new_rate = self.rate_from_first(&items);
         let rate = new_rate.as_ref().map_or_else(|| self.rate(), |(r, _)| *r);
-        // A playhead on the old rate's grid is on the new one's nearest frame.
-        let on_grid = |t| crate::timescale::snap_to_frame(t, rate, Rounding::Down);
+        let on_grid = |t| placed_at(t, rate, new_rate.as_ref().map(|(r, _)| *r));
         let place = match place {
             Place::Append => Place::Append,
             Place::Insert(at) => Place::Insert(on_grid(at)),
@@ -326,11 +336,11 @@ impl Workspace {
 
     /// Why the frame rate can't be changed; `None` when it can.
     pub fn rate_fixed_because(&self) -> Option<&'static str> {
-        (!is_empty(self.sequence()))
-            .then_some("The frame rate is fixed once there are clips on the timeline")
+        (!self.sequence().frame_rate_is_free())
+            .then_some("The frame rate is fixed once there are shots on the timeline")
     }
 
-    /// Gives an empty timeline this frame rate; the first clip then doesn't change it.
+    /// Gives a timeline without shots this frame rate; the first one then doesn't change it.
     pub fn choose_rate(&mut self, rate: FrameRate, cx: &mut Context<Self>) {
         if let Some(why) = self.rate_fixed_because() {
             self.show_message(why, true, cx);
@@ -442,6 +452,50 @@ mod tests {
         let rate = FrameRate::FPS_25;
         p.apply(0, Edit::SetFrameRate { rate }).unwrap();
         assert_eq!(rate_kept(p.sequence(0).unwrap()), Some(rate));
+    }
+
+    /// A title made before anything was imported, then the first shot right after it.
+    #[test]
+    fn the_first_shot_after_a_title_still_sets_the_rate() {
+        let (old, new) = (FrameRate::FPS_24, FrameRate::new(30_000, 1001));
+        for place in [
+            Place::Append,
+            Place::Insert(old.time_of_frame(97)),
+            Place::Overwrite(old.time_of_frame(97)),
+        ] {
+            let mut p = crate::demo::empty();
+            let v1 = p.sequence(0).unwrap().tracks().next().unwrap().id();
+            p.apply(
+                0,
+                Edit::PlaceGenerator {
+                    tracks: vec![v1],
+                    placement: fc_timeline::Placement::Append,
+                    generator: fc_timeline::Generator::solid_color([0.0; 3]),
+                    duration: old.time_of_frame(97),
+                },
+            )
+            .unwrap();
+            let shot = media(&mut p, "shot.mov");
+            let seq = p.sequence(0).unwrap();
+            assert!(seq.frame_rate_is_free());
+            let on_grid = |at| placed_at(at, old, Some(new));
+            let place = match place {
+                Place::Append => Place::Append,
+                Place::Insert(at) => Place::Insert(on_grid(at)),
+                Place::Overwrite(at) => Place::Overwrite(on_grid(at)),
+            };
+            let mut edits = placement(seq, &[(PICTURE, shot)], place).unwrap();
+            edits.insert(0, Edit::SetFrameRate { rate: new });
+            p.apply(0, one_step(edits).unwrap()).unwrap();
+            let seq = p.sequence(0).unwrap();
+            assert_eq!(seq.frame_rate(), new);
+            let [title, shot] = seq.track(v1).unwrap().clips() else {
+                panic!("the title was cut: {seq:?}");
+            };
+            assert_eq!(title.timeline_end(), shot.timeline_start);
+            assert_eq!(title.duration, new.time_of_frame(121));
+            assert!(!seq.frame_rate_is_free());
+        }
     }
 
     #[test]
