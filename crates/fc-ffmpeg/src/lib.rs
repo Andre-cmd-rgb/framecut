@@ -344,7 +344,29 @@ fn open_input_with(
     path: &Path,
     interrupt: Option<ffi::AVIOInterruptCB>,
 ) -> Result<ffmpeg_next::format::context::Input, MediaError> {
-    let mut input = open_container_with(path, interrupt)?;
+    find_stream_info(open_container_with(path, interrupt)?, path)
+}
+
+/// [`open_input`] for pictures whose size and pixel format aren't known from its first 5 MB: a
+/// recording that starts between two keyframes, as one cut out of a broadcast does, has the
+/// first one it can be decoded from after that.
+pub(crate) fn open_input_far(
+    path: &Path,
+) -> Result<ffmpeg_next::format::context::Input, MediaError> {
+    let mut input = open_container(path)?;
+    // SAFETY: an open input context.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        (*ctx).probesize = 64 << 20;
+        (*ctx).max_analyze_duration = 60 * i64::from(ffi::AV_TIME_BASE);
+    }
+    find_stream_info(input, path)
+}
+
+fn find_stream_info(
+    mut input: ffmpeg_next::format::context::Input,
+    path: &Path,
+) -> Result<ffmpeg_next::format::context::Input, MediaError> {
     // SAFETY: an open input context.
     let r = unsafe { ffi::avformat_find_stream_info(input.as_mut_ptr(), std::ptr::null_mut()) };
     if r < 0 {

@@ -32,7 +32,7 @@ use ffmpeg_next::ffi;
 
 use crate::convert::{self, NOPTS, cstr};
 use crate::raw::{self, read_enum, write_enum};
-use crate::{AVERROR_EAGAIN, log, open_container, open_input};
+use crate::{AVERROR_EAGAIN, log, open_container, open_input, open_input_far};
 
 /// Which path [`probe_with_mode`] took.
 #[cfg(test)]
@@ -51,8 +51,27 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
 
 /// The reference: the description after `avformat_find_stream_info`.
 pub(crate) fn probe_full(path: &Path, probed_by: String) -> Result<SourceDescription, MediaError> {
-    let input = open_input(path)?;
+    let mut input = open_input(path)?;
+    if has_unknown_pictures(&input) {
+        // What is known of the rest is as good as it was.
+        input = open_input_far(path).unwrap_or(input);
+    }
     Ok(describe(&input, path, probed_by))
+}
+
+/// Whether `input` has pictures that can be decoded, of which nothing says how they are stored.
+fn has_unknown_pictures(input: &ffmpeg_next::format::context::Input) -> bool {
+    input.streams().any(|s| {
+        let params = s.parameters();
+        // SAFETY: a stream of an open input and its parameters.
+        unsafe {
+            let par = params.as_ptr();
+            raw::media_type(par) == raw::VIDEO
+                && (*s.as_ptr()).disposition & ffi::AV_DISPOSITION_ATTACHED_PIC == 0
+                && convert::pix_fmt((*par).format) == ffi::AVPixelFormat::AV_PIX_FMT_NONE
+                && raw::find_decoder(raw::codec_id(par)).is_some()
+        }
+    })
 }
 
 #[cfg(test)]
