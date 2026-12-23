@@ -263,6 +263,7 @@ impl MediaProvider for FakeProvider {
         Ok(SourceDescription {
             path: key(path),
             container: "fake".into(),
+            photo: false,
             duration: Some(synth.duration()),
             streams: vec![
                 StreamDescription {
