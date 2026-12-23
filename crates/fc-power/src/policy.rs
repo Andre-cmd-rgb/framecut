@@ -99,6 +99,11 @@ impl PowerPolicy {
         self.lock().profile
     }
 
+    /// The machine the profiles are for.
+    pub fn machine(&self) -> MachineInfo {
+        self.machine
+    }
+
     pub fn observation(&self) -> PowerObservation {
         self.lock().observation
     }

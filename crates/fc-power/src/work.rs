@@ -7,9 +7,9 @@
 //!
 //! 1. Playback's presentation and audio threads ([`PLAYBACK_RESERVED`]), while playback runs.
 //! 2. One thread per running session of playback and export, so neither ever stops.
-//! 3. Playback's decoders, up to what they can use.
-//! 4. One worker for thumbnails and waveforms on screen, so they still appear beside an
-//!    export.
+//! 3. One worker for thumbnails and waveforms on screen, so they still appear beside
+//!    playback and an export.
+//! 4. Playback's decoders, up to what they can use.
 //! 5. Export, up to what it can use.
 //! 6. More on-screen work, then other background jobs.
 //!
@@ -19,33 +19,38 @@
 //! A hardware decoder or encoder counts as one CPU thread, the one that feeds it, whatever a
 //! software session could use.
 //!
-//! The split is pure: a struct in, a struct out, no threads, state or clocks. Whoever sees the
-//! work change (the app) asks again when the profile, the running work or playback health
-//! changes, and each consumer applies its share at its next safe boundary: a decoder or
-//! encoder opening, a job starting. Nothing resizes mid-frame and nothing polls.
+//! The split is pure: a struct in, a struct out, no threads, state or clocks. The app asks
+//! again when the profile, the running work or playback health changes, and hands each
+//! consumer its share, which it applies at its next safe boundary: a job starting, an export's
+//! next frame. Nothing polls.
 //!
-//! **Unmeasured starting values.** [`PLAYBACK_RESERVED`], the lean total, one thread per
-//! physical core plugged in and the per-session decode cap are reasoned, not measured.
-//! Replace them here, and only here, once the bench has measured playback beside an export
-//! in both profiles. [`WorkBudget`]'s fields are public so such a run can try other numbers.
+//! # What takes its share, and what doesn't
 //!
-//! # Adopting it
-//!
-//! Nothing calls the split yet; each consumer still sizes itself from the profile. When the
-//! app passes shares instead:
-//!
-//! - Playback opens each software session with `per_software` as its
-//!   `DecodePreferences.max_threads` instead of `decoder_threads`. Hardware sessions need no
-//!   number. Its session and surface ceilings come from
+//! - Thumbnails, waveforms and imports divide `on_screen` and `background` between them, by
+//!   the jobs each has. An import always keeps one worker.
+//! - A running export takes `export.threads` for both sides of its pipeline (see
+//!   `ExportShare` in fc-export for what an open encoder or decoder can't change).
+//! - Playback keeps the profile's `decoder_threads`: its share only says what is left for
+//!   the others. Measured on four cores with 1440p ProRes decoded in software, playback
+//!   beside other work dropped more frames with fewer decoder threads, not fewer frames. Its
+//!   session and surface ceilings come from
 //!   [`composition_limits`](crate::composition_limits).
-//! - An export gives each hardware side one thread and each software side `per_software`,
-//!   the odd thread to the slower side, as its `ExportThreads`. `ExportThreads::split`
-//!   halves the whole share, which suits two software sides only: beside a hardware
-//!   decoder, half the share would go to a side that uses one thread.
-//! - Thumbnails and waveforms take `on_screen` and `background` as their lane limits
-//!   instead of deriving them from `decoder_threads` and `background_threads` (each service
-//!   clamps every lane to four workers today). The split counts both services together, so
-//!   the app divides each share between them, by the jobs each has waiting.
+//!
+//! # What is measured
+//!
+//! On four cores without a GPU, 1440p ProRes at 24 fps (`fc-export`'s `film` test `beside`, on
+//! request), six rounds in turn:
+//!
+//! - Beside five thumbnails at once, as many as the profile alone allows there, playback
+//!   dropped up to two thirds of its frames; beside the one the split allows, none.
+//! - Beside an export with a thread per core it dropped up to 11 of 120 frames and hitched;
+//!   beside one with its floor, none. That export was a third slower meanwhile.
+//! - An export alone was as fast as before.
+//!
+//! That supports the order. [`PLAYBACK_RESERVED`], the lean total, one thread per physical core
+//! and the per-session decode cap are still reasoned starting values. Replace them here, and
+//! only here, once the bench has run beside an export on a laptop, plugged in and on battery.
+//! [`WorkBudget`]'s fields are public so such a run can try other numbers.
 
 use crate::profile::LEAN_DECODER_THREADS;
 use crate::{ExportPolicy, MachineInfo, PowerProfile, ProfileKind};
@@ -83,9 +88,8 @@ pub struct WorkBudget {
     /// The most threads an export uses, both sides of its pipeline together: the profile's
     /// export threads.
     pub export: u16,
-    /// The most workers for thumbnails and waveforms on screen, both services together: the
-    /// profile's `decoder_threads`, which each service also derives its on-screen lane from
-    /// today.
+    /// The most workers for thumbnails and waveforms on screen and imports, all together: the
+    /// profile's `decoder_threads`.
     pub on_screen: u16,
     /// The most workers for other background jobs: the profile's `background_threads`.
     pub background: u16,
@@ -121,7 +125,8 @@ pub struct WorkDemand {
     /// engine does all its work: an encode side that converts color on the CPU is software.
     /// An export that doesn't know its sides yet counts as one software side.
     pub export: Option<Claim>,
-    /// Thumbnail and waveform jobs for what is on screen, waiting or running.
+    /// Thumbnail and waveform jobs for what is on screen, and imports' probes, waiting or
+    /// running.
     pub on_screen: u16,
     /// Other background jobs the profile allows (offscreen thumbnails, background waveforms,
     /// proxies), waiting or running.
@@ -141,6 +146,31 @@ pub struct Share {
     pub per_software: u16,
 }
 
+/// Workers of a service with jobs for what is on screen and jobs in the background
+/// (thumbnails, waveforms): how many it could use, or how many it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Workers {
+    pub on_screen: u16,
+    pub background: u16,
+}
+
+impl Workers {
+    /// The most of each kind one service uses, however many jobs wait: it asks for no more.
+    pub const MOST: u16 = 4;
+
+    /// What a service takes when nobody else needs the machine: on-screen work in every
+    /// profile, background work if the profile has it (`background`).
+    pub fn alone(profile: &PowerProfile, background: bool) -> Workers {
+        Workers {
+            on_screen: profile.decoder_threads.clamp(1, Workers::MOST),
+            background: match background {
+                true => profile.background_threads.clamp(1, Workers::MOST),
+                false => 0,
+            },
+        }
+    }
+}
+
 /// The budget's split between the work in a [`WorkDemand`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct WorkShares {
@@ -152,7 +182,7 @@ pub struct WorkShares {
     /// The export, both sides together. Export may divide the software part unevenly, such
     /// as giving the slower side the odd thread.
     pub export: Share,
-    /// Workers for thumbnails and waveforms on screen.
+    /// Workers for thumbnails and waveforms on screen and for imports.
     pub on_screen: u16,
     /// Workers for other background jobs.
     pub background: u16,
@@ -225,6 +255,14 @@ impl WorkBudget {
         let mut left =
             u32::from(self.total).saturating_sub(u32::from(reserved) + play_floor + export_floor);
 
+        // One on-screen worker ahead of everybody's extra threads.
+        let screen_want = if at_risk {
+            0
+        } else {
+            u32::from(demand.on_screen.min(self.on_screen))
+        };
+        let screen_first = take(&mut left, screen_want.min(1));
+
         // Playback's decoders, up to what they can use, evenly between software sessions.
         let (hardware, software) = (u32::from(play.hardware), u32::from(play.software));
         let play_want = hardware + software * u32::from(self.per_decode.max(1));
@@ -239,14 +277,6 @@ impl WorkBudget {
                 narrow(1 + per_extra)
             },
         };
-
-        // One on-screen worker ahead of the export's extra threads.
-        let screen_want = if at_risk {
-            0
-        } else {
-            u32::from(demand.on_screen.min(self.on_screen))
-        };
-        let screen_first = take(&mut left, screen_want.min(1));
 
         // The export, which keeps only its floor while playback is at risk.
         let export = export.map_or(Share::default(), |e| {
@@ -600,10 +630,11 @@ mod tests {
             background: 3,
             playback_at_risk: false,
         };
+        // Work on screen gets on, however much playback's decoder could use.
         let s = ac.split(&everything);
-        assert_eq!(s.playback, share(4, 4));
+        assert_eq!(s.playback, share(3, 3));
         assert_eq!(s.export, share(2, 1));
-        assert_eq!((s.on_screen, s.background), (0, 0));
+        assert_eq!((s.on_screen, s.background), (1, 0));
         assert_eq!(s.total(), 8);
 
         // A hardware decode leaves room: one on-screen worker, then the export.
