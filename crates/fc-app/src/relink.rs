@@ -690,10 +690,10 @@ impl Workspace {
             prompt: Some("Search".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| {
+            let chosen = chosen.await;
+            let _ = this.update(cx, |this, cx| {
+                let paths = this.picked(chosen, cx).unwrap_or_default();
+                if let Some(dir) = paths.into_iter().next() {
                     let name = display_name(&dir);
                     this.search_with(cx, move |importer, lost, cancel| {
                         let proposals = importer.find_relink_candidates(lost, &[dir], cancel)?;
@@ -705,8 +705,8 @@ impl Workspace {
                         });
                         Ok((found.collect(), Some(name)))
                     });
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -778,7 +778,8 @@ impl Workspace {
             prompt: Some("Use file".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let chosen = chosen.await;
+            let Ok(Some(paths)) = this.update(cx, |this, cx| this.picked(chosen, cx)) else {
                 return;
             };
             let Some(path) = paths.into_iter().next() else {
