@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use fc_core::MediaId;
 use fc_export::{
-    CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, MayReplace,
-    PresetStatus, ProblemKind,
+    CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, ExportShare,
+    MayReplace, PresetStatus, ProblemKind,
 };
 use fc_media::ProviderRegistry;
 use fc_platform::FileId;
@@ -78,6 +78,8 @@ pub struct Start {
     pub current: Option<Current>,
     pub providers: ProviderRegistry,
     pub profile: PowerProfile,
+    /// What it may use while it runs.
+    pub share: ExportShare,
     pub launch: Launch,
 }
 
@@ -266,6 +268,7 @@ fn job(
     new_files: NewFiles,
     providers: ProviderRegistry,
     profile: PowerProfile,
+    share: ExportShare,
 ) -> (ExportJob, ExportContext) {
     let snapshot = &request.snapshot;
     let mut job = ExportJob::new(
@@ -290,6 +293,7 @@ fn job(
         files: PLATFORM_FILES,
         profile,
         excluded_encoders: Vec::new(),
+        share,
         threads: None,
     };
     (job, context)
@@ -307,7 +311,8 @@ pub fn refusals(
     profile: PowerProfile,
 ) -> Vec<Problem> {
     let new = NewFiles::default();
-    let (job, context) = job(request, output, replaces, new, providers, profile);
+    let share = ExportShare::default();
+    let (job, context) = job(request, output, replaces, new, providers, profile, share);
     match fc_export::preflight(&job, &context, &CancelToken::new()) {
         Ok(found) => {
             let text = |p: &fc_export::Problem| {
@@ -348,6 +353,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
         current,
         providers,
         profile,
+        share,
         launch,
     } = start;
     let mut files: Vec<PathBuf> = request.snapshot.protected.to_vec();
@@ -377,7 +383,9 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     };
     tell(RunEvent::Output(output.clone()));
 
-    let (job, context) = job(&request, output, replaces, new_files, providers, profile);
+    let (job, context) = job(
+        &request, output, replaces, new_files, providers, profile, share,
+    );
     if let Some(why) = no_encoder(&request, &context) {
         if shared.control().cancelled {
             return ExportEvent::Cancelled;
@@ -486,6 +494,7 @@ mod tests {
             current: None,
             providers: registry(),
             profile: profile(),
+            share: ExportShare::default(),
             launch,
         };
         let running = start(start_, move |e| {
@@ -569,6 +578,7 @@ mod tests {
             current: None,
             providers: registry(),
             profile: profile(),
+            share: ExportShare::default(),
             launch: LAUNCH,
         };
         let _running = start(start_, move |e| {
@@ -606,6 +616,7 @@ mod tests {
             current: None,
             providers: registry(),
             profile: profile(),
+            share: ExportShare::default(),
             launch: LAUNCH,
         };
         let changed = film.clone();
@@ -686,6 +697,7 @@ mod tests {
             current: None,
             providers: ProviderRegistry::new(),
             profile: profile(),
+            share: ExportShare::default(),
             launch: NEVER,
         };
         let _running = start(start_, move |e| {
@@ -726,6 +738,7 @@ mod tests {
             current: None,
             providers: ProviderRegistry::new(),
             profile: profile(),
+            share: ExportShare::default(),
             launch: NEVER,
         };
         assert!(matches!(
@@ -758,6 +771,7 @@ mod tests {
             current: None,
             providers: ProviderRegistry::new(),
             profile: profile(),
+            share: ExportShare::default(),
             launch: NEVER,
         };
         let end = run(start, &Shared::default(), &|_| {});

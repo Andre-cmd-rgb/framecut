@@ -3,6 +3,7 @@
 //! and the preview hold it too, and there is nothing to copy again.
 
 use fc_core::{Rational, Time};
+use fc_media::StreamTimes;
 
 /// How much longer than its own duration the time until the next picture may be before
 /// pictures count as missing, in quarters: variable frame rates and timestamp rounding
@@ -68,10 +69,12 @@ pub(crate) struct Span {
 
 impl Span {
     /// Whether the last picture is still on screen at `t`: for as long as one more, which
-    /// [`coverage_gap`] allows too, and up to where the stream says it ends. Clips used to be
-    /// as long as that, whether there were pictures up to there or not.
+    /// [`coverage_gap`] allows too, and up to where the stream says it ends, if that is near.
+    /// Clips used to be as long as that, whether there were pictures up to there or not.
     pub fn holds_last(&self, t: Time) -> bool {
-        t < self.last + self.len + self.len || self.declared.is_some_and(|end| t < end)
+        let end = self.last + self.len;
+        let declared = |d: &Time| !StreamTimes::is_cut_off(end, self.len, *d);
+        t < end + self.len || self.declared.filter(declared).is_some_and(|d| t < d)
     }
 
     /// Why no picture belongs at source time `t`, if `t` is before the first or after the
@@ -157,5 +160,8 @@ mod tests {
         let longer = span(Some(f(24)));
         assert_eq!(longer.gap(f(23)), None);
         assert!(longer.gap(f(24)).is_some());
+        // For longer than any cut explains: the rest of the file is gone.
+        assert_eq!(span(Some(f(37))).gap(f(36)), None);
+        assert!(span(Some(f(38))).gap(f(23)).is_some());
     }
 }

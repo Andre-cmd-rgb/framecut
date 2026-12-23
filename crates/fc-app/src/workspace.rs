@@ -71,6 +71,7 @@ use crate::ui::timeline::{EditUi, LaneCache, TimelineDrag};
 use crate::ui::value_field::ValueEdit;
 use crate::viewer::{SurfaceLink, VideoSurface};
 use crate::waveforms::Waveforms;
+use crate::work_shares::SharedWork;
 
 /// How long catalog reports are collected between redraws while an import runs: at first, and
 /// at most. The first clips show at once.
@@ -294,6 +295,8 @@ pub struct Workspace {
     pub title: TitleEditor,
     /// The waveforms of the project's sound.
     pub waves: Waveforms,
+    /// Divides the CPU between playback, the export and the services.
+    pub(crate) work: SharedWork,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -350,7 +353,7 @@ pub struct Workspace {
     /// Whether the system writes crash dumps of Framecut (a setting).
     pub crash_dumps: bool,
     /// How the last frame shown was decoded (on the GPU), as the session details say it.
-    decode_detail: Option<bool>,
+    pub(crate) decode_detail: Option<bool>,
 }
 
 impl Workspace {
@@ -376,7 +379,7 @@ impl Workspace {
 
         // The catalog reports from its own threads; forward to the UI in batches.
         let (library_tx, mut library_rx) = mpsc::unbounded::<LibraryEvent>();
-        let library = Library::new(
+        let mut library = Library::new(
             providers.clone(),
             &power,
             library_tx,
@@ -414,6 +417,8 @@ impl Workspace {
             init.settings.waveforms,
             cx,
         );
+
+        let work = SharedWork::new(power_watch.policy.machine(), &mut library, &waves, cx);
 
         // The engine presents into the platform surface (see `devices.rs` for none).
         let surface = SurfaceLink::new(init.surface);
@@ -628,6 +633,7 @@ impl Workspace {
             live: LiveEdit::default(),
             title: TitleEditor::default(),
             waves,
+            work,
             shown: None,
             resolver,
             hub: playback.hub,
@@ -947,6 +953,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut changed = false;
+        let claimed = self.playback_claim();
         if let Some(s) = latest[Slot::Timeline as usize] {
             // While a scrub or a seek is on its way, the playhead already shows where it
             // goes; positions of frames asked for before it are stale.
@@ -993,6 +1000,9 @@ impl Workspace {
             }
             changed |= self.source_rate != s.rate;
             self.source_rate = s.rate;
+        }
+        if self.playback_claim() != claimed {
+            self.share_work();
         }
         changed |= self.refresh_shown();
         if changed {
@@ -1116,6 +1126,7 @@ impl Workspace {
         self.prune_head_frames();
         self.follow_rate();
         self.follow_end();
+        self.follow_bad_luts(cx);
         // A change still being dragged was worked out for the project before this one.
         self.levels.drop_drags();
         self.values.drop_scrub();
@@ -1166,6 +1177,7 @@ impl Workspace {
             && self.decode_detail != Some(gpu)
         {
             self.decode_detail = Some(gpu);
+            self.share_work();
             if let Some(d) = &self.diag {
                 d.set_detail("video decode", if gpu { "GPU" } else { "CPU" });
             }
@@ -1206,13 +1218,14 @@ impl Workspace {
             self.health = health;
             if at_risk != health.at_risk {
                 self.library.set_power_profile(&self.library_power());
+                self.share_work();
             }
             cx.notify();
         }
     }
 
-    /// What the thumbnails and imports may use: the profile, less its background work while
-    /// playback struggles to show every frame on time.
+    /// The profile for imports: without background work (checking proxies) while playback
+    /// struggles to show every frame on time.
     fn library_power(&self) -> PowerProfile {
         if self.health.at_risk {
             self.power.without_background()
@@ -1235,7 +1248,7 @@ impl Workspace {
             h.set_profile(profile);
         }
         self.library.set_power_profile(&self.library_power());
-        self.waves.set_power_profile(&profile);
+        self.share_work();
         self.library_rev += 1;
         let paused = self.timeline_rate.is_zero() && self.source_rate.is_zero();
         if self.effective_quality() != quality && paused {
@@ -1921,6 +1934,7 @@ impl Workspace {
         self.menu = None;
         self.tl.scroll_y = 0.0;
         self.tl.drag = None;
+        self.share_work();
         self.tl.edit.reset();
         self.tl.pending_seek = None;
         self.tl.seek_target = None;

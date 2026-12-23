@@ -56,7 +56,7 @@ pub(crate) const PROVIDER: &str = "ffmpeg";
 
 /// Bump when probing or stream timing code changes what it reports for the same file, so
 /// probe caches keyed by [`MediaProvider::version`] are rebuilt.
-pub const PROBE_REVISION: u32 = 3;
+pub const PROBE_REVISION: u32 = 4;
 
 /// `AVERROR(EAGAIN)` with this platform's `EAGAIN` (11 on Windows and Linux, 35 on macOS).
 pub(crate) const AVERROR_EAGAIN: i32 = ffi::AVERROR(ffmpeg_next::util::error::EAGAIN);
@@ -348,6 +348,15 @@ fn open_input_with(
             &format!("read stream info of {}", path.display()),
             ffmpeg_next::Error::from(r),
         ));
+    }
+    // SAFETY: an open input, whose format is a static description with a name.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        if convert::cstr((*(*ctx).iformat).name).as_deref() == Some("mxf") {
+            // Without an index (half-copied files) the demuxer would guess from this where a
+            // time is, and say that it is there. Without this it refuses to seek.
+            (*ctx).bit_rate = 0;
+        }
     }
     Ok(input)
 }

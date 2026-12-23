@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fc_core::Time;
+use fc_core::{Rational, Time};
 
 use crate::{
     AudioFormat, AudioSession, FrameTimes, GpuDevice, MediaError, SourceDescription, VideoFrame,
@@ -136,19 +136,40 @@ pub struct StreamTimes {
     /// How long the last picture is shown, when the container records it (see
     /// [`StreamTimes::last_length`]).
     pub last_duration: Option<Time>,
+    /// The file says the pictures go on, for longer than leaving some out explains
+    /// ([`StreamTimes::is_cut_off`]). Only for containers that say how long each stream is.
+    pub cut_off: bool,
 }
 
 impl StreamTimes {
+    /// How many pictures' time a file may say it goes on after its last one: as many as H.264
+    /// and HEVC can store ahead of ones shown before them, which is what cutting without
+    /// encoding leaves out.
+    const MAX_LEFT_OUT: i64 = 16;
+
+    /// Whether a file whose last picture ends at `end`, each shown for `length`, lost its last
+    /// ones, as a half-copied file did, when it says that they go on until `declared`.
+    pub fn is_cut_off(end: Time, length: Time, declared: Time) -> bool {
+        declared > end + length.scale(Rational::from_int(Self::MAX_LEFT_OUT))
+    }
+
     /// How long the last picture is shown: as long as the container says, or `usual`, the
-    /// stream's average frame. Writers that don't know give the last picture next to nothing,
-    /// so less than half of `usual` counts as not knowing; a picture nobody can see would
-    /// drop off the end of every clip.
+    /// stream's average frame. Writers that don't know give the last picture next to nothing
+    /// (see [`StreamTimes::is_seen`]); a picture nobody can see would drop off the end of every
+    /// clip.
     pub fn last_length(&self, usual: Option<Time>) -> Option<Time> {
         let said = self.last_duration.filter(|d| *d > Time::ZERO);
         match usual.filter(|u| *u > Time::ZERO) {
-            Some(usual) => Some(said.filter(|d| *d + *d >= usual).unwrap_or(usual)),
+            Some(usual) => Some(said.filter(|d| Self::is_seen(*d, usual)).unwrap_or(usual)),
             None => said,
         }
+    }
+
+    /// Whether a picture shown for `length` was meant to be seen: for half as long as is
+    /// `usual`, or for a frame of 60 a second (rounded to milliseconds). The usual can be
+    /// seconds, in a slide show or a recording of a screen where little moves.
+    pub fn is_seen(length: Time, usual: Time) -> bool {
+        length + length >= usual || length >= Time::from_seconds(Rational::new(1, 64))
     }
 }
 
@@ -668,6 +689,7 @@ mod tests {
                     first: Time::ZERO,
                     last: Time::from_secs_int(2),
                     last_duration: Some(Time::from_secs_int(1)),
+                    cut_off: false,
                 });
             }
             Err(MediaError::NotFound(path.into()))
@@ -742,6 +764,14 @@ mod tests {
     }
 
     #[test]
+    fn a_file_may_leave_out_as_many_pictures_as_are_stored_ahead() {
+        let f = |n| fc_core::FrameRate::FPS_24.time_of_frame(n);
+        for (declared, cut_off) in [(5, false), (10, false), (26, false), (27, true)] {
+            assert_eq!(StreamTimes::is_cut_off(f(10), f(1), f(declared)), cut_off);
+        }
+    }
+
+    #[test]
     fn a_last_picture_of_no_length_lasts_a_usual_one() {
         let ms = |n| Time::from_ticks(n, fc_core::TimeBase::new(1, 1000));
         let length = |said: Option<i64>, usual: Option<i64>| {
@@ -749,6 +779,7 @@ mod tests {
                 first: Time::ZERO,
                 last: ms(960),
                 last_duration: said.map(ms),
+                cut_off: false,
             };
             times.last_length(usual.map(ms))
         };
@@ -756,7 +787,10 @@ mod tests {
             (Some(40), Some(40), Some(40)),
             (Some(5000), Some(40), Some(5000)),
             (Some(20), Some(40), Some(20)),
-            (Some(19), Some(40), Some(40)),
+            (Some(15), Some(40), Some(40)),
+            // Pictures that change every few seconds.
+            (Some(16), Some(3000), Some(16)),
+            (Some(1), Some(3000), Some(3000)),
             (Some(0), Some(40), Some(40)),
             (None, Some(40), Some(40)),
             (Some(1), None, Some(1)),

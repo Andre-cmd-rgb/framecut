@@ -348,6 +348,98 @@ impl Wav {
     }
 }
 
+/// An MXF file with the pictures of the movie `video` and sound whose samples say where they
+/// are: the left ones count up to 2^15, the right ones how often they did.
+fn write_mxf(path: &Path, video: &Path, sound: &Path) {
+    use ffmpeg_next::{codec, encoder, format};
+    let samples = (0..FRAMES * 2000).flat_map(|n| [(n & 0x7fff) as i16, (n >> 15) as i16]);
+    let samples: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+    let mut wav = Wav {
+        claimed: samples.len() as u32,
+        sound: samples,
+        ..Wav::new(0)
+    }
+    .bytes();
+    wav[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    wav[28..32].copy_from_slice(&192_000u32.to_le_bytes());
+    std::fs::write(sound, wav).unwrap();
+
+    let mut inputs = [video, sound].map(|p| format::input(p).unwrap());
+    let mut output = format::output_as(path, "mxf").unwrap();
+    for input in &inputs {
+        let stream = input.stream(0).unwrap();
+        let mut new = output.add_stream(encoder::find(codec::Id::None)).unwrap();
+        new.set_parameters(stream.parameters());
+        // SAFETY: the parameters just copied; MXF has its own tags.
+        unsafe { (*new.parameters().as_mut_ptr()).codec_tag = 0 };
+        new.set_time_base(stream.time_base());
+        new.set_avg_frame_rate(stream.avg_frame_rate());
+        new.set_rate(stream.avg_frame_rate());
+    }
+    output.write_header().unwrap();
+    for (i, input) in inputs.iter_mut().enumerate() {
+        let base = input.stream(0).unwrap().time_base();
+        for (_, mut packet) in input.packets().filter(|(s, _)| s.index() == 0) {
+            packet.rescale_ts(base, output.stream(i).unwrap().time_base());
+            packet.set_stream(i);
+            packet.set_position(-1);
+            packet.write_interleaved(&mut output).unwrap();
+        }
+    }
+    output.write_trailer().unwrap();
+}
+
+/// The index of an MXF file comes last. FFmpeg goes to about the right place in a file without
+/// it, and says that it is the one asked for.
+#[test]
+fn half_copied_mxf_files_show_and_play_what_was_asked_for() {
+    let dir = TempDir::new("mxf");
+    let [movie, sound, whole, half] =
+        ["a.mov", "a.wav", "whole.mxf", "half.mxf"].map(|name| dir.0.join(name));
+    write_mov(&movie, true);
+    write_mxf(&whole, &movie, &sound);
+    let bytes = std::fs::read(&whole).unwrap();
+    std::fs::write(&half, &bytes[..bytes.len() * 5 / 8]).unwrap();
+    let provider = FfmpegProvider::new();
+    let found = provider.stream_times(&half, 0).unwrap();
+    assert!(found.cut_off && found.last > RATE.time_of_frame(FRAMES / 2));
+    let prefs = DecodePreferences {
+        hardware: HardwarePreference::Avoid,
+        keep_on_gpu: false,
+        damage: DamagePolicy::Report,
+        ..DecodePreferences::default()
+    };
+    for path in [&whole, &half] {
+        let open = || provider.open_video(path, 0, &prefs).unwrap();
+        let there = pictures(path);
+        let mut in_order = open();
+        let reference: Vec<_> = (0..there)
+            .map(|_| in_order.next_frame().unwrap().unwrap())
+            .collect();
+        let pixels = |f: &fc_media::VideoFrame| match &f.data {
+            fc_media::FrameData::Cpu(f) => f.plane(0).to_vec(),
+            _ => panic!("decoded on the GPU"),
+        };
+        let mut video = open();
+        let mut audio = provider
+            .open_audio_with(path, 1, AudioFormat::STEREO_48K, DamagePolicy::Report)
+            .unwrap();
+        for i in [27, 7, 28, 0, 12] {
+            let time = RATE.time_of_frame(i);
+            video.seek(time).unwrap();
+            let picture = video.next_frame().unwrap().unwrap();
+            let expected = &reference[i as usize];
+            assert_eq!((picture.pts, expected.pts), (time, time));
+            assert!(pixels(&picture) == pixels(expected), "picture {i}");
+            audio.seek(time).unwrap();
+            let block = audio.next_block().unwrap().unwrap();
+            assert_eq!(block.start, time);
+            let says = |n: usize| (block.samples[n] * 32768.0) as i64;
+            assert_eq!(says(0) + (says(1) << 15), i * 2000, "sound at picture {i}");
+        }
+    }
+}
+
 /// The sizes of an RF64 file with `sound` bytes of 16-bit stereo.
 fn large_sizes(sound: u64) -> Vec<u8> {
     let sizes = [sound + 72, sound, sound / 4].map(u64::to_le_bytes);

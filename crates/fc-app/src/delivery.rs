@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use fc_core::{FrameRate, MediaId, Time};
 use fc_export::{
-    ExportEvent, Preset, PresetStatus, available_presets, export_threads, suggests_queueing,
+    ExportEvent, ExportShare, ExportWork, Preset, PresetStatus, available_presets, export_threads,
+    suggests_queueing,
 };
 use fc_media::{ChromaSubsampling, EncodePreferences, ProviderRegistry};
 use fc_playback::SourceResolver;
-use fc_power::PowerProfile;
+use fc_power::{Claim, PowerProfile};
 use fc_timeline::Project;
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -48,6 +49,7 @@ use crate::notice::Notice;
 use crate::project_commands::Then;
 use crate::ui::focus::show_focused_next;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
+use crate::work_shares::export_claim;
 use crate::workspace::{Page, Workspace};
 
 /// How often progress repaints: twice a second on the Deliver page, once a second in the
@@ -273,6 +275,8 @@ pub struct Deliver {
     /// Bumped when files may have changed meanwhile, as when the window becomes active.
     window_rev: u64,
     running: Option<Active>,
+    /// What the running export may use of the CPU, whichever it is.
+    share: ExportShare,
     paint: Paint,
     /// The last finished file, for the notice's "Show in folder".
     last_done: Option<PathBuf>,
@@ -292,6 +296,8 @@ pub struct Deliver {
 struct Active {
     id: JobId,
     running: Running,
+    /// What it does on the CPU, once it knows.
+    work: Option<ExportWork>,
     /// Passes on what it reports.
     _events: Task<()>,
     /// Keeps the machine from going to sleep meanwhile (the display may).
@@ -335,6 +341,7 @@ impl Deliver {
             queue_rev: 0,
             window_rev: 0,
             running: None,
+            share: ExportShare::default(),
             paint: Paint::default(),
             last_done: None,
             quitting: false,
@@ -343,6 +350,18 @@ impl Deliver {
             queue_focus: cx.focus_handle().tab_stop(true),
             preset_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// The CPU a running export needs.
+    pub(crate) fn export_claim(&self) -> Option<Claim> {
+        self.running.as_ref().map(|a| export_claim(a.work))
+    }
+
+    /// What the running export may use from its next frame on.
+    pub(crate) fn share_export(&self, threads: u16) {
+        if self.running.is_some() {
+            self.share.set(threads);
         }
     }
 
@@ -947,6 +966,7 @@ impl Workspace {
             current,
             providers: self.deliver.providers.clone(),
             profile: self.power,
+            share: self.deliver.share.clone(),
             launch: crate::platform::LAUNCH_EXPORT,
         };
         let (tx, mut rx) = mpsc::unbounded::<RunEvent>();
@@ -977,9 +997,11 @@ impl Workspace {
         self.deliver.running = Some(Active {
             id,
             running,
+            work: None,
             _events: events,
             _awake: awake,
         });
+        self.share_work();
         self.exports_changed(cx);
         Some(id)
     }
@@ -1004,6 +1026,12 @@ impl Workspace {
             }
             RunEvent::Export(event) => event,
         };
+        if let ExportEvent::Started { work, .. } = &event
+            && let Some(active) = self.deliver.running.as_mut().filter(|a| a.id == id)
+        {
+            active.work = Some(*work);
+            self.share_work();
+        }
         match self.deliver.queue.apply(id, &event) {
             Change::Nothing => {}
             Change::Progress => {
@@ -1049,6 +1077,7 @@ impl Workspace {
             && let Some(active) = self.deliver.running.take()
         {
             active._events.detach();
+            self.share_work();
         }
         match &state {
             JobState::Done(outcome) => {

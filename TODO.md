@@ -23,8 +23,6 @@ Ordered by how much it would hurt a user.
 - [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `a901f63`
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
-- [ ] Grades and clips can't be copied from one shot to others: every shot is graded by hand
-- [ ] The CPU budget (`fc_power::WorkBudget`) isn't used by any service yet: an export, thumbnails and waveforms that run at once each take their own share
 - [ ] Dragging the playhead over 4K originals (software decoding) settles in 300–500 ms: show the nearest keyframe first ([scrubbing.md](docs/design/scrubbing.md), section 4). Camera proxies take about 23 ms
 - [ ] Interface pieces the design calls "should": Toolbox, safe-area guides in the viewer, two pictures side by side for roll and slip, resizable track headers, coordinates for place titles, the reason for decoding on the CPU in the status bar's tooltip
 - [ ] Own minimal LGPL FFmpeg build, before a public release
@@ -99,7 +97,8 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Seeks cancelled inside decoding, history of decoded frames, grades bound at present
 - [x] Two rotating upload textures for software frames
 - [x] Energy in `fc-bench`: named rail, idle subtracted, never compared across rails
-- [ ] Use the CPU budget (`WorkBudget::split`, `composition_limits`) in fc-app (owner of the split), fc-playback, fc-export, fc-catalog, fc-waveform. Decide then: thumbnails and waveforms as separate demands; import probing as a demand; memory pressure should cut memory, not threads
+- [x] Playback, export, imports, thumbnails and waveforms share the CPU, playback first, and take their new share while they run (`fc-app/src/work_shares.rs`, `fc-export/tests/film/shares.rs`). 👤 Not tried with a real graphics card: play beside an export and watch for dropped frames
+- [ ] An export started on battery keeps its small software encoder after plugging in; its decoders and turns do follow
 - [ ] FFmpeg decoders on a private D3D11 lock (renderer lock wait 0.7 ms vs 3.1 ms)
 - [ ] Occasional 6–8 ms driver `Flush` spikes
 - [ ] First-use hardware decoder creation still costs 20–40 ms on a new format at 60 fps
@@ -123,7 +122,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [ ] Super-whites (codes 941–1023, up to +7 stops) show as plain white in the neutral view: consider reaching display white at the top code
 - [ ] Apple Log 2 (iPhone 17 Pro): same curve, Apple Wide Gamut primaries; needs its own input profile
 - [ ] Highlights and shadows, a luma curve
-- [ ] Copy a grade to other clips
+- [x] Copy a grade to other clips (Alt+C, Alt+V), and reset it (`fc-app/src/grade_copy.rs`)
 - [ ] Later (cut from v1): P010 conversion on the GPU and textures handed to AMF directly. The shader and its CPU mirror exist (`fc_render::CONVERT_WGSL`), nothing uses them
 
 ## Milestone 3 — Assemble a film
@@ -132,7 +131,9 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Import files and folders separately, clips appear as probed, failures listed with Retry, imports can be stopped
 - [x] Sources known by content: relinking, replaced files, copies; one undo step
 - [x] Files that were only half copied are marked, explained and named by an export (MOV, MP4 and WAV; `fc-ffmpeg/tests/cut_off.rs`)
-- [ ] Half-copied files, what is left: fragmented MP4s cut behind the fragments read at opening, and MKV and TS files, aren't marked (an export still stops at the damage); with B-frames the end can be named up to 8 frames early, never late; when the sound ends before the picture, using the whole clip is refused until it is trimmed
+- [x] Files cut without encoding export whole, half-copied MXF files say so, and lost pictures in the middle stop an export (`fc-ffmpeg/src/gaps.rs`, `cut_off_tests.rs`)
+- [ ] Half-copied files, what is left: fragmented MP4s cut between fragments, H.264 in MXF, and MKV and TS files aren't marked in the browser (an export stops at the damage, or uses what is there); with B-frames the end can be named up to 8 frames early, never late; when more than half a second of sound is missing, using the whole clip is refused until it is trimmed
+- [ ] MKV, TS and WebM files with a variable frame rate are refused by an export
 - [x] Verified camera-proxy pairing from packet timestamps, during the import, on battery too (`a_proxy_is_checked_by_its_import_on_battery`)
 - [x] Thumbnails within a memory limit; replaced ones leave the graphics memory
 - [x] Waveforms with a power-aware background service
@@ -148,7 +149,9 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Opacity, gain and fades; fade handles and badges on clips
 - [x] Compositing and timeline audio, the same in playback and export (`preview_and_export_show_the_same_pictures`, `a_whole_film_exports_exactly_as_edited_and_twice_the_same`)
 - [x] Deliver: range, destination, checks, progress, cancel, retry, queue on battery, Show in Folder
-- [ ] Copy and paste clips; markers
+- [x] Copy, cut, paste, paste and move later clips, duplicate (`fc-timeline/src/edit/paste.rs`, `fc-app/src/clip_copy.rs`)
+- [ ] Holding Ctrl+V or Ctrl+D makes one undo step per copy
+- [ ] Markers
 - [ ] Nearest keyframe at once while dragging the playhead fast ([scrubbing.md](docs/design/scrubbing.md), section 4)
 - [ ] Arabic-ending lines in tracked styles can wrap one tracking width late (the title shrinks slightly instead)
 - [ ] More fallback scripts: Hebrew, CJK (large: load on demand), emoji; a heavier Arabic weight to match Inter semibold
@@ -164,8 +167,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] No video drawn while minimized or covered; an idle window asks for no redraw (read in the code, not tested)
 - [ ] Toolbox, safe-area guides, two-up pictures, resizable track headers, coordinates helper, reason for CPU decoding ([editing-ui.md](docs/design/editing-ui.md), section 9)
 - [ ] GPUI wakes every vblank while idle (~1–2% of a core): patch or raise upstream
-- [ ] Changing the power source doesn't change the thread budget of an export that runs
-- [ ] A drive too slow for the sound leaves gaps without a word: `SoundOutput` (`fc-playback/src/sound.rs`) only knows a missing output
+- [x] A drive too slow for the sound is named in an alert, and Pause stops at once
 - [ ] Startup sometimes takes 5–16 s in the AMD driver while the graphics card is busy
 
 ## Milestone 4 — Expand after profiling

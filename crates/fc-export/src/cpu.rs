@@ -83,6 +83,10 @@ impl FrameRenderer for CpuFrameRenderer {
         Ok(())
     }
 
+    fn set_threads(&mut self, threads: u16) {
+        self.threads = usize::from(threads.max(1));
+    }
+
     fn describe(&self) -> String {
         match self.threads {
             1 => "CPU, 1 thread".into(),

@@ -314,6 +314,10 @@ pub trait MediaWriter: Send + Debug {
     /// Appends interleaved samples in the spec's audio format. Audio is continuous from time
     /// zero; write it as video progresses so the file interleaves well.
     fn write_audio(&mut self, samples: &[f32]) -> Result<(), MediaError>;
+    /// Uses up to `threads` threads from the next picture on where it can: to convert
+    /// pictures. An open encoder keeps the ones it was given
+    /// ([`EncodePreferences::max_threads`]). The file comes out the same.
+    fn set_threads(&mut self, threads: u16);
     /// Flushes the encoders, writes the index and closes the file. Fails when the encoder
     /// left out a picture.
     fn finish(self: Box<Self>) -> Result<WriteSummary, MediaError>;

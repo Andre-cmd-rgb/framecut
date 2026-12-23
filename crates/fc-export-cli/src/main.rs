@@ -398,6 +398,7 @@ fn run() -> Result<(), String> {
         files: PLATFORM_FILES,
         profile,
         excluded_encoders: args.exclude.clone(),
+        share: Default::default(),
         threads,
     };
     let seq = Arc::new(
@@ -431,6 +432,7 @@ fn run() -> Result<(), String> {
                     frames,
                     encoder,
                     pixel_format,
+                    ..
                 } => {
                     println!(
                         "  started: {frames} frames, {} ({pixel_format})",

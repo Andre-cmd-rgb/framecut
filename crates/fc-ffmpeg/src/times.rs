@@ -2,23 +2,29 @@
 //!
 //! No decoding: the first group of pictures gives the earliest picture shown (with B-frames
 //! that need not be the first packet), and the group after the last keyframe gives the
-//! latest (which need not be the last packet). Packets the container marks to be dropped (frames before an edit list's start,
-//! for example) don't count. Only the selected stream is read, so even a large original costs
-//! two short reads.
+//! latest (which need not be the last packet). Packets the container marks to be dropped
+//! (frames before an edit list's start, for example) don't count. Only the selected stream is
+//! read, so even a large original costs two short reads.
 
 use std::path::Path;
 
-use fc_core::{Rational, Rounding, Time, TimeBase};
+use fc_core::{FrameRate, Rational, Rounding, Time, TimeBase};
 use fc_media::{MediaError, StreamTimes};
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
+use crate::damage::complete_index;
 use crate::raw;
 use crate::{
     av_err, discard_other_streams, ff_err, io_failure, open_input_for_decoding_with, read_packet,
 };
+
+/// Of streams saved without a container, and of half-copied MXF files whose pictures are stored
+/// out of order: the index that says when they are shown wasn't copied.
+const NO_TIMES: &str = "it doesn't say when its pictures are shown. If it wasn't copied \
+                        completely, copy it again; otherwise convert it to MOV or MP4";
 
 /// What one pass over packets found.
 #[derive(Debug, Default)]
@@ -26,14 +32,16 @@ struct Span {
     first: Option<i64>,
     /// Latest pts and that packet's duration.
     last: Option<(i64, i64)>,
-    /// A picture was shown of a group read from its keyframe on.
+    /// A whole picture was shown of a group read from its keyframe on.
     group: bool,
 }
 
 impl Span {
-    fn add(&mut self, pts: i64, duration: i64) {
+    /// The picture a half-copied file ends in the middle of (not `whole`) isn't its last:
+    /// nobody could use it.
+    fn add(&mut self, pts: i64, duration: i64, whole: bool) {
         self.first = Some(self.first.map_or(pts, |f| f.min(pts)));
-        if self.last.is_none_or(|(l, _)| pts > l) {
+        if whole && self.last.is_none_or(|(l, _)| pts > l) {
             self.last = Some((pts, duration));
         }
     }
@@ -45,9 +53,11 @@ fn later(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> Option<(i64, i64)> {
 }
 
 /// Reads packets of `stream` until the end of the file, or (with `one_group`) until the
-/// keyframe that ends the first group holding a picture that is shown (groups an edit list
-/// drops entirely don't count), so that group is complete.
+/// earliest picture shown is known: at the keyframe that ends the first group holding one
+/// (groups an edit list drops entirely don't count), or sooner where decoding times are known.
 fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, MediaError> {
+    // Elsewhere they may be made up from the others.
+    let has_decoding_times = complete_index(input);
     let mut packet = ffmpeg_next::Packet::empty();
     let mut span = Span::default();
     let mut keyframes = 0;
@@ -73,32 +83,41 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
         let p = unsafe { &*packet.as_ptr() };
         let pts = if p.pts != NOPTS { p.pts } else { p.dts };
         let shown = pts != NOPTS && p.flags & ffi::AV_PKT_FLAG_DISCARD == 0;
+        let whole = p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0;
         if p.flags & ffi::AV_PKT_FLAG_KEY != 0 {
             started = true;
             keyframes += 1;
             if one_group && keyframes > 1 {
                 // The next group starts here; it can still be the latest picture.
-                if shown && span.last.is_none_or(|(l, _)| pts > l) {
+                if shown && whole && span.last.is_none_or(|(l, _)| pts > l) {
                     span.last = Some((pts, p.duration));
                 }
                 return Ok(span);
             }
         }
         if shown {
-            span.add(pts, p.duration);
-            span.group |= started;
+            span.add(pts, p.duration, whole);
+            span.group |= started && whole;
+        }
+        // No picture is shown before it is decoded.
+        if one_group
+            && has_decoding_times
+            && p.dts != NOPTS
+            && span.first.is_some_and(|first| p.dts >= first)
+        {
+            return Ok(span);
         }
     }
 }
 
-/// Opens `path` to read packets of video stream `stream`, with the stream's time base.
+/// Opens `path` to read packets of video stream `stream` only, with the stream's time base.
 /// `interrupt` can stop its reads (see [`crate::open_container_with`]).
 pub(crate) fn open_stream(
     path: &Path,
     stream: u32,
     interrupt: Option<ffi::AVIOInterruptCB>,
 ) -> Result<(Input, TimeBase), MediaError> {
-    let input = open_input_for_decoding_with(path, interrupt)?;
+    let mut input = open_input_for_decoding_with(path, interrupt)?;
     let st = input
         .stream(stream as usize)
         .ok_or_else(|| MediaError::NoSuchStream {
@@ -114,6 +133,7 @@ pub(crate) fn open_stream(
     }
     let tb: TimeBase = convert::time_base(st.time_base().into())
         .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
+    discard_other_streams(&mut input, stream as usize);
     Ok((input, tb))
 }
 
@@ -131,11 +151,18 @@ pub(crate) fn places_before(ticks: i64, base: TimeBase) -> impl Iterator<Item = 
         .chain([i64::MIN / 4])
 }
 
-/// Seeks to `ticks` of `stream`, or to a place before it. If the container can't, reading
-/// goes on from where it is.
-pub(crate) fn seek_back(input: &mut Input, stream: usize, ticks: i64) {
+/// Seeks `input`, which reads `stream` of `path`, to `ticks` or to a place before it. If the
+/// container can't, that is the start of the file, by opening it again: a failed seek leaves
+/// some demuxers counting the pictures from where they are.
+pub(crate) fn seek_back(
+    input: &mut Input,
+    path: &Path,
+    stream: u32,
+    ticks: i64,
+    interrupt: Option<ffi::AVIOInterruptCB>,
+) -> Result<(), MediaError> {
     // SAFETY: valid format context and stream index.
-    unsafe {
+    let r = unsafe {
         ffi::av_seek_frame(
             input.as_mut_ptr(),
             stream as i32,
@@ -143,6 +170,13 @@ pub(crate) fn seek_back(input: &mut Input, stream: usize, ticks: i64) {
             ffi::AVSEEK_FLAG_BACKWARD,
         )
     };
+    if let Some(code) = io_failure(input) {
+        return Err(ff_err("seek", av_err(code)));
+    }
+    if r < 0 {
+        *input = open_stream(path, stream, interrupt)?.0;
+    }
+    Ok(())
 }
 
 pub(crate) fn stream_times(
@@ -155,12 +189,9 @@ pub(crate) fn stream_times(
     let (start, duration) = input
         .stream(index)
         .map_or((NOPTS, 0), |st| (st.start_time(), st.duration()));
-    discard_other_streams(&mut input, index);
 
     let head = scan(&mut input, index, true)?;
-    let first = head
-        .first
-        .ok_or_else(|| ff_err("stream times", "the stream has no timestamped packets"))?;
+    let first = head.first.ok_or_else(|| ff_err("stream times", NO_TIMES))?;
 
     // The last keyframe at or before the declared end (or the end of any stream when the
     // container declares none), then everything after it.
@@ -170,9 +201,8 @@ pub(crate) fn stream_times(
         _ => i64::MAX / 4,
     };
     // Whatever comes before a keyframe is shown before it, so reading from one gives the last
-    // picture, unless an edit list drops all that is there. If the container can't seek, this
-    // simply goes on from the second group.
-    seek_back(&mut input, index, end);
+    // picture, unless an edit list drops all that is there.
+    seek_back(&mut input, path, stream, end, interrupt)?;
     let mut tail = scan(&mut input, index, false)?;
     let mut latest = later(head.last, tail.last);
     let from = tail.last.map_or(end, |(t, _)| t);
@@ -180,19 +210,69 @@ pub(crate) fn stream_times(
         if tail.group {
             break;
         }
-        seek_back(&mut input, index, place);
+        seek_back(&mut input, path, stream, place, interrupt)?;
         tail = scan(&mut input, index, false)?;
         latest = later(latest, tail.last);
     }
     let (last, last_duration) = latest.unwrap_or((first, 0));
     let time = |ticks| convert::time(ticks, tb);
-    Ok(StreamTimes {
+    let mut times = StreamTimes {
         first: time(first)?,
         last: time(last)?,
         last_duration: (last_duration > 0)
             .then(|| Time::checked_from_ticks(last_duration, tb).ok())
             .flatten(),
-    })
+        cut_off: false,
+    };
+    if duration > 0 && start != NOPTS && is_mxf(&input) {
+        let usual = input
+            .stream(index)
+            .and_then(|st| convert::frame_rate(st.avg_frame_rate().into()));
+        let length = times.last_length(usual.map(FrameRate::frame_duration));
+        let declared = time(end)?;
+        let ends_early = length.is_some_and(|length| {
+            (times.last.checked_add(length))
+                .is_ok_and(|last_end| StreamTimes::is_cut_off(last_end, length, declared))
+        });
+        times.cut_off = ends_early && !has_mxf_end(&mut input)?;
+    }
+    Ok(times)
+}
+
+/// Whether a file is MXF, which says how long each stream is and lists its pictures in parts.
+/// Of the other containers that say so, MOV and MP4, the probe finds what is missing by their
+/// index. What fragments of a movie declare is no use here: it counts from the first picture
+/// decoded, which can be long before the first one shown, or from the start of a longer
+/// recording they are a part of.
+fn is_mxf(input: &Input) -> bool {
+    // SAFETY: an open input, whose format is a static description with a name.
+    let name = unsafe { convert::cstr((*(*input.as_ptr()).iformat).name) };
+    name.as_deref() == Some("mxf")
+}
+
+/// Whether an MXF file ends as whole ones do, with the list of its parts and the size of that
+/// (SMPTE ST 377-1, "random index pack"; a few writers leave it out). Then nothing is missing,
+/// whatever the file says. Moves the reading place.
+fn has_mxf_end(input: &mut Input) -> Result<bool, MediaError> {
+    const KEY: [u8; 16] = [
+        0x06, 0x0e, 0x2b, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0d, 0x01, 0x02, 0x01, 0x01, 0x11, 0x01,
+        0x00,
+    ];
+    const SEEK_SET: i32 = 0;
+    let mut key = [0; KEY.len()];
+    // SAFETY: an open input, whose demuxer reads from `pb`; `key` holds what is read.
+    unsafe {
+        let pb = (*input.as_mut_ptr()).pb;
+        let size = ffi::avio_size(pb);
+        ffi::avio_seek(pb, size.saturating_sub(4), SEEK_SET);
+        let list = i64::from(ffi::avio_rb32(pb));
+        ffi::avio_seek(pb, size.saturating_sub(list), SEEK_SET);
+        ffi::avio_read(pb, key.as_mut_ptr(), key.len() as i32);
+    }
+    match io_failure(input) {
+        Some(code) => Err(ff_err("read the end", av_err(code))),
+        None => Ok(key == KEY),
+    }
 }
 
 #[cfg(test)]

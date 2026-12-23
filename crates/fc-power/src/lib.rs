@@ -26,6 +26,7 @@ pub use profile::{
 };
 pub use work::{
     Claim, DECODE_THREADS_MAX, PLAYBACK_RESERVED, Share, WorkBudget, WorkDemand, WorkShares,
+    Workers,
 };
 
 /// Where the machine draws power from. Desktops report [`PowerSource::Ac`] permanently.

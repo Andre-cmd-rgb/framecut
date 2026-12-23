@@ -617,6 +617,10 @@ mod tests {
             frames,
             encoder: encoder(),
             pixel_format: "p010le".into(),
+            work: fc_export::ExportWork {
+                software_decode: true,
+                software_encode: true,
+            },
         }
     }
 

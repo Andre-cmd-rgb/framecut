@@ -11,11 +11,12 @@
 //! precomputed 1D lookup tables for the transfer curves, matching `fc_color`'s `f64`
 //! [`ReferencePipeline`] within 1/255 per channel.
 //!
-//! [`Thumbnailer`] runs requests on a small pool with two priorities. Visible requests (on
-//! screen, or asked for explicitly) always run. Background requests (clips not on screen)
-//! run only when the power profile allows offscreen thumbnails, with at most
-//! `background_threads` workers; on battery they wait, holding no thread, until the profile
-//! changes or they are cancelled.
+//! [`Thumbnailer`] runs requests on a small pool with two priorities: visible requests (on
+//! screen, or asked for explicitly) and background ones (clips not on screen). How many of
+//! each run at once is [`Workers`]: at first what the power profile allows (offscreen
+//! thumbnails only plugged in), then what the thumbnailer is given
+//! ([`Thumbnailer::set_workers`]), which may be none. Requests that get no worker wait,
+//! holding no thread.
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -33,7 +34,7 @@ use fc_media::{
     ChromaSubsampling, ColorTags, CpuPlanes, DecodePreferences, FrameData, HardwarePreference,
     MediaError, ProviderRegistry, VideoFrame, VideoSession,
 };
-use fc_power::PowerProfile;
+use fc_power::{PowerProfile, Workers};
 use serde::Serialize;
 
 use crate::cache::{key_bytes, providers_key, write_atomic_cached};
@@ -1117,9 +1118,9 @@ impl ThumbnailCache {
 /// How urgent a thumbnail request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThumbnailPriority {
-    /// On screen, or requested by the user: runs in every power profile.
+    /// On screen, or requested by the user.
     Visible,
-    /// Not on screen: runs only when the power profile allows offscreen thumbnails.
+    /// Not on screen.
     Background,
 }
 
@@ -1268,7 +1269,7 @@ impl ThumbnailTicket {
     }
 }
 
-/// Renders thumbnails on a small pool, visible requests first, within the power profile.
+/// Renders thumbnails on a small pool, visible requests first.
 pub struct Thumbnailer {
     pool: WorkPool<ThumbJob, ThumbWorkerState>,
     next_ticket: AtomicU64,
@@ -1280,20 +1281,6 @@ impl fmt::Debug for Thumbnailer {
             .field("pool", &self.pool)
             .finish()
     }
-}
-
-fn thumbnail_limits(power: &PowerProfile) -> (usize, [usize; 2]) {
-    let visible = if power.background.thumbnails_on_screen {
-        usize::from(power.decoder_threads).clamp(1, 4)
-    } else {
-        0
-    };
-    let background = if power.background.thumbnails_offscreen {
-        usize::from(power.background_threads).clamp(1, 4)
-    } else {
-        0
-    };
-    (visible.max(background), [visible, background])
 }
 
 impl Thumbnailer {
@@ -1316,15 +1303,12 @@ impl Thumbnailer {
             2,
             move |job: ThumbJob, _, state: &mut ThumbWorkerState| shared.run(job, state),
         );
-        let (threads, lanes) = thumbnail_limits(power);
-        pool.set_limits(threads, &lanes);
-        (
-            Thumbnailer {
-                pool,
-                next_ticket: AtomicU64::new(1),
-            },
-            rx,
-        )
+        let thumbnailer = Thumbnailer {
+            pool,
+            next_ticket: AtomicU64::new(1),
+        };
+        thumbnailer.set_workers(Workers::alone(power, power.background.thumbnails_offscreen));
+        (thumbnailer, rx)
     }
 
     /// Queues a request. Its result arrives as a [`ThumbnailEvent`] with the ticket's id.
@@ -1347,10 +1331,22 @@ impl Thumbnailer {
         }
     }
 
-    /// Applies a new power profile at the next job boundary.
-    pub fn set_power_profile(&self, power: &PowerProfile) {
-        let (threads, lanes) = thumbnail_limits(power);
-        self.pool.set_limits(threads, &lanes);
+    /// How many renders run at once from now on. Ones running already finish; requests that
+    /// get no worker wait, holding no thread, until they do.
+    pub fn set_workers(&self, workers: Workers) {
+        let lanes = [workers.on_screen, workers.background].map(usize::from);
+        self.pool.set_limits(lanes.iter().sum(), &lanes);
+    }
+
+    /// Calls `listener` with the workers the requests could use, now and whenever that
+    /// changes, from whichever thread changed it: it must not wait or call the thumbnailer.
+    pub fn on_demand(&self, listener: impl Fn(Workers) + Send + Sync + 'static) {
+        self.pool.on_jobs(Workers::MOST.into(), move |jobs| {
+            listener(Workers {
+                on_screen: jobs[0] as u16,
+                background: jobs[1] as u16,
+            });
+        });
     }
 
     /// Withdraws every queued background request, for example after a big scroll.
@@ -1360,7 +1356,7 @@ impl Thumbnailer {
         }
     }
 
-    /// Requests waiting, including background ones paused by the power profile.
+    /// Requests waiting, including ones that get no worker now.
     pub fn queued(&self) -> usize {
         self.pool.queued()
     }

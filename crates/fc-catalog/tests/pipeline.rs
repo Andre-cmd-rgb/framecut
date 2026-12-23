@@ -4,6 +4,7 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use common::{Fake, TempDir, fake_registry, on_battery, plugged_in, rec709_tags};
 use fc_catalog::{
@@ -14,7 +15,7 @@ use fc_catalog::{
 };
 use fc_color::ProfileRegistry;
 use fc_core::{IdAllocator, MediaId};
-use fc_power::PowerProfile;
+use fc_power::{PowerProfile, Workers};
 
 /// A card-like folder: two clips with proxies (one with a 16:9 proxy for a 4:3 original),
 /// an orphan proxy, audio, a subfolder, and files that are not media.
@@ -559,7 +560,7 @@ fn thumbnails_follow_priority_power_and_cancellation() {
 
     // Plugged in, the background request runs; the cancelled one never reports.
     cancelled.cancel();
-    thumbs.set_power_profile(&plugged_in());
+    thumbs.set_workers(Workers::alone(&plugged_in(), true));
     thumbs.wait_idle();
     let got: Vec<_> = events.try_iter().collect();
     assert_eq!(got.len(), 1, "{got:?}");
@@ -582,7 +583,7 @@ fn thumbnails_follow_priority_power_and_cancellation() {
     ));
 
     // A ticket can be promoted while it waits.
-    thumbs.set_power_profile(&on_battery());
+    thumbs.set_workers(Workers::alone(&on_battery(), false));
     let waiting = thumbs.request(spec(black), ThumbnailPriority::Background);
     thumbs.wait_idle();
     assert_eq!(events.try_iter().count(), 0);
@@ -842,6 +843,91 @@ fn a_control_cancels_the_import_whose_events_another_thread_reads() {
     assert!(summary.cancelled && summary.clips < 200, "{summary:?}");
 }
 
+/// Playback and the power plug change what an import may use while it runs. It always gets to
+/// the end, with every clip and every proxy accounted for.
+#[test]
+fn an_import_finishes_whatever_it_is_given_while_it_runs() {
+    let (folder, cache) = (TempDir::new("shares"), TempDir::new("cache"));
+    const CLIPS: usize = 60;
+    for i in 0..CLIPS {
+        let name = format!("A001_06101310_C{i:03}");
+        Fake::video(64, 36, 4).write(&folder.join(&format!("{name}.mov")));
+        Fake::video(32, 18, 4).write(&folder.join(&format!("Proxy/{name}.mov")));
+    }
+    let s = setup(&cache);
+    let job = s
+        .importer
+        .import_folder(folder.path(), &on_battery(), ImportOptions::default());
+    let control = job.control();
+    control.set_workers(0);
+    let powers = [on_battery(), plugged_in()];
+    let (mut clips, mut changes) = (0, (0u16..).zip(powers.iter().cycle()));
+    let summary = loop {
+        match job.events().recv_timeout(Duration::from_secs(20)) {
+            Ok(ImportEvent::Finished(summary)) => break summary,
+            Ok(ImportEvent::Clip { .. }) => clips += 1,
+            Ok(_) => {}
+            Err(e) => panic!("the import stands still after {clips} clips: {e}"),
+        }
+        let (n, power) = changes.next().unwrap();
+        control.set_workers(n % 4);
+        control.set_power_profile(power);
+    };
+    assert_eq!((clips, summary.clips, summary.failed), (CLIPS, CLIPS, 0));
+    assert_eq!(summary.verified + summary.deferred, CLIPS, "{summary:?}");
+}
+
+/// Whoever divides the machine hears what the thumbnailer could use, and its answer holds
+/// however often it changes.
+#[test]
+fn thumbnails_ask_for_workers_and_take_what_they_get() {
+    let (folder, cache) = (TempDir::new("workers"), TempDir::new("cache"));
+    for i in 0..3 {
+        Fake::video(64, 36, 4).write(&folder.join(&format!("{i}.mov")));
+    }
+    let s = setup(&cache);
+    let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
+    import(&s.importer, &folder, &on_battery(), &mut catalog, &mut ids);
+    let specs: Vec<_> = ["0.mov", "1.mov", "2.mov"]
+        .map(|name| by_name(&catalog, name))
+        .map(|id| catalog.thumbnail_spec(id, &s.profiles, None, ThumbnailSize::DEFAULT))
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(specs.len(), 3);
+    let (registry, _) = fake_registry();
+    let (thumbs, events) = Thumbnailer::new(registry, None, &plugged_in());
+    let workers = |on_screen, background| Workers {
+        on_screen,
+        background,
+    };
+    thumbs.set_workers(workers(0, 0));
+    let (tx, demand) = std::sync::mpsc::channel();
+    thumbs.on_demand(move |w| tx.send(w).unwrap());
+    let visible = thumbs.request(specs[0].clone(), ThumbnailPriority::Visible);
+    let _offscreen = thumbs.request(specs[1].clone(), ThumbnailPriority::Background);
+    let _offscreen = thumbs.request(specs[2].clone(), ThumbnailPriority::Background);
+    let wanted = [(0, 0), (1, 0), (1, 1), (1, 2)].map(|(v, b)| workers(v, b));
+    assert_eq!(demand.try_iter().collect::<Vec<_>>(), wanted);
+    thumbs.wait_idle();
+    assert_eq!(events.try_iter().count(), 0, "no worker, no picture");
+
+    // On screen only, then the rest.
+    thumbs.set_workers(workers(1, 0));
+    thumbs.wait_idle();
+    let got: Vec<_> = events.try_iter().collect();
+    assert!(
+        matches!(&got[..], [ThumbnailEvent::Ready { ticket, .. }] if *ticket == visible.id()),
+        "{got:?}"
+    );
+    assert_eq!(demand.try_iter().collect::<Vec<_>>(), [workers(0, 2)]);
+    thumbs.set_workers(workers(1, 1));
+    thumbs.wait_idle();
+    assert_eq!(events.try_iter().count(), 2);
+    let wanted = [workers(0, 1), workers(0, 0)];
+    assert_eq!(demand.try_iter().collect::<Vec<_>>(), wanted);
+}
+
 #[test]
 fn originals_sharing_a_stem_do_not_both_claim_one_proxy() {
     let (folder, cache) = (TempDir::new("stems"), TempDir::new("cache"));
@@ -971,6 +1057,32 @@ fn clips_end_at_the_last_picture_whatever_the_file_declares() {
     let one = Some(fc_core::Time::from_secs_int(1));
     assert_eq!(catalog.entries().next().unwrap().duration(), one);
     assert_eq!(counters.stream_times(), 1);
+
+    // The probe can't always tell. Pictures that end long before the file says do, also when
+    // it is known from the cache.
+    let half = TempDir::new("ends-early");
+    let mut f = Fake::video(64, 36, 24).build();
+    f.description.streams[0].duration = Some(two);
+    f.write(&half.join("clip.mxf"));
+    for _ in 0..2 {
+        let mut catalog = Catalog::new();
+        import(&importer, &half, &on_battery(), &mut catalog, &mut ids);
+        let entry = catalog.entries().next().unwrap();
+        assert_eq!(entry.duration(), one);
+        assert_eq!(entry.original.description.cut_off(), one);
+        assert_eq!(counters.stream_times(), 2);
+    }
+    // So does a file first measured to compare it with another one.
+    f.write(&half.join("proxy.mxf"));
+    let probe = || {
+        importer
+            .probe_file(&half.join("proxy.mxf"), true)
+            .unwrap()
+            .0
+    };
+    let prefs = fc_media::DecodePreferences::default();
+    assert!(importer.frame_span(&mut probe(), &prefs).unwrap().1);
+    assert_eq!(probe().description.cut_off(), one);
 }
 
 #[test]
