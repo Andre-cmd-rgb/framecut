@@ -89,6 +89,9 @@ pub(super) struct Shown {
 pub struct EditUi {
     /// What the edit in progress would do, worked out once per frame-snapped change.
     preview: PreviewCache,
+    /// What is dragged would do something else than what is shown: worked out when the next
+    /// frame is drawn, however often the pointer moves before that.
+    stale: bool,
     /// Its result, for edges and transitions (a moved clip is drawn over the project's).
     pub(super) shown: Option<Shown>,
     /// The clips it would add from the media browser, drawn as selected.
@@ -99,6 +102,8 @@ pub struct EditUi {
     limit: Option<String>,
     /// What the dragged edge or clip snapped to.
     pub(super) snapped: Option<Time>,
+    /// The heights of the strips for new tracks as they were last drawn.
+    pub(super) strips: (f32, f32),
     /// Counts changes of the above, for the lanes' key.
     pub(super) revision: u64,
     /// What the drag snaps to, collected when it starts.
@@ -139,6 +144,7 @@ impl EditUi {
     /// Forgets the edit in progress: it ended.
     fn end(&mut self) {
         self.preview.clear();
+        self.stale = false;
         self.shown = None;
         self.placed.clear();
         self.removing.clear();
@@ -146,6 +152,16 @@ impl EditUi {
         self.snapped = None;
         self.targets.clear();
         self.held_in = None;
+        self.strips = (0.0, 0.0);
+        self.revision += 1;
+    }
+
+    /// What is dragged is somewhere else, where it snapped to `snapped`: what it would do there
+    /// is worked out with the next frame. The count goes up now, as that is when the panels
+    /// look whether to be drawn again.
+    pub(super) fn moved_on(&mut self, snapped: Option<Time>) {
+        self.snapped = snapped;
+        self.stale = true;
         self.revision += 1;
     }
 
@@ -356,13 +372,6 @@ impl Workspace {
             (Some((id, _)), None) if !seq.track(id).is_some_and(|t| t.flags().locked) => (id, None),
             _ => (*target, None),
         };
-        let why = blocked.map(|b| match b {
-            Blocked::NoTrack => "Not every selected clip has a track to go to there.".to_string(),
-            Blocked::Locked(id) => format!(
-                "{} is locked. Unlock it to move the selected clips there.",
-                crate::names::track_title(seq, id)
-            ),
-        });
         let Some(TimelineDrag::Move {
             delta: dl,
             target: tg,
@@ -383,12 +392,42 @@ impl Workspace {
             || self.tl.edit.snapped != snapped;
         (*dl, *tg, *ac) = (delta, new_target, true);
         if changed {
-            self.tl.edit.snapped = snapped;
-            let edit = self.drag_edit();
-            self.preview_edit(edit.as_ref(), cx);
-            // What is in the way matters more than the track they don't reach.
-            let ui = &mut self.tl.edit;
-            ui.limit = ui.limit.take().or(why);
+            self.tl.edit.moved_on(snapped);
+            cx.notify();
+        }
+    }
+
+    /// Shows what the clips being moved would do there.
+    fn preview_move(&mut self, cx: &mut Context<Self>) {
+        let edit = self.drag_edit();
+        self.preview_edit(edit.as_ref(), cx);
+        let Some(TimelineDrag::Move { block, .. }) = &self.tl.drag else {
+            return;
+        };
+        let why = block.as_ref().and_then(|b| b.blocked).map(|b| match b {
+            Blocked::NoTrack => "Not every selected clip has a track to go to there.".to_string(),
+            Blocked::Locked(id) => format!(
+                "{} is locked. Unlock it to move the selected clips there.",
+                crate::names::track_title(self.sequence(), id)
+            ),
+        });
+        // What is in the way matters more than the track they don't reach.
+        let ui = &mut self.tl.edit;
+        ui.limit = ui.limit.take().or(why);
+    }
+
+    /// Works out what the clips, the tool or the media being dragged would do where they are
+    /// now, if they moved since the last time. Called once per drawn frame: with thousands of
+    /// clips it takes milliseconds, and a mouse moves many times between two frames.
+    pub(crate) fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.tl.edit.stale) {
+            return;
+        }
+        match &self.tl.drag {
+            Some(TimelineDrag::Move { .. }) => self.preview_move(cx),
+            Some(TimelineDrag::Tool(_)) => self.preview_tool(cx),
+            Some(TimelineDrag::Media(_)) => self.preview_media(cx),
+            Some(TimelineDrag::Playhead | TimelineDrag::Edge(_)) | None => {}
         }
     }
 
@@ -513,6 +552,16 @@ impl Workspace {
         }
         self.restore_program();
         cx.notify();
+    }
+
+    /// The button was let go where the window heard nothing of it. An edit is made as it is
+    /// shown; what was on its way to the timeline goes back, as nothing takes it out there.
+    pub(crate) fn lost_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tl.drag.as_ref().is_some_and(TimelineDrag::is_held) {
+            self.cancel_drag(cx);
+        } else {
+            self.timeline_drag_end(cx);
+        }
     }
 
     /// Stops the drag in progress without applying it. Returns whether there was one.
@@ -689,6 +738,19 @@ mod tests {
     use super::*;
     use fc_core::FrameRate;
     use fc_timeline::{Edge, TrackKind, TransitionSpec};
+
+    /// The panels look whether to be drawn again when the pointer moves, not when what it does is
+    /// worked out: the count is up by then.
+    #[test]
+    fn a_move_counts_at_once_and_is_worked_out_later() {
+        let mut ui = EditUi::default();
+        let was = ui.revision();
+        ui.moved_on(Some(Time::ZERO));
+        assert!(ui.stale && ui.revision() != was);
+        assert_eq!(ui.snapped, Some(Time::ZERO));
+        ui.end();
+        assert!(!ui.stale, "nothing is worked out after the drag");
+    }
 
     /// Frames are decoded while an edge is trimmed as while the playhead is dragged: other work
     /// makes room for both. An edge only held shows nothing yet, and the end of a transition

@@ -96,7 +96,7 @@ impl Workspace {
     /// until the button is released.
     pub(super) fn start_scrub(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
         // A clip or an edge still held: its release never came.
-        self.timeline_drag_end(cx);
+        self.lost_drag(cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         self.tl.drag = Some(TimelineDrag::Playhead);
         self.share_work();

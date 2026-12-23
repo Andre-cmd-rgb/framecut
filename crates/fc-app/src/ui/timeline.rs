@@ -322,6 +322,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A second button does nothing while the first holds something.
+        if e.button != MouseButton::Left && self.tl.drag.is_some() {
+            return true;
+        }
         match (e.button, target) {
             (MouseButton::Left, Some(Target::Clip(id, Zone::Body))) => {
                 self.start_clip_drag(id, e, window, cx)
@@ -566,7 +570,11 @@ impl Workspace {
             .add(self.refused_cuts());
         h.add(self.focus_track())
             .add(self.tl.edit.renaming.as_ref().map(|r| r.track))
-            .add(self.menu.is_some());
+            // What is held over the lanes follows a switch of snapping, and the lanes.
+            .add(self.tl.snapping)
+            .add(self.holds_something().then(|| self.lanes_top()))
+            // One that opens ends a drag, as the window is drawn.
+            .add(self.overlay_focus().is_some());
     }
 
     /// Track headers and clip lanes: the timeline's cached panel. The lanes are one painted

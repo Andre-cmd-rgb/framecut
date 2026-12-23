@@ -225,7 +225,7 @@ The media browser header on the Edit page gains a `segmented` control: `[ Media 
 
 Rows are focusable (`↑`/`↓`, `Home`/`End`; the list is one stop for `Tab`), `Enter` or double-click runs the row's command with the keyboard targeting rules, and rows drag onto the timeline. Hover: `theme.hover`. Tooltip: the command label and key. A line under the rows says so: `Drag onto the timeline, or double-click to add at the playhead.` No thumbnails, no search: seven rows. `Show toolbox` opens it with the keyboard on the list.
 
-**Dragging a row.** The lanes show what a drop would do, through the same preview as every drag (0.3 C), and a drop is one undo step. Until the pointer is over a place that takes it, a label next to it (`theme.bar`, icon, name, and `Drop on a cut` or `Drop on a video track`) says what is held; the pointer itself shows whether a drop there does something. `Esc` cancels, a drop outside the timeline does nothing, and the wheel still scrolls and zooms the timeline. Built in `ui/timeline/tool_drag.rs`.
+**Dragging a row.** The lanes show what a drop would do, through the same preview as every drag (0.3 C), and a drop is one undo step. Until the pointer is over a place that takes it, a label next to it (`theme.bar`, icon, name, and `Drop on a cut` or `Drop on a video track`) says what is held; the pointer itself shows whether a drop there does something. `Esc` cancels, as do another page, the palette, a menu or a dialog a key opens and another window that takes the keyboard; a drop outside the timeline does nothing, and the wheel still scrolls and zooms the timeline. Built in `ui/timeline/tool_drag.rs`.
 
 ---
 
@@ -520,7 +520,7 @@ Ripple preview draws every clip that shifts at its new place (from the preview s
 
 Transitions during a trim drag: chips follow the preview. One that would be removed draws in the "would be removed" state (1.3); one that blocks the trim shows as the `limit` reason.
 
-**Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. Pressing on a selected clip without dragging keeps the selection.
+**Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. What a move or a drop would do is worked out once per drawn frame, however often the mouse reports, as it takes milliseconds with thousands of clips. Pressing on a selected clip without dragging keeps the selection.
 
 **Media onto the timeline** (`ui/timeline/media_drag.rs`). A row or tile of the media browser, or the picture in the source viewer, dragged onto the lanes does what Append, Insert and Overwrite do (`append.rs`: the marked range, linked sound, the timeline's rate from the first shot), for the place under the pointer. It starts at the pointer's frame. It is one undo step; what was placed is selected, and the playhead and the viewer stay.
 
@@ -932,7 +932,7 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `ChooseExportFolder` | `Deliver: choose folder…` | |
 | `RestoreRecovery` / `DiscardRecovery` / `ShowRecoveries` (context `WORKSPACE`) | `Recovery: restore autosaved copy` / `discard autosaved copy` / `show autosaved copies` | |
 
-**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
+**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, paste, duplicate, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
 
 Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors in 1.4 and 4.5. `display_keys` needs `,` `.` `[` `]` and `f2` to print as themselves (`F2`).
 

@@ -84,7 +84,8 @@ fn over(
         Place::Above if holds.picture => Onto::NewTrack(TrackKind::Video),
         // The ruler is for the playhead.
         Place::Above => return (Over::Away, None),
-        Place::Below if holds.sound => Onto::NewTrack(TrackKind::Audio),
+        // While nothing is known of a clip yet, that is what is said.
+        Place::Below if holds.sound || !holds.picture => Onto::NewTrack(TrackKind::Audio),
         Place::Below => return (Over::Astray, None),
     };
     let (at, met) = start_at(scale, x, holds.length, scale.rate, snap);
@@ -128,7 +129,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // Something still held: its release never came.
-        self.timeline_drag_end(cx);
+        self.lost_drag(cx);
         self.tl.drag = Some(TimelineDrag::Media(MediaDrag {
             items,
             pressed,
@@ -212,8 +213,8 @@ impl Workspace {
         }
         self.scroll_at_edges(place.map(|(_, x)| x), cx);
         if read || now != was || met != self.tl.edit.snapped {
-            self.preview_media(cx);
-            self.tl.edit.snapped = met;
+            self.tl.edit.moved_on(met);
+            cx.notify();
         } else if !self.media_lands() || self.held_media().is_some_and(|d| d.sound.is_some()) {
             // What is said next to the pointer follows it.
             cx.notify();
@@ -234,7 +235,7 @@ impl Workspace {
     }
 
     /// Draws the lanes as a drop would leave them, or says why it is refused.
-    fn preview_media(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn preview_media(&mut self, cx: &mut Context<Self>) {
         let plan = self.held_media().and_then(|drag| self.plan_held(drag));
         if let Some(TimelineDrag::Media(drag)) = &mut self.tl.drag {
             (drag.refused, drag.sound) = match &plan {
@@ -423,6 +424,10 @@ mod tests {
         assert_eq!(on(Place::Below, SHOT), new(TrackKind::Audio));
         assert_eq!(on(Place::Below, MUSIC), new(TrackKind::Audio));
         assert_eq!(on(Place::Below, SILENT), Over::Astray);
+        // Not read yet, or missing: why is said, not that it has no sound.
+        let unknown = Holds::default();
+        assert_eq!(on(Place::Below, unknown), new(TrackKind::Audio));
+        assert_eq!(on(Place::Above, unknown), Over::Away);
     }
 
     #[test]

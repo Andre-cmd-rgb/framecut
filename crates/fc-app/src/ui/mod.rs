@@ -581,28 +581,38 @@ impl Workspace {
         }
     }
 
+    /// Whether the mouse holds anything that follows it.
+    fn holds_drag(&self) -> bool {
+        self.divider_drag.is_some()
+            || self.tl.drag.is_some()
+            || self.scrubbing_source
+            || self.grade.drag.is_some()
+            || self.levels.drag.is_some()
+            || self.levels.handles.drag.is_some()
+            || self.values.scrub.is_some()
+    }
+
+    /// Ends what the mouse held when the window may not hear of its release: it was outside the
+    /// window, or another one has the mouse now.
+    pub(crate) fn drags_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.holds_drag() {
+            self.lost_drag(cx);
+            self.end_drags(window, cx);
+        }
+    }
+
     pub(crate) fn root_mouse_move(
         &mut self,
         e: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dragging = self.divider_drag.is_some()
-            || self.tl.drag.is_some()
-            || self.scrubbing_source
-            || self.grade.drag.is_some()
-            || self.levels.drag.is_some()
-            || self.levels.handles.drag.is_some()
-            || self.values.scrub.is_some();
-        if !dragging {
+        if !self.holds_drag() {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
-            // The button was released outside the window, where nothing takes what was held.
-            if self.tl.drag.as_ref().is_some_and(|drag| drag.is_held()) {
-                self.cancel_drag(cx);
-            }
-            self.end_drags(window, cx);
+            // The button was released outside the window.
+            self.drags_lost(window, cx);
             return;
         }
         if self.values.scrub.is_some() {
@@ -1021,7 +1031,9 @@ impl Workspace {
                     .add(self.safe_guides)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
-                    .add(self.tl.edit.revision())
+                    // A dragged transition's own duration shows; nothing else here follows a
+                    // drag, and with thousands of clips selected each time costs.
+                    .add(self.selection.transition().map(|_| self.tl.edit.revision()))
                     .add(self.live.key())
                     .add(self.title.key());
                 if let Some(d) = &self.levels.drag {
@@ -1291,8 +1303,13 @@ impl Render for Workspace {
         // The alert and recovery bars, when they show, push the page down.
         let layout = self.fitted_layout(window);
         self.frame_layout = layout;
+        // A key opened the palette, a menu or a dialog: a drop under it would go unseen.
+        if self.tl.drag.is_some() && self.overlay_focus().is_some() {
+            self.cancel_drag(cx);
+        }
         self.follow_held(window, cx);
         self.follow_held_clip(window, cx);
+        self.refresh_preview(cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
