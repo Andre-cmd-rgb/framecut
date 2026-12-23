@@ -8,8 +8,8 @@
 use fc_core::{ClipId, Rounding, Time, TrackId};
 use fc_timeline::{Sequence, Track, TrackKind};
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, Modifiers, MouseButton, MouseDownEvent, Pixels, Point,
-    Window, div, prelude::*, px,
+    AnyElement, Context, CursorStyle, Div, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Window, canvas, div, prelude::*, px,
 };
 
 use super::{DRAG_START_PX, RULER_H, TimelineDrag};
@@ -253,6 +253,13 @@ impl Workspace {
         }
     }
 
+    /// The button that held the tool was let go: where that was counts, not the last place it
+    /// was seen over. Outside the window that is nowhere.
+    fn tool_released(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline_drag_move(e.position, e.modifiers, cx);
+        self.root_mouse_up(e, window, cx);
+    }
+
     /// The tool was let go.
     pub(super) fn drop_tool(&mut self, drag: ToolDrag, cx: &mut Context<Self>) {
         // A click, or another page was opened meanwhile.
@@ -395,6 +402,25 @@ impl Workspace {
                         })),
                 )
         });
+        // The window's own events: an element hears of none while the pointer is outside the
+        // window, nor of the button after a key until the pointer moves.
+        let moved = cx.listener(Self::root_mouse_move);
+        let released = cx.listener(Self::tool_released);
+        let pointer = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        moved(e, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() && e.button == MouseButton::Left {
+                        released(e, window, cx);
+                    }
+                });
+            },
+        );
         Some(
             div()
                 .id("held-tool")
@@ -402,8 +428,7 @@ impl Workspace {
                 .inset_0()
                 .block_mouse_except_scroll()
                 .cursor(cursor)
-                .on_mouse_move(cx.listener(Self::root_mouse_move))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
+                .child(pointer.absolute().size_0())
                 .children(name)
                 .into_any_element(),
         )

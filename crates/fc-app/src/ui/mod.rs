@@ -578,7 +578,10 @@ impl Workspace {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
-            // The button was released outside the window.
+            // The button was released outside the window, where a tool is dropped nowhere.
+            if matches!(self.tl.drag, Some(timeline::TimelineDrag::Tool(_))) {
+                self.cancel_drag(cx);
+            }
             self.end_drags(window, cx);
             return;
         }
