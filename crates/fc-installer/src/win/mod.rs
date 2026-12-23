@@ -179,6 +179,17 @@ pub fn is_network(path: &Path) -> bool {
     false
 }
 
+/// Whether nothing is at `path` any more: it was deleted, or its drive isn't connected. Not when
+/// Windows only refuses to show it.
+pub fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() != io::ErrorKind::PermissionDenied)
+}
+
+/// Whether the drive `path` is on isn't there, such as a USB disk that isn't plugged in.
+pub fn is_drive_missing(path: &Path) -> bool {
+    path.ancestors().last().is_some_and(is_gone)
+}
+
 /// Whether `a` and `b` name the same folder (see [`is_within`]).
 pub fn same_path(a: &Path, b: &Path) -> bool {
     is_within(a, b) && is_within(b, a)

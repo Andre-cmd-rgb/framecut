@@ -56,6 +56,11 @@ rewrites only what changed). Files of the old version the new one lacks are remo
 to close Framecut first and retries. Only one setup or uninstaller works at a time; a second one
 asks to finish the first.
 
+Each user has one installation; `--dir` with another folder is refused while it is there. One
+that is out of reach holds nothing up: when its drive isn't connected, setup says so and installs
+in the default folder (or `--dir`), and `--dir` also works when its folder was deleted. The
+installation left on the drive can still be uninstalled from its own folder later.
+
 **What setup never touches.** It replaces or removes only files the installation's
 `manifest.txt` lists (plus the manifest and the cached setup), checked before anything is
 written: when an update would put a file where a file it didn't install is, it stops and
