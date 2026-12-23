@@ -3,6 +3,7 @@
 //! (B-frames, open groups of pictures, edit lists, missing color tags).
 
 use std::ffi::CStr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -69,8 +70,12 @@ pub struct Clip {
     /// How many packets reach the file, for one cut without encoding: it ends in the middle
     /// of decoding, not of showing.
     pub packets: usize,
+    /// Packets that don't reach the file though later ones do, as if they were lost.
+    pub lost: Range<usize>,
     pub container: Container,
     pub fast_start: bool,
+    /// A MOV file in pieces, one per group of pictures, each with its own index.
+    pub fragmented: bool,
 }
 
 /// What the clip is written as: a container with a full index at once, one that finds its
@@ -107,8 +112,10 @@ impl Clip {
             hidden: 0,
             same_time: Vec::new(),
             packets: usize::MAX,
+            lost: 0..0,
             container: Container::Mov,
             fast_start: true,
+            fragmented: false,
         }
     }
 
@@ -221,22 +228,24 @@ impl Clip {
             (*st).time_base = ffi::AVRational { num: 1, den: 2400 };
             (*st).avg_frame_rate = (*ctx.0).framerate;
             assert!(ffi::avio_open(&mut (*oc).pb, c_path.as_ptr(), ffi::AVIO_FLAG_WRITE) >= 0);
-            if self.container == Container::Mov {
+            if self.container == Container::Mov && !self.fragmented {
                 // Keep negative timestamps, for the edit list.
                 (*oc).avoid_negative_ts = 0;
             }
             let mut opts = encode::Dict::new();
-            if self.fast_start && self.container == Container::Mov {
+            if self.fragmented {
+                opts.set("movflags", "+frag_keyframe");
+            } else if self.fast_start && self.container == Container::Mov {
                 opts.set("movflags", "+faststart");
             }
             let r = ffi::avformat_write_header(oc, &mut opts.0);
             assert!(r >= 0, "{}", av_err(r));
-            let mut left = self.packets;
+            let mut done = 0;
             for i in 0..=self.frames {
                 let frame = (i < self.frames).then(|| picture(&video, pix, i));
                 let r = ffi::avcodec_send_frame(ctx.0, frame.as_ref().map_or(ptr::null(), |f| f.0));
                 assert!(r >= 0, "{}", av_err(r));
-                self.drain(&ctx, oc, st, &mut left);
+                self.drain(&ctx, oc, st, &mut done);
             }
             let r = ffi::av_write_trailer(oc);
             assert!(r >= 0, "{}", av_err(r));
@@ -246,13 +255,14 @@ impl Clip {
         Some(file)
     }
 
-    /// Moves finished packets into the file, while there are any `left` to write.
+    /// Moves finished packets into the file, except those that don't belong there. `done` counts
+    /// them all.
     unsafe fn drain(
         &self,
         enc: &CodecCtx,
         oc: *mut ffi::AVFormatContext,
         st: *mut ffi::AVStream,
-        left: &mut usize,
+        done: &mut usize,
     ) {
         let pkt = Packet::alloc();
         loop {
@@ -263,10 +273,10 @@ impl Clip {
                     return;
                 }
                 assert!(r >= 0, "{}", av_err(r));
-                if *left == 0 {
+                let index = std::mem::replace(done, *done + 1);
+                if index >= self.packets || self.lost.contains(&index) {
                     continue;
                 }
-                *left -= 1;
                 let p = &mut *pkt.0;
                 if !self.same_time.is_empty() {
                     // Decoded early enough to be shown a picture sooner.
@@ -364,6 +374,9 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
                 assert!(ffi::avformat_write_header(oc, ptr::null_mut()) >= 0);
             }
             let mut packet = ffmpeg_next::Packet::empty();
+            // Transport streams don't start at zero.
+            let start = packets(file, 0).iter().map(|p| p.pts).min().unwrap();
+            let start = ffi::av_rescale_q(start, (*source).time_base, (*st).time_base);
             let (mut first, mut end) = (i > 0, from);
             while crate::read_packet(&mut packet, &mut input).is_ok() {
                 let p = packet.as_mut_ptr();
@@ -378,8 +391,8 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
                     ptr::copy_nonoverlapping(par.extradata, data, size);
                 }
                 ffi::av_packet_rescale_ts(p, (*source).time_base, (*st).time_base);
-                (*p).pts += from;
-                (*p).dts += from;
+                (*p).pts += from - start;
+                (*p).dts += from - start;
                 end = end.max((*p).pts + (*p).duration);
                 let r = ffi::av_interleaved_write_frame(oc, p);
                 assert!(r >= 0, "{}", av_err(r));
