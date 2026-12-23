@@ -1,6 +1,8 @@
 //! Dragging the playhead faster than files decode: keyframes on the way, the exact frame
 //! whenever the drag rests or ends. Decoding takes time that only the test's timer knows.
 
+use std::cell::Cell;
+
 use super::paced::{Paced, paced};
 use super::plans::{Tl, everything, exposed, last_drawn, unsized_titles};
 use super::*;
@@ -139,6 +141,7 @@ fn a_fast_drag_shows_keyframes_and_rests_on_the_exact_frame() {
     let reported = positions(&r.engine);
     let (shown, before) = (r.screen.shown().len(), decoded(&r));
     drag(&r, 1000);
+    put_off(&r);
     let mut last = 0;
     for frame in [1030, 1060, 1090, 1120, 1150, 1180] {
         let i = near(&r, drag(&r, frame));
@@ -599,6 +602,40 @@ fn each_file_of_a_frame_is_as_exact_as_it_can_be() {
     assert_eq!(files(&last_drawn(&r).1), [(2, 1105), (1, 1105)]);
 }
 
+/// A trim sets the timeline as it would leave it with every move, and shows the frame at the edge
+/// that moves: also at the end of the timeline, where the playhead is there already.
+#[test]
+fn an_edge_dragged_over_a_slow_file_shows_keyframes_too() {
+    for after in [0, 60] {
+        let r = slow_files(&one_file(), &[20]);
+        let trim = |frames: i64| {
+            let mut tl = Tl::new(1);
+            tl.place(0, "a.mov", 0, 0, frames);
+            if after > 0 {
+                tl.place(0, "b.mov", 0, frames, after);
+            }
+            tl.set(&r);
+            drag(&r, frames - 1)
+        };
+        seek(&r, 1169);
+        // To and fro over the whole file, never to a keyframe itself.
+        let moves = Cell::new(0_i64);
+        let edge = || 42 + 12 * (moves.get() % 180 - 90).abs();
+        wait_until("a keyframe", || {
+            moves.set(moves.get() + 1);
+            trim(edge());
+            let shown = r.screen.shown().last().copied().flatten();
+            shown.is_some_and(|(_, frame)| frame % GOP == 0)
+        });
+        rest(&r);
+        r.screen.wait(|s| s.last() == Some(&Some((1, edge() - 1))));
+        trim(900);
+        exact(&r, release(&r, 899), 899);
+        assert_eq!(r.screen.shown().last(), Some(&Some((1, 899))));
+        assert_idle(&r);
+    }
+}
+
 /// Edits, a new grade, a lost device and a hidden viewer in the middle of a drag.
 #[test]
 fn whatever_happens_on_the_way_the_exact_frame_comes() {
@@ -612,6 +649,7 @@ fn whatever_happens_on_the_way_the_exact_frame_comes() {
         operations: vec![exposed(1.0).to_operation(1)],
     });
     tl.set(&r);
+    rest(&r);
     r.screen.wait(|s| s.last() == Some(&Some((1, 1105))));
     assert_eq!(last_drawn(&r).1, tl.expected(1105));
     // Another file under the same clip.
@@ -619,6 +657,7 @@ fn whatever_happens_on_the_way_the_exact_frame_comes() {
     let mut other = Tl::new(1);
     other.place(0, "b.mov", 0, 0, 3600);
     other.set(&r);
+    rest(&r);
     r.screen.wait(|s| s.last() == Some(&Some((2, 1330))));
     // A device that stops working, and another one.
     dash(&r, 1500);

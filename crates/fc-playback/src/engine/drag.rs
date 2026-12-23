@@ -57,6 +57,11 @@ impl Drag {
         self.moves.back().map(|(at, _)| *at + PAUSE)
     }
 
+    /// Whether the playhead still moves, as far as anybody knows at `now`.
+    pub fn goes_on(&self, now: Instant) -> bool {
+        self.pauses_at().is_some_and(|at| now < at)
+    }
+
     /// Timeline seconds crossed in a second, to and fro. A first move is a jump to somewhere
     /// else rather than a speed.
     fn speed(&self, rate: FrameRate) -> f64 {

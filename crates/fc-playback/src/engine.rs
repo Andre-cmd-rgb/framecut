@@ -694,7 +694,17 @@ impl Engine {
                     st.playhead = at;
                     st.next_decode = at;
                 }
-                _ => restart_from(shared, &mut st, at),
+                _ => {
+                    // A trim sets the timeline with every move of its drag, which goes on. At
+                    // the timeline's end that moves the playhead already.
+                    let now = shared.timer.now();
+                    let mut drag = st.drag.take().filter(|d| same_rate && d.goes_on(now));
+                    if let Some(drag) = drag.as_mut().filter(|_| at != st.playhead) {
+                        drag.moved(now, at);
+                    }
+                    restart_from(shared, &mut st, at);
+                    st.drag = drag;
+                }
             }
         } else if !same_rate {
             restart_at_clock(shared, &mut st);
@@ -848,6 +858,11 @@ impl Engine {
                     }
                     st.queue.retain(|q| !q.preview);
                     st.drag = None;
+                } else if st.still_pending && st.drag.is_none() {
+                    // The first move of such a trim.
+                    let mut drag = Drag::default();
+                    drag.moved(shared.timer.now(), index);
+                    st.drag = Some(drag);
                 }
             } else {
                 let exact = st
