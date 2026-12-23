@@ -3,8 +3,9 @@
 //! Supported keywords: `TITLE`, `LUT_1D_SIZE`, `LUT_3D_SIZE`, `DOMAIN_MIN`, `DOMAIN_MAX`,
 //! and Resolve's `LUT_1D_INPUT_RANGE` / `LUT_3D_INPUT_RANGE`. Lines starting with `#` are
 //! comments, as is anything after `#` on a keyword or data line. LF and CRLF line endings,
-//! a UTF-8 byte order mark and titles and comments in any encoding are accepted. Unknown keywords are errors rather than
-//! silently ignored, so a LUT is never applied with a meaning it did not have.
+//! a UTF-8 byte order mark and titles and comments in any encoding are accepted. Unknown
+//! keywords are errors rather than silently ignored, so a LUT is never applied with a meaning
+//! it did not have.
 //!
 //! Sampling clamps inputs to the domain. Interpolation is written as
 //! `a + f · (b − a)` so that an identity LUT whose lattice step is a power of two
@@ -429,7 +430,10 @@ impl Parser {
             return Ok(());
         }
         if !self.data.is_empty() {
-            return Err(syntax(format!("keyword {keyword} after table data")));
+            return Err(syntax(format!(
+                "keyword {:?} after table data",
+                shown(keyword)
+            )));
         }
 
         let set_once = |slot: bool| {
@@ -447,7 +451,7 @@ impl Parser {
             "LUT_1D_SIZE" | "LUT_3D_SIZE" => {
                 let size: usize = strip_comment(rest)
                     .parse()
-                    .map_err(|_| syntax(format!("invalid {keyword} {rest:?}")))?;
+                    .map_err(|_| syntax(format!("invalid {keyword} {:?}", shown(rest))))?;
                 let (slot, max) = if keyword == "LUT_1D_SIZE" {
                     (&mut self.size_1d, MAX_1D_SIZE)
                 } else {
@@ -482,8 +486,7 @@ impl Parser {
                 self.max = Some([hi; 3]);
             }
             other => {
-                let shown: String = other.chars().take(40).collect();
-                return Err(syntax(format!("unsupported keyword {shown:?}")));
+                return Err(syntax(format!("unsupported keyword {:?}", shown(other))));
             }
         }
         Ok(())
@@ -518,6 +521,11 @@ impl Parser {
     }
 }
 
+/// As much of `s`, from a file that may be anything, as an error message shows.
+fn shown(s: &str) -> &str {
+    s.char_indices().nth(40).map_or(s, |(end, _)| &s[..end])
+}
+
 fn strip_comment(s: &str) -> &str {
     s.split_once('#').map_or(s, |(before, _)| before).trim()
 }
@@ -538,7 +546,7 @@ fn parse_numbers(s: &str, line: usize) -> Result<Vec<f64>, CubeError> {
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| CubeError::Syntax {
                     line,
-                    message: format!("invalid number {token:?}"),
+                    message: format!("invalid number {:?}", shown(token)),
                 })
         })
         .collect()
@@ -849,6 +857,8 @@ mod tests {
             b"\0\0\0\x14ftypqt  \n\xff\xd8",
             b"0.1 0.2 0.3\n",
             b"\0",
+            b"0\0\0\0",
+            b"-----",
         ] {
             let e = CubeLut::read(BufReader::new(Endless(bytes, 0)), io).unwrap_err();
             assert!(
@@ -859,6 +869,28 @@ mod tests {
                 "{e}"
             );
             assert!(e.to_string().len() < 200, "{e}");
+        }
+    }
+
+    /// The export shows these messages.
+    #[test]
+    fn errors_show_only_the_start_of_what_is_wrong() {
+        let long = "9\u{1}é".repeat(10_000);
+        for text in [
+            long.clone(),
+            format!("x{long}"),
+            format!("LUT_3D_SIZE {long}"),
+            format!("DOMAIN_MIN 0 0 {long}"),
+            format!("LUT_1D_SIZE 2\n0 0 {long}"),
+            format!("LUT_1D_SIZE 2\n0 0 0\nx{long}"),
+        ] {
+            let e = CubeLut::parse(&text).unwrap_err();
+            let line = text.lines().count();
+            assert!(
+                matches!(e, CubeError::Syntax { line: l, .. } if l == line),
+                "{e}"
+            );
+            assert!(e.to_string().len() < 300, "{e}");
         }
     }
 
