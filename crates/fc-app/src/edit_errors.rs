@@ -208,6 +208,13 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
              Framecut supports.",
             longest_hours()
         ),
+        EditError::Overflow => "That would put a clip at a time too finely divided to keep \
+                                exactly. Move or trim it by whole frames first."
+            .to_string(),
+        EditError::TooComplex { limit, .. } => format!(
+            "A clip can't hold that much: with more than {limit} effects, or settings nested \
+             that deep, the project could not be saved."
+        ),
         other => format!("{}: {other}", edit.label()),
     }
 }
@@ -525,5 +532,17 @@ mod tests {
              what Framecut supports."
         );
         assert_eq!(longest_hours(), "18,641");
+
+        let text = edit_error_text(&edit, &EditError::Overflow, &f.names());
+        assert!(
+            text.ends_with("Move or trim it by whole frames first."),
+            "{text}"
+        );
+        let e = EditError::TooComplex {
+            what: "operations on a clip",
+            limit: 1000,
+        };
+        let text = edit_error_text(&edit, &e, &f.names());
+        assert!(text.contains("more than 1000 effects"), "{text}");
     }
 }

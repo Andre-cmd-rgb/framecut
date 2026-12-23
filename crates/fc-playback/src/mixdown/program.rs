@@ -208,7 +208,7 @@ impl Program {
             });
             let Some(compiled) = source
                 .as_ref()
-                .and_then(|(source, start)| compile_part(&part, source, *start))
+                .map(|(source, start)| compile_part(&part, source, *start))
                 .filter(|p| !inaudible(&p.map, rate))
             else {
                 continue;
@@ -249,14 +249,13 @@ impl Program {
     }
 }
 
-fn compile_part(part: &AudioPart, source: &Arc<Source>, start: Time) -> Option<Part> {
-    let read_from = start.checked_add(part.source.start).ok()?;
-    Some(Part {
+fn compile_part(part: &AudioPart, source: &Arc<Source>, start: Time) -> Part {
+    Part {
         source: Arc::clone(source),
         timeline: part.timeline.clone(),
         map: SourceMap::new(
             part.timeline.start,
-            read_from,
+            start + part.source.start,
             part.speed,
             source.format.sample_rate,
         ),
@@ -265,5 +264,5 @@ fn compile_part(part: &AudioPart, source: &Arc<Source>, start: Time) -> Option<P
             rise: part.envelope.rise.map(ramp),
             fall: part.envelope.fall.map(ramp),
         },
-    })
+    }
 }

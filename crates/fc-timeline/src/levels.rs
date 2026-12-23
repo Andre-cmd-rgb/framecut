@@ -294,8 +294,13 @@ impl LevelKind {
     }
 
     /// Stores `level`, editing the operation in place so its unknown params and fields are
-    /// kept. A level at the default removes an operation that holds nothing else.
+    /// kept. A level at the default removes an operation that holds nothing else, unless a
+    /// later one of its kind would set the level then.
     pub(crate) fn write(&self, operations: &mut Vec<Operation>, level: &Level) {
+        // The level the clip has already is no change, however the operation spells it.
+        if self.read(operations).is_some_and(|now| now.same(level)) {
+            return;
+        }
         let at = self.position(operations);
         let mut map = at
             .and_then(|i| operations[i].params.as_object().cloned())
@@ -308,7 +313,11 @@ impl LevelKind {
         set(&mut map, FADE_IN, fade_value(level.fade_in));
         set(&mut map, FADE_OUT, fade_value(level.fade_out));
         match at {
-            Some(i) if map.is_empty() && operations[i].extra.is_empty() => {
+            Some(i)
+                if map.is_empty()
+                    && operations[i].extra.is_empty()
+                    && self.position(&operations[i + 1..]).is_none() =>
+            {
                 operations.remove(i);
             }
             Some(i) => operations[i].params = Value::Object(map),
