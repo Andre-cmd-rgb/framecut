@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
-use fc_core::{FrameRate, Rational, Time};
+use fc_core::{FrameRate, Rational, Rounding, Time};
 
 use super::stage::{Grades, Overlay, Stage};
 use super::{HealthListener, PlaybackState, Queued, Shared, State, restart_from};
@@ -545,6 +545,8 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
     let mut not_ready: Option<(u64, u64, u64)> = None;
     // Frames of this run not shown because a title was missing, to count with the next one.
     let mut held = (0u64, 0u32, 0u32);
+    // The frame last reported while there was no device to draw it, and its run.
+    let mut told: Option<(u64, i64)> = None;
     // How long before its due time a frame is handed to the sink: recent present times.
     let mut lead = Duration::ZERO;
     loop {
@@ -620,7 +622,21 @@ pub(super) fn present_loop(shared: &Shared, titles: &TitlePrep) {
                 stop_at_end(shared, st, rate);
                 continue;
             }
-            let rest = Duration::from_secs_f64((end - now).as_secs_f64());
+            let mut rest = Duration::from_secs_f64((end - now).as_secs_f64());
+            // Only the device is missing: whoever looks at the window sees the playhead go on.
+            if st.visible {
+                let index = rate.frame_at(now, Rounding::Down).clamp(0, st.last());
+                if told != Some((st.run, index)) {
+                    told = Some((st.run, index));
+                    let listener = st.listener.clone();
+                    drop(st);
+                    if let Some(l) = listener {
+                        l(rate.time_of_frame(index), PlaybackState::Playing);
+                    }
+                    continue;
+                }
+                rest = rest.min(until(rate.time_of_frame(index + 1), now));
+            }
             let look = shared.clock.look_within();
             wait(shared, st, Some(look.map_or(rest, |l| rest.min(l))));
             continue;

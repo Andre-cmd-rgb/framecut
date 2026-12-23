@@ -1377,4 +1377,40 @@ mod tests {
         assert!(!timeline.supports_rate(Rational::from_int(2)));
         assert!(!timeline.supports_rate(-Rational::ONE));
     }
+
+    /// While the device is lost the clock and the sound go on, so the playhead must too.
+    #[test]
+    fn the_playhead_moves_on_without_a_device() {
+        let sink = Arc::new(FragileSink::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let positions = recorder(&hub.routing, Slot::Timeline);
+        let rate = FrameRate::FPS_24;
+        let timeline = hub.transport(Slot::Timeline);
+        timeline.load(Program::Timeline(color(rate, 0, 24 * 60)));
+        timeline.activate();
+        timeline.play(Rational::ONE);
+        std::thread::sleep(Duration::from_millis(300));
+        sink.broken.store(true, Ordering::SeqCst);
+        let redraw = lock(&sink.listener).clone().expect("the engine listens");
+        redraw();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(hub.engine.device_loss().is_some());
+        let _ = positions.try_iter().count();
+        std::thread::sleep(Duration::from_secs(1));
+        let told = positions.try_iter().count();
+        assert!(told > 0, "none in a second, at {:?}", hub.engine.position());
+    }
 }
