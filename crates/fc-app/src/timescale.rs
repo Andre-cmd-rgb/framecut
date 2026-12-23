@@ -49,6 +49,11 @@ impl TimeScale {
         (self.frames_f64(time) - self.scroll_frames) * self.px_per_frame
     }
 
+    /// Where what `was` had at `x` is now, after a scroll or a zoom.
+    pub fn x_from(&self, was: &TimeScale, x: f64) -> f64 {
+        (x / was.px_per_frame + was.scroll_frames - self.scroll_frames) * self.px_per_frame
+    }
+
     /// Width of a duration in pixels.
     pub fn width_of(&self, duration: Time) -> f64 {
         self.frames_f64(duration) * self.px_per_frame
@@ -288,6 +293,19 @@ mod tests {
         assert_eq!(s.px_per_frame, MAX_PX_PER_FRAME);
         s.zoom_around(1e-12, 0.0, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, MIN_PX_PER_FRAME);
+    }
+
+    /// A clip held by the mouse stays under it while the wheel scrolls and zooms.
+    #[test]
+    fn a_place_is_found_again_after_a_scroll_and_a_zoom() {
+        let was = TimeScale::new(FrameRate::FPS_24);
+        let mut now = was;
+        now.scroll_by_px(500.0);
+        assert_eq!(now.x_from(&was, 300.0), -200.0);
+        now.zoom_around(2.0, 40.0, MIN_PX_PER_FRAME);
+        let place = was.x_of(secs(7));
+        assert!((now.x_from(&was, place) - now.x_of(secs(7))).abs() < 1e-9);
+        assert_eq!(now.x_from(&now, 12.0), 12.0);
     }
 
     /// Zoom to fit stopped at 18 minutes of 60 fps in 1300 px: the rest of the film stayed out

@@ -1276,6 +1276,7 @@ impl Render for Workspace {
         let layout = self.fitted_layout(window);
         self.frame_layout = layout;
         self.follow_held_tool(window, cx);
+        self.follow_held_clip(window, cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.

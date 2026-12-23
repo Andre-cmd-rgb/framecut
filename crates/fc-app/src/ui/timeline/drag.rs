@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use fc_core::{ClipId, Rounding, Time, TrackId};
 use fc_timeline::{Edit, Sequence, TransitionId};
-use gpui::{Context, Modifiers, MouseDownEvent, Pixels, Point, Window};
+use gpui::{Context, Modifiers, MouseDownEvent, Pixels, Point, Window, px};
 
 use super::DRAG_START_PX;
 use super::edge::{EdgeDrag, EdgeKind};
@@ -17,7 +17,7 @@ use super::tool_drag::ToolDrag;
 use super::trim_view::TrimView;
 use super::trims::EditMode;
 use crate::edit_preview::PreviewCache;
-use crate::timescale::{snap_range, snap_to, snap_to_frame};
+use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
 use crate::workspace::Workspace;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +79,8 @@ pub struct EditUi {
     pub(super) revision: u64,
     /// What the drag snaps to, collected when it starts.
     pub(super) targets: Vec<Time>,
+    /// What was in view when a clip or an edge was last moved with the pointer.
+    held_in: Option<TimeScale>,
     /// Linked clips follow the drag: linked selection as it was when it started, so that it
     /// ends as it was shown.
     linked: bool,
@@ -117,6 +119,7 @@ impl EditUi {
         self.limit = None;
         self.snapped = None;
         self.targets.clear();
+        self.held_in = None;
         self.revision += 1;
     }
 
@@ -200,6 +203,7 @@ impl Workspace {
         } else if !toggle {
             self.tl.edit.targets = self.snap_targets(&moving);
             self.tl.edit.linked = self.tl.linked;
+            self.tl.edit.held_in = Some(self.tl.scale);
             self.tl.drag = Some(TimelineDrag::Move {
                 clip,
                 start: e.position,
@@ -227,6 +231,7 @@ impl Workspace {
         };
         self.tl.edit.targets = self.snap_targets(&moving);
         self.tl.edit.linked = self.tl.linked;
+        self.tl.edit.held_in = Some(self.tl.scale);
         self.tl.drag = Some(TimelineDrag::Edge(drag));
         cx.notify();
     }
@@ -318,6 +323,35 @@ impl Workspace {
             let edit = self.drag_edit();
             self.preview_edit(edit.as_ref(), cx);
         }
+    }
+
+    /// The timeline moved under a clip or an edge the mouse holds (the wheel, a zoom, playback):
+    /// what is held stays under the pointer. So a clip can be taken further than what is in
+    /// view. Called once per drawn frame.
+    pub(crate) fn follow_held_clip(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let now = self.tl.scale;
+        let Some(was) = self.tl.edit.held_in.filter(|was| *was != now) else {
+            return;
+        };
+        self.tl.edit.held_in = Some(now);
+        let left = self.tl.lanes.get().left();
+        // Not before it is dragged: a click while the timeline still glides moves nothing. A
+        // slip moves what is inside the clip, not the clip.
+        let start = match &mut self.tl.drag {
+            Some(TimelineDrag::Move {
+                start,
+                active: true,
+                ..
+            }) => &mut start.x,
+            Some(TimelineDrag::Edge(drag))
+                if drag.active && !matches!(drag.kind, EdgeKind::Slip { .. }) =>
+            {
+                &mut drag.start_x
+            }
+            _ => return,
+        };
+        *start = left + px(now.x_from(&was, f64::from(f32::from(*start - left))) as f32);
+        self.timeline_drag_move(window.mouse_position(), window.modifiers(), cx);
     }
 
     /// The edge follows the pointer as far as the model allows; past that it stays, and the
