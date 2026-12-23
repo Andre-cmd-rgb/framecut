@@ -101,7 +101,7 @@ fn in_any_order(rig: impl Fn() -> (Rig, Option<Timer>)) -> usize {
         for round in 0..6 {
             let mut done = Vec::new();
             for _ in 0..25 {
-                let what = random.below(16);
+                let what = random.below(17);
                 let at = RATE.time_of_frame(random.below(115) as i64);
                 done.push((what, at));
                 match what {
@@ -125,6 +125,7 @@ fn in_any_order(rig: impl Fn() -> (Rig, Option<Timer>)) -> usize {
                         r.engine
                             .set_profile(if small { constrained() } else { profile() });
                     }
+                    15 => r.engine.step(random.below(5) as i64 - 2),
                     _ => {
                         r.engine.set_video_visible(random.below(3) > 0);
                         let clip = now.first_clip();
@@ -180,6 +181,7 @@ fn in_any_order(rig: impl Fn() -> (Rig, Option<Timer>)) -> usize {
             wait_until("an answer to the last request", || {
                 r.engine.last_interaction().is_some_and(answered)
             });
+            assert_eq!(r.engine.shared.lock().request, None);
         }
         for (n, layers) in r.screen.plans.lock().unwrap().iter() {
             let drawn = ungraded(layers);
