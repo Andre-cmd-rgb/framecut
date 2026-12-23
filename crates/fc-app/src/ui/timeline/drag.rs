@@ -1,7 +1,7 @@
 //! Drags of clips and edges. A drag shows what it would do and applies exactly one edit when
 //! it ends, so it is one undo step; cancelled, it leaves no trace.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use fc_core::{ClipId, Rounding, Time, TrackId};
@@ -12,12 +12,15 @@ use super::DRAG_START_PX;
 use super::edge::{EdgeDrag, EdgeKind};
 use super::headers::Renaming;
 use super::lanes::LaneTrack;
+use super::media_drag::MediaDrag;
+use super::move_drag::{Block, Blocked, landing};
 use super::scrub::Scrub;
 use super::tool_drag::ToolDrag;
 use super::trim_view::TrimView;
 use super::trims::EditMode;
 use crate::edit_preview::PreviewCache;
-use crate::timescale::{TimeScale, snap_range, snap_to, snap_to_frame};
+use crate::selection::with_partners;
+use crate::timescale::{TimeScale, snap_edges, snap_to, snap_to_frame};
 use crate::workspace::Workspace;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,17 +34,24 @@ pub enum TimelineDrag {
         delta: Time,
         track: TrackId,
         target: TrackId,
-        /// The clip and, with linked selection, its partners.
+        /// The clip and, with linked selection, its partners; with several selected, all of
+        /// them.
         moving: Vec<ClipId>,
+        /// The first start among them.
+        first: Time,
+        /// Those selected with it, when there are any.
+        block: Option<Block>,
         active: bool,
     },
     Edge(EdgeDrag),
     /// A row of the Toolbox.
     Tool(ToolDrag),
+    /// Clips from the media browser or the source viewer.
+    Media(MediaDrag),
 }
 
 impl TimelineDrag {
-    /// A clip, an edge or a tool is held (not the playhead).
+    /// A clip, an edge, a tool or media is held (not the playhead).
     pub(super) fn edits(&self) -> bool {
         *self != TimelineDrag::Playhead
     }
@@ -54,7 +64,7 @@ impl TimelineDrag {
             TimelineDrag::Edge(drag) => {
                 drag.active && !matches!(drag.kind, EdgeKind::Transition { .. })
             }
-            TimelineDrag::Move { .. } | TimelineDrag::Tool(_) => false,
+            TimelineDrag::Move { .. } | TimelineDrag::Tool(_) | TimelineDrag::Media(_) => false,
         }
     }
 }
@@ -81,6 +91,8 @@ pub struct EditUi {
     preview: PreviewCache,
     /// Its result, for edges and transitions (a moved clip is drawn over the project's).
     pub(super) shown: Option<Shown>,
+    /// The clips it would add from the media browser, drawn as selected.
+    pub(super) placed: Vec<ClipId>,
     /// Transitions it would remove, drawn as going.
     pub(super) removing: Vec<TransitionId>,
     /// Why it goes no further, while the pointer is past the limit.
@@ -128,6 +140,7 @@ impl EditUi {
     fn end(&mut self) {
         self.preview.clear();
         self.shown = None;
+        self.placed.clear();
         self.removing.clear();
         self.limit = None;
         self.snapped = None;
@@ -173,6 +186,7 @@ impl Workspace {
     /// What a dragged clip or edge snaps to: the edges of clips not in `except`, transitions
     /// not on them, the playhead, the timeline's marks and zero.
     pub(super) fn snap_targets(&self, except: &[ClipId]) -> Vec<Time> {
+        let except: HashSet<ClipId> = except.iter().copied().collect();
         let mut v = vec![Time::ZERO, self.playhead];
         v.extend(self.timeline_marks.mark_in);
         v.extend(self.timeline_marks.mark_out);
@@ -221,12 +235,19 @@ impl Workspace {
             self.edit_title_text(window, cx);
             return;
         }
-        let moving = self.group(clip);
+        let group = self.group(clip);
         let (orig_start, track_id) = (c.timeline_start, track.id());
         self.select_clip(clip, toggle, cx);
         if !toggle && self.tl.edit.mode == EditMode::Trim {
-            self.start_edge(EdgeKind::Slip { clip }, moving, e, cx);
+            self.start_edge(EdgeKind::Slip { clip }, group, e, cx);
         } else if !toggle {
+            let seq = self.sequence();
+            let selected = self.selection.clips();
+            let together = with_partners(seq, self.tl.linked, selected);
+            let block = Block::new(seq, clip, &group, selected, &together);
+            let moving = block.as_ref().map_or(group, |_| together);
+            let starts = seq.clips_of(&moving).into_iter();
+            let first = starts.map(|(_, c)| c.timeline_start).min();
             self.tl.edit.targets = self.snap_targets(&moving);
             self.tl.edit.linked = self.tl.linked;
             self.tl.edit.held_in = Some((self.tl.scale, self.tl.scroll_y));
@@ -238,6 +259,8 @@ impl Workspace {
                 track: track_id,
                 target: track_id,
                 moving,
+                first: first.unwrap_or(orig_start),
+                block,
                 active: false,
             });
         }
@@ -275,6 +298,7 @@ impl Workspace {
             Some(TimelineDrag::Move { .. }) => self.clip_drag_move(pos, modifiers, cx),
             Some(TimelineDrag::Edge(_)) => self.edge_drag_move(pos.x, modifiers, cx),
             Some(TimelineDrag::Tool(_)) => self.tool_drag_move(pos, modifiers, cx),
+            Some(TimelineDrag::Media(_)) => self.media_drag_move(pos, modifiers, cx),
         }
     }
 
@@ -285,7 +309,8 @@ impl Workspace {
             orig_start,
             track,
             target,
-            moving,
+            first,
+            block,
             active,
             ..
         }) = &self.tl.drag
@@ -299,56 +324,71 @@ impl Workspace {
         }
         let seq = self.sequence();
         let Some(c) = seq.clip(*clip) else { return };
-        let earliest = moving
-            .iter()
-            .filter_map(|id| seq.clip(*id))
-            .map(|c| c.timeline_start)
-            .min()
-            .unwrap_or(*orig_start);
         let frames = self.tl.scale.frames_for_dx(f64::from(f32::from(d.x)));
         let mut new_start = *orig_start + rate.time_of_frame(frames);
         let mut snapped = None;
         // Alt flips snapping while it is held.
         if self.tl.snapping != modifiers.alt {
-            let (to, hit) = snap_range(
-                new_start,
-                c.duration,
-                &self.tl.edit.targets,
-                self.snap_threshold(),
-            );
-            new_start = snap_to_frame(to, rate, Rounding::Nearest);
-            snapped = hit;
+            // The clip's own edges, then those of all that moves with it.
+            let mut edges = vec![*orig_start, c.timeline_end()];
+            edges.extend(block.iter().flat_map(|b| [b.start, b.end]));
+            let moved = new_start - *orig_start;
+            edges.iter_mut().for_each(|t| *t += moved);
+            let threshold = self.snap_threshold();
+            let hit = snap_edges(&edges, &self.tl.edit.targets, threshold);
+            let by = hit.map_or(Time::ZERO, |(by, _)| by);
+            new_start = snap_to_frame(new_start + by, rate, Rounding::Nearest);
+            snapped = hit.map(|(_, target)| target);
         }
         // Nothing that moves may start before zero.
-        let min_delta = -(earliest - Time::ZERO);
+        let min_delta = -(*first - Time::ZERO);
         let mut delta = new_start - *orig_start;
         if delta < min_delta {
             (delta, snapped) = (min_delta, None);
         }
         let kind = seq.track(*track).map(|t| t.kind());
-        let new_target = match self.row_at_y(pos.y) {
-            Some((id, k))
-                if Some(k) == kind && !seq.track(id).is_some_and(|t| t.flags().locked) =>
-            {
-                id
-            }
-            _ => *target,
+        let over = self.row_at_y(pos.y).filter(|(_, k)| Some(*k) == kind);
+        let (new_target, blocked) = match (over, block) {
+            (Some((id, _)), Some(block)) => match block.fits(seq, *track, id) {
+                Ok(()) => (id, None),
+                Err(why) => (*target, Some(why)),
+            },
+            (Some((id, _)), None) if !seq.track(id).is_some_and(|t| t.flags().locked) => (id, None),
+            _ => (*target, None),
         };
+        let why = blocked.map(|b| match b {
+            Blocked::NoTrack => "Not every selected clip has a track to go to there.".to_string(),
+            Blocked::Locked(id) => format!(
+                "{} is locked. Unlock it to move the selected clips there.",
+                crate::names::track_title(seq, id)
+            ),
+        });
         let Some(TimelineDrag::Move {
             delta: dl,
             target: tg,
+            block,
             active: ac,
             ..
         }) = &mut self.tl.drag
         else {
             return;
         };
-        let changed = *dl != delta || *tg != new_target || !*ac || self.tl.edit.snapped != snapped;
+        let was = block
+            .as_mut()
+            .and_then(|b| std::mem::replace(&mut b.blocked, blocked));
+        let changed = *dl != delta
+            || *tg != new_target
+            || !*ac
+            || was != blocked
+            || self.tl.edit.snapped != snapped;
         (*dl, *tg, *ac) = (delta, new_target, true);
         if changed {
             self.tl.edit.snapped = snapped;
             let edit = self.drag_edit();
             self.preview_edit(edit.as_ref(), cx);
+            // What is in the way matters more than the track they don't reach.
+            let ui = &mut self.tl.edit;
+            ui.limit = ui.limit.take().or(why);
         }
     }
 
@@ -466,8 +506,10 @@ impl Workspace {
         if let Some(edit) = edit {
             self.apply_edit(edit, cx);
         }
-        if let TimelineDrag::Tool(drag) = drag {
-            self.drop_tool(drag, cx);
+        match drag {
+            TimelineDrag::Tool(drag) => self.drop_tool(drag, cx),
+            TimelineDrag::Media(drag) => self.drop_media(drag, cx),
+            _ => {}
         }
         self.restore_program();
         cx.notify();
@@ -487,6 +529,8 @@ impl Workspace {
 
     /// Puts away what `drag` was using.
     fn release_drag(&mut self, drag: &TimelineDrag) {
+        self.tl.autoscroll = None;
+        self.tl.autoscroll_over = 0.0;
         if drag.edits() {
             self.tl.edit.end();
             self.end_trim_view();
@@ -497,20 +541,29 @@ impl Workspace {
     }
 
     /// The edit the drag would apply if it ended now; `None` when that changes nothing. A tool
-    /// is dropped by [`Workspace::drop_tool`], which also shows what it added.
+    /// is dropped by [`Workspace::drop_tool`] and media by [`Workspace::drop_media`], which also
+    /// show what they added.
     pub(super) fn drag_edit(&self) -> Option<Edit> {
         let with_linked = self.tl.edit.linked;
         match self.tl.drag.as_ref()? {
-            TimelineDrag::Playhead | TimelineDrag::Tool(_) => None,
+            TimelineDrag::Playhead | TimelineDrag::Tool(_) | TimelineDrag::Media(_) => None,
+            TimelineDrag::Move { active: false, .. } => None,
+            TimelineDrag::Move {
+                delta,
+                track,
+                target,
+                moving,
+                block: Some(block),
+                ..
+            } => block.edit(self.sequence(), moving, *delta, *track, *target),
             &TimelineDrag::Move {
                 clip,
                 orig_start,
                 delta,
                 track,
                 target,
-                active,
                 ..
-            } => (active && (delta != Time::ZERO || target != track)).then(|| Edit::Move {
+            } => (delta != Time::ZERO || target != track).then(|| Edit::Move {
                 clip,
                 to: orig_start + delta,
                 track: (target != track).then_some(target),
@@ -527,6 +580,7 @@ impl Workspace {
         self.refresh_lane_cache();
         let ui = &mut self.tl.edit;
         (ui.shown, ui.limit) = (None, None);
+        ui.placed.clear();
         ui.removing.clear();
         ui.revision += 1;
         cx.notify();
@@ -536,16 +590,52 @@ impl Workspace {
             .preview
             .get(&self.project, generation, self.seq, edit)
             .clone();
+        let moves = matches!(self.tl.drag, Some(TimelineDrag::Move { .. }));
         match result {
             Ok((seq, created)) => {
                 self.tl.edit.removing = created.removed_transitions;
-                if !matches!(edit, Edit::Move { .. }) {
-                    let tracks = self.tl.cache.preview(self.sequence(), &seq);
+                if moves {
+                    let (along, _) = self.moved_transitions();
+                    self.tl.edit.removing.retain(|id| !along.contains_key(id));
+                } else {
+                    let base = self.sequence();
+                    let mut tracks = self.tl.cache.preview(base, &seq);
+                    // A new track is drawn on its strip: another row would move the ones there
+                    // are.
+                    tracks.retain(|t| base.track(t.id).is_some());
+                    if matches!(self.tl.drag, Some(TimelineDrag::Media(_))) {
+                        self.tl.edit.placed = created.clips;
+                    }
                     self.tl.edit.shown = Some(Shown { seq, tracks });
                 }
             }
             Err(e) => self.tl.edit.limit = Some(self.edit_error_text(edit, &e, cx)),
         }
+    }
+
+    /// The transitions that go along with the clips being moved, each with the track it lands
+    /// on, and how much later all of them are.
+    pub(super) fn moved_transitions(&self) -> (HashMap<TransitionId, TrackId>, Time) {
+        let Some(TimelineDrag::Move {
+            delta,
+            track,
+            target,
+            moving,
+            block: Some(block),
+            active: true,
+            ..
+        }) = &self.tl.drag
+        else {
+            return (HashMap::new(), Time::ZERO);
+        };
+        let seq = self.sequence();
+        let landing = landing(seq, *track, *target);
+        let mut out = HashMap::new();
+        for (on, tr) in block.kept(seq, moving, track != target) {
+            let to = landing.get(&on).filter(|_| block.crosses(tr.from));
+            out.insert(tr.id, to.copied().unwrap_or(on));
+        }
+        (out, *delta)
     }
 
     /// The sequence on screen: as the edit in progress would leave it, else the project's.
@@ -566,18 +656,23 @@ impl Workspace {
         if let Some(TimelineDrag::Move {
             clip,
             delta,
+            track,
             target,
             moving,
+            block,
             active: true,
             ..
         }) = &self.tl.drag
         {
+            let landing = landing(self.sequence(), *track, *target);
             for id in moving {
                 if let Some((on, c)) = self.tl.cache.place(*id) {
+                    let crosses = id == clip || block.as_ref().is_some_and(|b| b.crosses(*id));
+                    let to = landing.get(&on.id).filter(|_| crosses);
                     out.insert(
                         *id,
                         Placement {
-                            track: if id == clip { *target } else { on.id },
+                            track: to.copied().unwrap_or(on.id),
                             start: c.start + *delta,
                             duration: c.duration,
                         },

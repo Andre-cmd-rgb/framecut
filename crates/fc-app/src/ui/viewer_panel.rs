@@ -311,7 +311,8 @@ impl Workspace {
             ),
             ViewerMode::Timeline if self.sequence().duration() <= Time::ZERO => (
                 None,
-                "The timeline is empty. Select a clip and press E to add it.".to_string(),
+                "The timeline is empty. Drag a clip onto it, or select one and press E."
+                    .to_string(),
             ),
             _ => (
                 Some(picture_timecode(time, rate)),
@@ -324,11 +325,20 @@ impl Workspace {
                 ),
             ),
         };
+        // The clip shown can be dragged onto the timeline, as its row in the browser can.
+        let held = self.selected_media;
+        let held = held.filter(|_| mode == ViewerMode::Source && self.page == Page::Edit);
         let video = div()
             .flex_1()
             .min_h_0()
             .relative()
             .bg(theme.viewer_bg)
+            .when_some(held, |d, clip| {
+                let press = cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.hold_media(vec![clip], None, e, cx);
+                });
+                d.cursor_grab().on_mouse_down(MouseButton::Left, press)
+            })
             .flex()
             .flex_col()
             .items_center()

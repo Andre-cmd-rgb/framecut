@@ -11,16 +11,13 @@ use std::collections::{HashMap, HashSet};
 
 use fc_core::{ClipId, MediaId, Time};
 
+use super::moves::MoveRun;
 use super::ripple::RippleRun;
-use super::{
-    Created, Cx, Edit, add_transitions, apply_checked, apply_in_place, check_time, slipped,
-};
+use super::{Created, Cx, Edit, add_transitions, apply_checked, apply_in_place, slipped};
+use crate::EditError;
 use crate::model::{Clip, LinkGroup, MediaRef, Sequence, Track};
 use crate::transition::{Transition, TransitionId};
-use crate::validate::{
-    check_clip_shape, check_handles, check_head, check_locks, check_sequence, check_tail,
-};
-use crate::{EditError, math};
+use crate::validate::{check_handles, check_head, check_locks, check_sequence, check_tail};
 
 /// Applies `edits` in order; each sees what the ones before it did. On an error `cx.seq` may
 /// have changed; the caller discards it.
@@ -88,7 +85,8 @@ fn apply_run(cx: &mut Cx<'_>, edits: &[Edit], created: &mut Created) -> usize {
             return edits.len();
         }
         Edit::RippleDelete { .. } => RippleRun::new(cx.seq).map(|r| Box::new(r) as _),
-        Edit::Move { .. } | Edit::Slip { .. } | Edit::RemoveTransition { .. } => {
+        Edit::Move { .. } => MoveRun::new(cx.seq, edits).map(|r| Box::new(r) as _),
+        Edit::Slip { .. } | Edit::RemoveTransition { .. } => {
             Some(Box::new(InPlace::new(cx.seq, cx.media)))
         }
         _ => None,
@@ -195,32 +193,6 @@ impl<'a> InPlace<'a> {
         Some(id)
     }
 
-    /// Moves `members` by `delta`. `None`, with nothing changed, if one would leave its place
-    /// between its neighbors.
-    fn shift(&mut self, members: &[Place], delta: Time) -> Option<()> {
-        let mut starts = Vec::with_capacity(members.len());
-        for &m in members {
-            starts.push(math::add(self.clip(m).timeline_start, delta).ok()?);
-        }
-        for (&(ti, ci), start) in members.iter().zip(&mut starts) {
-            let clip = &mut self.seq.track_mut(ti).clips[ci];
-            std::mem::swap(&mut clip.timeline_start, start);
-        }
-        let fits = |&(ti, ci): &Place| {
-            let clips = &self.seq.tracks[ti].clips;
-            check_clip_shape(&clips[ci]).is_ok()
-                && (ci == 0 || meets(&clips[ci - 1], &clips[ci]).is_some())
-                && (clips.get(ci + 1)).is_none_or(|next| meets(&clips[ci], next).is_some())
-        };
-        if members.iter().all(fits) {
-            return Some(());
-        }
-        for (&(ti, ci), start) in members.iter().zip(starts) {
-            self.seq.track_mut(ti).clips[ci].timeline_start = start;
-        }
-        None
-    }
-
     /// Slips `members` by `delta`. `None`, with nothing changed, if one can't.
     fn slip(&mut self, members: &[Place], delta: Time) -> Option<()> {
         let mut other = Vec::with_capacity(members.len());
@@ -258,40 +230,9 @@ impl<'a> InPlace<'a> {
     }
 }
 
-/// Whether `next` starts where `clip` ends; `None` if it starts earlier.
-fn meets(clip: &Clip, next: &Clip) -> Option<bool> {
-    let end = clip.try_end().ok()?;
-    (end <= next.timeline_start).then_some(end == next.timeline_start)
-}
-
 impl Run for InPlace<'_> {
     fn step(&mut self, edit: &Edit, removed: &mut Vec<TransitionId>) -> Option<()> {
         match edit {
-            Edit::Move {
-                clip,
-                to,
-                track,
-                with_linked,
-            } => {
-                check_time(*to).ok()?;
-                let members = self.members(*clip, *with_linked)?;
-                let &(ti, ci) = self.clips.get(clip)?;
-                if track.is_some_and(|t| t != self.seq.tracks[ti].id) {
-                    return None;
-                }
-                let delta = math::sub(*to, self.clip((ti, ci)).timeline_start).ok()?;
-                self.shift(&members, delta)?;
-                for &(ti, ci) in &members {
-                    // The cuts at both of its ends.
-                    for ci in ci.saturating_sub(1)..=ci {
-                        let clips = &self.seq.tracks[ti].clips;
-                        let next = clips.get(ci + 1);
-                        if next.and_then(|next| meets(&clips[ci], next)) != Some(true) {
-                            removed.extend(self.remove_cut((ti, ci)));
-                        }
-                    }
-                }
-            }
             Edit::Slip {
                 clip,
                 delta,

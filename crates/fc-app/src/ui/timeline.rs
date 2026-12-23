@@ -19,8 +19,11 @@ mod chips;
 mod drag;
 mod edge;
 mod headers;
+mod held;
 mod lanes;
 mod marks;
+mod media_drag;
+mod move_drag;
 mod paint;
 mod scrub;
 mod tool_drag;
@@ -67,7 +70,7 @@ use drag::Placement;
 pub use drag::{EditUi, TimelineDrag};
 use headers::{OFF, is_off};
 pub use lanes::LaneCache;
-use lanes::{LaneClip, LaneTrack, drawn_transitions, visible};
+use lanes::{LaneClip, LaneTrack, LaneTransition, drawn_transitions, visible};
 use paint::{
     ClipBox, ClipPaint, LaneColors, LanePixel, LanesPaint, Promote, RowPaint, Target, clip_box,
     paint_lanes, paint_ruler, prepaint_lanes,
@@ -581,11 +584,20 @@ impl Workspace {
         let width = self.track_area_width(window);
         let scale = self.tl.scale;
         let placements = self.drag_placements();
+        let (moved, moved_by) = self.moved_transitions();
+        // In frames of the sequence that is drawn: the first shot held over it may give it
+        // another rate.
+        let frames = self.shown_sequence().frame_rate().as_f64() / scale.rate.as_f64();
         let margin = CULL_MARGIN_PX / scale.px_per_frame;
-        let from = scale.scroll_frames - margin;
-        let to = scale.scroll_frames + width / scale.px_per_frame + margin;
+        let from = (scale.scroll_frames - margin) * frames;
+        let to = (scale.scroll_frames + width / scale.px_per_frame + margin) * frames;
+        // Clips held over the lanes are what is selected once they are dropped.
+        let selected = match self.tl.edit.placed.as_slice() {
+            [] => self.selection.clips(),
+            placed => placed,
+        };
         let values = Values {
-            selected: self.selection.clips().iter().copied().collect(),
+            selected: selected.iter().copied().collect(),
             live: self.live_sequence().map_or_else(HashMap::new, |live| {
                 self.tl.cache.live_extras(self.sequence(), live)
             }),
@@ -694,33 +706,39 @@ impl Workspace {
             }
             let before = known.iter().find(|t| t.id == track.id);
             let removing = &self.tl.edit.removing;
+            // Those between dragged clips go with them.
+            let along: Vec<LaneTransition> = (tracks.iter().filter(|_| !moved.is_empty()))
+                .flat_map(|t| &t.transitions)
+                .filter(|tr| moved.get(&tr.id) == Some(&track.id))
+                .map(|tr| tr.moved(moved_by, scale.rate))
+                .collect();
+            let here = drawn_transitions(track, before.map(Rc::as_ref), removing, from, to);
+            let here = here.filter(|(tr, _)| !moved.contains_key(&tr.id));
             let mut ticks = LaneTicks::default();
-            chips.extend(
-                drawn_transitions(track, before.map(Rc::as_ref), removing, from, to).filter_map(
-                    |(tr, removed)| {
-                        let look = if removed {
-                            ChipLook::Removed
-                        } else if selected_chip == Some(tr.id) {
-                            ChipLook::Selected
-                        } else {
-                            ChipLook::Normal
-                        };
-                        let interactive = !dragging && !flags.locked;
-                        ChipPaint::new(
-                            tr,
-                            &scale,
-                            track.kind,
-                            top,
-                            h,
-                            width,
-                            look,
-                            dim,
-                            interactive,
-                        )
-                        .filter(|chip| !ticks.crowded(chip))
-                    },
-                ),
-            );
+            chips.extend(here.chain(along.iter().map(|tr| (tr, false))).filter_map(
+                |(tr, removed)| {
+                    let look = if removed {
+                        ChipLook::Removed
+                    } else if selected_chip == Some(tr.id) {
+                        ChipLook::Selected
+                    } else {
+                        ChipLook::Normal
+                    };
+                    let interactive = !dragging && !flags.locked;
+                    ChipPaint::new(
+                        tr,
+                        &scale,
+                        track.kind,
+                        top,
+                        h,
+                        width,
+                        look,
+                        dim,
+                        interactive,
+                    )
+                    .filter(|chip| !ticks.crowded(chip))
+                },
+            ));
             rows.push(RowPaint {
                 track: track.id,
                 top,
@@ -757,7 +775,7 @@ impl Workspace {
                 .overflow_hidden()
                 .text_size(px(TEXT_SMALL))
                 .text_color(theme.text_dim)
-                .child("Select a clip in Media, mark")
+                .child("Drag clips here from Media, or select one, mark")
                 .child(keycap(
                     keys(commands::command_for::<commands::MarkIn>()),
                     &theme,
@@ -771,7 +789,7 @@ impl Workspace {
                     keys(commands::command_for::<commands::AppendToTimeline>()),
                     &theme,
                 ))
-                .child("to append it here")
+                .child("to append it")
         });
 
         let painted = Rc::new(LanesPaint {
@@ -960,8 +978,9 @@ impl Workspace {
         // panel too short for them scrolls.
         let lanes_h = height - HEADER - RULER_H - 1.0;
         self.tl.row_fill = self.row_fill_for(lanes_h);
-        // The strip for a new track moves the tracks down, but doesn't change their height.
-        self.tl.view_h = (lanes_h - self.new_track_strip_height()).max(0.0);
+        // The strips for new tracks move the tracks down, but don't change their height.
+        let (over, under) = self.track_strips();
+        self.tl.view_h = (lanes_h - over - under).max(0.0);
         let content = self.rows_height();
         self.tl.scroll_y = clamp_scroll(self.tl.scroll_y, content, self.tl.view_h);
         self.refresh_lane_cache();
@@ -1055,6 +1074,7 @@ impl Workspace {
             .divider_handle(DividerKind::TrackHeaders, cx)
             .left(px(header_w - 4.0))
             .w(px(5.));
+        let (new_video, new_audio) = self.new_track_strips(theme);
         let tracks = div()
             .flex_1()
             .min_h_0()
@@ -1062,8 +1082,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(ruler_row)
-            .children(self.new_track_strip(theme))
+            .children(new_video)
             .child(body)
+            .children(new_audio)
             .child(resize);
 
         let cache = &self.tl.cache;

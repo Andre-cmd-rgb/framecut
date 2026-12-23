@@ -133,6 +133,19 @@ pub fn long_film(shots: usize) -> Project {
     p
 }
 
+/// Repeatable numbers from 0, below the one asked for.
+pub struct Dice(pub u64);
+
+impl Dice {
+    pub fn roll(&mut self, n: i64) -> i64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ((self.0 >> 33) as i64) % n
+    }
+}
+
 /// A fresh folder under the system temp dir, removed on drop.
 pub struct TempDir(PathBuf);
 
@@ -392,7 +405,7 @@ fn write_project(dir: &Path, names: &[&str]) {
             audio: item.has_audio,
         };
         let seq = project.sequence(0).expect("a sequence");
-        let edits = placement(seq, &[(streams, part)], Place::Append).expect("open tracks");
+        let edits = placement(seq, &[(streams, part)], None, Place::Append).expect("open tracks");
         for edit in edits {
             project.apply(0, edit).expect("place a sample");
         }

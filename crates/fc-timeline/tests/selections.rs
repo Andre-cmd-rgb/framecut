@@ -161,10 +161,58 @@ fn select(rng: &mut Rng, seq: &Sequence, with_linked: bool) -> Vec<ClipId> {
     clips.into_iter().filter(once).map(|c| c.id).collect()
 }
 
-const KINDS: [&str; 4] = ["ripple delete", "nudge", "slip", "remove transitions"];
+const KINDS: [&str; 5] = [
+    "ripple delete",
+    "nudge",
+    "slip",
+    "remove transitions",
+    "drag",
+];
+
+/// Selected clips dragged by the same time, and those of one kind by the same number of tracks:
+/// past other clips, onto them, and into gaps. Mostly in the order in which none is in the way
+/// of another.
+fn drag(rng: &mut Rng, seq: &Sequence) -> Vec<Edit> {
+    let with_linked = rng.chance(20);
+    let clips = select(rng, seq, with_linked);
+    let far = rng.one_of([2, 40, 400]);
+    let by = match rng.below(4) {
+        0 => Time::ZERO,
+        _ => fuzz::delta(rng, seq, far),
+    };
+    let kind = rng.one_of([TrackKind::Video, TrackKind::Audio]);
+    let across = rng.one_of([-1, 1, 1, 2]);
+    let lands = |clip: ClipId| {
+        let track = seq.track_of(clip)?;
+        let same: Vec<TrackId> = seq.tracks_of(kind).map(|t| t.id()).collect();
+        let at = same.iter().position(|t| *t == track.id())? as i64;
+        same.get(usize::try_from(at + across).ok()?).copied()
+    };
+    let order = |c: &ClipId| {
+        let track = seq.track_of(*c).unwrap().id();
+        let at = seq.tracks().position(|t| t.id() == track).unwrap() as i64;
+        let start = seq.clip(*c).unwrap().timeline_start - Time::ZERO;
+        let ahead = if by.is_negative() { start } else { -start };
+        (-across.signum() * at, ahead)
+    };
+    let mut clips: Vec<ClipId> = clips;
+    if rng.chance(85) {
+        clips.sort_by_key(order);
+    }
+    let edit = |clip: ClipId| Edit::Move {
+        clip,
+        to: seq.clip(clip).unwrap().timeline_start + by,
+        track: lands(clip),
+        with_linked,
+    };
+    clips.into_iter().map(edit).collect()
+}
 
 /// What the app does to a selection.
 fn edits(rng: &mut Rng, seq: &Sequence, kind: &str) -> Vec<Edit> {
+    if kind == "drag" {
+        return drag(rng, seq);
+    }
     let with_linked = rng.chance(85);
     let by = fuzz::delta(rng, seq, 3);
     let one = seq.frame_rate().frame_duration();
@@ -233,9 +281,9 @@ fn one_by_one(p: &mut Project, edits: &[Edit]) -> (Result<Vec<TransitionId>, Edi
     (Ok(removed), edits.len())
 }
 
-fn check(seed: u64, mut p: Project, rng: &mut Rng, counts: &mut [[usize; 3]; 4]) {
+fn check(seed: u64, mut p: Project, rng: &mut Rng, counts: &mut [[usize; 3]; 5]) {
     for _ in 0..12 {
-        let kind = rng.below(4) as usize;
+        let kind = rng.below(5) as usize;
         let before = p.sequence(0).unwrap().clone();
         let edits = edits(rng, &before, KINDS[kind]);
         if edits.is_empty() {
@@ -278,13 +326,13 @@ fn check(seed: u64, mut p: Project, rng: &mut Rng, counts: &mut [[usize; 3]; 4])
 #[test]
 fn a_selection_is_edited_as_its_clips_one_by_one() {
     // Batches made, transitions they removed, and batches refused after some of their edits.
-    let mut counts = [[0; 3]; 4];
-    for seed in fuzz::seeds(600) {
+    let mut counts = [[0; 3]; 5];
+    for seed in fuzz::seeds(750) {
         let rng = &mut Rng::new(seed);
         let p = film(rng, 30);
         check(seed, p, rng, &mut counts);
     }
-    for seed in fuzz::seeds(300) {
+    for seed in fuzz::seeds(375) {
         let rng = &mut Rng::new(seed ^ 0xF11);
         let mut p = fuzz::project(rng);
         for _ in 0..rng.below(80) {
@@ -343,15 +391,21 @@ fn long_film(shots: usize) -> (Fx, Vec<ClipId>) {
 #[test]
 fn a_selection_takes_time_in_proportion_to_its_clips() {
     let with_linked = true;
-    let kinds: [&dyn Fn(ClipId, Time) -> Edit; 3] = [
-        &|clip, _| Edit::RippleDelete { clip, with_linked },
-        &|clip, start| Edit::Move {
+    let kinds: [&dyn Fn(ClipId, Time, TrackId) -> Edit; 4] = [
+        &|clip, _, _| Edit::RippleDelete { clip, with_linked },
+        &|clip, start, _| Edit::Move {
             clip,
             to: start + t(1, 24),
             track: None,
             with_linked,
         },
-        &|clip, _| Edit::Slip {
+        &|clip, start, above| Edit::Move {
+            clip,
+            to: start + t(1, 24),
+            track: Some(above),
+            with_linked,
+        },
+        &|clip, _, _| Edit::Slip {
             clip,
             delta: t(1, 24),
             with_linked,
@@ -365,7 +419,7 @@ fn a_selection_takes_time_in_proportion_to_its_clips() {
                 let picked = picked
                     .iter()
                     .rev()
-                    .map(|(_, c)| make(c.id, c.timeline_start));
+                    .map(|(_, c)| make(c.id, c.timeline_start, fx.v2));
                 let mut edits: Vec<Edit> = picked.collect();
                 if refused {
                     edits.push(Edit::RippleDelete {

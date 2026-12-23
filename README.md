@@ -64,7 +64,7 @@ Use the compact, squared-off feel of Zed. Thin dividers, flat neutral panels and
 └──────────────────────────────────────────────────────────────────────┘
 ~~~
 
-Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to play, **J / K / L** to shuttle and **← / →** to step. **Ctrl+C / X / V** copy, cut and paste clips, **Ctrl+D** duplicates them and **Alt+C / Alt+V** copy a grade from shot to shot. Keep actions discoverable through tooltips and a command palette. Make each drag one undo step.
+Use **I / O** to mark a range, **E** to append, **S** to split, **Space** to play, **J / K / L** to shuttle and **← / →** to step. **Ctrl+C / X / V** copy, cut and paste clips, **Ctrl+D** duplicates them and **Alt+C / Alt+V** copy a grade from shot to shot. Drag clips from the media browser onto a track to place them there, with **Ctrl** to move later clips out of the way. Keep actions discoverable through tooltips and a command palette. Make each drag one undo step.
 
 ## Media and delivery
 

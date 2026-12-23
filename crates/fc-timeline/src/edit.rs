@@ -18,6 +18,7 @@
 //! (which is refused).
 
 mod batch;
+mod moves;
 mod paste;
 mod ripple;
 
@@ -464,13 +465,22 @@ impl Edit {
 
 const FRAME_RATE_LABEL: &str = "Change frame rate";
 
-/// The label all of `edits` share. The frame rate a first placement sets is part of that
-/// placement.
+/// The label all of `edits` share. The frame rate a first placement sets and the tracks made for
+/// it are part of that placement, and the transitions between clips moved one by one, made
+/// again, of the move.
 fn batch_label(edits: &[Edit], label: impl Fn(&Edit) -> &'static str) -> &'static str {
-    let mut labels = edits
-        .iter()
-        .filter(|e| !matches!(e, Edit::SetFrameRate { .. }))
-        .map(label);
+    let moves = matches!(edits.first(), Some(Edit::Move { .. }));
+    let places = matches!(
+        edits.last(),
+        Some(Edit::Append { .. } | Edit::Insert { .. } | Edit::Overwrite { .. })
+    );
+    let part = |e: &&Edit| match e {
+        Edit::SetFrameRate { .. } => true,
+        Edit::AddTrack { .. } => places,
+        Edit::AddTransition { .. } => moves,
+        _ => false,
+    };
+    let mut labels = edits.iter().filter(|e| !part(e)).map(label);
     match labels.next() {
         Some(first) if labels.all(|l| l == first) => first,
         None if !edits.is_empty() => FRAME_RATE_LABEL,
@@ -1757,6 +1767,13 @@ impl Sequence {
             out.push(self.track_index(id)?);
         }
         Ok(out)
+    }
+
+    /// The tracks on which [`Edit::Insert`] into `tracks` at `at` splits the clip there and moves
+    /// later ones: `tracks`, and those of clips linked to one that ends later, and so on.
+    pub fn moved_by_insert(&self, tracks: &[TrackId], at: Time) -> Result<Vec<TrackId>, EditError> {
+        let moved = self.ripple_tracks(&self.target_tracks(tracks)?, at)?;
+        Ok(moved.into_iter().map(|ti| self.tracks[ti].id).collect())
     }
 
     /// (track index, clip index) of clip `id`.

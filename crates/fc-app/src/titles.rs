@@ -223,6 +223,37 @@ fn placed(
     one_step(first.into_iter().chain([clip]).collect())
 }
 
+/// The frame to look at to see the title `clip` while its text is typed, with the playhead at
+/// `now`: `now` where the title shows there at half its strength or more, else its first frame
+/// at its full strength. A title that fades in doesn't show on the frame it starts on.
+fn frame_showing(clip: &Clip, spec: &TitleSpec, now: Time, rate: FrameRate) -> Time {
+    let opacity = |t: Time| spec.opacity_at(t - clip.timeline_start, clip.duration);
+    if clip.contains(now) && opacity(now) >= 0.5 {
+        return now;
+    }
+    let frame = |t| rate.frame_at(t, Rounding::Nearest);
+    let mut best = (clip.timeline_start, 0.0);
+    for f in frame(clip.timeline_start)..frame(clip.timeline_end()) {
+        let t = rate.time_of_frame(f);
+        let shown = opacity(t);
+        if shown > best.1 {
+            best = (t, shown);
+        }
+        if shown >= 1.0 {
+            break;
+        }
+    }
+    best.0
+}
+
+/// Where the playhead goes from `now` before the text of `clip` is typed; `None` when it can
+/// stay, or `clip` is no title the inspector can edit.
+fn frame_to_type_on(seq: &Sequence, clip: ClipId, now: Time) -> Option<Time> {
+    let title = seq.clip(clip)?;
+    let to = frame_showing(title, &editable_title(title)?, now, seq.frame_rate());
+    (to != now).then_some(to)
+}
+
 /// The clip a title at `at` sits over: the topmost one from a file, below the track `title`
 /// (all tracks for a title not placed yet), on a track that is shown.
 pub fn clip_under(seq: &Sequence, title: Option<TrackId>, at: Time) -> Option<&Clip> {
@@ -414,7 +445,7 @@ impl Workspace {
                 false,
                 cx,
             );
-            // The playhead was on the old rate's frames: it stays on the title's first.
+            // The playhead was on the old rate's frames: it stays on the clip's first.
             if let Some(start) = self.sequence().clip(clip).map(|c| c.timeline_start) {
                 self.seek_timeline(start, cx);
             }
@@ -429,11 +460,24 @@ impl Workspace {
             Graphic::Title(_) => {
                 self.inspector_tab = InspectorTab::Title;
                 self.title.focus_text();
+                self.show_typed_title(clip, cx);
             }
             Graphic::SolidColor => self.inspector_tab = InspectorTab::Cut,
         }
         cx.notify();
         true
+    }
+
+    /// Stops on a frame that shows the title `clip`, a new one or one whose text field was
+    /// clicked or tabbed into, so that its text isn't typed unseen.
+    pub(crate) fn show_typed_title(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        self.set_viewer_mode(ViewerMode::Timeline, cx);
+        self.timeline_transport.pause();
+        let now = self.live_time(ViewerMode::Timeline);
+        if let Some(to) = frame_to_type_on(self.sequence(), clip, now) {
+            self.seek_timeline(to, cx);
+            self.reveal_playhead();
+        }
     }
 
     /// Adds a new `what` at the playhead and shows it on the Edit page.
@@ -526,6 +570,73 @@ mod tests {
             .unwrap()
             .tracks_of(TrackKind::Video)
             .count()
+    }
+
+    /// A title dropped away from the playhead, or added on it, where it starts to fade in, was
+    /// typed without being seen.
+    #[test]
+    fn a_title_is_seen_while_its_text_is_typed() {
+        let rate = FrameRate::FPS_24;
+        let (mut project, ..) = project();
+        let spec = title("Fes");
+        let clip = add(&mut project, 2, &spec);
+        let clip = project.sequence(0).unwrap().clip(clip).unwrap();
+        let frame = |f| rate.time_of_frame(f);
+        let at = |now| frame_showing(clip, &spec, now, rate);
+        // From 2 s to 6 s, with fades of half a second: elsewhere, on its first frame, on the
+        // last ones and right behind it.
+        for now in [0, 47, 48, 53, 143, 144, 1000] {
+            assert_eq!(at(frame(now)), frame(60), "{now}");
+            assert_eq!(spec.opacity_at(at(frame(now)) - secs(2), secs(4)), 1.0);
+        }
+        for now in [54, 60, 100, 132] {
+            assert_eq!(at(frame(now)), frame(now), "{now}");
+        }
+        // On the frames of a rate that half a second isn't a whole number of.
+        let rate = FrameRate::new(30000, 1001);
+        let shown = frame_showing(clip, &spec, Time::ZERO, rate);
+        assert_eq!(
+            rate.time_of_frame(rate.frame_at(shown, Rounding::Nearest)),
+            shown
+        );
+        assert_eq!(spec.opacity_at(shown - secs(2), secs(4)), 1.0);
+        // Too short to come up all the way: where its fades cross.
+        let mut short = clip.clone();
+        short.duration = frame(12);
+        assert_eq!(
+            frame_showing(&short, &spec, Time::ZERO, FrameRate::FPS_24),
+            frame(54)
+        );
+        // Without fades, its first frame.
+        let mut hard = spec.clone();
+        (hard.fade_in, hard.fade_out) = (Time::ZERO, Time::ZERO);
+        let shown = frame_showing(clip, &hard, Time::ZERO, FrameRate::FPS_24);
+        assert_eq!(shown, secs(2));
+    }
+
+    /// The text of a title that was there before is typed with it on screen too; nothing moves
+    /// for one that shows already, or for a clip without text.
+    #[test]
+    fn the_playhead_goes_to_a_title_that_does_not_show() {
+        let frame = |f| FrameRate::FPS_24.time_of_frame(f);
+        let (mut project, ..) = project();
+        let first = add(&mut project, 2, &title("Fes"));
+        let second = add(&mut project, 20, &title("Marrakesh"));
+        let seq = project.sequence(0).unwrap();
+        let to = |clip, now| frame_to_type_on(seq, clip, frame(now));
+        assert_eq!(to(first, 0), Some(frame(60)));
+        assert_eq!(
+            to(first, 500),
+            Some(frame(60)),
+            "the other title shows there"
+        );
+        assert_eq!(to(second, 500), None);
+        assert_eq!(to(first, 100), None);
+        let shot = seq
+            .tracks()
+            .flat_map(|t| t.clips())
+            .find(|c| !c.is_generator());
+        assert_eq!(to(shot.unwrap().id, 100_000), None);
     }
 
     #[test]
