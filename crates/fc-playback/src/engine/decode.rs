@@ -883,14 +883,22 @@ impl<'a> Decoder<'a> {
         control: &DecodeControl,
         report: &mut SlotReport,
     ) -> Result<(), Cancelled> {
-        let done = self.with_decoders(control, |this| {
-            let (sources, providers) = (&this.sources, &this.shared.providers);
-            decode_slot_with(slot, sources, &mut this.pool, providers, control, report)
-        })?;
-        if done.is_none() {
-            slot.fail_pending(&RunError::Crowded.to_string());
+        loop {
+            let done = self.with_decoders(control, |this| {
+                let (sources, providers) = (&this.sources, &this.shared.providers);
+                decode_slot_with(slot, sources, &mut this.pool, providers, control, report)
+            })?;
+            if done.is_some() {
+                return Ok(());
+            }
+            // Frames that aren't in the queue hold the surfaces: two pictures side by side, the
+            // ones being drawn, and the ones the GPU isn't done with. Every round decodes at
+            // least one more picture, or finds no decoder to close.
+            if !self.pool.close_decoders() {
+                slot.fail_pending(&RunError::Crowded.to_string());
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Does `work`, again after waiting for the opener or for room when it needs that. `None`

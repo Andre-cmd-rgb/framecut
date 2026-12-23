@@ -338,7 +338,6 @@ impl RunCursor {
         // A held bracket needs neither a pull nor a VideoFrame clone. Drop the cursor's
         // reference before counting the surfaces that would survive advancing it.
         if let Some((lease, key)) = &self.held
-            && key.pts <= wanted
             && self.cursor.still_shows(wanted)
         {
             return Ok(Some((lease.clone(), *key)));
@@ -1199,6 +1198,18 @@ impl CursorPool {
         self.live.clear();
         self.history.clear();
         self.retain(|_| false);
+    }
+
+    /// Closes every decoder the pool has, live runs' too, for a frame whose pictures can't all
+    /// have one at once: pictures decoded already stay, and the runs still to decode open
+    /// theirs again in the room that gives. Returns whether there were any.
+    pub(crate) fn close_decoders(&mut self) -> bool {
+        let before = self.sessions.len();
+        self.sessions.retain(|s| s.state == State::Opening);
+        self.stats.evictions += (before - self.sessions.len()) as u32;
+        self.forget_closed();
+        self.frames.sweep();
+        self.sessions.len() < before
     }
 
     /// Closes idle and prepared sessions whose run and source `keep` rejects, and marks

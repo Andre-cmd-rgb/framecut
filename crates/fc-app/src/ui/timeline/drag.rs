@@ -55,6 +55,18 @@ impl TimelineDrag {
     pub(super) fn edits(&self) -> bool {
         *self != TimelineDrag::Playhead
     }
+
+    /// Other frames of the film are shown while it moves: the ones the playhead passes, or
+    /// those at the edge of a trim, a roll or a slip ([`super::trim_view`]).
+    pub(crate) fn shows_frames(&self) -> bool {
+        match self {
+            TimelineDrag::Playhead => true,
+            TimelineDrag::Edge(drag) => {
+                drag.active && !matches!(drag.kind, EdgeKind::Transition { .. })
+            }
+            TimelineDrag::Move { .. } | TimelineDrag::Tool(_) | TimelineDrag::Media(_) => false,
+        }
+    }
 }
 
 /// Where a clip is drawn while a drag previews a change.
@@ -473,6 +485,7 @@ impl Workspace {
         }
         if first {
             self.timeline_transport.pause();
+            self.share_work();
         }
         if moves {
             self.preview_edit(edit(frames).as_ref(), cx);
@@ -675,6 +688,42 @@ impl Workspace {
 mod tests {
     use super::*;
     use fc_core::FrameRate;
+    use fc_timeline::{Edge, TrackKind, TransitionSpec};
+
+    /// Frames are decoded while an edge is trimmed as while the playhead is dragged: other work
+    /// makes room for both. An edge only held shows nothing yet, and the end of a transition
+    /// and a moved clip never do.
+    #[test]
+    fn a_trim_shows_frames_once_it_moves() {
+        let p = crate::demo::demo().project;
+        let seq = p.sequence(0).unwrap();
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let clip = v1.clips()[0].id;
+        let trim = |ripple| EdgeKind::Trim {
+            clip,
+            edge: Edge::Out,
+            ripple,
+        };
+        let transition = EdgeKind::Transition {
+            id: TransitionId(1),
+            spec: TransitionSpec::cross_dissolve(FrameRate::FPS_24.time_of_frame(12)),
+            end: Edge::Out,
+        };
+        let moved = |kind: EdgeKind| {
+            let mut drag = EdgeDrag::new(trim(false), Pixels::ZERO, seq).unwrap();
+            drag.kind = kind;
+            assert!(!TimelineDrag::Edge(drag.clone()).shows_frames());
+            drag.reached(3, 3);
+            TimelineDrag::Edge(drag)
+        };
+        let roll = EdgeKind::Roll { clip };
+        for kind in [trim(false), trim(true), roll, EdgeKind::Slip { clip }] {
+            let drag = moved(kind);
+            assert!(drag.shows_frames(), "{drag:?}");
+        }
+        assert!(!moved(transition).shows_frames());
+        assert!(TimelineDrag::Playhead.shows_frames());
+    }
 
     /// A clip taken on frame 100 is held by that frame, whatever is in view by now; a slip goes
     /// on from the frames it had.

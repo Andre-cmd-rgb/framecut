@@ -31,6 +31,7 @@ mod paced;
 mod pair;
 mod plans;
 mod quitting;
+mod together;
 mod waiting;
 
 const RATE: FrameRate = FrameRate::FPS_60;
@@ -128,6 +129,8 @@ struct Counts {
     /// Files list keyframes by when they are decoded, so many frames before they show, which a
     /// session finds out when it reads one.
     listed_early: AtomicI64,
+    /// The first frame there is a picture for, a keyframe: nothing decodes before it.
+    first: AtomicI64,
     /// The keyframes decoded alone, by source and frame.
     keys: Mutex<Vec<(u32, i64)>>,
     /// Decoding a frame moves this timer on by so much.
@@ -151,6 +154,7 @@ impl Default for Counts {
             keyframes: AtomicBool::new(false),
             damaged_key: AtomicI64::new(-1),
             listed_early: AtomicI64::new(0),
+            first: AtomicI64::new(0),
             keys: Mutex::default(),
             takes: Mutex::default(),
         }
@@ -249,7 +253,8 @@ impl VideoSession for Session {
             return Ok(());
         }
         self.counts.seeks.fetch_add(1, Ordering::SeqCst);
-        self.next = target - target % self.gop();
+        let first = self.counts.first.load(Ordering::SeqCst);
+        self.next = (target - target % self.gop()).max(first);
         self.landed = true;
         self.target = Some(target);
         Ok(())
@@ -841,6 +846,62 @@ fn paused_seeks_show_exactly_the_requested_frame() {
     );
     // Stills are not playback: the trace stays empty.
     assert_eq!(r.engine.trace_summary().frames, 0);
+}
+
+/// The present thread may be held up while it reports a frame. Who listens goes by the last
+/// report: it must not say that a paused film plays.
+#[test]
+fn a_frame_reported_late_does_not_undo_the_pause() {
+    let r = rig();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let (begun, begins) = std::sync::mpsc::channel();
+    let (seen, held) = (reports.clone(), AtomicBool::new(false));
+    r.engine.on_position(move |_, state| {
+        if state == PlaybackState::Playing && !held.swap(true, Ordering::SeqCst) {
+            begun.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        seen.lock().unwrap().push(state);
+    });
+    let (seq, resolver) = timeline(&[("a.mov", 600)]);
+    r.engine.set_timeline(seq, resolver);
+    r.screen.wait(|s| s.len() == 1);
+    r.engine.play();
+    begins.recv_timeout(Duration::from_secs(5)).unwrap();
+    r.engine.pause();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(r.engine.state(), PlaybackState::Paused);
+    let reports = reports.lock().unwrap();
+    assert!(reports.contains(&PlaybackState::Playing));
+    assert_eq!(reports.last(), Some(&PlaybackState::Paused), "{reports:?}");
+}
+
+/// A recording cut out of a longer one starts in the middle of a group: a second of sound may
+/// go by before its first picture, which is shown meanwhile. It is looked for once.
+#[test]
+fn a_first_picture_that_comes_late_is_looked_for_once() {
+    let r = rig();
+    r.counts.first.store(40, Ordering::SeqCst);
+    let (seq, resolver) = timeline(&[("a.mov", 60)]);
+    r.engine.set_timeline(seq, resolver);
+    r.screen.wait(|s| s.len() == 1);
+    r.engine.play();
+    wait_until("the end", || r.engine.state() == PlaybackState::Paused);
+    assert_eq!(r.screen.shown().first(), Some(&Some((1, 40))));
+    assert_eq!(r.screen.shown().last(), Some(&Some((1, 59))));
+    let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+    let (seeks, decoded) = (count(&r.counts.seeks), count(&r.counts.decoded));
+    // One for the still. Frames 40 to 60, and what a stall of this machine skips.
+    assert_eq!((seeks, decoded), (1, 21));
+    // Going back before it is another seek, and forward to it none.
+    r.engine.seek(RATE.time_of_frame(10));
+    shown_request(&r.engine, last_id(&r.engine));
+    r.engine.seek(RATE.time_of_frame(39));
+    shown_request(&r.engine, last_id(&r.engine));
+    r.engine.seek(RATE.time_of_frame(41));
+    shown_request(&r.engine, last_id(&r.engine));
+    assert_eq!(count(&r.counts.seeks), 2);
+    assert_eq!(r.screen.shown().last(), Some(&Some((1, 41))));
 }
 
 /// The app plays for hours and reads no trace: what is on screen is the same without one.
