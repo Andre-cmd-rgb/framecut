@@ -6,7 +6,7 @@ GPT-6.3 Astra, 2026-12-18. Read-only audit of `b987877` plus the working tree at
 
 **Release gate:** install on a clean Windows machine, import real mixed iPhone footage and music, edit a ten-minute film with linked cuts, dissolves and titles, grade it, interrupt and recover it, relink moved footage, export it twice, and independently decode both outputs. Originals unchanged, correct frames and sound, no silent substitutions, no unresolved crashes, no playback or energy regressions.
 
-**Status of the gate, 23 December 2026:** automated, on footage made for it. `fc-app/src/film_test` makes a film through the app's own code: import, linked cuts, dissolves, titles, music and a grade, save, reopen, relink moved footage, export twice, decode and compare both, originals unchanged. Interrupting and recovering isn't part of it; it has its own tests (`fc-app/src/project_file.rs`). The ten-minute film runs on request (`cargo nextest run -p fc-app --run-ignored only ten_minutes`). Left for a person: real iPhone footage, the window and the graphics card, and the installed app.
+**Status of the gate, 23 December 2026:** automated, on footage made for it. `fc-app/src/film_test` makes a film through the app's own code: import, linked cuts, dissolves, titles, music and a grade, save, reopen, relink moved footage, export it whole and a marked part, decode and compare both, originals unchanged. Interrupting and recovering isn't part of it; it has its own tests (`fc-app/src/project_file.rs`). The ten-minute film, exported whole twice, runs on request (`cargo nextest run -p fc-app --run-ignored only ten_minutes`). Left for a person: real iPhone footage, the window and the graphics card, and the installed app.
 
 ## Release blockers, ranked
 

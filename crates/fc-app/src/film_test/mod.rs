@@ -1,13 +1,14 @@
 //! The release gate through the app's own code, without its window: a card of phone and camera
 //! clips is imported, cut into a film with linked sound, dissolves, titles, music and a grade,
-//! undone and redone, saved, reopened with its footage moved, relinked and exported twice with
-//! the CPU renderer. The exports are decoded again and compared, picture by picture and click
-//! by click, with a list of what the film shows that is written down while it is cut.
+//! undone and redone, saved, reopened with its footage moved, relinked and exported with the CPU
+//! renderer, whole and a marked part. The exports are decoded again and compared, picture by
+//! picture and click by click, with a list of what the film shows that is written down while it
+//! is cut.
 //!
 //! `fc-export`'s `tests/film` checks the drawing itself (sizes, LUTs, opacity, speeds) to a code
 //! value with sources made for it; this checks that the right frames get there from real files.
 //!
-//! The ten-minute film of the gate is made the same way, on request:
+//! The ten-minute film of the gate is made the same way and exported whole twice, on request:
 //! `cargo nextest run -p fc-app --run-ignored only ten_minutes`. `write_a_shoot` leaves the
 //! footage in `FRAMECUT_SAMPLES`, to try the app with.
 
@@ -892,8 +893,8 @@ fn finished(end: ExportEvent) -> ExportReport {
 }
 
 /// Imports a card with `seconds` in every file, makes a film of `count` shots from it, and
-/// checks two exports with `preset`, [`SMALL`].
-fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
+/// checks its exports with `preset`, [`SMALL`]: all of it `times` over, then a marked part.
+fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset, times: usize) {
     let started = Instant::now();
     let step = |what: &str| eprintln!("{:6.1?} {what}", started.elapsed());
     let film = Film::new(reel::shots(seconds), seconds, count);
@@ -951,12 +952,17 @@ fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
     assert_eq!(*desk.sequence(), cut, "relinking edits nothing");
     step("reopened and relinked");
 
-    // All of it, and a marked part under the next free name: from inside one transition over a
-    // few cuts.
+    // All of it, and a marked part, each under the next free name: from inside one transition
+    // over a few cuts.
     let all = 0..film.frames();
     let part = film.takes[2].at.start - HALF / 2..film.takes[5].at.start + 5;
-    for (name, marks) in [("Film", None), ("Film (2)", Some(part))] {
+    let exports = std::iter::repeat_n(None, times).chain([Some(part)]);
+    for (i, marks) in exports.enumerate() {
         let report = finished(desk.export(dir, "Film", preset, marks.clone()));
+        let name = match i {
+            0 => "Film".to_string(),
+            i => format!("Film ({})", i + 1),
+        };
         assert_eq!(report.output.with_extension(""), dir.join(name));
         let part = marks.clone().unwrap_or(all.clone());
         assert_eq!(report.frames, (part.end - part.start) as u64);
@@ -980,7 +986,7 @@ fn make_a_film(dir: &Path, seconds: i64, count: usize, preset: Preset) {
 #[test]
 fn a_film_from_a_mixed_card_exports_as_it_was_cut() {
     let dir = TempDir::new("film");
-    make_a_film(dir.path(), 7, 12, Preset::MasterProRes422Hq);
+    make_a_film(dir.path(), 7, 12, Preset::MasterProRes422Hq, 1);
 }
 
 /// The checks are only worth something if a film that is wrong fails them: here a right one is
@@ -1143,11 +1149,11 @@ fn a_card_with_broken_files_imports_what_is_left_of_it() {
 
 /// The release gate's film. Takes minutes: run it before a release.
 #[test]
-#[ignore = "makes and checks a film of ten minutes, twice"]
+#[ignore = "makes a film of ten minutes, exports and checks it twice"]
 fn a_film_of_ten_minutes_exports_as_it_was_cut() {
     let dir = TempDir::new("ten-minutes");
     // Whether it fits on the disk is judged by the preset's size, not by [`SMALL`]'s.
-    make_a_film(dir.path(), 40, 258, Preset::Share1080pH264);
+    make_a_film(dir.path(), 40, 258, Preset::Share1080pH264, 2);
 }
 
 /// Leaves the card in the folder `FRAMECUT_SAMPLES`, to look at the app with it.
