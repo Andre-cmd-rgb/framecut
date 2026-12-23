@@ -88,7 +88,8 @@ fn cut_near(track: &Track, scale: &TimeScale, x: f64) -> Option<ClipId> {
 }
 
 /// What `tool`, held at `x` over `place`, would be dropped on, and what its start or its end
-/// snaps to there. `snap`: the times to snap to and from how far.
+/// snaps to there. Over the headers `x` is negative: a title goes to the lanes' left edge, and
+/// a cut there is as far away as it looks. `snap`: the times to snap to and from how far.
 fn over(
     tool: Tool,
     seq: &Sequence,
@@ -118,7 +119,7 @@ fn over(
         Place::Lane(_) | Place::Below => return (Over::Astray, None),
     };
     let rate = seq.frame_rate();
-    let mut at = scale.time_at_x(x, Rounding::Nearest);
+    let mut at = scale.time_at_x(x.max(0.0), Rounding::Nearest);
     let mut met = None;
     if let Some((targets, threshold)) = snap {
         let length = whole_frames(rate, graphic.seconds());
@@ -177,8 +178,7 @@ impl Workspace {
         if shown { STRIP_H } else { 0.0 }
     }
 
-    /// Where `pos` is on the timeline, and how far from the lanes' left edge: over the
-    /// headers, at it.
+    /// Where `pos` is on the timeline, and how far from the lanes' left edge.
     fn place_at(&self, pos: Point<Pixels>) -> Option<(Place, f64)> {
         let lanes = self.tl.lanes.get();
         let left = lanes.left() - px(self.track_header_width() + 1.0);
@@ -198,7 +198,7 @@ impl Workspace {
             self.row_at_y(pos.y)
                 .map_or(Place::Below, |(track, _)| Place::Lane(track))
         };
-        Some((place, self.lanes_x(pos.x).max(0.0)))
+        Some((place, self.lanes_x(pos.x)))
     }
 
     pub(super) fn tool_drag_move(
@@ -509,6 +509,14 @@ mod tests {
         // Of the cuts at x 130 and 132 the nearer.
         assert_eq!(at(Place::Lane(v), 130.4), Over::Cut(clips[1]));
         assert_eq!(at(Place::Lane(v), 131.6), Over::Cut(clips[2]));
+        // Over the headers, near a cut that is at the lanes' left edge.
+        let scrolled = TimeScale {
+            scroll_frames: 95.0,
+            ..scale
+        };
+        let near = |x| over(Tool::DipToBlack, seq, &scrolled, (Place::Lane(v), x), None).0;
+        assert_eq!(near(-7.0), Over::Cut(clips[0]));
+        assert_eq!(near(-60.0), Over::Astray);
         // Clips with a gap between them have no cut, nor has the end of the last clip.
         assert_eq!(at(Place::Lane(v), 152.0), Over::Astray);
         assert_eq!(at(Place::Lane(v), 180.0), Over::Astray);
@@ -526,6 +534,8 @@ mod tests {
         let at = |place, x| over(Tool::LowerThird, seq, &scale, (place, x), None).0;
         assert_eq!(at(Place::Lane(v), 10.4), Over::Track(v, frames(30)));
         assert_eq!(at(Place::Above, 10.4), Over::NewTrack(frames(30)));
+        // Over the headers: at the lanes' left edge.
+        assert_eq!(at(Place::Lane(v), -60.0), Over::Track(v, frames(20)));
         assert_eq!(at(Place::Lane(a), 10.0), Over::Astray);
         assert_eq!(at(Place::Below, 10.0), Over::Astray);
     }
