@@ -121,6 +121,12 @@ impl AudioSession for Tone {
         let sample = time.to_ticks(TimeBase::new(1, i64::from(self.file.rate)), Rounding::Down)
             - self.file.first;
         self.next = self.file.first + sample.clamp(0, self.file.length).div_euclid(BLOCK) * BLOCK;
+        // A decoder goes by the times the file gives: what ends before the target by those is
+        // left out.
+        let length = Time::from_ticks(BLOCK, TimeBase::new(1, i64::from(self.file.rate)));
+        if self.time_of(self.next) + length <= time {
+            self.next += BLOCK;
+        }
         Ok(())
     }
     fn next_block(&mut self) -> Result<Option<AudioBlock>, MediaError> {
@@ -904,6 +910,35 @@ fn a_clip_stays_with_its_decoder() {
         assert!(first.is_some());
         for (i, &s) in out.iter().enumerate() {
             assert_eq!(shift(i, s), first, "sample {i} in blocks of {block}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_begins_with_sound_where_times_are_rounded() {
+    // Block 103 of the file ends at sample 105,472 + 1024 = 106,496, but by its time, rounded
+    // down, 16 samples earlier; block 104 starts 16 later by its own.
+    let value: Value = |n, _| 0.1 + (n % 997) as f32 * 1e-4;
+    for from in [106_470, 106_485, 106_490, 106_500, 106_520] {
+        let mut rig = Rig::new([(
+            "a",
+            File {
+                value,
+                coarse: true,
+                ..File::default()
+            },
+        )]);
+        let track = rig.track();
+        rig.append(track, "a", samples(from), samples(5000));
+        let out = left(&rig.render(0, 5000, &[960]));
+        let shift = (-48..=48).find(|k| value(from + k, 0) == out[0]);
+        let shift = shift.unwrap_or_else(|| panic!("{} at first, from {from}", out[0]));
+        for (i, &s) in out.iter().enumerate() {
+            assert_eq!(
+                s,
+                value(from + shift + i as i64, 0),
+                "sample {i} from {from}"
+            );
         }
     }
 }
