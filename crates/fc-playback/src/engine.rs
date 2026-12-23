@@ -21,6 +21,7 @@ use fc_titles::TitleCache;
 use crate::clock::{Clock, ClockLink, EngineClock, Timer};
 use crate::grade::{GradeParams, LutCache};
 use crate::health::{PlaybackHealth, PreviewQuality, RiskMonitor};
+use crate::late_sound::LateSound;
 use crate::plan::{Slot, TitlePrep, wanted_frames};
 use crate::resolve::SourceResolver;
 use crate::sink::VideoSink;
@@ -1046,6 +1047,12 @@ impl Engine {
     /// Playback goes on silently without one.
     pub fn on_sound(&self, listener: impl Fn(SoundOutput) + Send + Sync + 'static) {
         self.shared.clock.on_sound(listener);
+    }
+
+    /// Called from the audio thread when a file isn't read in time for its sound again and
+    /// again, so that gaps are heard, and when that is over. Seldom: once per episode.
+    pub fn on_late_sound(&self, listener: impl Fn(LateSound) + Send + Sync + 'static) {
+        self.shared.clock.on_late_sound(listener);
     }
 
     /// Opens a sound output now if none works, and tells the listener of

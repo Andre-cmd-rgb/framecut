@@ -10,6 +10,7 @@ use fc_audio::PlaybackClock;
 use fc_core::{Rational, Time};
 
 use crate::audio::{AudioCmd, AudioFeed, AudioStats};
+use crate::late_sound::LateSound;
 use crate::sound::{SoundOutput, SoundReport};
 
 /// Timeline time as the viewer should show it right now.
@@ -193,7 +194,9 @@ pub(crate) struct ClockLink {
     /// The device's clock, set once a device has opened. It survives reopens.
     audio_clock: OnceLock<Arc<dyn PlaybackClock>>,
     /// Hears whether the audio thread found a working output.
-    pub sound: SoundReport,
+    pub sound: SoundReport<SoundOutput>,
+    /// Hears about files that aren't read in time for their sound.
+    pub late: SoundReport<LateSound>,
 }
 
 #[derive(Debug, Default)]
@@ -449,6 +452,11 @@ impl EngineClock {
     /// Hears about every try to open a sound output, from the audio thread.
     pub fn on_sound(&self, listener: impl Fn(SoundOutput) + Send + Sync + 'static) {
         self.link.sound.listen(listener);
+    }
+
+    /// Hears from the audio thread when files aren't read in time for their sound.
+    pub fn on_late_sound(&self, listener: impl Fn(LateSound) + Send + Sync + 'static) {
+        self.link.late.listen(listener);
     }
 
     /// Asks the audio thread to open a sound output now; its listener hears the answer.

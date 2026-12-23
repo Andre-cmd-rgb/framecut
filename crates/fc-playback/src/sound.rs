@@ -14,28 +14,35 @@ pub enum SoundOutput {
     Missing(String),
 }
 
-type Listener = Box<dyn Fn(SoundOutput) + Send + Sync>;
+type Listener<T> = Box<dyn Fn(T) + Send + Sync>;
 
 /// Passes what the audio thread finds to the listener.
-#[derive(Default)]
-pub(crate) struct SoundReport {
-    listener: Mutex<Option<Listener>>,
+pub(crate) struct SoundReport<T> {
+    listener: Mutex<Option<Listener<T>>>,
 }
 
-impl SoundReport {
-    fn lock(&self) -> MutexGuard<'_, Option<Listener>> {
+impl<T> Default for SoundReport<T> {
+    fn default() -> Self {
+        SoundReport {
+            listener: Mutex::default(),
+        }
+    }
+}
+
+impl<T> SoundReport<T> {
+    fn lock(&self) -> MutexGuard<'_, Option<Listener<T>>> {
         self.listener.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn listen(&self, listener: impl Fn(SoundOutput) + Send + Sync + 'static) {
+    pub fn listen(&self, listener: impl Fn(T) + Send + Sync + 'static) {
         *self.lock() = Some(Box::new(listener));
     }
 
-    /// Called with every try to open an output, so a listener also hears that trying again
-    /// didn't help.
-    pub fn found(&self, output: SoundOutput) {
+    /// For an output, called with every try to open one, so a listener also hears that trying
+    /// again didn't help.
+    pub fn found(&self, what: T) {
         if let Some(l) = &*self.lock() {
-            l(output);
+            l(what);
         }
     }
 }
