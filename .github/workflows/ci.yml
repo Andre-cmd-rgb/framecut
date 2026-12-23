@@ -94,13 +94,16 @@ jobs:
           path: ~/apt-debs
           key: apt-${{ steps.image.outputs.id }}-${{ env.APT_PACKAGES }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Actions of other people are pinned to a commit: a tag somebody moves can't change what
+      # builds a release. To update one, change the commit and the version behind it everywhere.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
           targets: aarch64-apple-darwin
 
       # Prebuilt; .config/nextest.toml (profile `ci`) kills a test hung for 2 minutes.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
 
@@ -110,7 +113,7 @@ jobs:
           save: true
 
       # shared-key: check.yml restores this cache under the same name.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: cache
         with:
           # Cache version: bump when a change alters every build without changing Cargo.lock
@@ -147,11 +150,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
 
@@ -172,7 +176,7 @@ jobs:
         with:
           save: true
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: cache
         with:
           # Cache version: bump when a change alters every build without changing Cargo.lock
@@ -206,7 +210,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: LLVM
         shell: pwsh
@@ -222,7 +228,7 @@ jobs:
         with:
           save: true
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
           shared-key: windows-release
