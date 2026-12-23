@@ -7,6 +7,9 @@
 //! A held key also cuts, deletes, or pastes a grade, a second time, when there is nothing left
 //! to do: that is not worth a message, which would replace the one about what was done.
 //!
+//! Commands that make no sense repeated run once per press ([`ONCE`]): a held S would split,
+//! then report that there is nothing to split.
+//!
 //! macOS doesn't say when a key is let go of while Cmd is down. So for commands with Cmd, being
 //! held may only decide what is said, never whether the command runs.
 //!
@@ -16,29 +19,72 @@
 use gpui::{Action, Context, KeyUpEvent, KeystrokeEvent, Window};
 
 use crate::commands::{
-    CutClips, DeleteSelection, PasteGrade, PlayPause, RemoveMedia, RippleDelete, ShuttleForward,
-    ShuttleReverse, ShuttleStop,
+    self, CutClips, DeleteSelection, PasteGrade, PlayPause, RemoveMedia, RippleDelete,
+    ShuttleForward, ShuttleReverse, ShuttleStop,
 };
 use crate::workspace::Workspace;
 
-/// The actions followed whose key is down, each with its key.
+/// Commands that run once however long their key is held. Steps, nudges, zoom, undo and the
+/// like repeat.
+fn once() -> [&'static str; 24] {
+    use commands::*;
+    [
+        SplitAtPlayhead::name_for_type(),
+        MarkIn::name_for_type(),
+        MarkOut::name_for_type(),
+        ClearMarks::name_for_type(),
+        AppendToTimeline::name_for_type(),
+        InsertAtPlayhead::name_for_type(),
+        OverwriteAtPlayhead::name_for_type(),
+        TrimStartToPlayhead::name_for_type(),
+        TrimEndToPlayhead::name_for_type(),
+        RippleStartToPlayhead::name_for_type(),
+        RippleEndToPlayhead::name_for_type(),
+        AddCrossDissolve::name_for_type(),
+        SwitchEditSide::name_for_type(),
+        ToggleSnapping::name_for_type(),
+        ToggleLinkedSelection::name_for_type(),
+        ToggleViewerSource::name_for_type(),
+        ToggleGradeBypass::name_for_type(),
+        ToggleMediaBrowser::name_for_type(),
+        ToggleInspector::name_for_type(),
+        TogglePalette::name_for_type(),
+        SelectNearestEditPoint::name_for_type(),
+        EditTitleText::name_for_type(),
+        SaveProject::name_for_type(),
+        ExportPrimary::name_for_type(),
+    ]
+}
+
+/// The keys down now.
 #[derive(Debug, Default)]
-pub struct HeldKeys(Vec<(&'static str, String)>);
+pub struct HeldKeys {
+    /// The actions followed whose key is down, each with its key.
+    down: Vec<(&'static str, String)>,
+    /// The action and key pressed last, while it is down: the one a keyboard repeats.
+    last: Option<(&'static str, String)>,
+}
 
 impl HeldKeys {
     fn pressed(&mut self, action: &'static str, key: &str) {
-        if !self.0.iter().any(|(a, _)| *a == action) {
-            self.0.push((action, key.to_string()));
+        if !self.down.iter().any(|(a, _)| *a == action) {
+            self.down.push((action, key.to_string()));
         }
     }
 
     fn released(&mut self, key: &str) {
-        self.0.retain(|(_, k)| k != key);
+        self.down.retain(|(_, k)| k != key);
+        self.last.take_if(|(_, k)| k == key);
+    }
+
+    /// Whether this press of `action` is its held key repeating, and the action runs once.
+    pub fn ignores_repeat(&self, action: &str) -> bool {
+        self.last.as_ref().is_some_and(|(a, _)| *a == action) && once().contains(&action)
     }
 
     /// Whether the key of action `A` was already down before this press.
     pub fn holds<A: Action>(&self) -> bool {
-        self.0.iter().any(|(a, _)| *a == A::name_for_type())
+        self.down.iter().any(|(a, _)| *a == A::name_for_type())
     }
 
     /// Whether a key that deletes was already down before this press.
@@ -57,7 +103,13 @@ impl Workspace {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        let Some(action) = e.action.as_ref().map(|a| a.name()) else {
+        let action = e.action.as_ref().map(|a| a.name());
+        // With Cmd, letting go of the key may go unreported: that never counts as held.
+        let told = !e.keystroke.modifiers.platform;
+        self.held_keys.last = action
+            .filter(|_| told)
+            .map(|action| (action, e.keystroke.key.clone()));
+        let Some(action) = action else {
             return;
         };
         let followed = [
@@ -90,6 +142,52 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{
+        COMMANDS, NudgeLeft, Redo, SaveProject, SplitAtPlayhead, StepBack, Undo, ZoomIn,
+    };
+
+    /// A held S split the clip, then said in red that there was nothing to split.
+    #[test]
+    fn a_held_key_splits_once() {
+        let press = |keys: &mut HeldKeys, action, key: &str| {
+            keys.last = Some((action, key.to_string()));
+        };
+        let split = SplitAtPlayhead::name_for_type();
+        let mut keys = HeldKeys::default();
+        assert!(!keys.ignores_repeat(split));
+        press(&mut keys, split, "s");
+        assert!(keys.ignores_repeat(split));
+        // Another command of the same key, and the same command after its key came up.
+        assert!(!keys.ignores_repeat(SaveProject::name_for_type()));
+        keys.released("s");
+        assert!(!keys.ignores_repeat(split));
+        // A key pressed since is the one that repeats.
+        press(&mut keys, split, "s");
+        press(&mut keys, StepBack::name_for_type(), "left");
+        assert!(!keys.ignores_repeat(split));
+    }
+
+    #[test]
+    fn steps_nudges_zoom_and_undo_repeat() {
+        for action in [
+            StepBack::name_for_type(),
+            NudgeLeft::name_for_type(),
+            ZoomIn::name_for_type(),
+            Undo::name_for_type(),
+            Redo::name_for_type(),
+        ] {
+            let keys = HeldKeys {
+                last: Some((action, "x".into())),
+                ..HeldKeys::default()
+            };
+            assert!(!keys.ignores_repeat(action), "{action}");
+        }
+        // Every command that runs once has a key to hold.
+        for action in once() {
+            let command = COMMANDS.iter().find(|c| (c.action)().name() == action);
+            assert!(command.is_some_and(|c| !c.keys.is_empty()), "{action}");
+        }
+    }
 
     #[test]
     fn a_key_held_on_deletes_once() {

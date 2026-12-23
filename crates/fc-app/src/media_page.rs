@@ -42,8 +42,12 @@ fn on_media_page(name: &str) -> Option<Run> {
 }
 
 impl Workspace {
-    /// What the command `name`, which does `run`, does on this page.
+    /// What the command `name`, which does `run`, does on this page. Nothing when its held key
+    /// repeats a command that runs once.
     pub(crate) fn on_this_page(&self, name: &str, run: Run) -> Run {
+        if self.held_keys.ignores_repeat(name) {
+            return |_, _, _| {};
+        }
         match self.page {
             Page::Media => on_media_page(name).unwrap_or(run),
             _ => run,
