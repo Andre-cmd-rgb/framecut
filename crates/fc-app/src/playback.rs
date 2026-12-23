@@ -70,6 +70,17 @@ impl Shown {
             None => Shown::Graphics,
         }
     }
+
+    /// Of two pictures side by side: the first with something to see. `None` while one that
+    /// may have something isn't there yet.
+    fn of_pair(plans: [Option<&FramePlan<'_>>; 2]) -> Option<Shown> {
+        let shown = plans.map(|p| p.map(Shown::of));
+        let seen = shown.iter().flatten().find(|s| **s != Shown::Gap);
+        match seen {
+            Some(shown) => Some(*shown),
+            None => shown.iter().all(Option::is_some).then_some(Shown::Gap),
+        }
+    }
 }
 
 type OnDevices = Box<dyn Fn(DeviceReport) + Send + Sync>;
@@ -173,6 +184,26 @@ impl VideoSink for StatusSink {
     fn show_gap(&self) -> Result<SinkPresent, SinkError> {
         self.state.set_shown(Shown::Gap);
         let result = self.inner.show_gap();
+        self.state.note(&result);
+        result
+    }
+
+    fn pair_target(&self, output: OutputEncoding) -> Option<Target> {
+        self.inner.pair_target(output)
+    }
+
+    fn show_pair(&self, plans: [Option<&FramePlan<'_>>; 2]) -> Result<SinkPresent, SinkError> {
+        let result = self.inner.show_pair(plans);
+        match &result {
+            Ok(_) => {
+                if let Some(shown) = Shown::of_pair(plans) {
+                    self.state.set_shown(shown);
+                }
+            }
+            // As in `show_plan`.
+            Err(SinkError::TargetChanged) => return result,
+            Err(_) => self.state.set_shown(Shown::Gap),
+        }
         self.state.note(&result);
         result
     }
@@ -708,6 +739,12 @@ impl Transport for EngineTransport {
         }
     }
 
+    fn show_pair(&self, left: Time, right: Time) -> bool {
+        self.hub.is_active(self.slot)
+            && self.hub.active_has_program()
+            && self.hub.engine.show_pair(left, right)
+    }
+
     fn frame_at(&self, time: Time) -> Time {
         let st = self.hub.state.borrow();
         st.programs[self.slot as usize]
@@ -1036,6 +1073,71 @@ mod tests {
         shows(Shown::Graphics);
         timeline.seek(rate.time_of_frame(2));
         shows(Shown::Gap);
+    }
+
+    /// [`CountingSink`] with room for two pictures.
+    #[derive(Debug, Default)]
+    struct Split(CountingSink);
+    impl VideoSink for Split {
+        fn target(&self, output: OutputEncoding) -> Target {
+            self.0.target(output)
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            self.0.show_plan(plan)
+        }
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+            self.0.show_gap()
+        }
+        fn pair_target(&self, output: OutputEncoding) -> Option<Target> {
+            Some(self.0.target(output))
+        }
+        fn show_pair(&self, _: [Option<&FramePlan<'_>>; 2]) -> Result<SinkPresent, SinkError> {
+            Ok(SinkPresent::default())
+        }
+    }
+
+    /// Two pictures side by side are something to show as soon as one is, and the playhead
+    /// stays. Only the program on screen can ask for them.
+    #[test]
+    fn two_pictures_are_shown_for_the_program_on_screen() {
+        let hub = PlaybackHub::new(
+            Arc::new(Split::default()),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let shows = |what: Shown| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while hub.shown() != Some(what) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", hub.shown());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let at = |n| FrameRate::FPS_24.time_of_frame(n);
+        let timeline = hub.transport(Slot::Timeline);
+        assert!(!timeline.show_pair(at(9), at(10)), "not on screen");
+        timeline.activate();
+        assert!(!timeline.show_pair(at(9), at(10)), "no program");
+        timeline.load(Program::Timeline(color(FrameRate::FPS_24, 10, 10)));
+        timeline.seek(at(3));
+        shows(Shown::Gap);
+        assert!(!hub.transport(Slot::Source).show_pair(at(9), at(10)));
+        assert!(timeline.show_pair(at(9), at(10)));
+        shows(Shown::Graphics);
+        assert!(timeline.show_pair(at(1), at(2)));
+        shows(Shown::Gap);
+        assert_eq!(timeline.status().time, at(3));
+        timeline.seek(at(12));
+        shows(Shown::Graphics);
+        assert_eq!(timeline.status().time, at(12));
     }
 
     /// A viewer whose device can be taken away, and that tells nobody when it has another.

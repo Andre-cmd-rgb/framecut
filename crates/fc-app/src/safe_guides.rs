@@ -338,6 +338,9 @@ mod tests {
         fn pause(&self) {}
         fn seek(&self, _: Time) {}
         fn scrub(&self, _: Time, _: SeekIntent) {}
+        fn show_pair(&self, _: Time, _: Time) -> bool {
+            false
+        }
         fn frame_at(&self, time: Time) -> Time {
             time
         }
