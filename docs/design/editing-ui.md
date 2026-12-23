@@ -225,7 +225,7 @@ The media browser header on the Edit page gains a `segmented` control: `[ Media 
 
 Rows are focusable (`↑`/`↓`, `Home`/`End`; the list is one stop for `Tab`), `Enter` or double-click runs the row's command with the keyboard targeting rules, and rows drag onto the timeline. Hover: `theme.hover`. Tooltip: the command label and key. A line under the rows says so: `Drag onto the timeline, or double-click to add at the playhead.` No thumbnails, no search: seven rows. `Show toolbox` opens it with the keyboard on the list.
 
-**Dragging a row.** The lanes show what a drop would do, through the same preview as every drag (0.3 C), and a drop is one undo step. Until the pointer is over a place that takes it, a label next to it (`theme.bar`, icon, name, and `Drop on a cut` or `Drop on a video track`) says what is held; the pointer itself shows whether a drop there does something. `Esc` cancels, a drop outside the timeline does nothing, and the wheel still scrolls and zooms the timeline. Built in `ui/timeline/tool_drag.rs`.
+**Dragging a row.** The lanes show what a drop would do, through the same preview as every drag (0.3 C), and a drop is one undo step. Until the pointer is over a place that takes it, a label next to it (`theme.bar`, icon, name, and `Drop on a cut` or `Drop on a video track`) says what is held; the pointer itself shows whether a drop there does something. `Esc` cancels, as do another page, the palette, a menu or a dialog a key opens and another window that takes the keyboard; a drop outside the timeline does nothing, and the wheel still scrolls and zooms the timeline. Built in `ui/timeline/tool_drag.rs`.
 
 ---
 
@@ -243,7 +243,8 @@ Commands (palette and Toolbox rows): `Title: add title`, `Title: add lower third
 - **Edit:** `Edit::PlaceGenerator { tracks: vec![track], placement: Placement::Overwrite(playhead), generator, duration }`, or `Edit::PlaceGeneratorOnNewTrack` when no track is free: one undo step either way. Duration 4 s for titles, 5 s for a solid color, snapped to frames.
 - **Spec:** `TitleSpec::new(template, lines)` (it sets the template's backing or shadow and half-second fades). Starting lines: Title `["Title"]`; Lower third `["Name", "Role"]`; Place and date: filled from the clip underneath (2.5).
 - **Then:** select the new clip, switch the inspector to the Title tab (open the inspector if closed), focus the first text field with all text selected. Typing replaces the placeholder at once.
-- **Drag from the Toolbox:** dropping on a video lane places the clip with its start at the pointer on that track, over what is there (`Placement::Overwrite`). Its start or its end snaps like a dragged clip's (`Alt` flips snapping). While a title or a color is held, a 16 px strip stands between the ruler and the top video lane with `New video track` (10 px) in the header column; over it or the ruler it lights up `accent_soft` with the clip drawn at its time, and a drop adds a track on top. The tracks keep their height and move down by the strip. A locked track refuses it in the usual words; on an audio track: `Drop titles and colors on a video track.` The rest is as for the commands, except that the playhead stays where it is.
+- **Drag from the Toolbox:** dropping on a video lane places the clip with its start at the pointer on that track, over what is there (`Placement::Overwrite`). Its start or its end snaps like a dragged clip's (`Alt` flips snapping). While a title or a color is held, a 16 px strip stands between the ruler and the top video lane with `New video track` (10 px) in the header column; over it or the ruler it lights up `accent_soft` with the clip drawn at its time, and a drop adds a track on top. The tracks keep their height and move down by the strip. A locked track refuses it in the usual words; on an audio track: `Drop titles and colors on a video track.` The rest is as for the commands.
+- **The playhead:** a title is seen while its text is typed. When it is new, or one of its text fields is clicked or tabbed into (`Enter` and a double click on the clip do that too), the viewer shows the timeline and playback pauses. Where the title doesn't show at the playhead (it is elsewhere, or on the first frames of its fade-in, as when it is added at the playhead), the playhead goes to its first frame at full strength. Selecting a title moves nothing. Undo leaves the playhead there.
 
 ### 2.2 On the timeline
 
@@ -470,6 +471,8 @@ Two modes, shown as a `segmented` control with icons at the left of the timeline
 | Drag a clip edge | trim, leaving a gap or filling one (as today) | ripple trim |
 | `Ctrl`+drag a clip edge | ripple trim | trim without ripple |
 | Drag the middle of a cut | roll | roll |
+| Drag media onto the lanes (4.2) | place it over what is there | same |
+| `Ctrl` while dragging media | insert it; later clips move right | same |
 | `Alt` during any drag | snapping off (as today) | same |
 
 Resolve users get `A`, `T`, and the same zones; Final Cut users get slip on the body in the trim tool. Tooltips: `Select mode` `A`; `Trim mode: edges ripple, clip bodies slip` `T`.
@@ -516,6 +519,18 @@ This replaces the hand-written clamps in `timeline_drag_move` (media length, nei
 Ripple preview draws every clip that shifts at its new place (from the preview sequence), not only the trimmed clip.
 
 Transitions during a trim drag: chips follow the preview. One that would be removed draws in the "would be removed" state (1.3); one that blocks the trim shows as the `limit` reason.
+
+**Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. What a move or a drop would do is worked out once per drawn frame, however often the mouse reports, as it takes milliseconds with thousands of clips. Pressing on a selected clip without dragging keeps the selection.
+
+**Media onto the timeline** (`ui/timeline/media_drag.rs`). A row or tile of the media browser, or the picture in the source viewer, dragged onto the lanes does what Append, Insert and Overwrite do (`append.rs`: the marked range, linked sound, the timeline's rate from the first shot), for the place under the pointer. It starts at the pointer's frame. It is one undo step; what was placed is selected, and the playhead and the viewer stay.
+
+- **Tracks:** a video track takes the picture, an audio track the sound alone, there and nowhere else. Music and voice held over a video track go to the audio track the commands choose, if it isn't muted and there is room.
+- **The sound of a picture** (`sound_room.rs`) cuts into no sound but that of the shots on the picture's track: not into the music under B-roll on V2. It goes on the audio track of the picture track's number if that is empty there, or if all it would go over is linked to clips on the picture's track; else on the first audio track that is neither locked nor muted and has room for all of it; else on a new audio track. So a shot replaced on V1 loses its sound on A1, and where the sound of the shot before runs on under the cut, it ends at the new clip, or the sound of the replaced shot would go on beside the new one. The sound of several clips goes on one track; that of a clip without a picture among them goes over the sound of replaced shots only. Nobody would hear it on a muted track, and unmuting that later would be a surprise: one is used only beside its picture or where the pointer is. When it isn't the one beside the picture, the label at the pointer says so while the lanes show the drop, as that track may be out of view (`Sound on A3`, `Sound on a new track, A3`), and so does the message after it (`Placed Coast · its sound is on A3`). The Overwrite, Insert and Append commands do the same: nothing on the timeline shows their targets, and with V1 locked they would cut the music on A2. Music itself still goes over the music track when Overwrite places it, over a muted one only if there is no other.
+- **New tracks:** while media is held, a strip like the Toolbox's (2.1) stands above the lanes for a picture, `New video track`, and one below them for a sound, `New audio track`. The lower one also lights up when the sound of a picture gets a new track.
+- **`Ctrl`** (`Cmd` on macOS) inserts instead of placing over what is there, as the Insert command does: on the tracks the clip goes on, and on those of clips linked to what moves, the clip under the point is split and later ones move. Other tracks stay as they are, so a song on a track of its own is neither split nor moved. The sound goes beside the picture unless that would split a clip or move a locked track that the picture leaves alone; else where nothing has to move for it, or on a new track. `Ctrl` can be pressed and let go of during the drag. `Ctrl` or `Shift` held at the press change the selection, as ever.
+- **Several selected** go in one after the other, in the browser's order. Pressed without a drag, the clip under the pointer is the only one selected when the button is let go.
+- **Refused:** a clip that is still being read, missing, replaced or without sound for an audio track, and a locked track, say why in the status bar and in the label at the pointer, which otherwise names what is held until it is over a place that takes it. Dropped there, nothing changes and the reason stays as a message.
+- Start and end snap (4.4). At the left and right edge of the lanes (28 px), the timeline scrolls, for the Toolbox's rows too. The wheel, zoom, `Esc` and a drop elsewhere are as for the Toolbox (1.6).
 
 ### 4.3 Feedback in the viewer
 
@@ -917,6 +932,8 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `ChooseExportFolder` | `Deliver: choose folder…` | |
 | `RestoreRecovery` / `DiscardRecovery` / `ShowRecoveries` (context `WORKSPACE`) | `Recovery: restore autosaved copy` / `discard autosaved copy` / `show autosaved copies` | |
 
+**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, paste, duplicate, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
+
 Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors in 1.4 and 4.5. `display_keys` needs `,` `.` `[` `]` and `f2` to print as themselves (`F2`).
 
 ---
@@ -984,7 +1001,7 @@ Code: `fc-app/src/grade_copy.rs`. `Alt+C` and `Alt+V`, as Resolve pastes attribu
 
 - **Copy** takes the whole grade (balance, look, LUT, and fields a newer Framecut added) of the clip the Color inspector shows: the first selected video clip, else on the Color page the shot under the playhead. Not the input profile: it says how a file was recorded and belongs to the media.
 - **Paste** and **Reset** change every selected video clip as one undo step, or that one shot when none is selected. The pasted grade replaces the clip's own; its other effects stay.
-- The strip selects several shots as the media browser does: `Ctrl`-click adds or removes one, `Shift`-click takes every shot up to it. The shot being graded keeps its accent frame, the others get it at 55 %, and the header counts them (`· 5 selected`). A plain click goes to one shot again.
+- The strip selects several shots as the media browser does: `Ctrl`-click adds or removes one, `Shift`-click takes every shot up to it. The shot being graded keeps its accent frame, the others get it at 55 %, and the header counts them (`· 5 selected`). A plain click goes to one shot again. A window too low for the viewer, the strip and the timeline shows no strip: the timeline has the same shots, and the picture being graded needs the height.
 - Right-click on a clip or on a shot: **Copy grade**, **Paste grade**, **Reset grade**. A row that can do nothing is disabled and its tooltip says why.
 
 Copy: `Copied the grade of {Coast}` · `Pasted the grade of {Coast} onto {4 clips}` with `Undo` · `Reset the grade of {Market}`. When nothing changes, why: `{Market} already has this grade`, `{Market} has no grade to copy`, `Only video clips have a grade, not titles, colors or sound`, `{V1} is locked. Unlock to change its grades`. Clips on a locked track stay as they are while the others change, and the message ends with `; {V1} is locked and left as before`.

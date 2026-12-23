@@ -55,6 +55,22 @@ pub(crate) struct LaneTransition {
     pub length: SharedString,
 }
 
+impl LaneTransition {
+    /// It `by` later, on the frames of `rate`: between clips being moved.
+    pub(super) fn moved(&self, by: Time, rate: FrameRate) -> LaneTransition {
+        let (start, end) = (self.start + by, self.end + by);
+        LaneTransition {
+            start,
+            end,
+            cut: self.cut + by,
+            turn: self.turn + by,
+            start_f: frames_f64(start, rate),
+            end_f: frames_f64(end, rate),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LaneTrack {
     pub id: TrackId,

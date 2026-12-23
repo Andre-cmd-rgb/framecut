@@ -49,7 +49,7 @@ struct Line {
 impl RippleRun {
     /// `None` for times too fine to count in whole ticks.
     pub(super) fn new(seq: &Sequence) -> Option<RippleRun> {
-        let ticks = Ticks::of(seq)?;
+        let ticks = Ticks::of(seq, [])?;
         let links = seq.link_positions();
         let mut groups = Vec::with_capacity(links.len());
         let mut lines: Vec<Line> = Vec::with_capacity(seq.tracks.len());
@@ -405,7 +405,7 @@ impl Least {
 }
 
 /// Ticks of which every clip's start and length are a whole number.
-struct Ticks {
+pub(super) struct Ticks {
     per_second: i64,
 }
 
@@ -414,29 +414,31 @@ struct Ticks {
 const MOST_TICKS: i64 = 1 << 35;
 
 impl Ticks {
-    fn of(seq: &Sequence) -> Option<Ticks> {
+    /// For `seq` and `others`; `None` if they would be too fine.
+    pub(super) fn of(seq: &Sequence, others: impl IntoIterator<Item = Time>) -> Option<Ticks> {
         let mut per_second = 1;
-        for c in seq.tracks.iter().flat_map(|t| &t.clips) {
-            for time in [c.timeline_start, c.duration] {
-                let den = time.seconds().den();
-                if per_second % den != 0 {
-                    // What the denominator has that the ticks don't.
-                    let more = Rational::try_new(per_second, den).ok()?.den();
-                    per_second = i64::checked_mul(per_second, more)?;
+        let clips = seq.tracks.iter().flat_map(|t| &t.clips);
+        let times = clips.flat_map(|c| [c.timeline_start, c.duration]);
+        for time in times.chain(others) {
+            let den = time.seconds().den();
+            if per_second % den != 0 {
+                // What the denominator has that the ticks don't.
+                let more = Rational::try_new(per_second, den).ok()?.den();
+                per_second = i64::checked_mul(per_second, more)?;
+                if per_second > MOST_TICKS {
+                    return None;
                 }
-            }
-            if per_second > MOST_TICKS {
-                return None;
             }
         }
         Some(Ticks { per_second })
     }
 
-    fn count(&self, time: Time) -> i64 {
+    /// A time it is for, or a whole number of seconds, as ticks.
+    pub(super) fn count(&self, time: Time) -> i64 {
         time.seconds().num() * (self.per_second / time.seconds().den())
     }
 
-    fn time(&self, count: i64) -> Time {
+    pub(super) fn time(&self, count: i64) -> Time {
         Time::from_ticks(count, TimeBase::new(1, self.per_second))
     }
 }

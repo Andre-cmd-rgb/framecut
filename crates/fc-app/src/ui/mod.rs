@@ -45,7 +45,7 @@ use gpui::{
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
 use crate::notice::Notice;
-use crate::settings::Layout;
+use crate::settings::{Layout, MIN_TIMELINE, MIN_VIEWER_HEIGHT};
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
 use focus::{Control, icon_name};
@@ -487,11 +487,19 @@ fn deliver_panel_width(layout: Layout) -> f32 {
 /// `layout` in a window of `width` x `height` (without the alert bars) showing `page`: what is
 /// between its panels keeps room for the viewer.
 fn fitted(layout: Layout, page: Page, width: f32, height: f32) -> Layout {
-    let shots = match page {
-        Page::Color => shots::SHOTS_H,
+    let room = height - TOP_BAR - STATUS_BAR;
+    layout.clamped(width, room - shots_height(page, room))
+}
+
+/// Height of the shots over the timeline on `page`, of the `room` for the viewer, the shots
+/// and the timeline. In a window too low for all three the shots give way: the timeline shows
+/// the same clips, and with them the picture being graded was a few pixels high.
+fn shots_height(page: Page, room: f32) -> f32 {
+    let fits = room >= MIN_VIEWER_HEIGHT + shots::SHOTS_H + MIN_TIMELINE;
+    match page {
+        Page::Color if fits => shots::SHOTS_H,
         _ => 0.0,
-    };
-    layout.clamped(width, height - TOP_BAR - STATUS_BAR - shots)
+    }
 }
 
 impl Workspace {
@@ -573,28 +581,38 @@ impl Workspace {
         }
     }
 
+    /// Whether the mouse holds anything that follows it.
+    fn holds_drag(&self) -> bool {
+        self.divider_drag.is_some()
+            || self.tl.drag.is_some()
+            || self.scrubbing_source
+            || self.grade.drag.is_some()
+            || self.levels.drag.is_some()
+            || self.levels.handles.drag.is_some()
+            || self.values.scrub.is_some()
+    }
+
+    /// Ends what the mouse held when the window may not hear of its release: it was outside the
+    /// window, or another one has the mouse now.
+    pub(crate) fn drags_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.holds_drag() {
+            self.lost_drag(cx);
+            self.end_drags(window, cx);
+        }
+    }
+
     pub(crate) fn root_mouse_move(
         &mut self,
         e: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dragging = self.divider_drag.is_some()
-            || self.tl.drag.is_some()
-            || self.scrubbing_source
-            || self.grade.drag.is_some()
-            || self.levels.drag.is_some()
-            || self.levels.handles.drag.is_some()
-            || self.values.scrub.is_some();
-        if !dragging {
+        if !self.holds_drag() {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
-            // The button was released outside the window, where a tool is dropped nowhere.
-            if matches!(self.tl.drag, Some(timeline::TimelineDrag::Tool(_))) {
-                self.cancel_drag(cx);
-            }
-            self.end_drags(window, cx);
+            // The button was released outside the window.
+            self.drags_lost(window, cx);
             return;
         }
         if self.values.scrub.is_some() {
@@ -847,7 +865,10 @@ impl Workspace {
         // What stops the drag in progress comes before what happened earlier.
         let notice = match self.tl.edit.limit() {
             Some(limit) => Some(Notice::error(limit.to_string())),
-            None => self.notices.current().cloned(),
+            // An error of the last try isn't about this one.
+            None => (self.notices.current())
+                .filter(|n| !n.is_error() || !self.holds_something())
+                .cloned(),
         };
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
@@ -1010,7 +1031,9 @@ impl Workspace {
                     .add(self.safe_guides)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
-                    .add(self.tl.edit.revision())
+                    // A dragged transition's own duration shows; nothing else here follows a
+                    // drag, and with thousands of clips selected each time costs.
+                    .add(self.selection.transition().map(|_| self.tl.edit.revision()))
                     .add(self.live.key())
                     .add(self.title.key());
                 if let Some(d) = &self.levels.drag {
@@ -1191,9 +1214,12 @@ impl Workspace {
                 }
                 // Never taller than its tracks need: the viewer keeps the rest.
                 let timeline_h = self.timeline_shown_height(layout.timeline_height);
-                let shots = (page == Page::Color).then(|| {
+                let bars = TOP_BAR + STATUS_BAR + self.bars_height();
+                let room = f32::from(window.viewport_size().height) - bars;
+                let shots_h = shots_height(page, room);
+                let shots = (shots_h > 0.0).then(|| {
                     div()
-                        .h(px(shots::SHOTS_H))
+                        .h(px(shots_h))
                         .flex_none()
                         .border_t_1()
                         .border_color(theme.border)
@@ -1277,8 +1303,13 @@ impl Render for Workspace {
         // The alert and recovery bars, when they show, push the page down.
         let layout = self.fitted_layout(window);
         self.frame_layout = layout;
-        self.follow_held_tool(window, cx);
+        // A key opened the palette, a menu or a dialog: a drop under it would go unseen.
+        if self.tl.drag.is_some() && self.overlay_focus().is_some() {
+            self.cancel_drag(cx);
+        }
+        self.follow_held(window, cx);
         self.follow_held_clip(window, cx);
+        self.refresh_preview(cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
@@ -1311,7 +1342,7 @@ impl Render for Workspace {
         let relink = self.render_relink_dialog(&theme, cx);
         let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
-        let held_tool = self.render_held_tool(&theme, window, cx);
+        let held = self.render_held(&theme, window, cx);
 
         let editor = div()
             .id("editor")
@@ -1360,7 +1391,7 @@ impl Render for Workspace {
             .children(relink)
             .children(profile)
             .children(menu)
-            .children(held_tool)
+            .children(held)
             .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {
@@ -1408,10 +1439,31 @@ mod tests {
             let timeline = fitted(tall, page, 1280.0, 720.0).timeline_height;
             assert_eq!(
                 720.0 - panels - shots - timeline,
-                crate::settings::MIN_VIEWER_HEIGHT,
+                MIN_VIEWER_HEIGHT,
                 "{page:?}"
             );
         }
+    }
+
+    /// In the smallest window with an alert, the Color page left a picture 6 px high.
+    #[test]
+    fn the_shots_give_way_to_the_picture_in_a_low_window() {
+        let alert = alert_bar::ALERT_H + 1.0;
+        for (height, bars) in [(440.0, 0.0), (440.0, alert), (440.0, 2.0 * alert)] {
+            let height = height - bars;
+            let room = height - TOP_BAR - STATUS_BAR;
+            assert_eq!(shots_height(Page::Color, room), 0.0);
+            let layout = Layout::default();
+            let timeline = fitted(layout, Page::Color, 960.0, height).timeline_height;
+            let viewer = room - timeline;
+            let most = room - MIN_TIMELINE;
+            assert!(viewer >= MIN_VIEWER_HEIGHT.min(most), "{height}: {viewer}");
+        }
+        // They stay as soon as there is room for them.
+        let least = MIN_VIEWER_HEIGHT + shots::SHOTS_H + MIN_TIMELINE;
+        assert_eq!(shots_height(Page::Color, least), shots::SHOTS_H);
+        assert_eq!(shots_height(Page::Color, least - 1.0), 0.0);
+        assert_eq!(shots_height(Page::Edit, 2000.0), 0.0);
     }
 
     #[test]

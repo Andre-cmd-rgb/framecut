@@ -30,7 +30,7 @@ use crate::ui::{
     button, fit_name, header_note, header_title, icon, icon_button, labeled_button, panel_header,
     tooltip,
 };
-use crate::workspace::Workspace;
+use crate::workspace::{Page, Workspace};
 
 /// Grid cells are at least this wide; the grid fills the panel with as many as fit.
 const GRID_MIN_CELL: f32 = 156.0;
@@ -322,6 +322,13 @@ impl Workspace {
     ) -> Stateful<Div> {
         let id = item.id;
         let name = item.name.clone();
+        let tip = match self.page {
+            Page::Edit => {
+                let ctrl = if self.is_mac(cx) { "Cmd" } else { "Ctrl" };
+                format!("{tip}\nDrag onto the timeline to place it, with {ctrl} to insert it.")
+            }
+            _ => tip,
+        };
         el.cursor_pointer()
             .map(|d| {
                 // The clip in the source viewer has the keyboard.
@@ -338,7 +345,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.click_media(id, e.modifiers, cx);
+                    this.press_media(id, e, cx);
                 }),
             )
             .on_mouse_down(

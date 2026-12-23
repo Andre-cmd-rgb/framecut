@@ -331,9 +331,10 @@ impl Workspace {
     }
 
     /// Esc on a control: back to editing, or whatever Esc means to the dialog it is in. With a
-    /// key down on a value, the value goes back first.
+    /// key down on a value, the value goes back first; a clip or a tool held by the mouse, which
+    /// leaves the keyboard with its row, is let go of.
     pub fn leave_control(&mut self, _: &LeaveControl, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cancel_key_steps(cx) {
+        if self.cancel_key_steps(cx) || self.cancel_drag(cx) {
             return;
         }
         if self.overlay_focus().is_some() {
