@@ -472,6 +472,7 @@ mod tests {
             description: SourceDescription {
                 path: k.path.clone(),
                 container: "mov".into(),
+                photo: false,
                 duration: None,
                 streams: vec![],
                 tags: BTreeMap::new(),
@@ -513,6 +514,7 @@ mod tests {
             description: SourceDescription {
                 path: k1.path.clone(),
                 container: "mov".into(),
+                photo: false,
                 duration: None,
                 streams: vec![],
                 tags: BTreeMap::new(),
@@ -558,6 +560,7 @@ mod tests {
             description: SourceDescription {
                 path: key.path.clone(),
                 container: "mov".into(),
+                photo: false,
                 duration: None,
                 streams: vec![],
                 tags: BTreeMap::new(),

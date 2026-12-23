@@ -9,6 +9,7 @@
 //! originals, never imported as clips of their own.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -130,13 +131,13 @@ struct DirFile {
 }
 
 /// Media candidates in a proxy folder, indexed into a slice by exact name and lowercase stem.
-struct ProxyIndex<'a> {
-    by_name: HashMap<&'a std::ffi::OsStr, usize>,
+struct ProxyIndex {
+    by_name: HashMap<OsString, usize>,
     by_stem: HashMap<String, Vec<usize>>,
 }
 
-impl<'a> ProxyIndex<'a> {
-    fn new(files: &'a [DirFile]) -> ProxyIndex<'a> {
+impl ProxyIndex {
+    fn new(files: &[DirFile]) -> ProxyIndex {
         let mut by_name = HashMap::with_capacity(files.len());
         let mut by_stem: HashMap<String, Vec<usize>> = HashMap::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
@@ -144,7 +145,7 @@ impl<'a> ProxyIndex<'a> {
                 by_stem.entry(stem).or_default().push(i);
             }
             if let Some(name) = f.path.file_name() {
-                by_name.insert(name, i);
+                by_name.insert(name.to_os_string(), i);
             }
         }
         ProxyIndex { by_name, by_stem }
@@ -214,12 +215,14 @@ fn stem_unique(original: &Path, shared: &std::collections::HashSet<String>) -> b
 struct Folder {
     files: Vec<DirFile>,
     proxies: Vec<DirFile>,
+    index: ProxyIndex,
     shared: std::collections::HashSet<String>,
 }
 
 /// Pairs single files with what lies next to them, choosing exactly as a folder walk would.
-/// Each folder is listed once however many of its files are asked about: importing a thousand
-/// files picked from one card must not list the card a thousand times.
+/// Each folder is listed and its proxies indexed once however many of its files are asked
+/// about: importing a thousand files picked from one card must not list the card a thousand
+/// times, nor opening a project with them.
 pub(crate) struct Neighbors<'a> {
     hints: &'a DiscoveryHints,
     folders: HashMap<PathBuf, Folder>,
@@ -241,6 +244,7 @@ impl<'a> Neighbors<'a> {
                 dir.to_path_buf(),
                 Folder {
                     files,
+                    index: ProxyIndex::new(&proxies),
                     proxies,
                     shared,
                 },
@@ -252,9 +256,8 @@ impl<'a> Neighbors<'a> {
     /// The proxy for one original: `<dir>/<proxy dir>/<same name or stem>`.
     pub fn proxy_for(&mut self, original: &Path) -> Option<PathBuf> {
         let folder = self.folder(original.parent()?);
-        ProxyIndex::new(&folder.proxies)
-            .find(original, stem_unique(original, &folder.shared))
-            .map(|i| folder.proxies[i].path.clone())
+        let unique = stem_unique(original, &folder.shared);
+        (folder.index.find(original, unique)).map(|i| folder.proxies[i].path.clone())
     }
 
     /// When `file` sits in a proxy folder, the original next to that folder that it is the
@@ -269,13 +272,12 @@ impl<'a> Neighbors<'a> {
         }
         let stem = stem_key(file);
         let folder = self.folder(proxy_dir.parent()?);
-        let index = ProxyIndex::new(&folder.proxies);
         folder
             .files
             .iter()
             .filter(|f| f.path.file_name() == file.file_name() || stem_key(&f.path) == stem)
             .find(|f| {
-                index
+                (folder.index)
                     .find(&f.path, stem_unique(&f.path, &folder.shared))
                     .is_some_and(|i| folder.proxies[i].path == file)
             })
