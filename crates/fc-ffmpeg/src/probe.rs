@@ -32,7 +32,7 @@ use ffmpeg_next::ffi;
 
 use crate::convert::{self, NOPTS, cstr};
 use crate::raw::{self, read_enum, write_enum};
-use crate::{AVERROR_EAGAIN, log, open_container, open_input};
+use crate::{AVERROR_EAGAIN, log, open_container, open_input, open_input_far};
 
 /// Which path [`probe_with_mode`] took.
 #[cfg(test)]
@@ -51,8 +51,27 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
 
 /// The reference: the description after `avformat_find_stream_info`.
 pub(crate) fn probe_full(path: &Path, probed_by: String) -> Result<SourceDescription, MediaError> {
-    let input = open_input(path)?;
+    let mut input = open_input(path)?;
+    if has_unknown_pictures(&input) {
+        // What is known of the rest is as good as it was.
+        input = open_input_far(path).unwrap_or(input);
+    }
     Ok(describe(&input, path, probed_by))
+}
+
+/// Whether `input` has pictures that can be decoded, of which nothing says how they are stored.
+fn has_unknown_pictures(input: &ffmpeg_next::format::context::Input) -> bool {
+    input.streams().any(|s| {
+        let params = s.parameters();
+        // SAFETY: a stream of an open input and its parameters.
+        unsafe {
+            let par = params.as_ptr();
+            raw::media_type(par) == raw::VIDEO
+                && (*s.as_ptr()).disposition & ffi::AV_DISPOSITION_ATTACHED_PIC == 0
+                && convert::pix_fmt((*par).format) == ffi::AVPixelFormat::AV_PIX_FMT_NONE
+                && raw::find_decoder(raw::codec_id(par)).is_some()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -933,17 +952,26 @@ unsafe fn rotation(par: *const ffi::AVCodecParameters) -> u16 {
     }
     // SAFETY: a live side data entry.
     let sd = unsafe { &*sd };
-    if sd.size < 9 * 4 || sd.data.is_null() {
+    if sd.size < size_of::<[i32; 9]>() || sd.data.is_null() {
         return 0;
     }
-    // `av_display_rotation_get` is counterclockwise; negate for the clockwise display turn.
     // SAFETY: display matrix side data holds nine i32 values (size checked).
-    let ccw = unsafe { ffi::av_display_rotation_get(sd.data as *const i32) };
-    if ccw.is_nan() {
+    upright(unsafe { sd.data.cast::<[i32; 9]>().read_unaligned() })
+}
+
+/// The clockwise turn that puts a picture shown through `matrix` upright.
+///
+/// A phone that mirrors its front camera flips the picture in the matrix, left to right on the
+/// screen. Mirrored pictures are shown as they were stored, but not upside down: the turn is
+/// where the matrix leaves the picture's top (its second column), which such a flip doesn't
+/// change. `av_display_rotation_get` goes by the picture's side, and calls a flip half a turn.
+fn upright(matrix: [i32; 9]) -> u16 {
+    let [a, b, _, c, d, ..] = matrix.map(i64::from);
+    if a * d == b * c {
         return 0;
     }
-    let cw = (-ccw).round() as i64;
-    (((cw % 360) + 360) % 360) as u16 / 90 * 90
+    let clockwise = (b as f64).atan2(d as f64).to_degrees().round() as i64;
+    clockwise.rem_euclid(360) as u16 / 90 * 90
 }
 
 /// From when on `st` is missing because its file is only `size` bytes long. The sample index of
@@ -1045,6 +1073,45 @@ unsafe fn wav_sound_cut_off(path: &Path, st: *mut ffi::AVStream) -> Option<Time>
     Some(Time::from_seconds(seconds))
 }
 
+/// Whether FFmpeg's MOV and MP4 demuxer reads `input`.
+pub(crate) fn is_mov(input: &ffmpeg_next::format::context::Input) -> bool {
+    // SAFETY: an open input, whose format is a static description with a name.
+    let name = unsafe { cstr((*(*input.as_ptr()).iformat).name) };
+    name.is_some_and(|n| n.as_bytes() == MOV_DEMUXER.to_bytes())
+}
+
+/// Whether the length FFmpeg gives `input` is the file's size divided by how much its first
+/// packets take a second: songs that get louder, saved so (AAC on its own, MP3 without the
+/// header that counts its packets), are off by any factor.
+pub(crate) fn length_is_a_guess(input: &ffmpeg_next::format::context::Input) -> bool {
+    use ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE;
+    // SAFETY: an open input; the field is read as a number.
+    let from = unsafe { read_enum(ptr::addr_of!((*input.as_ptr()).duration_estimation_method)) };
+    from == AVFMT_DURATION_FROM_BITRATE as i32
+}
+
+/// Whether `container`, FFmpeg's name of a file's format, is one for photos, or the `brand` of an
+/// MP4 file says so: HEIC and AVIF photos are such files (ISO/IEC 23008-12). Sequences of
+/// pictures have brands of their own, and formats for moving ones are none of these.
+fn is_photo(container: &str, brand: Option<&str>) -> bool {
+    const PHOTOS: [&str; 7] = [
+        "image2",
+        "image2pipe",
+        "jpeg_mpf",
+        "ico",
+        "alias_pix",
+        "brender_pix",
+        "fits",
+    ];
+    const BRANDS: [&str; 8] = [
+        "heic", "heix", "heim", "heis", "mif1", "mif2", "avif", "avci",
+    ];
+    // One demuxer for each format: `png_pipe`, `tiff_pipe`.
+    container.ends_with("_pipe")
+        || PHOTOS.contains(&container)
+        || brand.is_some_and(|b| BRANDS.contains(&b.trim_end()))
+}
+
 fn describe(
     input: &ffmpeg_next::format::context::Input,
     path: &Path,
@@ -1056,11 +1123,14 @@ fn describe(
         let pb = (*input.as_ptr()).pb;
         if pb.is_null() { 0 } else { ffi::avio_size(pb) }
     };
-    let is_mov = container.as_bytes() == MOV_DEMUXER.to_bytes();
+    let is_mov = is_mov(input);
     let is_wav = container == "wav";
     // SAFETY: the format context is valid while `input` lives.
     let raw_duration = unsafe { (*input.as_ptr()).duration };
-    let duration = convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64));
+    // A file that says nothing of how long it is is better known not to than taken at a guess.
+    let guess = length_is_a_guess(input);
+    let duration =
+        convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64)).filter(|_| !guess);
 
     let mut streams = Vec::new();
     for stream in input.streams() {
@@ -1088,7 +1158,11 @@ fn describe(
                 .collect::<String>()
         });
 
+        // SAFETY: a field of a live stream.
+        let disposition = unsafe { (*stream.as_ptr()).disposition };
         let kind = match medium {
+            // The cover of an album or a movie: music with one has no picture to edit.
+            raw::VIDEO if disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 => StreamKind::Data,
             // SAFETY: fields of live parameters; the enum fields are read as numbers. FFmpeg only
             // reads from the context and its stream, and takes no frame to be none.
             raw::VIDEO => unsafe {
@@ -1139,7 +1213,7 @@ fn describe(
 
         let frames = stream.frames();
         let start = convert::ts(stream.start_time(), tb);
-        let duration = convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO);
+        let duration = convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO && !guess);
         let cut_off = if is_mov && size > 0 {
             // SAFETY: a stream of the open MOV `input`.
             unsafe { samples_cut_off(stream.as_ptr().cast_mut(), size, tb) }
@@ -1169,13 +1243,15 @@ fn describe(
         });
     }
 
+    // SAFETY: the container's metadata, live while `input` lives.
+    let tags = unsafe { tags((*input.as_ptr()).metadata) };
     SourceDescription {
         path: path.to_path_buf(),
+        photo: is_photo(&container, tags.get("major_brand").map(String::as_str)),
         container,
         duration,
         streams,
-        // SAFETY: the container's metadata, live while `input` lives.
-        tags: unsafe { tags((*input.as_ptr()).metadata) },
+        tags,
         probed_by,
     }
 }

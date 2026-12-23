@@ -30,6 +30,52 @@ impl std::fmt::Debug for PowerWatch {
     }
 }
 
+/// Keeps the screen on while a film plays where it can be seen. Nobody touches the computer
+/// then, and it would turn the screen off as if nobody were there.
+#[derive(Debug)]
+pub struct ScreenWatch<Held = fc_platform::ScreenOn> {
+    visible: bool,
+    playing: bool,
+    held: Option<Held>,
+}
+
+impl<Held> Default for ScreenWatch<Held> {
+    fn default() -> Self {
+        ScreenWatch {
+            visible: false,
+            playing: false,
+            held: None,
+        }
+    }
+}
+
+impl ScreenWatch {
+    /// The window can be seen, or is minimized or covered.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.set(visible, self.playing, hold_screen);
+    }
+
+    /// The timeline or a source plays, or stands still.
+    pub fn set_playing(&mut self, playing: bool) {
+        self.set(self.visible, playing, hold_screen);
+    }
+}
+
+fn hold_screen() -> Option<fc_platform::ScreenOn> {
+    fc_platform::ScreenOn::hold("Playing a film")
+}
+
+impl<Held> ScreenWatch<Held> {
+    /// Asks for the screen once for each time it is watched, also where that fails.
+    fn set(&mut self, visible: bool, playing: bool, hold: impl FnOnce() -> Option<Held>) {
+        let watched = visible && playing;
+        if watched != (self.visible && self.playing) {
+            self.held = if watched { hold() } else { None };
+        }
+        (self.visible, self.playing) = (visible, playing);
+    }
+}
+
 /// Starts watching power changes. Every new profile is sent to `changes`.
 pub fn watch(changes: UnboundedSender<PowerProfile>) -> PowerWatch {
     follow(Arc::from(fc_platform::power_monitor()), changes)
@@ -93,6 +139,31 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fc_power::{PowerObservation, PowerSource, ProfileKind};
+
+    /// Asked for when a film starts to play in a window that can be seen, and let go when either
+    /// ends. Not again with every frame, also where the platform can't do it.
+    #[test]
+    fn the_screen_stays_on_only_while_a_film_is_watched() {
+        for works in [true, false] {
+            let mut screen = ScreenWatch::<()>::default();
+            let mut asked = 0;
+            let mut now = |visible, playing| {
+                screen.set(visible, playing, || {
+                    asked += 1;
+                    works.then_some(())
+                });
+                (asked, screen.held.is_some())
+            };
+            assert_eq!(now(true, false), (0, false));
+            assert_eq!(now(true, true), (1, works));
+            assert_eq!(now(true, true), (1, works));
+            assert_eq!(now(true, false), (1, false), "paused");
+            assert_eq!(now(true, true), (2, works));
+            assert_eq!(now(false, true), (2, false), "minimized, the sound goes on");
+            assert_eq!(now(false, false), (2, false));
+            assert_eq!(now(true, false), (2, false));
+        }
+    }
 
     /// Unplugged between the first reading and the moment the watch starts.
     #[derive(Debug, Default)]

@@ -207,6 +207,7 @@ impl MediaProvider for Clips {
         Ok(SourceDescription {
             path: path.into(),
             container: "test".into(),
+            photo: false,
             duration: None,
             streams: vec![self.get(path)?.stream.clone()],
             tags: Default::default(),

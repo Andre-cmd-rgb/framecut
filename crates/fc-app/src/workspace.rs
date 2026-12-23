@@ -47,7 +47,7 @@ use crate::media_bin::MediaBin;
 use crate::names;
 use crate::notice::{Notice, Notices};
 use crate::playback::{PlaybackHub, Shown};
-use crate::power::PowerWatch;
+use crate::power::{PowerWatch, ScreenWatch};
 use crate::project_commands::{SaveQueue, Then};
 use crate::project_file::{ProjectFile, RecoveryWriter};
 use crate::recovery::RecoveryBar;
@@ -301,6 +301,7 @@ pub struct Workspace {
     pub waves: Waveforms,
     /// Divides the CPU between playback, the export and the services.
     pub(crate) work: SharedWork,
+    screen: ScreenWatch,
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
@@ -641,6 +642,7 @@ impl Workspace {
             title: TitleEditor::default(),
             waves,
             work,
+            screen: ScreenWatch::default(),
             shown: None,
             resolver,
             hub: playback.hub,
@@ -1022,7 +1024,14 @@ impl Workspace {
         if changed {
             cx.notify();
         }
-        !self.timeline_rate.is_zero() || !self.source_rate.is_zero()
+        self.note_playing()
+    }
+
+    /// Whether the timeline or a source plays, for the screen to stay on.
+    pub(crate) fn note_playing(&mut self) -> bool {
+        let playing = !self.timeline_rate.is_zero() || !self.source_rate.is_zero();
+        self.screen.set_playing(playing);
+        playing
     }
 
     /// Takes over what the viewer shows now. Returns whether that is something else.
@@ -1204,6 +1213,7 @@ impl Workspace {
         if let Some(h) = &self.hub {
             h.set_on_screen(on_screen);
         }
+        self.screen.set_visible(on_screen);
         if on_screen {
             cx.notify();
         }

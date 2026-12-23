@@ -76,9 +76,11 @@ jobs:
           echo "kind=$kind profile=$profile cache=$cache crates:$args"
           { echo "kind=$kind"; echo "profile=$profile"; echo "args=$args"; echo "cache=$cache"; } >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         if: steps.req.outputs.kind == 'tests'
         with:
           tool: cargo-nextest
@@ -99,7 +101,7 @@ jobs:
       - name: FFmpeg
         uses: ./.github/actions/ffmpeg
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust # ci.yml's cache version
           shared-key: ${{ steps.req.outputs.cache }}
