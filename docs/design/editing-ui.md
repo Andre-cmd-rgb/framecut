@@ -408,7 +408,7 @@ Not worth it this round: a clip body is 12 px tall at the base audio row height,
 
 ### 3.4 Waveforms on audio clips — **must**
 
-API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec::for_stream(&desc, index)`, `WaveformPriority::{Visible, Background}`, `WaveformEvent::{Progress, Ready, Failed}`, `WaveformTicket::{cancel, set_priority}`, `WaveformService::set_power_profile`, `set_background_paused`, `Waveform::peaks_into(range, width, Channels::All, &mut buf)`, `Peak { min, max, rms }`, `Peak::abs_max()`. In fc-app, `waveforms.rs` holds the service and what was asked for, and `ui/wave_tiles.rs` the pictures.
+API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec::for_stream(&desc, index)`, `WaveformPriority::{Visible, Background}`, `WaveformEvent::{Progress, Ready, Failed}`, `WaveformTicket::{cancel, set_priority}`, `WaveformService::set_workers`, `on_demand`, `Waveform::peaks_into(range, width, Channels::All, &mut buf)`, `Peak { min, max, rms }`, `Peak::abs_max()`. In fc-app, `waveforms.rs` holds the service and what was asked for, and `ui/wave_tiles.rs` the pictures.
 
 **Drawing.** Replaces the center line in `render_clip`. One-sided, rising from the bottom of the clip body (the area below the label strip), because bodies are short:
 
@@ -426,8 +426,8 @@ API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec
 **Requests.**
 
 - Audio clips on screen: `WaveformPriority::Visible`. Other project media: `Background` (the service runs those only when the power profile allows, so nothing extra happens on battery). Hold tickets per media; `cancel()` when the media leaves the project. Finished waveforms off screen are given back once more than 64 MiB is held, and read from the disk cache when they are seen again.
-- On `set_power_profile` in `Workspace`, forward to `WaveformService::set_power_profile`.
-- On `PlaybackHealth::at_risk` (section 5.3) call `set_background_paused(true)` and render no new waveform images until it clears; existing images stay.
+- How many files are worked out at once comes from `Workspace::share_work` (`work_shares.rs`), through `WaveformService::set_workers`: on battery only what is on screen.
+- On `PlaybackHealth::at_risk` (section 5.3) the service gets no workers, and no new waveform images are rendered until it clears; existing images stay.
 
 **States.**
 
@@ -611,7 +611,7 @@ The key handling exists (`Workspace::shuttle_to`). What the user sees is new:
 
 | Situation | What the user sees |
 |---|---|
-| `at_risk`, quality still `Full` | Nothing. Background work pauses (`WaveformService::set_background_paused(true)`, thumbnails likewise). |
+| `at_risk`, quality still `Full` | Nothing. Thumbnails and waveforms pause (`Workspace::share_work` gives them no workers). |
 | `quality == Reduced` | A 6 px dot in `accent_text` left of the viewer header's quality label (`● Camera proxy`). Tooltip on the button: `Preview stepped down to {1280×720} to keep every frame on time. It returns to full size when playback is steady.` The status bar's decode item appends ` · preview {720p}`. |
 | Back to `Full` | The dot and the suffix go away. No message. |
 | Decoder fell back to software (`Shown::Frame { gpu: false, .. }`) | The status bar already says `CPU decode`. Its tooltip adds the reason when the engine gives one (the trace's `fallback_reason`; **missing:** it is not exposed through `PlaybackHub::shown()`): `Decoded on the CPU: {reason}.` |
@@ -789,7 +789,9 @@ One job runs at a time, in order. Rows are 48 px, two lines; a running job has a
 **Power changes** (driven by `Workspace::set_power_profile`, which already receives every change; no polling):
 
 - Battery → plugged in: waiting jobs start in order. Notice (info): `Plugged in: exporting {file}.`
-- Plugged in → battery: the running job keeps going (its budget was fixed at start). Jobs behind it become Waiting for power when their turn comes. No notice. **Missing (later):** changing a running job's thread budget, for example `ExportHandle::set_profile(&PowerProfile)`.
+- Plugged in → battery: the running job keeps going with the smaller budget, from its next picture on (`ExportShare`; a software encoder keeps the threads it was opened with, so its side and the decoding side take turns). Jobs behind it become Waiting for power when their turn comes. No notice. Plugged in again, it speeds up.
+
+**Beside other work.** While something plays, the export gives way: `fc-app`'s `work_shares.rs` divides the CPU between playback, the export, thumbnails, waveforms and imports whenever one of them starts or stops (`fc_power::WorkBudget`), and the export takes its new share the same way. Its file is the same whatever it had.
 
 **Outside the page.** While a job runs, a status-bar item sits left of the frame rate on every page: `⬆ Exporting 62%` (`text_muted`); click goes to Deliver. With only waiting jobs: `🕓 1 export waiting for power`. On completion, notice (info, 10 s): `Exported {file} ({1.2 GB}) in {1:36}.` `[Show in folder]`. On failure, notice (error): `Export failed: {message}` `[Open Deliver]`. No sound, no OS notification this round.
 
@@ -913,7 +915,7 @@ Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors
 
 ## 11. Missing APIs, in one place
 
-Built since: everything in `fc-timeline`, compositing and the mixer's envelopes. Still missing: `CatalogEntry::location`, rates other than 1× and reverse (cut from v1), the fallback reason, `set_guides`, `show_pair` and `ExportHandle::set_profile`.
+Built since: everything in `fc-timeline`, compositing and the mixer's envelopes. Still missing: `CatalogEntry::location`, rates other than 1× and reverse (cut from v1), the fallback reason, `set_guides` and `show_pair`.
 
 | Crate | What | Used by | Blocks |
 |---|---|---|---|
@@ -929,7 +931,7 @@ Built since: everything in `fc-timeline`, compositing and the mixer's envelopes.
 | fc-playback | the fallback reason next to `Shown` (`PlaybackHealth::dropping` is built) | 5.3 | one row of the degrade table |
 | fc-app + fc-gpu-d3d11 | `VideoSurface::set_guides` | 2.4 | safe-area guides |
 | fc-app + fc-playback + fc-gpu-d3d11 | two frames side by side (`show_pair`) | 4.3 | two-up |
-| fc-export | `ExportHandle::set_profile` | 7.3 | re-budgeting on power change (later) |
+| fc-export | `ExportContext::share` (`ExportShare`) | 7.3 | re-budgeting on power change and beside playback |
 | fc-app | `TextInput`, `ValueField`, `Menu`, `Notice`, `TimelineSelection`, recovery sidecar and `list_recoveries` | throughout | built in chunk 1 and 12 |
 
 Changes to `fc-timeline` are shared contracts: per `AGENTS.md`, each lands with its tests and every caller in the same change.

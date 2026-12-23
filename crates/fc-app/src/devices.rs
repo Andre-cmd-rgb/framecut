@@ -461,6 +461,7 @@ impl Workspace {
     fn load_programs(&mut self, times: (Time, Time), cx: &mut Context<Self>) {
         self.timeline_rate = fc_core::Rational::ZERO;
         self.source_rate = fc_core::Rational::ZERO;
+        self.share_work();
         self.reload_timeline_program();
         self.reload_source_program(cx);
         self.sync_viewer();

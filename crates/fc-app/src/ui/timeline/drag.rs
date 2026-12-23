@@ -414,6 +414,7 @@ impl Workspace {
         } else {
             self.end_scrub();
         }
+        self.share_work();
     }
 
     /// The edit the drag would apply if it ended now; `None` when that changes nothing.

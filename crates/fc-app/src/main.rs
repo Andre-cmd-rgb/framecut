@@ -79,6 +79,7 @@ mod ui;
 mod ui_bench;
 mod viewer;
 mod waveforms;
+mod work_shares;
 mod workspace;
 
 use std::ffi::OsString;

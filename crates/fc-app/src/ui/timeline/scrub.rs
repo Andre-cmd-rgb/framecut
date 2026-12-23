@@ -97,6 +97,7 @@ impl Workspace {
         self.timeline_drag_end(cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         self.tl.drag = Some(TimelineDrag::Playhead);
+        self.share_work();
         self.tl.edit.scrub = Scrub::press(e.position.x);
         self.tl.scrub_targets = self.playhead_snap_targets();
         self.scrub_to_x(e.position.x, e.modifiers, cx);
@@ -129,6 +130,7 @@ impl Workspace {
     /// A press on the source viewer's bar: its position follows the pointer.
     pub(crate) fn start_source_scrub(&mut self, x: Pixels, cx: &mut Context<Self>) {
         self.scrubbing_source = true;
+        self.share_work();
         self.tl.edit.scrub = Scrub::press(x);
         self.source_scrub_to(x, cx);
     }
@@ -146,6 +148,7 @@ impl Workspace {
     pub(crate) fn end_source_scrub(&mut self) {
         self.flush_seek();
         self.scrubbing_source = false;
+        self.share_work();
         if self.tl.edit.scrub.moved {
             self.source_transport
                 .scrub(self.source_time, SeekIntent::Settle);

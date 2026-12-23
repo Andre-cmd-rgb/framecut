@@ -58,7 +58,7 @@ GPT-6.3 Astra, 2026-12-18. Read-only audit of `b987877` plus the working tree at
 
 **Status, 23 December 2026:**
 
-1. Closed: images on the graphics card stay within a limit and replaced ones are released (`memory_stays_within_the_limit_and_the_screen_keeps_its_pictures`); proxies are checked during the import in every power profile (`a_proxy_is_checked_by_its_import_on_battery`); thumbnails, imports and waveforms wait while playback is at risk.
+1. Closed: images on the graphics card stay within a limit and replaced ones are released (`memory_stays_within_the_limit_and_the_screen_keeps_its_pictures`); proxies are checked during the import in every power profile (`a_proxy_is_checked_by_its_import_on_battery`); thumbnails and waveforms wait while playback is at risk, and an import reads one file at a time.
 2. Closed except one part: seeks cancel decoding (`a_seek_stops_the_decode_in_flight`), decoded frames are kept (`going_back_over_frames_passed_decodes_nothing`), grades bind late (`a_grade_drag_reaches_queued_frames_without_decoding_again`). Open: the nearest keyframe while dragging fast over originals.
 3. Closed: `fc-app/src/ui/focus.rs`, `media_keys.rs`, `text_input.rs` and their tests. Not tried: a real screen reader.
 4. Closed: `relinking_is_one_undo_step_that_keeps_choices`, `media_steps_and_edits_undo_in_order`, `removed_transitions_are_explained_unless_the_edit_named_them`, `transitions_lost_on_open_are_reported_and_leave_unsaved_changes`.

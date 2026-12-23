@@ -1121,20 +1121,20 @@ pub struct ImportJob {
     events: Receiver<ImportEvent>,
 }
 
-fn pool_limits(power: &PowerProfile, verify: bool) -> (usize, [usize; 2]) {
-    let workers = usize::from(power.background_threads).max(1);
-    (workers, [workers, if verify { workers } else { 0 }])
-}
-
 impl ImportControl {
-    /// Applies a new power profile at the next job boundary. Switching to a profile without
-    /// offscreen work drops queued timestamp checks; they become on-demand.
+    /// How many files are read at once from now on, at least one: the user asked for the
+    /// import, so it always gets on. Files being read already finish.
+    pub fn set_workers(&self, workers: u16) {
+        let workers = usize::from(workers).max(1);
+        self.pool.set_limits(workers, &[workers; 2]);
+    }
+
+    /// Whether timestamps are checked during the import, by a new power profile. Switching to
+    /// a profile without offscreen work drops queued checks; they become on-demand.
     pub fn set_power_profile(&self, power: &PowerProfile) {
         let verify = verify_during_import(self.shared.options.verify, power);
         *self.shared.verify.lock().unwrap_or_else(|e| e.into_inner()) =
             (verify, verification_preferences(power));
-        let (threads, lanes) = pool_limits(power, verify);
-        self.pool.set_limits(threads, &lanes);
         if !verify {
             let dropped = self
                 .pool
@@ -1178,10 +1178,10 @@ impl ImportJob {
         });
         let worker_shared = Arc::clone(&shared);
         let pool = WorkPool::new("import", 2, move |task, pool| worker_shared.run(pool, task));
-        let (threads, lanes) = pool_limits(power, verify);
-        pool.set_limits(threads, &lanes);
+        let control = ImportControl { shared, pool };
+        control.set_workers(power.background_threads);
         ImportJob {
-            control: ImportControl { shared, pool },
+            control,
             events: rx,
         }
     }

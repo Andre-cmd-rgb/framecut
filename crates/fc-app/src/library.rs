@@ -7,8 +7,8 @@
 //! looks at a file on the caller's thread: a disk or a network share may take seconds.
 //!
 //! Thumbnails are requested at background priority and promoted to visible priority when
-//! their slot is on screen (see [`ThumbnailQueue::on_screen`]). On battery only visible ones
-//! run; plugged in, the rest follow.
+//! their slot is on screen (see [`ThumbnailQueue::on_screen`]). How many of each are made at
+//! once is decided in `work_shares.rs`: on battery only visible ones.
 //!
 //! Catalog entries use the project's [`MediaId`]s: a new original is registered with
 //! `Project::add_media` and the catalog entry takes the same id. The project's media
@@ -35,12 +35,13 @@ use fc_catalog::{
 use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
-use fc_power::PowerProfile;
+use fc_power::{PowerProfile, Workers};
 use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::media::{Incomplete, MediaItem};
 use crate::profiles::color_note;
+use crate::work_shares::Asked;
 
 /// What the catalog's workers report, forwarded to the UI.
 #[derive(Debug)]
@@ -250,6 +251,10 @@ pub struct Library {
     /// Jobs of the current project that have not reported `Finished`.
     jobs: HashMap<u64, ImportControl>,
     last_job: u64,
+    /// Files they may read at once, all jobs together.
+    import_workers: u16,
+    /// Hears how many jobs there are.
+    asked: Option<UnboundedSender<Asked>>,
     /// Bumped by [`Library::clear`]; running imports of an older generation stop.
     generation: Arc<AtomicU64>,
 }
@@ -295,6 +300,8 @@ impl Library {
             verifying: HashSet::new(),
             jobs: HashMap::new(),
             last_job: ON_DEMAND,
+            import_workers: power.background_threads,
+            asked: None,
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -359,12 +366,32 @@ impl Library {
     /// `job` reported `Finished`.
     pub fn job_finished(&mut self, job: u64) {
         self.jobs.remove(&job);
+        self.jobs_changed();
+    }
+
+    /// An import started or ended.
+    fn jobs_changed(&self) {
+        if let Some(asked) = &self.asked {
+            let jobs = u16::try_from(self.jobs.len()).unwrap_or(u16::MAX);
+            // Nobody listens any more only when Framecut is ending.
+            let _ = asked.unbounded_send(Asked::Imports(jobs));
+        }
+        self.share_imports();
+    }
+
+    /// Imports divide what they may use evenly. Each keeps at least one worker.
+    fn share_imports(&self) {
+        let jobs = u16::try_from(self.jobs.len()).unwrap_or(u16::MAX);
+        for control in self.jobs.values() {
+            control.set_workers(self.import_workers / jobs);
+        }
     }
 
     fn follow(&mut self, job: ImportJob) -> u64 {
         self.last_job += 1;
         let id = self.last_job;
         self.jobs.insert(id, job.control());
+        self.jobs_changed();
         let tx = self.events.clone();
         let current = Arc::clone(&self.generation);
         let generation = current.load(Ordering::Acquire);
@@ -646,13 +673,31 @@ impl Library {
         self.verifying.remove(&media);
     }
 
-    /// Thumbnails and running imports follow the new profile.
+    /// Running imports check proxies or leave that for later, as the new profile says.
     pub fn set_power_profile(&mut self, power: &PowerProfile) {
         self.power = *power;
-        self.thumbnailer.set_power_profile(power);
         for control in self.jobs.values() {
             control.set_power_profile(power);
         }
+    }
+
+    /// How many thumbnails are made, and files read by all imports together, at once from now
+    /// on (see `work_shares.rs`). Every import keeps one.
+    pub fn set_workers(&mut self, thumbnails: Workers, imports: u16) {
+        self.thumbnailer.set_workers(thumbnails);
+        self.import_workers = imports;
+        self.share_imports();
+    }
+
+    /// Tells `asked` what there is to do, now and whenever that changes.
+    pub fn follow_demand(&mut self, asked: &UnboundedSender<Asked>) {
+        let thumbnails = asked.clone();
+        self.thumbnailer.on_demand(move |workers| {
+            // Nobody listens any more only when Framecut is ending.
+            let _ = thumbnails.unbounded_send(Asked::Thumbnails(workers));
+        });
+        self.asked = Some(asked.clone());
+        self.jobs_changed();
     }
 
     /// Forgets every entry (another project was opened).
@@ -667,6 +712,7 @@ impl Library {
         for (_, control) in self.jobs.drain() {
             control.cancel();
         }
+        self.jobs_changed();
     }
 }
 

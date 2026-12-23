@@ -29,15 +29,15 @@
 //! # Work and power
 //!
 //! Work runs on short-lived threads that exit when their queue is empty; nothing polls.
-//! Background work follows the [`fc_power::PowerProfile`] it is given and applies a new one
-//! at the next job boundary:
+//! Everything starts with the workers the [`fc_power::PowerProfile`] it is given allows and
+//! takes another number while it runs, at the next job boundary:
 //!
-//! - Probing a folder uses `background_threads` workers in every profile, since the user
-//!   asked for the import and a probe reads only headers.
-//! - Decoding timestamps to verify proxies, and thumbnails for clips not on screen, run only
-//!   when the profile allows offscreen work (plugged in). On battery they wait or happen on
-//!   demand; cached results are used in every profile.
-//! - Visible thumbnails always run, one decoder thread each.
+//! - Probing a folder starts with `background_threads` workers in every profile and always
+//!   keeps one, since the user asked for the import and a probe reads only headers.
+//! - Decoding timestamps to verify proxies runs only when the profile allows offscreen work
+//!   (plugged in), and otherwise on demand. Cached results are used in every profile.
+//! - Thumbnails, visible ones and others, run on as many [`fc_power::Workers`] as they are
+//!   given, one decoder thread each, and wait while they get none.
 
 pub mod cache;
 pub mod catalog;

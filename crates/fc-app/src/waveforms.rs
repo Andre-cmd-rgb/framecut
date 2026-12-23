@@ -1,10 +1,10 @@
 //! Waveforms of the project's sound: which are wanted, how far each one is, and the pictures of
 //! them the timeline draws ([`crate::ui::wave_tiles`]).
 //!
-//! The work is done by [`WaveformService`], which keeps what it worked out on disk and obeys
-//! the power profile. Sound on screen is asked for as visible and runs in every profile; the
-//! rest of the project's is asked for in the background, so its waveforms are there before it
-//! is used, and waits on battery or while playback is at risk.
+//! The work is done by [`WaveformService`], which keeps what it worked out on disk. Sound on
+//! screen is asked for as visible, and the rest of the project's in the background, so its
+//! waveforms are there before it is used. How much of either runs at once is decided in
+//! `work_shares.rs`: on battery only what is on screen, nothing while playback is at risk.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,7 @@ use std::time::Duration;
 use fc_catalog::{CatalogEntry, FileStamp};
 use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
-use fc_power::PowerProfile;
+use fc_power::{PowerProfile, Workers};
 use fc_waveform::{
     Waveform, WaveformEvent, WaveformPriority, WaveformService, WaveformSpec, WaveformTicket,
 };
@@ -25,6 +25,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{Context, SharedString, Task, Window};
 
 use crate::ui::wave_tiles::{TileStore, WaveView};
+use crate::work_shares::Asked;
 use crate::workspace::Workspace;
 
 /// A zoom draws the waveforms it has, stretched, until this long after its last step.
@@ -418,17 +419,25 @@ impl Waveforms {
         self.rev
     }
 
-    pub fn set_power_profile(&self, power: &PowerProfile) {
-        self.jobs.service.set_power_profile(power);
+    /// How many files are worked out at once from now on (see `work_shares.rs`).
+    pub fn set_workers(&self, workers: Workers) {
+        self.jobs.service.set_workers(workers);
     }
 
-    /// While playback is at risk, background work stops and the lanes make do with the
-    /// pictures they have.
+    /// Tells `asked` what is to be worked out, now and whenever that changes.
+    pub fn follow_demand(&self, asked: &UnboundedSender<Asked>) {
+        let asked = asked.clone();
+        self.jobs.service.on_demand(move |workers| {
+            // Nobody listens any more only when Framecut is ending.
+            let _ = asked.unbounded_send(Asked::Waveforms(workers));
+        });
+    }
+
+    /// While playback is at risk, the lanes make do with the pictures they have.
     pub fn hold(&mut self, held: bool) {
         if self.held != held {
             self.held = held;
             self.rev += 1;
-            self.jobs.service.set_background_paused(held);
         }
     }
 
@@ -815,26 +824,22 @@ mod tests {
         assert_ne!(f.ready(0).unwrap().serial, before.serial);
     }
 
-    /// On battery only what is on screen is worked out; the rest waits for the plug.
+    /// What is not on screen waits until it gets a worker, as after the plug is back.
     #[test]
-    fn battery_leaves_the_rest_for_later() {
+    fn the_rest_waits_for_a_worker() {
         let mut f = Fixture::new("waves-battery", 2);
-        let on_battery = fc_power::decide(
-            &fc_power::PowerObservation {
-                source: fc_power::PowerSource::Battery,
-                ..fc_power::PowerObservation::DESKTOP
-            },
-            fc_power::UserOverride::Automatic,
-            fc_power::MachineInfo::detect(),
-        );
-        f.jobs.service.set_power_profile(&on_battery);
+        let workers = |background| Workers {
+            on_screen: 1,
+            background,
+        };
+        f.jobs.service.set_workers(workers(0));
         f.show(&[0]);
         f.jobs.in_project(f.catalog.entries());
         f.finish();
         assert!(f.ready(0).is_some());
         assert_eq!(f.jobs.service.queued(), 1, "the other one waits");
         assert!(!f.stored(1));
-        f.jobs.service.set_power_profile(&plugged_in());
+        f.jobs.service.set_workers(workers(1));
         f.finish();
         assert!(f.stored(1));
     }
