@@ -627,18 +627,23 @@ impl Engine {
     }
 
     /// Sets or replaces the timeline (after every edit). Paused, the frame under the playhead
-    /// is redrawn if it looks different. Playing, playback continues: frames already decoded
-    /// whose pictures the new timeline still shows stay queued, with its grades, titles and
-    /// opacities, so an edit away from the playhead doesn't interrupt the picture, and sound
-    /// the edit doesn't change keeps playing as it was. Decoders for files the new timeline no
-    /// longer uses are closed.
+    /// is redrawn if it looks different; the playhead stays at its time when the frame rate
+    /// changed. Playing, playback continues: frames already decoded whose pictures the new
+    /// timeline still shows stay queued, with its grades, titles and opacities, so an edit away
+    /// from the playhead doesn't interrupt the picture, and sound the edit doesn't change keeps
+    /// playing as it was. Decoders for files the new timeline no longer uses are closed.
     pub fn set_timeline(&self, seq: Arc<Sequence>, resolver: Arc<dyn SourceResolver>) {
         let shared = &*self.shared;
         let mut st = shared.lock();
         let rate = seq.frame_rate();
         st.end = seq.frames();
-        let same_rate = st.seq.as_ref().is_some_and(|s| s.frame_rate() == rate);
+        let old_rate = st.seq.as_ref().map(|s| s.frame_rate());
+        let same_rate = old_rate == Some(rate);
         if !same_rate {
+            if let Some(old) = old_rate {
+                // Counted in frames of the old rate: it stays at its time.
+                st.playhead = rate.frame_at(old.time_of_frame(st.playhead), Rounding::Down);
+            }
             st.frames_ahead = usize::from(wanted_frames(shared.config.ahead, rate));
             st.trace = Recorder::new(frame_interval_ms(&seq));
         }
