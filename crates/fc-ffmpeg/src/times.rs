@@ -16,7 +16,6 @@ use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
 use crate::damage::complete_index;
-use crate::gaps::lists_all_read;
 use crate::raw;
 use crate::{
     av_err, discard_other_streams, ff_err, io_failure, open_input_for_decoding_with, read_packet,
@@ -33,7 +32,7 @@ struct Span {
     first: Option<i64>,
     /// Latest pts and that packet's duration.
     last: Option<(i64, i64)>,
-    /// A picture was shown of a group read from its keyframe on.
+    /// A whole picture was shown of a group read from its keyframe on.
     group: bool,
 }
 
@@ -84,21 +83,21 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
         let p = unsafe { &*packet.as_ptr() };
         let pts = if p.pts != NOPTS { p.pts } else { p.dts };
         let shown = pts != NOPTS && p.flags & ffi::AV_PKT_FLAG_DISCARD == 0;
+        let whole = p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0;
         if p.flags & ffi::AV_PKT_FLAG_KEY != 0 {
             started = true;
             keyframes += 1;
             if one_group && keyframes > 1 {
                 // The next group starts here; it can still be the latest picture.
-                if shown && span.last.is_none_or(|(l, _)| pts > l) {
+                if shown && whole && span.last.is_none_or(|(l, _)| pts > l) {
                     span.last = Some((pts, p.duration));
                 }
                 return Ok(span);
             }
         }
         if shown {
-            let whole = p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0;
             span.add(pts, p.duration, whole);
-            span.group |= started;
+            span.group |= started && whole;
         }
         // No picture is shown before it is decoded.
         if one_group
@@ -225,28 +224,55 @@ pub(crate) fn stream_times(
             .flatten(),
         cut_off: false,
     };
-    // What a header lists is all there ever was; whether it is all there, the probe tells.
-    let listed = lists_all_read(&input, index);
-    if duration > 0 && start != NOPTS && says_lengths(&input) && !listed {
+    if duration > 0 && start != NOPTS && is_mxf(&input) {
         let usual = input
             .stream(index)
             .and_then(|st| convert::frame_rate(st.avg_frame_rate().into()));
         let length = times.last_length(usual.map(FrameRate::frame_duration));
         let declared = time(end)?;
-        times.cut_off = length.is_some_and(|length| {
+        let ends_early = length.is_some_and(|length| {
             (times.last.checked_add(length))
                 .is_ok_and(|last_end| StreamTimes::is_cut_off(last_end, length, declared))
         });
+        times.cut_off = ends_early && !has_mxf_end(&mut input)?;
     }
     Ok(times)
 }
 
-/// Whether the container says how long each stream is. Others only say how long all of it is,
-/// and the sound may go on after the last picture.
-fn says_lengths(input: &Input) -> bool {
+/// Whether a file is MXF, which says how long each stream is and lists its pictures in parts.
+/// Of the other containers that say so, MOV and MP4, the probe finds what is missing by their
+/// index. What fragments of a movie declare is no use here: it counts from the first picture
+/// decoded, which can be long before the first one shown, or from the start of a longer
+/// recording they are a part of.
+fn is_mxf(input: &Input) -> bool {
     // SAFETY: an open input, whose format is a static description with a name.
     let name = unsafe { convert::cstr((*(*input.as_ptr()).iformat).name) };
-    name.is_some_and(|n| n.split(',').any(|n| matches!(n, "mov" | "mxf")))
+    name.as_deref() == Some("mxf")
+}
+
+/// Whether an MXF file ends as whole ones do, with the list of its parts and the size of that
+/// (SMPTE ST 377-1, "random index pack"; a few writers leave it out). Then nothing is missing,
+/// whatever the file says. Moves the reading place.
+fn has_mxf_end(input: &mut Input) -> Result<bool, MediaError> {
+    const KEY: [u8; 16] = [
+        0x06, 0x0e, 0x2b, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0d, 0x01, 0x02, 0x01, 0x01, 0x11, 0x01,
+        0x00,
+    ];
+    const SEEK_SET: i32 = 0;
+    let mut key = [0; KEY.len()];
+    // SAFETY: an open input, whose demuxer reads from `pb`; `key` holds what is read.
+    unsafe {
+        let pb = (*input.as_mut_ptr()).pb;
+        let size = ffi::avio_size(pb);
+        ffi::avio_seek(pb, size.saturating_sub(4), SEEK_SET);
+        let list = i64::from(ffi::avio_rb32(pb));
+        ffi::avio_seek(pb, size.saturating_sub(list), SEEK_SET);
+        ffi::avio_read(pb, key.as_mut_ptr(), key.len() as i32);
+    }
+    match io_failure(input) {
+        Some(code) => Err(ff_err("read the end", av_err(code))),
+        None => Ok(key == KEY),
+    }
 }
 
 #[cfg(test)]
