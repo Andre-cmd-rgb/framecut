@@ -119,7 +119,7 @@ impl std::fmt::Debug for MayReplace {
 
 /// What an export needs from the file system beyond the standard library, from the platform
 /// adapter (wired at startup: `fc_platform`'s `create_held`, `release_hold`, `rename_checked`,
-/// `remove_unused`, `user_on_machine`, `free_space` and `FileId`).
+/// `remove_unused`, `user_on_machine`, `free_space`, `largest_file` and `FileId`).
 #[derive(Debug, Clone, Copy)]
 pub struct ExportFiles {
     /// Creates a file that must not exist yet (`AlreadyExists` otherwise) and returns it
@@ -150,13 +150,16 @@ pub struct ExportFiles {
     /// Bytes that can still be written to the volume of a folder. An error when unknown: the
     /// export then starts without checking.
     pub free_space: fn(&Path) -> io::Result<u64>,
+    /// The most bytes one file in a folder can have, if its file system sets a limit (FAT32,
+    /// just below 4 GiB). An error when unknown, as for `free_space`.
+    pub largest_file: fn(&Path) -> io::Result<Option<u64>>,
 }
 
 impl ExportFiles {
     /// The standard library alone, for tests and tools: the file isn't held, renaming doesn't
     /// check which file it moves, renaming without replacing needs hard links (publishing
     /// fails where there are none), files are compared by the path links resolve to, leftovers
-    /// are never removed and free space is unknown. The app passes the platform's.
+    /// are never removed and what a volume can take is unknown. The app passes the platform's.
     pub const PORTABLE: ExportFiles = ExportFiles {
         create_held: |path| {
             std::fs::OpenOptions::new()
@@ -184,6 +187,7 @@ impl ExportFiles {
         remove_unused: |_| Ok(false),
         maker: || None,
         free_space: |_| Err(io::ErrorKind::Unsupported.into()),
+        largest_file: |_| Err(io::ErrorKind::Unsupported.into()),
     };
 }
 

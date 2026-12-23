@@ -62,6 +62,8 @@ pub enum ProblemKind {
     OutputFolder,
     /// The file would not fit on the disk.
     DiskSpace,
+    /// The file would be larger than the disk's file system allows.
+    FileSize,
     /// This machine has no working encoder for the preset.
     Encoder,
     /// An original can't be found: relink it.
@@ -282,6 +284,9 @@ pub fn preflight(
 
     let estimated_bytes = estimated_bytes(&spec, job.duration());
     let folder = existing_folder(&job.output);
+    let largest = folder
+        .as_deref()
+        .and_then(|dir| (ctx.files.largest_file)(dir).ok().flatten());
     let free_bytes = folder.and_then(|dir| (ctx.files.free_space)(&dir).ok());
     if let Some(free) = free_bytes
         && free < estimated_bytes
@@ -292,6 +297,19 @@ pub fn preflight(
                 "not enough space on the disk: the file needs about {}, {} is free",
                 size(estimated_bytes),
                 size(free)
+            ),
+        );
+    }
+    if let Some(largest) = largest
+        && largest < estimated_bytes
+    {
+        found.job(
+            ProblemKind::FileSize,
+            format!(
+                "too large for the disk: the file needs about {}, and files there can have at \
+                 most {}. Export to a disk that isn't FAT32",
+                size(estimated_bytes),
+                size(largest)
             ),
         );
     }
