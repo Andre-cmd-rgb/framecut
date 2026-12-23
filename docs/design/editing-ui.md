@@ -971,7 +971,7 @@ Suggested first wave: 1, then 2 and 3 together, then 4, 6, 7, 11 and 12 in paral
 
 ## 13. Copying and pasting — **must**
 
-The keys work in the `EDITOR` context, so in a text field `Ctrl+C`, `Ctrl+X` and `Ctrl+V` stay the field's own. None of them needs `AltGr` or a bracket, which an Italian keyboard can't type with `Ctrl`. What was copied is kept by Framecut itself, not on the system clipboard, and stays when another project is opened.
+The keys work in the `EDITOR` context, so in a text field `Ctrl+C`, `Ctrl+X` and `Ctrl+V` stay the field's own. None of them needs `AltGr` or a bracket, which an Italian keyboard can't type with `Ctrl`. What was copied is kept by Framecut itself, not on the system clipboard, and stays when another project is opened. Undo names what was done: `Undo Cut`, `Undo Paste`, `Undo Duplicate`, `Undo Paste grade`, `Undo Reset grade`.
 
 ### 13.1 A grade
 
@@ -989,7 +989,7 @@ Copy: `Copied the grade of {Coast}` · `Pasted the grade of {Coast} onto {4 clip
 Code: `fc-app/src/clip_copy.rs`; the edit is `Edit::Paste` with a `Clipping` in `fc-timeline`.
 
 - **Copy** takes the selected clips, with linked selection on also their partners, and everything they carry: source range, speed, opacity, levels, fades, grade, title, the links among them and the transitions between two of them that meet. Also from a locked track. **Cut** then deletes them and leaves a gap; when that is refused, what was copied before stays.
-- **Paste** starts at the playhead over what is there, like `F10`; `Ctrl+Shift+V` pushes later clips right, like `F9`. The clips keep their distances, and what lies under the gaps between them stays. The playhead goes to the end of them, so pasting again continues there. After `End` a paste goes behind the last frame, not onto it; so do `F9` and `F10`.
+- **Paste** starts at the playhead over what is there, like `F10`; `Ctrl+Shift+V` pushes later clips right, like `F9`. The clips keep their distances, and what lies under the gaps between them stays. The playhead goes to the end of them, so pasting again continues there. After `End`, or when the timeline got shorter under the playhead (an undo, a cut), a paste goes behind the last frame, not onto it; so do `F9` and `F10`.
 - **Tracks.** Each clip goes to the track it came from. If one of those is locked, all of its kind move together to the first tracks that are open, above before below, and sound follows its picture to the track of the same number if that is open. Tracks that don't exist are added. If every video or audio track is locked, the paste is refused.
 - **Duplicate** puts the selection right after itself on its own tracks, in place if there is room, else pushing later clips right. It leaves what was copied alone.
 - **Another project.** The clips play that project's own source where it is the same file: at the same path unless it is known to be another file, or with the same content. Other sources are added to the media browser as they were known and are read as when a project opens, so a missing one can be relinked. They stay after an undo, as imported ones do.
