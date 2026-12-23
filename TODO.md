@@ -23,7 +23,6 @@ Ordered by how much it would hurt a user.
 - [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `a901f63`
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
-- [ ] Dragging the playhead over 4K originals (software decoding) settles in 300–500 ms: show the nearest keyframe first ([scrubbing.md](docs/design/scrubbing.md), section 4). Camera proxies take about 23 ms
 - [ ] Own minimal LGPL FFmpeg build, before a public release
 - [ ] 👤 Choose the project license, before a public release
 
@@ -151,7 +150,8 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Copy, cut, paste, paste and move later clips, duplicate (`fc-timeline/src/edit/paste.rs`, `fc-app/src/clip_copy.rs`)
 - [ ] Holding Ctrl+V or Ctrl+D makes one undo step per copy
 - [ ] Markers
-- [ ] Nearest keyframe at once while dragging the playhead fast ([scrubbing.md](docs/design/scrubbing.md), section 4)
+- [x] Nearest keyframe while dragging fast over files too slow for every picture, the exact one on a pause or release ([scrubbing.md](docs/design/scrubbing.md), section 4). Letting go of the playhead over 4K originals decoded in software still takes 0.2–0.4 s for groups of up to a second, over a second for longer ones; camera proxies about 23 ms
+- [ ] Slipping clips with long groups of pictures is slow: both pictures of the pair share one decoder (`fc-playback/src/plan/cursors.rs`)
 - [ ] Arabic-ending lines in tracked styles can wrap one tracking width late (the title shrinks slightly instead)
 - [ ] More fallback scripts: Hebrew, CJK (large: load on demand), emoji; a heavier Arabic weight to match Inter semibold
 

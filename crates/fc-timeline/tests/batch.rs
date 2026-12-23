@@ -2,11 +2,11 @@
 
 mod common;
 
-use common::{Fx, secs};
-use fc_core::FrameRate;
+use common::{Fx, fuzz, secs};
+use fc_core::{ClipId, FrameRate};
 use fc_timeline::{
-    Edge, Edit, EditError, Gain, Generator, NewClip, Opacity, Operation, Placement, TrackFlags,
-    TrackKind,
+    Clip, Edge, Edit, EditError, Gain, Generator, NewClip, Opacity, Operation, Placement,
+    TrackFlags, TrackKind,
 };
 use serde_json::json;
 
@@ -340,6 +340,86 @@ fn a_batch_does_what_its_steps_do() {
         }
     }
     assert!(refused > 100, "{refused}");
+}
+
+/// Transitions put on several cuts at once are those that adding them one after the other makes,
+/// with the same IDs, and a refusal is that of the first that would be refused.
+#[test]
+fn transitions_added_at_once_are_those_added_one_by_one() {
+    let (mut made, mut refused) = (0, 0);
+    for seed in fuzz::seeds(400) {
+        let rng = &mut fuzz::Rng::new(seed);
+        let mut p = fuzz::project(rng);
+        for _ in 0..rng.below(60) {
+            let edit = fuzz::edit(rng, &p, p.sequence(0).unwrap());
+            let _ = p.apply(0, edit);
+        }
+        for _ in 0..20 {
+            let seq = p.sequence(0).unwrap();
+            // Mostly cuts without one, each once.
+            let mut cuts: Vec<ClipId> = Vec::new();
+            for track in seq.tracks() {
+                let meet = |c: &&[Clip]| c[0].timeline_end() == c[1].timeline_start;
+                let ids = track.clips().windows(2).filter(meet).map(|c| c[0].id);
+                cuts.extend(ids.filter(|id| track.transition_from(*id).is_none()));
+            }
+            let mut edits = Vec::new();
+            for _ in 0..1 + rng.below(6) {
+                if rng.chance(5) {
+                    edits.push(fuzz::edit(rng, &p, seq));
+                    continue;
+                }
+                let clip = if rng.chance(3) {
+                    rng.pick(&fuzz::all_clips(seq))
+                } else {
+                    let i = rng.below(cuts.len() as u64) as usize;
+                    (i < cuts.len()).then(|| cuts.swap_remove(i))
+                };
+                let Some(clip) = clip else { continue };
+                let mut transition = fuzz::transition(rng, seq);
+                if rng.chance(90) {
+                    transition.duration = seq.frame_rate().time_of_frame(1);
+                }
+                edits.push(Edit::AddTransition {
+                    clip,
+                    transition,
+                    with_linked: rng.chance(60),
+                });
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            let mut one = p.clone();
+            let alone: Result<Vec<_>, _> =
+                (edits.iter()).map(|e| one.apply(0, e.clone())).collect();
+            let mut all = p.clone();
+            let adds = edits
+                .iter()
+                .filter(|e| matches!(e, Edit::AddTransition { .. }));
+            let adds = adds.count();
+            let batch = all.apply(0, Edit::Batch { edits });
+            match alone {
+                Ok(steps) => {
+                    let batch = batch.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    let steps = steps.into_iter().flat_map(|s| s.transitions);
+                    assert_eq!(batch.transitions, steps.collect::<Vec<_>>(), "seed {seed}");
+                    assert_eq!(all.sequence(0), one.sequence(0), "seed {seed}");
+                    made += usize::from(adds > 1);
+                    if rng.chance(30) {
+                        p = all;
+                    }
+                }
+                Err(e) => {
+                    assert_eq!(batch, Err(e), "seed {seed}");
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        made > 300 && refused > 300,
+        "{made} made, {refused} refused"
+    );
 }
 
 /// Undo says what was changed, also where the edit writes a level and its fades together.

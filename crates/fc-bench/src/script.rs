@@ -229,6 +229,81 @@ pub(crate) fn build_unchecked(
     })
 }
 
+/// The scrub timeline over `files` (each with its length) instead of the test media: shots of
+/// 11, 4 and 7 seconds in turn, cycling the files, from places spread over each. No sound.
+pub fn over_files(
+    files: &[(PathBuf, Time)],
+    rate: FrameRate,
+    length: f64,
+) -> Result<Script, String> {
+    let mut project = Project::new();
+    let seq = project
+        .try_add_sequence("scrub", rate)
+        .map_err(|e| e.to_string())?;
+    let track = project
+        .apply(
+            seq,
+            Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: None,
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .track
+        .ok_or("no track")?;
+    let mut media = Vec::new();
+    for (path, duration) in files {
+        let id = project.add_media(path);
+        if let Some(m) = project.media_mut(id) {
+            m.duration = Some(*duration);
+        }
+        media.push((id, path.clone()));
+    }
+    let frames = |t: Time| rate.frame_at(t, Rounding::Down);
+    let (mut total, mut n) = (0, 0usize);
+    let wanted = frames(secs(length));
+    while total < wanted {
+        let i = n % files.len();
+        let whole = frames(files[i].1);
+        let shot = frames(secs([11.0, 4.0, 7.0][n % 3])).min(whole);
+        if shot < 1 {
+            return Err(format!("{} is too short", files[i].0.display()));
+        }
+        // 5.3 seconds further into the file each time, back to its start when that is too far.
+        let start = (n as i64 * frames(secs(5.3))) % (whole - shot + 1);
+        project
+            .apply(
+                seq,
+                Edit::Append {
+                    tracks: vec![track],
+                    clip: NewClip {
+                        media: media[i].0,
+                        source_in: rate.time_of_frame(start),
+                        duration: rate.time_of_frame(shot),
+                        speed: Rational::ONE,
+                    },
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        total += shot;
+        n += 1;
+    }
+    let names: Vec<_> = files
+        .iter()
+        .filter_map(|(p, _)| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    Ok(Script {
+        project,
+        sequence: seq,
+        media,
+        description: format!(
+            "scrub over {n} shots of {}, {:.1} s",
+            names.join(", "),
+            rate.time_of_frame(total).as_secs_f64()
+        ),
+    })
+}
+
 fn clip(id: &str) -> Result<&'static TestClip, String> {
     CLIPS
         .iter()
@@ -974,6 +1049,25 @@ mod tests {
             }
         }
         assert!(runs.iter().skip(1).all(|&r| r == 2 || r == 3), "{runs:?}");
+    }
+
+    #[test]
+    fn own_files_make_a_timeline_of_shots_inside_them() {
+        let files = [
+            (PathBuf::from("a.mp4"), Time::from_secs_int(24)),
+            (PathBuf::from("b.mp4"), Time::from_secs_int(3)),
+        ];
+        let s = over_files(&files, FrameRate::FPS_30, 60.0).unwrap();
+        let seq = s.project.sequence(s.sequence).unwrap();
+        assert!(seq.duration() >= Time::from_secs_int(60));
+        let clips = seq.tracks().next().unwrap().clips();
+        for (n, c) in clips.iter().enumerate() {
+            assert_eq!(c.source(), fc_timeline::ClipSource::Media(s.media[n % 2].0));
+            assert!(c.source_in >= Time::ZERO && c.source_out() <= files[n % 2].1);
+        }
+        assert!(clips.len() >= 6, "{}", s.description);
+        let empty = [(PathBuf::from("c.mp4"), Time::ZERO)];
+        assert!(over_files(&empty, FrameRate::FPS_30, 60.0).is_err());
     }
 
     #[test]
