@@ -809,6 +809,34 @@ fn a_drop_of_files_and_folders_is_one_import() {
     assert_eq!((summary.clips, summary.failed), (3, 2), "{summary:?}");
 }
 
+/// Reading a pipe waits for someone to write to it, which an import can't be stopped from.
+#[cfg(unix)]
+#[test]
+fn a_pipe_picked_for_a_movie_is_refused() {
+    let (folder, cache) = (TempDir::new("pipe"), TempDir::new("cache"));
+    let pipe = folder.join("pipe.mov");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("skipping: no mkfifo");
+        return;
+    }
+    let importer = setup(&cache).importer;
+    let (done, ended) = std::sync::mpsc::channel();
+    let path = pipe.clone();
+    std::thread::spawn(move || {
+        let job = importer.import_paths(vec![path], &plugged_in(), ImportOptions::default());
+        done.send(job.wait())
+    });
+    let events = ended
+        .recv_timeout(Duration::from_secs(20))
+        .expect("it ends");
+    let failed = events.iter().find_map(|e| match e {
+        ImportEvent::Failed { path, kind, .. } => Some((path, *kind)),
+        _ => None,
+    });
+    assert_eq!(failed, Some((&pipe, FailureKind::Unreadable)));
+}
+
 /// A project can't hold a path that isn't valid Unicode, so such a file is refused by name, on
 /// its own and in a folder, and the rest is imported.
 #[cfg(unix)]

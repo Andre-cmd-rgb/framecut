@@ -70,8 +70,13 @@ impl FileStamp {
         }
     }
 
+    /// Only of files: opening what else can have a file's name may never return (a named pipe).
     pub fn read(path: &Path) -> std::io::Result<FileStamp> {
         let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            let kind = std::io::ErrorKind::InvalidInput;
+            return Err(std::io::Error::new(kind, "it is not a file"));
+        }
         Ok(FileStamp::from_metadata(&meta))
     }
 }
