@@ -62,7 +62,7 @@ use crate::ui::{
 };
 use crate::workspace::{DividerKind, Workspace};
 
-use chips::{ChipColors, ChipLook, ChipPaint};
+use chips::{ChipColors, ChipLook, ChipPaint, LaneTicks};
 use drag::Placement;
 pub use drag::{EditUi, TimelineDrag};
 use headers::{OFF, is_off};
@@ -694,6 +694,7 @@ impl Workspace {
             }
             let before = known.iter().find(|t| t.id == track.id);
             let removing = &self.tl.edit.removing;
+            let mut ticks = LaneTicks::default();
             chips.extend(
                 drawn_transitions(track, before.map(Rc::as_ref), removing, from, to).filter_map(
                     |(tr, removed)| {
@@ -716,6 +717,7 @@ impl Workspace {
                             dim,
                             interactive,
                         )
+                        .filter(|chip| !ticks.crowded(chip))
                     },
                 ),
             );
