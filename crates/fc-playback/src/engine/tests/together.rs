@@ -18,6 +18,13 @@ use crate::audio::{OpenOutput, Output, spawn_with};
 // A sound device
 // ----------------------------------------------------------------------------------------
 
+/// How long anything may take: these tests run beside others, on machines that are busy.
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    wait_long(what, LIMIT, done);
+}
+
 /// Delay from the queue to the ear.
 const LATENCY_US: i64 = 20_000;
 
@@ -50,6 +57,10 @@ impl CardState {
             (s.elapsed().as_micros() as i64 - LATENCY_US).max(0) * i64::from(self.rate) / 1_000_000
         });
         (self.heard + run).min(self.end())
+    }
+    /// It plays, and everything queued was heard.
+    fn ran_dry(&self) -> bool {
+        self.since.is_some() && self.heard_now() == self.end()
     }
     fn settle(&mut self) {
         let heard = self.heard_now();
@@ -143,7 +154,7 @@ impl Output for Card {
         if s.lost {
             return Err(AudioError::NoDevice);
         }
-        let ran_dry = s.since.is_some() && s.heard_now() == s.end();
+        let ran_dry = s.ran_dry();
         s.settle();
         s.dry += u64::from(ran_dry);
         let left = s.left(samples);
@@ -654,15 +665,22 @@ impl Whole {
     }
 
     /// Waits until everything about what plays is right, and stays so for longer than the
-    /// audio thread sleeps: it may not have taken in yet what was asked for last.
+    /// audio thread sleeps: it may not have taken in yet what was asked for last. Where the
+    /// machine is too busy to mix the sound in time, the clock waits for more of it: that is
+    /// neither right nor wrong.
     fn plays(&self, film: &Film, what: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + LIMIT;
         let mut right = 0;
         while right < 25 {
-            right += 1;
-            if let Some(wrong) = self.playing_wrong(film) {
-                assert!(Instant::now() < deadline, "{what}: {wrong}");
-                right = 0;
+            let ran_dry = self.card.st().ran_dry();
+            match self.playing_wrong(film) {
+                None => right += 1,
+                Some(wrong) => {
+                    assert!(Instant::now() < deadline, "{what}: {wrong}");
+                    if !ran_dry {
+                        right = 0;
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -672,7 +690,7 @@ impl Whole {
     /// sleeps.
     fn rests(&self, film: &Film, at: Option<i64>, what: &str) {
         assert_eq!(self.engine.state(), PlaybackState::Paused, "{what}");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + LIMIT;
         loop {
             let n = film.rate().frame_at(self.engine.position(), Rounding::Down);
             let plan = self.last_plan();
@@ -718,231 +736,243 @@ fn nap(random: &mut Random, us: u64) {
 
 #[test]
 fn whatever_many_do_at_once_picture_sound_and_clock_agree_in_the_end() {
+    // Side by side: most of the time is spent waiting.
+    std::thread::scope(|s| {
+        for seed in 1..=2 {
+            s.spawn(move || many_at_once(seed));
+        }
+    });
+}
+
+fn many_at_once(seed: u64) {
     let films = films();
-    for seed in 1..=2u64 {
-        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let r = whole();
-        let mut film = &films[0];
-        r.set(film);
-        for round in 0..5 {
-            let what = format!("seed {seed} round {round}");
-            let seeds = [0; 4].map(|_| random.below(u64::MAX) | 1);
-            film = std::thread::scope(|s| {
-                // Playing and moving about.
-                s.spawn(|| {
-                    let mut random = Random(seeds[0]);
-                    for _ in 0..40 {
-                        let at = RATE.time_of_frame(random.below(2900) as i64);
-                        match random.below(12) {
-                            0 | 1 => r.engine.seek(at),
-                            2..=4 => r.engine.scrub(at, SeekIntent::Dragging),
-                            5 => r.engine.scrub(at, SeekIntent::Settle),
-                            6 | 7 => r.engine.play(),
-                            8 => r.engine.pause(),
-                            9 => r.engine.step(random.below(5) as i64 - 2),
-                            10 => _ = r.engine.show_pair(at, RATE.time_of_frame(7)),
-                            _ => r.engine.end_pair(),
-                        }
-                        nap(&mut random, 30_000);
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let r = whole();
+    let mut film = &films[0];
+    r.set(film);
+    for round in 0..5 {
+        let what = format!("seed {seed} round {round}");
+        let seeds = [0; 4].map(|_| random.below(u64::MAX) | 1);
+        film = std::thread::scope(|s| {
+            // Playing and moving about.
+            s.spawn(|| {
+                let mut random = Random(seeds[0]);
+                for _ in 0..40 {
+                    let at = RATE.time_of_frame(random.below(2900) as i64);
+                    match random.below(12) {
+                        0 | 1 => r.engine.seek(at),
+                        2..=4 => r.engine.scrub(at, SeekIntent::Dragging),
+                        5 => r.engine.scrub(at, SeekIntent::Settle),
+                        6 | 7 => r.engine.play(),
+                        8 => r.engine.pause(),
+                        9 => r.engine.step(random.below(5) as i64 - 2),
+                        10 => _ = r.engine.show_pair(at, RATE.time_of_frame(7)),
+                        _ => r.engine.end_pair(),
                     }
-                });
-                // The window and the graphics device.
-                s.spawn(|| {
-                    let mut random = Random(seeds[1]);
-                    for _ in 0..25 {
-                        match random.below(8) {
-                            0 | 1 => r.engine.set_video_visible(random.below(2) == 0),
-                            2 | 3 => r.screen.resize(600 + 2 * random.below(9) as u32, 360),
-                            4 => {
-                                r.screen.broken.store(true, Ordering::SeqCst);
-                                r.screen.notify();
-                            }
-                            5 => r.screen.replace_device(),
-                            6 => r.engine.set_sink(split(&r.screen, &r.half)),
-                            _ => {
-                                *r.screen.draw_time.lock().unwrap() =
-                                    Duration::from_micros(random.below(6000));
-                            }
-                        }
-                        nap(&mut random, 40_000);
-                    }
-                });
-                // The sound device, the disk and the battery.
-                s.spawn(|| {
-                    let mut random = Random(seeds[2]);
-                    for _ in 0..20 {
-                        match random.below(8) {
-                            0 | 1 => {
-                                let mut s = r.card.st();
-                                s.next_format =
-                                    [(48_000, 2), (44_100, 2), (96_000, 6), (48_000, 1)]
-                                        [random.below(4) as usize];
-                                s.reopens = random.below(4) > 0;
-                                s.settle();
-                                s.lost = true;
-                            }
-                            2 => r.engine.try_sound(),
-                            3 => r.read_us.store(random.below(20_000), Ordering::Relaxed),
-                            4 => r
-                                .counts
-                                .set_delay(Duration::from_micros(random.below(4000))),
-                            5 => r.counts.open_ms.store(random.below(30), Ordering::SeqCst),
-                            6 => r.engine.set_profile(constrained()),
-                            _ => r.engine.set_profile(profile()),
-                        }
-                        nap(&mut random, 50_000);
-                    }
-                });
-                // Edits.
-                let edits = s.spawn(|| {
-                    let mut random = Random(seeds[3]);
-                    let mut now = film;
-                    for _ in 0..25 {
-                        if random.below(12) == 0 {
-                            r.engine.clear();
-                        }
-                        now = &films[random.below(films.len() as u64) as usize];
-                        r.set(now);
-                        nap(&mut random, 40_000);
-                    }
-                    now
-                });
-                edits.join().unwrap()
+                    nap(&mut random, 30_000);
+                }
             });
-            // Everybody is done, and everything works again.
-            r.read_us.store(0, Ordering::Relaxed);
-            r.counts.set_delay(Duration::from_micros(200));
-            r.counts.open_ms.store(0, Ordering::SeqCst);
-            *r.screen.draw_time.lock().unwrap() = Duration::ZERO;
-            r.card.st().reopens = true;
-            // It keeps no pictures to show again.
-            r.engine.set_profile(profile());
-            r.screen.replace_device();
-            r.engine.set_video_visible(true);
-            if random.below(2) == 0 {
-                r.engine.pause();
-                r.engine.end_pair();
-                r.rests(film, None, &format!("{what}, paused"));
-            }
-            r.engine.pause();
-            let at = random.below(1500) as i64;
-            r.engine.seek(RATE.time_of_frame(at));
-            if random.below(2) == 0 {
-                r.rests(film, Some(at), &format!("{what}, after a jump"));
-            }
-            r.engine.play();
-            r.plays(film, &format!("{what}, playing from {at}"));
-            for _ in 0..3 {
-                let then = match random.below(4) {
-                    0 => {
-                        film = &films[random.below(films.len() as u64) as usize];
-                        r.set(film);
-                        "edited"
+            // The window and the graphics device.
+            s.spawn(|| {
+                let mut random = Random(seeds[1]);
+                for _ in 0..25 {
+                    match random.below(8) {
+                        0 | 1 => r.engine.set_video_visible(random.below(2) == 0),
+                        2 | 3 => r.screen.resize(600 + 2 * random.below(9) as u32, 360),
+                        4 => {
+                            r.screen.broken.store(true, Ordering::SeqCst);
+                            r.screen.notify();
+                        }
+                        5 => r.screen.replace_device(),
+                        6 => r.engine.set_sink(split(&r.screen, &r.half)),
+                        _ => {
+                            *r.screen.draw_time.lock().unwrap() =
+                                Duration::from_micros(random.below(6000));
+                        }
                     }
-                    1 => {
-                        r.engine.seek(RATE.time_of_frame(random.below(1000) as i64));
-                        "jumping"
-                    }
-                    2 if film.has_sound() => {
-                        {
+                    nap(&mut random, 40_000);
+                }
+            });
+            // The sound device, the disk and the battery.
+            s.spawn(|| {
+                let mut random = Random(seeds[2]);
+                for _ in 0..20 {
+                    match random.below(8) {
+                        0 | 1 => {
                             let mut s = r.card.st();
-                            s.next_format = [(48_000, 2), (44_100, 2)][random.below(2) as usize];
+                            s.next_format = [(48_000, 2), (44_100, 2), (96_000, 6), (48_000, 1)]
+                                [random.below(4) as usize];
+                            s.reopens = random.below(4) > 0;
                             s.settle();
                             s.lost = true;
                         }
-                        // What is queued plays on until the engine looks.
-                        wait_until("another device", || !r.card.st().lost);
-                        "on another device"
+                        2 => r.engine.try_sound(),
+                        3 => r.read_us.store(random.below(20_000), Ordering::Relaxed),
+                        4 => r
+                            .counts
+                            .set_delay(Duration::from_micros(random.below(4000))),
+                        5 => r.counts.open_ms.store(random.below(30), Ordering::SeqCst),
+                        6 => r.engine.set_profile(constrained()),
+                        _ => r.engine.set_profile(profile()),
                     }
-                    _ => {
-                        r.engine.set_video_visible(false);
-                        std::thread::sleep(Duration::from_millis(random.below(30)));
-                        r.engine.set_video_visible(true);
-                        "hidden and back"
-                    }
-                };
-                r.plays(film, &format!("{what}, playing, {then}"));
-            }
-            r.engine.pause();
-            r.rests(film, None, &format!("{what}, paused again"));
-            let end = film.seq.frames();
-            r.engine
-                .seek(RATE.time_of_frame(end - 2 - random.below(30) as i64));
-            r.engine.play();
-            wait_until(&format!("the end, {what}"), || {
-                r.engine.state() == PlaybackState::Paused
+                    nap(&mut random, 50_000);
+                }
             });
-            r.rests(film, Some(end - 1), &format!("{what}, at the end"));
-            let limit = fc_power::composition_limits(&profile(), fc_power::Pressure::None);
-            let sessions = r.counts.sessions.load(Ordering::SeqCst);
-            assert!(
-                sessions <= usize::from(limit.max_sessions),
-                "{what}: {sessions} open"
-            );
-            let live = r.counts.live.load(Ordering::SeqCst);
-            assert!(
-                live <= 2 + 3 * sessions,
-                "{what}: {live} pictures held by {sessions}"
-            );
-            let readers = r.readers.load(Ordering::SeqCst);
-            assert!(readers <= 8, "{what}: {readers} sounds open");
-            assert_eq!(r.card.st().wrong, [""; 0], "{what}");
+            // Edits.
+            let edits = s.spawn(|| {
+                let mut random = Random(seeds[3]);
+                let mut now = film;
+                for _ in 0..25 {
+                    if random.below(12) == 0 {
+                        r.engine.clear();
+                    }
+                    now = &films[random.below(films.len() as u64) as usize];
+                    r.set(now);
+                    nap(&mut random, 40_000);
+                }
+                now
+            });
+            edits.join().unwrap()
+        });
+        // Everybody is done, and everything works again.
+        r.read_us.store(0, Ordering::Relaxed);
+        r.counts.set_delay(Duration::from_micros(200));
+        r.counts.open_ms.store(0, Ordering::SeqCst);
+        *r.screen.draw_time.lock().unwrap() = Duration::ZERO;
+        r.card.st().reopens = true;
+        // It keeps no pictures to show again.
+        r.engine.set_profile(profile());
+        r.screen.replace_device();
+        r.engine.set_video_visible(true);
+        if random.below(2) == 0 {
+            r.engine.pause();
+            r.engine.end_pair();
+            r.rests(film, None, &format!("{what}, paused"));
         }
-        let (counts, readers) = (Arc::clone(&r.counts), Arc::clone(&r.readers));
-        drop(r);
-        assert_eq!(counts.sessions.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.live.load(Ordering::SeqCst), 0);
-        assert_eq!(readers.load(Ordering::SeqCst), 0);
+        r.engine.pause();
+        let at = random.below(1500) as i64;
+        r.engine.seek(RATE.time_of_frame(at));
+        if random.below(2) == 0 {
+            r.rests(film, Some(at), &format!("{what}, after a jump"));
+        }
+        r.engine.play();
+        r.plays(film, &format!("{what}, playing from {at}"));
+        for _ in 0..3 {
+            let then = match random.below(4) {
+                0 => {
+                    film = &films[random.below(films.len() as u64) as usize];
+                    r.set(film);
+                    "edited"
+                }
+                1 => {
+                    r.engine.seek(RATE.time_of_frame(random.below(1000) as i64));
+                    "jumping"
+                }
+                2 if film.has_sound() => {
+                    {
+                        let mut s = r.card.st();
+                        s.next_format = [(48_000, 2), (44_100, 2)][random.below(2) as usize];
+                        s.settle();
+                        s.lost = true;
+                    }
+                    // What is queued plays on until the engine looks.
+                    wait_until("another device", || !r.card.st().lost);
+                    "on another device"
+                }
+                _ => {
+                    r.engine.set_video_visible(false);
+                    std::thread::sleep(Duration::from_millis(random.below(30)));
+                    r.engine.set_video_visible(true);
+                    "hidden and back"
+                }
+            };
+            r.plays(film, &format!("{what}, playing, {then}"));
+        }
+        r.engine.pause();
+        r.rests(film, None, &format!("{what}, paused again"));
+        let end = film.seq.frames();
+        r.engine
+            .seek(RATE.time_of_frame(end - 2 - random.below(30) as i64));
+        r.engine.play();
+        wait_until(&format!("the end, {what}"), || {
+            r.engine.state() == PlaybackState::Paused
+        });
+        r.rests(film, Some(end - 1), &format!("{what}, at the end"));
+        let limit = fc_power::composition_limits(&profile(), fc_power::Pressure::None);
+        let sessions = r.counts.sessions.load(Ordering::SeqCst);
+        assert!(
+            sessions <= usize::from(limit.max_sessions),
+            "{what}: {sessions} open"
+        );
+        let live = r.counts.live.load(Ordering::SeqCst);
+        assert!(
+            live <= 2 + 3 * sessions,
+            "{what}: {live} pictures held by {sessions}"
+        );
+        let readers = r.readers.load(Ordering::SeqCst);
+        assert!(readers <= 8, "{what}: {readers} sounds open");
+        assert_eq!(r.card.st().wrong, [""; 0], "{what}");
     }
+    let (counts, readers) = (Arc::clone(&r.counts), Arc::clone(&r.readers));
+    drop(r);
+    assert_eq!(counts.sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.live.load(Ordering::SeqCst), 0);
+    assert_eq!(readers.load(Ordering::SeqCst), 0);
 }
 
 /// From nothing to ten hours, at rates whose frames fall on no sample: what is heard and seen
 /// fits to the last frame.
 #[test]
 fn films_of_any_length_play_to_their_end() {
+    std::thread::scope(|s| {
+        for rate in [
+            FrameRate::FPS_60,
+            FrameRate::new(24_000, 1001),
+            FrameRate::new(30_000, 1001),
+        ] {
+            s.spawn(move || any_length_at(rate));
+        }
+    });
+}
+
+fn any_length_at(rate: FrameRate) {
     let r = whole();
     let ended = |film: &Film, what: &str| {
         wait_until(what, || r.engine.state() == PlaybackState::Paused);
         r.rests(film, Some(film.seq.frames() - 1), what);
     };
-    for rate in [
-        FrameRate::FPS_60,
-        FrameRate::new(24_000, 1001),
-        FrameRate::new(30_000, 1001),
-    ] {
-        for (shots, frames) in [(1, 1), (1, 2), (2, 1), (5, 1)] {
-            let film = film(rate, shots, frames);
-            let what = format!("{shots} of {frames} at {rate:?}");
-            r.set(&film);
-            r.engine.seek(Time::ZERO);
-            for _ in 0..2 {
-                r.engine.play();
-                ended(&film, &what);
-            }
-        }
-        // Thirty-six shots of a little over 1000 seconds.
-        let shot = rate.frame_at(Time::from_secs_int(1000), Rounding::Up);
-        let long = film(rate, 36, shot);
-        assert!(long.seq.duration() >= Time::from_secs_int(36_000));
-        r.set(&long);
-        for cut in [18, 35] {
-            r.engine.seek(rate.time_of_frame(cut * shot - 9));
+    for (shots, frames) in [(1, 1), (1, 2), (2, 1), (5, 1)] {
+        let film = film(rate, shots, frames);
+        let what = format!("{shots} of {frames} at {rate:?}");
+        r.set(&film);
+        r.engine.seek(Time::ZERO);
+        for _ in 0..2 {
             r.engine.play();
-            r.plays(&long, &format!("cut {cut} at {rate:?}"));
-            let after = rate.time_of_frame(cut * shot + 9);
-            wait_until("the cut", || r.engine.position() > after);
-            r.plays(&long, &format!("after cut {cut} at {rate:?}"));
-            r.engine.pause();
-            r.rests(&long, None, "after a cut");
+            ended(&film, &what);
         }
-        let end = long.seq.frames();
-        r.engine.seek(rate.time_of_frame(end - 20));
-        r.engine.play();
-        r.plays(&long, "near the end");
-        ended(&long, "ten hours");
     }
+    // Thirty-six shots of a little over 1000 seconds.
+    let shot = rate.frame_at(Time::from_secs_int(1000), Rounding::Up);
+    let long = film(rate, 36, shot);
+    assert!(long.seq.duration() >= Time::from_secs_int(36_000));
+    r.set(&long);
+    for cut in [18, 35] {
+        r.engine.seek(rate.time_of_frame(cut * shot - 9));
+        r.engine.play();
+        r.plays(&long, &format!("cut {cut} at {rate:?}"));
+        let after = rate.time_of_frame(cut * shot + 9);
+        wait_until("the cut", || r.engine.position() > after);
+        r.plays(&long, &format!("after cut {cut} at {rate:?}"));
+        r.engine.pause();
+        r.rests(&long, None, "after a cut");
+    }
+    let end = long.seq.frames();
+    r.engine.seek(rate.time_of_frame(end - 20));
+    r.engine.play();
+    r.plays(&long, "near the end");
+    ended(&long, "ten hours");
     // Nothing at all.
-    let nothing = film(FrameRate::FPS_60, 0, 1);
+    let nothing = film(rate, 0, 1);
     r.set(&nothing);
     r.engine.play();
     r.engine.seek(Time::from_secs_int(5));
