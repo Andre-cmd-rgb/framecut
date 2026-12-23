@@ -650,18 +650,22 @@ impl Feeder {
             }
             AudioCmd::Pause => self.pause(),
             AudioCmd::Try => {
-                let asks = self.mode == Mode::Stopped;
+                if self.mode != Mode::Stopped {
+                    // One that failed while it plays is replaced where it stopped, by the tick
+                    // that follows: opened here, it would wait to be told to play.
+                    if self.output.as_ref().is_some_and(|o| !o.broken()) {
+                        self.works();
+                    }
+                    return;
+                }
                 let Some(o) = self.output() else {
                     return;
                 };
-                let mut answer = Ok(());
-                if asks {
-                    // One that opened may still refuse to play. Emptied, it makes no sound.
-                    let at = o.clock().now();
-                    o.flush_to(at);
-                    answer = o.play();
-                    let _ = o.pause();
-                }
+                // One that opened may still refuse to play. Emptied, it makes no sound.
+                let at = o.clock().now();
+                o.flush_to(at);
+                let answer = o.play();
+                let _ = o.pause();
                 match answer {
                     Ok(()) => self.works(),
                     Err(e) => self.unavailable(&e),
@@ -1412,6 +1416,33 @@ mod tests {
         assert_eq!(heard(), [SoundOutput::Works]);
         let s = device.st();
         assert!(!s.playing && s.queued == 0, "a try makes no sound");
+    }
+
+    #[test]
+    fn trying_the_sound_as_its_output_fails_keeps_it_playing() {
+        let device = Device::new();
+        let (mut feeder, clock, _, rx) = rig(Some(device.clone()));
+        let mut heard = heard(&clock);
+        clock.start(Time::ZERO);
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        {
+            let mut s = device.st();
+            (s.clock, s.broken) = (ms(800), true);
+        }
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        feeder.tick(false);
+        let s = device.st();
+        assert!(s.playing && !s.broken);
+        assert_eq!((s.reopens, s.flushes.last()), (1, Some(&ms(800))));
+        drop(s);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        // Nothing wrong with it: it just says so.
+        clock.try_sound();
+        deliver(&mut feeder, &rx);
+        assert_eq!(heard(), [SoundOutput::Works]);
+        assert!(device.st().playing && device.st().flushes.len() == 2);
     }
 
     #[test]
