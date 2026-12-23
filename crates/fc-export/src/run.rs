@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
 use fc_media::{
@@ -326,6 +326,58 @@ fn open_originals(
     Ok(any)
 }
 
+/// The files an export reads, as they were before it opened the first: how large each is and
+/// when it was changed. A file put in a source's place before the export gets to its clip opens
+/// like the source, and nothing in its pictures says that they are of something else.
+struct Originals(Vec<(PathBuf, ClipId, FileState)>);
+
+type FileState = (u64, Option<SystemTime>);
+
+impl Originals {
+    fn of(ready: &Ready) -> Originals {
+        let shown = ready.shown.iter().filter_map(|&(media, clip, _)| {
+            let source = ready.sources.known(media)??;
+            Some((source.resolved.path.as_path(), clip))
+        });
+        let heard = ready
+            .heard
+            .iter()
+            .map(|(source, clip, _)| (source.path.as_path(), *clip));
+        let mut files: Vec<(PathBuf, ClipId, FileState)> = Vec::new();
+        for (path, clip) in shown.chain(heard) {
+            // One that isn't there fails when it is opened.
+            if !files.iter().any(|(p, ..)| p == path)
+                && let Some(state) = Originals::state(path)
+            {
+                files.push((path.to_path_buf(), clip, state));
+            }
+        }
+        Originals(files)
+    }
+
+    fn state(path: &Path) -> Option<FileState> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
+    }
+
+    /// Fails if a file is another one now. One that is gone was read to its end: reading
+    /// from a disk that is disconnected fails by itself.
+    fn unchanged(&self, job: &ExportJob, ctx: &ExportContext) -> Result<(), ExportError> {
+        for (path, clip, before) in &self.0 {
+            if Originals::state(path).is_some_and(|now| now != *before) {
+                return Err(ExportError::Decode {
+                    path: path.clone(),
+                    message: format!(
+                        "the file of {} was changed or replaced during the export",
+                        name_of(job, ctx, *clip)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What people call `clip`.
 fn name_of(job: &ExportJob, ctx: &ExportContext, clip: ClipId) -> String {
     match job.sequence.clip(clip) {
@@ -375,6 +427,7 @@ pub fn export(
         return Err(ExportError::refused(job, check.problems));
     }
     let (count, ready) = (check.frames, check.ready);
+    let originals = Originals::of(&ready);
     let rate = job.sequence.frame_rate();
     let spec = job.writer_spec();
     let prefs = ctx.encode_preferences();
@@ -442,6 +495,7 @@ pub fn export(
             });
         }
     };
+    originals.unchanged(job, ctx)?;
     send(events, ExportEvent::Validating);
     let encoded = enc
         .finish()
