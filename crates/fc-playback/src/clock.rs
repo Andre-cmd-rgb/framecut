@@ -394,7 +394,7 @@ impl EngineClock {
         seq: &std::sync::Arc<fc_timeline::Sequence>,
         resolver: &std::sync::Arc<dyn crate::SourceResolver>,
     ) {
-        let sound = !seq.audio_parts(Time::ZERO..seq.duration()).is_empty();
+        let sound = seq.has_sound();
         let mut st = self.link.lock();
         let had_sound = self.has_audio.swap(sound, Ordering::SeqCst);
         self.send(AudioCmd::Timeline(seq.clone(), resolver.clone()));

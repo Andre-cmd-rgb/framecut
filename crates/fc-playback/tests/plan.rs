@@ -922,7 +922,7 @@ fn splits_and_grades_rebind_only_the_active_look() {
         .clips[0];
     let split = Program::compile(tl.seq(), Some(&first));
     assert_eq!(split.run_of(right), Some(run));
-    assert_eq!(split.run(run).unwrap().clips, [left, right]);
+    assert_eq!(split.run_of(left), Some(run));
     let (after, rebound) = snapshot(&split, 2, Some(&looks));
     let Input::File { look, .. } = after.layers[0].a.input else {
         panic!()

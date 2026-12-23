@@ -1467,6 +1467,8 @@ fn heard(track: &T, rate: FrameRate, time: Time) -> Vec<(u64, Time, f64)> {
 /// asking for it in two pieces gives the same.
 fn check_sound(seq: &Sequence, m: &Model, range: Range<Time>, at: &[Time]) {
     let plain = |r: &Range<Time>| r.start.into()..r.end.into();
+    let all = seq.audio_parts(fc_core::Time::ZERO..seq.duration());
+    assert_eq!(seq.has_sound(), !all.is_empty());
     let mut parts = Vec::new();
     seq.audio_parts_into(plain(&range), &mut parts);
     for p in &parts {
