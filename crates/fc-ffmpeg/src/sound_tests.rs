@@ -4,6 +4,8 @@
 use fc_core::{Rational, Time};
 use fc_media::{DamageKind, MediaError, StreamTimes};
 
+use ffmpeg_next::ffi;
+
 use crate::testutil::{TempFile, edit, packets, tone};
 
 /// Silence as MPEG-1 Layer II at 48 kHz, mono, `counts` frames of 24 ms at each of the bitrates
@@ -37,6 +39,54 @@ fn a_song_that_does_not_say_how_long_it_is_is_measured() {
     let times = crate::times::stream_times(&song, 0, None).unwrap();
     assert_eq!(end(&times), Time::from_secs_int(24));
     assert!(!times.cut_off);
+}
+
+/// A WAV file of `samples` of 48 kHz, 24-bit stereo sound whose header says that it has `said`
+/// bytes of it.
+fn wav(name: &str, samples: usize, said: u32) -> TempFile {
+    let mut bytes = b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0".to_vec();
+    // Uncompressed, two channels, samples and bytes a second, bytes and bits a sample.
+    bytes.extend([1, 0, 2, 0]);
+    bytes.extend(48_000u32.to_le_bytes());
+    bytes.extend((48_000u32 * 6).to_le_bytes());
+    bytes.extend([6, 0, 24, 0]);
+    bytes.extend(b"data");
+    bytes.extend(said.to_le_bytes());
+    bytes.resize(bytes.len() + samples * 6, 1);
+    let file = TempFile::new(name);
+    std::fs::write(&*file, bytes).unwrap();
+    file
+}
+
+/// Recorders that write into a pipe, and all CAF files, leave out how long they are. Gigabytes
+/// are not read to find that out, and not a sample is lost.
+#[test]
+fn uncompressed_sound_of_unknown_length_is_not_read_to_the_end() {
+    use std::os::raw::{c_int, c_void};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    unsafe extern "C" fn count(reads: *mut c_void) -> c_int {
+        // SAFETY: the counter below, which outlives the reading.
+        unsafe { &*reads.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    let samples = 48_000 * 60 + 1;
+    for said in [0, u32::MAX] {
+        let file = wav("piped.wav", samples, said);
+        assert_eq!(
+            crate::probe::probe(&file, "test".into()).unwrap().duration,
+            None
+        );
+        let reads = AtomicUsize::new(0);
+        let interrupt = ffi::AVIOInterruptCB {
+            callback: Some(count),
+            opaque: (&raw const reads).cast_mut().cast(),
+        };
+        let times = crate::times::stream_times(&file, 0, Some(interrupt)).unwrap();
+        let length = Time::from_seconds(Rational::new(samples as i64, 48_000));
+        assert_eq!((end(&times), times.cut_off), (length, false));
+        let reads = reads.into_inner();
+        assert!(reads < 100, "{reads} reads of 17 MB");
+    }
 }
 
 /// Writes into a FLAC file how many samples it has: the last 36 bits before the checksum.

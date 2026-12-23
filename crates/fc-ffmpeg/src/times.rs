@@ -5,7 +5,8 @@
 //! latest (which need not be the last packet). Packets the container marks to be dropped
 //! (frames before an edit list's start, for example) don't count. Only the selected stream is
 //! read, so even a large original costs two short reads. Every packet of sound stands alone. A
-//! few kinds of sound files don't say where in them a time is, so that all of one is read.
+//! few kinds of compressed sound files don't say where in them a time is, so that all of one is
+//! read.
 
 use std::path::Path;
 
@@ -61,6 +62,7 @@ fn later(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> Option<(i64, i64)> {
 fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, MediaError> {
     // Elsewhere they may be made up from the others.
     let has_decoding_times = complete_index(input);
+    let uncompressed = Uncompressed::of(input, stream);
     let mut packet = ffmpeg_next::Packet::empty();
     let mut span = Span::default();
     let mut keyframes = 0;
@@ -87,20 +89,25 @@ fn scan(input: &mut Input, stream: usize, one_group: bool) -> Result<Span, Media
         let p = unsafe { &*packet.as_ptr() };
         let pts = if p.pts != NOPTS { p.pts } else { p.dts };
         let shown = pts != NOPTS && p.flags & ffi::AV_PKT_FLAG_DISCARD == 0;
-        let whole = p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0;
+        // What is there of a packet of uncompressed sound can be heard.
+        let (whole, duration) = match uncompressed {
+            _ if p.flags & ffi::AV_PKT_FLAG_CORRUPT == 0 => (true, p.duration),
+            Some(sound) => (true, sound.ticks(p.size.into()).unwrap_or(0)),
+            None => (false, p.duration),
+        };
         if p.flags & ffi::AV_PKT_FLAG_KEY != 0 {
             started = true;
             keyframes += 1;
             if one_group && keyframes > 1 {
                 // The next group starts here; it can still be the latest picture.
                 if shown && whole && span.last.is_none_or(|(l, _)| pts > l) {
-                    span.last = Some((pts, p.duration));
+                    span.last = Some((pts, duration));
                 }
                 return Ok(span);
             }
         }
         if shown {
-            span.add(pts, p.duration, whole);
+            span.add(pts, duration, whole);
             span.group |= started && whole;
         }
         // No picture is shown before it is decoded.
@@ -226,7 +233,8 @@ pub(crate) fn stream_times(
     let end = match (start, duration) {
         (s, d) if s != NOPTS && d > 0 => s.saturating_add(d),
         // Far past any end, with room for demuxers that shift the target.
-        _ => i64::MAX / 4,
+        _ => (Uncompressed::of(&input, index).and_then(|sound| sound.end(&input)))
+            .unwrap_or(i64::MAX / 4),
     };
     // Whatever comes before a keyframe is shown before it, so reading from one gives the last
     // picture, unless an edit list drops all that is there.
@@ -277,6 +285,52 @@ pub(crate) fn stream_times(
         times.cut_off = ends_early && !has_mxf_end(&mut input)?;
     }
     Ok(times)
+}
+
+/// Sound that isn't compressed: its size says how long it lasts.
+#[derive(Clone, Copy)]
+struct Uncompressed {
+    bits_per_second: i64,
+    tb: TimeBase,
+}
+
+impl Uncompressed {
+    fn of(input: &Input, stream: usize) -> Option<Uncompressed> {
+        let st = input.stream(stream)?;
+        let params = st.parameters();
+        // SAFETY: parameters of a stream of an open input.
+        let (id, rate, channels) = unsafe {
+            let par = params.as_ptr();
+            (
+                raw::codec_id(par),
+                (*par).sample_rate,
+                (*par).ch_layout.nb_channels,
+            )
+        };
+        let sample = raw::bits_per_sample(id)? * i64::from(channels);
+        Some(Uncompressed {
+            bits_per_second: sample.checked_mul(rate.into()).filter(|n| *n > 0)?,
+            tb: convert::time_base(st.time_base().into())?,
+        })
+    }
+
+    /// How many ticks `bytes` of it last.
+    fn ticks(self, bytes: i64) -> Option<i64> {
+        let seconds = Rational::new(bytes.checked_mul(8)?, self.bits_per_second);
+        convert::ticks(Time::from_seconds(seconds), self.tb, Rounding::Down)
+    }
+
+    /// Where it ends at the latest: there is no more of it than `input` is large. Recorders
+    /// that write into a pipe, and CAF and W64 files, don't say how long it is, and are the
+    /// largest there are.
+    fn end(self, input: &Input) -> Option<i64> {
+        // SAFETY: an open input; `pb` is null or its I/O context.
+        let size = unsafe {
+            let pb = (*input.as_ptr()).pb;
+            if pb.is_null() { 0 } else { ffi::avio_size(pb) }
+        };
+        self.ticks(size).filter(|end| *end > 0)
+    }
 }
 
 /// How long a file says the sound `index` is that it holds and nothing else, where that is of
