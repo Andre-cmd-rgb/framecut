@@ -4,6 +4,10 @@
 //! like the music under it: it goes on the audio track of the picture's number where all it
 //! would go over belongs to the pictures that are replaced, else on the first track with room
 //! for it. Without one, it needs a new track.
+//!
+//! To the commands (F9, F10) the sound of every shot on the picture's track belongs there: where
+//! that of the shot before runs on under the cut, it ends at the new clip, as it always did. On
+//! another track the new sound would play over that of the shot it replaces.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -19,7 +23,8 @@ enum Placed {
     Over {
         /// Where the clips with sound go.
         sound: Vec<Range<Time>>,
-        /// The links of the clips the pictures go over.
+        /// The links of the clips the pictures go over, and of those whose sound may be cut
+        /// anyway.
         replaced: HashSet<LinkGroup>,
     },
     /// It moves later clips.
@@ -33,17 +38,21 @@ struct Inserted {
     picture: Option<TrackId>,
     /// What each has, and how long it is.
     parts: Vec<(Streams, Time)>,
+    /// The links of clips whose sound may be split.
+    theirs: HashSet<LinkGroup>,
     /// The tracks that inserting on a track at a time splits and moves, once looked up.
     moved: HashMap<(TrackId, Time), Vec<TrackId>>,
 }
 
 /// The track for all the sound of `parts`, placed one after another at `place` with their
 /// pictures on the video track `picture` (`None`: a new one); `None` when it needs a new track.
+/// Beside the picture it may cut into the sound of clips with the links `theirs`.
 pub(crate) fn sound_track(
     seq: &Sequence,
     picture: Option<TrackId>,
     parts: &[(Streams, NewClip)],
     place: Place,
+    theirs: HashSet<LinkGroup>,
 ) -> Option<TrackId> {
     let audio = open_tracks(seq, TrackKind::Audio);
     let own = if parts.iter().any(|(s, _)| s.video && s.audio) {
@@ -56,7 +65,7 @@ pub(crate) fn sound_track(
         let tracks = target_tracks(seq, Streams::SOUND).unwrap_or_default();
         audio.iter().find(|(_, t)| tracks.contains(&t.id()))
     };
-    let mut placed = Placed::new(seq, picture, parts, place);
+    let mut placed = Placed::new(seq, picture, parts, place, theirs);
     let own = own.filter(|(_, t)| placed.spares_others(seq, t));
     let track = own.or_else(|| audio.iter().find(|(_, t)| placed.has_room(seq, t)));
     track.map(|(_, t)| t.id())
@@ -68,17 +77,18 @@ impl Placed {
         picture: Option<TrackId>,
         parts: &[(Streams, NewClip)],
         place: Place,
+        theirs: HashSet<LinkGroup>,
     ) -> Placed {
         let mut sound = Vec::new();
         match place {
             // There is nothing after the last clip.
             Place::Append => Placed::Over {
                 sound,
-                replaced: HashSet::new(),
+                replaced: theirs,
             },
             Place::Overwrite(mut at) => {
                 let track = picture.and_then(|id| seq.track(id));
-                let mut replaced = HashSet::new();
+                let mut replaced = theirs;
                 for (streams, clip) in parts {
                     let range = at..at + clip.duration;
                     at = range.end;
@@ -95,6 +105,7 @@ impl Placed {
                 at,
                 picture,
                 parts: parts.iter().map(|(s, c)| (*s, c.duration)).collect(),
+                theirs,
                 moved: HashMap::new(),
             }),
         }
@@ -105,7 +116,7 @@ impl Placed {
     fn spares_others(&mut self, seq: &Sequence, track: &Track) -> bool {
         match self {
             Placed::Over { sound, replaced } => {
-                let belongs = |c: &Clip| c.link.is_some_and(|g| replaced.contains(&g));
+                let belongs = |c: &Clip| linked_to(c, replaced);
                 sound.iter().all(|r| clips_in(track, r).iter().all(belongs))
             }
             Placed::Between(clips) => clips.splits_nothing_else(seq, track, true),
@@ -122,8 +133,9 @@ impl Placed {
 }
 
 impl Inserted {
-    /// Whether the sound on `track` splits nothing that its own picture doesn't, and moves
-    /// nothing that is locked. `move_later`: it may move later clips where the picture doesn't.
+    /// Whether the sound on `track` splits nothing that its own picture doesn't, but `theirs`,
+    /// and moves nothing that is locked. `move_later`: it may move later clips where the picture
+    /// doesn't.
     fn splits_nothing_else(&mut self, seq: &Sequence, track: &Track, move_later: bool) -> bool {
         let known = &mut self.moved;
         let mut moved = |track: TrackId, at: Time| {
@@ -131,7 +143,7 @@ impl Inserted {
             let look = || seq.moved_by_insert(&[track], at).unwrap_or_default();
             known.entry((track, at)).or_insert_with(look).clone()
         };
-        let end = track.clips().last().map(Clip::timeline_end);
+        let ends = |t: &Track| t.clips().last().map(Clip::timeline_end);
         // Where the next clip goes on this track and on the one of the pictures, as they are
         // now: where the clip before it made room, that is still the same place.
         let (mut here, mut there) = (self.at, self.at);
@@ -143,12 +155,15 @@ impl Inserted {
             let mut makes_room = opened.contains(&track.id());
             let mut picture_moves = streams.video;
             if streams.audio && !makes_room {
-                if end.is_some_and(|end| end > here) {
+                if ends(track).is_some_and(|end| end > here) {
                     // They move, and with them the tracks of those they are linked to.
                     let with = moved(track.id(), here);
                     let whole = |id: &TrackId| {
-                        let track = seq.track(*id).filter(|t| !t.flags().locked);
-                        track.is_some_and(|t| clips_in(t, &(here..here)).is_empty())
+                        seq.track(*id).is_some_and(|t| {
+                            let mut split = clips_in(t, &(here..here)).iter();
+                            let whole = split.all(|c| linked_to(c, &self.theirs));
+                            whole && !t.flags().locked || ends(t).is_none_or(|end| end <= here)
+                        })
                     };
                     let mut others = with.iter().filter(|id| !opened.contains(id));
                     if !open && (!move_later || !others.all(whole)) {
@@ -168,6 +183,10 @@ impl Inserted {
         }
         true
     }
+}
+
+fn linked_to(clip: &Clip, links: &HashSet<LinkGroup>) -> bool {
+    clip.link.is_some_and(|g| links.contains(&g))
 }
 
 /// The clips of `track` that play in `range`; for one without length, the one it would split.
@@ -295,6 +314,10 @@ mod tests {
 
             // What the pictures go over or open, clip by clip.
             let mut replaced = Vec::new();
+            if commands {
+                let shots = before.track(video[0]).unwrap().clips();
+                replaced.extend(shots.iter().filter_map(|c| c.link));
+            }
             let mut start = at;
             for (streams, clip) in &parts {
                 let end = start + clip.duration;
@@ -335,14 +358,14 @@ mod tests {
                         let same = clips.iter().find(|c| (c.0, c.1) == (was.0, was.1));
                         same.map(|c| c.2)
                     };
+                    let link = before.clip(was.0).unwrap().link;
+                    let replaced = link.is_some_and(|g| replaced.contains(&g));
                     if insert {
                         // Later clips move.
                         let part = |clips: &[_]| find(clips).map(|c| (c[1], c[2]));
                         let now = part(&now);
-                        now != part(&[was]) && now != part(&alone)
+                        now != part(&[was]) && now != part(&alone) && !(commands && replaced)
                     } else {
-                        let link = before.clip(was.0).unwrap().link;
-                        let replaced = link.is_some_and(|g| replaced.contains(&g));
                         Some(was.1) != picture && !replaced && find(&now) != Some(was.2)
                     }
                 })
@@ -524,5 +547,92 @@ mod tests {
         let (after, _) = p.preview(0, &one_step(planned.edits).unwrap()).unwrap();
         assert_eq!(pieces(&after, v1), [(0, 12), (12, 20), (20, 26), (26, 42)]);
         assert_eq!(pieces(&after, a1), [(20, 26), (36, 60)]);
+    }
+
+    /// A locked track where nothing would move is not in the way either.
+    #[test]
+    fn a_locked_track_with_earlier_clips_stops_no_sound() {
+        let mut p = crate::demo::empty();
+        let media = p.add_media("a.mov");
+        let seq = p.sequence(0).unwrap();
+        let of = |kind| Vec::from_iter(seq.tracks_of(kind).map(Track::id));
+        let (video, audio) = (of(TrackKind::Video), of(TrackKind::Audio));
+        let clip = |len| NewClip::new(media, Time::ZERO, frames(len));
+        // A shot with a cutaway linked to it, and its sound runs on after both.
+        let mut clips = Vec::new();
+        for (track, len) in [(video[0], 24), (video[1], 12), (audio[0], 30)] {
+            let (tracks, at, clip) = (vec![track], Time::ZERO, clip(len));
+            let made = p.apply(0, Edit::Overwrite { tracks, at, clip });
+            clips.extend(made.unwrap().clips);
+        }
+        p.apply(0, Edit::Link { clips }).unwrap();
+        let flags = TrackFlags {
+            locked: true,
+            ..TrackFlags::default()
+        };
+        let track = video[1];
+        p.apply(0, Edit::SetTrackFlags { track, flags }).unwrap();
+        let place = Place::Insert(frames(24));
+        let parts = [(BOTH, clip(6))];
+        let planned = placement_onto(&p, 0, Vec::new(), &parts, Onto::Free, place).unwrap();
+        assert_eq!(planned.sound, None);
+        let (after, _) = p.preview(0, &one_step(planned.edits).unwrap()).unwrap();
+        assert_eq!(pieces(&after, audio[0]), [(0, 24), (24, 30), (30, 36)]);
+    }
+
+    /// In a film whose sound all belongs to its shots, F9 and F10 do what they always did: put
+    /// the sound beside the picture, also where the sound of the shot before runs on under it.
+    #[test]
+    fn the_commands_go_over_the_sound_of_split_edits() {
+        let mut split = 0;
+        for seed in 0..400 {
+            let mut dice = Dice(seed * 6007 + 5);
+            let mut p = crate::demo::empty();
+            let media = p.add_media("a.mov");
+            let seq = p.sequence(0).unwrap();
+            let [v1, a1] = [TrackKind::Video, TrackKind::Audio]
+                .map(|kind| seq.tracks_of(kind).next().unwrap().id());
+            let clip = |len| NewClip::new(media, Time::from_secs_int(20), frames(len));
+            let (mut cuts, mut sounds) = (Vec::new(), Vec::new());
+            for _ in 0..2 + dice.roll(4) {
+                let (tracks, clip) = (vec![v1, a1], clip(24 + dice.roll(40)));
+                let made = p.apply(0, Edit::Append { tracks, clip }).unwrap();
+                let shot = p.sequence(0).unwrap().clip(made.clips[0]).unwrap();
+                cuts.extend([shot.timeline_start, shot.timeline_end()]);
+                sounds.push(made.clips[1]);
+            }
+            for (i, clip) in sounds.iter().copied().enumerate() {
+                let (delta, with_linked) = (frames(dice.roll(17) - 8), false);
+                let edit = if i + 1 < sounds.len() {
+                    Edit::Roll {
+                        clip,
+                        delta,
+                        with_linked,
+                    }
+                } else {
+                    Edit::Trim {
+                        clip,
+                        edge: fc_timeline::Edge::Out,
+                        delta,
+                        with_linked,
+                    }
+                };
+                p.apply(0, edit).unwrap();
+            }
+            let at = match dice.roll(3) {
+                0 => frames(dice.roll(200)),
+                _ => cuts[dice.roll(cuts.len() as i64) as usize],
+            };
+            let seq = p.sequence(0).unwrap();
+            split += usize::from(!clips_in(seq.track(a1).unwrap(), &(at..at)).is_empty());
+            let parts = [(BOTH, clip(4 + dice.roll(80)))];
+            for place in [Place::Insert(at), Place::Overwrite(at)] {
+                let planned = placement_onto(&p, 0, Vec::new(), &parts, Onto::Free, place);
+                let planned = planned.unwrap();
+                let beside = placement(seq, &parts, None, place).unwrap();
+                assert_eq!(planned.edits, beside, "{seed}: {:?}", planned.sound);
+            }
+        }
+        assert!(split > 100, "{split} where sound plays");
     }
 }

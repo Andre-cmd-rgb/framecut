@@ -16,6 +16,7 @@
 //! and the marks, and the timeline keeps the same time in view.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, Time, TrackId};
 use fc_timeline::{Edit, NewClip, Project, Sequence, Track, TrackKind};
@@ -388,6 +389,7 @@ pub(crate) fn placement_onto(
     let there = after(project, seq, &edits).map_err(because)?;
     let mut heard = Cow::Borrowed(parts);
     let mut music = None;
+    let mut theirs = HashSet::new();
     let (track, kind) = match onto {
         Onto::Free => {
             let usual = placement(&there, parts, None, place).map_err(words)?;
@@ -402,7 +404,10 @@ pub(crate) fn placement_onto(
             }
             let first_of = |s| Some(*target_tracks(&there, s).ok()?.first()?);
             music = first_of(Streams::SOUND);
-            (first_of(Streams::PICTURE), TrackKind::Video)
+            let track = first_of(Streams::PICTURE);
+            let shots = track.and_then(|id| there.track(id)).map(Track::clips);
+            theirs.extend(shots.into_iter().flatten().filter_map(|c| c.link));
+            (track, TrackKind::Video)
         }
         // One that isn't there is refused by the edit.
         Onto::Track(id) => {
@@ -419,7 +424,7 @@ pub(crate) fn placement_onto(
     let beside = kind == TrackKind::Video && heard.iter().any(|(s, _)| s.audio);
     let mut sound = None;
     if beside {
-        sound = sound_track(&there, track, &heard, place);
+        sound = sound_track(&there, track, &heard, place, theirs);
         if sound.is_none() {
             adds.push(add(TrackKind::Audio));
         }
