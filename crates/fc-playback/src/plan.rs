@@ -51,7 +51,7 @@ pub use cursors::{
     Accepted, CursorPool, FrameLease, FramePool, OpenJob, OpenReply, OpenTicket, PoolStats,
     RunCursor, RunError, RunKey, decode_slot, open_run, wanted_frames,
 };
-pub(crate) use cursors::{SlotReport, decode_slot_with};
+pub(crate) use cursors::{Around, SlotReport, decode_slot_with};
 pub use evaluator::Evaluator;
 pub use horizon::{Horizon, Prewarm, TitleNeed};
 pub use looks::{Appearance, LookTable, LutId};
@@ -192,8 +192,18 @@ impl Slot {
             })
     }
 
+    /// Every picture it has is the one that shows at its wanted time. Only such a frame counts
+    /// as shown: playback goes on from it, and it is kept over an edit.
+    pub fn is_exact(&self) -> bool {
+        !self
+            .pictures
+            .iter()
+            .any(|p| matches!(p, PictureState::Near(_)))
+    }
+
     /// Takes over every picture `held` has that this slot still misses: the same source at the
     /// same wanted time is the same picture, whatever the edit in between did to the layers.
+    /// Pictures that were only near their time stay behind.
     /// Call it after [`Sources::resolve_slot`]. Returns whether the slot is sealed now.
     pub fn adopt(&mut self, held: &Slot) -> bool {
         for (request, picture) in self.requests.iter().zip(&mut self.pictures) {
@@ -224,7 +234,7 @@ impl Slot {
     /// The decoded picture for `ix`, if it has one.
     pub fn picture(&self, ix: PicIx) -> Option<&Picture> {
         match self.pictures.get(usize::from(ix.0)) {
-            Some(PictureState::Ready(p)) => Some(p),
+            Some(PictureState::Ready(p) | PictureState::Near(p)) => Some(p),
             _ => None,
         }
     }
@@ -393,6 +403,9 @@ pub struct Request {
 pub enum PictureState {
     Pending,
     Ready(Picture),
+    /// Another picture of the source, near the time wanted: a stand-in while the playhead is
+    /// dragged faster than the source decodes. Drawn like the right one, and never taken for it.
+    Near(Picture),
     /// The media resolves to no file.
     Offline,
     /// The run failed twice this epoch, or no session fit the ledger.

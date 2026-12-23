@@ -1,6 +1,7 @@
 //! Everything at once: whatever the user, the viewer and the power state do in whatever order,
 //! every picture drawn is right, and the engine ends up where it was told to.
 
+use super::drags::is_near;
 use super::plans::{Tl, everything, exposed, last_drawn, unsized_titles};
 use super::*;
 
@@ -57,11 +58,44 @@ fn constrained() -> PowerProfile {
 
 #[test]
 fn anything_in_any_order_ends_where_it_was_told_to() {
-    let versions = versions();
-    for seed in 1..=12u64 {
-        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    in_any_order(|| {
         let r = rig_with(Duration::from_micros(200), EngineConfig::default());
         r.counts.gop.store(12, Ordering::SeqCst);
+        (r, None)
+    });
+}
+
+/// The same with files that decode slower than they are dragged through: some of the pictures
+/// drawn on the way are keyframes.
+#[test]
+fn anything_in_any_order_ends_exactly_with_slow_files_too() {
+    let stood_in = in_any_order(|| {
+        let timer = Timer::by_hand();
+        let config = EngineConfig::default();
+        let took = Duration::from_micros(100);
+        let r = rig_by(timer.clone(), None, Screen::default(), took, config);
+        r.counts.gop.store(120, Ordering::SeqCst);
+        r.counts.keyframes.store(true, Ordering::SeqCst);
+        *r.counts.takes.lock().unwrap() = Some((timer.clone(), Duration::from_millis(5)));
+        (r, Some(timer))
+    });
+    assert!(stood_in > 20, "{stood_in}");
+}
+
+/// Does all kinds of things to the rigs `rig` makes, whose files are slow if time passes by
+/// hand there. Returns how many pictures drawn were only near the right ones.
+fn in_any_order(rig: impl Fn() -> (Rig, Option<Timer>)) -> usize {
+    let versions = versions();
+    let mut stood_in = 0;
+    for seed in 1..=12u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (r, timer) = rig();
+        let pass = |ms: u64| {
+            if let Some(timer) = &timer {
+                timer.advance(Duration::from_millis(ms));
+                r.engine.shared.wake_all();
+            }
+        };
         let mut now = &versions[0];
         now.set(&r);
         for round in 0..6 {
@@ -98,6 +132,7 @@ fn anything_in_any_order_ends_where_it_was_told_to() {
                         r.engine.end_grade_preview();
                     }
                 }
+                pass(random.below(40));
                 if random.below(3) == 0 {
                     std::thread::sleep(Duration::from_micros(random.below(8000)));
                 }
@@ -108,7 +143,21 @@ fn anything_in_any_order_ends_where_it_was_told_to() {
             r.engine.pause();
             let end = r.engine.shared.lock().end;
             let at = random.below(end as u64) as i64;
-            r.engine.seek(RATE.time_of_frame(at));
+            // A jump there, or a drag that ends or only rests there.
+            let how = random.below(3);
+            if how > 0 {
+                for n in (0..8).rev() {
+                    pass(16);
+                    std::thread::sleep(Duration::from_micros(random.below(3000)));
+                    let on_the_way = RATE.time_of_frame((at + 25 * n) % end);
+                    r.engine.scrub(on_the_way, SeekIntent::Dragging);
+                }
+            }
+            match how {
+                0 => r.engine.seek(RATE.time_of_frame(at)),
+                1 => r.engine.scrub(RATE.time_of_frame(at), SeekIntent::Settle),
+                _ => pass(60),
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             let there = || {
                 let drawn = r.screen.drawn.lock().unwrap();
@@ -134,8 +183,14 @@ fn anything_in_any_order_ends_where_it_was_told_to() {
         }
         for (n, layers) in r.screen.plans.lock().unwrap().iter() {
             let drawn = ungraded(layers);
+            let right = |v: &Tl| ungraded(&v.expected(*n)) == drawn;
+            if versions.iter().any(right) {
+                continue;
+            }
+            stood_in += 1;
             assert!(
-                versions.iter().any(|v| ungraded(&v.expected(*n)) == drawn),
+                timer.is_some()
+                    && (versions.iter()).any(|v| is_near(&drawn, &ungraded(&v.expected(*n)))),
                 "seed {seed}: frame {n} was drawn as {drawn:#?}"
             );
         }
@@ -144,6 +199,7 @@ fn anything_in_any_order_ends_where_it_was_told_to() {
         assert_eq!(counts.sessions.load(Ordering::SeqCst), 0);
         assert_eq!(counts.live.load(Ordering::SeqCst), 0);
     }
+    stood_in
 }
 
 /// Two thousand cuts between thirty files: a few decoders, switched from file to file, and an

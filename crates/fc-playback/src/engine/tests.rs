@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fc_core::{FrameRate, MediaId, Rational};
 use fc_media::{
     AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
-    DecodePreferences, FrameData, MediaError, MediaProvider, PixelLayout, Rect, SourceDescription,
-    VideoFrame, VideoSession, VideoSessionInfo,
+    DecodePreferences, FrameData, Keyframes, MediaError, MediaProvider, PixelLayout, Rect,
+    SourceDescription, VideoFrame, VideoSession, VideoSessionInfo,
 };
 use fc_power::{MachineInfo, PowerObservation, PreviewCeiling, UserOverride};
 use fc_render::Finish;
@@ -25,6 +25,7 @@ use crate::trace::DecoderUse;
 
 mod anything;
 mod devices;
+mod drags;
 mod history;
 mod paced;
 mod plans;
@@ -120,6 +121,13 @@ struct Counts {
     /// Frames from one keyframe to the next: a seek decodes from the keyframe at or before
     /// its target (1: every frame is one).
     gop: AtomicI64,
+    /// The files know their keyframes and can decode one alone, except this one.
+    keyframes: AtomicBool,
+    damaged_key: AtomicI64,
+    /// The keyframes decoded alone, by source and frame.
+    keys: Mutex<Vec<(u32, i64)>>,
+    /// Decoding a frame moves this timer on by so much.
+    takes: Mutex<Option<(Timer, Duration)>>,
 }
 
 impl Default for Counts {
@@ -136,6 +144,10 @@ impl Default for Counts {
             open_ms: AtomicU64::new(0),
             open_gate: Gate::default(),
             gop: AtomicI64::new(1),
+            keyframes: AtomicBool::new(false),
+            damaged_key: AtomicI64::new(-1),
+            keys: Mutex::default(),
+            takes: Mutex::default(),
         }
     }
 }
@@ -149,8 +161,8 @@ impl Counts {
 
 /// Fake 60 fps files: `a.mov` is source 1, `b.mov` source 2 and so on. A frame's width is
 /// its source and `visible.x` its frame number. `*.alt` files have another format, so a
-/// decoder can't switch to them, and `*.film` files 24 fps. Frame `fail_at` of `bad.mov` fails
-/// to decode.
+/// decoder can't switch to them, `*.film` files 24 fps, and in `*.intra` files every frame is a
+/// keyframe. Frame `fail_at` of `bad.mov` fails to decode.
 #[derive(Debug)]
 struct Files {
     counts: Arc<Counts>,
@@ -176,11 +188,16 @@ fn file_rate(path: &Path) -> FrameRate {
     }
 }
 
+fn is_intra(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "intra")
+}
+
 #[derive(Debug)]
 struct Session {
     info: VideoSessionInfo,
     id: u32,
     alt: bool,
+    intra: bool,
     rate: FrameRate,
     next: i64,
     frames: i64,
@@ -225,8 +242,7 @@ impl VideoSession for Session {
             return Ok(());
         }
         self.counts.seeks.fetch_add(1, Ordering::SeqCst);
-        let gop = self.counts.gop.load(Ordering::SeqCst).max(1);
-        self.next = target - target % gop;
+        self.next = target - target % self.gop();
         self.target = Some(target);
         Ok(())
     }
@@ -255,13 +271,53 @@ impl VideoSession for Session {
         }
         self.counts.switches.fetch_add(1, Ordering::SeqCst);
         self.id = source_id(path);
+        self.intra = is_intra(path);
         self.rate = file_rate(path);
         self.target = None;
         Ok(true)
     }
+    fn keyframes_around(&self, time: Time) -> Option<Keyframes> {
+        if !self.counts.keyframes.load(Ordering::SeqCst) {
+            return None;
+        }
+        let n = self.rate.frame_at(time, Rounding::Down);
+        let before = n - n % self.gop();
+        let after = before + self.gop();
+        Some(Keyframes {
+            before: Some(self.rate.time_of_frame(before)),
+            after: (after < self.frames).then(|| self.rate.time_of_frame(after)),
+        })
+    }
+    fn keyframe_with(
+        &mut self,
+        near: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        control.check()?;
+        let Some(key) = self.keyframes_around(near).and_then(|k| k.nearest(near)) else {
+            return Ok(None);
+        };
+        self.next = self.rate.frame_at(key, Rounding::Down);
+        self.target = None;
+        self.counts.keys.lock().unwrap().push((self.id, self.next));
+        if self.next == self.counts.damaged_key.load(Ordering::SeqCst) {
+            return Err(MediaError::Unsupported("damaged keyframe".into()));
+        }
+        let frame = self.decode()?;
+        control.check()?;
+        Ok(frame)
+    }
 }
 
 impl Session {
+    fn gop(&self) -> i64 {
+        if self.intra {
+            1
+        } else {
+            self.counts.gop.load(Ordering::SeqCst).max(1)
+        }
+    }
+
     fn decode(&mut self) -> Result<Option<VideoFrame>, MediaError> {
         if self.next >= self.frames {
             return Ok(None);
@@ -276,6 +332,9 @@ impl Session {
         let delay = c.delay_us.load(Ordering::SeqCst);
         if delay > 0 {
             std::thread::sleep(Duration::from_micros(delay));
+        }
+        if let Some((timer, takes)) = &*c.takes.lock().unwrap() {
+            timer.advance(*takes);
         }
         let n = self.next;
         self.next += 1;
@@ -339,6 +398,7 @@ impl MediaProvider for Files {
             },
             id: source_id(path),
             alt: path.extension().is_some_and(|e| e == "alt"),
+            intra: is_intra(path),
             rate: file_rate(path),
             next: 0,
             frames: self.frames,

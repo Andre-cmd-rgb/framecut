@@ -25,8 +25,13 @@ use super::{
     Picture, PictureKey, PictureState, ProgramId, Request, RunId, Slot, SourceEntry, SourceId,
     Sources,
 };
+use crate::clock::Timer;
 use crate::cursor::{Cursor, CursorStats};
 use crate::trace::DecoderUse;
+pub(crate) use near::Around;
+use near::Paces;
+
+mod near;
 
 // ----------------------------------------------------------------------------------------
 // Frame leases
@@ -196,6 +201,14 @@ pub struct RunCursor {
     cursor: Cursor,
     source: SourceId,
     held: Option<(FrameLease, PictureKey)>,
+    /// The keyframe decoded alone last, and the time it was asked for by.
+    key: Option<(Time, FrameLease, PictureKey)>,
+    /// Keyframes alone don't work with this file.
+    no_keyframes: bool,
+    /// The size of its pictures and how long one shows, once some were decoded. Another file
+    /// it is switched to has the same format.
+    size: Option<(u32, u32)>,
+    interval: Option<Time>,
     /// Seeks and frames returned since the session opened, from the cursor's stats.
     seeks: u32,
     decoded: u32,
@@ -216,6 +229,10 @@ impl RunCursor {
             cursor,
             source,
             held: None,
+            key: None,
+            no_keyframes: false,
+            size: None,
+            interval: None,
             seeks: 0,
             decoded: 0,
         }
@@ -230,10 +247,18 @@ impl RunCursor {
         passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> (Result<Option<VideoFrame>, MediaError>, CursorStats) {
         let result = self.cursor.frame_at_with(t, control, passed);
+        if let Ok(Some(frame)) = &result {
+            self.size = Some((frame.width, frame.height));
+            self.interval = self.cursor.interval().or(self.interval);
+        }
+        (result, self.take_stats())
+    }
+
+    fn take_stats(&mut self) -> CursorStats {
         let stats = self.cursor.take_stats();
         self.seeks = self.seeks.saturating_add(stats.seeks);
         self.decoded = self.decoded.saturating_add(stats.returned);
-        (result, stats)
+        stats
     }
 
     pub fn source(&self) -> SourceId {
@@ -332,13 +357,15 @@ impl RunCursor {
             return Ok(false);
         }
         self.source = source;
-        self.held = None;
+        self.no_keyframes = false;
+        self.forget();
         Ok(true)
     }
 
-    /// Lets go of the picture it holds.
+    /// Lets go of the pictures it holds.
     fn forget(&mut self) {
         self.held = None;
+        self.key = None;
     }
 }
 
@@ -391,6 +418,8 @@ pub(crate) struct SlotReport {
     pub exact: Option<bool>,
     /// The first request's decode path.
     pub label: Option<Arc<str>>,
+    /// The time of the picture standing in for the first request's.
+    pub near: Option<Time>,
 }
 
 impl SlotReport {
@@ -621,6 +650,9 @@ pub struct CursorPool {
     next_owner: u64,
     frames: FramePool,
     history: History,
+    paces: Paces,
+    /// What decoding is timed by.
+    timer: Timer,
     stats: PoolStats,
 }
 
@@ -647,8 +679,15 @@ impl CursorPool {
             next_owner: 1,
             frames: FramePool::new(cells),
             history: History::default(),
+            paces: Paces::default(),
+            timer: Timer::default(),
             stats: PoolStats::default(),
         }
+    }
+
+    /// Times decoding by `timer`.
+    pub(crate) fn time_by(&mut self, timer: Timer) {
+        self.timer = timer;
     }
 
     /// New ceilings (a profile or pressure change), applied now to idle and prepared sessions
@@ -707,6 +746,7 @@ impl CursorPool {
         {
             self.clear();
             self.strikes.clear();
+            self.paces.clear();
         }
         self.prefs = prefs;
     }
@@ -882,10 +922,12 @@ impl CursorPool {
             };
             let tick = self.tick;
             let overhead = self.limits.held_per_run(0);
+            let started = self.timer.now();
             let Self {
                 sessions,
                 frames,
                 history,
+                paces,
                 ..
             } = self;
             let s = &mut sessions[i];
@@ -899,8 +941,12 @@ impl CursorPool {
                 held: s.held,
                 overhead,
             };
+            let before = report.stats.frames;
             let answer =
                 cursor.picture(request.wanted_pts, frames, history, share, control, report);
+            let decoded = report.stats.frames - before;
+            let took = self.timer.now().saturating_duration_since(started);
+            paces.note(cursor, decoded, took);
             if first {
                 // After decoding: a fallback to software renames the path.
                 report.label = Some(Arc::clone(cursor.label()));

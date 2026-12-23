@@ -5,7 +5,7 @@
 //! picks the changes up between frames, and a control that makes the frame being decoded
 //! useless cancels it.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,14 +14,15 @@ use fc_core::{FrameRate, MediaId, Rounding, Time};
 use fc_media::{DecodeControl, DecodePreferences, GpuDevice, HardwarePreference};
 use fc_power::{PowerProfile, Pressure, composition_limits};
 
+use super::drag::{Drag, Show};
 use super::opener::{Lookup, Reply, Waited, lut_loop, opener_loop};
 use super::stage::Stage;
 use super::{Inflight, Queued, Shared, State, restart_at_clock};
 use crate::clock::Clock;
 use crate::plan::{
-    CursorPool, Evaluator, Horizon, Input, LookTable, OpenJob, Prewarm, Program, Resolve, RunError,
-    Slot, SlotReport, SourceId, Sources, Target, TitleBindings, TitleHolder, TitleId, TitleNeed,
-    TitlePrep, bind, decode_slot_with, open_run, wanted_frames,
+    Around, CursorPool, Evaluator, Horizon, Input, LookTable, OpenJob, Prewarm, Program, Resolve,
+    RunError, Slot, SlotReport, SourceId, Sources, Target, TitleBindings, TitleHolder, TitleId,
+    TitleNeed, TitlePrep, bind, decode_slot_with, open_run, wanted_frames,
 };
 use crate::resolve::SourceResolver;
 use crate::sink::{SinkError, VideoSink};
@@ -95,10 +96,21 @@ struct Job {
     refresh: bool,
     /// The frame on screen, when its pictures may serve again (a redraw after an edit).
     on_air: Option<Arc<Slot>>,
+    /// The playhead is being dragged, and pictures near the right ones will do if it outruns
+    /// the decoder. With the frame on screen, or about to be, whose picture may be one of them.
+    drag: Option<Option<Arc<Slot>>>,
     /// Cancelled when the frame becomes useless.
     control: DecodeControl,
     target_gen: u64,
     titles_ready: u64,
+}
+
+/// What there is to decode.
+enum Next {
+    Frame(Job),
+    /// Nothing before this moment.
+    Later(Instant),
+    Nothing,
 }
 
 enum Work {
@@ -183,6 +195,7 @@ impl<'a> Decoder<'a> {
             preferences(gpu.clone(), &profile),
         );
         pool.set_history(history_budget(&profile));
+        pool.time_by(shared.timer.clone());
         Decoder {
             shared,
             titles,
@@ -291,9 +304,11 @@ impl<'a> Decoder<'a> {
                     resolver,
                 }));
             }
-            if let Some(job) = self.next_frame(&mut st) {
-                return Work::Frame(job);
-            }
+            let later = match self.next_frame(&mut st) {
+                Next::Frame(job) => return Work::Frame(job),
+                Next::Later(at) => Some(at),
+                Next::Nothing => None,
+            };
             if !st.video_on() && self.pool.kept_pictures() > 0 {
                 return Work::Forget;
             }
@@ -301,13 +316,22 @@ impl<'a> Decoder<'a> {
                 return Work::Sweep;
             }
             shared.sleeps();
-            st = shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = match later {
+                Some(at) => {
+                    let left = at.saturating_duration_since(shared.timer.now());
+                    let woken = shared.decode_cv.wait_timeout(st, left);
+                    woken.unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
     /// The next frame the queue has room for.
-    fn next_frame(&self, st: &mut State) -> Option<Job> {
-        let rate = st.seq.as_ref()?.frame_rate();
+    fn next_frame(&self, st: &mut State) -> Next {
+        let Some(rate) = st.seq.as_ref().map(|s| s.frame_rate()) else {
+            return Next::Nothing;
+        };
         let want = if !st.video_on() {
             0
         } else if st.playing {
@@ -317,11 +341,18 @@ impl<'a> Decoder<'a> {
         };
         // Previews of a drag waiting to be shown don't count.
         let run = st.run;
-        let queued = st.queue.iter().filter(|q| q.run == run).count();
+        let queued = st.queue.iter().filter(|q| q.run == run && !q.preview);
+        let queued = queued.count();
         // Paused at the start of an empty timeline, its nothing is shown too.
         let end = if st.playing { st.end } else { st.end.max(1) };
         if queued >= want || st.next_decode >= end {
-            return None;
+            return Next::Nothing;
+        }
+        // While a drag goes on, the next move most likely comes before the exact pictures would.
+        let waits = st.waits == Some(run);
+        let pauses_at = st.drag.as_ref().and_then(Drag::pauses_at);
+        if waits && let Some(at) = pauses_at.filter(|at| *at > self.shared.timer.now()) {
+            return Next::Later(at);
         }
         let skipped = if st.playing {
             catch_up(st, rate, self.shared.clock.now())
@@ -332,11 +363,15 @@ impl<'a> Decoder<'a> {
         if let Some(id) = request {
             let now = st.interactions.ms(Instant::now());
             if let Some(r) = st.interactions.get_mut(id) {
-                r.start_ms = Some(now);
+                r.start_ms.get_or_insert(now);
             }
         }
-        st.inflight = (!st.playing).then_some(Inflight { preview: false });
-        Some(Job {
+        st.inflight = (!st.playing).then_some(Inflight {
+            preview: false,
+            near: false,
+            keeps_up_to: None,
+        });
+        Next::Frame(Job {
             run,
             index: st.next_decode,
             skipped,
@@ -348,6 +383,10 @@ impl<'a> Decoder<'a> {
                 .on_air
                 .clone()
                 .filter(|_| !st.playing && request.is_none()),
+            drag: (st.drag.is_some() && !waits).then(|| {
+                let next = st.queue.back().map(|q| Arc::clone(&q.slot));
+                next.or_else(|| st.on_air.clone())
+            }),
             // Under the lock, so it matches the run.
             control: self.shared.control(),
             target_gen: st.target_gen,
@@ -612,7 +651,19 @@ impl<'a> Decoder<'a> {
             if let Some(on_air) = &job.on_air {
                 s.adopt(on_air);
             }
-            outcome = self.decode(s, &job.control, &mut report);
+            if !job.playing {
+                match self.stand_in(s, &job, program, &mut report) {
+                    Ok(Show::Later) => {
+                        self.slots.push(slot);
+                        return;
+                    }
+                    Ok(Show::Exact | Show::Near) => {}
+                    Err(e) => outcome = Err(e),
+                }
+            }
+            if outcome.is_ok() {
+                outcome = self.decode(s, &job.control, &mut report);
+            }
         }
         // A decoder that failed with its device says nothing about the file.
         let mut lost = match (&s.error, &self.gpu) {
@@ -626,6 +677,7 @@ impl<'a> Decoder<'a> {
             }
         }
         let (source, proxy) = describe(&mut self.names, &self.sources, s);
+        let near = !s.is_exact();
         let mut q = Queued {
             run: job.run,
             index: job.index,
@@ -636,26 +688,36 @@ impl<'a> Decoder<'a> {
             decode_path: report.label.clone().unwrap_or_else(|| self.names.get("")),
             skipped_before: self.skipped,
             request: job.request,
-            preview: false,
+            preview: near,
+            near,
             refresh: job.refresh,
             slot,
         };
         self.slots.push(Arc::clone(&q.slot));
         #[cfg(test)]
         self.shared.before_publish();
-        let (published, discarded) = {
+        let (published, discarded, stale) = {
             let mut st = self.shared.lock();
             // Under the lock: a control call that cancelled this frame a moment ago (a settle
             // on the frame wanted moves no run) must not see it published after.
             let cancelled =
                 outcome.is_err() || lost.is_some() || job.control.is_cancelled() || st.shutdown;
             let inflight = st.inflight.take();
+            // Pictures near the ones wanted leave the request to the exact ones, also when the
+            // drag ended before they were there.
+            let rough = near || inflight.is_some_and(|f| f.near);
+            let unanswered = rough && st.run == job.run && st.still_pending;
+            if unanswered && st.request.is_none() {
+                st.request = job.request;
+            }
             let now = st.interactions.ms(Instant::now());
             if let Some(r) = job.request.and_then(|id| st.interactions.get_mut(id)) {
                 record(&report, &q, r);
                 if let Some((_, reason)) = &lost {
                     r.fate = Fate::Failed;
                     r.error = Some(reason.clone());
+                } else if unanswered || (near && !cancelled) {
+                    // Not over yet, or shown on the way.
                 } else if cancelled {
                     r.fate = Fate::Cancelled;
                     r.cancelled_ms = Some(now);
@@ -669,12 +731,29 @@ impl<'a> Decoder<'a> {
                 && st.still_pending
                 && inflight.is_some_and(|f| f.preview)
                 && q.slot.has_picture();
-            if cancelled || !(st.run == job.run || preview) {
-                (false, Some(q))
+            let publish = if near {
+                // As long as they are of the shots under the playhead.
+                !st.playing
+                    && st.video_on()
+                    && st.still_pending
+                    && st.drag.is_some()
+                    && q.slot.has_picture()
+                    && program.same_shots(job.index, st.playhead)
+            } else {
+                st.run == job.run || preview
+            };
+            if cancelled || !publish {
+                (false, Some(q), VecDeque::new())
             } else {
                 st.frames_ahead = usize::from(self.pool.queue_depth());
                 st.stage.clone_from(&self.stage);
-                if st.run == job.run {
+                let mut stale = VecDeque::new();
+                if near {
+                    st.waits = Some(job.run);
+                    // What waits for the screen is from earlier moves, further from the
+                    // playhead.
+                    stale = std::mem::take(&mut st.queue);
+                } else if st.run == job.run {
                     st.next_decode = job.index + 1;
                     self.skipped = 0;
                 } else {
@@ -682,11 +761,11 @@ impl<'a> Decoder<'a> {
                 }
                 st.queue.push_back(q);
                 self.shared.present_cv.notify_all();
-                (true, None)
+                (true, None, stale)
             }
         };
         // Frames nobody will see are released outside the lock.
-        drop(discarded);
+        drop((discarded, stale));
         if let Some((device, reason)) = lost {
             let sink = Arc::clone(&self.sink);
             self.shared.device_failed(&sink, device, &reason);
@@ -719,6 +798,64 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    /// Fills in pictures near the ones wanted when the playhead is dragged faster than their
+    /// files decode. Notes in `State::inflight` how things are, so that the next move knows
+    /// whether to wait for what is decoded now. [`Show::Later`] when the drag has to go on, or
+    /// stop, before it is clear what to show.
+    fn stand_in(
+        &mut self,
+        slot: &mut Slot,
+        job: &Job,
+        program: &Program,
+        report: &mut SlotReport,
+    ) -> Result<Show, Cancelled> {
+        let open = job.drag.is_some();
+        let keeps_up_to = self.with_decoders(&job.control, |this| {
+            let (sources, providers) = (&this.sources, &this.shared.providers);
+            let pool = &mut this.pool;
+            pool.keeps_up_to(slot, sources, providers, &job.control, open, report)
+        })?;
+        let keeps_up_to = keeps_up_to.flatten();
+        let forward = {
+            let mut st = self.shared.lock();
+            let drag = st.drag.as_mut().filter(|_| open);
+            let show = drag.map_or(Show::Exact, |drag| {
+                drag.answer(keeps_up_to, program.frame_rate())
+            });
+            if show == Show::Later {
+                st.waits = Some(job.run);
+                st.inflight = None;
+                if let Some(r) = job.request.and_then(|id| st.interactions.get_mut(id)) {
+                    // Nothing was done for it yet.
+                    r.start_ms = None;
+                }
+                if st.run == job.run && st.request.is_none() {
+                    st.request = job.request;
+                }
+                return Ok(show);
+            }
+            if let Some(inflight) = &mut st.inflight {
+                inflight.near = show == Show::Near;
+                inflight.keeps_up_to = keeps_up_to.filter(|_| show == Show::Exact);
+            }
+            if show == Show::Exact {
+                return Ok(show);
+            }
+            st.drag.as_ref().and_then(Drag::forward)
+        };
+        let around = Around {
+            shown: job.drag.as_ref().and_then(Option::as_deref),
+            forward,
+            program,
+        };
+        self.with_decoders(&job.control, |this| {
+            let (sources, providers) = (&this.sources, &this.shared.providers);
+            let pool = &mut this.pool;
+            pool.stand_in(slot, around, sources, providers, &job.control, report)
+        })?;
+        Ok(Show::Near)
+    }
+
     /// Decodes the slot's pictures. A run whose decoder the opener is preparing is waited for:
     /// opening another here would only cost a second decoder. One it hasn't started on is opened
     /// here. When the frames waiting to be shown hold the surfaces a decoder needs, it waits for
@@ -729,26 +866,33 @@ impl<'a> Decoder<'a> {
         control: &DecodeControl,
         report: &mut SlotReport,
     ) -> Result<(), Cancelled> {
+        let done = self.with_decoders(control, |this| {
+            let (sources, providers) = (&this.sources, &this.shared.providers);
+            decode_slot_with(slot, sources, &mut this.pool, providers, control, report)
+        })?;
+        if done.is_none() {
+            slot.fail_pending(&RunError::Crowded.to_string());
+        }
+        Ok(())
+    }
+
+    /// Does `work`, again after waiting for the opener or for room when it needs that. `None`
+    /// when there won't be room.
+    fn with_decoders<T>(
+        &mut self,
+        control: &DecodeControl,
+        mut work: impl FnMut(&mut Self) -> Result<T, RunError>,
+    ) -> Result<Option<T>, Cancelled> {
         let mut more_room = true;
         loop {
-            match decode_slot_with(
-                slot,
-                &self.sources,
-                &mut self.pool,
-                &self.shared.providers,
-                control,
-                report,
-            ) {
-                Ok(()) => return Ok(()),
+            match work(self) {
+                Ok(done) => return Ok(Some(done)),
                 Err(RunError::Opening(run)) => match self.shared.opener.take_back(run) {
                     Some(job) => self.not_prepared(job),
                     None => self.wait_for_opener(control)?,
                 },
                 Err(RunError::Crowded) if more_room => more_room = self.wait_for_room(control)?,
-                Err(RunError::Crowded) => {
-                    slot.fail_pending(&RunError::Crowded.to_string());
-                    return Ok(());
-                }
+                Err(RunError::Crowded) => return Ok(None),
                 Err(_) => return Err(Cancelled),
             }
         }
@@ -1075,20 +1219,25 @@ fn describe(names: &mut Names, sources: &Sources, slot: &Slot) -> (Arc<str>, boo
     }
 }
 
-/// Fills in request `r` with what decoding `q` did.
+/// Fills in request `r` with what decoding `q` did, on top of what decoding pictures near it
+/// did before.
 fn record(report: &SlotReport, q: &Queued, r: &mut Interaction) {
     let ms = |t: Time| t.as_secs_f64() * 1000.0;
     r.source = Arc::clone(&q.source);
-    r.target_ms = report.target.map(ms);
-    r.pts_ms = report.pts.map(ms);
-    r.next_pts_ms = report.next_pts.map(ms);
-    r.exact = report.exact;
-    r.frames = report.stats.frames;
-    r.hidden = report.stats.frames.saturating_sub(report.stats.returned);
-    r.packets = report.stats.packets;
-    r.seeks = report.stats.seeks;
+    r.target_ms = report.target.map(ms).or(r.target_ms);
+    if q.near {
+        r.near_pts_ms = report.near.map(ms);
+    } else {
+        r.pts_ms = report.pts.map(ms);
+        r.next_pts_ms = report.next_pts.map(ms);
+        r.exact = report.exact;
+    }
+    r.frames += report.stats.frames;
+    r.hidden += report.stats.frames.saturating_sub(report.stats.returned);
+    r.packets += report.stats.packets;
+    r.seeks += report.stats.seeks;
     r.decoder = report.decoder;
-    r.decode_ms = q.decode_ms;
-    r.resolve_ms = q.resolve_ms;
+    r.decode_ms += q.decode_ms;
+    r.resolve_ms += q.resolve_ms;
     r.error.clone_from(&q.slot.error);
 }

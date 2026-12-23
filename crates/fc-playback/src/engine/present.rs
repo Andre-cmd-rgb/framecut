@@ -225,7 +225,7 @@ enum Shown {
     /// The still wanted while paused: reported.
     Still,
     /// A drag's earlier move, on the way to the still wanted: not reported, since the
-    /// playhead is elsewhere.
+    /// playhead is elsewhere. Or pictures near the ones wanted.
     Preview,
 }
 
@@ -260,7 +260,7 @@ fn show(
     let shared = screen.shared;
     let clock_at = shared.clock.now();
     let drawn = screen.draw(&q.slot, view, q.refresh);
-    let (request, run) = (q.request, q.run);
+    let (request, run, near) = (q.request, q.run, q.near);
     let mut st = shared.lock();
     if kind == Shown::Still {
         st.drawing = false;
@@ -298,6 +298,12 @@ fn show(
     };
     let now = st.interactions.ms(Instant::now());
     if let Some(id) = request
+        && let Some(r) = st.interactions.get_mut(id)
+        && near
+    {
+        // The exact one is still to come, or was replaced.
+        r.near_shown_ms.get_or_insert(now);
+    } else if let Some(id) = request
         && let Some(r) = st.interactions.get_mut(id)
     {
         r.shown_ms = Some(now);
@@ -495,6 +501,13 @@ fn paused(
         // A drag's earlier move, on the way to the still wanted.
         let preview = st.queue.iter().position(|q| q.preview);
         if let Some(q) = preview.and_then(|i| st.queue.remove(i)) {
+            if q.near && !view.stage.program.same_shots(q.index, st.playhead) {
+                // The playhead went on to another shot meanwhile.
+                drop(st);
+                drop(q);
+                screen.let_go();
+                return;
+            }
             st.on_air = Some(Arc::clone(&q.slot));
             drop(st);
             let due = rate.time_of_frame(q.index);

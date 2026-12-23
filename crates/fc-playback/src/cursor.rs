@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fc_core::{Rational, Time};
 use fc_media::{
-    DecodeControl, DecodeCounters, DecodePath, MediaError, VideoFrame, VideoSession,
+    DecodeControl, DecodeCounters, DecodePath, Keyframes, MediaError, VideoFrame, VideoSession,
     VideoSessionInfo,
 };
 
@@ -154,13 +154,46 @@ impl Cursor {
         passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> Result<Option<VideoFrame>, MediaError> {
         let result = self.advance(t, control, passed);
+        self.look_at_path();
+        if result.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.forget();
+        }
+        result
+    }
+
+    /// The session may have changed how it decodes (hardware turned the stream down).
+    fn look_at_path(&mut self) {
         if self.session.info().path != self.path_shown {
-            // The session changed how it decodes (hardware turned the stream down).
             self.path_shown = self.session.info().path.clone();
             self.label = label_of(&self.path_shown);
         }
-        if result.as_ref().is_err_and(|e| !e.is_cancelled()) {
-            self.forget();
+    }
+
+    /// How much there is to decode from here to `t` without a seek; `None` when it takes one.
+    pub fn ahead(&self, t: Time) -> Option<Time> {
+        let ahead = t - self.current.as_ref()?.pts;
+        (!ahead.is_negative() && ahead.seconds() <= MAX_DECODE_THROUGH).then_some(ahead)
+    }
+
+    /// About when the keyframes around `t` show, if the session knows
+    /// ([`VideoSession::keyframes_around`]).
+    pub fn keyframes_around(&self, t: Time) -> Option<Keyframes> {
+        self.session.keyframes_around(t)
+    }
+
+    /// The keyframe nearest to `near`, decoded alone ([`VideoSession::keyframe_with`]): not an
+    /// answer to what shows at any time. The cursor forgets its position, which the decoder
+    /// left.
+    pub fn keyframe_with(
+        &mut self,
+        near: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        self.forget();
+        let result = self.session.keyframe_with(near, control);
+        self.look_at_path();
+        if matches!(result, Ok(Some(_))) {
+            self.returned += 1;
         }
         result
     }
@@ -171,11 +204,7 @@ impl Cursor {
         control: &DecodeControl,
         passed: &mut dyn FnMut(VideoFrame, Time),
     ) -> Result<Option<VideoFrame>, MediaError> {
-        let jump = match &self.current {
-            None => true,
-            Some(cur) => t < cur.pts || (t - cur.pts).seconds() > MAX_DECODE_THROUGH,
-        };
-        if jump {
+        if self.ahead(t).is_none() {
             self.seek(t, control)?;
         }
         if self.next_error.is_some() {
@@ -220,6 +249,13 @@ impl Cursor {
     /// when the frame after it can't be read.
     pub fn next_pts(&self) -> Option<Time> {
         self.next.as_ref().map(|f| f.pts)
+    }
+
+    /// How long the current frame shows, as far as it is known.
+    pub fn interval(&self) -> Option<Time> {
+        let current = self.current.as_ref()?;
+        let next = self.next_pts().or_else(|| current.end())?;
+        Some(next - current.pts).filter(|d| *d > Time::ZERO)
     }
 
     /// When the current frame stops showing: at the next one, or after its own duration when
