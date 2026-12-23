@@ -90,7 +90,9 @@ pub use composite::{
     PassTarget, Passes, Shape, Side, matte_for, passes, shape, source_params,
 };
 pub use convert::{ConvertError, ConvertParams, MAX_CONVERT_SIZE, Yuv420};
-pub use geometry::{PixelRect, Placement, UvTransform, fit_rect, place, side_by_side};
+pub use geometry::{
+    PixelRect, Placement, UvTransform, VIEWER_BACKGROUND, fit_rect, place, side_by_side,
+};
 pub use guides::{FILLS_PER_DRAW, Fill, FillParams, GuideRect, GuideStyle, ViewerGuides};
 pub use params::{
     ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding, PARAM_VEC4S, ParamsError,

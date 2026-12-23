@@ -1,5 +1,9 @@
 //! Where the picture goes in the viewer, and how output pixels map to source texels.
 
+/// What the viewer shows around the picture, display-encoded: the same in the native surface as
+/// in the panel around it, so that no edge shows between them.
+pub const VIEWER_BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
+
 /// A rectangle in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PixelRect {

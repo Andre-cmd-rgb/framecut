@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use fc_media::DeviceLossKind;
 use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target};
-use fc_render::{OutputEncoding, PixelRect, ViewerGuides, side_by_side};
+use fc_render::{OutputEncoding, PixelRect, VIEWER_BACKGROUND, ViewerGuides, side_by_side};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -61,9 +61,6 @@ use crate::D3d11Device;
 use crate::composite::sink_target;
 use crate::renderer::{RenderError, RenderStats, Renderer};
 use crate::sink::{Gpu, TargetListener};
-
-/// Background around the picture: the app's panel color.
-const BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
 
 /// Between two pictures side by side, in pixels at 96 DPI.
 const GUTTER: u32 = 8;
@@ -566,7 +563,7 @@ impl Inner {
             // SAFETY: clearing our own back buffer.
             unsafe {
                 let context = &renderer.device().context;
-                context.ClearRenderTargetView(rtv, &BACKGROUND);
+                context.ClearRenderTargetView(rtv, &VIEWER_BACKGROUND);
             }
             Ok(RenderStats::default())
         })
@@ -963,7 +960,7 @@ impl Viewer {
     /// background as the matte around fitted files, the device and the surface generation.
     pub fn target(&self, output: OutputEncoding) -> Target {
         let w = self.inner.wanted();
-        sink_target(&w.gpu.device, w.size, output, BACKGROUND, w.surface)
+        sink_target(&w.gpu.device, w.size, output, VIEWER_BACKGROUND, w.surface)
     }
 
     /// Uploads the titles and LUTs `plan` draws, gets the compositing shaders ready if it may
@@ -1002,7 +999,7 @@ impl Viewer {
         }
         self.inner.present(&mut p, size, start, |renderer, rtv| {
             renderer.release_half();
-            let stats = renderer.draw_plan(plan, rtv, BACKGROUND)?;
+            let stats = renderer.draw_plan(plan, rtv, VIEWER_BACKGROUND)?;
             if let Some(guides) = guides
                 && stats.layers > 0
             {
@@ -1019,7 +1016,13 @@ impl Viewer {
         let [half, _] = w.halves()?;
         let size = (half.width, half.height);
         let device = &w.gpu.device;
-        Some(sink_target(device, size, output, BACKGROUND, w.surface))
+        Some(sink_target(
+            device,
+            size,
+            output,
+            VIEWER_BACKGROUND,
+            w.surface,
+        ))
     }
 
     /// Draws two plans side by side, left and right on the background, and presents them at the
@@ -1055,7 +1058,7 @@ impl Viewer {
             return Ok(skipped(start));
         }
         self.inner.present(&mut p, size, start, |renderer, rtv| {
-            renderer.draw_pair(plans, rtv, places, BACKGROUND)
+            renderer.draw_pair(plans, rtv, places, VIEWER_BACKGROUND)
         })
     }
 
@@ -1471,7 +1474,7 @@ mod tests {
                 });
                 assert_eq!((pair.width, pair.height), window);
                 let halves = [shown[0].then_some(&left), shown[1].then_some(&right)];
-                let want = side_by_side_on(BACKGROUND, window, places, halves);
+                let want = side_by_side_on(VIEWER_BACKGROUND, window, places, halves);
                 assert!(pair.pixels == want.pixels, "{window:?} {shown:?}");
             }
             let bytes = target.width as usize * target.height as usize * 4;
