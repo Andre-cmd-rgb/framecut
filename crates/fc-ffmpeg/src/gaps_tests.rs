@@ -179,9 +179,9 @@ fn pictures_lost_in_the_middle_of_a_group_are_no_gap() {
     };
     let mut quiet = 0;
     for kind in &FILES[1..] {
-        // The second group has the packets from 9 to 24. Without the last ones it would be the
-        // same as one cut there.
-        let pyramid = [11, 12, 15, 20, 23].map(|n| (hevc(*kind), n..n + 1));
+        // The second group has the packets from 9 to 24. What is shown before the next keyframe
+        // but stored after it tells that the file wasn't cut there.
+        let pyramid = [12, 15, 20, 23, 24].map(|n| (hevc(*kind), n..n + 1));
         let h264 = [15..16, 16..19].map(|lost| (other(Encoder::H264, *kind), lost));
         let prores = [20..21, 30..33].map(|lost| (other(Encoder::ProRes, *kind), lost));
         for (clip, lost) in pyramid.into_iter().chain(h264).chain(prores) {
