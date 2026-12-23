@@ -8,6 +8,9 @@
 //! Not only the sound of the shots that are replaced: where that of the shot before runs on under
 //! the cut, it ends at the new clip. On another track the new sound would play over that of the
 //! shot it replaces. The commands (F9, F10) and a drop do the same.
+//!
+//! A muted track is used beside its picture, but passed over like a locked one when the sound has
+//! to go elsewhere: nobody would hear it, and it would be a surprise once the track is unmuted.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -55,6 +58,7 @@ pub(crate) fn sound_track(
     place: Place,
 ) -> Option<TrackId> {
     let audio = open_tracks(seq, TrackKind::Audio);
+    let heard = |t: &Track| !t.flags().muted;
     let own = if parts.iter().any(|(s, _)| s.video && s.audio) {
         let mut video = seq.tracks_of(TrackKind::Video);
         let number = video.position(|t| Some(t.id()) == picture);
@@ -63,11 +67,14 @@ pub(crate) fn sound_track(
     } else {
         // Music and voice, where the commands put them.
         let tracks = target_tracks(seq, Streams::SOUND).unwrap_or_default();
-        audio.iter().find(|(_, t)| tracks.contains(&t.id()))
+        audio
+            .iter()
+            .find(|(_, t)| heard(t) && tracks.contains(&t.id()))
     };
     let mut placed = Placed::new(seq, picture, parts, place);
     let own = own.filter(|(_, t)| placed.spares_others(seq, t));
-    let track = own.or_else(|| audio.iter().find(|(_, t)| placed.has_room(seq, t)));
+    let mut others = audio.iter().filter(|(_, t)| heard(t));
+    let track = own.or_else(|| others.find(|(_, t)| placed.has_room(seq, t)));
     track.map(|(_, t)| t.id())
 }
 
@@ -259,12 +266,12 @@ mod tests {
                 );
             }
         }
-        if dice.roll(4) == 0 {
+        for track in audio {
             let flags = TrackFlags {
-                locked: true,
+                locked: dice.roll(10) == 0,
+                muted: dice.roll(6) == 0,
                 ..TrackFlags::default()
             };
-            let track = audio[dice.roll(3) as usize];
             p.apply(0, Edit::SetTrackFlags { track, flags }).unwrap();
         }
         (p, media)
@@ -283,7 +290,8 @@ mod tests {
     /// Clips put over a video track, or a new one, at random: only the sound of the shots on that
     /// track is ever cut, and by sound without a picture only that of the shots that are
     /// replaced. Inserted, they split nothing else on a track that their pictures don't open.
-    /// Their own sound goes beside them if it can, all on one track. The commands do the same.
+    /// Their own sound goes beside them if it can, all on one track, and on a muted one only
+    /// there. The commands do the same.
     #[test]
     fn other_sound_stays_as_it_is() {
         // Beside the picture, on another track, on a new one.
@@ -420,7 +428,9 @@ mod tests {
                     assert!(now.contains(was), "{seed}: {was:?} moved");
                 }
             }
+            let muted = |t: &Track| t.flags().muted;
             if !parts.iter().any(|(s, _)| s.video && s.audio) {
+                assert!(!before.track(sound).is_some_and(muted), "{seed}");
                 continue;
             }
             let number = match picture {
@@ -444,11 +454,14 @@ mod tests {
                 assert_eq!(sound, beside, "{seed}: nothing is in the way there");
                 assert_eq!(planned.sound, None);
                 0
-            } else if before.track(sound).is_some() {
+            } else if let Some(track) = before.track(sound) {
+                assert!(!muted(track), "{seed}: nobody would hear it");
                 1
             } else {
                 // Nowhere is there room.
-                for (_, track) in open_tracks(before, TrackKind::Audio) {
+                let mut open = open_tracks(before, TrackKind::Audio);
+                open.retain(|(_, t)| !muted(t));
+                for (_, track) in open {
                     let last = start.max(at);
                     let any =
                         |c: &Clip| c.timeline_end() > at && (insert || c.timeline_start < last);
