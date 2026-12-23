@@ -889,8 +889,7 @@ impl<'a> Timeline<'a> {
                 height: size.1,
             };
             let uv = place(whole, size, 0, (1, 1), size).uv;
-            let chroma = p.setup.plane_size(1, size.0, size.1);
-            let drawn = source_params(&p.setup, &p.source.color, &settings, uv, chroma);
+            let drawn = source_params(&p.setup, &p.source.color, &settings, uv, size);
             if let Err(e) = drawn {
                 self.clip(ProblemKind::Color, clip.id, at, e.to_string());
             }

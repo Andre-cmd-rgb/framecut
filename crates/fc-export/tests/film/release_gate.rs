@@ -92,7 +92,7 @@ fn grade_of(resolver: &dyn SourceResolver, media: MediaId, grade: &GradeParams) 
     };
     let uv = place(whole, (16, 16), 0, (1, 1), (16, 16)).uv;
     let settings = LutCache::default().settings(grade);
-    source_params(&setup, &source.color, &settings, uv, (8, 16)).unwrap()
+    source_params(&setup, &source.color, &settings, uv, (16, 16)).unwrap()
 }
 
 fn sources() -> [Source; 4] {

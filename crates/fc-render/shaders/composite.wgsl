@@ -72,8 +72,8 @@ fn grade_source(
     lt: texture_3d<f32>,
     uv: vec2<f32>,
 ) -> vec3<f32> {
-    let y = textureSampleLevel(py, samp, uv, 0, 0.0).r * src.fmt.x;
-    let cuv = uv + vec2<f32>(src.uv0.w, src.uv1.w);
+    let y = textureSampleLevel(py, samp, luma_uv(src, uv), 0, 0.0).r * src.fmt.x;
+    let cuv = chroma_uv(src, uv);
     var cb: f32;
     var cr: f32;
     if (src.fmt.z < 2.5) {
