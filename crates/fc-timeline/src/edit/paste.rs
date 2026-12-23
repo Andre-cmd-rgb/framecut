@@ -7,7 +7,7 @@ use std::sync::Arc;
 use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Time, TrackId};
 
 use super::{
-    Created, Cx, Edit, Placement, apply, check_source, check_time, new_group, new_transition_id,
+    Created, Cx, Edit, Placement, apply, check_inside, check_time, new_group, new_transition_id,
 };
 use crate::model::{Clip, LinkGroup, MediaRef, Project, Sequence, Track, TrackKind};
 use crate::transition::Transition;
@@ -83,12 +83,7 @@ impl Sequence {
     /// refused, and so is naming none.
     pub fn copy_clips(&self, clips: &[ClipId]) -> Result<Clipping, EditError> {
         let wanted: HashSet<ClipId> = clips.iter().copied().collect();
-        let there = self.clips_of(clips);
-        if there.len() != clips.len() {
-            let there: HashSet<ClipId> = there.iter().map(|(_, c)| c.id).collect();
-            let gone = clips.iter().find(|id| !there.contains(id));
-            return Err(gone.map_or(EditError::NoTarget, |id| EditError::NoSuchClip(*id)));
-        }
+        let there = self.existing_clips(clips)?;
         let first =
             (there.iter().map(|(_, c)| c.timeline_start).min()).ok_or(EditError::NoTarget)?;
         let mut duration = Time::ZERO;
@@ -164,8 +159,9 @@ impl Clipping {
 
     /// The same clips on the nearest frames of `rate`, to paste them into a sequence that has
     /// it, as [`Edit::SetFrameRate`] moves a sequence's: titles, colors and sound have no frames
-    /// of their own, and sound stays where it is in time. `media` says how long the files are. Refused ([`EditError::SequenceNotEmpty`]) for clips whose cuts lie on the
-    /// frames of the rate they have.
+    /// of their own, and sound stays where it is in time. `media` says how long the files are.
+    /// Refused ([`EditError::SequenceNotEmpty`]) for clips whose cuts lie on the frames of the
+    /// rate they have.
     pub fn at_frame_rate(
         mut self,
         rate: FrameRate,
@@ -218,13 +214,11 @@ impl Clipping {
 
     /// The media the clips play, each once.
     pub fn media(&self) -> Vec<MediaId> {
-        let mut out = Vec::new();
-        for c in self.clips().filter(|c| !c.is_generator()) {
-            if !out.contains(&c.media) {
-                out.push(c.media);
-            }
-        }
-        out
+        let mut seen = HashSet::new();
+        self.clips()
+            .filter(|c| !c.is_generator() && seen.insert(c.media))
+            .map(|c| c.media)
+            .collect()
     }
 
     /// The same clips playing other media: `media` says what each ID is in the project they
@@ -250,8 +244,10 @@ impl Clipping {
         if self.tracks.is_empty() || tracks.len() != self.tracks.len() {
             return Err(EditError::NoTarget);
         }
+        let media: HashMap<MediaId, &MediaRef> = cx.media.iter().map(|m| (m.id, m)).collect();
         for c in self.clips().filter(|c| !c.is_generator()) {
-            check_source(cx.media, c.media, c.source_in, c.try_source_out()?)?;
+            let m = (media.get(&c.media)).ok_or(EditError::NoSuchMedia(c.media))?;
+            check_inside(m, c.source_in, c.try_source_out()?)?;
         }
         let mut created = Created::default();
         let mut ids = Vec::with_capacity(tracks.len());
@@ -301,18 +297,11 @@ impl Clipping {
 
     /// Clears what each clip covers at `at`. What lies in the gaps between them stays.
     fn make_room(&self, cx: &mut Cx<'_>, targets: &[usize], at: Time) -> Result<(), EditError> {
-        let mut parted: Vec<(LinkGroup, Range<Time>)> = Vec::new();
+        let mut parted = Vec::new();
         for (from, &ti) in self.tracks.iter().zip(targets) {
-            for r in from.covered(at)? {
-                let group = cx.seq.clear_range(ti, r.start, r.end, cx.ids)?;
-                parted.extend(group.map(|g| (g, r)));
-            }
+            parted.extend(cx.seq.clear_ranges(ti, &from.covered(at)?, cx.ids)?);
         }
-        // The last hole first, so each piece between two holes ends up linked on its own.
-        for (group, hole) in shared_holes(parted).into_iter().rev() {
-            cx.seq.part_groups(&[group], hole.start, hole.end, cx.ids);
-        }
-        Ok(())
+        cx.seq.part_groups(parted, cx.ids)
     }
 
     /// Puts the clips on `targets` from `at` with IDs of their own: clips, the link groups two
@@ -327,6 +316,7 @@ impl Clipping {
         let mut groups: HashMap<LinkGroup, LinkGroup> = HashMap::new();
         for (from, &ti) in self.tracks.iter().zip(targets) {
             let mut clips: HashMap<ClipId, ClipId> = HashMap::new();
+            let mut placed = Vec::with_capacity(from.clips.len());
             for c in &from.clips {
                 let mut c = c.clone();
                 let id = cx.ids.clip();
@@ -336,8 +326,10 @@ impl Clipping {
                     .link
                     .map(|g| *groups.entry(g).or_insert_with(|| new_group(cx.ids)));
                 created.clips.push(id);
-                cx.seq.track_mut(ti).insert_sorted(c);
+                placed.push(c);
             }
+            let track = cx.seq.track_mut(ti);
+            track.insert_all_sorted(placed);
             for tr in &from.transitions {
                 let (Some(&a), Some(&b)) = (clips.get(&tr.from), clips.get(&tr.to)) else {
                     continue;
@@ -345,7 +337,7 @@ impl Clipping {
                 let mut tr = tr.clone();
                 (tr.id, tr.from, tr.to) = (new_transition_id(cx.ids), a, b);
                 created.transitions.push(tr.id);
-                cx.seq.track_mut(ti).transitions.push(tr);
+                track.transitions.push(tr);
             }
         }
         Ok(())
@@ -353,20 +345,26 @@ impl Clipping {
 }
 
 /// Where link groups were cut in two on several tracks at once: for each group, in timeline
-/// order, the time its holes on those tracks have in common. The sound of a pasted shot often
+/// order, the times its holes on those tracks have in common. The sound of a pasted shot often
 /// starts a little before or after its picture, so the holes only overlap; whatever plays
 /// through the common part still holds both sides together.
-fn shared_holes(mut parted: Vec<(LinkGroup, Range<Time>)>) -> Vec<(LinkGroup, Range<Time>)> {
+pub(super) fn shared_holes(
+    mut parted: Vec<(LinkGroup, Range<Time>)>,
+) -> Vec<(LinkGroup, Vec<Range<Time>>)> {
     parted.sort_by_key(|(_, r)| (r.start, r.end));
-    let mut out: Vec<(LinkGroup, Range<Time>)> = Vec::new();
+    let mut out: Vec<(LinkGroup, Vec<Range<Time>>)> = Vec::new();
+    let mut places = HashMap::new();
     for (group, r) in parted {
-        let last = out.iter_mut().rev().find(|(g, _)| *g == group);
-        match last.filter(|(_, hole)| r.start <= hole.end) {
-            Some((_, hole)) => *hole = r.start..hole.end.min(r.end),
-            None => out.push((group, r)),
+        let i = *places.entry(group).or_insert(out.len());
+        if i == out.len() {
+            out.push((group, Vec::new()));
+        }
+        let holes = &mut out[i].1;
+        match holes.last_mut().filter(|hole| r.start <= hole.end) {
+            Some(hole) => *hole = r.start..hole.end.min(r.end),
+            None => holes.push(r),
         }
     }
-    out.sort_by_key(|(_, r)| (r.end, r.start));
     out
 }
 

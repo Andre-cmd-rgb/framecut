@@ -622,6 +622,13 @@ impl Track {
             .partition_point(|c| c.timeline_start < clip.timeline_start);
         self.clips.insert(i, clip);
     }
+
+    /// Puts `clips`, which are in timeline order, among the others in one pass.
+    pub(crate) fn insert_all_sorted(&mut self, clips: Vec<Clip>) {
+        self.clips.extend(clips);
+        // Two sorted runs, which the sort merges.
+        self.clips.sort_by_key(|c| c.timeline_start);
+    }
 }
 
 /// Reads a saved track name; an empty one is no name, as [`crate::Edit::RenameTrack`] makes it.

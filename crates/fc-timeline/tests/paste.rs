@@ -4,6 +4,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{Fx, assert_invariants, secs, t};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
@@ -469,4 +470,51 @@ fn titles_and_sound_are_put_on_the_frames_of_another_rate() {
     fx.add_transition(first, TransitionSpec::cross_dissolve(f(6)), false);
     let copied = fx.seq().copy_clips(&[first, second]).unwrap();
     assert!(!copied.frame_rate_is_free());
+}
+
+/// The time `edit` takes on a film of `shots` shots with their sound, given every other shot.
+fn time_with(shots: i64, edit: impl Fn(&Fx, Vec<ClipId>) -> Edit) -> Duration {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let edits = (0..shots).map(|_| Edit::Append {
+        tracks: vec![fx.v1, fx.a1],
+        clip: fx.shot(0, 2),
+    });
+    let edits = edits.collect();
+    let made = fx.edit(Edit::Batch { edits }).clips;
+    let picks = made.chunks(4).flat_map(|two| two[..2].to_vec()).collect();
+    let edit = edit(&fx, picks);
+    let start = Instant::now();
+    fx.edit(edit);
+    start.elapsed()
+}
+
+/// Eight times as many clips take about eight times as long to paste, over others and between
+/// them, and to delete: not 64 times, which on a long film would hold up the app.
+#[test]
+fn many_clips_are_pasted_and_deleted_in_time_by_their_number() {
+    type Make = fn(&Fx, Vec<ClipId>) -> Edit;
+    let edits: [(&str, Make); 3] = [
+        ("overwrite", |fx, picks| {
+            let copied = fx.seq().copy_clips(&picks).unwrap();
+            paste(&copied, &[fx.v1, fx.a1], Placement::Overwrite(secs(1)))
+        }),
+        ("insert", |fx, picks| {
+            let copied = fx.seq().copy_clips(&picks).unwrap();
+            paste(&copied, &[fx.v1, fx.a1], Placement::Insert(secs(1)))
+        }),
+        ("delete", |_, clips| Edit::Delete {
+            clips,
+            with_linked: true,
+        }),
+    ];
+    for (name, edit) in edits {
+        // On a busy machine one measurement says little; the shortest of a few do.
+        let (mut short, mut long) = (Duration::MAX, Duration::MAX);
+        let enough = (0..8).any(|_| {
+            short = short.min(time_with(400, edit));
+            long = long.min(time_with(3200, edit));
+            long < short * 24
+        });
+        assert!(enough, "{name}: {short:?}, then {long:?}");
+    }
 }

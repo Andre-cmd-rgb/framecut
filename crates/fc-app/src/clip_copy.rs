@@ -11,7 +11,9 @@
 //! others are added to it as they were known, and read as when a project opens, so a file that
 //! isn't there can be relinked.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use fc_catalog::{IdentityCheck, SavedSource, SourceIdentity};
@@ -152,24 +154,58 @@ fn no_track(kind: TrackKind, count: usize, here: &[&Track]) -> String {
     }
 }
 
-/// The source of `project` that is the file `media` of another project: at the same path, unless
-/// it is known to be another file, or with the same content.
-fn same_source(project: &Project, media: &MediaRef) -> Option<MediaId> {
-    let identity = |m: &MediaRef| SavedSource::from_metadata(&m.metadata).identity;
-    let own = identity(media);
-    let check = |m: &MediaRef| own.as_ref().map(|i| i.check(identity(m).as_ref()));
-    let all = project.media();
-    let at_path = all
-        .iter()
-        .find(|m| m.path == media.path && !matches!(check(m), Some(IdentityCheck::Changed(_))));
-    let same_content = |m: &&MediaRef| {
-        // Files of sound can look alike without being the same.
-        let sure = own.as_ref().is_some_and(SourceIdentity::is_distinctive)
-            || m.path.file_name() == media.path.file_name();
-        sure && check(m) == Some(IdentityCheck::Same)
-    };
-    let found = at_path.or_else(|| all.iter().find(same_content))?;
-    Some(found.id())
+/// What the catalog noted of the file `media` was made from.
+fn saved_identity(media: &MediaRef) -> Option<SourceIdentity> {
+    SavedSource::from_metadata(&media.metadata).identity
+}
+
+/// The sources of a project, to find files of another one among them.
+struct Sources<'a> {
+    all: Vec<(&'a MediaRef, Option<SourceIdentity>)>,
+    /// Those at each path, and with each content, by their places in `all`.
+    at_path: HashMap<&'a Path, Vec<usize>>,
+    with_content: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> Sources<'a> {
+    fn new(project: &'a Project) -> Sources<'a> {
+        let mut out = Sources {
+            all: Vec::new(),
+            at_path: HashMap::new(),
+            with_content: HashMap::new(),
+        };
+        for (i, m) in project.media().iter().enumerate() {
+            let identity = saved_identity(m);
+            out.at_path.entry(&m.path).or_default().push(i);
+            if let Some(id) = &identity {
+                let same = out.with_content.entry(id.slices.clone()).or_default();
+                same.push(i);
+            }
+            out.all.push((m, identity));
+        }
+        out
+    }
+
+    /// The source that is the file `media` of another project: at the same path, unless it is
+    /// known to be another file, or with the same content.
+    fn same(&self, media: &MediaRef) -> Option<MediaId> {
+        let own = saved_identity(media);
+        let check = |i: usize| own.as_ref().map(|own| own.check(self.all[i].1.as_ref()));
+        let at_path = self.at_path.get(media.path.as_path()).into_iter().flatten();
+        let mut at_path =
+            at_path.filter(|i| !matches!(check(**i), Some(IdentityCheck::Changed(_))));
+        let found = at_path.next().or_else(|| {
+            let own = own.as_ref()?;
+            let mut alike = self.with_content.get(&own.slices)?.iter();
+            alike.find(|i| {
+                // Files of sound can look alike without being the same.
+                let sure = own.is_distinctive()
+                    || self.all[**i].0.path.file_name() == media.path.file_name();
+                sure && check(**i) == Some(IdentityCheck::Same)
+            })
+        })?;
+        Some(self.all[*found].0.id())
+    }
 }
 
 /// A paste, worked out before anything changes.
@@ -218,12 +254,16 @@ impl CopiedClips {
         let home = self.project == file;
         let targets = Targets::new(seq, &clipping, home)?;
 
+        let own: HashSet<MediaId> = (project.media().iter().filter(|_| home))
+            .map(MediaRef::id)
+            .collect();
+        let sources = LazyCell::new(|| Sources::new(project));
         let mut media = HashMap::new();
         let mut with_sources: Option<(Project, Vec<MediaId>)> = None;
         for m in &self.media {
-            let here = match home && project.media_ref(m.id()).is_some() {
+            let here = match own.contains(&m.id()) {
                 true => Some(m.id()),
-                false => same_source(project, m),
+                false => sources.same(m),
             };
             let id = here.unwrap_or_else(|| {
                 let (project, added) =
@@ -269,10 +309,10 @@ fn under(seq: &Sequence, clipping: &Clipping, tracks: &[Option<TrackId>], at: Ti
             continue;
         };
         let covered = |c: &&Clip| {
-            from.clips().iter().any(|new| {
-                at + new.timeline_start < c.timeline_end()
-                    && c.timeline_start < at + new.timeline_end()
-            })
+            let new = from.clips();
+            let i = new.partition_point(|new| at + new.timeline_end() <= c.timeline_start);
+            new.get(i)
+                .is_some_and(|new| at + new.timeline_start < c.timeline_end())
         };
         out.extend(track.clips().iter().filter(covered).map(|c| c.id));
     }
@@ -780,13 +820,9 @@ mod tests {
             let mut b = Project::new();
             b.add_media("else.mov");
             let id = build(&mut b);
-            same_source(&b, &mine) == Some(id)
+            Sources::new(&b).same(&mine) == Some(id)
         };
-        assert!(
-            SavedSource::from_metadata(&mine.metadata)
-                .identity
-                .is_some()
-        );
+        assert!(saved_identity(&mine).is_some());
         // The same path, also when nothing is known of the file there yet.
         assert!(same(&|b| source(b, "a/shot.mov", identity("x", false))));
         assert!(same(&|b| b.add_media("a/shot.mov")));

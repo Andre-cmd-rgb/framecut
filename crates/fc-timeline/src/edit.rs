@@ -787,17 +787,17 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             if clips.is_empty() {
                 return Err(EditError::NoTarget);
             }
-            let mut doomed = Vec::new();
-            for &id in clips {
-                for member in cx.seq.with_partners(id, *with_linked)? {
-                    if !doomed.contains(&member) {
-                        doomed.push(member);
-                    }
+            let named = cx.seq.existing_clips(clips)?;
+            let groups: HashSet<LinkGroup> = (named.iter().filter(|_| *with_linked))
+                .filter_map(|(_, c)| c.link)
+                .collect();
+            let clips: HashSet<ClipId> = clips.iter().copied().collect();
+            let doomed =
+                |c: &Clip| clips.contains(&c.id) || c.link.is_some_and(|g| groups.contains(&g));
+            for ti in 0..cx.seq.tracks.len() {
+                if cx.seq.tracks[ti].clips.iter().any(doomed) {
+                    cx.seq.track_mut(ti).clips.retain(|c| !doomed(c));
                 }
-            }
-            for id in doomed {
-                let (ti, ci) = cx.seq.locate(id)?;
-                cx.seq.track_mut(ti).clips.remove(ci);
             }
             Ok(Created::default())
         }
@@ -1131,10 +1131,14 @@ fn find_media(media: &[MediaRef], id: MediaId) -> Result<&MediaRef, EditError> {
 
 /// `start..end` must lie inside the media when its duration is known.
 fn check_source(media: &[MediaRef], id: MediaId, start: Time, end: Time) -> Result<(), EditError> {
-    let m = find_media(media, id)?;
-    if start.is_negative() || m.duration.is_some_and(|d| end > d) {
+    check_inside(find_media(media, id)?, start, end)
+}
+
+/// [`check_source`] for media at hand.
+fn check_inside(media: &MediaRef, start: Time, end: Time) -> Result<(), EditError> {
+    if start.is_negative() || media.duration.is_some_and(|d| end > d) {
         return Err(EditError::OutsideMedia {
-            media: id,
+            media: media.id,
             start,
             end,
         });
@@ -1333,11 +1337,14 @@ impl<'a> Placed<'a> {
         let targets = self.targets(cx, tracks)?;
         check_time(at)?;
         let end = math::add(at, self.clip.duration)?;
-        let mut groups = Vec::new();
+        let mut parted = Vec::new();
         for &ti in &targets {
-            groups.extend(cx.seq.clear_range(ti, at, end, cx.ids)?);
+            parted.extend(
+                cx.seq
+                    .clear_ranges(ti, std::slice::from_ref(&(at..end)), cx.ids)?,
+            );
         }
-        cx.seq.part_groups(&groups, at, end, cx.ids);
+        cx.seq.part_groups(parted, cx.ids)?;
         self.place(cx, &targets, at)
     }
 
@@ -1698,6 +1705,18 @@ impl Sequence {
             .ok_or(EditError::NoSuchClip(id))
     }
 
+    /// [`Sequence::clips_of`], refused if one doesn't exist.
+    fn existing_clips(&self, ids: &[ClipId]) -> Result<Vec<(&Track, &Clip)>, EditError> {
+        let there = self.clips_of(ids);
+        if there.len() < ids.len() {
+            let found: HashSet<ClipId> = there.iter().map(|(_, c)| c.id).collect();
+            if let Some(gone) = ids.iter().find(|id| !found.contains(id)) {
+                return Err(EditError::NoSuchClip(*gone));
+            }
+        }
+        Ok(there)
+    }
+
     /// Copy-on-write access to a track.
     pub(crate) fn track_mut(&mut self, ti: usize) -> &mut Track {
         Arc::make_mut(&mut self.tracks[ti])
@@ -1918,71 +1937,123 @@ impl Sequence {
         }
     }
 
-    /// After `a..b` was replaced, cutting clips of `groups` in two: each side stays linked on
-    /// its own, as after a split, unless a clip of the group still plays there (the sound under
-    /// a replaced picture) and holds both sides together.
-    fn part_groups(&mut self, groups: &[LinkGroup], a: Time, b: Time, ids: &mut IdAllocator) {
-        let between = |c: &Clip| c.timeline_start < b && c.try_end().is_ok_and(|end| end > a);
-        let clips = || self.tracks.iter().flat_map(|t| &t.clips);
-        let apart = |g: &LinkGroup| !clips().any(|c| c.link == Some(*g) && between(c));
-        let groups: Vec<LinkGroup> = groups.iter().copied().filter(apart).collect();
-        self.regroup(&groups, b, ids);
-    }
-
-    /// Removes material in `a..b` from track `ti`, trimming or splitting clips that cross it.
-    /// Edges made at `a` and `b` have no fades; a clip cut in two hands the transition at its
-    /// out point to the right piece. Returns the link group of a clip cut in two.
-    fn clear_range(
+    /// After clips were cut in two by the holes `parted`, each with their link group: both sides
+    /// of a hole stay linked on their own, as after a split, unless a clip of the group still
+    /// plays there (the sound under a replaced picture) and holds them together.
+    fn part_groups(
         &mut self,
-        ti: usize,
-        a: Time,
-        b: Time,
+        parted: Vec<(LinkGroup, Range<Time>)>,
         ids: &mut IdAllocator,
-    ) -> Result<Option<LinkGroup>, EditError> {
-        let clips = &self.tracks[ti].clips;
-        let mut window: Option<(usize, usize)> = None;
-        for (i, c) in clips.iter().enumerate() {
-            if c.timeline_start >= b {
-                break;
-            }
-            if c.try_end()? > a {
-                window = Some((window.map_or(i, |(first, _)| first), i + 1));
+    ) -> Result<(), EditError> {
+        if parted.is_empty() {
+            return Ok(());
+        }
+        let holes = paste::shared_holes(parted);
+        let mut members: HashMap<LinkGroup, Vec<(usize, usize)>> =
+            holes.iter().map(|(g, _)| (*g, Vec::new())).collect();
+        for (ti, track) in self.tracks.iter().enumerate() {
+            for (ci, c) in track.clips.iter().enumerate() {
+                if let Some(m) = c.link.and_then(|g| members.get_mut(&g)) {
+                    m.push((ti, ci));
+                }
             }
         }
-        let Some((first, last)) = window else {
-            return Ok(None);
+        for (group, holes) in holes {
+            let Some(mut members) = members.remove(&group) else {
+                continue;
+            };
+            let clip = |(ti, ci): (usize, usize)| &self.tracks[ti].clips[ci];
+            members.sort_by_key(|&m| clip(m).timeline_start);
+            // Where the members up to each one end.
+            let mut reach = Vec::with_capacity(members.len());
+            for &m in &members {
+                let end = clip(m).try_end()?;
+                reach.push(reach.last().map_or(end, |r: &Time| end.max(*r)));
+            }
+            // The last hole first, so each piece between two holes ends up linked on its own.
+            let mut right = Vec::new();
+            for hole in holes.iter().rev() {
+                let left = members.partition_point(|&(ti, ci)| {
+                    self.tracks[ti].clips[ci].timeline_start < hole.end
+                });
+                right.extend(members.drain(left..));
+                if left > 0 && reach[left - 1] > hole.start {
+                    continue;
+                }
+                let fresh = new_group(ids);
+                for (ti, ci) in right.drain(..) {
+                    self.track_mut(ti).clips[ci].link = Some(fresh);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes material in `ranges`, which are in order and don't meet, from track `ti`,
+    /// trimming or splitting clips that cross them. Edges made there have no fades; a clip cut
+    /// in two hands the transition at its out point to the last piece. Returns the link groups
+    /// of clips cut in two, each with the range that did.
+    fn clear_ranges(
+        &mut self,
+        ti: usize,
+        ranges: &[Range<Time>],
+        ids: &mut IdAllocator,
+    ) -> Result<Vec<(LinkGroup, Range<Time>)>, EditError> {
+        let mut parted = Vec::new();
+        let (Some(from), Some(to)) = (ranges.first(), ranges.last()) else {
+            return Ok(parted);
         };
+        let clips = &self.tracks[ti].clips;
+        let first = clips.partition_point(|c| c.try_end().is_ok_and(|end| end <= from.start));
+        let last = clips.partition_point(|c| c.timeline_start < to.end);
+        if first >= last {
+            return Ok(parted);
+        }
         let mut pieces = Vec::new();
-        let (mut handed, mut parted) = (None, None);
+        let mut handed = HashMap::new();
+        let mut next = 0;
         for c in &clips[first..last] {
             let end = c.try_end()?;
-            if c.timeline_start < a {
-                let mut left = c.clone();
-                left.duration = math::sub(a, c.timeline_start)?;
-                drop_fades(&mut left.operations, Edge::Out);
-                pieces.push(left);
-            }
-            if end > b {
-                let mut right = c.clone();
-                if c.timeline_start < a {
-                    right.id = ids.clip();
-                    handed = Some((c.id, right.id));
-                    parted = c.link;
+            // The clip from the last range on.
+            let mut rest = c.clone();
+            let mut covered = false;
+            while let Some(r) = ranges.get(next).filter(|r| r.start < end) {
+                if r.end <= rest.timeline_start {
+                    next += 1;
+                    continue;
                 }
-                right.timeline_start = b;
-                right.duration = math::sub(end, b)?;
-                right.source_in = math::add(
-                    c.source_in,
-                    math::mul(math::sub(b, c.timeline_start)?, c.speed)?,
-                )?;
-                drop_fades(&mut right.operations, Edge::In);
-                pieces.push(right);
+                let inside = rest.timeline_start < r.start;
+                if inside {
+                    let mut left = rest.clone();
+                    left.duration = math::sub(r.start, left.timeline_start)?;
+                    drop_fades(&mut left.operations, Edge::Out);
+                    pieces.push(left);
+                }
+                if end <= r.end {
+                    covered = true;
+                    break;
+                }
+                if inside {
+                    rest.id = ids.clip();
+                    handed.insert(c.id, rest.id);
+                    parted.extend(rest.link.map(|g| (g, r.clone())));
+                }
+                let gone = math::mul(math::sub(r.end, rest.timeline_start)?, rest.speed)?;
+                rest.source_in = math::add(rest.source_in, gone)?;
+                rest.timeline_start = r.end;
+                rest.duration = math::sub(end, r.end)?;
+                drop_fades(&mut rest.operations, Edge::In);
+            }
+            if !covered {
+                pieces.push(rest);
             }
         }
         let track = self.track_mut(ti);
         track.clips.splice(first..last, pieces);
-        if let Some((old, new)) = handed {
-            track.hand_over(old, new);
+        for tr in &mut track.transitions {
+            if let Some(new) = handed.get(&tr.from) {
+                tr.from = *new;
+            }
         }
         Ok(parted)
     }
