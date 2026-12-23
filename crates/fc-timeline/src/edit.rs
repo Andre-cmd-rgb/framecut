@@ -18,6 +18,7 @@
 //! (which is refused).
 
 mod batch;
+mod moves;
 mod paste;
 mod ripple;
 

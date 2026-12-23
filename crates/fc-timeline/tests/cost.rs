@@ -279,33 +279,44 @@ fn an_undo_step_stays_small() {
     assert_eq!(film.p.sequence(0).unwrap(), &before);
 }
 
-/// Deleting, nudging or slipping every shot of a film copies its tracks a few times, not once
-/// for each shot.
+/// Deleting, nudging or slipping every shot of a film, or dragging them to another track,
+/// copies its tracks a few times, not once for each shot.
 #[test]
 fn an_edit_of_every_shot_copies_the_tracks_once() {
     let with_linked = true;
-    let copied = |clips: usize, edit: &dyn Fn(ClipId, Time) -> Edit| {
+    let copied = |clips: usize, edit: &dyn Fn(ClipId, Time, TrackId) -> Edit| {
         let mut film = film(clips);
+        let above = Edit::AddTrack {
+            kind: TrackKind::Video,
+            index: None,
+        };
+        let above = film.p.apply(0, above).unwrap().track.unwrap();
         let shots = film.p.sequence(0).unwrap().clips_of(&film.pictures);
         let edits = shots
             .iter()
             .rev()
-            .map(|(_, c)| edit(c.id, c.timeline_start));
+            .map(|(_, c)| edit(c.id, c.timeline_start, above));
         let edits: Vec<Edit> = edits.collect();
         let shots = edits.len() as u64;
         let before = BYTES.with(Cell::get);
         film.p.apply(0, Edit::Batch { edits }).unwrap();
         (BYTES.with(Cell::get) - before) / shots
     };
-    let edits: [&dyn Fn(ClipId, Time) -> Edit; 3] = [
-        &|clip, _| Edit::RippleDelete { clip, with_linked },
-        &|clip, start| Edit::Move {
+    let edits: [&dyn Fn(ClipId, Time, TrackId) -> Edit; 4] = [
+        &|clip, _, _| Edit::RippleDelete { clip, with_linked },
+        &|clip, start, _| Edit::Move {
             clip,
             to: start + f(1),
             track: None,
             with_linked,
         },
-        &|clip, _| Edit::Slip {
+        &|clip, start, above| Edit::Move {
+            clip,
+            to: start + f(1),
+            track: Some(above),
+            with_linked,
+        },
+        &|clip, _, _| Edit::Slip {
             clip,
             delta: f(1),
             with_linked,
