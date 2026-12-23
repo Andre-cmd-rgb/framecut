@@ -922,6 +922,71 @@ fn fast_probe_matches_full_on_synthetic_files() {
     );
 }
 
+/// Whose word counts for the shape of the pixels: the container's, also where only its sizes
+/// tell, then the codec's. Turned pictures keep the shape they are stored with.
+#[test]
+fn the_container_says_the_shape_of_pixels_before_the_codec() {
+    let dir = TempDir::new("pixel-shape");
+    let case = SynthFile {
+        filename: "shape.mov",
+        format: "mov",
+        video: Some(VideoSpec {
+            encoder: "libopenh264",
+            pix_fmt: ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
+            width: 320,
+            height: 192,
+            time_base: ffi::AVRational { num: 1, den: 24000 },
+            framerate: ffi::AVRational { num: 24, den: 1 },
+            pts_and_dur: cfr_pts(4, 1000, 0),
+            color_bt709: true,
+            rotation_cw: 90,
+            sar: Some((4, 3)),
+            options: &[("rc_mode", "bitrate")],
+        }),
+        audio: None,
+    };
+    let Some(path) = generate_file(dir.path(), &case, &Extras::default()) else {
+        eprintln!("skipping: no H.264 encoder");
+        return;
+    };
+    let written = std::fs::read(&path).unwrap();
+    let find = |tag: &[u8]| written.windows(4).position(|w| w == tag).unwrap();
+    let (pasp, tkhd) = (find(b"pasp"), find(b"tkhd"));
+    assert_eq!(written[pasp + 4..][..8], [0, 0, 0, 4, 0, 0, 0, 3]);
+    // Width and height of the track, in 16.16 bits, end its header.
+    let height = tkhd + 4 + 80;
+    assert_eq!(written[height..][..2], 192u16.to_be_bytes());
+    let shape = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut file = written.clone();
+        change(&mut file);
+        std::fs::write(&path, file).unwrap();
+        let full = probe_full(&path, "test".into()).unwrap();
+        let (fast, _) = probe_with_mode(&path, "test".into()).unwrap();
+        assert_probes_equal("shape.mov", &fast, &full);
+        let (_, v) = fast.video().unwrap();
+        assert_eq!((v.width, v.height, v.rotation), (320, 192, 90));
+        v.sample_aspect_ratio
+    };
+    assert_eq!(shape(&|_| ()), Some((4, 3)));
+    assert_eq!(
+        shape(&|f| (f[pasp + 7], f[pasp + 11]) = (2, 1)),
+        Some((2, 1))
+    );
+    // Without it, the size the track is shown at counts if it isn't the stored one: some cameras
+    // store 1088 rows for a picture of 1080.
+    let track_of = |f: &mut Vec<u8>, w: u16, h: u16| {
+        f[pasp..pasp + 4].copy_from_slice(b"free");
+        f[height - 4..height + 4].copy_from_slice(&[w.to_be_bytes(), [0; 2]].concat().repeat(2));
+        f[height..height + 2].copy_from_slice(&h.to_be_bytes());
+    };
+    assert_eq!(shape(&|f| track_of(f, 320, 184)), Some((24, 23)));
+    assert_eq!(
+        shape(&|f| track_of(f, 320, 192)),
+        Some((4, 3)),
+        "the codec's"
+    );
+}
+
 #[test]
 fn fast_probe_matches_full_on_test_media() {
     crate::init();

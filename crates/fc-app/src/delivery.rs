@@ -507,6 +507,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Moves the timeline's marks to the frames of its new rate. The choice to export all of
+    /// it, made for the marks as they were, still counts.
+    pub(crate) fn move_timeline_marks(&mut self, rate: FrameRate) {
+        let marks = self.timeline_marks.on_frames(rate);
+        if self.deliver.entire_for == Some(self.timeline_marks) {
+            self.deliver.entire_for = Some(marks);
+        }
+        self.timeline_marks = marks;
+    }
+
     /// Where the file goes: the folder chosen or used last, else the project's, else the
     /// user's videos.
     pub fn export_folder(&self) -> PathBuf {

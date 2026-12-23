@@ -851,7 +851,7 @@ fn times_stay_within_conversion_range() {
 // ---- Old files ----
 
 /// A 1.2 file (track names, no identity) loads, gets a derived identity that is the same
-/// every time the file is read, and saves as 1.3 with it.
+/// every time the file is read, and saves as the current version with it.
 #[test]
 fn version_1_2_files_load_and_gain_an_identity() {
     let old = json!({
@@ -892,7 +892,7 @@ fn version_1_2_files_load_and_gain_an_identity() {
     assert_eq!(track.name(), Some("Picture"));
     let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
     let mut expected = old;
-    expected["format_version"]["minor"] = json!(3);
+    expected["format_version"]["minor"] = json!(4);
     expected["project_id"] = json!(loaded.id().to_string());
     assert_eq!(saved, expected);
     // Saved with it, the identity no longer depends on the contents.

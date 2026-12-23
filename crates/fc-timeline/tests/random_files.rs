@@ -82,7 +82,7 @@ fn newer_files_come_back_exactly() {
         let mut rng = Rng::new(seed);
         let p = random_project(&mut rng, 40);
         let mut file = json_of(&p);
-        file["format_version"]["minor"] = json!(3 + rng.below(40));
+        file["format_version"]["minor"] = json!(4 + rng.below(40));
         objects(&mut file, "", &mut |name, map| {
             if name == "clips" && rng.chance(20) {
                 let params = any_value(&mut rng, 3);
@@ -120,12 +120,17 @@ fn newer_files_come_back_exactly() {
 fn older_files_open_unchanged() {
     for seed in fuzz::seeds(60) {
         let mut rng = Rng::new(seed);
-        let minor = rng.below(3);
+        let minor = rng.below(4);
         let mut file = json_of(&random_project(&mut rng, 40));
         file["format_version"]["minor"] = json!(minor);
-        file.as_object_mut().unwrap().remove("project_id");
+        if minor < 3 {
+            file.as_object_mut().unwrap().remove("project_id");
+        }
         let mut links: HashMap<Option<u64>, usize> = HashMap::new();
         objects(&mut file, "", &mut |name, map| {
+            if name == "sequences" {
+                map.remove("frame_rate_chosen");
+            }
             if minor < 2 && name == "tracks" {
                 map.remove("name");
             }
@@ -159,7 +164,7 @@ fn older_files_open_unchanged() {
         let loaded = Project::from_json(&file.to_string()).unwrap();
         assert_eq!(loaded.dropped_transitions(), []);
         let mut expected = file;
-        expected["format_version"]["minor"] = json!(3);
+        expected["format_version"]["minor"] = json!(4);
         expected["project_id"] = json!(loaded.id().to_string());
         assert_eq!(json_of(&loaded), expected, "seed {seed} as 1.{minor}");
     }

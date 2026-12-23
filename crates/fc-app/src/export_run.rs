@@ -35,6 +35,7 @@ const PLATFORM_FILES: ExportFiles = ExportFiles {
     remove_unused: fc_platform::remove_unused,
     maker: fc_platform::user_on_machine,
     free_space: fc_platform::free_space,
+    largest_file: fc_platform::largest_file,
 };
 
 /// Starts a job with the renderer of this platform (`platform.rs`), or of a test.

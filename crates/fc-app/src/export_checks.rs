@@ -219,6 +219,11 @@ pub enum Problem {
         need: u64,
         free: u64,
     },
+    /// The folder's disk has room, but not for one file this large (FAT32).
+    FileSize {
+        need: u64,
+        largest: u64,
+    },
     Reading(usize),
     Offline(Vec<String>),
     /// Other files are where these sources were.
@@ -295,6 +300,12 @@ impl Problem {
                 "Not enough space there: the export needs about {}, and {} is free.",
                 size_label(*need),
                 size_label(*free)
+            ),
+            Problem::FileSize { need, largest } => format!(
+                "Files on that disk can't be larger than {}, and the export needs about {}. \
+                 Choose a folder on another disk, one that isn't formatted as FAT32.",
+                size_label(*largest),
+                size_label(*need)
             ),
             Problem::Reading(1) => "Still reading 1 clip\u{2026}".to_string(),
             Problem::Reading(n) => format!("Still reading {n} clips\u{2026}"),
@@ -646,12 +657,12 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
     if !writable {
         problems.push(Problem::Folder);
     } else {
-        match fc_platform::free_space(&request.folder) {
-            Ok(free) if free < size => problems.push(Problem::Space { need: size, free }),
-            Ok(_) => {}
-            // Not worth stopping for: the export says so if the disk fills up.
-            Err(e) => log::info!("free space of {}: {e}", request.folder.display()),
-        }
+        problems.extend(disk_problem(
+            size,
+            &request.folder,
+            fc_platform::free_space,
+            fc_platform::largest_file,
+        ));
     }
 
     if frames.is_empty() {
@@ -730,6 +741,33 @@ pub fn check(request: &Request, cache: &mut CheckCache, fresh: bool) -> Checked 
         assumed,
         size,
     }
+}
+
+/// Why the disk `folder` is on can't take a file of `size` bytes: its room (`free`) or how large
+/// it lets one file get (`largest`). The second first: making room doesn't help there.
+fn disk_problem(
+    size: u64,
+    folder: &Path,
+    free: impl Fn(&Path) -> io::Result<u64>,
+    largest: impl Fn(&Path) -> io::Result<Option<u64>>,
+) -> Option<Problem> {
+    // An answer that fails isn't worth stopping for: the export says so if the disk fills up.
+    match largest(folder) {
+        Ok(Some(largest)) if largest < size => {
+            return Some(Problem::FileSize {
+                need: size,
+                largest,
+            });
+        }
+        Ok(_) => {}
+        Err(e) => log::info!("largest file in {}: {e}", folder.display()),
+    }
+    match free(folder) {
+        Ok(free) if free < size => return Some(Problem::Space { need: size, free }),
+        Ok(_) => {}
+        Err(e) => log::info!("free space of {}: {e}", folder.display()),
+    }
+    None
 }
 
 /// Where an export's file goes (see the fields of [`Checked`]).
@@ -1169,6 +1207,39 @@ mod tests {
             text,
             "Not enough space there: the export needs about 1.2 GB, and 345 MB is free."
         );
+    }
+
+    #[test]
+    fn a_film_too_large_for_one_file_on_the_disk_is_refused_before_it_starts() {
+        let folder = std::env::temp_dir();
+        let asked = |size, free: fn(&Path) -> io::Result<u64>, largest: fn(&Path) -> _| {
+            disk_problem(size, &folder, free, largest)
+        };
+        let card = |_: &Path| Ok(Some(u64::from(u32::MAX)));
+        let any = |_: &Path| Ok(None);
+        let unknown = |_: &Path| Err(io::ErrorKind::Unsupported.into());
+        // Making room would not help on a full card either.
+        for free in [|_: &Path| Ok(64_000_000_000), |_: &Path| Ok(1_000)] {
+            let problem = asked(9_100_000_000, free, card).unwrap();
+            assert_eq!(
+                problem.text(),
+                "Files on that disk can't be larger than 4.3 GB, and the export needs about \
+                 9.1 GB. Choose a folder on another disk, one that isn't formatted as FAT32."
+            );
+        }
+        let room = |_: &Path| Ok(64_000_000_000);
+        assert_eq!(asked(4_000_000_000, room, card), None);
+        assert_eq!(asked(9_100_000_000, room, any), None);
+        assert_eq!(asked(9_100_000_000, room, unknown), None);
+        assert_eq!(asked(9_100_000_000, |_| unknown_space(), any), None);
+        assert!(matches!(
+            asked(9_100_000_000, |_| Ok(1_000), any),
+            Some(Problem::Space { .. })
+        ));
+    }
+
+    fn unknown_space() -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     #[test]

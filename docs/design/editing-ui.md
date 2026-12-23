@@ -607,7 +607,7 @@ The key handling exists (`Workspace::shuttle_to`). What the user sees is new:
 
 ### 5.3 When playback degrades — **must**, and quiet
 
-fc-app does not listen to the engine's health yet. Wire `Engine::on_health` through `PlaybackHub` into `Workspace` (store the latest `PlaybackHealth`; `cx.notify()` only when it changes; the engine already holds a state for 2 s before leaving it, so it can't flicker).
+`Engine::on_health` reaches `Workspace::set_health` through `PlaybackHub`; it redraws only when the health changes, and the engine holds a state for 2 s before leaving it, so it can't flicker. What the status bar says is in `fc-app/src/decode_status.rs`.
 
 | Situation | What the user sees |
 |---|---|
@@ -619,7 +619,7 @@ fc-app does not listen to the engine's health yet. Wire `Engine::on_health` thro
 
 Sizes in the copy come from `PreviewQuality::render_size(full)`. No toasts, no color beyond the dot, nothing while paused (a paused frame is always shown at full quality).
 
-**Missing:** "frames still dropped while reduced" needs a count or flag on `PlaybackHealth` (for example `dropping: bool`). Without it the last row is skipped.
+Built, but for the reason for decoding on the CPU. `PlaybackHealth::dropping` says that frames are still dropped while reduced, until two seconds after the last one.
 
 ---
 
@@ -725,6 +725,7 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 | Preset unavailable | (error) `This computer can't write this preset.`, with why in plain words below it (`cannot_write`): it takes a graphics card that can write it, for example. What each encoder said (`PresetStatus::reason()`) is in the tooltip and the log. |
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
+| The file would be larger than the disk takes (FAT32) | (error) `Files on that disk can't be larger than {4.3 GB}, and the export needs about {9.1 GB}. Choose a folder on another disk, one that isn't formatted as FAT32.` |
 | Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them first.`, with a `Relink…` button |
 | Another file is where a source in the range was | (error) `{1} clip was replaced by another file: {A001…C075}. Relink it first.`, with the button. Looked at again when a waiting export's turn comes. |
 | A LUT drawn in the range can't be used | (error) `The LUT {look.cube} is missing. Choose it again in Color.` (or `can't be read`, `is not a .cube LUT`, `holds a 1D LUT, and Framecut uses 3D ones`). One at strength 0 isn't drawn and doesn't count. |
@@ -863,6 +864,8 @@ Never-saved projects restore as untitled and dirty (`ProjectFile::new(name)`).
 | Deliver | range, destination, checks, export, queue, cancel, battery buttons, status item | warnings, size estimate | saved queue, re-budget on power change, OS notification |
 | Recovery | bar, restore, discard, sidecar | "opened project has a newer copy" variant | version history |
 
+**Status, 23 December 2026.** Every Must is built, and every Should except these: the Toolbox, safe-area guides in the viewer (`set_guides`), two pictures side by side for roll and slip (`show_pair`), resizable track headers (`HEADER_W` in `ui/timeline.rs` is fixed), and the coordinates helper (`CatalogEntry::location`; a place comes from another title of the same day). The tests are next to the code: `transitions.rs`, `titles.rs`, `levels.rs`, `waveforms.rs`, `transport.rs`, `export_queue.rs`, `recovery.rs` and `ui/timeline/` in `fc-app`.
+
 ---
 
 ## 10. Commands to add
@@ -910,6 +913,8 @@ Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors
 
 ## 11. Missing APIs, in one place
 
+Built since: everything in `fc-timeline`, compositing and the mixer's envelopes. Still missing: `CatalogEntry::location`, rates other than 1× and reverse (cut from v1), the fallback reason, `set_guides`, `show_pair` and `ExportHandle::set_profile`.
+
 | Crate | What | Used by | Blocks |
 |---|---|---|---|
 | fc-timeline | `Project::preview(seq, &Edit) -> Result<(Sequence, Created), EditError>` | 0.3 C, all drags | nothing (clone-and-apply works meanwhile) |
@@ -921,7 +926,7 @@ Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors
 | fc-playback / fc-gpu-d3d11 | title, transition and opacity compositing in the viewer (already in `TODO.md`) | 1, 2, 3 | seeing results in the viewer; the UI ships before it |
 | fc-playback | mixer gain envelopes and crossfades (already in `TODO.md`) | 3 | hearing gain and fades |
 | fc-playback | rates other than 1× and reverse (already in `TODO.md`) | 5.1 | fast and reverse shuttle |
-| fc-playback | `PlaybackHealth::dropping`, the fallback reason next to `Shown` | 5.3 | two rows of the degrade table |
+| fc-playback | the fallback reason next to `Shown` (`PlaybackHealth::dropping` is built) | 5.3 | one row of the degrade table |
 | fc-app + fc-gpu-d3d11 | `VideoSurface::set_guides` | 2.4 | safe-area guides |
 | fc-app + fc-playback + fc-gpu-d3d11 | two frames side by side (`show_pair`) | 4.3 | two-up |
 | fc-export | `ExportHandle::set_profile` | 7.3 | re-budgeting on power change (later) |
