@@ -15,12 +15,12 @@
 //! requests, `--seek-only` sends every move as an exact seek, as the app did before scrub
 //! intents, `--originals` scrubs the camera files instead of proxies, `--drags` makes only
 //! the long drags) and reports request-to-picture latencies, what was on screen while
-//! dragging, decoder work per request and CPU in
-//! `traces/<label>.scrub.json`, with the interaction trace in
-//! `traces/<label>.interactions.jsonl`. It exits with code 2 when a final picture is missing
-//! or wrong; it keeps no baseline (compare labels by hand). `--file` scrubs over files of
-//! your own instead of the test media (repeat it for several). The scrub script also runs
-//! where there is no renderer yet, decoding in software and drawing nothing.
+//! dragging, decoder work per request and CPU in `traces/<label>.scrub.json`, with the
+//! interaction trace in `traces/<label>.interactions.jsonl` and every move and picture of the
+//! long drags in `traces/<label>.drags.jsonl`. It exits with code 2 when a final picture is
+//! missing or wrong; it keeps no baseline (compare labels by hand). `--file` scrubs over
+//! files of your own instead of the test media (repeat it for several). The scrub script also
+//! runs where there is no renderer yet, decoding in software and drawing nothing.
 //!
 //! `--headless` renders offscreen with no window and no sound (safe while someone uses the
 //! machine); presentation timing then excludes the display. `--edit-every` edits the timeline

@@ -59,8 +59,9 @@ impl Shows {
 }
 
 /// How long the run waits for a picture before calling it missing: long, so a stall of the
-/// machine shows as latency rather than as a missing picture.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// machine shows as latency rather than as a missing picture. A keyframe every ten seconds of
+/// 4K HEVC takes that long to decode through where nothing helps with it.
+const PATIENCE: Duration = Duration::from_secs(40);
 
 /// Resolves every preview to the original file (`--originals`): scrubbing the camera files
 /// themselves, with their long decodes and groups of pictures, instead of proxies.
@@ -179,9 +180,9 @@ impl Places<'_> {
         self.of(d.index, d.pts?)
     }
 
-    /// Where the exact picture for frame `index` belongs: the last one of the file at or
-    /// before the time wanted.
-    fn exact(&mut self, index: i64) -> Result<Place, String> {
+    /// The exact picture for frame `index`: the last one of the file at or before the time
+    /// wanted.
+    fn exact(&mut self, index: i64) -> Result<Exact, String> {
         let (source, wanted) = self.wanted(index).ok_or("no file under the playhead")?;
         if !self.times.contains_key(&source.path) {
             let times = self
@@ -200,9 +201,26 @@ impl Places<'_> {
                 hi = mid;
             }
         }
-        self.of(index, times.time(lo))
-            .ok_or_else(|| "no file under the playhead".into())
+        let pts = times.time(lo);
+        Ok(Exact {
+            place: (self.of(index, pts)).ok_or("no file under the playhead")?,
+            path: source.path,
+            pts,
+        })
     }
+
+    /// Whether `d` drew that very picture, for whatever frame: the same one isn't drawn again.
+    fn drew(&self, d: &Drawn, exact: &Exact) -> bool {
+        let file = self.wanted(d.index).map(|(source, _)| source.path);
+        d.pts == Some(exact.pts) && file.as_ref() == Some(&exact.path)
+    }
+}
+
+/// The picture a drag should end with: where it belongs, and which one of its file it is.
+struct Exact {
+    place: Place,
+    path: PathBuf,
+    pts: Time,
 }
 
 /// Runs the scrub script and returns the exit code.
@@ -377,8 +395,9 @@ fn run_inner(args: &Args) -> Result<i32, String> {
         providers: &providers,
         times: HashMap::new(),
     };
-    let mut on_screen = recorder.take().last().and_then(|d| places.drawn(d));
+    let mut on_screen = recorder.take().pop();
     let mut drag_runs = Vec::new();
+    let mut drag_lines = String::new();
     for d in &drags::plan(frames, rate, args.seed) {
         let press = d.shape == Shape::Press;
         if !press {
@@ -386,10 +405,7 @@ fn run_inner(args: &Args) -> Result<i32, String> {
             shows.wait(PATIENCE, || done(id));
             screen.held()?;
             std::thread::sleep(Duration::from_millis(150));
-            on_screen = recorder
-                .take()
-                .last()
-                .map_or(on_screen, |d| places.drawn(d));
+            on_screen = recorder.take().pop().or(on_screen);
         }
         engine.reset_interactions();
         let cpu0 = cpu_seconds();
@@ -417,32 +433,34 @@ fn run_inner(args: &Args) -> Result<i32, String> {
         let (cpu1, wall_s) = (cpu_seconds(), begin.elapsed().as_secs_f64());
         // Anything shown late would show here: a stale picture after the final one.
         std::thread::sleep(Duration::from_millis(150));
-        let drawn = recorder.take();
-        let decoded = engine
-            .interactions()
-            .iter()
-            .map(|i| u64::from(i.frames))
-            .sum();
+        let mut drawn = recorder.take();
+        let exact = places.exact(last)?;
+        let requests = engine.interactions();
+        let decoded = requests.iter().map(|i| u64::from(i.frames)).sum();
         let shown: Vec<Shown> = drawn
             .iter()
             .map(|d| Shown {
                 at_ms: ms(d.at),
                 picture: places.drawn(d),
+                exact: places.drew(d, &exact),
             })
             .collect();
         let before = on_screen;
-        on_screen = shown.last().map_or(on_screen, |s| s.picture);
-        drag_runs.push(DragRun {
+        let run = DragRun {
             shape: d.shape,
             moves,
             release_ms,
-            before,
+            before: before.as_ref().and_then(|d| places.drawn(d)),
+            before_exact: before.as_ref().is_some_and(|d| places.drew(d, &exact)),
             shown,
-            exact: places.exact(last)?,
+            exact: exact.place,
             decoded,
             cpu_s: cpu0.zip(cpu1).map(|(a, b)| b - a),
             wall_s,
-        });
+        };
+        drag_lines += &format!("{}\n", drags::trace_line(&run, &requests));
+        drag_runs.push(run);
+        on_screen = drawn.pop().or(before);
     }
     let assessment = scrub::assess(&records, &cold, &isolated, &gestures);
     let report = ScrubReport {
@@ -473,12 +491,13 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let _ = std::fs::create_dir_all(&dir);
     let summary = dir.join(format!("{}.scrub.json", report.label));
     let trace = dir.join(format!("{}.interactions.jsonl", report.label));
-    match std::fs::write(
-        &summary,
-        serde_json::to_string_pretty(&report).unwrap_or_default(),
-    ) {
-        Ok(()) => eprintln!("saved {}", summary.display()),
-        Err(e) => eprintln!("could not save {}: {e}", summary.display()),
+    let drags = dir.join(format!("{}.drags.jsonl", report.label));
+    let json = serde_json::to_string_pretty(&report).unwrap_or_default();
+    for (path, text) in [(&summary, json), (&drags, drag_lines)] {
+        match std::fs::write(path, text) {
+            Ok(()) => eprintln!("saved {}", path.display()),
+            Err(e) => eprintln!("could not save {}: {e}", path.display()),
+        }
     }
     match fc_playback::trace::write_interactions(&records, &trace) {
         Ok(()) => eprintln!("saved {}", trace.display()),
@@ -530,13 +549,14 @@ fn print_report(r: &ScrubReport) {
     }
     let drag = |name: &str, s: &drags::DragStats| {
         eprintln!(
-            "{name}: first new {} | {:.1} new/s, longest wait p50 {:.0} p95 {:.0} ms | {:.2} s from the playhead ({:.2} s when new), other shot {:.0}%, {} steps back | release->exact {}, {} wrong | {:.1} decoded/request, {:.2} cores",
+            "{name}: first new {} | {:.1} new/s, longest wait p50 {:.0} p95 {:.0} ms | {:.2} s from the playhead ({:.2} s when new, {:.2} s with other shots), other shot {:.0}%, {} steps back | release->exact {}, {} wrong | {:.1} decoded/request, {:.2} cores",
             lat(&s.first_new),
             s.new_per_second,
             s.longest_wait.p50_ms,
             s.longest_wait.p95_ms,
             s.behind_s,
             s.distance_s,
+            s.away_s,
             s.other_shot * 100.0,
             s.steps_back,
             lat(&s.release_to_exact),

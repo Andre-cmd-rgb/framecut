@@ -8,6 +8,7 @@
 //! the engine's own trace, so the numbers mean the same whatever the engine does inside.
 
 use fc_core::{FrameRate, Time};
+use fc_playback::trace::Interaction;
 use serde::{Deserialize, Serialize};
 
 use crate::scrub::{Latency, Rng};
@@ -131,6 +132,9 @@ pub struct Shown {
     /// Which picture: the shot it was drawn for, and where on the timeline it belongs (the
     /// time asked for, moved by how far the picture's own time is from it). `None` for a gap.
     pub picture: Option<Place>,
+    /// It is the picture the drag should end with. Shots of the same file may share it, so it
+    /// may have been drawn for another one.
+    pub exact: bool,
 }
 
 /// A place on the timeline: a shot and a time.
@@ -149,6 +153,8 @@ pub struct DragRun {
     pub release_ms: f64,
     /// What was on screen when it began, and all pictures from then until the run went on.
     pub before: Option<Place>,
+    /// That was the picture the drag should end with already.
+    pub before_exact: bool,
     pub shown: Vec<Shown>,
     /// Where the exact picture of the last move belongs, from the file's own picture times.
     pub exact: Place,
@@ -173,6 +179,10 @@ pub struct DragStats {
     /// Seconds of timeline between the picture on screen and the playhead, averaged over the
     /// time dragged while both were in the same shot.
     pub behind_s: f64,
+    /// The same over all the time dragged with a picture, whatever its shot: a picture that
+    /// stays while the playhead crosses shot after shot is further and further from it.
+    #[serde(default)]
+    pub away_s: f64,
     /// The same at the moments a new picture came.
     pub distance_s: f64,
     /// Share of the time dragged with a picture of another shot than the playhead's.
@@ -202,6 +212,9 @@ struct One {
     same_ms: f64,
     behind: f64,
     other_ms: f64,
+    /// Milliseconds dragged with any picture on screen, and those times the distance.
+    any_ms: f64,
+    away: f64,
     distances: Vec<f64>,
     steps_back: u32,
     to_exact: Option<f64>,
@@ -234,10 +247,15 @@ fn judge(run: &DragRun) -> One {
             .unwrap_or(run.release_ms)
             .min(next_shown.unwrap_or(run.release_ms))
             .clamp(now, run.release_ms.max(now));
-        match on_screen {
-            Some(p) if p.shot == playhead.shot => {
+        let away = on_screen.map(|p| seconds(p.time - playhead.time).abs());
+        if let Some(away) = away {
+            one.any_ms += at - now;
+            one.away += (at - now) * away;
+        }
+        match (on_screen, away) {
+            (Some(p), Some(away)) if p.shot == playhead.shot => {
                 one.same_ms += at - now;
-                one.behind += (at - now) * seconds(p.time - playhead.time).abs();
+                one.behind += (at - now) * away;
             }
             _ => one.other_ms += at - now,
         }
@@ -271,9 +289,9 @@ fn judge(run: &DragRun) -> One {
     }
     one.longest_wait = one.longest_wait.max(run.release_ms - last_new);
     // The exact picture: the last one shown, there since the first of the unbroken run of it.
-    let mut since = (run.before == Some(run.exact)).then_some(first);
+    let mut since = run.before_exact.then_some(first);
     for s in &run.shown {
-        if s.picture == Some(run.exact) {
+        if s.exact {
             since = since.or(Some(s.at_ms));
         } else {
             since = None;
@@ -281,6 +299,27 @@ fn judge(run: &DragRun) -> One {
     }
     one.to_exact = since.map(|at| (at - run.release_ms).max(0.0));
     one
+}
+
+/// A drag as run, for a closer look: moves and pictures as (ms, shot, timeline seconds), what
+/// they amount to and what the engine recorded.
+pub fn trace_line(run: &DragRun, requests: &[Interaction]) -> serde_json::Value {
+    let place = |ms: f64, p: Option<Place>| match p {
+        Some(p) => serde_json::json!([ms, p.shot, seconds(p.time)]),
+        None => serde_json::json!([ms]),
+    };
+    let moves = run.moves.iter().map(|(ms, p)| place(*ms, Some(*p)));
+    let shown = run.shown.iter().map(|s| place(s.at_ms, s.picture));
+    serde_json::json!({
+        "shape": run.shape,
+        "stats": stats(&[run]),
+        "release_ms": run.release_ms,
+        "before": place(0.0, run.before),
+        "exact": place(run.release_ms, Some(run.exact)),
+        "moves": moves.collect::<Vec<_>>(),
+        "shown": shown.collect::<Vec<_>>(),
+        "requests": requests,
+    })
 }
 
 pub fn stats(runs: &[&DragRun]) -> DragStats {
@@ -291,6 +330,7 @@ pub fn stats(runs: &[&DragRun]) -> DragStats {
     let (mut firsts, mut waits, mut exacts, mut distances) = (vec![], vec![], vec![], vec![]);
     let (mut new, mut dragged_ms, mut same_ms, mut behind, mut other_ms) =
         (0u32, 0.0, 0.0, 0.0, 0.0);
+    let (mut any_ms, mut away) = (0.0, 0.0);
     let (mut decoded, mut cpu, mut cpu_wall) = (0u64, 0.0, 0.0);
     for run in runs {
         let one = judge(run);
@@ -301,6 +341,8 @@ pub fn stats(runs: &[&DragRun]) -> DragStats {
         new += one.new;
         same_ms += one.same_ms;
         behind += one.behind;
+        any_ms += one.any_ms;
+        away += one.away;
         other_ms += one.other_ms;
         distances.extend(one.distances);
         s.steps_back += one.steps_back;
@@ -319,6 +361,7 @@ pub fn stats(runs: &[&DragRun]) -> DragStats {
     s.longest_wait = Latency::of(waits);
     s.new_per_second = ratio(f64::from(new) * 1000.0, dragged_ms);
     s.behind_s = ratio(behind, same_ms);
+    s.away_s = ratio(away, any_ms);
     s.distance_s = ratio(distances.iter().sum(), distances.len() as f64);
     s.other_shot = ratio(other_ms, dragged_ms);
     s.release_to_exact = Latency::of(exacts);
@@ -394,6 +437,7 @@ mod tests {
         Shown {
             at_ms,
             picture: Some(at(ms)),
+            exact: ms == 2990,
         }
     }
 
@@ -404,6 +448,7 @@ mod tests {
             moves: vec![(0.0, at(1000)), (100.0, at(2000)), (200.0, at(3000))],
             release_ms: 300.0,
             before: Some(at(500)),
+            before_exact: false,
             shown,
             exact: at(2990),
             decoded: 30,
@@ -470,6 +515,7 @@ mod tests {
         assert!((s.distance_s - 1.5 / 3.0).abs() < 1e-9, "{s:?}");
         let behind = (0.5 + 0.2 + 0.8 + 0.1 + 1.1 + 1.2) / 6.0;
         assert!((s.behind_s - behind).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.away_s, s.behind_s);
         // 1900 to 1800 while moving forward.
         assert_eq!(s.steps_back, 1);
         assert_eq!(s.release_to_exact.max_ms, 20.0);
@@ -489,7 +535,7 @@ mod tests {
         assert_eq!(stats(&[&r]).release_to_exact.max_ms, 0.0);
         r.shown.clear();
         assert_eq!(stats(&[&r]).wrong, 1);
-        r.before = Some(r.exact);
+        r.before_exact = true;
         assert_eq!(stats(&[&r]).wrong, 0);
     }
 
@@ -502,9 +548,12 @@ mod tests {
         let r = run(vec![Shown {
             at_ms: 150.0,
             picture: Some(other),
+            exact: false,
         }]);
         let s = stats(&[&r]);
         assert!((s.other_shot - 0.5).abs() < 1e-9, "{s:?}");
         assert_eq!(s.distance_s, 0.0);
+        let away = 0.5 * 100.0 + 1.5 * 50.0 + 1.0 * 50.0 + 2.0 * 100.0;
+        assert!((s.away_s - away / 300.0).abs() < 1e-9, "{s:?}");
     }
 }
