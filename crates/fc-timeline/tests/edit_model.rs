@@ -17,9 +17,9 @@ use common::{assert_invariants, fuzz, t};
 use exact::Time;
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, TrackId};
 use fc_timeline::{
-    Alignment, Clip, ClipSource, Created, Edge, Edit, EditError, Gain, Generator, LayerContent,
-    MAX_TIME, MediaRef, NO_MEDIA, NewClip, Opacity, Operation, Placement, Project, Sequence,
-    TrackFlags, TrackKind, TransitionKind, TransitionSpec,
+    Alignment, Clip, ClipSource, Clipping, ClippingTrack, Created, Edge, Edit, EditError, Gain,
+    Generator, LayerContent, MAX_TIME, MediaRef, NO_MEDIA, NewClip, Opacity, Operation, Placement,
+    Project, Sequence, TrackFlags, TrackKind, TransitionKind, TransitionSpec,
 };
 use fuzz::Rng;
 
@@ -484,32 +484,40 @@ impl Model {
         Ok(c)
     }
 
-    fn put(&mut self, targets: &[usize], placement: Placement, clip: &C) -> Checked<()> {
-        let at = match placement {
+    /// Where a placement on `targets` starts.
+    fn time_of(&self, placement: Placement, targets: &[usize]) -> Time {
+        match placement {
             Placement::Append => targets
                 .iter()
                 .filter_map(|&ti| Some(self.tracks[ti].clips.last()?.end()))
                 .max()
                 .unwrap_or(Time::ZERO),
             Placement::Insert(at) | Placement::Overwrite(at) => at.into(),
-        };
+        }
+    }
+
+    /// Pushes what is later than `at` on `targets`, and all that follows them, right by `len`.
+    fn make_gap(&mut self, targets: &[usize], at: Time, len: Time) {
+        let following = self.following(targets, at);
+        let links: Vec<_> = following
+            .iter()
+            .filter_map(|&ti| self.split(ti, at))
+            .collect();
+        self.part(&links, at);
+        for ti in following {
+            for c in self.tracks[ti].clips.iter_mut().filter(|c| c.start >= at) {
+                c.start += len;
+            }
+        }
+    }
+
+    fn put(&mut self, targets: &[usize], placement: Placement, clip: &C) -> Checked<()> {
+        let at = self.time_of(placement, targets);
         ensure(at >= Time::ZERO, "before the start")?;
         let end = at + clip.len;
         match placement {
             Placement::Append => {}
-            Placement::Insert(_) => {
-                let following = self.following(targets, at);
-                let links: Vec<_> = following
-                    .iter()
-                    .filter_map(|&ti| self.split(ti, at))
-                    .collect();
-                self.part(&links, at);
-                for ti in following {
-                    for c in self.tracks[ti].clips.iter_mut().filter(|c| c.start >= at) {
-                        c.start += clip.len;
-                    }
-                }
-            }
+            Placement::Insert(_) => self.make_gap(targets, at, clip.len),
             Placement::Overwrite(_) => {
                 let mut links: Vec<Option<u64>> = Vec::new();
                 for &ti in targets {
@@ -537,6 +545,115 @@ impl Model {
             clips.sort_by_key(|c| c.start);
         }
         Ok(())
+    }
+
+    /// Pastes `clipping`, one clip after another.
+    fn paste(
+        &mut self,
+        clipping: &Clipping,
+        tracks: &[Option<TrackId>],
+        placement: Placement,
+        media: &[MediaRef],
+    ) -> Checked<()> {
+        ensure(clipping.tracks().len() == tracks.len(), "tracks left over")?;
+        for c in clipping.clips().map(C::from) {
+            if c.generator.is_none() {
+                let known = length_of(media, c.media)?;
+                ensure(known.is_none_or(|d| c.out() <= d), "outside the media")?;
+            }
+        }
+        let mut onto = Vec::new();
+        for (from, to) in clipping.tracks().iter().zip(tracks) {
+            onto.push(to.unwrap_or_else(|| {
+                let at = self.add_track(from.kind(), None);
+                TrackId(self.tracks[at].id)
+            }));
+        }
+        let targets = self.targets(&onto)?;
+        let kinds = clipping.tracks().iter().zip(&targets);
+        let kept = |(from, ti): (&ClippingTrack, &usize)| from.kind() == self.tracks[*ti].kind;
+        ensure({ kinds }.all(kept), "another kind of track")?;
+
+        let at = self.time_of(placement, &targets);
+        ensure(at >= Time::ZERO, "before the start")?;
+        if let Placement::Insert(_) = placement {
+            self.make_gap(&targets, at, clipping.duration().into());
+        }
+        // The clips that are cut in two: their link and the stretch taken out.
+        let mut holes: Vec<(u64, Time, Time)> = Vec::new();
+        let mut links: HashMap<u64, u64> = HashMap::new();
+        for (from, &ti) in clipping.tracks().iter().zip(&targets) {
+            let mut pasted: Vec<C> = from.clips().iter().map(C::from).collect();
+            pasted.iter_mut().for_each(|c| c.start += at);
+            if let Placement::Overwrite(_) = placement {
+                let mut first = 0;
+                for i in 0..pasted.len() {
+                    // Clips that meet take out one stretch.
+                    if pasted.get(i + 1).is_none_or(|n| n.start != pasted[i].end()) {
+                        let (a, b) = (pasted[first].start, pasted[i].end());
+                        let cut = self.punch(ti, a, b);
+                        holes.extend(cut.into_iter().flatten().map(|link| (link, a, b)));
+                        first = i + 1;
+                    }
+                }
+            }
+            let mut ids = HashMap::new();
+            for c in &mut pasted {
+                let id = self.new_id();
+                ids.insert(std::mem::replace(&mut c.id, id), id);
+                if let Some(link) = c.link {
+                    let fresh = self.new_id();
+                    c.link = Some(*links.entry(link).or_insert(fresh));
+                }
+            }
+            for tr in from.transitions() {
+                let id = self.new_id();
+                self.tracks[ti].cuts.push(X {
+                    id,
+                    from: ids[&tr.from.0],
+                    to: ids[&tr.to.0],
+                    spec: tr.spec(),
+                });
+            }
+            self.tracks[ti].clips.extend(pasted);
+            self.tracks[ti].clips.sort_by_key(|c| c.start);
+        }
+        self.part_at_holes(holes);
+        Ok(())
+    }
+
+    /// Links that were cut in two stay on each side of the time all holes there have in common,
+    /// unless a linked clip plays in it.
+    fn part_at_holes(&mut self, holes: Vec<(u64, Time, Time)>) {
+        let links: HashSet<u64> = holes.iter().map(|(link, ..)| *link).collect();
+        for link in links {
+            let mut own: Vec<_> = (holes.iter().filter(|h| h.0 == link))
+                .map(|h| (h.1, h.2))
+                .collect();
+            own.sort();
+            let mut shared: Vec<(Time, Time)> = Vec::new();
+            for (a, b) in own {
+                match shared.last().copied() {
+                    Some((_, end)) if a <= end => {
+                        shared.pop();
+                        shared.push((a, b.min(end)));
+                    }
+                    _ => shared.push((a, b)),
+                }
+            }
+            let linked = |c: &&C| c.link == Some(link);
+            let clips = self.tracks.iter().flat_map(|t| &t.clips).filter(linked);
+            let clips: Vec<C> = clips.cloned().collect();
+            shared.retain(|(a, b)| !clips.iter().any(|c| c.start < *b && c.end() > *a));
+            // By how many holes a clip comes after.
+            let sides: Vec<u64> = shared.iter().map(|_| self.new_id()).collect();
+            for c in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                let after = shared.iter().filter(|(_, b)| c.start >= *b).count();
+                if c.link == Some(link) && after > 0 {
+                    c.link = Some(sides[after - 1]);
+                }
+            }
+        }
     }
 
     fn add_track(&mut self, kind: TrackKind, index: Option<usize>) -> usize {
@@ -627,6 +744,11 @@ impl Model {
                 let clip = m.placed(&clip, Some(generator), &targets, media)?;
                 m.put(&targets, *placement, &clip)?;
             }
+            Edit::Paste {
+                clipping,
+                tracks,
+                placement,
+            } => m.paste(clipping, tracks, *placement, media)?,
             Edit::Split {
                 clip,
                 at,
@@ -1247,6 +1369,10 @@ fn assert_in_sync(edit: &Edit, old: &Model, new: &Model) {
     let inserted = match edit {
         Edit::Insert { at, .. }
         | Edit::PlaceGenerator {
+            placement: Placement::Insert(at),
+            ..
+        }
+        | Edit::Paste {
             placement: Placement::Insert(at),
             ..
         } => Some(*at),
@@ -1905,7 +2031,7 @@ fn random_edits_match_a_simple_model() {
     // where it can be, refused.
     let seen = seen.into_inner();
     if seeds.len() > 1 {
-        assert_eq!(seen.len(), 30, "{seen:?}");
+        assert_eq!(seen.len(), 31, "{seen:?}");
         for (kind, (applied, refused)) in &seen {
             assert!(*applied > 0, "{kind} was never applied: {seen:?}");
             let always = ["AddTrack", "RenameTrack", "SetTrackFlags"].contains(&&**kind);

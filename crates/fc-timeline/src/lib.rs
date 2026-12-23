@@ -42,7 +42,7 @@ mod validate;
 pub use composite::{
     AudioPart, ClipLayer, Composite, Envelope, LayerContent, Ramp, TransitionLayer, VideoLayer,
 };
-pub use edit::{Created, Edge, Edit, NewClip, Placement};
+pub use edit::{Clipping, ClippingTrack, Created, Edge, Edit, NewClip, Placement};
 pub use error::{EditError, FileError, NotProject};
 pub use file::{DroppedTransition, LoadLimits, Loaded, PROJECT_EXTENSION};
 pub use generator::{ClipSource, Generator, NO_MEDIA};

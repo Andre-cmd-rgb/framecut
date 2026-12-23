@@ -17,6 +17,8 @@
 //! one batch, leaves a gap between the trims (which removes the transition) or an overlap
 //! (which is refused).
 
+mod paste;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,6 +36,8 @@ use crate::validate::{
     check_locks, check_nesting, check_operations, check_range, check_sequence, check_sync,
 };
 use crate::{EditError, math};
+
+pub use paste::{Clipping, ClippingTrack};
 
 /// A source range to place on the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +115,25 @@ pub enum Edit {
         tracks: Vec<TrackId>,
         at: Time,
         clip: NewClip,
+    },
+    /// Pastes the clips of a [`Clipping`], copied with [`Sequence::copy_clips`], as new clips:
+    /// the first of them starts at `placement`'s time and the others keep their distance from
+    /// it. They are linked among themselves as they were, and to nothing else.
+    ///
+    /// `tracks` says where the clips of each of [`Clipping::tracks`] go, in that order: onto a
+    /// track of the same kind, each another one, or (`None`) onto a new track after the others
+    /// of its kind.
+    ///
+    /// [`Placement::Overwrite`] replaces what is under each clip and leaves what is under the
+    /// gaps between them, parting linked clips as [`Edit::Overwrite`] does;
+    /// [`Placement::Insert`] first opens a gap as long as the whole clipping, as
+    /// [`Edit::Insert`] does. Refused, with nothing changed, if a clip's media is not in the
+    /// project or shorter than the clip.
+    Paste {
+        /// Shared, since edits are cloned and a clipping can hold a whole film.
+        clipping: Arc<Clipping>,
+        tracks: Vec<Option<TrackId>>,
+        placement: Placement,
     },
     /// Cuts `clip` in two at `at`. With `with_linked`, linked clips under `at` are cut too and
     /// each side stays linked on its own.
@@ -365,6 +388,7 @@ impl Edit {
             Edit::Append { .. } => "Append",
             Edit::Insert { .. } => "Insert",
             Edit::Overwrite { .. } => "Overwrite",
+            Edit::Paste { .. } => "Paste",
             Edit::Split { .. } => "Split",
             Edit::Trim { .. } => "Trim",
             Edit::Roll { .. } => "Roll",
@@ -444,13 +468,15 @@ fn batch_label(edits: &[Edit], label: impl Fn(&Edit) -> &'static str) -> &'stati
 /// IDs created by an applied edit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Created {
-    /// New clips: placed clips in the order of the edit's `tracks`, or the right-hand pieces
-    /// of a split (the named clip's first). A batch lists each edit's clips in turn.
+    /// New clips: placed clips in the order of the edit's `tracks` (pasted ones track by
+    /// track), or the right-hand pieces of a split (the named clip's first). A batch lists each
+    /// edit's clips in turn.
     pub clips: Vec<ClipId>,
-    /// The track [`Edit::AddTrack`] or [`Edit::PlaceGeneratorOnNewTrack`] added; in a batch,
-    /// the last one added.
+    /// The track [`Edit::AddTrack`], [`Edit::PlaceGeneratorOnNewTrack`] or [`Edit::Paste`]
+    /// added; the last one, if a paste or a batch added more.
     pub track: Option<TrackId>,
-    /// Transitions [`Edit::AddTransition`] added: the named cut's first, then the linked ones.
+    /// Transitions [`Edit::AddTransition`] added, the named cut's first, then the linked ones;
+    /// or those [`Edit::Paste`] brought along.
     pub transitions: Vec<TransitionId>,
     /// Transitions the edit removed: those [`Edit::RemoveTransition`] named, those on a track
     /// [`Edit::RemoveTrack`] removed, and those whose clips no longer meet after the edit.
@@ -543,6 +569,11 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         }
         Edit::Insert { tracks, at, clip } => Placed::file(clip).insert(cx, tracks, *at),
         Edit::Overwrite { tracks, at, clip } => Placed::file(clip).overwrite(cx, tracks, *at),
+        Edit::Paste {
+            clipping,
+            tracks,
+            placement,
+        } => clipping.paste(cx, tracks, *placement),
         Edit::PlaceGenerator {
             tracks,
             placement,
@@ -1209,18 +1240,7 @@ impl<'a> Placed<'a> {
     fn insert(&self, cx: &mut Cx<'_>, tracks: &[TrackId], at: Time) -> Result<Created, EditError> {
         let targets = self.targets(cx, tracks)?;
         check_time(at)?;
-        let ripple = cx.seq.ripple_tracks(&targets, at)?;
-        let mut groups = Vec::new();
-        for &ti in &ripple {
-            if let Some(ci) = cx.seq.tracks[ti].spanning(at)? {
-                groups.extend(cx.seq.tracks[ti].clips[ci].link);
-                cx.seq.split_clip(ti, ci, at, cx.ids)?;
-            }
-        }
-        cx.seq.regroup(&groups, at, cx.ids);
-        for &ti in &ripple {
-            cx.seq.shift_from(ti, at, self.clip.duration, &[])?;
-        }
+        cx.seq.open_gap(&targets, at, self.clip.duration, cx.ids)?;
         self.place(cx, &targets, at)
     }
 

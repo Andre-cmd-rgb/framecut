@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_timeline::{
@@ -335,7 +336,62 @@ pub fn edit(rng: &mut Rng, p: &Project, seq: &Sequence) -> Edit {
     }
 }
 
+/// Clips copied off `seq`, or now and then off another sequence, with the clips linked to them
+/// or without, and pasted back: usually each track's onto another of its kind or a new one.
+fn paste(rng: &mut Rng, p: &Project, seq: &Sequence) -> Option<Edit> {
+    let from = match rng.chance(80) {
+        true => seq,
+        false => rng.pick(&[&p.sequences()[0], p.sequences().last()?])?,
+    };
+    let there = all_clips(from);
+    let mut clips = Vec::new();
+    for _ in 0..1 + rng.below(4) {
+        let clip = rng.pick(&there)?;
+        match rng.chance(75) {
+            true => clips.extend(from.linked(clip)),
+            false => clips.push(clip),
+        }
+        // Right after it, for the transition between them.
+        if rng.chance(40) {
+            let track = from.track_of(clip)?;
+            let next = track.clips().iter().skip_while(|c| c.id != clip).nth(1);
+            clips.extend(next.map(|c| c.id));
+        }
+    }
+    let clipping = from.copy_clips(&clips).unwrap();
+    let mut free: Vec<(TrackId, TrackKind)> = seq.tracks().map(|t| (t.id(), t.kind())).collect();
+    let mut tracks = Vec::new();
+    for track in clipping.tracks() {
+        let fits = |(_, kind): &(TrackId, TrackKind)| *kind == track.kind() || rng.chance(1);
+        let mut open: Vec<TrackId> = free.iter().copied().filter(fits).map(|t| t.0).collect();
+        open.retain(|id| *id != track.id() || rng.chance(70));
+        let to = rng.pick(&open).filter(|_| rng.chance(90));
+        if !rng.chance(3) {
+            free.retain(|t| Some(t.0) != to);
+        }
+        tracks.push(to);
+    }
+    if rng.chance(1) {
+        tracks.pop();
+    }
+    let placement = match rng.below(10) {
+        0 => Placement::Append,
+        1..=4 => Placement::Insert(place(rng, seq)),
+        _ => Placement::Overwrite(place(rng, seq)),
+    };
+    Some(Edit::Paste {
+        clipping: Arc::new(clipping),
+        tracks,
+        placement,
+    })
+}
+
 fn single_edit(rng: &mut Rng, p: &Project, seq: &Sequence) -> Edit {
+    if rng.chance(8)
+        && let Some(edit) = paste(rng, p, seq)
+    {
+        return edit;
+    }
     let clips = all_clips(seq);
     let tracks: Vec<TrackId> = seq.tracks().map(|t| t.id()).collect();
     let of_kind = |kind| -> Vec<TrackId> { seq.tracks_of(kind).map(|t| t.id()).collect() };
