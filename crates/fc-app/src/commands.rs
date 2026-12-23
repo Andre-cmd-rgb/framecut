@@ -53,7 +53,10 @@ macro_rules! commands {
 
         /// Handlers for every action, attached to the workspace root.
         pub fn on_actions(div: Stateful<Div>, cx: &mut Context<Workspace>) -> Stateful<Div> {
-            div $(.on_action(cx.listener(|this, _: &$action, window, cx| $run(this, window, cx))))*
+            div $(.on_action(cx.listener(|this, _: &$action, window, cx| {
+                let run = this.on_this_page(<$action as Action>::name_for_type(), $run);
+                run(this, window, cx)
+            })))*
         }
 
         /// The command for an action type, for tooltips.

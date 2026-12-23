@@ -68,36 +68,35 @@ fn nudge(
             },
         }),
         TimelineSelection::Clips(clips) => {
-            let mut clips = one_per_group(seq, with_linked, clips.iter().copied());
+            let clips = one_per_group(seq, with_linked, clips.iter().copied());
             if mode == EditMode::Trim {
                 if let &[clip] = clips.as_slice() {
                     return of_edge(EdgeKind::Slip { clip });
                 }
-                let slips = clips
-                    .into_iter()
-                    .filter_map(|clip| Some(of_edge(EdgeKind::Slip { clip })?.edit));
+                let slips = seq.clips_of(&clips).into_iter().filter_map(|(_, c)| {
+                    let slip = EdgeKind::Slip { clip: c.id };
+                    slip.edit(frames, c.timeline_start, rate, with_linked)
+                });
                 let edit = one_step(slips.collect())?;
                 return Some(Nudge { edit, kind: None });
             }
             // The ones in front first, so that clips that touch don't run into each other.
-            clips.sort_by_key(|c| edge_time(seq, *c, Edge::In));
+            let mut clips = seq.clips_of(&clips);
+            clips.sort_by_key(|(_, c)| c.timeline_start);
             if frames > 0 {
                 clips.reverse();
             }
             let alone = clips.len() == 1;
-            let moves = clips.into_iter().filter_map(|clip| {
-                let start = edge_time(seq, clip, Edge::In)?;
-                Some(Edit::Move {
-                    clip,
-                    // One clip lands on the frame grid; several keep their distances.
-                    to: if alone {
-                        moved(start, frames, rate)
-                    } else {
-                        start + rate.time_of_frame(frames)
-                    },
-                    track: None,
-                    with_linked,
-                })
+            let moves = clips.into_iter().map(|(_, c)| Edit::Move {
+                clip: c.id,
+                // One clip lands on the frame grid; several keep their distances.
+                to: if alone {
+                    moved(c.timeline_start, frames, rate)
+                } else {
+                    c.timeline_start + rate.time_of_frame(frames)
+                },
+                track: None,
+                with_linked,
             });
             let edit = one_step(moves.collect())?;
             Some(Nudge { edit, kind: None })
@@ -479,6 +478,8 @@ impl Workspace {
         if applied && ripple && edge == Edge::In {
             // The frame under the playhead is the clip's first now: the playhead stays on it.
             self.return_playhead_to(origin);
+            // The start may be far to the left of what is in view: the clip would be gone.
+            self.reveal_playhead();
         }
     }
 
@@ -545,6 +546,29 @@ mod tests {
         assert_eq!(trimmed(&elsewhere, at), Some(on(video)));
         let end = seq.tracks().map(|t| t.end()).max().unwrap();
         assert_eq!(trimmed(&one(on(sound)), end), None);
+    }
+
+    /// Thousands of selected clips are gone through once, and moved from the last one on.
+    #[test]
+    fn many_clips_are_nudged_in_one_pass() {
+        for mode in [EditMode::Select, EditMode::Trim] {
+            crate::testing::assert_linear(500, |shots| {
+                let film = crate::testing::long_film(shots);
+                let seq = film.sequence(0).unwrap();
+                let pictures = seq.tracks().next().unwrap().clips();
+                let selection = TimelineSelection::Clips(pictures.iter().map(|c| c.id).collect());
+                let began = std::time::Instant::now();
+                let nudge = nudge(seq, &selection, mode, 1, true).unwrap();
+                let took = began.elapsed();
+                let Edit::Batch { edits } = &nudge.edit else {
+                    panic!("{nudge:?}");
+                };
+                assert_eq!(edits.len(), shots);
+                let mut p = film.clone();
+                p.apply(0, nudge.edit).unwrap();
+                took
+            });
+        }
     }
 
     /// Applies the nudge of `selection`: the project after it.

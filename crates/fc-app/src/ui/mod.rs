@@ -484,6 +484,16 @@ fn deliver_panel_width(layout: Layout) -> f32 {
     layout.inspector_width.max(DELIVER_PANEL_MIN)
 }
 
+/// `layout` in a window of `width` x `height` (without the alert bars) showing `page`: what is
+/// between its panels keeps room for the viewer.
+fn fitted(layout: Layout, page: Page, width: f32, height: f32) -> Layout {
+    let shots = match page {
+        Page::Color => shots::SHOTS_H,
+        _ => 0.0,
+    };
+    layout.clamped(width, height - TOP_BAR - STATUS_BAR - shots)
+}
+
 impl Workspace {
     /// Width of the timeline: the window's, less the panel next to it on the Deliver page.
     pub(crate) fn timeline_width(&self, window: &Window) -> f32 {
@@ -511,15 +521,17 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    // From the size on screen: the window, the page or the tracks may hold it
+                    // below the one the user chose, which would be a stretch without effect.
+                    let shown = this.frame_layout;
                     let start_value = match kind {
-                        DividerKind::Media => this.layout.media_width,
-                        DividerKind::Inspector => this.layout.inspector_width,
-                        // From the height on screen, which the tracks may hold below the
-                        // height the user chose.
-                        DividerKind::Timeline => {
-                            this.timeline_shown_height(this.layout.timeline_height)
+                        DividerKind::Media => shown.media_width,
+                        DividerKind::Inspector if this.page == Page::Deliver => {
+                            deliver_panel_width(shown)
                         }
-                        DividerKind::TrackHeaders => this.track_header_width(),
+                        DividerKind::Inspector => shown.inspector_width,
+                        DividerKind::Timeline => this.timeline_shown_height(shown.timeline_height),
+                        DividerKind::TrackHeaders => shown.track_header_width,
                     };
                     this.divider_drag = Some(DividerDrag {
                         kind,
@@ -601,11 +613,16 @@ impl Workspace {
                 DividerKind::Timeline => self.layout.timeline_height = d.start_value - dy,
                 DividerKind::TrackHeaders => self.layout.track_header_width = d.start_value + dx,
             }
-            let size = window.viewport_size();
-            self.layout = self.layout.clamped(
-                f32::from(size.width),
-                f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
-            );
+            // The others keep the size they have in a larger window or on another page.
+            let fitted = self.fitted_layout(window);
+            match d.kind {
+                DividerKind::Media => self.layout.media_width = fitted.media_width,
+                DividerKind::Inspector => self.layout.inspector_width = fitted.inspector_width,
+                DividerKind::Timeline => self.layout.timeline_height = fitted.timeline_height,
+                DividerKind::TrackHeaders => {
+                    self.layout.track_header_width = fitted.track_header_width
+                }
+            }
             cx.notify();
         } else if self.tl.drag.is_some() {
             self.timeline_drag_move(e.position, e.modifiers, cx);
@@ -618,6 +635,17 @@ impl Workspace {
         } else {
             self.drag_fade(e.position.x, e.modifiers.alt, cx);
         }
+    }
+
+    /// The panels as large as this window and the page leave them room.
+    fn fitted_layout(&self, window: &Window) -> Layout {
+        let size = window.viewport_size();
+        fitted(
+            self.layout,
+            self.page,
+            f32::from(size.width),
+            f32::from(size.height) - self.bars_height(),
+        )
     }
 
     pub(crate) fn root_mouse_up(
@@ -749,11 +777,13 @@ impl Workspace {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .flex_none()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(self.file.name().to_string()),
                             )
-                            .child(div().text_color(theme.text_dim).child("/"))
+                            .child(div().flex_none().text_color(theme.text_dim).child("/"))
                             .child(
                                 div()
                                     .min_w_0()
@@ -1245,12 +1275,10 @@ impl Render for Workspace {
         let size = window.viewport_size();
         self.scale_factor = window.scale_factor();
         // The alert and recovery bars, when they show, push the page down.
-        let layout = self.layout.clamped(
-            f32::from(size.width),
-            f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
-        );
+        let layout = self.fitted_layout(window);
         self.frame_layout = layout;
         self.follow_held_tool(window, cx);
+        self.follow_held_clip(window, cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
@@ -1364,6 +1392,25 @@ mod tests {
             let _ = icon_toggle("g", Icon::Folder, true, &theme);
             let _ = segment("h", "H", false, &theme);
             let _ = toggle("i", "I", true, &theme);
+        }
+    }
+
+    /// The Color page's shots pushed the transport out of a low window: the timeline makes
+    /// room for them too.
+    #[test]
+    fn every_page_keeps_room_for_the_viewer() {
+        let tall = Layout {
+            timeline_height: 1000.0,
+            ..Layout::default()
+        };
+        let panels = TOP_BAR + STATUS_BAR;
+        for (page, shots) in [(Page::Edit, 0.0), (Page::Color, shots::SHOTS_H)] {
+            let timeline = fitted(tall, page, 1280.0, 720.0).timeline_height;
+            assert_eq!(
+                720.0 - panels - shots - timeline,
+                crate::settings::MIN_VIEWER_HEIGHT,
+                "{page:?}"
+            );
         }
     }
 

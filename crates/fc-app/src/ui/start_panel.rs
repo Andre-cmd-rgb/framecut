@@ -9,7 +9,7 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::names::short_folder;
 use crate::theme::Theme;
-use crate::ui::focus::Control;
+use crate::ui::focus::{Control, Scrolls};
 use crate::ui::{TEXT, TEXT_SMALL, TEXT_XS, action_tooltip, icon, primary_button, tooltip};
 use crate::workspace::Workspace;
 
@@ -190,6 +190,7 @@ impl Workspace {
                                 .min_h_0()
                                 .mx(px(-8.))
                                 .overflow_y_scroll()
+                                .scrolls_to_controls(&self.bin.recent_scroll)
                                 .flex()
                                 .flex_col()
                                 .children(recent),

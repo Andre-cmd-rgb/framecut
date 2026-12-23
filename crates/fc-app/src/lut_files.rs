@@ -136,7 +136,8 @@ impl Workspace {
             prompt: Some("Use LUT".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let chosen = chosen.await;
+            let Ok(Some(paths)) = this.update(cx, |this, cx| this.picked(chosen, cx)) else {
                 return;
             };
             let Some(new) = paths.into_iter().next() else {

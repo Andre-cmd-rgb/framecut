@@ -25,6 +25,12 @@ use crate::workspace::{Page, ViewerMode, Workspace};
 
 /// Below this width the transport leaves Go to start and Go to end to Home and End.
 const COMPACT_VIEWER: f32 = 480.0;
+/// Below this one Append is only its icon while a clip shows, whose bar has two buttons more.
+const APPEND_ICON: f32 = 440.0;
+/// Below this one its parts move together.
+const TIGHT_VIEWER: f32 = 380.0;
+/// What the position needs, `00:00:00:00`.
+const POSITION_W: f32 = 86.0;
 /// Room for the rate chip and the sound-off mark (`−4× 🔇`).
 const RATE_SLOT: f32 = 40.0;
 
@@ -156,6 +162,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let compact = width < COMPACT_VIEWER;
+        let tight = width < TIGHT_VIEWER;
         let mac = self.is_mac(cx);
         let mode = self.effective_viewer();
         let rate = self.viewer_rate();
@@ -228,7 +235,9 @@ impl Workspace {
                 d.child(header_note(t.title.clone(), theme).text_color(theme.text))
             })
             .child(div().flex_1());
-        if self.page == Page::Color {
+        // On the other pages only while it is on (`Shift+D` works there too, and it stays on
+        // from page to page): the film must not look as if its grades were gone.
+        if self.page == Page::Color || (self.grade.bypass && mode == ViewerMode::Timeline) {
             let compare = if self.grade.bypass {
                 accent_button("grade-compare", Icon::Compare, "Ungraded", true, theme)
             } else {
@@ -366,16 +375,22 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .px_3()
-            .gap_2()
+            .map(|d| {
+                if tight {
+                    d.px_2().gap_1()
+                } else {
+                    d.px_3().gap_2()
+                }
+            })
             .bg(theme.panel)
             .border_t_1()
             .border_color(theme.border)
-            // The two sides share what the buttons leave, so the buttons stay centered.
+            // The two sides share what the buttons leave, so the buttons stay centered while
+            // the position has room.
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(POSITION_W))
                     .overflow_hidden()
                     .flex()
                     .child(match &trim {
@@ -468,7 +483,7 @@ impl Workspace {
             .child(
                 div()
                     .id("rate-chip")
-                    .w(px(RATE_SLOT))
+                    .when(!tight, |d| d.w(px(RATE_SLOT)))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -499,15 +514,14 @@ impl Workspace {
                     .justify_end()
                     .map(|d| {
                         if source {
-                            d.child(
+                            let append = if width < APPEND_ICON {
+                                icon_button("append", Icon::Append, theme)
+                            } else {
                                 accent_button("append", Icon::Append, "Append", false, theme)
-                                    .runs::<commands::AppendToTimeline>(mac)
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.append_to_timeline(w, cx)
-                                        }),
-                                    ),
-                            )
+                            };
+                            d.child(append.runs::<commands::AppendToTimeline>(mac).on_click(
+                                cx.listener(|this, _, w, cx| this.append_to_timeline(w, cx)),
+                            ))
                         } else {
                             d.child(
                                 div()
