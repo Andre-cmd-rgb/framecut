@@ -1548,7 +1548,11 @@ impl Sequence {
                 continue;
             }
             let track = self.track_mut(ti);
-            track.transitions.retain(|tr| !gone.contains(&tr.id));
+            // Both are in the same order, so one pass takes them out.
+            let mut next = gone.iter().peekable();
+            track
+                .transitions
+                .retain(|tr| next.next_if_eq(&&tr.id).is_none());
             track.sort_transitions();
             removed.extend(gone);
         }

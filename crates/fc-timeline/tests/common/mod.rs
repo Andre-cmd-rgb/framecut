@@ -5,6 +5,7 @@ pub mod fuzz;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 use fc_timeline::{
@@ -18,6 +19,21 @@ pub fn secs(n: i64) -> Time {
 
 pub fn t(num: i64, den: i64) -> Time {
     Time::from_seconds(Rational::new(num, den))
+}
+
+/// Checks that `work`, which says how long it took for a number of items, grows in proportion
+/// to them: for four times as many it takes about four times as long, not sixteen. A busy
+/// machine gets more tries.
+pub fn assert_linear(items: usize, work: impl Fn(usize) -> Duration) {
+    let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+    for _ in 0..10 {
+        few = few.min(work(items));
+        many = many.min(work(4 * items));
+        if many < few * 7 {
+            return;
+        }
+    }
+    panic!("{items} take {few:?} but {} take {many:?}", 4 * items);
 }
 
 /// A project with one sequence, tracks V1, V2, A1, A2, a 60 s shot and a music file of

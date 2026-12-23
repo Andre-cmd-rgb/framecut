@@ -307,29 +307,34 @@ fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError>
 /// a handle the catalog shortened after the transition was made, so projects stay editable.
 /// Tracks the edit did not change are skipped, and so are transitions whose outgoing clip
 /// plays the same source range as before (a track's flags or name changed, or another clip
-/// on it moved), so an edit is only refused for what it changes.
+/// on it moved), so an edit is only refused for what it changes. Transitions must be in cut
+/// order in both sequences.
 pub(crate) fn check_handles(
     old: &Sequence,
     new: &Sequence,
     media: &[MediaRef],
 ) -> Result<(), EditError> {
+    let mut durations = None;
     for track in &new.tracks {
         if track.transitions.is_empty() || old.tracks.iter().any(|t| Arc::ptr_eq(t, track)) {
             continue;
         }
         let old_track = old.tracks.iter().find(|t| t.id == track.id);
-        for tr in &track.transitions {
-            let Some(from) = track.clips.iter().find(|c| c.id == tr.from) else {
-                continue;
-            };
-            if from.is_generator() || old_track.is_some_and(|t| plays_as_before(t, tr, from)) {
+        let before: HashMap<TransitionId, (&Transition, &Clip)> = old_track
+            .into_iter()
+            .flat_map(|t| outgoing(t))
+            .map(|(tr, from)| (tr.id, (tr, from)))
+            .collect();
+        for (tr, from) in outgoing(track) {
+            let before = before.get(&tr.id).copied();
+            if from.is_generator() || before.is_some_and(|b| plays_as_before(b, (tr, from))) {
                 continue;
             }
-            let Some(duration) = media
-                .iter()
-                .find(|m| m.id == from.media)
-                .and_then(|m| m.duration)
-            else {
+            let durations = durations.get_or_insert_with(|| {
+                let known = media.iter().filter_map(|m| Some((m.id, m.duration?)));
+                known.collect::<HashMap<MediaId, Time>>()
+            });
+            let Some(&duration) = durations.get(&from.media) else {
                 continue;
             };
             let (_, after) = tr.try_around_cut()?;
@@ -338,12 +343,7 @@ pub(crate) fn check_handles(
             // How far the transition reached before the edit; a new one reached nothing past
             // its clip's out point.
             let previous = || -> Option<Time> {
-                let t = old_track?;
-                let o = t.transitions.iter().find(|o| o.id == tr.id)?;
-                let f = t.clips.iter().find(|c| c.id == o.from)?;
-                if f.media != from.media {
-                    return None;
-                }
+                let (o, f) = before.filter(|(_, f)| f.media == from.media)?;
                 let (_, after) = o.try_around_cut().ok()?;
                 math::add(f.try_source_out().ok()?, math::mul(after, f.speed).ok()?).ok()
             };
@@ -362,17 +362,18 @@ pub(crate) fn check_handles(
     Ok(())
 }
 
-/// Whether `old` held transition `tr` unchanged with outgoing clip `from` playing the same
-/// source range at the same speed, so `tr` reaches exactly as far past it as before.
-fn plays_as_before(old: &Track, tr: &Transition, from: &Clip) -> bool {
-    old.transitions.iter().any(|o| o == tr)
-        && old.clips.iter().any(|c| {
-            c.id == from.id
-                && c.media == from.media
-                && c.source_in == from.source_in
-                && c.duration == from.duration
-                && c.speed == from.speed
-        })
+/// Each transition of `track`, which must be in cut order, with its outgoing clip.
+fn outgoing(track: &Track) -> impl Iterator<Item = (&Transition, &Clip)> {
+    let mut clips = track.clips.iter();
+    let transitions = track.transitions.iter();
+    transitions.filter_map(move |tr| Some((tr, clips.find(|c| c.id == tr.from)?)))
+}
+
+/// Whether a transition is unchanged and its outgoing clip plays the same source range at the
+/// same speed, so it reaches exactly as far past the clip as before.
+fn plays_as_before(old: (&Transition, &Clip), new: (&Transition, &Clip)) -> bool {
+    let range = |c: &Clip| (c.media, c.source_in, c.duration, c.speed);
+    old.0 == new.0 && range(old.1) == range(new.1)
 }
 
 /// A locked track must keep its clips and transitions and cannot be removed. Its flags may

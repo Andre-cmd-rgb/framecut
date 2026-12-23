@@ -3,11 +3,13 @@
 
 mod common;
 
-use common::{Fx, secs, t};
+use std::time::Instant;
+
+use common::{Fx, assert_linear, secs, t};
 use fc_core::{ClipId, FrameRate, Rational, TrackId};
 use fc_timeline::{
-    Alignment, Edge, Edit, EditError, Generator, NewClip, Placement, TrackFlags, TrackKind,
-    TransitionId, TransitionKind, TransitionSpec,
+    Alignment, Edge, Edit, EditError, Generator, NewClip, Placement, Project, TrackFlags,
+    TrackKind, TransitionId, TransitionKind, TransitionSpec,
 };
 use serde_json::json;
 
@@ -782,4 +784,51 @@ fn linked_splits_respect_the_sound_crossfade() {
     let right = fx.edit(split(false)).clips[0];
     assert_eq!(fx.seq().transition(video).unwrap().from, right);
     assert_eq!(fx.seq().transition(sound).unwrap().from, aa);
+}
+
+/// Edits of a track with thousands of transitions check all of them in one pass.
+#[test]
+fn edits_of_many_transitions_take_time_in_proportion() {
+    assert_linear(5000, |n| {
+        let clips: Vec<_> = (0..n)
+            .map(|i| {
+                json!({
+                    "id": 10 + 2 * i, "media": 1, "timeline_start": [2 * i, 1],
+                    "duration": [2, 1], "source_in": [10, 1], "speed": [1, 1],
+                })
+            })
+            .collect();
+        let transitions: Vec<_> = (1..n)
+            .map(|i| {
+                json!({
+                    "id": 11 + 2 * i, "from": 8 + 2 * i, "to": 10 + 2 * i,
+                    "kind": "cross_dissolve", "duration": [1, 1],
+                })
+            })
+            .collect();
+        let file = json!({
+            "format_version": { "major": 1, "minor": 3 },
+            "ids": { "next": 10 + 2 * n },
+            "media": [{ "id": 1, "path": "a.mov", "duration": [60, 1] }],
+            "sequences": [{
+                "name": "Main", "frame_rate": [24, 1], "audio_sample_rate": 48000,
+                "tracks": [{
+                    "id": 2, "kind": "video", "clips": clips, "transitions": transitions,
+                }],
+            }],
+        });
+        let mut p = Project::from_json(&file.to_string()).unwrap();
+        assert!(p.dropped_transitions().is_empty());
+        let flags = TrackFlags {
+            muted: true,
+            ..TrackFlags::default()
+        };
+        let edit = Edit::SetTrackFlags {
+            track: TrackId(2),
+            flags,
+        };
+        let start = Instant::now();
+        p.apply(0, edit).unwrap();
+        start.elapsed()
+    });
 }
