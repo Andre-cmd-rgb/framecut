@@ -91,7 +91,8 @@ pub use composite::{
 };
 pub use convert::{ConvertError, ConvertParams, MAX_CONVERT_SIZE, Yuv420};
 pub use geometry::{
-    PixelRect, Placement, UvTransform, VIEWER_BACKGROUND, fit_rect, place, side_by_side,
+    PixelRect, Placement, UvTransform, VIEWER_BACKGROUND, exact_shape, fit_rect, place,
+    side_by_side,
 };
 pub use guides::{FILLS_PER_DRAW, Fill, FillParams, GuideRect, GuideStyle, ViewerGuides};
 pub use params::{
