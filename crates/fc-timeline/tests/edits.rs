@@ -3,8 +3,11 @@
 mod common;
 
 use common::{Fx, secs, t};
-use fc_core::{FrameRate, Rational, Time};
-use fc_timeline::{Edge, Edit, EditError, NewClip, Operation, TrackFlags, TrackKind};
+use fc_core::{ClipId, FrameRate, Rational, Time, TrackId};
+use fc_timeline::{
+    Clip, Edge, Edit, EditError, Generator, NewClip, Opacity, Operation, Placement, Project,
+    TrackFlags, TrackKind,
+};
 use serde_json::json;
 
 fn fx() -> Fx {
@@ -188,6 +191,38 @@ fn overwrite_trims_both_neighbours_and_removes_covered_clips() {
     assert_eq!(after[2], before[2]);
     assert!(fx.seq().clip(before[1]).is_none());
     assert_eq!(fx.clip(before[2]).source_in, secs(2));
+}
+
+/// Replacing the middle of a linked pair leaves two pairs, so deleting one side keeps the other.
+/// Replacing only its picture keeps both sides linked to the sound that plays through.
+#[test]
+fn overwrite_through_a_linked_pair_keeps_each_side_linked() {
+    let mut fx = fx();
+    fx.append_av(10, 10);
+    let over = |tracks: Vec<TrackId>, clip| Edit::Overwrite {
+        tracks,
+        at: secs(3),
+        clip,
+    };
+    let mut cutaway = fx.p.clone();
+    fx.edit(over(vec![fx.v1, fx.a1], fx.shot(50, 2)));
+    let (vs, as_) = (fx.ids(fx.v1), fx.ids(fx.a1));
+    for (&v, &a) in vs.iter().zip(&as_) {
+        assert_eq!(fx.seq().linked(v), [v, a]);
+    }
+    fx.edit(Edit::Delete {
+        clips: vec![vs[0]],
+        with_linked: true,
+    });
+    assert_eq!(
+        (fx.ids(fx.v1), fx.ids(fx.a1)),
+        (vs[1..].into(), as_[1..].into())
+    );
+
+    cutaway.apply(0, over(vec![fx.v1], fx.shot(50, 2))).unwrap();
+    fx.p = cutaway;
+    let (vs, a) = (fx.ids(fx.v1), fx.ids(fx.a1)[0]);
+    assert_eq!(fx.seq().linked(vs[0]), [vs[0], vs[2], a]);
 }
 
 #[test]
@@ -507,6 +542,43 @@ fn ripple_delete_refuses_to_break_sync() {
     let _ = c;
 }
 
+/// Sound that follows its picture back never jumps over other sound that stays.
+#[test]
+fn ripples_never_leap_over_a_clip_that_stays() {
+    let mut fx = fx();
+    let a = fx.append_on(fx.v1, fx.shot(0, 4));
+    let sting = fx
+        .edit(Edit::Overwrite {
+            tracks: vec![fx.a1],
+            at: secs(3),
+            clip: NewClip::new(fx.music, secs(0), t(1, 2)),
+        })
+        .clips[0];
+    let (_, b_audio) = fx.append_av(10, 1);
+    // B fits before the sting, but would then play ahead of it.
+    let leaps = EditError::Overlap {
+        track: fx.a1,
+        first: sting,
+        second: b_audio,
+    };
+    fx.refuse(
+        Edit::RippleDelete {
+            clip: a,
+            with_linked: true,
+        },
+        leaps.clone(),
+    );
+    fx.refuse(
+        Edit::SetSpeed {
+            clip: a,
+            speed: Rational::from_int(4),
+            ripple: true,
+            with_linked: true,
+        },
+        leaps,
+    );
+}
+
 #[test]
 fn ripple_delete_with_offset_sound() {
     // Sound starts 1 s before its picture (a J-cut).
@@ -775,6 +847,165 @@ fn set_speed_changes_linked_sound() {
     });
     assert_eq!(fx.spans(fx.a1), [(secs(0), secs(4))]);
     assert_eq!(fx.clip(a).speed, Rational::new(1, 2));
+}
+
+/// The sound of a J-cut leads its picture by the same source time at any speed.
+#[test]
+fn set_speed_keeps_a_split_edit_in_sync() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(10, 4);
+    fx.edit(Edit::Move {
+        clip: v,
+        to: secs(6),
+        track: None,
+        with_linked: true,
+    });
+    fx.edit(Edit::Trim {
+        clip: a,
+        edge: Edge::In,
+        delta: secs(-1),
+        with_linked: false,
+    });
+    fx.edit(Edit::SetSpeed {
+        clip: v,
+        speed: Rational::new(1, 2),
+        ripple: false,
+        with_linked: true,
+    });
+    assert_eq!(fx.spans(fx.v1), [(secs(6), secs(14))]);
+    assert_eq!(fx.spans(fx.a1), [(secs(4), secs(14))]);
+    // The same moment of the source plays on both.
+    let (v, a) = (fx.clip(v), fx.clip(a));
+    assert_eq!(a.source_time_at(secs(6)), v.source_time_at(secs(6)));
+}
+
+/// The same moment of their source plays at the same time on both.
+fn in_sync(fx: &Fx, a: ClipId, b: ClipId) -> bool {
+    let shown = |c: &Clip| c.source_in - c.timeline_start.scale(c.speed);
+    shown(fx.clip(a)) == shown(fx.clip(b))
+}
+
+/// Linked clips that met or ended together before a change of speed still do after it, to the
+/// frame, whichever of them is named: no overlap refuses the edit, no gap flashes black.
+#[test]
+fn set_speed_keeps_the_edges_of_a_split_edit_together() {
+    let fast = |clip| Edit::SetSpeed {
+        clip,
+        speed: Rational::from_int(7),
+        ripple: true,
+        with_linked: true,
+    };
+    let build = || {
+        let mut fx = fx();
+        fx.edit(Edit::Insert {
+            tracks: vec![fx.v1],
+            at: secs(4),
+            clip: fx.shot(0, 4),
+        });
+        let picture = fx.ids(fx.v1)[0];
+        fx.edit(Edit::Insert {
+            tracks: vec![fx.a1],
+            at: secs(3),
+            clip: fx.shot(9, 5),
+        });
+        let sound = fx.ids(fx.a1)[0];
+        fx.edit(Edit::Slip {
+            clip: picture,
+            delta: secs(10),
+            with_linked: false,
+        });
+        fx.edit(Edit::Link {
+            clips: vec![picture, sound],
+        });
+        fx.append_av(30, 2);
+        (fx, picture, sound)
+    };
+    // The picture lasts 4/7 s, 13.7 frames, and its sound starts 1/7 s, 3.4 frames, earlier.
+    let (mut fx, picture, sound) = build();
+    fx.edit(fast(picture));
+    let end = secs(4) + t(13, 24);
+    let next = (end, end + secs(2));
+    assert_eq!(fx.spans(fx.v1), [(secs(4), end), next]);
+    assert_eq!(fx.spans(fx.a1), [(secs(4) - t(3, 24), end), next]);
+    assert!(in_sync(&fx, picture, sound));
+
+    // Counted from the sound, both end after 5/7 s, 17.1 frames.
+    let (mut fx, picture, sound) = build();
+    fx.edit(fast(sound));
+    let end = secs(3) + t(17, 24);
+    let next = (end, end + secs(2));
+    assert_eq!(fx.spans(fx.v1), [(secs(3) + t(4, 24), end), next]);
+    assert_eq!(fx.spans(fx.a1), [(secs(3), end), next]);
+    assert!(in_sync(&fx, picture, sound));
+}
+
+/// Changing speeds back and forth, naming either clip, never makes times too fine to edit.
+#[test]
+fn speeds_can_change_any_number_of_times() {
+    let mut fx = fx();
+    let (picture, sound) = fx.append_av(10, 40);
+    // Off the frame grid, as a clip moved by samples is.
+    fx.edit(Edit::Move {
+        clip: picture,
+        to: secs(20) + t(1, 48000),
+        track: None,
+        with_linked: true,
+    });
+    fx.edit(Edit::Trim {
+        clip: sound,
+        edge: Edge::In,
+        delta: t(-1601, 48000),
+        with_linked: false,
+    });
+    // Nothing in common, so exact positions would get finer with every change.
+    let percent = [
+        101, 97, 103, 89, 107, 83, 109, 79, 113, 73, 127, 71, 131, 67, 137, 61,
+    ];
+    for n in 0..160 {
+        fx.edit(Edit::SetSpeed {
+            clip: [picture, sound][n % 2],
+            speed: Rational::new(percent[n % percent.len()], 100),
+            ripple: false,
+            with_linked: true,
+        });
+    }
+    assert!(in_sync(&fx, picture, sound));
+}
+
+/// A clip that already plays at the speed asked for stays as it is, even off the frame grid.
+#[test]
+fn setting_the_same_speed_changes_nothing() {
+    let mut fx = fx();
+    let off_grid = NewClip::new(fx.shot, secs(10), t(100_100, 48000));
+    let ids = fx
+        .edit(Edit::Insert {
+            tracks: vec![fx.v1, fx.a1],
+            at: t(1, 48000),
+            clip: off_grid,
+        })
+        .clips;
+    let (before, revision, label) = (fx.seq().clone(), fx.p.revision(), fx.p.undo_label());
+    let same = |clip, with_linked| Edit::SetSpeed {
+        clip,
+        speed: Rational::ONE,
+        ripple: true,
+        with_linked,
+    };
+    fx.apply(same(ids[0], true)).unwrap();
+    assert_eq!(*fx.seq(), before);
+    assert_eq!((fx.p.revision(), fx.p.undo_label()), (revision, label));
+
+    // Of two linked clips, only the one at another speed changes.
+    fx.edit(Edit::SetSpeed {
+        clip: ids[1],
+        speed: Rational::new(1, 2),
+        ripple: false,
+        with_linked: false,
+    });
+    let picture = fx.clip(ids[0]).clone();
+    fx.edit(same(ids[1], true));
+    assert_eq!(*fx.clip(ids[0]), picture);
+    assert_eq!(fx.clip(ids[1]).speed, Rational::ONE);
 }
 
 #[test]
@@ -1097,4 +1328,74 @@ fn undo_and_redo_never_reuse_ids() {
         .unwrap()
         .clips[0];
     assert!(b > a);
+}
+
+/// An edit that would leave a project impossible to save is refused when it is made: what a
+/// file holds at most can be set, saved and opened, and nothing beyond it.
+#[test]
+fn operations_beyond_what_a_file_holds_are_refused() {
+    let mut fx = fx();
+    let (clip, _) = fx.append_av(0, 4);
+    let title = fx
+        .edit(Edit::PlaceGenerator {
+            tracks: vec![fx.v2],
+            placement: Placement::Append,
+            generator: Generator::title(1, json!({})),
+            duration: secs(4),
+        })
+        .clips[0];
+    let nested = |levels: usize| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+    let set = |operations| Edit::SetOperations { clip, operations };
+    let op = |id, params| Operation::new(id, "effect.blur", 1, params);
+    let many = |n| set((0..n).map(|id| op(id, json!(1))).collect());
+    let generator = |levels| Edit::SetGenerator {
+        clip: title,
+        generator: Generator::title(1, nested(levels)),
+    };
+    let place = |levels| Edit::PlaceGenerator {
+        tracks: vec![fx.v2],
+        placement: Placement::Append,
+        generator: Generator::title(1, nested(levels)),
+        duration: secs(1),
+    };
+    let nesting = EditError::TooComplex {
+        what: "levels of nesting",
+        limit: 64,
+    };
+    let count = EditError::TooComplex {
+        what: "operations on a clip",
+        limit: 1000,
+    };
+    for (most, beyond, error) in [
+        (many(1000), many(1001), count.clone()),
+        (
+            set(vec![op(1, nested(55))]),
+            set(vec![op(1, nested(56))]),
+            nesting.clone(),
+        ),
+        (generator(56), generator(57), nesting.clone()),
+        (place(56), place(57), nesting),
+    ] {
+        let mut fx = Fx {
+            p: fx.p.clone(),
+            ..fx
+        };
+        fx.edit(most);
+        let json = fx.p.to_json().unwrap();
+        assert_eq!(
+            *Project::from_json(&json).unwrap().sequences(),
+            *fx.p.sequences()
+        );
+        fx.refuse(beyond, error);
+    }
+    // A level is one more operation.
+    fx.edit(many(1000));
+    let faded = Opacity::new(0.5);
+    fx.refuse(
+        Edit::SetOpacity {
+            clip,
+            opacity: faded,
+        },
+        count,
+    );
 }

@@ -67,6 +67,10 @@ pub enum EditError {
     SequenceNotEmpty,
     #[error("{0} Hz is not a supported audio sample rate")]
     InvalidSampleRate(u32),
+    /// An edit would give a clip more of something than a project file may hold
+    /// ([`crate::LoadLimits`]), so the project could not be saved.
+    #[error("the clip would have more {what} than the {limit} a project file holds")]
+    TooComplex { what: &'static str, limit: u64 },
     #[error("saved IDs reach {0}, beyond the supported range")]
     IdOutOfRange(u64),
     #[error("no clip starts where {0} ends")]

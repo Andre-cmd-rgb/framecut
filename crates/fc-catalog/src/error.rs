@@ -18,6 +18,10 @@ pub enum CatalogError {
     /// The file probed fine but holds neither video nor audio.
     #[error("{0} has no audio or video stream")]
     NotMedia(PathBuf),
+    /// The file's name or one of its folders' is not valid Unicode, which neither a saved
+    /// project nor every provider can hold.
+    #[error("the path {0:?} is not valid Unicode")]
+    NotUnicode(PathBuf),
     /// The operation needs a video stream.
     #[error("{0} has no video stream")]
     NoVideo(PathBuf),

@@ -91,6 +91,9 @@ pub fn failure_reason(kind: Option<FailureKind>) -> &'static str {
         }
         Some(FailureKind::Unsupported) => "Framecut doesn't read this kind of file.",
         Some(FailureKind::Damaged) => "It is damaged or incomplete.",
+        Some(FailureKind::Name) => {
+            "Its name or a folder's has characters that can't be saved. Rename it and try again."
+        }
         Some(FailureKind::Internal) => "Something went wrong while reading it. Try again.",
         None => "It has no picture or sound.",
     }

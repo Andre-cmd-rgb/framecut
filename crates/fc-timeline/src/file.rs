@@ -43,13 +43,17 @@ pub struct DroppedTransition {
 pub struct LoadLimits {
     /// Largest file read: 64 MiB by default. A feature film's edit (20,000 clips with grades
     /// and catalog metadata for 2,000 files) is about 20 MB of the pretty-printed JSON
-    /// Framecut writes, so this leaves three times that, while parsing the largest file
-    /// allowed costs at most a few hundred megabytes.
+    /// Framecut writes, so this leaves three times that. With the limits below, the worst
+    /// file allowed takes under 1 GB of memory while it opens.
     pub max_bytes: u64,
     /// Most JSON values (objects, arrays, strings, numbers, ...): 4 million by default, about
     /// twice the feature film above. Counted before parsing, so a file of millions of tiny
     /// values can't make a parse tree many times its size.
     pub max_values: u64,
+    /// Most JSON objects: 500,000 by default, about three times the feature film above. Also
+    /// counted before parsing, because the smallest object takes a hundred times its text in
+    /// memory.
+    pub max_objects: u64,
     /// Deepest nesting of objects and arrays: 64 by default. Framecut's own structure is about
     /// ten deep; the rest is for operation parameters and catalog metadata.
     pub max_depth: u32,
@@ -69,6 +73,7 @@ impl LoadLimits {
     pub const DEFAULT: LoadLimits = LoadLimits {
         max_bytes: 64 << 20,
         max_values: 4_000_000,
+        max_objects: 500_000,
         max_depth: 64,
         max_media: 100_000,
         max_sequences: 1_000,
@@ -157,6 +162,10 @@ impl Project {
     }
 }
 
+// What `TooComplex` errors count, where edits check it too.
+pub(crate) const NESTING: &str = "levels of nesting";
+pub(crate) const OPERATIONS: &str = "operations on a clip";
+
 /// How much of a file is read first to tell a project from something else.
 const HEAD: u64 = 4096;
 
@@ -235,15 +244,15 @@ fn looks_binary(bytes: &[u8]) -> bool {
 }
 
 /// Checks a whole file before parsing it: UTF-8 text starting with an object, no deeper than
-/// `limits.max_depth` and with at most `limits.max_values` values. Returns the text without
-/// a byte order mark.
+/// `limits.max_depth` and with at most `limits.max_values` values, `limits.max_objects` of
+/// them objects. Returns the text without a byte order mark.
 pub(crate) fn scan<'a>(bytes: &'a [u8], limits: &LoadLimits) -> Result<&'a str, FileError> {
     starts_like_project(bytes, true).map_err(FileError::NotAProject)?;
     let bytes = without_bom(bytes);
     let text =
         std::str::from_utf8(bytes).map_err(|_| FileError::NotAProject(NotProject::Binary))?;
     // Each value adds at most one opening bracket, comma or colon, plus the first.
-    let (mut values, mut depth) = (1_u64, 0_u32);
+    let (mut values, mut objects, mut depth) = (1_u64, 0_u64, 0_u32);
     let (mut in_string, mut escaped) = (false, false);
     for &b in bytes {
         if in_string {
@@ -261,11 +270,12 @@ pub(crate) fn scan<'a>(bytes: &'a [u8], limits: &LoadLimits) -> Result<&'a str, 
                 depth += 1;
                 if depth > limits.max_depth {
                     return Err(FileError::TooComplex {
-                        what: "levels of nesting",
+                        what: NESTING,
                         limit: limits.max_depth.into(),
                     });
                 }
                 values += 1;
+                objects += u64::from(b == b'{');
             }
             b'}' | b']' => depth = depth.saturating_sub(1),
             b',' | b':' => values += 1,
@@ -273,8 +283,14 @@ pub(crate) fn scan<'a>(bytes: &'a [u8], limits: &LoadLimits) -> Result<&'a str, 
         }
         if values > limits.max_values {
             return Err(FileError::TooComplex {
-                what: "JSON values",
+                what: "saved values",
                 limit: limits.max_values,
+            });
+        }
+        if objects > limits.max_objects {
+            return Err(FileError::TooComplex {
+                what: "saved items",
+                limit: limits.max_objects,
             });
         }
     }
@@ -343,7 +359,7 @@ fn check_counts(project: &Value, limits: &LoadLimits) -> Result<(), FileError> {
             at_most("clips and transitions", clips, limits.max_clips)?;
             for clip in on_track {
                 let operations = items(clip, "operations").len();
-                at_most("operations on a clip", operations, limits.max_operations)?;
+                at_most(OPERATIONS, operations, limits.max_operations)?;
             }
         }
     }
@@ -400,7 +416,7 @@ mod tests {
         assert!(matches!(
             scan(br#"{"a": [1, 2, 3, 4, 5]}"#, &limits),
             Err(FileError::TooComplex {
-                what: "JSON values",
+                what: "saved values",
                 ..
             })
         ));

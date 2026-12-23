@@ -1,5 +1,5 @@
-//! Checked time arithmetic for edits. `Time`'s operators panic on overflow; edits must
-//! return an error instead.
+//! Exact time arithmetic for edits. `Time`'s operators round what is too fine for 64 bits,
+//! which is right for playing a project; edits must refuse it, so what is saved stays exact.
 
 use fc_core::{Rational, RationalError, Time};
 
