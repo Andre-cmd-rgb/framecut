@@ -28,6 +28,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 
+use crate::clip_copy::CopiedClips;
 use crate::commands;
 use crate::delivery::Deliver;
 use crate::demo;
@@ -276,6 +277,8 @@ pub struct Workspace {
     pub grade_sliders: Rc<RefCell<HashMap<GradeField, Bounds<Pixels>>>>,
     /// The grade to paste, whichever project it was copied in.
     pub copied_grade: Option<CopiedGrade>,
+    /// The clips to paste, whichever project they were copied in.
+    pub copied_clips: Option<CopiedClips>,
     /// The inspector's opacity, gain and fade controls.
     pub levels: LevelEditor,
     /// The uncommitted change shown on the clips and in the viewer.
@@ -611,6 +614,7 @@ impl Workspace {
             grade: GradeEditor::default(),
             grade_sliders: Rc::new(RefCell::new(HashMap::new())),
             copied_grade: None,
+            copied_clips: None,
             levels: LevelEditor::default(),
             live: LiveEdit::default(),
             title: TitleEditor::default(),

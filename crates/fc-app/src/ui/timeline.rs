@@ -352,6 +352,8 @@ impl Workspace {
             ),
             MenuRow::Separator,
         ];
+        rows.extend(self.copy_menu_rows(mac));
+        rows.push(MenuRow::Separator);
         rows.extend(self.grade_menu_rows(mac));
         rows.extend([
             MenuRow::Separator,

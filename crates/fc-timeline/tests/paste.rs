@@ -378,3 +378,25 @@ fn clips_pasted_into_another_project_play_its_media() {
     assert_eq!((media(0), media(2)), (whole, whole));
     assert!(after.clip(made.clips[1]).unwrap().is_generator());
 }
+
+#[test]
+fn a_source_of_another_project_comes_with_all_that_is_known_of_it() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    {
+        let m = fx.p.media_mut(fx.shot).unwrap();
+        m.proxy = Some("shots/A001_proxy.mov".into());
+        m.metadata = json!({"framecut.catalog": {"overrides": {"profile": "x"}}});
+    }
+    // With a field of a newer build.
+    let mut saved: serde_json::Value = serde_json::from_str(&fx.p.to_json().unwrap()).unwrap();
+    saved["media"][0]["later"] = json!(3);
+    let from = Project::from_json(&saved.to_string()).unwrap();
+    let mut to = Project::new();
+    to.add_media("other.mov");
+    let id = to.add_media_from(&from.media()[0]);
+    assert_ne!(id, from.media()[0].id());
+    let mut there = serde_json::to_value(to.media_ref(id).unwrap()).unwrap();
+    there["id"] = saved["media"][0]["id"].clone();
+    assert_eq!(there, saved["media"][0]);
+    assert_eq!(to.undo_label(), None);
+}

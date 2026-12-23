@@ -8,7 +8,7 @@ use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Time, TrackId};
 use super::{
     Created, Cx, Edit, Placement, apply, check_source, check_time, new_group, new_transition_id,
 };
-use crate::model::{Clip, LinkGroup, Sequence, TrackKind};
+use crate::model::{Clip, LinkGroup, MediaRef, Project, Sequence, TrackKind};
 use crate::transition::Transition;
 use crate::{EditError, math};
 
@@ -124,6 +124,22 @@ impl Sequence {
             duration,
             tracks,
         })
+    }
+}
+
+impl Project {
+    /// Registers `media`, a source of another project, with all that project knows of it, under
+    /// an ID of this one: what [`Clipping::with_media`] needs for clips copied there. Not an
+    /// undo step, as [`Project::add_media`].
+    pub fn add_media_from(&mut self, media: &MediaRef) -> MediaId {
+        let id = self.add_media(media.path.clone());
+        if let Some(m) = self.media_mut(id) {
+            *m = MediaRef {
+                id,
+                ..media.clone()
+            };
+        }
+        id
     }
 }
 

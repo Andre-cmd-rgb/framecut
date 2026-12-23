@@ -20,6 +20,7 @@
 
 mod alerts;
 mod append;
+mod clip_copy;
 mod commands;
 mod delivery;
 mod demo;

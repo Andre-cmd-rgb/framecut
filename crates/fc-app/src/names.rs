@@ -52,6 +52,15 @@ pub fn track_label(seq: &Sequence, track: TrackId) -> String {
     }
 }
 
+/// Names in a sentence: `V1`, `V1 and A1`, `V1, V2 and A1`.
+pub fn list(names: &[String]) -> String {
+    match names.split_last() {
+        None => String::new(),
+        Some((one, [])) => one.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// A folder for narrow places: its last `keep` names, which tell folders apart, after an
 /// ellipsis (`…/Lisbon/Card 1`). Tooltips give the whole path.
 pub fn short_folder(folder: &Path, keep: usize) -> String {
@@ -91,6 +100,15 @@ mod tests {
             ["V1", "V2 Titles", "A1"]
         );
         assert_eq!(track_title(seq, TrackId(999)), "");
+    }
+
+    #[test]
+    fn names_are_listed_as_in_a_sentence() {
+        let names = ["V1", "V2", "A1"].map(String::from);
+        assert_eq!(list(&[]), "");
+        assert_eq!(list(&names[..1]), "V1");
+        assert_eq!(list(&names[..2]), "V1 and V2");
+        assert_eq!(list(&names), "V1, V2 and A1");
     }
 
     #[test]

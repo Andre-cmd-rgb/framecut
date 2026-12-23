@@ -11,7 +11,7 @@
 //! placed first takes it from the first clip in the browser, since the rate is fixed from then
 //! on.
 
-use fc_core::{FrameRate, Rounding, Time, TrackId};
+use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
 use gpui::{ClickEvent, Context, Window};
 
@@ -211,10 +211,15 @@ impl Workspace {
         self.live_time(ViewerMode::Timeline)
     }
 
+    /// Whether the timeline takes the rate of what is placed on it first.
+    pub(crate) fn rate_is_free(&self) -> bool {
+        self.bin.rate_chosen != Some(self.rate()) && is_empty(self.sequence())
+    }
+
     /// The rate the timeline takes when `items` are the first on it (none: a title or a color
     /// is), and the clip it is from; `None` when it keeps its own.
     pub(crate) fn rate_from_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
-        if self.bin.rate_chosen == Some(self.rate()) || !is_empty(self.sequence()) {
+        if !self.rate_is_free() {
             return None;
         }
         let first = sets_rate(items, &self.media)?;
@@ -285,20 +290,7 @@ impl Workspace {
         let Some(created) = self.apply_edit(edit, cx) else {
             return;
         };
-        let end = created
-            .clips
-            .iter()
-            .filter_map(|id| self.sequence().clip(*id))
-            .map(Clip::timeline_end)
-            .max();
-        self.selection = TimelineSelection::clips_from(created.clips);
-        if let Some(end) = end {
-            self.seek_timeline(end, cx);
-            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
-            if width > 0.0 {
-                self.tl.scale.reveal(end, width);
-            }
-        }
+        self.show_placed(created.clips, cx);
         let what = match items.as_slice() {
             [one] => one.name.clone(),
             many => format!("{} clips", many.len()),
@@ -320,6 +312,20 @@ impl Workspace {
             ));
         }
         self.show_message(text, false, cx);
+    }
+
+    /// Selects clips that were just placed, with the playhead at their end and in view.
+    pub(crate) fn show_placed(&mut self, clips: Vec<ClipId>, cx: &mut Context<Self>) {
+        let placed = clips.iter().filter_map(|id| self.sequence().clip(*id));
+        let end = placed.map(Clip::timeline_end).max();
+        self.selection = TimelineSelection::clips_from(clips);
+        if let Some(end) = end {
+            self.seek_timeline(end, cx);
+            let width = f64::from(f32::from(self.tl.lanes.get().size.width));
+            if width > 0.0 {
+                self.tl.scale.reveal(end, width);
+            }
+        }
     }
 
     // ----- The sequence's frame rate --------------------------------------------------------

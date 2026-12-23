@@ -12,7 +12,7 @@ use gpui::{Context, Window};
 
 use crate::commands::{self, command_for};
 use crate::grade::{grade_edit, is_graded};
-use crate::names::track_label;
+use crate::names::{list, track_label};
 use crate::notice::Notice;
 use crate::ui::menu::{MenuItem, MenuRow};
 use crate::workspace::{Page, Workspace, one_step};
@@ -113,13 +113,12 @@ impl Targets {
 
     /// `V1 is locked`, `V1 and V3 are locked`; `None` when none is.
     fn locked_text(&self, seq: &Sequence) -> Option<String> {
-        let names: Vec<String> = self.locked.iter().map(|t| track_label(seq, *t)).collect();
-        let (last, rest) = names.split_last()?;
-        Some(if rest.is_empty() {
-            format!("{last} is locked")
-        } else {
-            format!("{} and {last} are locked", rest.join(", "))
-        })
+        let labels: Vec<String> = self.locked.iter().map(|t| track_label(seq, *t)).collect();
+        match labels.len() {
+            0 => None,
+            1 => Some(format!("{} is locked", list(&labels))),
+            _ => Some(format!("{} are locked", list(&labels))),
+        }
     }
 }
 

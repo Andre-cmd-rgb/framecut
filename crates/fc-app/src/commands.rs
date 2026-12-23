@@ -122,6 +122,11 @@ commands! {
     RemoveFades, "Clip: remove fades", [], EDITOR, Workspace::remove_fades;
     ResetOpacity, "Clip: reset opacity", [], EDITOR, Workspace::reset_opacity;
     ResetGain, "Clip: reset gain", [], EDITOR, Workspace::reset_gain;
+    CopyClips, "Copy clips", ["secondary-c"], EDITOR, Workspace::copy_clips;
+    CutClips, "Cut clips (leave gap)", ["secondary-x"], EDITOR, Workspace::cut_clips;
+    PasteClips, "Paste clips at playhead", ["secondary-v"], EDITOR, Workspace::paste_clips;
+    PasteInsert, "Paste clips at playhead and move later ones right", ["secondary-shift-v"], EDITOR, Workspace::paste_insert;
+    DuplicateClips, "Duplicate clips", ["secondary-d"], EDITOR, Workspace::duplicate_clips;
     DeleteSelection, "Delete (leave gap)", ["delete", "backspace"], EDITOR, Workspace::delete_selection;
     RippleDelete, "Ripple delete", ["shift-delete", "shift-backspace"], EDITOR, Workspace::ripple_delete;
     Undo, "Undo", ["secondary-z"], EDITOR, Workspace::undo;

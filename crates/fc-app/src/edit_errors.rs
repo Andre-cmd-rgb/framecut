@@ -96,6 +96,7 @@ fn named(edit: &Edit, seq: Option<&Sequence>, clips: &mut Vec<ClipId>, tracks: &
         | Edit::Insert { tracks: t, .. }
         | Edit::Overwrite { tracks: t, .. }
         | Edit::PlaceGenerator { tracks: t, .. } => tracks.extend(t),
+        Edit::Paste { tracks: t, .. } => tracks.extend(t.iter().flatten()),
         Edit::RemoveTrack { track }
         | Edit::SetTrackFlags { track, .. }
         | Edit::RenameTrack { track, .. } => tracks.push(*track),
@@ -156,7 +157,11 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
                 .and_then(|c| names.clip(*c))
                 .or_else(|| names.media(*media))
                 .unwrap_or_else(|| "The clip".into());
-            format!("{clip} has no more frames on that side.")
+            if clips.is_empty() {
+                format!("{clip} is shorter than the part of it to place.")
+            } else {
+                format!("{clip} has no more frames on that side.")
+            }
         }
         EditError::NotAdjacent(c) => format!(
             "No clip starts where {} ends, so there is no cut to change.",
