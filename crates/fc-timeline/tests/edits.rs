@@ -3,8 +3,8 @@
 mod common;
 
 use common::{Fx, secs, t};
-use fc_core::{FrameRate, Rational, Time, TrackId};
-use fc_timeline::{Edge, Edit, EditError, NewClip, Operation, TrackFlags, TrackKind};
+use fc_core::{ClipId, FrameRate, Rational, Time, TrackId};
+use fc_timeline::{Clip, Edge, Edit, EditError, NewClip, Operation, TrackFlags, TrackKind};
 use serde_json::json;
 
 fn fx() -> Fx {
@@ -874,6 +874,135 @@ fn set_speed_keeps_a_split_edit_in_sync() {
     // The same moment of the source plays on both.
     let (v, a) = (fx.clip(v), fx.clip(a));
     assert_eq!(a.source_time_at(secs(6)), v.source_time_at(secs(6)));
+}
+
+/// The same moment of their source plays at the same time on both.
+fn in_sync(fx: &Fx, a: ClipId, b: ClipId) -> bool {
+    let shown = |c: &Clip| c.source_in - c.timeline_start.scale(c.speed);
+    shown(fx.clip(a)) == shown(fx.clip(b))
+}
+
+/// Linked clips that met or ended together before a change of speed still do after it, to the
+/// frame, whichever of them is named: no overlap refuses the edit, no gap flashes black.
+#[test]
+fn set_speed_keeps_the_edges_of_a_split_edit_together() {
+    let fast = |clip| Edit::SetSpeed {
+        clip,
+        speed: Rational::from_int(7),
+        ripple: true,
+        with_linked: true,
+    };
+    let build = || {
+        let mut fx = fx();
+        fx.edit(Edit::Insert {
+            tracks: vec![fx.v1],
+            at: secs(4),
+            clip: fx.shot(0, 4),
+        });
+        let picture = fx.ids(fx.v1)[0];
+        fx.edit(Edit::Insert {
+            tracks: vec![fx.a1],
+            at: secs(3),
+            clip: fx.shot(9, 5),
+        });
+        let sound = fx.ids(fx.a1)[0];
+        fx.edit(Edit::Slip {
+            clip: picture,
+            delta: secs(10),
+            with_linked: false,
+        });
+        fx.edit(Edit::Link {
+            clips: vec![picture, sound],
+        });
+        fx.append_av(30, 2);
+        (fx, picture, sound)
+    };
+    // The picture lasts 4/7 s, 13.7 frames, and its sound starts 1/7 s, 3.4 frames, earlier.
+    let (mut fx, picture, sound) = build();
+    fx.edit(fast(picture));
+    let end = secs(4) + t(13, 24);
+    let next = (end, end + secs(2));
+    assert_eq!(fx.spans(fx.v1), [(secs(4), end), next]);
+    assert_eq!(fx.spans(fx.a1), [(secs(4) - t(3, 24), end), next]);
+    assert!(in_sync(&fx, picture, sound));
+
+    // Counted from the sound, both end after 5/7 s, 17.1 frames.
+    let (mut fx, picture, sound) = build();
+    fx.edit(fast(sound));
+    let end = secs(3) + t(17, 24);
+    let next = (end, end + secs(2));
+    assert_eq!(fx.spans(fx.v1), [(secs(3) + t(4, 24), end), next]);
+    assert_eq!(fx.spans(fx.a1), [(secs(3), end), next]);
+    assert!(in_sync(&fx, picture, sound));
+}
+
+/// Changing speeds back and forth, naming either clip, never makes times too fine to edit.
+#[test]
+fn speeds_can_change_any_number_of_times() {
+    let mut fx = fx();
+    let (picture, sound) = fx.append_av(10, 40);
+    // Off the frame grid, as a clip moved by samples is.
+    fx.edit(Edit::Move {
+        clip: picture,
+        to: secs(20) + t(1, 48000),
+        track: None,
+        with_linked: true,
+    });
+    fx.edit(Edit::Trim {
+        clip: sound,
+        edge: Edge::In,
+        delta: t(-1601, 48000),
+        with_linked: false,
+    });
+    // Nothing in common, so exact positions would get finer with every change.
+    let percent = [
+        101, 97, 103, 89, 107, 83, 109, 79, 113, 73, 127, 71, 131, 67, 137, 61,
+    ];
+    for n in 0..160 {
+        fx.edit(Edit::SetSpeed {
+            clip: [picture, sound][n % 2],
+            speed: Rational::new(percent[n % percent.len()], 100),
+            ripple: false,
+            with_linked: true,
+        });
+    }
+    assert!(in_sync(&fx, picture, sound));
+}
+
+/// A clip that already plays at the speed asked for stays as it is, even off the frame grid.
+#[test]
+fn setting_the_same_speed_changes_nothing() {
+    let mut fx = fx();
+    let off_grid = NewClip::new(fx.shot, secs(10), t(100_100, 48000));
+    let ids = fx
+        .edit(Edit::Insert {
+            tracks: vec![fx.v1, fx.a1],
+            at: t(1, 48000),
+            clip: off_grid,
+        })
+        .clips;
+    let (before, revision, label) = (fx.seq().clone(), fx.p.revision(), fx.p.undo_label());
+    let same = |clip, with_linked| Edit::SetSpeed {
+        clip,
+        speed: Rational::ONE,
+        ripple: true,
+        with_linked,
+    };
+    fx.apply(same(ids[0], true)).unwrap();
+    assert_eq!(*fx.seq(), before);
+    assert_eq!((fx.p.revision(), fx.p.undo_label()), (revision, label));
+
+    // Of two linked clips, only the one at another speed changes.
+    fx.edit(Edit::SetSpeed {
+        clip: ids[1],
+        speed: Rational::new(1, 2),
+        ripple: false,
+        with_linked: false,
+    });
+    let picture = fx.clip(ids[0]).clone();
+    fx.edit(same(ids[1], true));
+    assert_eq!(*fx.clip(ids[0]), picture);
+    assert_eq!(fx.clip(ids[1]).speed, Rational::ONE);
 }
 
 #[test]

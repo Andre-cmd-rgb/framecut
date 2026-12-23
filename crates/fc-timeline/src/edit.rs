@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Rounding, Time, TrackId};
 
 use crate::generator::{Generator, NO_MEDIA};
 use crate::levels::{
@@ -30,7 +30,7 @@ use crate::levels::{
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionSpec};
 use crate::validate::{
-    check_clip_shape, check_frame_rate, check_handles, check_locks, check_operations,
+    check_clip_shape, check_frame_rate, check_handles, check_locks, check_operations, check_range,
     check_sequence, check_sync,
 };
 use crate::{EditError, math};
@@ -226,12 +226,13 @@ pub enum Edit {
         track: Option<TrackId>,
         with_linked: bool,
     },
-    /// Plays the same source range at `speed` from the same start. The new duration is rounded
-    /// down to whole sequence frames. With `with_linked`, the clips linked to `clip` play at
+    /// Plays the same source range at `speed` from the same start; the new end is rounded down
+    /// to the start of a sequence frame. With `with_linked`, the clips linked to `clip` play at
     /// `speed` too, and one that starts earlier or later than `clip` (a J-cut's sound) starts
-    /// earlier or later in proportion, so picture and sound stay in sync. With `ripple`, later
-    /// material moves by the change in length, which is refused if it would move a clip
-    /// without its linked partner ([`EditError::BreaksSync`]).
+    /// earlier or later in proportion, on a sequence frame, so picture and sound stay in sync.
+    /// A clip that already plays at `speed` stays as it is. With `ripple`, later material moves
+    /// by the change in length, which is refused if it would move a clip without its linked
+    /// partner ([`EditError::BreaksSync`]).
     SetSpeed {
         clip: ClipId,
         speed: Rational,
@@ -784,22 +785,14 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             let (pti, pci) = cx.seq.locate(*clip)?;
             let named = &cx.seq.tracks[pti].clips[pci];
             let (start, old_end) = (named.timeline_start, named.try_end()?);
-            let rate = cx.seq.frame_rate.as_rational();
             let mut touched = Vec::new();
             for id in &members {
                 let (ti, ci) = cx.seq.locate(*id)?;
-                let mut c = cx.seq.tracks[ti].clips[ci].clone();
-                let exact = math::div(math::mul(c.duration, c.speed)?, *speed)?;
-                let frames = math::mul(exact, rate)?.seconds().floor();
-                if frames < 1 {
-                    return Err(EditError::EmptyClip);
+                let c = &cx.seq.tracks[ti].clips[ci];
+                if c.speed != *speed {
+                    let c = retimed(c, *speed, start, cx.seq.frame_rate)?;
+                    cx.seq.track_mut(ti).clips[ci] = c;
                 }
-                c.duration = math::div(Time::from_secs_int(frames), rate)?;
-                let lead = math::mul(math::sub(c.timeline_start, start)?, c.speed)?;
-                c.timeline_start = math::add(start, math::div(lead, *speed)?)?;
-                c.speed = *speed;
-                check_clip_shape(&c)?;
-                cx.seq.track_mut(ti).clips[ci] = c;
                 touched.push(ti);
             }
             if *ripple {
@@ -1083,6 +1076,31 @@ fn trimmed(
     if !c.is_generator() {
         check_extension(media, c.media, old_source, c.source_in..c.try_source_out()?)?;
     }
+    Ok(c)
+}
+
+/// `c` playing at `speed`, its edges as much closer to or farther from `origin` as that makes
+/// them, on the frame grid of a sequence at `rate`: the end moves back to a frame start, and a
+/// start other than `origin` on to one, showing what plays there. So clips that lined up or met
+/// at `origin` before still do, to the frame, and no change of speed makes times finer than a
+/// frame.
+fn retimed(c: &Clip, speed: Rational, origin: Time, rate: FrameRate) -> Result<Clip, EditError> {
+    let place = |t: Time| {
+        let played = math::mul(math::sub(t, origin)?, c.speed)?;
+        let t = math::add(origin, math::div(played, speed)?)?;
+        check_range(t).map(|()| t)
+    };
+    let (start, end) = (place(c.timeline_start)?, place(c.try_end()?)?);
+    let frame = |t: Time, rounding| rate.time_of_frame(rate.frame_at(t, rounding));
+    let mut c = c.clone();
+    c.speed = speed;
+    if c.timeline_start != origin {
+        c.timeline_start = frame(start, Rounding::Up);
+        let skipped = math::mul(math::sub(c.timeline_start, start)?, speed)?;
+        c.source_in = math::add(c.source_in, skipped)?;
+    }
+    c.duration = math::sub(frame(end, Rounding::Down), c.timeline_start)?;
+    check_clip_shape(&c)?;
     Ok(c)
 }
 

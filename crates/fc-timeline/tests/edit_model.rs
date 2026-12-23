@@ -14,13 +14,126 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use common::{assert_invariants, fuzz, t};
-use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
+use exact::Time;
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, TrackId};
 use fc_timeline::{
     Alignment, Clip, ClipSource, Created, Edge, Edit, EditError, Gain, Generator, LayerContent,
     MAX_TIME, MediaRef, NO_MEDIA, NewClip, Opacity, Operation, Placement, Project, Sequence,
     TrackFlags, TrackKind, TransitionKind, TransitionSpec,
 };
 use fuzz::Rng;
+
+/// Times that never round: where the engine's operators give the nearest time that fits, the
+/// model must know that it can't say ([`if_it_fits`]).
+mod exact {
+    use std::cmp::Ordering;
+    use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
+
+    use fc_core::{FrameRate, Rational, RationalError, Rounding};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct Time(fc_core::Time);
+
+    /// The message of the panic for a time that doesn't fit.
+    pub const TOO_FINE: &str = "too fine for the model";
+
+    fn fits(time: Result<fc_core::Time, RationalError>) -> Time {
+        Time(time.unwrap_or_else(|_| panic!("{TOO_FINE}")))
+    }
+
+    impl Time {
+        pub const ZERO: Time = Time(fc_core::Time::ZERO);
+
+        pub fn seconds(self) -> Rational {
+            self.0.seconds()
+        }
+
+        pub fn as_secs_f64(self) -> f64 {
+            self.0.as_secs_f64()
+        }
+
+        pub fn scale(self, by: Rational) -> Time {
+            fits(self.0.checked_scale(by))
+        }
+
+        pub fn of_frame(rate: FrameRate, frame: i64) -> Time {
+            Time(rate.time_of_frame(frame))
+        }
+
+        pub fn frame(self, rate: FrameRate, rounding: Rounding) -> i64 {
+            rate.frame_at(self.0, rounding)
+        }
+    }
+
+    impl From<fc_core::Time> for Time {
+        fn from(time: fc_core::Time) -> Time {
+            Time(time)
+        }
+    }
+
+    impl From<Time> for fc_core::Time {
+        fn from(time: Time) -> fc_core::Time {
+            time.0
+        }
+    }
+
+    impl PartialEq<fc_core::Time> for Time {
+        fn eq(&self, other: &fc_core::Time) -> bool {
+            self.0 == *other
+        }
+    }
+
+    impl PartialEq<Time> for fc_core::Time {
+        fn eq(&self, other: &Time) -> bool {
+            *self == other.0
+        }
+    }
+
+    impl PartialOrd<fc_core::Time> for Time {
+        fn partial_cmp(&self, other: &fc_core::Time) -> Option<Ordering> {
+            self.0.partial_cmp(other)
+        }
+    }
+
+    impl PartialOrd<Time> for fc_core::Time {
+        fn partial_cmp(&self, other: &Time) -> Option<Ordering> {
+            self.partial_cmp(&other.0)
+        }
+    }
+
+    impl<T: Into<Time>> Add<T> for Time {
+        type Output = Time;
+        fn add(self, other: T) -> Time {
+            fits(self.0.checked_add(other.into().0))
+        }
+    }
+
+    impl<T: Into<Time>> Sub<T> for Time {
+        type Output = Time;
+        fn sub(self, other: T) -> Time {
+            fits(self.0.checked_sub(other.into().0))
+        }
+    }
+
+    impl<T: Into<Time>> AddAssign<T> for Time {
+        fn add_assign(&mut self, other: T) {
+            *self = *self + other;
+        }
+    }
+
+    impl<T: Into<Time>> SubAssign<T> for Time {
+        fn sub_assign(&mut self, other: T) {
+            *self = *self - other;
+        }
+    }
+
+    impl Neg for Time {
+        type Output = Time;
+        fn neg(self) -> Time {
+            Time(-self.0)
+        }
+    }
+}
 
 // ---- The simple model ----
 
@@ -87,7 +200,7 @@ struct X {
 impl X {
     /// Time before and after the cut.
     fn around(&self) -> (Time, Time) {
-        let d = self.spec.duration;
+        let d = Time::from(self.spec.duration);
         match self.spec.alignment {
             Alignment::Center => (d.scale(Rational::new(1, 2)), d.scale(Rational::new(1, 2))),
             Alignment::StartAtCut => (Time::ZERO, d),
@@ -100,11 +213,11 @@ impl X {
     fn span(&self, cut: Time, rate: FrameRate) -> (Range<Time>, Time) {
         let (before, after) = self.around();
         let span = cut - before..cut + after;
-        let middle = span.start + self.spec.duration.scale(Rational::new(1, 2));
-        let near = rate.frame_at(middle, Rounding::Down);
+        let middle = span.start + Time::from(self.spec.duration).scale(Rational::new(1, 2));
+        let near = middle.frame(rate, Rounding::Down);
         let distance = |time: Time| (time - middle).seconds().abs();
         let turn = (near - 1..=near + 2)
-            .map(|n| rate.time_of_frame(n))
+            .map(|n| Time::of_frame(rate, n))
             .min_by_key(|&time| (distance(time), time))
             .filter(|time| span.contains(time))
             .unwrap_or(middle);
@@ -138,7 +251,9 @@ fn ensure(ok: bool, why: &'static str) -> Checked<()> {
 
 fn length_of(media: &[MediaRef], id: MediaId) -> Checked<Option<Time>> {
     let found = media.iter().find(|m| m.id() == id);
-    found.map(|m| m.duration).ok_or("no such media")
+    found
+        .map(|m| m.duration.map(Time::from))
+        .ok_or("no such media")
 }
 
 fn check_generator(g: &Generator) -> Checked<()> {
@@ -156,9 +271,9 @@ impl From<&Clip> for C {
             id: c.id.0,
             media: c.media,
             generator: c.generator.clone(),
-            start: c.timeline_start,
-            len: c.duration,
-            src: c.source_in,
+            start: c.timeline_start.into(),
+            len: c.duration.into(),
+            src: c.source_in.into(),
             speed: c.speed,
             link: c.link.map(|g| g.0),
             ops: c.operations.clone(),
@@ -348,8 +463,8 @@ impl Model {
             media: new.media,
             generator: generator.cloned(),
             start: Time::ZERO,
-            len: new.duration,
-            src: new.source_in,
+            len: new.duration.into(),
+            src: new.source_in.into(),
             speed: new.speed,
             link: None,
             ops: Vec::new(),
@@ -376,7 +491,7 @@ impl Model {
                 .filter_map(|&ti| Some(self.tracks[ti].clips.last()?.end()))
                 .max()
                 .unwrap_or(Time::ZERO),
-            Placement::Insert(at) | Placement::Overwrite(at) => at,
+            Placement::Insert(at) | Placement::Overwrite(at) => at.into(),
         };
         ensure(at >= Time::ZERO, "before the start")?;
         let end = at + clip.len;
@@ -497,7 +612,7 @@ impl Model {
                 duration,
             } => {
                 let targets = m.targets(tracks)?;
-                let clip = NewClip::new(NO_MEDIA, Time::ZERO, *duration);
+                let clip = NewClip::new(NO_MEDIA, Time::ZERO.into(), *duration);
                 let clip = m.placed(&clip, Some(generator), &targets, media)?;
                 m.put(&targets, *placement, &clip)?;
             }
@@ -508,7 +623,7 @@ impl Model {
                 duration,
             } => {
                 let targets = [m.add_track(TrackKind::Video, *index)];
-                let clip = NewClip::new(NO_MEDIA, Time::ZERO, *duration);
+                let clip = NewClip::new(NO_MEDIA, Time::ZERO.into(), *duration);
                 let clip = m.placed(&clip, Some(generator), &targets, media)?;
                 m.put(&targets, *placement, &clip)?;
             }
@@ -525,11 +640,11 @@ impl Model {
                     // Another piece on the track may be the one under `at`: split names one.
                     if inside(m.clip(id)) {
                         let (ti, _) = m.find(id)?;
-                        links.extend(m.split(ti, *at));
+                        links.extend(m.split(ti, (*at).into()));
                     }
                 }
                 if *with_linked {
-                    m.part(&links, *at);
+                    m.part(&links, (*at).into());
                 }
             }
             Edit::Trim {
@@ -539,7 +654,7 @@ impl Model {
                 with_linked,
             } => {
                 for id in m.members(*clip, *with_linked)? {
-                    m.trim(id, *edge, *delta, false, media)?;
+                    m.trim(id, *edge, (*delta).into(), false, media)?;
                 }
             }
             Edit::RippleTrim {
@@ -550,7 +665,7 @@ impl Model {
             } => {
                 let members = m.members(*clip, *with_linked)?;
                 if *delta != Time::ZERO {
-                    m.ripple_trim(&members, *edge, *delta, *with_linked, media)?;
+                    m.ripple_trim(&members, *edge, (*delta).into(), *with_linked, media)?;
                     named = Some(members);
                 }
             }
@@ -562,7 +677,7 @@ impl Model {
                 for id in m.members(*clip, *with_linked)? {
                     let c = m.clip(id);
                     let old = c.clone();
-                    c.src += delta.scale(c.speed);
+                    c.src += Time::from(*delta).scale(c.speed);
                     grown_inside(&old, c, media)?;
                 }
             }
@@ -584,7 +699,7 @@ impl Model {
                         // The clips around it give or take what it leaves.
                         if i > 0 && slides(i - 1) && old.clips[i - 1].end() == was.start {
                             c.start += *delta;
-                            c.src += delta.scale(c.speed);
+                            c.src += Time::from(*delta).scale(c.speed);
                             c.len -= *delta;
                         }
                         if slides(i + 1) && old.clips[i + 1].start == was.end() {
@@ -602,8 +717,8 @@ impl Model {
                 for id in m.cuts(clip.0, *with_linked)? {
                     let (ti, ci) = m.find(id)?;
                     let next = m.tracks[ti].clips[ci + 1].id;
-                    m.trim(id, Edge::Out, *delta, false, media)?;
-                    m.trim(next, Edge::In, *delta, false, media)?;
+                    m.trim(id, Edge::Out, (*delta).into(), false, media)?;
+                    m.trim(next, Edge::In, (*delta).into(), false, media)?;
                 }
             }
             Edit::Delete { clips, with_linked } => {
@@ -631,7 +746,7 @@ impl Model {
                 let (home, _) = m.find(clip.0)?;
                 let dest = track.map_or(Ok(home), |id| m.track(id))?;
                 ensure(m.tracks[dest].kind == m.tracks[home].kind, "wrong kind")?;
-                let delta = *to - m.clip(clip.0).start;
+                let delta = Time::from(*to) - m.clip(clip.0).start;
                 for id in members {
                     let (ti, ci) = m.find(id)?;
                     let mut c = m.tracks[ti].clips.remove(ci);
@@ -655,9 +770,23 @@ impl Model {
                 let rate = m.rate;
                 for &id in &members {
                     let c = m.clip(id);
-                    c.start = first.start + (c.start - first.start).scale(c.speed / *speed);
-                    let exact = c.len.scale(c.speed / *speed);
-                    c.len = rate.time_of_frame(rate.frame_at(exact, Rounding::Down));
+                    if c.speed == *speed {
+                        continue;
+                    }
+                    // Where a moment of the clip plays now, counted from the named clip's start.
+                    let now = |time: Time| {
+                        let played = (time - first.start).scale(c.speed);
+                        first.start + played.scale(speed.recip().unwrap())
+                    };
+                    let (start, end) = (now(c.start), now(c.end()));
+                    ensure(end <= MAX_TIME && start >= -MAX_TIME, "off the timeline")?;
+                    let frame = |time: Time, to| Time::of_frame(rate, time.frame(rate, to));
+                    if c.start != first.start {
+                        // From the first whole frame on, what plays then.
+                        c.start = frame(start, Rounding::Up);
+                        c.src += (c.start - start).scale(*speed);
+                    }
+                    c.len = frame(end, Rounding::Down) - c.start;
                     c.speed = *speed;
                 }
                 if *ripple {
@@ -779,7 +908,7 @@ impl Model {
                 m.clip(clip.0).generator = Some(generator.clone());
             }
             Edit::SetOpacity { clip, opacity: o } => {
-                m.levels(*clip, TrackKind::Video, o.fade_in, o.fade_out)?;
+                m.levels(*clip, TrackKind::Video, o.fade_in.into(), o.fade_out.into())?;
                 ensure((0.0..=1.0).contains(&o.value), "bad opacity")?;
                 let c = m.clip(clip.0);
                 if Opacity::from_operations(&c.ops) != *o {
@@ -787,7 +916,7 @@ impl Model {
                 }
             }
             Edit::SetGain { clip, gain: g } => {
-                m.levels(*clip, TrackKind::Audio, g.fade_in, g.fade_out)?;
+                m.levels(*clip, TrackKind::Audio, g.fade_in.into(), g.fade_out.into())?;
                 ensure(g.db <= Gain::MAX_DB, "bad gain")?;
                 let c = m.clip(clip.0);
                 if Gain::from_operations(&c.ops) != *g {
@@ -1109,8 +1238,7 @@ fn assert_same(expected: &Model, got: &Model, old: &HashSet<u64>) {
 /// How far a clip's picture or sound lies from where its media would put it, unless that is
 /// too fine a fraction to say.
 fn offset(c: &C) -> Option<Time> {
-    let from_media = c.src.checked_scale(c.speed.recip()?).ok()?;
-    c.start.checked_sub(from_media).ok()
+    if_it_fits(|| c.start - c.src.scale(c.speed.recip().unwrap()))
 }
 
 /// Clips linked before and after an edit still line up as they did, unless it named one of
@@ -1124,7 +1252,7 @@ fn assert_in_sync(edit: &Edit, old: &Model, new: &Model) {
         } => Some(*at),
         _ => None,
     };
-    let apart = |a: &C, b: &C| inserted.is_some_and(|at| a.end() <= at && at <= b.start);
+    let apart = |a: &C, b: &C| inserted.is_some_and(|at| a.end() <= at && b.start >= at);
     let alone: Vec<u64> = match edit {
         Edit::Trim {
             clip, with_linked, ..
@@ -1191,10 +1319,10 @@ fn moments(rng: &mut Rng, m: &Model, count: usize) -> Vec<Time> {
             edges.extend([span.start, turn, span.end]);
         }
     }
-    let near = [Time::ZERO, Time::ZERO, t(1, 48000), t(-1, 48000), t(1, 7)];
+    let near = [t(0, 1), t(0, 1), t(1, 48000), t(-1, 48000), t(1, 7)];
     let times = (0..count).map(|_| match rng.chance(75) {
         true => rng.pick(&edges).unwrap() + rng.one_of(near),
-        false => t(rng.below(40 * 48000) as i64, 48000),
+        false => t(rng.below(40 * 48000) as i64, 48000).into(),
     });
     times.collect()
 }
@@ -1217,11 +1345,12 @@ fn through(ramp: &Range<Time>, time: Time) -> f64 {
 fn opacity(track: &T, c: &C, time: Time) -> f64 {
     let o = Opacity::from_operations(&c.ops);
     let mut value = o.value;
-    if o.fade_in > Time::ZERO && !track.cuts.iter().any(|x| x.to == c.id) {
-        value *= through(&(c.start..c.start + o.fade_in.min(c.len)), time);
+    let (fade_in, fade_out) = (Time::from(o.fade_in), Time::from(o.fade_out));
+    if fade_in > Time::ZERO && !track.cuts.iter().any(|x| x.to == c.id) {
+        value *= through(&(c.start..c.start + fade_in.min(c.len)), time);
     }
-    if o.fade_out > Time::ZERO && !track.cuts.iter().any(|x| x.from == c.id) {
-        value *= 1.0 - through(&(c.end() - o.fade_out.min(c.len)..c.end()), time);
+    if fade_out > Time::ZERO && !track.cuts.iter().any(|x| x.from == c.id) {
+        value *= 1.0 - through(&(c.end() - fade_out.min(c.len)..c.end()), time);
     }
     value
 }
@@ -1229,7 +1358,7 @@ fn opacity(track: &T, c: &C, time: Time) -> f64 {
 /// The picture at `time` is, track by track from the top, the clip there or the transition
 /// running there, down to the first layer that hides the rest.
 fn check_picture(seq: &Sequence, m: &Model, time: Time) {
-    let composite = seq.composite_at(time);
+    let composite = seq.composite_at(time.into());
     let mut layers = composite.layers.iter();
     let mut covered = false;
     for track in active(m, TrackKind::Video).rev() {
@@ -1308,8 +1437,8 @@ fn heard(track: &T, rate: FrameRate, time: Time) -> Vec<(u64, Time, f64)> {
     for c in &track.clips {
         let g = Gain::from_operations(&c.ops);
         let mut span = c.start..c.end();
-        let mut rise = c.start..c.start + g.fade_in.min(c.len);
-        let mut fall = c.end() - g.fade_out.min(c.len)..c.end();
+        let mut rise = c.start..c.start + Time::from(g.fade_in).min(c.len);
+        let mut fall = c.end() - Time::from(g.fade_out).min(c.len)..c.end();
         for x in &track.cuts {
             let dip = x.spec.kind.is_dip();
             if x.to == c.id {
@@ -1337,15 +1466,16 @@ fn heard(track: &T, rate: FrameRate, time: Time) -> Vec<(u64, Time, f64)> {
 /// The sound in `range` is what each audible track sounds like at every moment of it, and
 /// asking for it in two pieces gives the same.
 fn check_sound(seq: &Sequence, m: &Model, range: Range<Time>, at: &[Time]) {
+    let plain = |r: &Range<Time>| r.start.into()..r.end.into();
     let mut parts = Vec::new();
-    seq.audio_parts_into(range.clone(), &mut parts);
+    seq.audio_parts_into(plain(&range), &mut parts);
     for p in &parts {
         assert!(range.start <= p.timeline.start && p.timeline.end <= range.end);
         assert!(p.timeline.start < p.timeline.end, "{p:?}");
-        let length = (p.timeline.end - p.timeline.start).scale(p.speed);
-        assert_eq!(p.source.end - p.source.start, length, "{p:?}");
+        let length = (Time::from(p.timeline.end) - p.timeline.start).scale(p.speed);
+        assert_eq!(Time::from(p.source.end) - p.source.start, length, "{p:?}");
     }
-    let inside = at.iter().filter(|time| range.contains(time));
+    let inside = at.iter().filter(|&time| range.contains(time));
     for &time in inside
         .chain([&range.start])
         .filter(|_| range.start < range.end)
@@ -1358,38 +1488,38 @@ fn check_sound(seq: &Sequence, m: &Model, range: Range<Time>, at: &[Time]) {
                     .unwrap_or_else(|| panic!("{clip} is silent at {time:?}"));
                 assert_eq!((p.track.0, p.clip.0), (track.id, clip), "at {time:?}");
                 let from = (time - p.timeline.start).scale(p.speed);
-                assert_eq!(p.source.start + from, source);
-                let level = f64::from(p.envelope.gain_at(time));
+                assert_eq!(from + p.source.start, source);
+                let level = f64::from(p.envelope.gain_at(time.into()));
                 assert!((level - gain).abs() < 1e-5, "{level} for {gain}: {p:?}");
             }
         }
         assert_eq!(got.next(), None, "nothing should sound at {time:?}");
     }
-    if let Some(&middle) = at.iter().find(|time| range.contains(time)) {
-        let mut halves = seq.audio_parts(range.start..middle);
-        halves.extend(seq.audio_parts(middle..range.end));
+    if let Some(&middle) = at.iter().find(|&time| range.contains(time)) {
+        let mut halves = seq.audio_parts(plain(&(range.start..middle)));
+        halves.extend(seq.audio_parts(plain(&(middle..range.end))));
         let sum = |parts: &[fc_timeline::AudioPart]| {
             let mut total: HashMap<ClipId, Time> = HashMap::new();
             for p in parts {
-                *total.entry(p.clip).or_default() += p.timeline.end - p.timeline.start;
+                *total.entry(p.clip).or_default() += Time::from(p.timeline.end) - p.timeline.start;
             }
             total
         };
         assert_eq!(sum(&halves), sum(&parts), "cut at {middle:?}");
     }
     // Every transition a cut and every level full: the plain clips.
-    let mut plain = seq.audible(range.clone()).into_iter();
+    let mut clips = seq.audible(plain(&range)).into_iter();
     for track in active(m, TrackKind::Audio) {
         for c in &track.clips {
             let (start, end) = (c.start.max(range.start), c.end().min(range.end));
             if start < end {
-                let got = plain.next().expect("an audible clip");
-                assert_eq!((got.clip.0, got.timeline), (c.id, start..end));
+                let got = clips.next().expect("an audible clip");
+                assert_eq!((got.clip.0, got.timeline), (c.id, plain(&(start..end))));
                 assert_eq!(got.source.start, c.src + (start - c.start).scale(c.speed));
             }
         }
     }
-    assert_eq!(plain.next(), None);
+    assert_eq!(clips.next(), None);
 }
 
 /// `frames` and `frame_range` count the frames that start in a range, one by one.
@@ -1405,24 +1535,23 @@ fn check_frames(seq: &Sequence, m: &Model, a: Time, b: Time) {
     );
     assert!(rate.time_of_frame(frames) >= end, "{frames} for {end:?}");
     let (a, b) = (a.min(b), a.max(b).min(a.min(b) + t(3, 1)));
-    let range = seq.frame_range(a..b);
-    let first = rate.frame_at(a, Rounding::Down) - 2;
+    let range = seq.frame_range(a.into()..b.into());
+    let first = a.frame(rate, Rounding::Down) - 2;
     let around = first..first + 400;
-    let counted = around.filter(|&n| (a..b).contains(&rate.time_of_frame(n)));
+    let counted = around.filter(|&n| (a..b).contains(&Time::of_frame(rate, n)));
     let counted: Vec<i64> = counted.collect();
     assert_eq!(range.clone().collect::<Vec<_>>(), counted, "{a:?}..{b:?}");
-    let empty = seq.frame_range(b..a);
+    let empty = seq.frame_range(b.into()..a.into());
     assert!(empty.is_empty() || a == b, "{empty:?}");
 }
 
-/// What `reference` works out, or `None` if it meets times too fine to add up in 64 bits, which
-/// repeated speed changes off the frame grid lead to: its plain arithmetic panics on those.
-/// Whatever is tested must answer without panicking, so call it outside.
+/// What `reference` works out, or `None` if it meets times too fine to add up in 64 bits
+/// ([`exact`]). Whatever is tested must answer without panicking, so call it outside.
 fn if_it_fits<R>(reference: impl FnOnce() -> R) -> Option<R> {
     match catch_unwind(AssertUnwindSafe(reference)) {
         Ok(result) => Some(result),
         Err(panic) => match panic.downcast_ref::<String>() {
-            Some(text) if text.ends_with("does not fit in 64 bits") => None,
+            Some(text) if text == exact::TOO_FINE => None,
             _ => resume_unwind(panic),
         },
     }
@@ -1433,9 +1562,10 @@ fn check_queries(rng: &mut Rng, seq: &Sequence, m: &Model) {
         return;
     };
     let (a, b) = (times[0].min(times[1]), times[0].max(times[1]));
+    let (a, b) = (fc_core::Time::from(a), fc_core::Time::from(b));
     for &time in &times {
-        seq.composite_at(time);
-        seq.at(time);
+        seq.composite_at(time.into());
+        seq.at(time.into());
     }
     seq.audio_parts(a..b);
     seq.audible(a..b);
@@ -1446,7 +1576,7 @@ fn check_queries(rng: &mut Rng, seq: &Sequence, m: &Model) {
 fn compare_queries(seq: &Sequence, m: &Model, times: &[Time]) {
     for &time in times {
         check_picture(seq, m, time);
-        let moment = seq.at(time);
+        let moment = seq.at(time.into());
         for (kind, layers) in [
             (TrackKind::Video, &moment.video),
             (TrackKind::Audio, &moment.audio),
@@ -1460,7 +1590,9 @@ fn compare_queries(seq: &Sequence, m: &Model, times: &[Time]) {
             if kind == TrackKind::Video {
                 expected.reverse();
             }
-            let got = layers.iter().map(|l| (l.track.0, l.clip.0, l.source_time));
+            let got = layers
+                .iter()
+                .map(|l| (l.track.0, l.clip.0, l.source_time.into()));
             assert_eq!(got.collect::<Vec<_>>(), expected, "at {time:?}");
         }
     }
