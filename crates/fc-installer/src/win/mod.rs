@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows_sys::core::GUID;
 
+use crate::files::patiently;
 use crate::layout;
 
 /// A NUL-terminated UTF-16 copy of `s`.
@@ -188,9 +189,10 @@ pub fn system_dir() -> PathBuf {
 }
 
 /// Whether a running process holds the file (an executable or DLL that is loaded). Opening it
-/// without sharing fails then.
+/// without sharing fails then. Waits about a second for it to end: a virus scanner reading the
+/// file, or the launcher that just started a repair, is gone by then.
 pub fn is_in_use(path: &Path) -> bool {
-    match OpenOptions::new().read(true).share_mode(0).open(path) {
+    match patiently(|| OpenOptions::new().read(true).share_mode(0).open(path)) {
         Ok(_) => false,
         Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32),
     }

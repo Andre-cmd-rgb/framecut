@@ -145,7 +145,7 @@ mod app {
         }
 
         /// Waits until Framecut in `dir` isn't running. False when the user gives up (or, quiet,
-        /// right away).
+        /// after a moment).
         fn wait_until_closed(&mut self, dir: &Path) -> bool {
             loop {
                 let running = [APP_EXE, LAUNCHER]

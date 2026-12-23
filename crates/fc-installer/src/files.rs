@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::layout::{self, RelPath};
 use crate::manifest::{self, Manifest};
@@ -543,13 +544,42 @@ fn move_file(from: &Path, to: &Path, journal: &mut Vec<(PathBuf, PathBuf)>) -> R
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::power_may_fail();
-    fs::rename(from, to)
+    patiently(|| fs::rename(from, to))
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::power_may_fail();
-    fs::remove_file(path)
+    patiently(|| fs::remove_file(path))
+}
+
+/// Tries `change` again for about a second while another program holds the file: virus
+/// scanners and indexers open programs that were just written, and Windows neither renames nor
+/// deletes a file somebody has open without sharing that.
+pub(crate) fn patiently<T>(change: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match change() {
+            Err(e) if is_held(&e) && pause < Duration::from_secs(1) => {
+                std::thread::sleep(pause);
+                pause *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether Windows refused because of how others have the file open: a sharing or lock
+/// violation, or access denied (a file being deleted, or replaced while it is open).
+fn is_held(e: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    cfg!(windows)
+        && matches!(
+            e.raw_os_error(),
+            Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)
+        )
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -1218,6 +1248,41 @@ mod tests {
             let manifest = Manifest::read(&root).expect("the manifest goes last");
             assert!(remove(&root, &manifest).folder_removed, "after {changes}");
         }
+    }
+
+    /// A virus scanner that looks at a program just written keeps others from renaming it for a
+    /// moment.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_doesnt_stop_setup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let f = Fixture::new("files-held");
+        let v1 = f.setup("v1", "1.0.0", &[("a.exe", "one"), ("b.dll", "one")]);
+        let v2 = f.setup("v2", "2.0.0", &[("a.exe", "two"), ("b.dll", "two")]);
+        let root = f.dir.join("install");
+        run(&root, &v1, &[]).unwrap();
+        let hold = |name: &str| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(root.join(name))
+                .unwrap();
+            assert!(fs::rename(root.join(name), root.join("other")).is_err());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        };
+        let scanner = hold("b.dll");
+        run(&root, &v2, &[]).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(fs::read(root.join("b.dll")).unwrap(), b"two");
+        let scanner = hold("a.exe");
+        let removal = remove(&root, &Manifest::read(&root).unwrap());
+        scanner.join().unwrap();
+        assert!(removal.failed.is_empty(), "{:?}", removal.failed);
+        assert!(removal.folder_removed);
     }
 
     #[test]
