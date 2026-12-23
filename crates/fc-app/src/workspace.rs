@@ -330,6 +330,8 @@ pub struct Workspace {
     pub(crate) after_saves: Option<Then>,
     pub(crate) window_title: String,
     pub(crate) settings_path: Option<PathBuf>,
+    /// The settings as this Framecut last read or wrote them.
+    settings_known: Settings,
     /// What is known of the graphics device and the sound output.
     pub(crate) devices: Devices,
     pub(crate) playback_events: PlaybackEvents,
@@ -656,6 +658,7 @@ impl Workspace {
             after_saves: None,
             window_title: String::new(),
             settings_path: init.settings_path,
+            settings_known: Settings::default(),
             devices: Devices::default(),
             playback_events,
             timeline_transport: playback.timeline,
@@ -687,6 +690,7 @@ impl Workspace {
             safe_guides: init.settings.safe_guides,
             decode_detail: None,
         };
+        ws.settings_known = ws.settings();
         ws.note_surface();
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
@@ -1209,18 +1213,26 @@ impl Workspace {
         }
     }
 
-    pub fn save_settings(&self) {
+    fn settings(&self) -> Settings {
+        // JSON holds text only: a project whose path isn't text is not remembered.
+        let recent = self.bin.recent.iter().filter(|p| p.to_str().is_some());
+        Settings {
+            layout: self.layout,
+            crash_dumps: self.crash_dumps,
+            export: self.deliver.choices(),
+            recent: recent.cloned().collect(),
+            waveforms: self.waves.on,
+            safe_guides: self.safe_guides,
+        }
+    }
+
+    /// Saves what the user changed since the last time.
+    pub fn save_settings(&mut self) {
         if let Some(path) = &self.settings_path {
-            let settings = Settings {
-                layout: self.layout,
-                crash_dumps: self.crash_dumps,
-                export: self.deliver.choices(),
-                recent: self.bin.recent.clone(),
-                waveforms: self.waves.on,
-                safe_guides: self.safe_guides,
-            };
-            if let Err(e) = settings.save(path) {
-                log::warn!("cannot save settings to {}: {e}", path.display());
+            let settings = self.settings();
+            match settings.save(path, &self.settings_known) {
+                Ok(()) => self.settings_known = settings,
+                Err(e) => log::warn!("cannot save settings to {}: {e}", path.display()),
             }
         }
     }
