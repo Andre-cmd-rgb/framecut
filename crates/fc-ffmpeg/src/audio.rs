@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
-use fc_core::{Rational, Time, TimeBase};
+use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{AudioBlock, AudioFormat, AudioSession, DamageKind, DamagePolicy, MediaError};
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
@@ -107,6 +107,12 @@ pub struct FfmpegAudioSession {
     /// Where the next block starts if its frame carries no timestamp: the end of the last
     /// block (or the stream start, or where a seek went).
     next_start: Time,
+    /// Nothing was decoded or sought yet: the first frame is the stream's.
+    first: bool,
+    /// Where the stream's first frame ends, if its times are coarser than a sample.
+    origin: Option<Time>,
+    /// Samples of the longest frame so far: the first and the last can be cut.
+    frame_length: i32,
     /// With [`DamagePolicy::Report`]: how far the stream was read.
     strict: Option<Reading>,
     /// The demuxer finds packets by scanning (see [`damage::scans_for_packets`]). What can't
@@ -134,24 +140,30 @@ fn timestamp(f: &ffi::AVFrame) -> i64 {
     }
 }
 
-/// Start of a block whose first decoded sample has timestamp `ts` (`NOPTS` when the frame
-/// has none), with `delay` output samples still inside the resampler from before it. Frames
+/// Start of a block whose first decoded sample is at `at` (`None` when the frame doesn't
+/// say), with `delay` output samples still inside the resampler from before it. Frames
 /// without a timestamp continue where the previous block ended, `next`, so they don't all
 /// pile up at one time.
-fn block_start(
-    ts: i64,
-    tb: TimeBase,
-    delay: i64,
-    rate: u32,
-    next: Time,
-) -> Result<Time, MediaError> {
-    if ts == NOPTS {
+fn block_start(at: Option<Time>, delay: i64, rate: u32, next: Time) -> Result<Time, MediaError> {
+    let Some(at) = at else {
         return Ok(next);
-    }
+    };
     // Samples still inside the resampler came before this frame's first one.
-    convert::time(ts, tb)?
-        .checked_sub(Time::from_seconds(Rational::new(delay, i64::from(rate))))
+    at.checked_sub(Time::from_seconds(Rational::new(delay, i64::from(rate))))
         .map_err(|e| ff_err("audio time", e))
+}
+
+/// Where a frame starts that a container places at `at`, to within the `step` it counts in
+/// (Matroska: a millisecond). Sound comes in frames of one length, one right after the other
+/// from `origin` on, so it is where the nearest of them does. `None` when that is further away:
+/// something is missing before it, or the frames differ in length.
+fn on_grid(at: Time, origin: Time, frame: TimeBase, step: Time) -> Option<Time> {
+    let n = convert::ticks(at.checked_sub(origin).ok()?, frame, Rounding::Nearest)?;
+    let start = origin
+        .checked_add(Time::checked_from_ticks(n, frame).ok()?)
+        .ok()?;
+    let off = at.checked_sub(start).ok()?;
+    (off.max(-off) <= step).then_some(start)
 }
 
 impl std::fmt::Debug for FfmpegAudioSession {
@@ -197,9 +209,8 @@ impl FfmpegAudioSession {
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
         let start = convert::ts(st.start_time(), tb).unwrap_or(Time::ZERO);
         let preroll = {
-            let mp3 = codec == ffi::AVCodecID::AV_CODEC_ID_MP3 as i32;
-            // Containers that aren't MP3 files needn't say how long its frames are.
-            let overlap = if mp3 {
+            let overlap = if codec == ffi::AVCodecID::AV_CODEC_ID_MP3 as i32 {
+                // Containers that aren't MP3 files needn't say how long its frames are.
                 MP3_PREROLL_FRAMES * i64::from(par.frame_size.max(1152))
             } else {
                 2 * i64::from(par.frame_size)
@@ -238,6 +249,9 @@ impl FfmpegAudioSession {
             landed: false,
             preroll,
             next_start: start,
+            first: true,
+            origin: None,
+            frame_length: 0,
             strict: (damage == DamagePolicy::Report).then(Reading::default),
             scanned: false,
             unsure: None,
@@ -483,6 +497,31 @@ impl FfmpegAudioSession {
         Ok(swr)
     }
 
+    /// When `f`'s first sample is, if it says. Times coarser than a sample are made exact:
+    /// decoding would otherwise start up to a step off after every seek, a little differently
+    /// each time.
+    fn frame_time(&mut self, f: &ffi::AVFrame) -> Result<Option<Time>, MediaError> {
+        let first = std::mem::take(&mut self.first);
+        let ts = timestamp(f);
+        if ts == NOPTS {
+            return Ok(None);
+        }
+        let at = convert::time(ts, self.tb)?;
+        let step = Time::from_seconds(self.tb.as_rational());
+        let sample = Rational::new(1, i64::from(f.sample_rate.max(1)));
+        if step.seconds() <= sample || f.nb_samples <= 0 {
+            return Ok(Some(at));
+        }
+        self.frame_length = self.frame_length.max(f.nb_samples);
+        let length = |n: i32| TimeBase::new(n.into(), f.sample_rate.max(1).into());
+        if first {
+            let long = Time::from_ticks(1, length(f.nb_samples));
+            self.origin = at.checked_add(long).ok();
+        }
+        let exact = |origin| on_grid(at, origin, length(self.frame_length), step);
+        Ok(Some(self.origin.and_then(exact).unwrap_or(at)))
+    }
+
     fn convert(&mut self, frame: &OwnedFrame) -> Result<AudioBlock, MediaError> {
         let f = frame.get();
         let swr = self.resampler(f)?;
@@ -520,9 +559,9 @@ impl FfmpegAudioSession {
             let detail = "samples that are no numbers".into();
             return Err(self.damaged(DamageKind::Corrupt, detail));
         }
-        let ts = timestamp(f);
+        let at = self.frame_time(f)?;
         let rate = self.format.sample_rate;
-        let start = block_start(ts, self.tb, delay, rate, self.next_start)?;
+        let start = block_start(at, delay, rate, self.next_start)?;
         let frames = (out.len() / ch) as i64;
         self.next_start = start
             .checked_add(Time::from_seconds(Rational::new(frames, i64::from(rate))))
@@ -625,6 +664,7 @@ impl FfmpegAudioSession {
         unsafe { ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr()) };
         self.swr = None;
         self.draining = false;
+        self.first = false;
         self.seek_target = Some(time);
         (self.unsure, self.held, self.heard) = (None, None, false);
         (self.ahead, self.cut) = (VecDeque::new(), false);
@@ -716,22 +756,66 @@ mod tests {
 
     #[test]
     fn frames_without_timestamps_continue_from_the_last_block() {
-        let tb = TimeBase::new(1, 48_000);
         let at = |s: i64| Time::from_seconds(Rational::new(s, 48_000));
+        let start = |s, delay, next| block_start(s, delay, 48_000, next);
         // A timestamped frame starts at its timestamp, minus what the resampler still held.
-        assert_eq!(block_start(4800, tb, 0, 48_000, at(0)).unwrap(), at(4800));
-        assert_eq!(block_start(4800, tb, 32, 48_000, at(0)).unwrap(), at(4768));
+        assert_eq!(start(Some(at(4800)), 0, at(0)).unwrap(), at(4800));
+        assert_eq!(start(Some(at(4800)), 32, at(0)).unwrap(), at(4768));
         // One without continues where the previous block ended, not at zero.
-        assert_eq!(
-            block_start(NOPTS, tb, 0, 48_000, at(5824)).unwrap(),
-            at(5824)
-        );
-        assert_eq!(
-            block_start(NOPTS, tb, 32, 48_000, at(5824)).unwrap(),
-            at(5824)
-        );
+        assert_eq!(start(None, 0, at(5824)).unwrap(), at(5824));
+        assert_eq!(start(None, 32, at(5824)).unwrap(), at(5824));
         // A damaged timestamp is an error, not a panic.
-        assert!(block_start(i64::MAX, TimeBase::new(1001, 48_000), 0, 48_000, at(0)).is_err());
+        assert!(convert::time(i64::MAX, TimeBase::new(1001, 48_000)).is_err());
+    }
+
+    #[test]
+    fn frames_with_rounded_times_go_where_the_last_one_ended() {
+        let samples = |s: i64| Time::from_seconds(Rational::new(s, 48_000));
+        let ms = |n: i64| Time::from_ticks(n, TimeBase::new(1, 1000));
+        let frame = TimeBase::new(1024, 48_000);
+        let start = |at| on_grid(at, samples(1000), frame, ms(1));
+        for n in [-1, 0, 1, 2, 3, 100_000] {
+            let exact = samples(1000 + n * 1024);
+            let rounded = ms(exact.to_ticks(TimeBase::new(1, 1000), Rounding::Nearest));
+            assert_eq!(start(rounded), Some(exact), "frame {n}");
+        }
+        // After a hole, or where frames have other lengths, only the container knows.
+        assert_eq!(start(samples(1000) + ms(30)), None);
+    }
+
+    /// Matroska counts milliseconds, which hold 48 samples: a clip was up to half of one off,
+    /// by another amount after every seek.
+    #[test]
+    fn a_seek_in_matroska_lands_on_the_sample() {
+        use crate::testutil::tone_in;
+        // Frames of 85.33 ms.
+        for (encoder, frame, near) in [(c"flac", 4096, 0.0)] {
+            let name = format!("rounded-{frame}.mka");
+            let Some(file) = tone_in(encoder, frame, c"matroska", &name) else {
+                continue;
+            };
+            let format = AudioFormat {
+                channels: 1,
+                ..AudioFormat::STEREO_48K
+            };
+            let mut s = FfmpegAudioSession::open(&file, 0, format, DamagePolicy::Report).unwrap();
+            let first = s.next_block().unwrap().unwrap();
+            assert_eq!(first.start, Time::ZERO, "{encoder:?}");
+            let mut whole = first.samples.to_vec();
+            whole.extend(read_all(&mut s).0);
+            for n in (100..90_000).step_by(3_777) {
+                let at = Time::from_seconds(Rational::new(n as i64, 48_000));
+                s.seek(at).unwrap();
+                let block = s.next_block().unwrap().unwrap();
+                assert_eq!(block.start, at, "{encoder:?}: sample {n}");
+                for (i, (a, b)) in block.samples.iter().zip(&whole[n..]).enumerate() {
+                    assert!(
+                        (a - b).abs() <= near,
+                        "{encoder:?}: {a}, not {b}, {i} from {n}"
+                    );
+                }
+            }
+        }
     }
 
     /// Writes a WAV file of interleaved 32-bit float `samples`, then `extra` bytes of data:

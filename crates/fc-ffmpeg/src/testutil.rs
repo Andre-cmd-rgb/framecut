@@ -428,6 +428,11 @@ pub fn join(files: &[&Path], name: &str) -> TempFile {
 /// Two seconds of a rising tone at 48 kHz, mono, in a file with nothing else. `None` (with a
 /// note) when this FFmpeg build lacks the encoder.
 pub fn tone(encoder: &CStr, muxer: &CStr, name: &str) -> Option<TempFile> {
+    tone_in(encoder, 0, muxer, name)
+}
+
+/// [`tone`] in frames of `length` samples, for encoders that leave the choice, or 0 for theirs.
+pub fn tone_in(encoder: &CStr, length: i32, muxer: &CStr, name: &str) -> Option<TempFile> {
     crate::init();
     let file = TempFile::new(name);
     // SAFETY: an encoder and a muxer of our own, given frames that hold what they say; every
@@ -442,6 +447,7 @@ pub fn tone(encoder: &CStr, muxer: &CStr, name: &str) -> Option<TempFile> {
         let c = &mut *enc.0;
         c.sample_fmt = ffi::AVSampleFormat::AV_SAMPLE_FMT_S16;
         c.sample_rate = 48_000;
+        c.frame_size = length;
         c.time_base = ffi::AVRational {
             num: 1,
             den: 48_000,

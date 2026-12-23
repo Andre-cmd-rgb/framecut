@@ -17,8 +17,9 @@
 //! any size, seeks, splits and edits all give the same sound, and nothing drifts.
 //!
 //! Containers that round their times (Matroska's are milliseconds) say only to within that
-//! where a decoder that sought is. A clip stays with one decoder for as long as it plays, so
-//! it is that far off as a whole and never jumps.
+//! where a decoder that sought is. Decoders make up for it where sound comes in frames of one
+//! length; where it doesn't (Vorbis), a clip is that far off as a whole and never jumps, as it
+//! stays with one decoder for as long as it plays.
 //!
 //! # Channels
 //!
