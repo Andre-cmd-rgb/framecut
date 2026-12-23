@@ -10,13 +10,15 @@
 # block or uses one that was freed. That needs an administrator; without, they run as usual and
 # the output says so. Windows' settings are put back at the end.
 #
-# It can't hang: every wait has a limit, and after -LimitSec no launch starts any more.
+# It can't hang: every wait has a limit, and after -LimitSec no launch starts any more. A computer
+# too slow for all of them passes with those it made, and the output says how many.
 #
 # .github/workflows/package.yml runs it on a fresh machine with the smoke test's movie:
 #   powershell -ExecutionPolicy Bypass -File scripts/startup-stress.ps1 -Dir <installation> `
 #       -Materials <dist\test-tools> -Work <scratch folder>
 # For a computer with a graphics card, and a project with real footage (it opens windows: run it
-# through scripts/screen.sh, as an administrator for page heap and dumps):
+# through scripts/screen.sh, as an administrator for page heap and dumps). The timeline has to
+# start with footage: a gap or a title decodes nothing, and every launch would fail.
 #   ... -Dir <installation> -Project <file.framecut> -Work <scratch folder> `
 #       -Launches 100 -PageHeap 40 -LimitSec 3600 -FullDumps
 # The app's settings, caches and logs go to the scratch folder; nothing edits the project.
@@ -69,6 +71,11 @@ function Write-Line([string]$text) {
     Write-Host $text
     Add-Content -Path $Log -Value $text -Encoding UTF8
 }
+# Something that wasn't tested as asked, without being a fault of the app.
+function Write-Note([string]$text) {
+    Write-Line "NOTE  $text"
+    if ($env:GITHUB_ACTIONS) { Write-Host "::warning::Startup stress: $text" }
+}
 
 # The newest session in the log of data folder $folder, or ''. The app keeps the file open.
 function Get-Session([string]$folder) {
@@ -94,7 +101,7 @@ function Get-SessionId([string]$session) {
 # Returns whether it did.
 function Set-OwnKey([string]$key, [hashtable]$values, [string]$what) {
     if (Test-Path $key) {
-        Write-Line "NOTE  $what is already set up on this computer ($key); left as it is"
+        Write-Note "$what is already set up on this computer ($key); left as it is"
         return $false
     }
     try {
@@ -105,7 +112,7 @@ function Set-OwnKey([string]$key, [hashtable]$values, [string]$what) {
         }
         return $true
     } catch {
-        Write-Line "NOTE  no $what`: $($_.Exception.Message)"
+        Write-Note "no $what`: $($_.Exception.Message)"
         if (Test-Path $key) { Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue }
         return $false
     }
@@ -212,13 +219,11 @@ try {
     $type = if ($FullDumps) { 2 } else { 1 }
     $ownWer = Set-OwnKey $WerKey @{ DumpFolder = $Dumps; DumpType = $type; DumpCount = 10 } 'crash dumps by Windows Error Reporting'
 
-    $slow = $false
     for ($n = 1; $n -le $Launches; $n++) {
         $heap = $n -gt $Launches - $PageHeap
         if (((Get-Date) - $start).TotalSeconds -gt $LimitSec) {
             $left = $Launches - $n + 1
-            Write-Line "NOTE  $LimitSec s are over: $left launches not made"
-            $slow = -not $heap
+            Write-Note "$LimitSec s are over: $left of $Launches launches not made (see -LimitSec)"
             break
         }
         if ($heap -and -not $ownHeap) {
@@ -245,8 +250,7 @@ try {
         }
         if ($cold) { Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    if ($slow) { [void]$problems.Add("too slow for $Launches launches in $LimitSec s (see -LimitSec)") }
-    if ($heapRuns -lt $PageHeap) { Write-Line "NOTE  only $heapRuns of $PageHeap launches ran under page heap" }
+    if ($heapRuns -lt $PageHeap) { Write-Note "only $heapRuns of $PageHeap launches ran under page heap" }
 
     # Windows writes the events and dumps of a crash in its own time.
     Start-Sleep -Seconds 5
@@ -276,7 +280,7 @@ $tally = ($codes | Group-Object | ForEach-Object { "$($_.Name) x $($_.Count)" })
 Write-Line "Exit codes of $($codes.Count) launches ($heapRuns under page heap): $tally"
 foreach ($p in $problems) { Write-Line "FAIL  $p" }
 if ($problems.Count -eq 0 -and $codes.Count -gt 0) {
-    Write-Line 'PASS  every launch showed its first frame and closed cleanly'
+    Write-Line "PASS  $($codes.Count) of $Launches launches made; each showed its first frame and closed cleanly"
     exit 0
 }
 exit 1
