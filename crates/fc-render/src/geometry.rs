@@ -42,16 +42,10 @@ pub fn side_by_side(area: (u32, u32), gutter: u32) -> Option<[PixelRect; 2]> {
     if room == 0 || area.1 == 0 {
         return None;
     }
-    let unit = common_divisor(area.0, area.1);
-    let shape = (area.0 / unit, area.1 / unit);
-    let (width, height) = match room / shape.0 {
-        // Exactness costs less than `shape.0` pixels of width.
-        n if n > 0 && shape.0 <= SIMPLE => (n * shape.0, n * shape.1),
-        _ => {
-            let fit = fit_rect(area, (room, area.1));
-            (fit.width, fit.height.max(1))
-        }
-    };
+    let (width, height) = exact_shape(area, (room, area.1)).unwrap_or_else(|| {
+        let fit = fit_rect(area, (room, area.1));
+        (fit.width, fit.height.max(1))
+    });
     let left = PixelRect {
         x: ((area.0 - gutter - 2 * width) / 2) as i32,
         y: ((area.1 - height) / 2) as i32,
@@ -65,7 +59,19 @@ pub fn side_by_side(area: (u32, u32), gutter: u32) -> Option<[PixelRect; 2]> {
     Some([left, right])
 }
 
-/// The widest shape, in its smallest whole numbers, that [`side_by_side`] keeps exactly.
+/// The largest size in `room` of exactly the shape of `area`, when that is a simple one, like
+/// 16:9: exactness then costs only a few pixels, and titles break their lines alike in both.
+pub fn exact_shape(area: (u32, u32), room: (u32, u32)) -> Option<(u32, u32)> {
+    let unit = common_divisor(area.0, area.1).max(1);
+    let shape = (area.0 / unit, area.1 / unit);
+    if shape.0 == 0 || shape.1 == 0 || shape.0 > SIMPLE {
+        return None;
+    }
+    let n = (room.0 / shape.0).min(room.1 / shape.1);
+    (n > 0).then_some((n * shape.0, n * shape.1))
+}
+
+/// The widest shape, in its smallest whole numbers, that [`exact_shape`] keeps.
 const SIMPLE: u32 = 32;
 
 fn common_divisor(a: u32, b: u32) -> u32 {
