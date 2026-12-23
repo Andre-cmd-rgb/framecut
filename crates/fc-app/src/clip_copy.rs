@@ -364,14 +364,14 @@ impl Workspace {
                 return None;
             }
         };
-        let media = clipping.media();
+        let media: Vec<MediaRef> = (clipping.media().iter())
+            .filter_map(|id| self.project.media_ref(*id).cloned())
+            .collect();
         Some(CopiedClips {
-            media: (media.iter())
-                .filter_map(|id| self.project.media_ref(*id).cloned())
-                .collect(),
             project: self.file.id(),
             name: self.shots_called(&clips),
-            clipping,
+            clipping: clipping.with_lengths(&media),
+            media,
         })
     }
 

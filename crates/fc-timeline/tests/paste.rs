@@ -380,6 +380,49 @@ fn clips_pasted_into_another_project_play_its_media() {
     assert!(after.clip(made.clips[1]).unwrap().is_generator());
 }
 
+/// The catalog may measure a file again and find it shorter. Its clips stay as they are, and can
+/// be cut and pasted, moved to another project and duplicated like any other.
+#[test]
+fn a_clip_longer_than_its_file_is_known_to_be_can_be_pasted_back() {
+    let mut fx = Fx::new(FrameRate::FPS_24);
+    let (picture, sound) = fx.append_av(50, 8);
+    let known = |fx: &mut Fx, end| {
+        fx.p.media_mut(fx.shot).unwrap().duration = Some(end);
+        fx.p.media_ref(fx.shot).unwrap().clone()
+    };
+    let media = known(&mut fx, t(115, 2));
+    let copied = fx.seq().copy_clips(&[picture, sound]).unwrap();
+    let copied = copied.with_lengths(std::slice::from_ref(&media));
+    fx.edit(Edit::Delete {
+        clips: vec![picture],
+        with_linked: true,
+    });
+    let tracks = [fx.v1, fx.a1];
+    let back = paste(&copied, &tracks, Placement::Overwrite(secs(0)));
+    fx.edit(back.clone());
+    assert_eq!(fx.spans(fx.v1), [(secs(0), secs(8))]);
+
+    let mut other = Project::new();
+    let seq = other.add_sequence("Main", FrameRate::FPS_24);
+    let there = other.add_media_from(&media);
+    let map: HashMap<MediaId, MediaId> = [(fx.shot, there)].into();
+    let edit = Edit::Paste {
+        clipping: Arc::new(copied.clone().with_media(&map)),
+        tracks: vec![None, None],
+        placement: Placement::Append,
+    };
+    other.apply(seq, edit).unwrap();
+
+    // Not when the file got shorter since: it may be another one.
+    known(&mut fx, secs(57));
+    let refused = EditError::OutsideMedia {
+        media: fx.shot,
+        start: secs(50),
+        end: secs(58),
+    };
+    assert_eq!(fx.apply(back), Err(refused));
+}
+
 #[test]
 fn a_source_of_another_project_comes_with_all_that_is_known_of_it() {
     let mut fx = Fx::new(FrameRate::FPS_24);

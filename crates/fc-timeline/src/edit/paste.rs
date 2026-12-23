@@ -25,6 +25,8 @@ pub struct Clipping {
     frame_rate: FrameRate,
     duration: Time,
     tracks: Vec<ClippingTrack>,
+    /// How long the files were known to be ([`Clipping::with_lengths`]).
+    lengths: HashMap<MediaId, Time>,
 }
 
 /// The copied clips of one track.
@@ -121,6 +123,7 @@ impl Sequence {
             frame_rate: self.frame_rate(),
             duration,
             tracks,
+            lengths: HashMap::new(),
         })
     }
 }
@@ -221,6 +224,16 @@ impl Clipping {
             .collect()
     }
 
+    /// Notes how long the files are known to be where the clips were copied. A clip can reach
+    /// past that: the catalog may measure a file again and find it shorter, and its clips stay
+    /// as they were. Such a clip is pasted while the file is at least as long; without this
+    /// note it is refused ([`EditError::OutsideMedia`]).
+    pub fn with_lengths(mut self, media: &[MediaRef]) -> Clipping {
+        let known = media.iter().filter_map(|m| Some((m.id, m.duration?)));
+        self.lengths = known.collect();
+        self
+    }
+
     /// The same clips playing other media: `media` says what each ID is in the project they
     /// are pasted into. One it doesn't name stays as it is.
     pub fn with_media(mut self, media: &HashMap<MediaId, MediaId>) -> Clipping {
@@ -230,6 +243,11 @@ impl Clipping {
             {
                 c.media = *id;
             }
+        }
+        for (id, length) in std::mem::take(&mut self.lengths) {
+            let id = media.get(&id).copied().unwrap_or(id);
+            let known = self.lengths.entry(id).or_insert(length);
+            *known = length.max(*known);
         }
         self
     }
@@ -247,7 +265,10 @@ impl Clipping {
         let media: HashMap<MediaId, &MediaRef> = cx.media.iter().map(|m| (m.id, m)).collect();
         for c in self.clips().filter(|c| !c.is_generator()) {
             let m = (media.get(&c.media)).ok_or(EditError::NoSuchMedia(c.media))?;
-            check_inside(m, c.source_in, c.try_source_out()?)?;
+            let as_long = |then: &Time| m.duration.is_some_and(|now| now >= *then);
+            if !self.lengths.get(&c.media).is_some_and(as_long) {
+                check_inside(m, c.source_in, c.try_source_out()?)?;
+            }
         }
         let mut created = Created::default();
         let mut ids = Vec::with_capacity(tracks.len());
