@@ -156,6 +156,9 @@ impl Inserted {
             let mut picture_moves = streams.video;
             if streams.audio && !makes_room {
                 if ends(track).is_some_and(|end| end > here) {
+                    if !open && !move_later {
+                        return false;
+                    }
                     // They move, and with them the tracks of those they are linked to.
                     let with = moved(track.id(), here);
                     let whole = |id: &TrackId| {
@@ -166,7 +169,7 @@ impl Inserted {
                         })
                     };
                     let mut others = with.iter().filter(|id| !opened.contains(id));
-                    if !open && (!move_later || !others.all(whole)) {
+                    if !open && !others.all(whole) {
                         return false;
                     }
                     picture_moves |= self.picture.is_some_and(|id| with.contains(&id));
