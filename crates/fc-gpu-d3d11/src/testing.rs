@@ -12,7 +12,7 @@ use fc_media::{
     PixelLayout, Rect, VideoFrame,
 };
 use fc_playback::plan::{Evaluator, FramePlan, LookTable, Program, Target, TitleBindings, bind};
-use fc_render::{ColorSetup, GradeSettings, OutputEncoding, RenderLook};
+use fc_render::{ColorSetup, GradeSettings, OutputEncoding, PixelRect, RenderLook};
 use fc_timeline::{Edit, Generator, Placement, Project, Sequence, TrackKind};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
@@ -84,15 +84,56 @@ pub(crate) fn look() -> RenderLook {
 
 /// Binds a frame of one solid color for `target` and gives it to `show`.
 pub(crate) fn solid<R>(target: Target, show: impl FnOnce(&FramePlan<'_>) -> R) -> R {
-    let program = Program::compile(Arc::new(solid_timeline()), None);
+    colored(BLUE, target, show)
+}
+
+/// [`solid`] in `color`.
+pub(crate) fn colored<R>(
+    color: [f64; 3],
+    target: Target,
+    show: impl FnOnce(&FramePlan<'_>) -> R,
+) -> R {
+    let program = Program::compile(Arc::new(colors_timeline(&[color])), None);
     let mut slot = program.slot();
     Evaluator::new(&program).evaluate_into(0, 1, &mut slot);
     let (looks, titles) = (LookTable::default(), TitleBindings::empty());
     show(&bind(&slot, &looks, &titles, target))
 }
 
+const BLUE: [f64; 3] = [0.2, 0.4, 0.6];
+
+/// `halves` at their `places` on `background`, as an image of `size`.
+pub(crate) fn side_by_side_on(
+    background: [f32; 4],
+    size: (u32, u32),
+    places: [PixelRect; 2],
+    halves: [Option<&RgbaImage>; 2],
+) -> RgbaImage {
+    let fill = background.map(|c| (c * 255.0).round() as u8);
+    let mut image = RgbaImage {
+        width: size.0,
+        height: size.1,
+        pixels: fill.repeat(size.0 as usize * size.1 as usize),
+    };
+    for (place, half) in places.iter().zip(halves) {
+        let Some(half) = half else { continue };
+        assert_eq!((half.width, half.height), (place.width, place.height));
+        let row = place.width as usize * 4;
+        for y in 0..place.height as usize {
+            let at = ((place.y as usize + y) * size.0 as usize + place.x as usize) * 4;
+            image.pixels[at..at + row].copy_from_slice(&half.pixels[y * row..(y + 1) * row]);
+        }
+    }
+    image
+}
+
 /// A thousand seconds of one color, at 24 fps.
 pub(crate) fn solid_timeline() -> Sequence {
+    colors_timeline(&[BLUE])
+}
+
+/// A thousand seconds of each of `colors`, one after the other, at 24 fps.
+pub(crate) fn colors_timeline(colors: &[[f64; 3]]) -> Sequence {
     let mut p = Project::new();
     p.add_sequence("t", FrameRate::FPS_24);
     let add = Edit::AddTrack {
@@ -100,13 +141,15 @@ pub(crate) fn solid_timeline() -> Sequence {
         index: None,
     };
     let track = p.apply(0, add).unwrap().track.unwrap();
-    let color = Edit::PlaceGenerator {
-        tracks: vec![track],
-        placement: Placement::Append,
-        generator: Generator::solid_color([0.2, 0.4, 0.6]),
-        duration: Time::from_secs_int(1000),
-    };
-    p.apply(0, color).unwrap();
+    for color in colors {
+        let color = Edit::PlaceGenerator {
+            tracks: vec![track],
+            placement: Placement::Append,
+            generator: Generator::solid_color(*color),
+            duration: Time::from_secs_int(1000),
+        };
+        p.apply(0, color).unwrap();
+    }
     p.sequence(0).unwrap().clone()
 }
 

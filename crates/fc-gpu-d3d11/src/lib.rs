@@ -73,6 +73,8 @@ mod device;
 mod fills;
 #[cfg(windows)]
 mod offscreen;
+#[cfg(windows)]
+mod pair;
 #[cfg(all(test, windows))]
 mod playback_tests;
 #[cfg(windows)]
