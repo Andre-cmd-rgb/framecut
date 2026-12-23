@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use fc_color::profile::hint_keys;
 use fc_color::{BitDepth, ProfileRegistry, Range, SourceHints, UnhandledTransfer, YuvMatrix};
@@ -17,10 +18,31 @@ use fc_render::ColorSetup;
 
 use crate::rounding::RoundedTimes;
 
+/// Which contents of a file were probed. The same path with another version is another source:
+/// nothing decoded or opened from the one before is used for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileVersion {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl FileVersion {
+    /// The version there is now. `None` when the file can't be looked at.
+    pub fn read(path: &Path) -> Option<FileVersion> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileVersion {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 /// A decodable source for a timeline media reference.
 #[derive(Debug, Clone)]
 pub struct ResolvedSource {
     pub path: PathBuf,
+    /// The version of the file that the rest describes, if known.
+    pub version: Option<FileVersion>,
     pub stream: u32,
     /// Clockwise display rotation.
     pub rotation: u16,
@@ -41,6 +63,8 @@ pub struct ResolvedSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSource {
     pub path: PathBuf,
+    /// As in [`ResolvedSource::version`].
+    pub version: Option<FileVersion>,
     pub stream: u32,
     /// Media time of source time zero, as in [`ResolvedSource::start`]. For a file without
     /// video, its first sample.
@@ -54,7 +78,12 @@ pub struct AudioSource {
 impl AudioSource {
     /// The sound of the file `desc` describes, if it has any. `start` is the media time of
     /// source time zero, or `None` for a file whose own first moment that is.
-    pub fn of(path: &Path, desc: &SourceDescription, start: Option<Time>) -> Option<AudioSource> {
+    pub fn of(
+        path: &Path,
+        version: Option<FileVersion>,
+        desc: &SourceDescription,
+        start: Option<Time>,
+    ) -> Option<AudioSource> {
         let (stream, audio) = desc.audio()?;
         let first = match desc.video() {
             Some((video, _)) => video.start,
@@ -62,6 +91,7 @@ impl AudioSource {
         };
         Some(AudioSource {
             path: path.to_path_buf(),
+            version,
             stream: stream.index,
             start: start.or(first).unwrap_or(Time::ZERO),
             format: Some(AudioFormat {
@@ -100,6 +130,7 @@ pub trait SourceResolver: Send + Sync + std::fmt::Debug {
             Some(AudioSource {
                 stream: s.audio_stream?,
                 path: s.path,
+                version: s.version,
                 start: s.start,
                 format: None,
             })
@@ -222,6 +253,8 @@ impl ProbeResolver {
         let depth = BitDepth::new(video.pixel.bit_depth.max(8))?;
         Some(ResolvedSource {
             path: path.to_path_buf(),
+            // Each file is probed once here, whatever becomes of it.
+            version: None,
             stream: stream.index,
             rotation: video.rotation,
             color: ColorSetup::from_profile(profile, matrix, range, depth),
@@ -324,10 +357,10 @@ impl SourceResolver for ProbeResolver {
             .then(|| self.lookup(media, true))
             .flatten()
             .filter(|p| p.is_proxy)
-            .and_then(|p| AudioSource::of(&p.path, &*self.probe(&p.path)?, Some(p.start)));
+            .and_then(|p| AudioSource::of(&p.path, None, &*self.probe(&p.path)?, Some(p.start)));
         proxy.or_else(|| {
             let path = self.paths.get(&media)?;
-            AudioSource::of(path, &*self.probe(path)?, None)
+            AudioSource::of(path, None, &*self.probe(path)?, None)
         })
     }
 }

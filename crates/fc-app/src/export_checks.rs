@@ -727,6 +727,7 @@ mod tests {
             );
             (!self.silent.contains(&media)).then(|| ResolvedSource {
                 path: "unused".into(),
+                version: None,
                 stream: 0,
                 rotation: 0,
                 color,

@@ -29,6 +29,7 @@ pub(crate) fn color_setup() -> ColorSetup {
 pub(crate) fn source(path: &Path) -> ResolvedSource {
     ResolvedSource {
         path: path.to_path_buf(),
+        version: None,
         stream: 0,
         rotation: 0,
         color: color_setup(),

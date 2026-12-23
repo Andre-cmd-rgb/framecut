@@ -13,7 +13,7 @@ use fc_power::PreviewCeiling;
 use fc_timeline::{Edit, Gain, NewClip, Project, TrackKind, TransitionKind, TransitionSpec};
 
 use super::*;
-use crate::resolve::{AudioSource, ResolvedSource};
+use crate::resolve::{AudioSource, FileVersion, ResolvedSource};
 
 const STEREO: AudioFormat = AudioFormat::STEREO_48K;
 /// AAC-sized blocks.
@@ -204,6 +204,7 @@ impl MediaProvider for Tones {
 struct Names {
     media: Vec<(MediaId, &'static str)>,
     formats: HashMap<&'static str, AudioFormat>,
+    version: Option<FileVersion>,
 }
 
 impl SourceResolver for Names {
@@ -217,6 +218,7 @@ impl SourceResolver for Names {
         let (_, name) = self.media.iter().find(|(m, _)| *m == media)?;
         Some(AudioSource {
             path: name.into(),
+            version: self.version,
             stream: 1,
             start: Time::ZERO,
             format: self.formats.get(name).copied(),
@@ -266,6 +268,7 @@ impl Rig {
             names: Names {
                 media: Vec::new(),
                 formats,
+                version: None,
             },
         }
     }
@@ -503,6 +506,22 @@ fn a_source_that_breaks_while_playing_goes_silent_and_leaves_the_others() {
     assert!(all[48_000..].iter().all(|&s| s == 0.2));
     assert_eq!(m.decode_errors, 1, "both parts fail together, once");
     assert_eq!(m.sources(), 1);
+}
+
+#[test]
+fn a_file_replaced_on_disk_is_opened_again() {
+    let mut rig = tones(&[("a", 0, 48_000)]);
+    let (mut m, counts) = rig.mixer();
+    for (size, opens) in [(1, 1), (1, 1), (2, 2)] {
+        rig.names.version = Some(FileVersion {
+            size,
+            modified: None,
+        });
+        rig.render_with(&mut m, 0, 960, &[960]);
+        assert_eq!(counts.lock().unwrap().opens, opens);
+    }
+    m.release_unused(&rig.sequence(), &rig.names, STEREO.sample_rate);
+    assert_eq!(m.sources(), 1, "the one before is closed");
 }
 
 #[test]

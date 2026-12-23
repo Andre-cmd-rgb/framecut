@@ -1399,6 +1399,7 @@ impl fc_playback::SourceResolver for Names {
         let (_, path) = self.0.iter().find(|(m, _)| *m == media)?;
         Some(fc_playback::ResolvedSource {
             path: path.clone(),
+            version: None,
             stream: 0,
             rotation: 0,
             color: color("rec709", BitDepth::TEN),

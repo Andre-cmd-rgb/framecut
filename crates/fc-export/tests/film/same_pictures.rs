@@ -272,6 +272,7 @@ impl Files {
         let profile = &profiles.profiles().next()?.profile;
         Some(ResolvedSource {
             path: path.into(),
+            version: None,
             stream: 0,
             rotation: 0,
             color: ColorSetup::from_profile(profile, None, None, BitDepth::EIGHT),

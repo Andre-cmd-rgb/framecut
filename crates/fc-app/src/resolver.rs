@@ -11,12 +11,13 @@
 //! from the original when its proxy was made without sound.
 
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 use fc_catalog::{Catalog, CatalogEntry, ExportGate, SourceFile, SourceRole};
 use fc_color::{BitDepth, InputProfile, ProfileRegistry, Range, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{ColorRange, MatrixCoefficients};
-use fc_playback::{AudioSource, ResolvedSource, RoundedTimes, SourceResolver};
+use fc_playback::{AudioSource, FileVersion, ResolvedSource, RoundedTimes, SourceResolver};
 use fc_power::PreviewCeiling;
 use fc_render::ColorSetup;
 
@@ -109,7 +110,7 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
         .and_then(|(s, _)| s.start)
         .unwrap_or(Time::ZERO);
     let original = resolve(&entry.original, profile, original_start, false);
-    let sound = AudioSource::of(entry.original.path(), &entry.original.description, None);
+    let sound = sound_of(&entry.original, None);
     let preview = entry.preview_source();
     let (proxy, proxy_sound) = match preview.role {
         SourceRole::Proxy => {
@@ -118,7 +119,7 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
             let start = preview.mapping.to_proxy(original_start);
             (
                 resolve(preview.file, profile, start, true),
-                AudioSource::of(preview.file.path(), &preview.file.description, Some(start)),
+                sound_of(preview.file, Some(start)),
             )
         }
         SourceRole::Original => (None, None),
@@ -133,6 +134,19 @@ fn sources_of(entry: &CatalogEntry, profiles: &ProfileRegistry) -> Sources {
         sound,
         proxy_sound,
     }
+}
+
+/// The version of `file` that the catalog knows. When a file is replaced on disk and read again,
+/// playback lets go of everything it has of the one before.
+fn version(file: &SourceFile) -> FileVersion {
+    FileVersion {
+        size: file.stamp.size,
+        modified: file.stamp.modified.map(SystemTime::from),
+    }
+}
+
+fn sound_of(file: &SourceFile, start: Option<Time>) -> Option<AudioSource> {
+    AudioSource::of(file.path(), Some(version(file)), &file.description, start)
 }
 
 fn resolve(
@@ -158,6 +172,7 @@ fn resolve(
     let depth = BitDepth::new(video.pixel.bit_depth.max(8))?;
     Some(ResolvedSource {
         path: file.path().to_path_buf(),
+        version: Some(version(file)),
         stream: stream.index,
         rotation: video.rotation,
         color: ColorSetup::from_profile(profile, matrix, range, depth),
@@ -371,5 +386,9 @@ mod tests {
         assert_eq!(shown.audio_stream, None);
         let sound = r.audio(entry.id, false).expect("the original's sound");
         assert_eq!(sound.path, entry.path());
+        // Each says which version of its file it means.
+        assert!(shown.version.is_some() && shown.version != sound.version);
+        assert_eq!(shown.version, FileVersion::read(&shown.path));
+        assert_eq!(sound.version, FileVersion::read(&sound.path));
     }
 }

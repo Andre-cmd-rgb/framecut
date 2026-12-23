@@ -747,6 +747,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use fc_playback::FileVersion;
     use fc_power::{MachineInfo, PowerObservation, UserOverride, decide};
 
     #[test]
@@ -782,6 +783,7 @@ mod tests {
         fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
             (media == self.0).then(|| ResolvedSource {
                 path: "x.mov".into(),
+                version: None,
                 stream: 0,
                 rotation: 0,
                 color: fc_render::ColorSetup::from_profile(
@@ -806,6 +808,7 @@ mod tests {
         fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
             (media == self.0).then(|| AudioSource {
                 path: "x.wav".into(),
+                version: None,
                 stream: 1,
                 start: Time::ZERO,
                 format: Some(fc_media::AudioFormat::STEREO_48K),
@@ -1376,6 +1379,117 @@ mod tests {
         assert!(timeline.supports_rate(Rational::ONE));
         assert!(!timeline.supports_rate(Rational::from_int(2)));
         assert!(!timeline.supports_rate(-Rational::ONE));
+    }
+
+    /// The file on disk, probed again each time it is resolved.
+    #[derive(Debug)]
+    struct File(std::path::PathBuf);
+    impl SourceResolver for File {
+        fn preview(&self, _: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
+            Some(ResolvedSource {
+                path: self.0.clone(),
+                version: FileVersion::read(&self.0),
+                is_proxy: false,
+                ..One(MediaId(1)).original(MediaId(1))?
+            })
+        }
+        fn original(&self, media: MediaId) -> Option<ResolvedSource> {
+            self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+    }
+
+    /// Keeps the bytes of the last picture.
+    #[derive(Default)]
+    struct Picture(Mutex<Vec<u8>>);
+    impl VideoSink for Picture {
+        fn target(&self, output: OutputEncoding) -> Target {
+            CountingSink::default().target(output)
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            if let Some(p) = plan.top_picture()
+                && let fc_media::FrameData::Cpu(planes) = &p.frame.frame().data
+            {
+                *lock(&self.0) = planes.plane(1).to_vec();
+            }
+            Ok(SinkPresent::default())
+        }
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+            Ok(SinkPresent::default())
+        }
+    }
+
+    /// Another program saved its new version over the clip, which looks the same but for its
+    /// pictures.
+    #[test]
+    fn a_file_replaced_on_disk_shows_once_it_was_read_again() {
+        use crate::testing::{SampleClip, TempDir, registry, write_clip};
+        let dir = TempDir::new("replaced");
+        let (path, other) = (dir.path().join("a.mov"), dir.path().join("b.mov"));
+        let clip = SampleClip {
+            frames: 8,
+            sound: false,
+            ..SampleClip::default()
+        };
+        write_clip(&path, &clip);
+        write_clip(
+            &other,
+            &SampleClip {
+                rgb: [0.8, 0.2, 0.1],
+                ..clip
+            },
+        );
+        let sink = Arc::new(Picture::default());
+        let hub = PlaybackHub::new(
+            sink.clone(),
+            registry(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(File(path.clone())),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let wait_until = |what: &str, done: &dyn Fn(&[u8]) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done(&lock(&sink.0)) {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let rate = FrameRate::FPS_24;
+        let source = hub.transport(Slot::Source);
+        source.load(Program::Source {
+            media: MediaId(1),
+            frame_rate: rate,
+            duration: rate.time_of_frame(8),
+            has_video: true,
+            has_audio: false,
+            offset: Time::ZERO,
+        });
+        source.activate();
+        source.seek(rate.time_of_frame(3));
+        wait_until("the clip", &|p| !p.is_empty());
+        let before = lock(&sink.0).clone();
+
+        // Another path is another file.
+        for (file, new) in [(&other, true), (&path, false)] {
+            hub.set_resolver(
+                Arc::new(File(file.clone())),
+                Some(&HashSet::from([MediaId(1)])),
+            );
+            wait_until("the other file", &|p| (p != before) == new);
+        }
+
+        std::fs::rename(&other, &path).unwrap();
+        hub.set_resolver(
+            Arc::new(File(path.clone())),
+            Some(&HashSet::from([MediaId(1)])),
+        );
+        wait_until("the new version", &|p| p != before);
     }
 
     /// While the device is lost the clock and the sound go on, so the playhead must too.

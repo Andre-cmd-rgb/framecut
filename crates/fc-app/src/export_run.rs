@@ -741,6 +741,7 @@ mod tests {
             );
             Some(ResolvedSource {
                 path: self.0.into(),
+                version: None,
                 stream: 0,
                 rotation: 0,
                 color,

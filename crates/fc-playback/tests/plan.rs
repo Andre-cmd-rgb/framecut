@@ -310,6 +310,7 @@ impl SourceResolver for Names {
         let (_, path, start) = self.0.iter().find(|(m, _, _)| *m == media)?;
         Some(ResolvedSource {
             path: path.clone(),
+            version: None,
             stream: 0,
             rotation: 0,
             color: color(),

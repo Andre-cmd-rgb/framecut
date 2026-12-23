@@ -140,6 +140,7 @@ impl fc_playback::SourceResolver for OneFile {
     fn original(&self, _: fc_core::MediaId) -> Option<fc_playback::ResolvedSource> {
         Some(fc_playback::ResolvedSource {
             path: "a.mov".into(),
+            version: None,
             stream: 0,
             rotation: 0,
             color: look(GradeSettings::default()).color,

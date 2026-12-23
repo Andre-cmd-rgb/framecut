@@ -249,6 +249,7 @@ impl Sources {
 
 fn same_source(a: &ResolvedSource, b: &ResolvedSource) -> bool {
     a.path == b.path
+        && a.version == b.version
         && a.stream == b.stream
         && a.is_proxy == b.is_proxy
         && a.start == b.start

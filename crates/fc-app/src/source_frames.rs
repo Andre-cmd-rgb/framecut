@@ -1001,6 +1001,7 @@ mod tests {
         let profiles = crate::testing::profiles();
         let resolver = Only(ResolvedSource {
             path,
+            version: None,
             stream: 0,
             rotation: 0,
             color: fc_render::ColorSetup::from_profile(

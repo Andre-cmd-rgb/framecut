@@ -1095,6 +1095,7 @@ mod tests {
         fn audio(&self, _: MediaId, _: bool) -> Option<AudioSource> {
             Some(AudioSource {
                 path: PathBuf::from(self.0),
+                version: None,
                 stream: 0,
                 start: Time::ZERO,
                 format: Some(STEREO),
