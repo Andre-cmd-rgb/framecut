@@ -120,6 +120,10 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Export: 4K HEVC 10-bit, 1080p H.264, ProRes 422 HQ; encoders verified by test encodes; validated by probing before publishing
 - [x] Export checks the whole job first and reports every problem at once: media, LUTs, layers, folder, free space, largest file the disk takes
 - [x] Damaged or cut-off originals stop the export and are named with the time
+- [x] Finishing an export no longer writes the whole file again: the index has its room at the front from the start (`fc-ffmpeg/src/writer.rs`)
+- [x] Exported sound is what was mixed: two faults of FFmpeg 9.1's AAC encoder are avoided, noise shaping that garbled about 20 ms now and then, and soft stereo that was dropped (`fc-ffmpeg/tests/writer.rs`). Measured, 👤 not listened to
+- [ ] Where a pure tone stops at once, exported AAC is rough for about 20 ms; hard-cut real sounds don't show it
+- [ ] FFmpeg 9.1's AAC encoder has a known endless loop (its ticket 25580, fixed after 9.1): never met in 100,000 tries with our settings. Update FFmpeg when a release has the fix
 - [x] One thread budget for decoding and encoding; stage times in `framecut-export`
 - [x] Apple Log verified against Apple's formula over every code (`fc-color/tests/apple_log.rs`)
 - [ ] Super-whites (codes 941–1023, up to +7 stops) show as plain white in the neutral view: consider reaching display white at the top code
@@ -135,6 +139,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Sources known by content: relinking, replaced files, copies; one undo step
 - [x] Photos, album covers and files whose pictures can't be shown are refused with the reason, and folders skip photos quietly (`photos_are_refused_unless_the_project_has_them`, `a_cover_is_no_picture_to_edit`). Projects keep photos they already have
 - [x] Mirrored recordings are upright, and a recording can start long before its first keyframe (`mirrored_pictures_stay_upright`, `a_recording_can_start_long_before_its_first_keyframe`)
+- [x] Sound from MKV and WebM files is exact to the sample after every seek, and Opus is right from the first one (`a_seek_in_matroska_lands_on_the_sample`); Vorbis stays within half a millisecond
 - [ ] Photos as clips. HEIC was only tried with a relabelled AVIF
 - [ ] ProRes 4444 with transparent parts is refused; a GIF of one frame gets that reason instead of the one for photos
 - [ ] A MOV cut right after its header still imports with no length
