@@ -64,9 +64,9 @@ Shown where the message is today (status bar middle). An action is a text button
 
 **C. Edit preview.** Drags need "what would this edit do" before release: the resulting sequence (to show in the viewer), `Created::removed_transitions` (to dim them) and the exact `EditError` (to stop at limits). **Missing:** `Project::preview(&self, sequence: usize, edit: &Edit) -> Result<(Sequence, Created), EditError>`, a thin public wrapper over `edit::apply_checked` that records nothing. Until it exists: `let mut p = self.project.clone(); p.apply(seq, edit)` and read `p.sequence(seq)` (tracks are shared copy-on-write, so the clone is cheap). Call it only when the frame-snapped delta changes, never on every mouse move.
 
-**D. `TextInput`.** fc-app has no text field (the palette handles keys by hand). Build one view implementing GPUI's `EntityInputHandler` so IME works (titles support Arabic). Single- or multi-line, selection, clipboard, `Enter` commits, `Esc` reverts, blur commits. Height 22 px per line, `theme.sunken` fill, 1 px `border_soft`, radius 3, 6 px horizontal padding, 12 px text; focused: 1 px `accent` border. The caret is a steady 1 px `text` line. It does not blink. Its key context is `TextInput`, which `Editor` bindings don't reach (as with the palette), so typing never edits the timeline.
+**D. `TextInput`.** One view implementing GPUI's `EntityInputHandler`, so IME works (titles support Arabic), for every text field, the palette's included. Single- or multi-line, selection, clipboard, its own undo and redo (never the project's), `Enter` commits, `Esc` reverts, blur commits. Height 22 px per line, `theme.sunken` fill, 1 px `border_soft`, radius 3, 6 px horizontal padding, 12 px text; focused: 1 px `accent` border. The caret is a steady 1 px `text` line. It does not blink. Its key context is `TextInput`, which `Editor` bindings don't reach, so typing never edits the timeline.
 
-**E. `ValueField`.** The inspector's value box made editable: drag left/right to scrub (1 step per 2 px, Shift ×0.1), double-click to type (it becomes a `TextInput`), `↑`/`↓` step while focused. Shows `accent_text` when not at its default; double-click on the row label resets. A scrub is one undo step, applied on release.
+**E. `ValueField`.** The inspector's value box made editable: drag left/right to scrub (1 step per 2 px, Shift ×0.1), double-click to type (it becomes a `TextInput`). `Tab` reaches it: `↑`/`↓` step (Shift ×0.1), `Enter` types, and presses less than a second apart are one undo step, as long as they are on the same clips and nothing else (an edit, a save, an import) comes in between. `Delete` does nothing there. Shows `accent_text` when not at its default; double-click on the row label resets. A scrub is one undo step, applied on release.
 
 **F. `Menu`.** A small popover for right-click: rows 26 px, 12 px text, shortcut keycap on the right, radius 6, `theme.bar` fill, 1 px `border`, `shadow_md`, width 220 px. `↑`/`↓`/`Enter`/`Esc`. Every row runs a command from the table (a menu is never the only way to reach an action). Position: below-right of the click, flipped to stay in the window; rule 3 if it overlaps the video.
 
@@ -376,7 +376,7 @@ Model: `Edit::SetOpacity { clip, opacity }`, `Edit::SetGain { clip, gain }`, `Cl
 ```
 
 - The Audio tab acts on the audio clips of the selection: selected audio clips plus the audio partners of selected video clips (`Sequence::linked(id)` filtered to audio tracks). So selecting a shot's picture is enough to set its sound. No audio in the selection: `Select a clip with sound to set its level.`
-- Opacity: 0–100 %, step 1 (Shift 0.1). Gain: step 0.1 dB (Shift 0.01), typed values clamp to −96…+24. Value boxes are `ValueField`s. Double-click the slider resets (as grade sliders do).
+- Opacity: 0–100 %, step 1 (Shift 0.1). Gain: step 0.1 dB (Shift 0.01), typed values clamp to −96…+24. Value boxes are `ValueField`s. Double-click the slider resets (as grade sliders do), in one undo step. With the keyboard on a slider the arrows step it (Shift ×10), `Home`/`End` go to its ends and `Enter` types.
 - Sliders reuse `slider_body` and the grade drag pattern (`begin_grade_drag` / `grade_drag_move` / `grade_drag_end`): live preview, one edit on release.
 - Several clips: the edit is one `Edit::Batch` of absolute values. Differing values show `Mixed` in the value box.
 - Title clips: the fade rows here mirror the Title tab's (same `TitleSpec` fields, see 2.3).
@@ -716,7 +716,7 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 
 | Control | Behavior |
 |---|---|
-| Preset | As today. Add `↑`/`↓` when the list has focus. `NextExportPreset` stays. |
+| Preset | As today. Until the user chooses one, the first this computer can write. Add `↑`/`↓` when the list has focus. `NextExportPreset` stays. |
 | Range | `In to out` is disabled without marks (0.6 opacity; tooltip `Mark a range with I and O on the timeline.`). With marks it is chosen by default. Replaces the header note as the control; the note still echoes the choice. |
 | Folder | Default: the last folder used (new field in `Settings`), else the project file's folder, else the user's Videos folder. `Choose…` opens the OS folder dialog (`cx.prompt_for_paths` with `directories: true`). Command: `Deliver: choose folder…`. |
 | Name | Default `{project} — {sequence}`. Characters a file name can't hold are refused as typed. |
@@ -729,10 +729,10 @@ The right panel (min 380 px) keeps its header and preset list. On this page it i
 | Name taken while exporting | The finished file goes to the next free name; the notice adds `The name {Trip.mp4} was taken meanwhile.` |
 | Folder missing or read-only | (error) `Can't write to this folder. Choose another.` |
 | Output would be a project source | (error) `That file is one of this project's sources. Choose another name.` (fc-export refuses this too; say it before the click.) |
-| Preset unavailable | (error) `This computer can't write this preset.`, with `PresetStatus::reason()` verbatim below it (two lines at most, all of it in the tooltip). |
+| Preset unavailable | (error) `This computer can't write this preset.`, with why in plain words below it (`cannot_write`): it takes a graphics card that can write it, for example. What each encoder said (`PresetStatus::reason()`) is in the tooltip and the log. |
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
-| Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them in Media.` |
+| Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them first.`, with a `Relink…` button |
 
 ### 7.2 Footer: one button plugged in, two on battery
 
