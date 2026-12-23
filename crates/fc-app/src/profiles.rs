@@ -229,13 +229,14 @@ impl Workspace {
         };
         media
             .into_iter()
-            .filter(|id| {
-                self.library
-                    .catalog
-                    .get(*id)
-                    .is_some_and(|e| e.video().is_some())
-            })
+            .filter(|id| self.has_profile(*id))
             .collect()
+    }
+
+    /// Whether `media` has a picture, whose colors the user can say how to read.
+    pub fn has_profile(&self, media: MediaId) -> bool {
+        let entry = self.library.catalog.get(media);
+        entry.is_some_and(|e| e.video().is_some())
     }
 
     /// Opens the input profile dialog for the selected clips.

@@ -762,7 +762,9 @@ impl Workspace {
         });
         let log_input = g.lut_input != LUT_INPUT_DISPLAY;
 
-        // Where the picture comes from and goes: the input profile into Rec.709.
+        // Where the picture comes from and goes: the input profile into Rec.709. A
+        // file that was never read has none to choose yet.
+        let profile_of = Some(clip.media).filter(|m| self.has_profile(*m));
         let chip = |text: String, strong: bool| {
             div()
                 .min_w_0()
@@ -790,8 +792,11 @@ impl Workspace {
                     theme.accent_text,
                 )
                 .aria_description(COLOR_SPACE)
-                // The tooltip, for the keyboard.
-                .on_click(cx.listener(|this, _, _, cx| this.show_message(COLOR_SPACE, false, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| match profile_of {
+                    Some(media) => this.choose_profile_for(vec![media], window, cx),
+                    // The tooltip, for the keyboard.
+                    None => this.show_message(COLOR_SPACE, false, cx),
+                }))
                 .rounded(px(4.))
                 .flex()
                 .items_center()
@@ -804,7 +809,17 @@ impl Workspace {
                         .child("\u{2192}"),
                 )
                 .child(chip("Rec.709 SDR".to_string(), false))
-                .tooltip(tooltip(COLOR_SPACE, None)),
+                .when(profile_of.is_some(), |d| d.cursor_pointer())
+                // Not over the dialog a click opens.
+                .when(self.bin.dialog.is_none(), |d| {
+                    d.tooltip(tooltip(
+                        match profile_of {
+                            Some(_) => format!("{COLOR_SPACE}\nClick to choose the input profile"),
+                            None => COLOR_SPACE.to_string(),
+                        },
+                        None,
+                    ))
+                }),
         );
 
         let balance_reset = self.section_reset(
