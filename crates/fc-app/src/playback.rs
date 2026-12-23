@@ -604,28 +604,43 @@ impl PlaybackHub {
 
     /// Puts `slot`'s program into the engine, at its own playhead.
     fn activate(&self, slot: Slot) {
-        let (old, loaded, target) = {
-            let st = self.state.borrow();
-            if st.active == Some(slot) {
-                return;
-            }
-            (
-                st.active,
-                st.programs[slot as usize].clone(),
-                st.times[slot as usize],
-            )
-        };
+        let old = self.state.borrow().active;
+        if old == Some(slot) {
+            return;
+        }
         if let Some(old) = old {
-            // Pausing reports the old program's position to its own listeners.
-            self.engine.pause();
-            self.state.borrow_mut().times[old as usize] = self.engine.position();
-            // Clip ids of the other program are its own.
-            self.engine.end_grade_preview();
+            self.leave(old);
         }
         self.state.borrow_mut().active = Some(slot);
+        self.enter(slot);
+    }
+
+    /// The engine is about to lose the program on screen, `slot`'s if it has one: pauses it and
+    /// keeps its playhead.
+    fn leave(&self, slot: Slot) {
+        // Pausing reports the program's position to its own listeners.
+        self.engine.pause();
+        let mut st = self.state.borrow_mut();
+        // Without one, the engine still has the program before it.
+        if st.programs[slot as usize].is_some() {
+            st.times[slot as usize] = self.engine.position();
+        }
+        drop(st);
+        // Clip ids of the other program are its own.
+        self.engine.end_grade_preview();
+    }
+
+    /// Gives the engine the program of `slot`, which is on screen, at its own playhead.
+    fn enter(&self, slot: Slot) {
+        let (loaded, target) = {
+            let st = self.state.borrow();
+            let slot = slot as usize;
+            (st.programs[slot].clone(), st.times[slot])
+        };
         {
             let mut r = lock(&self.routing);
-            r.active = Some(slot);
+            // Without a program, what the engine still reports is the one's before it.
+            r.active = loaded.as_ref().map(|_| slot);
             r.expect = loaded.as_ref().map(|l| still_time(&l.seq, target));
         }
         match loaded {
@@ -656,48 +671,49 @@ impl std::fmt::Debug for EngineTransport {
 impl Transport for EngineTransport {
     fn load(&self, program: Program) {
         let hub = &self.hub;
-        let (loaded, active) = {
-            let mut st = hub.state.borrow_mut();
+        let (loaded, had, active) = {
+            let st = hub.state.borrow();
             // The same program again (an edit or a catalog report that changed nothing it
             // shows): the engine already has it, so nothing is decoded again.
-            if st.programs[self.slot as usize]
-                .as_ref()
-                .is_some_and(|l| l.program == program)
-            {
+            let before = &st.programs[self.slot as usize];
+            if before.as_ref().is_some_and(|l| l.program == program) {
                 return;
             }
             let loaded = build(program, &st.resolver);
-            st.programs[self.slot as usize] = loaded.clone();
-            (loaded, st.active == Some(self.slot))
+            (loaded, before.is_some(), st.active == Some(self.slot))
         };
+        let Some(l) = loaded else {
+            return self.unload();
+        };
+        hub.state.borrow_mut().programs[self.slot as usize] = Some(l.clone());
         if !active {
             return;
         }
-        match loaded {
-            Some(l) => {
-                {
-                    // A pending seek now lands on the new program's frame grid.
-                    let target = hub.state.borrow().times[self.slot as usize];
-                    let mut r = lock(&hub.routing);
-                    if r.expect.is_some() {
-                        r.expect = Some(still_time(&l.seq, target));
-                    }
-                }
-                hub.engine.set_timeline(l.seq, l.resolver);
-            }
-            None => hub.engine.pause(),
+        if !had {
+            // The engine has another program, or none.
+            return hub.enter(self.slot);
         }
+        {
+            // A pending seek now lands on the new program's frame grid.
+            let target = hub.state.borrow().times[self.slot as usize];
+            let mut r = lock(&hub.routing);
+            if r.expect.is_some() {
+                r.expect = Some(still_time(&l.seq, target));
+            }
+        }
+        hub.engine.set_timeline(l.seq, l.resolver);
     }
 
     fn unload(&self) {
-        let active = {
-            let mut st = self.hub.state.borrow_mut();
-            st.programs[self.slot as usize] = None;
-            st.active == Some(self.slot)
-        };
+        let hub = &self.hub;
+        let active = hub.is_active(self.slot);
         if active {
             // The engine keeps its last frame, but with no program the viewer hides it.
-            self.hub.engine.pause();
+            hub.leave(self.slot);
+        }
+        hub.state.borrow_mut().programs[self.slot as usize] = None;
+        if active {
+            hub.enter(self.slot);
         }
     }
 
@@ -1196,6 +1212,69 @@ mod tests {
             offset: Time::ZERO,
         });
         single().expect("one picture");
+    }
+
+    /// A viewer opened on a clip whose file is missing shows nothing. Once the file is there,
+    /// the clip starts at its own playhead, not at the one of the program seen before.
+    #[test]
+    fn a_program_that_comes_after_its_viewer_starts_at_its_own_playhead() {
+        let hub = PlaybackHub::new(
+            Arc::new(CountingSink::default()),
+            ProviderRegistry::new(),
+            decide(
+                &PowerObservation::DESKTOP,
+                UserOverride::Automatic,
+                MachineInfo::detect(),
+            ),
+            Arc::new(One(MediaId(999))),
+            EngineConfig {
+                audio: false,
+                ..EngineConfig::default()
+            },
+        );
+        let rate = FrameRate::FPS_24;
+        let at = |n| rate.time_of_frame(n);
+        let clip = |frames| Program::Source {
+            media: MediaId(7),
+            frame_rate: rate,
+            duration: at(frames),
+            has_video: true,
+            has_audio: false,
+            offset: Time::ZERO,
+        };
+        let timeline = hub.transport(Slot::Timeline);
+        let source = hub.transport(Slot::Source);
+        let heard = recorder(&hub.routing, Slot::Source);
+        let next = || heard.recv_timeout(Duration::from_secs(10)).unwrap().time;
+        timeline.load(Program::Timeline(color(rate, 0, 100)));
+        timeline.activate();
+        timeline.seek(at(60));
+        source.unload();
+        source.seek(Time::ZERO);
+        source.activate();
+        assert_eq!(source.status().time, Time::ZERO);
+        source.load(clip(80));
+        assert_eq!(source.status().time, Time::ZERO);
+        assert_eq!(next(), Time::ZERO);
+
+        // The same when the file comes while the timeline is on screen again.
+        source.unload();
+        timeline.activate();
+        assert_eq!(timeline.status().time, at(60));
+        timeline.seek(at(70));
+        source.activate();
+        timeline.activate();
+        source.load(clip(90));
+        source.activate();
+        assert_eq!(source.status().time, Time::ZERO);
+
+        // Away and back: it is where it was left.
+        source.seek(at(30));
+        while next() != at(30) {}
+        source.unload();
+        assert_eq!(source.status().time, at(30));
+        source.load(clip(80));
+        assert_eq!(source.status().time, at(30));
     }
 
     /// A viewer whose device can be taken away, and that tells nobody when it has another.
