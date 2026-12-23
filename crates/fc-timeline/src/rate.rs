@@ -22,6 +22,18 @@ impl Sequence {
         })
     }
 
+    /// The sequence as [`crate::Edit::SetFrameRate`] makes it: to work out where something goes
+    /// that is placed on it in the same step.
+    pub fn at_frame_rate(
+        &self,
+        rate: FrameRate,
+        media: &[MediaRef],
+    ) -> Result<Sequence, EditError> {
+        let mut moved = self.clone();
+        moved.change_rate(rate, media)?;
+        Ok(moved)
+    }
+
     /// Sets the rate and moves what is there to the nearest frames of it. Clips that met still
     /// meet, except where sound has nothing left to fill the rest of its last frame.
     pub(crate) fn change_rate(

@@ -4,7 +4,7 @@
 
 use fc_catalog::CalendarDate;
 use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
-use fc_timeline::{Clip, Edit, Generator, Placement, Sequence, TrackKind};
+use fc_timeline::{Clip, Edit, Generator, MediaRef, Placement, Sequence, TrackKind};
 use fc_titles::{FORMAT_VERSION, Template, TitleLine, TitleSpec};
 use gpui::{Context, Window};
 
@@ -163,9 +163,11 @@ pub fn placement(seq: &Sequence, at: Time, generator: Generator, duration: Time)
 }
 
 /// [`placement`] for `seconds`. As the first clip on the timeline it also gives it `new_rate`,
-/// that of the footage, in the same undo step.
+/// that of the footage, in the same undo step, which moves the titles that are there: `media`
+/// are the project's.
 fn placed(
     seq: &Sequence,
+    media: &[MediaRef],
     new_rate: Option<FrameRate>,
     at: Time,
     generator: Generator,
@@ -174,6 +176,9 @@ fn placed(
     let rate = new_rate.unwrap_or(seq.frame_rate());
     let at = placed_at(at, rate, new_rate);
     let first = new_rate.map(|rate| Edit::SetFrameRate { rate });
+    // One that can't move is refused with the edit, which says why.
+    let moved = new_rate.and_then(|rate| seq.at_frame_rate(rate, media).ok());
+    let seq = moved.as_ref().unwrap_or(seq);
     let clip = placement(seq, at, generator, whole_frames(rate, seconds));
     one_step(first.into_iter().chain([clip]).collect())
 }
@@ -318,7 +323,8 @@ impl Workspace {
     ) -> Option<ClipId> {
         let first = self.rate_from_first(&[]);
         let new_rate = first.as_ref().map(|(rate, _)| *rate);
-        let edit = placed(self.sequence(), new_rate, at, generator, seconds)?;
+        let media = self.project.media();
+        let edit = placed(self.sequence(), media, new_rate, at, generator, seconds)?;
         let clip = *self.apply_edit(edit, cx)?.clips.first()?;
         if let Some((rate, like)) = first {
             let rate = crate::timecode::rate_label(rate);
@@ -380,7 +386,7 @@ impl Workspace {
 mod tests {
     use super::*;
     use fc_core::{FrameRate, MediaId, Rational};
-    use fc_timeline::{NO_MEDIA, NewClip, Project, TrackFlags};
+    use fc_timeline::{Edge, NO_MEDIA, NewClip, Project, TrackFlags};
     use serde_json::json;
 
     fn secs(s: i64) -> Time {
@@ -563,7 +569,7 @@ mod tests {
         let main = project.add_sequence("Main", FrameRate::FPS_24);
         let seq = project.sequence(main).unwrap();
         let card = title_generator(&new_title(Template::CenteredTitle, &Fill::default()));
-        let edit = placed(seq, Some(ntsc), secs(1), card.clone(), 4).unwrap();
+        let edit = placed(seq, &[], Some(ntsc), secs(1), card.clone(), 4).unwrap();
         let made = project.apply(main, edit).unwrap();
         let seq = project.sequence(main).unwrap();
         assert_eq!(seq.frame_rate(), ntsc);
@@ -573,13 +579,50 @@ mod tests {
         assert_eq!(clip.duration, ntsc.time_of_frame(96));
         assert_eq!(project.undo_label(), Some("Add title"));
         // The next one keeps it.
-        let edit = placed(project.sequence(main).unwrap(), None, secs(0), card, 1).unwrap();
+        let seq = project.sequence(main).unwrap();
+        let edit = placed(seq, &[], None, secs(0), card, 1).unwrap();
         assert!(!matches!(edit, Edit::Batch { .. }));
         assert!(project.undo() && project.undo_label().is_none());
         assert_eq!(
             project.sequence(main).unwrap().frame_rate(),
             FrameRate::FPS_24
         );
+    }
+
+    /// Between two titles made before there was footage, a third fits as it did at their rate.
+    #[test]
+    fn a_title_that_changes_the_rate_goes_between_the_ones_that_move() {
+        let (old, new) = (FrameRate::FPS_24, FrameRate::new(30_000, 1001));
+        for gap in 90..102 {
+            // With an empty track above V1 for them.
+            let (mut project, main) = (crate::demo::empty(), 0);
+            assert_eq!(project.sequence(main).unwrap().frame_rate(), old);
+            let card = || title_generator(&new_title(Template::CenteredTitle, &Fill::default()));
+            let add = |p: &mut Project, rate, at, seconds| {
+                let edit = placed(p.sequence(main).unwrap(), &[], rate, at, card(), seconds);
+                p.apply(main, edit.unwrap()).unwrap().clips[0]
+            };
+            let end = old.time_of_frame(gap);
+            let first = add(&mut project, None, secs(0), 4);
+            let trim = Edit::Trim {
+                clip: first,
+                edge: Edge::Out,
+                delta: end - secs(4),
+                with_linked: false,
+            };
+            project.apply(main, trim).unwrap();
+            let last = add(&mut project, None, end + secs(4), 4);
+            let moved = project.sequence(main).unwrap().at_frame_rate(new, &[]);
+            let moved = moved.unwrap();
+            let middle = add(&mut project, Some(new), end, 4);
+            let seq = project.sequence(main).unwrap();
+            let clip = |id| seq.clip(id).unwrap();
+            assert_eq!(seq.clip(last), moved.clip(last), "{gap}: whole");
+            let track = seq.track_of(first).unwrap().id();
+            let fits = clip(middle).timeline_end() <= clip(last).timeline_start;
+            assert_eq!(seq.track_of(middle).unwrap().id() == track, fits, "{gap}");
+            assert_eq!(clip(middle).timeline_start, clip(first).timeline_end());
+        }
     }
 
     #[test]
