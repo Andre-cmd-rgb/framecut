@@ -153,7 +153,8 @@ pub struct WriterSpec {
     pub video: VideoEncoding,
     pub audio: Option<AudioEncoding>,
     /// Put the index at the front of MP4 and MOV files so players can start before the whole
-    /// file has arrived. Costs one extra pass over the file in [`MediaWriter::finish`].
+    /// file has arrived. Unless [`EncodePreferences::pictures`] says how many come, that costs
+    /// one extra pass over the file in [`MediaWriter::finish`].
     pub fast_start: bool,
 }
 
@@ -169,6 +170,10 @@ pub struct EncodePreferences {
     /// Encoders not to use, by the names [`EncoderProbe`] reports: a user setting, a known
     /// bad driver, or a test simulating a missing encoder.
     pub excluded: Vec<String>,
+    /// How many pictures will be written, if known: the file takes no more, and sound for as
+    /// long. The index of a [`WriterSpec::fast_start`] file then gets its place at the front
+    /// before the first picture, and nothing has to move when the file is finished.
+    pub pictures: Option<u64>,
 }
 
 impl Default for EncodePreferences {
@@ -177,6 +182,7 @@ impl Default for EncodePreferences {
             hardware: HardwarePreference::Prefer,
             max_threads: 0,
             excluded: Vec::new(),
+            pictures: None,
         }
     }
 }
@@ -299,15 +305,27 @@ pub struct WriteSummary {
 
 /// Writes one file. Dropping a writer without calling [`MediaWriter::finish`] abandons the
 /// file: its contents are incomplete and the caller deletes it.
+///
+/// A file never lacks something silently. A picture or sound that is refused before anything
+/// was done with it (a wrong size, a time that doesn't fit) is [`MediaError::Unsupported`],
+/// and the caller may go on. After any other error the file can't be completed, and every
+/// call, [`MediaWriter::finish`] included, fails. When the file itself can't be written the
+/// error is [`MediaError::Io`], with the kind [`std::io::ErrorKind::StorageFull`] for a full
+/// disk.
 pub trait MediaWriter: Send + Debug {
     fn info(&self) -> &WriterInfo;
     /// Encodes one picture shown from `pts` (output time, starting at zero) until the next
-    /// picture. Times must increase; they are rounded to the nearest frame tick.
+    /// picture. Times must increase, by a frame at least; they are rounded to the nearest one.
     fn write_video(&mut self, pts: Time, picture: Rgba16Picture<'_>) -> Result<(), MediaError>;
     /// Appends interleaved samples in the spec's audio format. Audio is continuous from time
     /// zero; write it as video progresses so the file interleaves well.
     fn write_audio(&mut self, samples: &[f32]) -> Result<(), MediaError>;
-    /// Flushes the encoders, writes the index and closes the file.
+    /// Uses up to `threads` threads from the next picture on where it can: to convert
+    /// pictures. An open encoder keeps the ones it was given
+    /// ([`EncodePreferences::max_threads`]). The file comes out the same.
+    fn set_threads(&mut self, threads: u16);
+    /// Flushes the encoders, writes the index and closes the file. Fails when the encoder
+    /// left out a picture.
     fn finish(self: Box<Self>) -> Result<WriteSummary, MediaError>;
 }
 

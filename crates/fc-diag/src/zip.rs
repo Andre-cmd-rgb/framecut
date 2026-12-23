@@ -214,7 +214,10 @@ mod tests {
         assert!(files[2].1.is_empty());
         // The first local header carries the UTC time as an extended timestamp.
         let extra = &bytes[30 + "README.txt".len()..][..EXTRA_LEN];
-        assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]) as usize, EXTRA_LEN);
+        assert_eq!(
+            u16::from_le_bytes([bytes[28], bytes[29]]) as usize,
+            EXTRA_LEN
+        );
         assert_eq!(extra[..5], [0x55, 0x54, 5, 0, 1]);
         assert_eq!(
             u32::from_le_bytes(extra[5..].try_into().unwrap()),
@@ -246,7 +249,8 @@ mod tests {
         let when = crate::time::unix_millis(std::time::SystemTime::now());
         let mut z = ZipWriter::new(io::BufWriter::new(out), when);
         z.add("README.txt", b"hello\r\n").unwrap();
-        z.add("logs/día 1 映画.log", "ünïcode\n".as_bytes()).unwrap();
+        z.add("logs/día 1 映画.log", "ünïcode\n".as_bytes())
+            .unwrap();
         z.add("empty.txt", b"").unwrap();
         let binary: Vec<u8> = (0..=255u8).cycle().take(300_001).collect();
         z.add("crash-dumps/x.dmp", &binary).unwrap();

@@ -6,7 +6,8 @@
 //!   (`fc-render/shaders/grade.wgsl`, translated to HLSL at build time), and composites
 //!   frame plans (layers, transitions, titles) through `composite.wgsl` appended to it.
 //! - [`Viewer`]: a child window with its own flip-model swap chain, placed over the app's
-//!   viewer area, so video presentation never waits on UI redraws.
+//!   viewer area, so video presentation never waits on UI redraws. It alone draws safe-area
+//!   guides over the picture ([`Viewer::set_guides`]).
 //!
 //! # Compositing
 //!
@@ -23,7 +24,15 @@
 //! `target`, `prepare_plan` and `set_on_target_change`), and for export
 //! [`Renderer::begin_plan_rgba16`] with [`Renderer::finish_rgba16`].
 //!
-//! On other platforms only [`GRADE_HLSL`] and [`COMPOSITE_HLSL`] are built (the shader
+//! # Losing the device
+//!
+//! A driver update, a hung GPU or an unplugged adapter ends a device for good. The device
+//! says so (`fc_media::GpuDevice::lost`), whoever finds out first: a failed draw, or its own
+//! notice while nothing is drawn. The sinks then replace device, renderer and swap chain and
+//! call the target listener; frames, decoders and plans of the old device are the engine's to
+//! make anew ([`Viewer::set_on_target_change`]).
+//!
+//! On other platforms only [`GRADE_HLSL`], [`COMPOSITE_HLSL`] and [`FILLS_HLSL`] are built (the shader
 //! translation and its portability checks run everywhere); their adapters live in their own
 //! crates.
 
@@ -45,6 +54,15 @@ pub mod composite_entry_points {
     include!(concat!(env!("OUT_DIR"), "/composite_entry_points.rs"));
 }
 
+/// The shader for flat rectangles over the viewer's picture (`fills.wgsl`) translated to HLSL
+/// by `build.rs`. Register: `b0`, for the vertex shader.
+pub const FILLS_HLSL: &str = include_str!(concat!(env!("OUT_DIR"), "/fills.hlsl"));
+
+/// Entry point names in [`FILLS_HLSL`].
+pub mod fills_entry_points {
+    include!(concat!(env!("OUT_DIR"), "/fills_entry_points.rs"));
+}
+
 #[cfg(windows)]
 mod assets;
 #[cfg(windows)]
@@ -52,11 +70,23 @@ mod composite;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod fills;
+#[cfg(windows)]
 mod offscreen;
+#[cfg(windows)]
+mod pair;
+#[cfg(all(test, windows))]
+mod playback_tests;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
+mod sink;
+#[cfg(all(test, windows))]
+mod testing;
+#[cfg(windows)]
 mod viewer;
+#[cfg(windows)]
+mod watch;
 
 #[cfg(windows)]
 pub use composite::{Composition, FileInput, SideInput, SideInputs, warm_compositing};
@@ -91,7 +121,10 @@ mod tests {
             "SamplerState samp : register(s5)",
         ];
         for decl in grade {
-            assert!(GRADE_HLSL.contains(decl), "`{decl}` missing from the translated shader");
+            assert!(
+                GRADE_HLSL.contains(decl),
+                "`{decl}` missing from the translated shader"
+            );
         }
         // The compositing passes add side B, the composite parameters, the titles and the
         // accumulator, as fc-render's crate docs list them.
@@ -107,8 +140,14 @@ mod tests {
             "accum : register(t14)",
         ];
         for decl in grade.iter().chain(&composite) {
-            assert!(COMPOSITE_HLSL.contains(decl), "`{decl}` missing from the translated compositing shader");
+            assert!(
+                COMPOSITE_HLSL.contains(decl),
+                "`{decl}` missing from the translated compositing shader"
+            );
         }
+        // The rectangles of one draw, for the vertex shader.
+        assert!(FILLS_HLSL.contains("cbuffer fills : register(b0)"));
+        assert!(!FILLS_HLSL.contains("register(t") && !FILLS_HLSL.contains("register(s"));
         for hlsl in [GRADE_HLSL, COMPOSITE_HLSL] {
             assert!(!hlsl.contains("SamplerHeap") && !hlsl.contains("SamplerIndexArray"));
             assert_eq!(hlsl.matches(": register(s").count(), 1, "one sampler");
@@ -118,12 +157,22 @@ mod tests {
     #[test]
     fn the_compositing_module_names_every_entry_point() {
         use composite_entry_points as e;
-        let names = [e::VS_MAIN, e::FS_MAIN, e::VS_CANVAS, e::FS_GROUP, e::FS_GROUP_FINISH, e::FS_FINISH];
+        let names = [
+            e::VS_MAIN,
+            e::FS_MAIN,
+            e::VS_CANVAS,
+            e::FS_GROUP,
+            e::FS_GROUP_FINISH,
+            e::FS_FINISH,
+        ];
         for name in names {
             assert!(COMPOSITE_HLSL.contains(name), "{name}");
         }
         // The direct draw's entry points translate the same in both modules.
-        assert_eq!((e::VS_MAIN, e::FS_MAIN), (entry_points::VS_MAIN, entry_points::FS_MAIN));
+        assert_eq!(
+            (e::VS_MAIN, e::FS_MAIN),
+            (entry_points::VS_MAIN, entry_points::FS_MAIN)
+        );
     }
 
     /// Shader Model 5.0 compilation needs no GPU, so a translation the device would reject
@@ -133,6 +182,7 @@ mod tests {
     fn hlsl_compiles_for_shader_model_5() {
         renderer::compile(GRADE_HLSL, entry_points::VS_MAIN, "vs_5_0").unwrap();
         renderer::compile(GRADE_HLSL, entry_points::FS_MAIN, "ps_5_0").unwrap();
+        fills::compile_all().unwrap();
         let started = std::time::Instant::now();
         composite::compile_all().unwrap();
         eprintln!("compositing shaders compiled in {:?}", started.elapsed());

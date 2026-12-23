@@ -1,7 +1,8 @@
 # End-to-end test of the Windows installer (scripts/package.ps1 output): install to a Unicode
 # folder, launcher checks, the DLL diagnosis (missing, wrong and unloadable DLLs, and a missing
-# DLL never taken from PATH or the current folder), repair, a running app blocking setup,
-# update, downgrade, uninstall, and the long-path limits; and what setup must never touch: a
+# DLL never taken from PATH or the current folder), the files, versions and licenses it installs,
+# repair, a running app blocking setup, update, downgrade, uninstall, and the long-path limits;
+# and what setup must never touch: a
 # folder holding other files, a folder that isn't an installation (--dir), someone's file where
 # an update puts a new one, files behind a junction inside the installation, and another
 # program's .framecut file type. Writes PASS/FAIL lines to -Log and exits 0 when every check
@@ -10,10 +11,12 @@
 # Headless on this machine (no window opens; the app is started only where Windows refuses to
 # load it):
 #   powershell -ExecutionPolicy Bypass -File scripts/installer-test.ps1 -Work <scratch folder> -Log <file>
-# -LaunchApp also starts the app through the launcher, checks that its FFmpeg DLLs load from the
-# installation and that no ffmpeg.exe/ffprobe.exe starts, and closes it. That opens a window:
-# run it through scripts/screen.sh. scripts/sandbox-test.ps1 runs it in Windows Sandbox with
-# -LaunchApp -DefaultDir.
+# -LaunchApp also runs scripts/app-smoke.ps1 on the installation: starts the app, opens projects
+# by double click, takes screenshots (into -Shots) and closes it again. That opens windows: run
+# it through scripts/screen.sh.
+# -DefaultDir installs to the default folder and lets the app use the user's real settings and
+# data folders: for machines that are thrown away. scripts/sandbox-test.ps1 (Windows Sandbox) and
+# .github/workflows/package.yml (a fresh GitHub runner) run it with -LaunchApp -DefaultDir.
 #
 # Like a real installation it writes to HKCU (Add/Remove Programs entry, .framecut file type)
 # and the user's Start menu, and removes all of it again, also when a check fails. It refuses
@@ -25,6 +28,7 @@ param(
     [string]$Tools,
     [Parameter(Mandatory = $true)] [string]$Work,
     [string]$Log,
+    [string]$Shots,
     [switch]$LaunchApp,
     [switch]$DefaultDir
 )
@@ -261,57 +265,34 @@ try {
         Assert ($r[0] -eq 0) "launcher: $($r[1])"
     }
 
+    Test-Step 'the installation holds the programs, libraries and licenses it should' {
+        $app = @(Get-ChildItem (Join-Path $Dir 'app') -Recurse -File | ForEach-Object { $_.Name } | Sort-Object)
+        $expected = 'avcodec-63.dll', 'avformat-63.dll', 'avutil-61.dll', 'framecut.exe', 'swresample-7.dll', 'swscale-10.dll'
+        Assert (($app -join ' ') -eq ($expected -join ' ')) "app\ holds $($app -join ', ')"
+        foreach ($exe in 'Framecut.exe', 'uninstall.exe', 'app\framecut.exe') {
+            $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Dir $exe))
+            Assert ($info.ProductName -eq 'Framecut' -and $info.ProductVersion -eq $Version) "$exe says it is '$($info.ProductName)' $($info.ProductVersion)"
+        }
+        # Every file the notice points to is there and has content.
+        $notice = Get-Content (Join-Path $Dir 'licenses\NOTICE.txt') -Raw -Encoding UTF8
+        $named = @([regex]::Matches($notice, 'licenses\\([A-Za-z0-9*.-]+\.(txt|html))') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        foreach ($name in $named) {
+            $files = @(Get-ChildItem (Join-Path $Dir 'licenses') -Filter $name)
+            Assert ($files.Count -gt 0 -and @($files | Where-Object { $_.Length -lt 1000 }).Count -eq 0) "licenses\$name is missing or empty"
+        }
+        foreach ($name in 'FFmpeg-LICENSE.txt', 'GPL-3.0.txt', 'FFmpeg-SOURCE.txt', 'FFmpeg-LIBRARIES.txt', 'RUST-CRATES.txt', 'RUST-STANDARD-LIBRARY.html', 'Inter-LICENSE.txt') {
+            Assert ($name -in $named) "the notice doesn't name $name"
+        }
+    }
+
     if ($LaunchApp) {
-        # Start the launcher without waiting, and catch the app as soon as it exists: Windows
-        # loads its DLLs before any of its code runs, so their paths are known even if it stops.
-        $report = Join-Path $Work 'launcher-report.txt'
-        Remove-Item $report -ErrorAction SilentlyContinue
-        $env:FRAMECUT_LAUNCHER_REPORT = $report
-        $launcher = Start-Process -FilePath (Join-Path $Dir 'Framecut.exe') -ArgumentList '--demo' -PassThru -WorkingDirectory $Work
-        Remove-Item Env:FRAMECUT_LAUNCHER_REPORT
-        $null = $launcher.Handle
-        $app = $null
-        $modules = @()
-        $deadline = (Get-Date).AddSeconds(15)
-        while (-not $app -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 100
-            $app = Get-AppProcesses $Dir | Select-Object -First 1
+        # Start, screenshot, close, crash markers, .framecut files by double click: app-smoke.ps1.
+        Test-Step 'the installed app runs (the smoke test above)' {
+            $options = @{ Dir = $Dir; Materials = $Tools; Work = $Work; Log = $Log; Association = $true; RealData = [bool]$DefaultDir }
+            if ($Shots) { $options.Shots = $Shots }
+            & (Join-Path $PSScriptRoot 'app-smoke.ps1') @options
+            Assert ($LASTEXITCODE -eq 0) 'see the FAIL lines above'
         }
-        if ($app) {
-            # The FFmpeg DLLs are mapped once the loader has resolved the imports.
-            $until = (Get-Date).AddSeconds(5)
-            while ($modules.Count -lt 4 -and -not $app.HasExited -and (Get-Date) -lt $until) {
-                try { $modules = @($app.Modules | Where-Object { $_.ModuleName -match '^(av|sw)[a-z]+-\d+\.dll$' }) } catch { }
-                if ($modules.Count -lt 4) { Start-Sleep -Milliseconds 50; $app.Refresh() }
-            }
-        }
-        Test-Step "the app's FFmpeg DLLs load from the installation" {
-            Assert ($null -ne $app) 'no app process'
-            Assert ($modules.Count -ge 4) "saw $($modules.Count) FFmpeg DLLs before the app ended"
-            $outside = @($modules | Where-Object { -not $_.FileName.StartsWith("$Dir\app\", [StringComparison]::OrdinalIgnoreCase) })
-            Assert ($outside.Count -eq 0) "loaded from elsewhere: $($outside.FileName -join ', ')"
-            Write-Line "      FFmpeg: $(($modules | ForEach-Object { $_.ModuleName }) -join ', ')"
-        }
-        Test-Step 'the app runs and opens a window; no ffmpeg.exe or ffprobe.exe' {
-            Assert ($null -ne $app) 'no app process'
-            $deadline = (Get-Date).AddSeconds(30)
-            while (-not $app.HasExited -and $app.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline) {
-                Start-Sleep -Milliseconds 500
-                $app.Refresh()
-            }
-            if (-not $launcher.WaitForExit(15000)) { throw 'the launcher kept running' }
-            $said = if (Test-Path $report) { (Get-Content $report -Raw).Trim() } else { '' }
-            Assert (-not $app.HasExited) "the app ended; the launcher reported: $said"
-            Assert ($app.MainWindowHandle -ne 0) 'the app opened no window'
-            Assert ($said -match '^started') "launcher reported: $said"
-            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object { $_.Name -match '^ff(mpeg|probe)\.exe$' })
-            Assert ($children.Count -eq 0) 'ffmpeg.exe or ffprobe.exe started'
-        }
-        if ($app -and -not $app.HasExited) {
-            $null = $app.CloseMainWindow()
-            if (-not $app.WaitForExit(10000)) { Stop-App $Dir }
-        }
-        $null = $launcher.WaitForExit(15000)
     }
 
     $avutil = Join-Path $Dir 'app\avutil-61.dll'
@@ -361,7 +342,7 @@ try {
     }
 
     Test-Step 'a DLL missing from app\ is never taken from PATH or the current folder' {
-        # As above, but the DLL is on PATH and in the folder the app starts in: the app is
+        # As above, but the DLL is on PATH and in the folder it is started from: the app is
         # linked to look only in app\ and System32, so Windows still refuses to load it.
         $manifest = Join-Path $Dir 'manifest.txt'
         Copy-Item $manifest $Aside -Force
@@ -533,7 +514,7 @@ try {
         }
     }
 
-    if (-not $LaunchApp) {
+    if (-not ($LaunchApp -and $DefaultDir)) {  # there the app itself wrote its settings and logs
         Test-Step 'setup never touched projects, settings or caches' {
             $dataAfter = ($DataDirs | ForEach-Object { Get-Snapshot $_ }) -join "`n"
             Assert ($dataAfter -eq $dataBefore) 'the data folders changed'
@@ -568,6 +549,18 @@ try {
             Assert (-not (Test-Path $okDir)) 'folder left'
         }
     }
+
+    Test-Step 'nothing of Framecut is left on the machine' {
+        foreach ($key in $ArpKey, $ProgKey) { Assert (-not (Test-Path $key)) "$key left" }
+        Assert (-not (Test-Path $Shortcut)) 'Start menu shortcut left'
+        if (Test-Path "$ExtKey\OpenWithProgids") {
+            Assert ($null -eq (Get-ItemProperty "$ExtKey\OpenWithProgids").'Framecut.Project') 'still in Open with'
+        }
+        # The folder itself stays while it holds a user's file, which the test took out since.
+        $left = @(foreach ($d in $Dir, $Linked, $longBase) { if (Test-Path $d) { Get-ChildItem $d -Recurse -Force -File | ForEach-Object { $_.FullName } } })
+        Assert ($left.Count -eq 0) "files left: $($left -join ', ')"
+        Assert ($null -eq (Get-Process -Name framecut -ErrorAction SilentlyContinue)) 'Framecut still runs'
+    }
 } finally {
     Stop-App $Dir
     Remove-Junction (Join-Path $Dir 'licenses')
@@ -579,7 +572,7 @@ try {
     }
     if (Test-Path $OtherProgKey) { Remove-Item $OtherProgKey -Recurse -Force }
     $leftovers = @($Dir, $Aside, $Occupied, $NotInstalled, $Victim) +
-        @('linked', 'long', 'next', 'package', 'test-tools' | ForEach-Object { Join-Path $Work $_ })
+        @('linked', 'long', 'next', 'package', 'test-tools', 'smoke-data' | ForEach-Object { Join-Path $Work $_ })
     if (-not $DefaultDir) { $leftovers += Split-Path -Parent $Dir }
     foreach ($d in $leftovers) {
         if (Test-Path $d) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }

@@ -263,6 +263,7 @@ impl MediaProvider for FakeProvider {
         Ok(SourceDescription {
             path: key(path),
             container: "fake".into(),
+            photo: false,
             duration: Some(synth.duration()),
             streams: vec![
                 StreamDescription {
@@ -271,6 +272,7 @@ impl MediaProvider for FakeProvider {
                     start: Some(synth.start),
                     duration: Some(synth.duration()),
                     frame_count: None,
+                    cut_off: None,
                     codec: "pcm".into(),
                     profile: None,
                     codec_tag: None,
@@ -288,6 +290,7 @@ impl MediaProvider for FakeProvider {
                     start: None,
                     duration: None,
                     frame_count: None,
+                    cut_off: None,
                     codec: "tmcd".into(),
                     profile: None,
                     codec_tag: None,

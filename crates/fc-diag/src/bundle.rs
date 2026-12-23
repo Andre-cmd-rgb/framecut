@@ -476,7 +476,10 @@ mod tests {
                 "notes.txt"
             ]
         );
-        assert!(skipped.iter().any(|s| s.contains("huge.dmp")), "{skipped:?}");
+        assert!(
+            skipped.iter().any(|s| s.contains("huge.dmp")),
+            "{skipped:?}"
+        );
         // And the zip of it reads back with every entry.
         let dest = dir.path().join("r.zip");
         bundle.write_zip(&dest, &options).unwrap();
@@ -526,7 +529,10 @@ mod tests {
             include_crash_dumps: false,
             ..options.clone()
         });
-        assert!(skipped.is_empty(), "nothing of ours to mention: {skipped:?}");
+        assert!(
+            skipped.is_empty(),
+            "nothing of ours to mention: {skipped:?}"
+        );
     }
 
     #[test]

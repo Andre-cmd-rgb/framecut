@@ -12,7 +12,9 @@ use crate::commands;
 use crate::icons::Icon;
 use crate::recovery::{RecoveryRow, original_label};
 use crate::theme::Theme;
-use crate::ui::{TEXT_SMALL, accent_button, button, icon, icon_button, tooltip};
+use crate::ui::{
+    TEXT_SMALL, accent_button, accent_text_button, button, icon, icon_button, tooltip,
+};
 use crate::workspace::Workspace;
 
 /// The bar's own line.
@@ -52,9 +54,9 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(format!("Restore the autosaved copy of {name}"))
             .tooltip(crate::ui::action_tooltip::<commands::RestoreRecovery>(mac))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.restore_recovery_at(i, window, cx)
-            }))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.restore_recovery_at(i, window, cx)),
+            )
     }
 
     fn discard_button(
@@ -79,18 +81,21 @@ impl Workspace {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let accent = theme.accent_text;
-        button(("recovery-undo", i), "Undo", theme)
+        accent_text_button(("recovery-undo", i), "Undo", theme)
             .role(Role::Button)
             .aria_label(format!("Bring back the autosaved copy of {name}"))
-            .text_color(accent)
-            .hover(move |s| s.text_color(accent))
             .on_click(cx.listener(move |this, _, _, cx| this.undo_discard_at(i, cx)))
     }
 
     /// The buttons that end a row: Restore and Discard; Discard alone for a copy that can't be
     /// read; Undo once discarded.
-    fn row_actions(&self, i: usize, row: &RecoveryRow, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn row_actions(
+        &self,
+        i: usize,
+        row: &RecoveryRow,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let actions = div().flex().flex_none().items_center().gap_1();
         let name = row.recovery.name.as_str();
         if row.discarded {
@@ -111,7 +116,11 @@ impl Workspace {
             .on_click(cx.listener(|this, _, _, cx| this.close_recovery_bar(cx)))
     }
 
-    pub fn render_recovery_bar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_recovery_bar(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.recovery.visible() {
             return None;
         }
@@ -152,7 +161,11 @@ impl Workspace {
             line.child(text(summary)).child(div().flex_1()).child(
                 button(
                     "recovery-review",
-                    if expanded { "Review \u{25b4}" } else { "Review \u{25be}" },
+                    if expanded {
+                        "Review \u{25b4}"
+                    } else {
+                        "Review \u{25be}"
+                    },
                     theme,
                 )
                 .role(Role::Button)
@@ -202,9 +215,7 @@ impl Workspace {
                         Some(p) => text(format!("Can't be read: {p}"))
                             .max_w(px(260.))
                             .text_color(theme.error),
-                        None => text(row.when())
-                            .flex_none()
-                            .text_color(theme.text_muted),
+                        None => text(row.when()).flex_none().text_color(theme.text_muted),
                     })
                 };
                 base.child(self.row_actions(i, row, theme, cx))

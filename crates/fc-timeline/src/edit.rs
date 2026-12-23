@@ -17,11 +17,17 @@
 //! one batch, leaves a gap between the trims (which removes the transition) or an overlap
 //! (which is refused).
 
-use std::collections::HashMap;
+mod batch;
+mod moves;
+mod paste;
+mod ripple;
+
+use std::cell::LazyCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use fc_core::{ClipId, IdAllocator, MediaId, Rational, Time, TrackId};
+use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Rounding, Time, TrackId};
 
 use crate::generator::{Generator, NO_MEDIA};
 use crate::levels::{
@@ -30,9 +36,13 @@ use crate::levels::{
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackFlags, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionSpec};
 use crate::validate::{
-    check_clip_shape, check_handles, check_locks, check_operations, check_sequence, check_sync,
+    AROUND_GENERATOR, AROUND_OPERATION, check_clip_shape, check_content, check_frame_rate,
+    check_handles, check_last_clip, check_locks, check_nesting, check_operations, check_range,
+    check_sequence, check_sync,
 };
 use crate::{EditError, math};
+
+pub use paste::{Clipping, ClippingTrack};
 
 /// A source range to place on the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,11 +112,33 @@ pub enum Edit {
         at: Time,
         clip: NewClip,
     },
-    /// Places `clip` at `at`, replacing whatever was underneath on `tracks`.
+    /// Places `clip` at `at`, replacing whatever was underneath on `tracks`. Where that cuts
+    /// linked clips in two, each side stays linked on its own, unless a linked clip on another
+    /// track still plays in between (replacing only the picture keeps both of its sides linked
+    /// to the sound).
     Overwrite {
         tracks: Vec<TrackId>,
         at: Time,
         clip: NewClip,
+    },
+    /// Pastes the clips of a [`Clipping`], copied with [`Sequence::copy_clips`], as new clips:
+    /// the first of them starts at `placement`'s time and the others keep their distance from
+    /// it. They are linked among themselves as they were, and to nothing else.
+    ///
+    /// `tracks` says where the clips of each of [`Clipping::tracks`] go, in that order: onto a
+    /// track of the same kind, each another one, or (`None`) onto a new track after the others
+    /// of its kind.
+    ///
+    /// [`Placement::Overwrite`] replaces what is under each clip and leaves what is under the
+    /// gaps between them, parting linked clips as [`Edit::Overwrite`] does;
+    /// [`Placement::Insert`] first opens a gap as long as the whole clipping, as
+    /// [`Edit::Insert`] does. Refused, with nothing changed, if a clip's media is not in the
+    /// project or shorter than the clip.
+    Paste {
+        /// Shared, since edits are cloned and a clipping can hold a whole film.
+        clipping: Arc<Clipping>,
+        tracks: Vec<Option<TrackId>>,
+        placement: Placement,
     },
     /// Cuts `clip` in two at `at`. With `with_linked`, linked clips under `at` are cut too and
     /// each side stays linked on its own.
@@ -222,9 +254,13 @@ pub enum Edit {
         track: Option<TrackId>,
         with_linked: bool,
     },
-    /// Plays the same source range at `speed`. The new duration is rounded down to whole
-    /// sequence frames. With `ripple`, later material moves by the change in length, which is
-    /// refused if it would move a clip without its linked partner ([`EditError::BreaksSync`]).
+    /// Plays the same source range at `speed` from the same start; the new end is rounded down
+    /// to the start of a sequence frame. With `with_linked`, the clips linked to `clip` play at
+    /// `speed` too, and one that starts earlier or later than `clip` (a J-cut's sound) starts
+    /// earlier or later in proportion, on a sequence frame, so picture and sound stay in sync.
+    /// A clip that already plays at `speed` stays as it is. With `ripple`, later material moves
+    /// by the change in length, which is refused if it would move a clip without its linked
+    /// partner ([`EditError::BreaksSync`]).
     SetSpeed {
         clip: ClipId,
         speed: Rational,
@@ -330,6 +366,22 @@ pub enum Edit {
         clip: ClipId,
         gain: Gain,
     },
+    /// Changes the frame rate of a sequence without pictures from files: a new timeline takes
+    /// the rate of the first shot placed on it. In a [`Edit::Batch`] with that placement it is
+    /// one undo step, labelled as the placement. Titles, colors and sound that are there
+    /// already move to the nearest frames of the new rate; the in points of sound follow, so
+    /// that it is heard when it was, or up to half a frame earlier where a file would otherwise
+    /// have to start before its beginning. Refused once there are shots
+    /// ([`EditError::SequenceNotEmpty`]), whose cuts lie on the old rate's frames, and where
+    /// [`Sequence::frame_rate_is_free`] says so.
+    SetFrameRate {
+        rate: FrameRate,
+    },
+    /// [`Edit::SetFrameRate`] for a rate the user asked for. The project remembers that
+    /// ([`Sequence::frame_rate_chosen`]), also when it is the rate the sequence has.
+    ChooseFrameRate {
+        rate: FrameRate,
+    },
     /// Applies `edits` in order as one undo step, for example ripple-deleting every selected
     /// clip or splitting every track at the playhead. Each edit sees the result of the ones
     /// before it and is checked as if applied alone. If any edit is refused, the whole batch
@@ -350,6 +402,7 @@ impl Edit {
             Edit::Append { .. } => "Append",
             Edit::Insert { .. } => "Insert",
             Edit::Overwrite { .. } => "Overwrite",
+            Edit::Paste { .. } => "Paste",
             Edit::Split { .. } => "Split",
             Edit::Trim { .. } => "Trim",
             Edit::Roll { .. } => "Roll",
@@ -370,31 +423,83 @@ impl Edit {
             Edit::AddTransition { .. } => "Add transition",
             Edit::SetTransition { .. } => "Change transition",
             Edit::RemoveTransition { .. } => "Remove transition",
-            Edit::PlaceGenerator { .. } | Edit::PlaceGeneratorOnNewTrack { .. } => "Add generator",
-            Edit::SetGenerator { .. } => "Change generator",
+            Edit::PlaceGenerator { generator, .. }
+            | Edit::PlaceGeneratorOnNewTrack { generator, .. } => match generator {
+                g if g.is_title() => "Add title",
+                g if g.solid_rgb().is_some() => "Add solid color",
+                _ => "Add generator",
+            },
+            Edit::SetGenerator { generator, .. } => match generator {
+                g if g.is_title() => "Change title",
+                g if g.solid_rgb().is_some() => "Change solid color",
+                _ => "Change generator",
+            },
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
+            Edit::SetFrameRate { .. } | Edit::ChooseFrameRate { .. } => FRAME_RATE_LABEL,
             // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
-            Edit::Batch { edits } => match edits.split_first() {
-                Some((first, rest)) if rest.iter().all(|e| e.label() == first.label()) => {
-                    first.label()
-                }
-                _ => "Edits",
-            },
+            Edit::Batch { edits } => batch_label(edits, Edit::label),
         }
+    }
+
+    /// [`Edit::label`] of this edit made to `seq`: an opacity or a gain that stays while its
+    /// fades change is a change of the fades.
+    pub(crate) fn label_on(&self, seq: &Sequence) -> &'static str {
+        let same_value = match self {
+            Edit::SetOpacity { clip, opacity } => seq
+                .clip(*clip)
+                .is_some_and(|c| c.opacity().value.to_bits() == opacity.value.to_bits()),
+            Edit::SetGain { clip, gain } => seq
+                .clip(*clip)
+                .is_some_and(|c| c.gain().db.to_bits() == gain.db.to_bits()),
+            Edit::Batch { edits } => return batch_label(edits, |e| e.label_on(seq)),
+            _ => false,
+        };
+        if same_value {
+            "Change fade"
+        } else {
+            self.label()
+        }
+    }
+}
+
+const FRAME_RATE_LABEL: &str = "Change frame rate";
+
+/// The label all of `edits` share. The frame rate a first placement sets and the tracks made for
+/// it are part of that placement, and the transitions between clips moved one by one, made
+/// again, of the move.
+fn batch_label(edits: &[Edit], label: impl Fn(&Edit) -> &'static str) -> &'static str {
+    let moves = matches!(edits.first(), Some(Edit::Move { .. }));
+    let places = matches!(
+        edits.last(),
+        Some(Edit::Append { .. } | Edit::Insert { .. } | Edit::Overwrite { .. })
+    );
+    let part = |e: &&Edit| match e {
+        Edit::SetFrameRate { .. } => true,
+        Edit::AddTrack { .. } => places,
+        Edit::AddTransition { .. } => moves,
+        _ => false,
+    };
+    let mut labels = edits.iter().filter(|e| !part(e)).map(label);
+    match labels.next() {
+        Some(first) if labels.all(|l| l == first) => first,
+        None if !edits.is_empty() => FRAME_RATE_LABEL,
+        _ => "Edits",
     }
 }
 
 /// IDs created by an applied edit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Created {
-    /// New clips: placed clips in the order of the edit's `tracks`, or the right-hand pieces
-    /// of a split (the named clip's first). A batch lists each edit's clips in turn.
+    /// New clips: placed clips in the order of the edit's `tracks` (pasted ones track by
+    /// track), or the right-hand pieces of a split (the named clip's first). A batch lists each
+    /// edit's clips in turn.
     pub clips: Vec<ClipId>,
-    /// The track [`Edit::AddTrack`] or [`Edit::PlaceGeneratorOnNewTrack`] added; in a batch,
-    /// the last one added.
+    /// The track [`Edit::AddTrack`], [`Edit::PlaceGeneratorOnNewTrack`] or [`Edit::Paste`]
+    /// added; the last one, if a paste or a batch added more.
     pub track: Option<TrackId>,
-    /// Transitions [`Edit::AddTransition`] added: the named cut's first, then the linked ones.
+    /// Transitions [`Edit::AddTransition`] added, the named cut's first, then the linked ones;
+    /// or those [`Edit::Paste`] brought along.
     pub transitions: Vec<TransitionId>,
     /// Transitions the edit removed: those [`Edit::RemoveTransition`] named, those on a track
     /// [`Edit::RemoveTrack`] removed, and those whose clips no longer meet after the edit.
@@ -447,15 +552,152 @@ pub(crate) fn apply_checked(
         created
             .removed_transitions
             .extend(work.reconcile_transitions());
-        work.normalize_links();
+        if links_changed(old, &work) {
+            work.normalize_links();
+        }
         check_locks(old, &work)?;
-        check_sequence(&work, media)?;
+        let known = LazyCell::new(|| media.iter().map(|m| m.id).collect::<HashSet<_>>());
+        check_sequence(Some(old), &work, |id| known.contains(id))?;
         check_handles(old, &work, media)?;
         if let Some(named) = rippled(old, edit)? {
             check_sync(old, &work, &named)?;
         }
     }
     Ok((work, created))
+}
+
+/// What [`apply_checked`] does, for a step of a batch that only sets values of one clip or puts
+/// clips after all others on their tracks: made in `cx.seq` itself, and only those clips need a
+/// look, so thousands of such steps don't copy and check the film thousands of times. `None`
+/// for any other edit, and where a locked or missing track may refuse it. On an error `cx.seq` may have
+/// changed; the batch discards it.
+fn apply_in_place(cx: &mut Cx<'_>, edit: &Edit) -> Result<Option<Created>, EditError> {
+    match edit {
+        Edit::SetOperations { clip, .. }
+        | Edit::SetGenerator { clip, .. }
+        | Edit::SetOpacity { clip, .. }
+        | Edit::SetGain { clip, .. } => {
+            let Ok((ti, ci)) = cx.seq.locate(*clip) else {
+                return Ok(None);
+            };
+            if cx.seq.tracks[ti].locked {
+                return Ok(None);
+            }
+            let created = apply(cx, edit)?;
+            let track = &cx.seq.tracks[ti];
+            check_content(track, &track.clips[ci], |id| {
+                find_media(cx.media, *id).is_ok()
+            })?;
+            Ok(Some(created))
+        }
+        Edit::Append { tracks, .. }
+        | Edit::PlaceGenerator {
+            tracks,
+            placement: Placement::Append,
+            ..
+        } => {
+            let Ok(targets) = cx.seq.target_tracks(tracks) else {
+                return Ok(None);
+            };
+            if targets.iter().any(|&ti| cx.seq.tracks[ti].locked) {
+                return Ok(None);
+            }
+            let created = apply(cx, edit)?;
+            for ti in targets {
+                check_last_clip(&cx.seq.tracks[ti], |id| find_media(cx.media, *id).is_ok())?;
+            }
+            Ok(Some(created))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What `edits`, all [`Edit::AddTransition`], do one after the other, in one pass over the
+/// sequence and checked once: a transition on every cut of a film would copy and check the
+/// film for each. They only ever add, so if all are valid in the end each was. `None`, with
+/// nothing changed, if one isn't: made one by one, they tell which and why.
+fn add_transitions(cx: &mut Cx<'_>, edits: &[Edit]) -> Option<Created> {
+    let (mut work, mut ids) = (cx.seq.clone(), cx.ids.clone());
+    let mut places: HashMap<ClipId, (usize, usize)> = HashMap::new();
+    // The cuts between linked clips by their groups, in track order.
+    let mut linked: HashMap<(LinkGroup, LinkGroup), Vec<(usize, usize)>> = HashMap::new();
+    // The clips with a transition at their out point, and at their in point.
+    let (mut outs, mut ins) = (HashSet::new(), HashSet::new());
+    for (ti, track) in cx.seq.tracks.iter().enumerate() {
+        places.extend(
+            track
+                .clips
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| (c.id, (ti, ci))),
+        );
+        outs.extend(track.transitions.iter().map(|tr| tr.from));
+        ins.extend(track.transitions.iter().map(|tr| tr.to));
+        for (ci, pair) in track.clips.windows(2).enumerate() {
+            if let (Some(a), Some(b)) = (pair[0].link, pair[1].link)
+                && pair[0].try_end().ok()? == pair[1].timeline_start
+            {
+                linked.entry((a, b)).or_default().push((ti, ci));
+            }
+        }
+    }
+    let mut added = Vec::new();
+    for edit in edits {
+        let Edit::AddTransition {
+            clip,
+            transition,
+            with_linked,
+        } = edit
+        else {
+            return None;
+        };
+        transition.check().ok()?;
+        let &(ti, ci) = places.get(clip)?;
+        cx.seq.next_adjacent(ti, ci).ok()??;
+        let clips = &cx.seq.tracks[ti].clips;
+        let groups = clips[ci].link.zip(clips[ci + 1].link);
+        let partners = groups.filter(|_| *with_linked).and_then(|g| linked.get(&g));
+        let partners = partners.into_iter().flatten();
+        let partners = partners.filter(|(tj, _)| *tj != ti);
+        for (n, &(tj, cj)) in std::iter::once(&(ti, ci)).chain(partners).enumerate() {
+            let clips = &cx.seq.tracks[tj].clips;
+            let (from, to) = (clips[cj].id, clips[cj + 1].id);
+            if n > 0 && outs.contains(&from) {
+                continue;
+            }
+            if !outs.insert(from) || !ins.insert(to) {
+                return None;
+            }
+            let id = new_transition_id(&mut ids);
+            let made = Transition::new(id, from, to, transition);
+            work.track_mut(tj).transitions.push(made);
+            added.push(id);
+        }
+    }
+    for ti in 0..work.tracks.len() {
+        if !Arc::ptr_eq(&work.tracks[ti], &cx.seq.tracks[ti]) {
+            work.track_mut(ti).sort_transitions();
+        }
+    }
+    check_locks(cx.seq, &work).ok()?;
+    let known: HashSet<MediaId> = cx.media.iter().map(|m| m.id).collect();
+    check_sequence(Some(cx.seq), &work, |id| known.contains(id)).ok()?;
+    check_handles(cx.seq, &work, cx.media).ok()?;
+    (*cx.seq, *cx.ids) = (work, ids);
+    Some(Created {
+        transitions: added,
+        ..Created::default()
+    })
+}
+
+/// Whether a clip was added, removed, reordered or linked otherwise. A link group can only
+/// have become lonely if so: every edit and loading leave none.
+fn links_changed(old: &Sequence, new: &Sequence) -> bool {
+    old.tracks.len() != new.tracks.len()
+        || old.tracks.iter().zip(&new.tracks).any(|(a, b)| {
+            !Arc::ptr_eq(a, b)
+                && !(a.clips.iter().map(|c| c.link)).eq(b.clips.iter().map(|c| c.link))
+        })
 }
 
 /// For an edit that ripples later material, the clips it changes on purpose (which may move
@@ -487,6 +729,11 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         }
         Edit::Insert { tracks, at, clip } => Placed::file(clip).insert(cx, tracks, *at),
         Edit::Overwrite { tracks, at, clip } => Placed::file(clip).overwrite(cx, tracks, *at),
+        Edit::Paste {
+            clipping,
+            tracks,
+            placement,
+        } => clipping.paste(cx, tracks, *placement),
         Edit::PlaceGenerator {
             tracks,
             placement,
@@ -630,17 +877,17 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             if clips.is_empty() {
                 return Err(EditError::NoTarget);
             }
-            let mut doomed = Vec::new();
-            for &id in clips {
-                for member in cx.seq.with_partners(id, *with_linked)? {
-                    if !doomed.contains(&member) {
-                        doomed.push(member);
-                    }
+            let named = cx.seq.existing_clips(clips)?;
+            let groups: HashSet<LinkGroup> = (named.iter().filter(|_| *with_linked))
+                .filter_map(|(_, c)| c.link)
+                .collect();
+            let clips: HashSet<ClipId> = clips.iter().copied().collect();
+            let doomed =
+                |c: &Clip| clips.contains(&c.id) || c.link.is_some_and(|g| groups.contains(&g));
+            for ti in 0..cx.seq.tracks.len() {
+                if cx.seq.tracks[ti].clips.iter().any(doomed) {
+                    cx.seq.track_mut(ti).clips.retain(|c| !doomed(c));
                 }
-            }
-            for id in doomed {
-                let (ti, ci) = cx.seq.locate(id)?;
-                cx.seq.track_mut(ti).clips.remove(ci);
             }
             Ok(Created::default())
         }
@@ -727,21 +974,16 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             let members = cx.seq.with_partners(*clip, *with_linked)?;
             let (pti, pci) = cx.seq.locate(*clip)?;
-            let old_end = cx.seq.tracks[pti].clips[pci].try_end()?;
-            let rate = cx.seq.frame_rate.as_rational();
+            let named = &cx.seq.tracks[pti].clips[pci];
+            let (start, old_end) = (named.timeline_start, named.try_end()?);
             let mut touched = Vec::new();
             for id in &members {
                 let (ti, ci) = cx.seq.locate(*id)?;
-                let mut c = cx.seq.tracks[ti].clips[ci].clone();
-                let exact = math::div(math::mul(c.duration, c.speed)?, *speed)?;
-                let frames = math::mul(exact, rate)?.seconds().floor();
-                if frames < 1 {
-                    return Err(EditError::EmptyClip);
+                let c = &cx.seq.tracks[ti].clips[ci];
+                if c.speed != *speed {
+                    let c = retimed(c, *speed, start, cx.seq.frame_rate)?;
+                    cx.seq.track_mut(ti).clips[ci] = c;
                 }
-                c.duration = math::div(Time::from_secs_int(frames), rate)?;
-                c.speed = *speed;
-                check_clip_shape(&c)?;
-                cx.seq.track_mut(ti).clips[ci] = c;
                 touched.push(ti);
             }
             if *ripple {
@@ -784,6 +1026,19 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             }
             Ok(Created::default())
         }
+        Edit::SetFrameRate { rate } => {
+            check_frame_rate(*rate)?;
+            if cx.seq.frame_rate != *rate {
+                cx.seq.change_rate(*rate, cx.media)?;
+                cx.seq.frame_rate_chosen = Some(false);
+            }
+            Ok(Created::default())
+        }
+        Edit::ChooseFrameRate { rate } => {
+            apply(cx, &Edit::SetFrameRate { rate: *rate })?;
+            cx.seq.frame_rate_chosen = Some(true);
+            Ok(Created::default())
+        }
         Edit::RenameTrack { track, name } => {
             let ti = cx.seq.track_index(*track)?;
             let name = name.as_deref().filter(|n| !n.is_empty());
@@ -823,9 +1078,12 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
         }
         Edit::SetOperations { clip, operations } => {
             check_operations(*clip, operations)?;
+            for op in operations {
+                check_nesting(&op.params, AROUND_OPERATION)?;
+            }
             let (ti, ci) = cx.seq.locate(*clip)?;
             if cx.seq.tracks[ti].clips[ci].operations != *operations {
-                cx.seq.track_mut(ti).clips[ci].operations = operations.clone();
+                cx.seq.track_mut(ti).clips[ci].operations = operations.clone().into();
             }
             Ok(Created::default())
         }
@@ -898,6 +1156,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
                 return Err(EditError::NotAGenerator(*clip));
             }
             generator.check()?;
+            check_nesting(&generator.params, AROUND_GENERATOR)?;
             if current.as_ref() != Some(generator) {
                 cx.seq.track_mut(ti).clips[ci].generator = Some(generator.clone());
             }
@@ -914,18 +1173,7 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             cx.seq.set_level(*clip, TrackKind::Audio, &GAIN, &level)?;
             Ok(Created::default())
         }
-        Edit::Batch { edits } => {
-            if edits.is_empty() {
-                return Err(EditError::NoTarget);
-            }
-            let mut created = Created::default();
-            for edit in edits {
-                let (next, step) = apply_checked(cx.seq, cx.ids, cx.media, edit)?;
-                *cx.seq = next;
-                created.extend(step);
-            }
-            Ok(created)
-        }
+        Edit::Batch { edits } => batch::apply_all(cx, edits),
     }
 }
 
@@ -956,10 +1204,14 @@ fn find_media(media: &[MediaRef], id: MediaId) -> Result<&MediaRef, EditError> {
 
 /// `start..end` must lie inside the media when its duration is known.
 fn check_source(media: &[MediaRef], id: MediaId, start: Time, end: Time) -> Result<(), EditError> {
-    let m = find_media(media, id)?;
-    if start.is_negative() || m.duration.is_some_and(|d| end > d) {
+    check_inside(find_media(media, id)?, start, end)
+}
+
+/// [`check_source`] for media at hand.
+fn check_inside(media: &MediaRef, start: Time, end: Time) -> Result<(), EditError> {
+    if start.is_negative() || media.duration.is_some_and(|d| end > d) {
         return Err(EditError::OutsideMedia {
-            media: id,
+            media: media.id,
             start,
             end,
         });
@@ -1018,6 +1270,31 @@ fn trimmed(
     Ok(c)
 }
 
+/// `c` playing at `speed`, its edges as much closer to or farther from `origin` as that makes
+/// them, on the frame grid of a sequence at `rate`: the end moves back to a frame start, and a
+/// start other than `origin` on to one, showing what plays there. So clips that lined up or met
+/// at `origin` before still do, to the frame, and no change of speed makes times finer than a
+/// frame.
+fn retimed(c: &Clip, speed: Rational, origin: Time, rate: FrameRate) -> Result<Clip, EditError> {
+    let place = |t: Time| {
+        let played = math::mul(math::sub(t, origin)?, c.speed)?;
+        let t = math::add(origin, math::div(played, speed)?)?;
+        check_range(t).map(|()| t)
+    };
+    let (start, end) = (place(c.timeline_start)?, place(c.try_end()?)?);
+    let frame = |t: Time, rounding| rate.time_of_frame(rate.frame_at(t, rounding));
+    let mut c = c.clone();
+    c.speed = speed;
+    if c.timeline_start != origin {
+        c.timeline_start = frame(start, Rounding::Up);
+        let skipped = math::mul(math::sub(c.timeline_start, start)?, speed)?;
+        c.source_in = math::add(c.source_in, skipped)?;
+    }
+    c.duration = math::sub(frame(end, Rounding::Down), c.timeline_start)?;
+    check_clip_shape(&c)?;
+    Ok(c)
+}
+
 /// Advances both source edges by the same amount, keeping the duration.
 fn slipped(old: &Clip, delta: Time, media: &[MediaRef]) -> Result<Clip, EditError> {
     let mut c = old.clone();
@@ -1071,7 +1348,10 @@ impl<'a> Placed<'a> {
         let targets = cx.seq.target_tracks(tracks)?;
         let clip = &self.clip;
         match self.generator {
-            Some(generator) => generator.check()?,
+            Some(generator) => {
+                generator.check()?;
+                check_nesting(&generator.params, AROUND_GENERATOR)?;
+            }
             None => {
                 find_media(cx.media, clip.media)?;
             }
@@ -1116,18 +1396,7 @@ impl<'a> Placed<'a> {
     fn insert(&self, cx: &mut Cx<'_>, tracks: &[TrackId], at: Time) -> Result<Created, EditError> {
         let targets = self.targets(cx, tracks)?;
         check_time(at)?;
-        let ripple = cx.seq.ripple_tracks(&targets, at)?;
-        let mut groups = Vec::new();
-        for &ti in &ripple {
-            if let Some(ci) = cx.seq.tracks[ti].spanning(at)? {
-                groups.extend(cx.seq.tracks[ti].clips[ci].link);
-                cx.seq.split_clip(ti, ci, at, cx.ids)?;
-            }
-        }
-        cx.seq.regroup(&groups, at, cx.ids);
-        for &ti in &ripple {
-            cx.seq.shift_from(ti, at, self.clip.duration, &[])?;
-        }
+        cx.seq.open_gap(&targets, at, self.clip.duration, cx.ids)?;
         self.place(cx, &targets, at)
     }
 
@@ -1141,9 +1410,14 @@ impl<'a> Placed<'a> {
         let targets = self.targets(cx, tracks)?;
         check_time(at)?;
         let end = math::add(at, self.clip.duration)?;
+        let mut parted = Vec::new();
         for &ti in &targets {
-            cx.seq.clear_range(ti, at, end, cx.ids)?;
+            parted.extend(
+                cx.seq
+                    .clear_ranges(ti, std::slice::from_ref(&(at..end)), cx.ids)?,
+            );
         }
+        cx.seq.part_groups(parted, cx.ids)?;
         self.place(cx, &targets, at)
     }
 
@@ -1428,7 +1702,7 @@ impl Sequence {
             return Err(EditError::InvalidFade { clip: id });
         }
         let mut operations = clip.operations.clone();
-        level_kind.write(&mut operations, level);
+        operations.edit(|list| level_kind.write(list, level));
         if operations != clip.operations {
             self.track_mut(ti).clips[ci].operations = operations;
         }
@@ -1460,7 +1734,11 @@ impl Sequence {
                 continue;
             }
             let track = self.track_mut(ti);
-            track.transitions.retain(|tr| !gone.contains(&tr.id));
+            // Both are in the same order, so one pass takes them out.
+            let mut next = gone.iter().peekable();
+            track
+                .transitions
+                .retain(|tr| next.next_if_eq(&&tr.id).is_none());
             track.sort_transitions();
             removed.extend(gone);
         }
@@ -1491,6 +1769,13 @@ impl Sequence {
         Ok(out)
     }
 
+    /// The tracks on which [`Edit::Insert`] into `tracks` at `at` splits the clip there and moves
+    /// later ones: `tracks`, and those of clips linked to one that ends later, and so on.
+    pub fn moved_by_insert(&self, tracks: &[TrackId], at: Time) -> Result<Vec<TrackId>, EditError> {
+        let moved = self.ripple_tracks(&self.target_tracks(tracks)?, at)?;
+        Ok(moved.into_iter().map(|ti| self.tracks[ti].id).collect())
+    }
+
     /// (track index, clip index) of clip `id`.
     fn locate(&self, id: ClipId) -> Result<(usize, usize), EditError> {
         self.tracks
@@ -1500,8 +1785,20 @@ impl Sequence {
             .ok_or(EditError::NoSuchClip(id))
     }
 
+    /// [`Sequence::clips_of`], refused if one doesn't exist.
+    fn existing_clips(&self, ids: &[ClipId]) -> Result<Vec<(&Track, &Clip)>, EditError> {
+        let there = self.clips_of(ids);
+        if there.len() < ids.len() {
+            let found: HashSet<ClipId> = there.iter().map(|(_, c)| c.id).collect();
+            if let Some(gone) = ids.iter().find(|id| !found.contains(id)) {
+                return Err(EditError::NoSuchClip(*gone));
+            }
+        }
+        Ok(there)
+    }
+
     /// Copy-on-write access to a track.
-    fn track_mut(&mut self, ti: usize) -> &mut Track {
+    pub(crate) fn track_mut(&mut self, ti: usize) -> &mut Track {
         Arc::make_mut(&mut self.tracks[ti])
     }
 
@@ -1649,7 +1946,8 @@ impl Sequence {
         }
     }
 
-    /// Moves clips on track `ti` that start at or after `from` by `delta`, except `keep`.
+    /// Moves clips on track `ti` that start at or after `from` by `delta`, except `keep`. Keeps
+    /// their order, so the sequence check refuses one that would leap over a clip that stays.
     fn shift_from(
         &mut self,
         ti: usize,
@@ -1666,7 +1964,6 @@ impl Sequence {
             c.timeline_start = math::add(c.timeline_start, delta)?;
             check_time(c.timeline_start)?;
         }
-        track.clips.sort_by_key(|c| c.timeline_start);
         Ok(())
     }
 
@@ -1720,61 +2017,125 @@ impl Sequence {
         }
     }
 
-    /// Removes material in `a..b` from track `ti`, trimming or splitting clips that cross it.
-    /// Edges made at `a` and `b` have no fades; a clip cut in two hands the transition at its
-    /// out point to the right piece.
-    fn clear_range(
+    /// After clips were cut in two by the holes `parted`, each with their link group: both sides
+    /// of a hole stay linked on their own, as after a split, unless a clip of the group still
+    /// plays there (the sound under a replaced picture) and holds them together.
+    fn part_groups(
         &mut self,
-        ti: usize,
-        a: Time,
-        b: Time,
+        parted: Vec<(LinkGroup, Range<Time>)>,
         ids: &mut IdAllocator,
     ) -> Result<(), EditError> {
-        let clips = &self.tracks[ti].clips;
-        let mut window: Option<(usize, usize)> = None;
-        for (i, c) in clips.iter().enumerate() {
-            if c.timeline_start >= b {
-                break;
-            }
-            if c.try_end()? > a {
-                window = Some((window.map_or(i, |(first, _)| first), i + 1));
+        if parted.is_empty() {
+            return Ok(());
+        }
+        let holes = paste::shared_holes(parted);
+        let mut members: HashMap<LinkGroup, Vec<(usize, usize)>> =
+            holes.iter().map(|(g, _)| (*g, Vec::new())).collect();
+        for (ti, track) in self.tracks.iter().enumerate() {
+            for (ci, c) in track.clips.iter().enumerate() {
+                if let Some(m) = c.link.and_then(|g| members.get_mut(&g)) {
+                    m.push((ti, ci));
+                }
             }
         }
-        let Some((first, last)) = window else {
-            return Ok(());
+        for (group, holes) in holes {
+            let Some(mut members) = members.remove(&group) else {
+                continue;
+            };
+            let clip = |(ti, ci): (usize, usize)| &self.tracks[ti].clips[ci];
+            members.sort_by_key(|&m| clip(m).timeline_start);
+            // Where the members up to each one end.
+            let mut reach = Vec::with_capacity(members.len());
+            for &m in &members {
+                let end = clip(m).try_end()?;
+                reach.push(reach.last().map_or(end, |r: &Time| end.max(*r)));
+            }
+            // The last hole first, so each piece between two holes ends up linked on its own.
+            let mut right = Vec::new();
+            for hole in holes.iter().rev() {
+                let left = members.partition_point(|&(ti, ci)| {
+                    self.tracks[ti].clips[ci].timeline_start < hole.end
+                });
+                right.extend(members.drain(left..));
+                if left > 0 && reach[left - 1] > hole.start {
+                    continue;
+                }
+                let fresh = new_group(ids);
+                for (ti, ci) in right.drain(..) {
+                    self.track_mut(ti).clips[ci].link = Some(fresh);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes material in `ranges`, which are in order and don't meet, from track `ti`,
+    /// trimming or splitting clips that cross them. Edges made there have no fades; a clip cut
+    /// in two hands the transition at its out point to the last piece. Returns the link groups
+    /// of clips cut in two, each with the range that did.
+    fn clear_ranges(
+        &mut self,
+        ti: usize,
+        ranges: &[Range<Time>],
+        ids: &mut IdAllocator,
+    ) -> Result<Vec<(LinkGroup, Range<Time>)>, EditError> {
+        let mut parted = Vec::new();
+        let (Some(from), Some(to)) = (ranges.first(), ranges.last()) else {
+            return Ok(parted);
         };
+        let clips = &self.tracks[ti].clips;
+        let first = clips.partition_point(|c| c.try_end().is_ok_and(|end| end <= from.start));
+        let last = clips.partition_point(|c| c.timeline_start < to.end);
+        if first >= last {
+            return Ok(parted);
+        }
         let mut pieces = Vec::new();
-        let mut handed = None;
+        let mut handed = HashMap::new();
+        let mut next = 0;
         for c in &clips[first..last] {
             let end = c.try_end()?;
-            if c.timeline_start < a {
-                let mut left = c.clone();
-                left.duration = math::sub(a, c.timeline_start)?;
-                drop_fades(&mut left.operations, Edge::Out);
-                pieces.push(left);
-            }
-            if end > b {
-                let mut right = c.clone();
-                if c.timeline_start < a {
-                    right.id = ids.clip();
-                    handed = Some((c.id, right.id));
+            // The clip from the last range on.
+            let mut rest = c.clone();
+            let mut covered = false;
+            while let Some(r) = ranges.get(next).filter(|r| r.start < end) {
+                if r.end <= rest.timeline_start {
+                    next += 1;
+                    continue;
                 }
-                right.timeline_start = b;
-                right.duration = math::sub(end, b)?;
-                right.source_in = math::add(
-                    c.source_in,
-                    math::mul(math::sub(b, c.timeline_start)?, c.speed)?,
-                )?;
-                drop_fades(&mut right.operations, Edge::In);
-                pieces.push(right);
+                let inside = rest.timeline_start < r.start;
+                if inside {
+                    let mut left = rest.clone();
+                    left.duration = math::sub(r.start, left.timeline_start)?;
+                    drop_fades(&mut left.operations, Edge::Out);
+                    pieces.push(left);
+                }
+                if end <= r.end {
+                    covered = true;
+                    break;
+                }
+                if inside {
+                    rest.id = ids.clip();
+                    handed.insert(c.id, rest.id);
+                    parted.extend(rest.link.map(|g| (g, r.clone())));
+                }
+                let gone = math::mul(math::sub(r.end, rest.timeline_start)?, rest.speed)?;
+                rest.source_in = math::add(rest.source_in, gone)?;
+                rest.timeline_start = r.end;
+                rest.duration = math::sub(end, r.end)?;
+                drop_fades(&mut rest.operations, Edge::In);
+            }
+            if !covered {
+                pieces.push(rest);
             }
         }
         let track = self.track_mut(ti);
         track.clips.splice(first..last, pieces);
-        if let Some((old, new)) = handed {
-            track.hand_over(old, new);
+        for tr in &mut track.transitions {
+            if let Some(new) = handed.get(&tr.from) {
+                tr.from = *new;
+            }
         }
-        Ok(())
+        Ok(parted)
     }
 
     /// Clears link groups that have only one member left.

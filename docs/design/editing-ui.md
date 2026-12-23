@@ -23,7 +23,7 @@ Written against the code on 2026-12-17. Function and type names are real unless 
 | `RULER_H` | 26 px | `ui/timeline.rs` |
 | `VIDEO_ROW` / `AUDIO_ROW` | 44 / 34 px, grow up to ×1.8 (79 / 61) | `ui/timeline.rs` |
 | Clip box | top 3 px, height `row − 6`, radius 3, label strip `LABEL_H` 16 px | `ui/timeline.rs` |
-| `HEADER_W` | 116 px (changes to 164, section 6) | `ui/timeline.rs` |
+| Track header width | 164 px, 116 to 260 (section 6) | `Layout::track_header_width` in `settings.rs` |
 | `EDGE_GRAB` / `SNAP_PX` / `DRAG_START_PX` | 6 / 8 / 3 px | `ui/timeline.rs` |
 | Icon button / small button | 26 × 26, icon 15 / h 26, text 12 | `ui/mod.rs` |
 | Inspector row / slider row | 24 / 28 px; label 82 px; value box 52 × 20 | `ui/inspector.rs` |
@@ -64,9 +64,9 @@ Shown where the message is today (status bar middle). An action is a text button
 
 **C. Edit preview.** Drags need "what would this edit do" before release: the resulting sequence (to show in the viewer), `Created::removed_transitions` (to dim them) and the exact `EditError` (to stop at limits). **Missing:** `Project::preview(&self, sequence: usize, edit: &Edit) -> Result<(Sequence, Created), EditError>`, a thin public wrapper over `edit::apply_checked` that records nothing. Until it exists: `let mut p = self.project.clone(); p.apply(seq, edit)` and read `p.sequence(seq)` (tracks are shared copy-on-write, so the clone is cheap). Call it only when the frame-snapped delta changes, never on every mouse move.
 
-**D. `TextInput`.** fc-app has no text field (the palette handles keys by hand). Build one view implementing GPUI's `EntityInputHandler` so IME works (titles support Arabic). Single- or multi-line, selection, clipboard, `Enter` commits, `Esc` reverts, blur commits. Height 22 px per line, `theme.sunken` fill, 1 px `border_soft`, radius 3, 6 px horizontal padding, 12 px text; focused: 1 px `accent` border. The caret is a steady 1 px `text` line. It does not blink. Its key context is `TextInput`, which `Editor` bindings don't reach (as with the palette), so typing never edits the timeline.
+**D. `TextInput`.** One view implementing GPUI's `EntityInputHandler`, so IME works (titles support Arabic), for every text field, the palette's included. Single- or multi-line, selection, clipboard, its own undo and redo (never the project's), `Enter` commits, `Esc` reverts, blur commits. Height 22 px per line, `theme.sunken` fill, 1 px `border_soft`, radius 3, 6 px horizontal padding, 12 px text; focused: 1 px `accent` border. The caret is a steady 1 px `text` line. It does not blink. Its key context is `TextInput`, which `Editor` bindings don't reach, so typing never edits the timeline.
 
-**E. `ValueField`.** The inspector's value box made editable: drag left/right to scrub (1 step per 2 px, Shift ×0.1), double-click to type (it becomes a `TextInput`), `↑`/`↓` step while focused. Shows `accent_text` when not at its default; double-click on the row label resets. A scrub is one undo step, applied on release.
+**E. `ValueField`.** The inspector's value box made editable: drag left/right to scrub (1 step per 2 px, Shift ×0.1), double-click to type (it becomes a `TextInput`). `Tab` reaches it: `↑`/`↓` step (Shift ×0.1), `Enter` types, and presses less than a second apart are one undo step, as long as they are on the same clips and nothing else (an edit, a save, an import) comes in between. `Delete` does nothing there. Shows `accent_text` when not at its default; double-click on the row label resets. A scrub is one undo step, applied on release.
 
 **F. `Menu`.** A small popover for right-click: rows 26 px, 12 px text, shortcut keycap on the right, radius 6, `theme.bar` fill, 1 px `border`, `shadow_md`, width 220 px. `↑`/`↓`/`Enter`/`Esc`. Every row runs a command from the table (a menu is never the only way to reach an action). Position: below-right of the click, flipped to stay in the window; rule 3 if it overlaps the video.
 
@@ -113,7 +113,7 @@ Defaults: cross-dissolve, 1 s, centered. `with_linked` is always `self.tl.linked
 | `Ctrl+T` ("Transition: add cross-dissolve") | Targets, first that applies: the selected edit point; every cut between adjacent selected clips (one `Edit::Batch`); the cut nearest the playhead on the focus track (section 6) within 1 s. No target: notice `Select a cut or put the playhead near one to add a transition.` |
 | Palette | `Transition: add dip to black`, `Transition: add dip to white`, same targeting. No default keys. |
 | Right-click a cut | `Menu`: `Add cross-dissolve  Ctrl+T` · `Add dip to black` · `Add dip to white` · separator · `Select edit point  V`. On a cut that has one: `Remove transition  Del` · `Centered on cut` · `Ends at cut` · `Starts at cut` (the current one checked). |
-| Drag from the Toolbox (1.6) | While dragging a transition row, every cut within 12 px of the pointer shows a drop mark: a 3 px `accent` bar the height of the clip. Drop adds it there. Drop elsewhere does nothing. |
+| Drag from the Toolbox (1.6) | The cut nearest the pointer on the track under it, within 12 px, shows a drop mark: a 3 px `accent` bar the height of the clip, with the transition drawn as the drop would leave it (shortened or moved to one side where 1.2 says so, with its reason in the status bar). Drop adds it there, by the rules of `Ctrl+T`. Where it can't go (1.2 step 4, a locked track, the cut has one already) the bar is `error` and the status bar says why, before and after the drop. A drop on the tracks but off a cut adds nothing: `Drop a transition on a cut between two clips.` |
 
 After adding, the new transition is selected (`TimelineSelection::Transition(created.transitions[0])`) and the inspector shows it (1.4).
 
@@ -147,7 +147,7 @@ A transition is a chip across the bottom of its two clips, over `Track::transiti
 - Fill `clip_text` at 0.16, 1 px border `overlay_line`, radius 2. A 1 px vertical line at the cut, `clip_text` at 0.6.
 - Glyph, painted in a `canvas`, 1 px `clip_text` at 0.8: cross-dissolve is one diagonal from bottom-left to top-right; dip to black is a `V` whose point sits at the turn (`TransitionLayer::turn` position); dip to white is a `Λ`. On audio rows every kind draws an `╳` (crossfade) or `V` (dip, fade through silence).
 - Label inside the chip when it is at least 64 px wide (video rows only): `Dissolve 1:00`, `Dip black 1:00`, `Dip white 1:00`, 10 px, `clip_text`. A kind this build doesn't know (`TransitionKind::Other`) reads `Transition 1:00`.
-- Narrower than 9 px (zoomed out): a 3 px wide tick at the cut, chip height, `clip_text` at 0.6.
+- Narrower than 9 px (zoomed out): a 3 px wide tick at the cut, chip height, `clip_text` at 0.6. One less than 2 px from the tick before it is left out, unless it is selected or would be removed.
 
 | State | Look |
 |---|---|
@@ -206,7 +206,7 @@ To move a cut and keep its transition, the user rolls it (section 4). The notice
 
 ### 1.6 Toolbox list
 
-The media browser header on the Edit page gains a `segmented` control: `[ Media | Toolbox ]` (replacing the `Media` title; the clip count and Import button show only on Media). Toolbox is a static list, 28 px rows, 12 px text, a 14 px icon, grouped under 11 px section titles:
+The media browser header on the Edit page gains a `segmented` control: `[ Media | Toolbox ]` (replacing the `Media` title; the clip count and the import buttons show only on Media). In a panel narrower than 210 px its two halves are icons, as the import buttons need the room, and the rows leave their key to the tooltip. It opens on Media, is not saved, and an import goes back to Media. Toolbox is a static list, 28 px rows, 12 px text, a 14 px icon, grouped under 11 px section titles:
 
 ```
 ┌ [ Media | Toolbox ] ───────────┐
@@ -223,7 +223,9 @@ The media browser header on the Edit page gains a `segmented` control: `[ Media 
 └────────────────────────────────┘
 ```
 
-Rows are focusable (`↑`/`↓`), `Enter` or double-click runs the row's command with the keyboard targeting rules, and rows drag onto the timeline. Hover: `theme.hover`. Tooltip: the command label and key. No thumbnails, no search: seven rows.
+Rows are focusable (`↑`/`↓`, `Home`/`End`; the list is one stop for `Tab`), `Enter` or double-click runs the row's command with the keyboard targeting rules, and rows drag onto the timeline. Hover: `theme.hover`. Tooltip: the command label and key. A line under the rows says so: `Drag onto the timeline, or double-click to add at the playhead.` No thumbnails, no search: seven rows. `Show toolbox` opens it with the keyboard on the list.
+
+**Dragging a row.** The lanes show what a drop would do, through the same preview as every drag (0.3 C), and a drop is one undo step. Until the pointer is over a place that takes it, a label next to it (`theme.bar`, icon, name, and `Drop on a cut` or `Drop on a video track`) says what is held; the pointer itself shows whether a drop there does something. `Esc` cancels, as do another page, the palette, a menu or a dialog a key opens and another window that takes the keyboard; a drop outside the timeline does nothing, and the wheel still scrolls and zooms the timeline. Built in `ui/timeline/tool_drag.rs`.
 
 ---
 
@@ -231,19 +233,18 @@ Rows are focusable (`↑`/`↓`), `Enter` or double-click runs the row's command
 
 Model: `Edit::PlaceGenerator { tracks, placement, generator, duration }`, `Edit::SetGenerator { clip, generator }`, `Generator::title(fc_titles::FORMAT_VERSION, spec.to_value())`, `TitleSpec::from_value(clip.generator.params)`, `Generator::solid_color(rgb)`, `Clip::is_generator()`, `fc_titles::{Template, TitleLine, Align, Color, SafeArea, Backing, Shadow, layout, safe_rect, render, TitleCache}`.
 
-Depends on the engine drawing titles in the viewer ("Compositing in playback" in `TODO.md`). Until it does, the inspector shows a preview tile (2.3) so the editor is usable and testable on its own.
+The viewer draws titles like every other layer, so it is the preview while one is edited.
 
 ### 2.1 Adding a title
 
 Commands (palette and Toolbox rows): `Title: add title`, `Title: add lower third`, `Title: add place and date`, `Clip: add solid color`.
 
-- **Where:** at the playhead, on the lowest video track above V1 that is empty over `[playhead, playhead + duration)` and not locked. None: add a track on top first.
-- **Edit:** `Edit::PlaceGenerator { tracks: vec![track], placement: Placement::Overwrite(playhead), generator, duration }`. Duration 4 s for titles, 5 s for a solid color, snapped to frames.
+- **Where:** at the playhead, on the lowest video track above V1 that is empty over `[playhead, playhead + duration)`, shown and not locked. None: a new track on top.
+- **Edit:** `Edit::PlaceGenerator { tracks: vec![track], placement: Placement::Overwrite(playhead), generator, duration }`, or `Edit::PlaceGeneratorOnNewTrack` when no track is free: one undo step either way. Duration 4 s for titles, 5 s for a solid color, snapped to frames.
 - **Spec:** `TitleSpec::new(template, lines)` (it sets the template's backing or shadow and half-second fades). Starting lines: Title `["Title"]`; Lower third `["Name", "Role"]`; Place and date: filled from the clip underneath (2.5).
 - **Then:** select the new clip, switch the inspector to the Title tab (open the inspector if closed), focus the first text field with all text selected. Typing replaces the placeholder at once.
-- **Drag from the Toolbox:** dropping on a video lane places the clip at the drop time (snapped) on that track with `Placement::Overwrite`. A 6 px strip above the top video lane lights up `accent_soft` with the text `New video track` (10 px) and takes a drop that adds a track.
-
-**Gap:** adding a track and placing the clip are two applies (`Edit::AddTrack` returns its `TrackId` in `Created::track`, and a `Batch` can't name a track made earlier in the same batch), so two undo steps. **Missing:** a way for `PlaceGenerator` to target a new track in one edit. Until then accept two steps; undo once removes the title, twice the track.
+- **Drag from the Toolbox:** dropping on a video lane places the clip with its start at the pointer on that track, over what is there (`Placement::Overwrite`). Its start or its end snaps like a dragged clip's (`Alt` flips snapping). While a title or a color is held, a 16 px strip stands between the ruler and the top video lane with `New video track` (10 px) in the header column; over it or the ruler it lights up `accent_soft` with the clip drawn at its time, and a drop adds a track on top. The tracks keep their height and move down by the strip. A locked track refuses it in the usual words; on an audio track: `Drop titles and colors on a video track.` The rest is as for the commands.
+- **The playhead:** a title is seen while its text is typed. When it is new, or one of its text fields is clicked or tabbed into (`Enter` and a double click on the clip do that too), the viewer shows the timeline and playback pauses. Where the title doesn't show at the playhead (it is elsewhere, or on the first frames of its fade-in, as when it is added at the playhead), the playhead goes to its first frame at full strength. Selecting a title moves nothing. Undo leaves the playhead there.
 
 ### 2.2 On the timeline
 
@@ -259,11 +260,6 @@ Shown when the first selected clip is a title. Otherwise the tab says `Select a 
 ```
 ┌ Inspector  Amina Haddad ──────────────────────┐
 │ [ Cut ][ Color ][ Audio ][ Title ]            │
-│ ┌───────────────────────────────────────────┐ │  preview tile, 16:9, inspector width − 24
-│ │                                           │ │  only until the viewer composites titles
-│ │  Amina Haddad                             │ │
-│ │  Guide, Essaouira                         │ │
-│ └───────────────────────────────────────────┘ │
 │ TEMPLATE                                      │
 │ [ Title | Lower third | Place and date ]      │  segmented, full width
 │ TEXT                                          │
@@ -272,11 +268,11 @@ Shown when the first selected clip is a title. Otherwise the tab says `Select a 
 │ STYLE                                         │
 │ Color  ● ● ● ● ● ● ● ●           [ #FFFFFF ]  │  8 swatches 16 px, hex TextInput 72 px
 │ Align  [ Auto | Left | Center | Right ]       │
-│ Weight [ Regular | Medium | Bold ]            │  should
+│ Weight [ Auto | Regular | Medium | Bold ]     │  should
 │ Box behind text                          [✓]  │
 │ Shadow                                   [ ]  │
 │ SAFE AREA                                     │
-│ Margins [ Title safe 5% | Action safe 3.5% ]  │
+│ Margins              [ Title safe | Action safe ] │
 │ Show guides in viewer                    [✓]  │
 │ FADES                                         │
 │ Fade in                              [ 0:12 ] │
@@ -294,10 +290,10 @@ Field by field:
 | Size | `spec.lines[i].size: Option<f32>` (fraction of frame height) | Shown as percent of frame height, one decimal. `None` shows the template's size (read from `fc_titles::layout(&spec, w, h).lines`, matching on `LayoutLine::source`) in `text_muted`; a set value in `accent_text`. Range 1.0–25.0, step 0.1. Double-click the row label: back to `None`. |
 | Color | `spec.color` | Swatches: `#FFFFFF`, `#F4EFE6`, `#C9CCD1`, `#000000`, `#FFB12D`, `#E5484D`, `#6FB59E`, `#5B8DEF`. The current one has a 1 px `accent` ring 2 px out. Hex field parses with `Color::from_hex`; invalid text gets an `error` border and is not applied. A color picker is **later**. |
 | Align | `spec.align: Option<Align>` | `Auto` is `None` (the template's side, mirrored for right-to-left text). |
-| Weight | `lines[i].weight` for all lines | 400 / 500 / 700; `None` when it matches the template. **should** |
+| Weight | `lines[i].weight` for all lines | `Auto` is `None` (the template's weights); 400 / 500 / 700. Lines that differ light no segment. **should** |
 | Box behind text | `spec.backing` | On: `Backing::default()`. Off: `None`. |
 | Shadow | `spec.shadow` | On: `Shadow::default()`. Off: `None`. |
-| Margins | `spec.safe_area` | `SafeArea::TITLE_SAFE` / `SafeArea::ACTION_SAFE`. Other saved values light neither segment. |
+| Margins | `spec.safe_area` | `SafeArea::TITLE_SAFE` / `SafeArea::ACTION_SAFE`. The tooltips give the margins (5%, 3.5%). Other saved values light neither segment. |
 | Fade in / out | `spec.fade_in`, `spec.fade_out` | Step 1 frame, 0 to clip length; the two together can't exceed the clip (clamp). See the rule below. |
 | Curve | `spec.fade_curve` | `FadeCurve::Linear` / `Smooth`. **should** |
 
@@ -305,16 +301,14 @@ Field by field:
 
 **Undo.** Each committed field is one `Edit::SetGenerator { clip, generator: Generator::title(FORMAT_VERSION, spec.to_value()) }`. While typing, the uncommitted spec is shown through the edit preview (0.3 C) loaded into the timeline transport (`Transport::load(Program::Timeline(preview))`), at most once per keystroke. Toggles, segments and swatches commit at once.
 
-**Preview tile.** `fc_titles::render(&spec, w, h, PixelFormat::Rgba8)` at the tile's pixel size, on `viewer_bg`, re-rendered only when `spec.appearance_key()` changes. Remove the tile when the viewer draws titles.
-
 **Errors.** `TitleSpec::from_value` fails (`SpecError::NewerVersion`): the tab shows `This title was made by a newer Framecut and can't be edited here. It is kept as it is.` and no controls. Text beyond `fc_titles::MAX_TEXT_CHARS` (4000): the field stops accepting input and its border turns `error` with the tooltip `Titles show the first 4,000 characters.`
 
 ### 2.4 Safe-area guides in the viewer — **should**
 
-Drawn by the renderer over the presented picture (rule 3), never into exports. **Missing:** `VideoSurface::set_guides(Option<ViewerGuides>)` in `fc-app/src/viewer.rs`, implemented in `fc-gpu-d3d11`'s present pass; one extra present when guides change while paused (as `regrade` does).
+Drawn by the renderer over the presented picture (rule 3), never into exports or anything read back. The app gives them to `VideoSurface::set_guides(Option<ViewerGuides>)` (`fc-app/src/safe_guides.rs`); `fc-render` turns them into rectangles of whole pixels, and `fc-gpu-d3d11` draws those as it presents. A change while paused draws the frame once more (the viewer calls its target-change listener). A gap has no guides, nor do two pictures side by side (4.3).
 
 ```rust
-struct ViewerGuides { rects: Vec<GuideRect>, center_cross: bool }   // normalized 0..1 of the picture
+struct ViewerGuides { rects: Vec<GuideRect>, center_cross: bool, accent: [f32; 3], line: f32 }  // normalized 0..1; `line` in window pixels
 struct GuideRect { x0: f32, y0: f32, x1: f32, y1: f32, style: GuideStyle }  // Outer, Inner, Selected
 ```
 
@@ -331,7 +325,7 @@ struct GuideRect { x0: f32, y0: f32, x1: f32, y1: f32, style: GuideStyle }  // O
 └──────────────────────────────────────────────────┘
 ```
 
-Each white line has a 1 px black line at 0.25 on its outside so it reads on bright footage. Rectangles come from `SafeArea::ACTION_SAFE`, `SafeArea::TITLE_SAFE` and `fc_titles::layout(...)`.
+Each white line has a 1 px black line at 0.25 on its outside so it reads on bright footage. Rectangles come from `SafeArea::ACTION_SAFE`, `SafeArea::TITLE_SAFE` and `fc_titles::layout(...)`. They cover what titles are laid out in: the whole picture area, not a letterboxed file in it. That has the shape of every export, 16:9, whatever the viewer's (`picture_rect` in `fc-app/src/viewer.rs`), so the margins are the export's too.
 
 Shown when all hold: "Show guides in viewer" is on (default on; a view setting saved in `Settings`, not in the project), a title clip is selected, the playhead is inside it, and playback is paused. Hidden during playback. Command: `Viewer: show safe-area guides (on / off)`.
 
@@ -341,12 +335,12 @@ The **source clip** is the file clip on the highest video track below the title 
 
 **Date** (line 2): `CatalogEntry::recording_date()` (the user's override, else the detected day). Written as `10 June 2026` (day, English month name, year). No source clip or no date: the field is empty with the placeholder `Date` and the helper line `{clip} has no recording date.` When `RecordingDay::source` is `DaySource::UtcTag`, the helper line reads `From a UTC time stamp: the local day may differ.`
 
-**Place** (line 1): the catalog has no location today, and place names can't be looked up offline. Fill order:
+**Place** (line 1): place names can't be looked up offline, so coordinates are only offered, not filled in. Fill order:
 
 1. The place text of another place-and-date title in this project whose source clip was recorded on the same day (the most recently edited one).
 2. Otherwise empty, placeholder `Place`, focused for typing.
 
-When the file carries coordinates, a helper line under the field reads `Recorded at 31.51° N, 9.77° W` with a small `Use` text button that writes exactly that text into the field. **Missing:** `CatalogEntry::location: Option<(f64, f64)>`, parsed in `fc-catalog` from the `com.apple.quicktime.location.ISO6709` tag in `SourceDescription::tags` (written like `+31.5085-009.7595+012.000/`). Without it the helper line is not shown.
+When the file carries coordinates, a helper line under the field reads `Recorded at 31.51° N, 9.76° W` with a small `Use` text button that writes exactly that text into the field, as one undo step; it stays until the place says that. They come from `CatalogEntry::location()`, which reads the ISO 6709 tag (`com.apple.quicktime.location.ISO6709` or `location`, written like `+31.5085-009.7595+012.000/`; also with minutes and seconds) in `SourceDescription::tags`. A tag that is not a legal position is ignored, and so is 0,0, which cameras write without a fix.
 
 The fill happens once, when the title is added. The result is plain text: moving the title over another clip does not change it. A 20 px `Icon::Reset` button at the right of the TEXT section title (`Fill again from the clip underneath`) re-reads both lines as one undo step; it only overwrites a line that is empty or still equals what the last fill wrote.
 
@@ -378,7 +372,7 @@ Model: `Edit::SetOpacity { clip, opacity }`, `Edit::SetGain { clip, gain }`, `Cl
 ```
 
 - The Audio tab acts on the audio clips of the selection: selected audio clips plus the audio partners of selected video clips (`Sequence::linked(id)` filtered to audio tracks). So selecting a shot's picture is enough to set its sound. No audio in the selection: `Select a clip with sound to set its level.`
-- Opacity: 0–100 %, step 1 (Shift 0.1). Gain: step 0.1 dB (Shift 0.01), typed values clamp to −96…+24. Value boxes are `ValueField`s. Double-click the slider resets (as grade sliders do).
+- Opacity: 0–100 %, step 1 (Shift 0.1). Gain: step 0.1 dB (Shift 0.01), typed values clamp to −96…+24. Value boxes are `ValueField`s. Double-click the slider resets (as grade sliders do), in one undo step. With the keyboard on a slider the arrows step it (Shift ×10), `Home`/`End` go to its ends and `Enter` types.
 - Sliders reuse `slider_body` and the grade drag pattern (`begin_grade_drag` / `grade_drag_move` / `grade_drag_end`): live preview, one edit on release.
 - Several clips: the edit is one `Edit::Batch` of absolute values. Differing values show `Mixed` in the value box.
 - Title clips: the fade rows here mirror the Title tab's (same `TitleSpec` fields, see 2.3).
@@ -392,16 +386,16 @@ Shown on a clip that is hovered or selected, at least 48 px wide, on an unlocked
 ```
  hover or selected, clip ≥ 48 px wide
 ┌──■───────────────────────────────■──┐   ■ 7×7 handle in the top 16 px (the label strip)
-│ ╱ A001_06150832_C075              ╲ │   ╱ ramp line from the bottom corner to the handle
-│╱                                   ╲│     the wedge outside the ramp is darkened
-│  ▁▂▃▅▆▇▆▅▃▂▁▂▃▅▇▆▅▃▂▁▁▂▃▅▆▇▅▃▂▁    │
+│    A001_06150832_C075               │
+│ ╱                                 ╲ │   ╱ ramp line from the bottom corner to below the handle
+│╱ ▁▂▃▅▆▇▆▅▃▂▁▂▃▅▇▆▅▃▂▁▁▂▃▅▆▇▅▃▂▁    ╲│     the wedge outside the ramp is shaded
 └─────────────────────────────────────┘
  ◄► fade in                    fade out ◄►
 ```
 
 - Handle: 7 × 7 px, radius 2, `clip_text`; its center sits at `x_of(clip start + fade_in)`, kept at least 4 px inside the clip, vertically centered in the label strip. Hit box 11 × 16 px.
 - **Hit priority at an edge:** in the top 16 px the fade handle wins; below it the trim zone (section 4). So on clips with handles, edges trim from the body, not from the label strip. Clips narrower than 48 px have no handles and trim at full height.
-- Ramp: a 1 px `overlay_line` from the clip's bottom corner to the handle; the wedge between the ramp and the clip's top corner filled `theme.sunken` at 0.5. Painted in a `canvas` with a path. Drawn whenever the fade is longer than zero, hovered or not. Audio clips draw the equal-power curve as three line segments (at 0, 50 % → 0.707, 100 %).
+- Ramp: a 1 px `overlay_line` from the clip's bottom corner to the bottom of the label strip under the handle, so the name stays clear; the wedge between the ramp and the strip filled `theme.sunken` at 0.5. Painted as paths with the clips. Drawn whenever the fade is longer than zero, hovered or not. Audio clips draw the mixer's equal-power curve (a quarter sine).
 - Drag horizontally: snapped to frames, and to the playhead when snapping is on (Alt turns snapping off). Clamped so `fade_in + fade_out ≤ duration`. A readout chip (`0:12`, as in 1.3) follows the handle. Release applies one `SetOpacity` (video file or color clip, keeping `value`), `SetGain` (audio, keeping `db`) or `SetGenerator` (title).
 - Double-click a handle: removes that fade.
 - Tooltip: `Fade in 0:12 · drag to change, double-click to remove`.
@@ -417,7 +411,7 @@ Not worth it this round: a clip body is 12 px tall at the base audio row height,
 
 ### 3.4 Waveforms on audio clips — **must**
 
-API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec::for_stream(&desc, index)`, `WaveformPriority::{Visible, Background}`, `WaveformEvent::{Progress, Ready, Failed}`, `WaveformTicket::{cancel, set_priority}`, `WaveformService::set_power_profile`, `set_background_paused`, `Waveform::peaks_into(range, width, Channels::All, &mut buf)`, `Peak { min, max, rms }`, `Peak::abs_max()`. fc-app does not use the crate yet: `Library` gets a `WaveformService` built with `WaveformOptions { cache_dir: library::cache_dir(), .. }`, and its events join `LibraryEvent`.
+API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec::for_stream(&desc, index)`, `WaveformPriority::{Visible, Background}`, `WaveformEvent::{Progress, Ready, Failed}`, `WaveformTicket::{cancel, set_priority}`, `WaveformService::set_workers`, `on_demand`, `Waveform::peaks_into(range, width, Channels::All, &mut buf)`, `Peak { min, max, rms }`, `Peak::abs_max()`. In fc-app, `waveforms.rs` holds the service and what was asked for, and `ui/wave_tiles.rs` the pictures.
 
 **Drawing.** Replaces the center line in `render_clip`. One-sided, rising from the bottom of the clip body (the area below the label strip), because bodies are short:
 
@@ -429,14 +423,14 @@ API: `WaveformService::request(spec, priority) -> WaveformTicket`, `WaveformSpec
 
 **Cost.** The timeline redraws up to 30 times a second while playing, so a waveform is never recomputed or painted bar by bar on redraw:
 
-- Render each visible clip's waveform once into an image (`RenderImage`, body height × visible width, colors baked in) and draw it with `img`. Cache key: clip ID, `source_in`, `duration`, `speed`, gain and fades, pixel width, first visible pixel, body height, theme. Keep at most 16 MiB of images, least recently drawn out first.
-- During a zoom (Ctrl+wheel) draw the stale image stretched to the new box; re-render once, 120 ms after the last zoom event (one-shot timer). Scrolling shifts images; only newly exposed parts render.
+- Render waveforms once into images (`RenderImage`, colors baked in), in tiles 128 device pixels wide that lie on a grid of source time: scrolling, moving and cutting a clip show the same tiles elsewhere, and only newly exposed parts render. Cache key: media, place on the grid, zoom, speed, gain, body height, scale factor, theme, and for clips with fades their `source_in`, `duration` and fades. Keep at most 16 MiB of images, least recently drawn out first, except those on screen.
+- During a zoom (Ctrl+wheel) draw the stale tiles stretched (at most eightfold either way); re-render once, 120 ms after the last zoom event (one-shot timer). Where there is no tile yet, the center line shows.
 
 **Requests.**
 
-- Audio clips on screen: `WaveformPriority::Visible`. Other project media: `Background` (the service runs those only when the power profile allows, so nothing extra happens on battery). Hold tickets per media; `cancel()` when the media leaves the project.
-- On `set_power_profile` in `Workspace`, forward to `WaveformService::set_power_profile`.
-- On `PlaybackHealth::at_risk` (section 5.3) call `set_background_paused(true)` and render no new waveform images until it clears; existing images stay.
+- Audio clips on screen: `WaveformPriority::Visible`. Other project media: `Background` (the service runs those only when the power profile allows, so nothing extra happens on battery). Hold tickets per media; `cancel()` when the media leaves the project. Finished waveforms off screen are given back once more than 64 MiB is held, and read from the disk cache when they are seen again.
+- How many files are worked out at once comes from `Workspace::share_work` (`work_shares.rs`), through `WaveformService::set_workers`: on battery only what is on screen.
+- On `PlaybackHealth::at_risk` (section 5.3) the service gets no workers, and no new waveform images are rendered until it clears; existing images stay.
 
 **States.**
 
@@ -477,6 +471,8 @@ Two modes, shown as a `segmented` control with icons at the left of the timeline
 | Drag a clip edge | trim, leaving a gap or filling one (as today) | ripple trim |
 | `Ctrl`+drag a clip edge | ripple trim | trim without ripple |
 | Drag the middle of a cut | roll | roll |
+| Drag media onto the lanes (4.2) | place it over what is there | same |
+| `Ctrl` while dragging media | insert it; later clips move right | same |
 | `Alt` during any drag | snapping off (as today) | same |
 
 Resolve users get `A`, `T`, and the same zones; Final Cut users get slip on the body in the trim tool. Tooltips: `Select mode` `A`; `Trim mode: edges ripple, clip bodies slip` `T`.
@@ -524,6 +520,18 @@ Ripple preview draws every clip that shifts at its new place (from the preview s
 
 Transitions during a trim drag: chips follow the preview. One that would be removed draws in the "would be removed" state (1.3); one that blocks the trim shows as the `limit` reason.
 
+**Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. What a move or a drop would do is worked out once per drawn frame, however often the mouse reports, as it takes milliseconds with thousands of clips. Pressing on a selected clip without dragging keeps the selection.
+
+**Media onto the timeline** (`ui/timeline/media_drag.rs`). A row or tile of the media browser, or the picture in the source viewer, dragged onto the lanes does what Append, Insert and Overwrite do (`append.rs`: the marked range, linked sound, the timeline's rate from the first shot), for the place under the pointer. It starts at the pointer's frame. It is one undo step; what was placed is selected, and the playhead and the viewer stay.
+
+- **Tracks:** a video track takes the picture, an audio track the sound alone, there and nowhere else. Music and voice held over a video track go to the audio track the commands choose, if it isn't muted and there is room.
+- **The sound of a picture** (`sound_room.rs`) cuts into no sound but that of the shots on the picture's track: not into the music under B-roll on V2. It goes on the audio track of the picture track's number if that is empty there, or if all it would go over is linked to clips on the picture's track; else on the first audio track that is neither locked nor muted and has room for all of it; else on a new audio track. So a shot replaced on V1 loses its sound on A1, and where the sound of the shot before runs on under the cut, it ends at the new clip, or the sound of the replaced shot would go on beside the new one. The sound of several clips goes on one track; that of a clip without a picture among them goes over the sound of replaced shots only. Nobody would hear it on a muted track, and unmuting that later would be a surprise: one is used only beside its picture or where the pointer is. When it isn't the one beside the picture, the label at the pointer says so while the lanes show the drop, as that track may be out of view (`Sound on A3`, `Sound on a new track, A3`), and so does the message after it (`Placed Coast · its sound is on A3`). The Overwrite, Insert and Append commands do the same: nothing on the timeline shows their targets, and with V1 locked they would cut the music on A2. Music itself still goes over the music track when Overwrite places it, over a muted one only if there is no other.
+- **New tracks:** while media is held, a strip like the Toolbox's (2.1) stands above the lanes for a picture, `New video track`, and one below them for a sound, `New audio track`. The lower one also lights up when the sound of a picture gets a new track.
+- **`Ctrl`** (`Cmd` on macOS) inserts instead of placing over what is there, as the Insert command does: on the tracks the clip goes on, and on those of clips linked to what moves, the clip under the point is split and later ones move. Other tracks stay as they are, so a song on a track of its own is neither split nor moved. The sound goes beside the picture unless that would split a clip or move a locked track that the picture leaves alone; else where nothing has to move for it, or on a new track. `Ctrl` can be pressed and let go of during the drag. `Ctrl` or `Shift` held at the press change the selection, as ever.
+- **Several selected** go in one after the other, in the browser's order. Pressed without a drag, the clip under the pointer is the only one selected when the button is let go.
+- **Refused:** a clip that is still being read, missing, replaced or without sound for an audio track, and a locked track, say why in the status bar and in the label at the pointer, which otherwise names what is held until it is over a place that takes it. Dropped there, nothing changes and the reason stays as a message.
+- Start and end snap (4.4). At the left and right edge of the lanes (28 px), the timeline scrolls, for the Toolbox's rows too. The wheel, zoom, `Esc` and a drop elsewhere are as for the Toolbox (1.6).
+
 ### 4.3 Feedback in the viewer
 
 **Readouts — must.** While a trim drag is active (and for 1.5 s after a keyboard trim), the viewer chrome changes; nothing is drawn over the picture:
@@ -545,7 +553,7 @@ Transitions during a trim drag: chips follow the preview. One that would be remo
 
 **Picture, one-up — must.** The timeline transport shows the preview sequence (`Transport::load(Program::Timeline(preview))`) and seeks to the frame at the moving edit point: the last frame of the clip for an out edge (`new end − 1 frame`), the first for an in edge, the first frame of the incoming clip for a roll, the clip's new first frame for a slip. On release the real sequence loads (as after any edit) and the playhead returns to where it was before the drag. Seeks are latest-wins (the `Latest<T>` helper in `viewer.rs`).
 
-**Picture, two-up for roll and slip — should.** The outgoing clip's last frame on the left and the incoming clip's first frame on the right, each letterboxed in half the viewer with an 8 px `viewer_bg` gutter. Slip shows the clip's new first and last frames. **Missing:** a way to ask the engine for two frames side by side, for example `Transport::show_pair(left: Time, right: Time)` on the preview sequence, rendered by `fc-gpu-d3d11` into the two halves of the surface, and `Transport::show_single()` to leave. Until it exists roll uses the one-up rule above. Labels under each half are not possible over the picture; the header note names the two clips in left-to-right order, which is enough.
+**Picture, two-up for roll and slip — should.** The outgoing clip's last frame on the left and the incoming clip's first frame on the right, each letterboxed in half the picture area (2.4) with an 8 px `viewer_bg` gutter. Slip shows the clip's new first and last frames. `Transport::show_pair(left, right)` asks for both on the preview sequence (`Engine::show_pair`, `VideoSink::show_pair`); the next seek, play or change of program leaves. The decode thread takes the sides in turn and each is shown when it is there. A half is 16:9 too, about half as large, so titles and letterboxing look like the one picture. A side that can't be decoded leaves its half as the picture alone would be drawn: without that file. Where only one picture can be shown (no video surface, a viewer too small for two), the one-up rule above applies. Labels under each half are not possible over the picture; the header note names the two clips in left-to-right order, which is enough.
 
 ### 4.4 Snapping — **must**
 
@@ -612,23 +620,25 @@ The key handling exists (`Workspace::shuttle_to`). What the user sees is new:
 - Click or drag on the ruler (exists). Add: the playhead snaps to targets (4.4); dragging past the left or right edge of the lanes scrolls the timeline while the button is held (30 steps a second, only during the drag).
 - Seeks are latest-wins; the viewer shows the newest frame it has (engine item "latest-request-wins seek mailbox" in `TODO.md`). The UI never queues seeks.
 - No sound while scrubbing. Audio scrubbing is **later**.
-- Click the timecode box left of the ruler (the 116 px cell): it becomes a `TextInput` for a timecode; `Enter` seeks, `Esc` cancels. Accepts `1:02:03:04`, `12:00` (seconds:frames), `+12` and `−12` (frames from here). Invalid text: `error` border, no seek. Command: `Go to timecode…` `Ctrl+G`. **should**
+- Click the timecode box left of the ruler (over the track headers): it becomes a `TextInput` for a timecode; `Enter` seeks, `Esc` cancels. Accepts `1:02:03:04`, `12:00` (seconds:frames), `+12` and `−12` (frames from here). Invalid text: `error` border, no seek. Command: `Go to timecode…` `Ctrl+G`. **should**
 
 ### 5.3 When playback degrades — **must**, and quiet
 
-fc-app does not listen to the engine's health yet. Wire `Engine::on_health` through `PlaybackHub` into `Workspace` (store the latest `PlaybackHealth`; `cx.notify()` only when it changes; the engine already holds a state for 2 s before leaving it, so it can't flicker).
+`Engine::on_health` reaches `Workspace::set_health` through `PlaybackHub`; it redraws only when the health changes, and the engine holds a state for 2 s before leaving it, so it can't flicker. What the status bar says is in `fc-app/src/decode_status.rs`.
 
 | Situation | What the user sees |
 |---|---|
-| `at_risk`, quality still `Full` | Nothing. Background work pauses (`WaveformService::set_background_paused(true)`, thumbnails likewise). |
+| `at_risk`, quality still `Full` | Nothing. Thumbnails and waveforms pause (`Workspace::share_work` gives them no workers). |
 | `quality == Reduced` | A 6 px dot in `accent_text` left of the viewer header's quality label (`● Camera proxy`). Tooltip on the button: `Preview stepped down to {1280×720} to keep every frame on time. It returns to full size when playback is steady.` The status bar's decode item appends ` · preview {720p}`. |
 | Back to `Full` | The dot and the suffix go away. No message. |
-| Decoder fell back to software (`Shown::Frame { gpu: false, .. }`) | The status bar already says `CPU decode`. Its tooltip adds the reason when the engine gives one (the trace's `fallback_reason`; **missing:** it is not exposed through `PlaybackHub::shown()`): `Decoded on the CPU: {reason}.` |
+| Decoder fell back to software (`Shown::Frame { gpu: false, fallback, .. }`) | The status bar already says `CPU decode`. Its tooltip adds the reason, from the cause the decoder gives (`fc_media::FallbackCause`), in plain words: `Decoded on the CPU: {card} can't decode this file's format`. The decoder's own words are in the trace. |
+| Frames decoded on the GPU but copied through memory | The tooltip only: `Decoded on the GPU, then copied through memory: {reason}` |
+| `LateSound::Gaps(file)` or `GivenUp(file)` (`Engine::on_late_sound`) | An alert under the top bar (`fc-app/src/late_sound.rs`): `The sound has gaps: “{file}” can't be read fast enough. …`, or `Playing without sound: …` once playback gave up on it. Told once, when gaps keep coming: three without half a minute of sound without any in between. It goes when sound has played that long without a gap (`LateSound::Over`), or the project closes; hidden with `✕`, it stays away until then. |
 | Frames still dropped while `Reduced` | The decode item's text brightens from `text_dim` to `text` and appends ` · dropping frames`. Its tooltip adds one suggestion: on originals, `Switch the viewer to Camera proxy for smooth playback.`; on proxies, nothing more. |
 
 Sizes in the copy come from `PreviewQuality::render_size(full)`. No toasts, no color beyond the dot, nothing while paused (a paused frame is always shown at full quality).
 
-**Missing:** "frames still dropped while reduced" needs a count or flag on `PlaybackHealth` (for example `dropping: bool`). Without it the last row is skipped.
+Built. `PlaybackHealth::dropping` says that frames are still dropped while reduced, until two seconds after the last one.
 
 ---
 
@@ -638,7 +648,7 @@ Sizes in the copy come from `PreviewQuality::render_size(full)`. No toasts, no c
 
 ### 6.1 Layout
 
-`HEADER_W` becomes 164 px (from 116) so a name fits beside the buttons.
+The headers are 164 px wide (116 before) so a name fits beside the buttons.
 
 ```
  164 px
@@ -680,7 +690,7 @@ Sizes in the copy come from `PreviewQuality::render_size(full)`. No toasts, no c
 - **Right-click a header** (`Menu`): `Rename  F2` · `Add video track above` (or `Add audio track below`) · `Delete track` · separator · `Lock` / `Unlock` · `Hide` / `Show` (or `Mute` / `Unmute`) · `Solo`.
 - **Delete track** has no confirmation: one `Edit::RemoveTrack`, then the notice `Deleted {V2 Titles} with {3} clips.` `[Undo]`. An empty track deletes with no notice. The last video track and last audio track can't be deleted: the row is disabled, tooltip `A timeline keeps at least one video and one audio track.`
 - Palette: `Track: add video track`, `Track: add audio track`, `Track: delete`, `Track: delete empty tracks`, `Track: lock / unlock`, `Track: mute / unmute`, `Track: solo`.
-- **Resize** (**should**): drag the 1 px divider between headers and lanes, 116–260 px, saved as `Layout::track_header_width`. Below 140 px the name is dropped and the ID alone shows.
+- **Resize** (**should**): drag the 1 px divider between headers and lanes, 116–260 px, saved as `Layout::track_header_width`. Below 140 px the name is dropped and the ID alone shows, with the name in its tooltip; while it is typed, its field takes the buttons' place.
 
 ---
 
@@ -690,7 +700,7 @@ API: `fc_export::{Preset, PresetStatus, available_presets, ExportJob, ExportCont
 
 ### 7.1 Panel
 
-The right panel (min 380 px) keeps its header and preset list. Changes: a Range control, a real Destination, the Power checkbox goes away, and the queue lives under the settings in the same scroll.
+The right panel (min 380 px) keeps its header and preset list. On this page it is as tall as the window's content, beside the viewer and the timeline, so the preset, range and destination show without scrolling from a window height of 600 px. Changes: a Range control, a real Destination, the Power checkbox goes away, and the queue lives under the settings in the same scroll.
 
 ```
 ┌ Export  Entire timeline ───────────────────────┐  header 32
@@ -718,7 +728,7 @@ The right panel (min 380 px) keeps its header and preset list. Changes: a Range 
 
 | Control | Behavior |
 |---|---|
-| Preset | As today. Add `↑`/`↓` when the list has focus. `NextExportPreset` stays. |
+| Preset | As today. Until the user chooses one, the first this computer can write. Add `↑`/`↓` when the list has focus. `NextExportPreset` stays. |
 | Range | `In to out` is disabled without marks (0.6 opacity; tooltip `Mark a range with I and O on the timeline.`). With marks it is chosen by default. Replaces the header note as the control; the note still echoes the choice. |
 | Folder | Default: the last folder used (new field in `Settings`), else the project file's folder, else the user's Videos folder. `Choose…` opens the OS folder dialog (`cx.prompt_for_paths` with `directories: true`). Command: `Deliver: choose folder…`. |
 | Name | Default `{project} — {sequence}`. Characters a file name can't hold are refused as typed. |
@@ -727,13 +737,17 @@ The right panel (min 380 px) keeps its header and preset list. Changes: a Range 
 
 | Condition | Line |
 |---|---|
-| File exists | (info, `text_dim`) `A file with this name exists. This export will be saved as “{Trip — Test cut (2).mp4}”.` with a checkbox `Replace it instead` (sets `ExportJob::overwrite`). |
+| File exists | (info, `text_dim`) `A file with this name exists. This export will be saved as “{Trip — Test cut (2).mp4}”.` with a checkbox `Replace it instead` (sets `ExportJob::overwrite`). It is about the file the page shows: one put at that name later, changed since or taken into a project is not replaced, and the export goes to the next free name. |
+| Name taken while exporting | The finished file goes to the next free name; the notice adds `The name {Trip.mp4} was taken meanwhile.` |
 | Folder missing or read-only | (error) `Can't write to this folder. Choose another.` |
 | Output would be a project source | (error) `That file is one of this project's sources. Choose another name.` (fc-export refuses this too; say it before the click.) |
-| Preset unavailable | (error) `PresetStatus::reason()` verbatim. |
+| Preset unavailable | (error) `This computer can't write this preset.`, with why in plain words below it (`cannot_write`): it takes a graphics card that can write it, for example. What each encoder said (`PresetStatus::reason()`) is in the tooltip and the log. |
 | Still checking encoders | (info) `Checking encoders…` (buttons disabled until `PresetCheck` is ready). |
 | Empty timeline or zero-length range | (error) `Nothing to export: the timeline is empty.` |
-| Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them in Media.` |
+| The file would be larger than the disk takes (FAT32) | (error) `Files on that disk can't be larger than {4.3 GB}, and the export needs about {9.1 GB}. Choose a folder on another disk, one that isn't formatted as FAT32.` |
+| Offline media in the range | (error) `{2} clips are offline: {A001…C075, A001…C076}. Relink them first.`, with a `Relink…` button |
+| Another file is where a source in the range was | (error) `{1} clip was replaced by another file: {A001…C075}. Relink it first.`, with the button. Looked at again when a waiting export's turn comes. |
+| A LUT drawn in the range can't be used | (error) `The LUT {look.cube} is missing. Choose it again in Color.` (or `can't be read`, `is not a .cube LUT`, `holds a 1D LUT, and Framecut uses 3D ones`). One at strength 0 isn't drawn and doesn't count. |
 
 ### 7.2 Footer: one button plugged in, two on battery
 
@@ -753,6 +767,7 @@ The right panel (min 380 px) keeps its header and preset list. Changes: a Range 
 ```
 
 - `Ctrl+E` (`Deliver: export`) does the primary action for the current power state, from any page. `Deliver: export now` and `Deliver: export when plugged in` are in the palette.
+- While something stops the export, the buttons are disabled and the caption under them is the first error line: in a low window the line under the name is scrolled out of sight.
 - The thread count in the copy is `ExportThreads::from_profile(&profile).total()`.
 - There is no dialog, no reminder and no badge asking the user to plug in. The choice is made once per job, on the button. `Workspace::wait_for_power` and the `ToggleWaitForPower` command are removed.
 - A job is added to the queue either way; with nothing running it starts at once. The panel does not change page or steal focus.
@@ -793,7 +808,9 @@ One job runs at a time, in order. Rows are 48 px, two lines; a running job has a
 **Power changes** (driven by `Workspace::set_power_profile`, which already receives every change; no polling):
 
 - Battery → plugged in: waiting jobs start in order. Notice (info): `Plugged in: exporting {file}.`
-- Plugged in → battery: the running job keeps going (its budget was fixed at start). Jobs behind it become Waiting for power when their turn comes. No notice. **Missing (later):** changing a running job's thread budget, for example `ExportHandle::set_profile(&PowerProfile)`.
+- Plugged in → battery: the running job keeps going with the smaller budget, from its next picture on (`ExportShare`; an encoder and decoders on the CPU keep the threads they were opened with, so the encoding side and the decoding side take turns). Jobs behind it become Waiting for power when their turn comes. No notice. Plugged in again, it speeds up.
+
+**Beside other work.** While something plays, the export gives way: `fc-app`'s `work_shares.rs` divides the CPU between playback, the export, thumbnails, waveforms and imports whenever one of them starts or stops (`fc_power::WorkBudget`), and the export takes its new share the same way. Its file is the same whatever it had.
 
 **Outside the page.** While a job runs, a status-bar item sits left of the frame rate on every page: `⬆ Exporting 62%` (`text_muted`); click goes to Deliver. With only waiting jobs: `🕓 1 export waiting for power`. On completion, notice (info, 10 s): `Exported {file} ({1.2 GB}) in {1:36}.` `[Show in folder]`. On failure, notice (error): `Export failed: {message}` `[Open Deliver]`. No sound, no OS notification this round.
 
@@ -808,6 +825,8 @@ Today: autosave writes a recovery copy to `project_file::autosave_dir()` (`…/F
 ### 8.1 What counts as recoverable
 
 A recovery copy exists and is newer than the saved project file (or the project was never saved). A copy older than its saved file is stale: delete it quietly at startup.
+
+Text still being typed into a title counts as a change: the copy holds it as far as it is typed, though the project gets it only when it is committed. Text taken back with `Esc` leaves no copy of its own.
 
 **Missing (app side, `project_file.rs`):**
 
@@ -862,11 +881,13 @@ Never-saved projects restore as untitled and dirty (`ProjectFile::new(name)`).
 | Titles | add, Title tab (template, text, color, fades, safe margins), clip names, place-and-date date fill | guides in viewer, weight, curve, size per line, coordinates helper | color picker, more than two lines, inline editing on the picture |
 | Levels | opacity and gain in the inspector, fades in the inspector | fade handles on clips, gain and opacity badges, gain keys | gain line, keyframes |
 | Waveforms | drawn on audio clips, cached images, hidden rules | progress line while decoding | split stereo |
-| Trimming | modes, zones, roll, ripple (needs `RippleTrim`), drag loop with limits, readouts, one-up picture, snap line, nudge keys | slip (needs `Slip`), two-up (needs engine), `K`+`J`/`L` step | slide, extend edit, dynamic trim |
+| Trimming | modes, zones, roll, ripple (needs `RippleTrim`), drag loop with limits, readouts, one-up picture, snap line, nudge keys | slip, two-up, `K`+`J`/`L` step | slide, extend edit, dynamic trim |
 | Transport | rate chip, health indicator, playhead snapping | timecode entry, auto-scroll while scrubbing | audio scrub, loop, half speed |
 | Track headers | names (needs model), focus track, rename | menu, add and delete commands, resize | per-track height, meters |
 | Deliver | range, destination, checks, export, queue, cancel, battery buttons, status item | warnings, size estimate | saved queue, re-budget on power change, OS notification |
 | Recovery | bar, restore, discard, sidecar | "opened project has a newer copy" variant | version history |
+
+**Status, 23 December 2026.** Every Must and every Should is built. The tests are next to the code: `transitions.rs`, `titles.rs`, `safe_guides.rs`, `toolbox.rs`, `levels.rs`, `waveforms.rs`, `transport.rs`, `export_queue.rs`, `recovery.rs` and `ui/timeline/` in `fc-app`.
 
 ---
 
@@ -883,7 +904,7 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `NudgeLeft` / `NudgeRight` | `Nudge one frame left` / `right` | `,` / `.` |
 | `NudgeLeftMany` / `NudgeRightMany` | `Nudge five frames left` / `right` | `shift-,` / `shift-.` |
 | `TrimStartToPlayhead` / `TrimEndToPlayhead` | `Trim start to playhead` / `Trim end to playhead` | `shift-[` / `shift-]` |
-| `RippleStartToPlayhead` / `RippleEndToPlayhead` | `Ripple start to playhead` / `Ripple end to playhead` | `secondary-shift-[` / `secondary-shift-]` |
+| `RippleStartToPlayhead` / `RippleEndToPlayhead` | `Ripple start to playhead` / `Ripple end to playhead` | `shift-q` or `secondary-shift-[` / `shift-w` or `secondary-shift-]` (the brackets can't be typed with Ctrl on an Italian keyboard) |
 | `AddCrossDissolve` | `Transition: add cross-dissolve` | `secondary-t` |
 | `AddDipToBlack` / `AddDipToWhite` | `Transition: add dip to black` / `to white` | |
 | `TransitionCenter` / `TransitionEndAtCut` / `TransitionStartAtCut` | `Transition: center on cut` / `end at cut` / `start at cut` | |
@@ -897,6 +918,10 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `FadeInToPlayhead` / `FadeOutFromPlayhead` | `Clip: fade in to playhead` / `fade out from playhead` | |
 | `RemoveFades` / `ResetOpacity` / `ResetGain` | `Clip: remove fades` / `reset opacity` / `reset gain` | |
 | `ToggleWaveforms` | `Timeline: show waveforms (on / off)` | |
+| `CopyClips` / `CutClips` / `PasteClips` | `Copy clips` / `Cut clips (leave gap)` / `Paste clips at playhead` | `secondary-c` / `secondary-x` / `secondary-v` |
+| `PasteInsert` | `Paste clips at playhead and move later ones right` | `secondary-shift-v` |
+| `DuplicateClips` | `Duplicate clips` | `secondary-d` |
+| `CopyGrade` / `PasteGrade` | `Color: copy grade` / `paste grade` | `alt-c` / `alt-v` |
 | `ShowToolbox` | `Show toolbox` | |
 | `FocusTrackAbove` / `FocusTrackBelow` | `Focus track above` / `below` | `secondary-up` / `secondary-down` |
 | `RenameTrack` | `Track: rename` | `f2` |
@@ -909,11 +934,15 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `ChooseExportFolder` | `Deliver: choose folder…` | |
 | `RestoreRecovery` / `DiscardRecovery` / `ShowRecoveries` (context `WORKSPACE`) | `Recovery: restore autosaved copy` / `discard autosaved copy` / `show autosaved copies` | |
 
+**Held keys** (`held_keys.rs`). Steps, nudges, zoom, undo and redo repeat while their key is held. Commands that make no sense twice in a row run once per press: split, marks, append, insert, overwrite, paste, duplicate, trims to the playhead, add transition, switch side, the toggles, save and export. On macOS keys pressed with Cmd are left out, as letting go of them isn't reported. A held delete, cut or paste grade says nothing when there is nothing left to do.
+
 Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors in 1.4 and 4.5. `display_keys` needs `,` `.` `[` `]` and `f2` to print as themselves (`F2`).
 
 ---
 
 ## 11. Missing APIs, in one place
+
+Built since: everything in `fc-timeline`, compositing, the mixer's envelopes, `CatalogEntry::location()`, the fallback reason, `set_guides` and `show_pair`. Still missing: rates other than 1× and reverse (cut from v1).
 
 | Crate | What | Used by | Blocks |
 |---|---|---|---|
@@ -922,15 +951,14 @@ Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors
 | fc-timeline | `Edit::Slip` | 4 | slip |
 | fc-timeline | `Edit::Slide` | 4 | slide (later) |
 | fc-timeline | `Track::name()`, `Edit::RenameTrack` | 6 | track names |
-| fc-timeline | `PlaceGenerator` onto a new track in one edit | 2.1 | one-step undo of "add title" when a track is needed |
-| fc-catalog | `CatalogEntry::location` from the ISO 6709 tag | 2.5 | coordinates helper only |
+| fc-catalog | `CatalogEntry::location()` from the ISO 6709 tag (built) | 2.5 | coordinates helper only |
 | fc-playback / fc-gpu-d3d11 | title, transition and opacity compositing in the viewer (already in `TODO.md`) | 1, 2, 3 | seeing results in the viewer; the UI ships before it |
 | fc-playback | mixer gain envelopes and crossfades (already in `TODO.md`) | 3 | hearing gain and fades |
 | fc-playback | rates other than 1× and reverse (already in `TODO.md`) | 5.1 | fast and reverse shuttle |
-| fc-playback | `PlaybackHealth::dropping`, the fallback reason next to `Shown` | 5.3 | two rows of the degrade table |
-| fc-app + fc-gpu-d3d11 | `VideoSurface::set_guides` | 2.4 | safe-area guides |
-| fc-app + fc-playback + fc-gpu-d3d11 | two frames side by side (`show_pair`) | 4.3 | two-up |
-| fc-export | `ExportHandle::set_profile` | 7.3 | re-budgeting on power change (later) |
+| fc-playback | the fallback reason in `Shown` (built, as is `PlaybackHealth::dropping`) | 5.3 | one row of the degrade table |
+| fc-app + fc-render + fc-gpu-d3d11 | `VideoSurface::set_guides` (built) | 2.4 | safe-area guides |
+| fc-app + fc-playback + fc-gpu-d3d11 | two frames side by side: `show_pair` (built) | 4.3 | two-up |
+| fc-export | `ExportContext::share` (`ExportShare`) | 7.3 | re-budgeting on power change and beside playback |
 | fc-app | `TextInput`, `ValueField`, `Menu`, `Notice`, `TimelineSelection`, recovery sidecar and `list_recoveries` | throughout | built in chunk 1 and 12 |
 
 Changes to `fc-timeline` are shared contracts: per `AGENTS.md`, each lands with its tests and every caller in the same change.
@@ -953,12 +981,42 @@ Each chunk is one task for one agent, testable on its own. "Test" lists what `ca
 | 8 | **Waveforms** | `WaveformService` in `Library`, requests by visibility, image cache, drawing, states, toggle, power and health hooks | Cache key changes exactly when it should; no recompute on a playhead-only redraw (count renders); gain and fade scale columns; clipping columns marked; background requests don't run on the battery profile |
 | 9 | **Trim modes and drag loop** | Mode switch, zones, `Roll`/`RippleTrim` drags through preview, limits, snap targets and snap line, viewer readouts, one-up picture | Zone hit-testing at a cut (5/7/5) and at free edges; fade handle priority; drag stops at the last valid delta and reports the reason; ripple preview moves later clips; snap line target; `Esc` cancels with no undo step |
 | 10 | **Keyboard trims** | `V`, `U`, nudges by selection and mode, trim and ripple to playhead | Each nudge row of the table; one undo step each; limit does nothing and reports |
-| 11 ∥ | **Title editor** | Title tab, preview tile, template switch rule, text commit and live preview, color, align, box, shadow, margins, fades, date fill, refill | Template switch keeps text and color and swaps backing/shadow; one `SetGenerator` per committed field; date format; UTC helper; refill overwrites only untouched lines; newer-version title is read-only |
+| 11 ∥ | **Title editor** | Title tab, template switch rule, text commit and live preview, color, align, box, shadow, margins, fades, date fill, refill | Template switch keeps text and color and swaps backing/shadow; one `SetGenerator` per committed field; date format; UTC helper; refill overwrites only untouched lines; newer-version title is read-only |
 | 12 ∥ | **Recovery** | Sidecar on autosave, `list_recoveries`, stale purge, bar, restore, discard with undo, `Don't Save` deletes the copy | Listing with stale, unreadable and never-saved copies; restore points the file at the original and marks it dirty; discard renames and undo restores; purge of `.discarded` |
 | 13 | **Deliver** | Range, destination, inline checks, footer by power state, queue model and rows, `ExportHandle` wiring, power transitions, status item, notices, quit prompt | Queue state machine driven by fake `ExportEvent`s for every row state; unique-name rule; checks disable the buttons; battery → plugged starts waiting jobs in order; progress repaint rate |
 | 14 ∥ | **Transport** | Rate chip, sound-off mark, health wiring and indicator, playhead snapping, scrub auto-scroll, timecode entry | Chip text per rate; health change notifies once; indicator copy uses `render_size`; timecode parser (`1:02:03:04`, `12:00`, `+12`) |
 | 15 | **Fade handles and badges** | On-clip handles, ramps, readout, gain and opacity badges | Handle position from fade length; clamp against the other fade; title clips write `TitleSpec` fades, others `Opacity`/`Gain`; hidden on edges with transitions |
 | 16 | **Toolbox** | `[ Media | Toolbox ]`, rows, keyboard, drag onto cuts and lanes, new-track strip | Drop targets within 12 px of a cut; drop on a lane places at the snapped time; `Enter` equals the command |
-| 17 | **Engine-backed extras** (after the engine round) | Safe-area guides (`set_guides`), two-up (`show_pair`), slip drag in Trim mode, remove the title preview tile | Guide rectangles from `SafeArea` and `layout`; guides hidden while playing; pair times for roll and slip |
+| 17 | **Engine-backed extras** (after the engine round) | Safe-area guides (`set_guides`), two-up (`show_pair`), slip drag in Trim mode | Guide rectangles from `SafeArea` and `layout`; guides hidden while playing; pair times for roll and slip |
 
 Suggested first wave: 1, then 2 and 3 together, then 4, 6, 7, 11 and 12 in parallel.
+
+---
+
+## 13. Copying and pasting — **must**
+
+The keys work in the `EDITOR` context, so in a text field `Ctrl+C`, `Ctrl+X` and `Ctrl+V` stay the field's own. None of them needs `AltGr` or a bracket, which an Italian keyboard can't type with `Ctrl`. What was copied is kept by Framecut itself, not on the system clipboard, and stays when another project is opened. Undo names what was done: `Undo Cut`, `Undo Paste`, `Undo Duplicate`, `Undo Paste grade`, `Undo Reset grade`.
+
+### 13.1 A grade
+
+Code: `fc-app/src/grade_copy.rs`. `Alt+C` and `Alt+V`, as Resolve pastes attributes.
+
+- **Copy** takes the whole grade (balance, look, LUT, and fields a newer Framecut added) of the clip the Color inspector shows: the first selected video clip, else on the Color page the shot under the playhead. Not the input profile: it says how a file was recorded and belongs to the media.
+- **Paste** and **Reset** change every selected video clip as one undo step, or that one shot when none is selected. The pasted grade replaces the clip's own; its other effects stay.
+- The strip selects several shots as the media browser does: `Ctrl`-click adds or removes one, `Shift`-click takes every shot up to it. The shot being graded keeps its accent frame, the others get it at 55 %, and the header counts them (`· 5 selected`). A plain click goes to one shot again. A window too low for the viewer, the strip and the timeline shows no strip: the timeline has the same shots, and the picture being graded needs the height.
+- Right-click on a clip or on a shot: **Copy grade**, **Paste grade**, **Reset grade**. A row that can do nothing is disabled and its tooltip says why.
+
+Copy: `Copied the grade of {Coast}` · `Pasted the grade of {Coast} onto {4 clips}` with `Undo` · `Reset the grade of {Market}`. When nothing changes, why: `{Market} already has this grade`, `{Market} has no grade to copy`, `Only video clips have a grade, not titles, colors or sound`, `{V1} is locked. Unlock to change its grades`. Clips on a locked track stay as they are while the others change, and the message ends with `; {V1} is locked and left as before`.
+
+### 13.2 Clips
+
+Code: `fc-app/src/clip_copy.rs`; the edit is `Edit::Paste` with a `Clipping` in `fc-timeline`.
+
+- **Copy** takes the selected clips, with linked selection on also their partners, and everything they carry: source range, speed, opacity, levels, fades, grade, title, the links among them and the transitions between two of them that meet. Also from a locked track. **Cut** then deletes them and leaves a gap; when that is refused, what was copied before stays.
+- **Paste** starts at the playhead over what is there, like `F10`; `Ctrl+Shift+V` pushes later clips right, like `F9`. The clips keep their distances, and what lies under the gaps between them stays. The playhead goes to the end of them, so pasting again continues there. After `End`, or when the timeline got shorter under the playhead (an undo, a cut), a paste goes behind the last frame, not onto it; so do `F9` and `F10`.
+- **Tracks.** Each clip goes to the track it came from. If one of those is locked, all of its kind move together to the first tracks that are open, above before below, and sound follows its picture to the track of the same number if that is open. Tracks that don't exist are added. If every video or audio track is locked, the paste is refused.
+- **Duplicate** puts the selection right after itself on its own tracks, in place if there is room, else pushing later clips right. It leaves what was copied alone.
+- **Another project.** The clips play that project's own source where it is the same file: at the same path unless it is known to be another file, or with the same content. Other sources are added to the media browser as they were known and are read as when a project opens, so a missing one can be relinked. They stay after an undo, as imported ones do.
+- **Frame rate.** Shots pasted onto a timeline without any set its rate, unless the user chose one, as any first shot does. A timeline that keeps another rate refuses them, since their cuts lie between its frames. Titles, colors and sound move to its nearest frames.
+
+Copy: `Copied {Arrival}` · `Cut {3 clips}` · `Pasted {Arrival} over {Market}` · `Inserted {Arrival}` · `Pasted {Arrival} on V2 and A2, since V1 is locked` · `Pasted {2 clips} on new track V3` · `Duplicated {Arrival} and moved later clips right`, each edit with `Undo`. A picture and its sound count as one clip.

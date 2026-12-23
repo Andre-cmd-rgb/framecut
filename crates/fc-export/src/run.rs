@@ -4,34 +4,41 @@
 //! each original frame, renders it and mixes its sound; an encode thread converts and
 //! encodes it. A bounded queue of three pictures between them keeps memory flat (a 4K
 //! 16-bit picture is 66 MB) and makes the faster side wait for the slower one instead of
-//! spinning. Nothing polls: both sides block on the queue.
+//! spinning. Nothing polls: both sides block on the queue. Before each picture both look at
+//! the threads the export has by now ([`crate::ExportShare`]).
 
-use std::collections::{HashSet, VecDeque};
-use std::fs::File;
-use std::io;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use fc_core::{FrameRate, MediaId, Rational, Time};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
 use fc_media::{
-    AudioFormat, DecodePath, DecodePreferences, EncodePreferences, EncoderInfo, HardwarePreference,
-    MediaError, MediaWriter, Rgba16Picture, VideoSession, WriteSummary, WriterTimes,
+    AudioFormat, DamagePolicy, DecodePath, DecodePreferences, EncodePreferences, EncoderInfo,
+    HardwarePreference, MediaError, MediaWriter, ProviderRegistry, Rgba16Picture, VideoSession,
+    VideoSessionInfo, WriteSummary, WriterTimes,
 };
 use fc_playback::TimelineAudio;
-use fc_playback::grade::{GradeParams, LutCache};
-use fc_power::PreviewCeiling;
-use fc_render::{OutputEncoding, RenderLook};
-use fc_timeline::{NO_MEDIA, Sequence};
+use fc_playback::plan::{
+    CursorPool, Evaluator, FramePlan, Input, LookTable, PictureState, Program, Resolve, RunError,
+    Slot, SourceEntry, Sources, TitleBindings, bind,
+};
+use fc_power::CompositionLimits;
+use fc_titles::TitleCache;
 
-use crate::cursor::Sources;
-use crate::job::sample_at;
+use crate::coverage::{Span, coverage_gap};
+use crate::files::{TempFile, file_name, publish_job, remove_temp, reserve_temp, sync_parent};
+use crate::job::{Division, sample_at};
+use crate::preflight::{Ready, clip_name, in_parallel, preflight, timeline_time};
 use crate::validate::{Validation, validate};
 use crate::{
-    CancelToken, ExportContext, ExportError, ExportFiles, ExportJob, ExportThreads, ExportWork,
-    FrameRenderer, Preset, export_threads,
+    CancelToken, ExportContext, ExportError, ExportJob, ExportThreads, ExportWork, FrameRenderer,
+    Preset, sweep_leftovers,
 };
 
 /// Progress, sent while an export runs.
@@ -42,6 +49,8 @@ pub enum ExportEvent {
         frames: u64,
         encoder: EncoderInfo,
         pixel_format: String,
+        /// What it does on the CPU.
+        work: ExportWork,
     },
     Progress(ExportProgress),
     /// All frames are encoded; the file is being finished and checked.
@@ -59,6 +68,9 @@ pub struct ExportProgress {
     pub elapsed: Duration,
     /// Output seconds per wall-clock second so far.
     pub speed: f64,
+    /// About how long the rest will take, at the pace of the last while. `None` until there is
+    /// a pace to go by, a few seconds in.
+    pub remaining: Option<Duration>,
 }
 
 /// Where the time went, summed over the export. Decode, render, readback and audio run on
@@ -92,6 +104,8 @@ pub struct StageTimes {
 /// A finished export.
 #[derive(Debug, Clone)]
 pub struct ExportReport {
+    /// Where the file is: [`ExportJob::output`], or the next free name after it
+    /// ([`ExportJob::or_next_name`]).
     pub output: PathBuf,
     pub preset: Preset,
     pub frames: u64,
@@ -102,7 +116,7 @@ pub struct ExportReport {
     /// How each source was decoded.
     pub decode: Vec<String>,
     pub renderer: String,
-    /// How CPU threads were shared between decoding and encoding.
+    /// How CPU threads were shared between decoding and encoding when it started.
     pub threads: ExportThreads,
     /// Encoder options the writer set beyond the preset, for reports.
     pub encoder_options: Vec<(String, String)>,
@@ -131,292 +145,6 @@ fn steady_speed(rate: FrameRate, done: &[Instant]) -> Option<f64> {
     let wall = done[n - 1].duration_since(done[skip]).as_secs_f64();
     let output = rate.time_of_frame((n - 1 - skip) as i64).as_secs_f64();
     (wall > 0.0).then(|| output / wall)
-}
-
-/// What every temporary export file has in its name, between the output's stem and its
-/// extension, followed by a token unique to the job.
-pub const PARTIAL_MARKER: &str = ".framecut-partial-";
-
-/// A temporary file name for `output` with `token`, next to it so publishing never crosses
-/// volumes.
-fn temp_candidate(output: &Path, token: &str) -> PathBuf {
-    let mut name = output
-        .file_stem()
-        .map(std::ffi::OsString::from)
-        .unwrap_or_else(|| "export".into());
-    name.push(PARTIAL_MARKER);
-    name.push(token);
-    // No trailing dot without an extension: Windows drops it, so the name would change.
-    if let Some(ext) = output.extension() {
-        name.push(".");
-        name.push(ext);
-    }
-    output.with_file_name(name)
-}
-
-/// Whether `path` is a temporary file of an export to `output`, finished or not.
-pub fn is_partial_of(path: &Path, output: &Path) -> bool {
-    let (Some(name), Some(stem)) = (
-        path.file_name().and_then(|n| n.to_str()),
-        output.file_stem().and_then(|n| n.to_str()),
-    ) else {
-        return false;
-    };
-    path.parent() == output.parent()
-        && name
-            .strip_prefix(stem)
-            .is_some_and(|rest| rest.starts_with(PARTIAL_MARKER))
-}
-
-/// Creates a new, empty temporary file for `output` with the first of `tokens` whose name is
-/// free, and keeps it open. Creation is exclusive, so the file can't be anyone else's: an
-/// existing file with that name, or another export's temporary file, is skipped and never
-/// touched. While the returned handle is open nobody can rename, replace or delete the file
-/// (with the platform's [`ExportFiles::create_held`]), so the writer, which opens it again
-/// by name, writes into this file and never into one put in its place.
-fn reserve_temp_with(
-    output: &Path,
-    tokens: impl IntoIterator<Item = String>,
-    files: &ExportFiles,
-) -> Result<(PathBuf, File), ExportError> {
-    let mut last = None;
-    for token in tokens {
-        let path = temp_candidate(output, &token);
-        match (files.create_held)(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(path),
-            Err(source) => return Err(ExportError::Io { path, source }),
-        }
-    }
-    Err(ExportError::Io {
-        path: last.unwrap_or_else(|| output.to_path_buf()),
-        source: std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "no free name for the temporary file",
-        ),
-    })
-}
-
-/// Reserves a temporary file for `output`, named after this process and a per-process
-/// counter, and holds it (see [`reserve_temp_with`]).
-fn reserve_temp(output: &Path, files: &ExportFiles) -> Result<(PathBuf, File), ExportError> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    reserve_temp_with(
-        output,
-        (0..64).map(|_| format!("{pid:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed))),
-        files,
-    )
-}
-
-/// How long renaming, linking or deleting an export's file keeps trying while another
-/// program has the file open. On Windows a file open without delete sharing can't be
-/// renamed, replaced or deleted, and virus scanners, the search indexer and thumbnailers
-/// open new files right after they are written and let go a moment later. A file held for
-/// longer (a player showing the previous export) fails after this.
-const BUSY_RETRY: Duration = Duration::from_secs(5);
-
-/// Whether waiting might fix `e`: anything but errors that say what the file system is or
-/// holds. A sharing violation has no portable kind, so unknown errors count as busy.
-fn may_be_busy(e: &io::Error) -> bool {
-    use io::ErrorKind::*;
-    !matches!(
-        e.kind(),
-        NotFound
-            | AlreadyExists
-            | InvalidInput
-            | InvalidFilename
-            | Unsupported
-            | CrossesDevices
-            | StorageFull
-            | ReadOnlyFilesystem
-            | QuotaExceeded
-            | FileTooLarge
-            | IsADirectory
-            | NotADirectory
-            | DirectoryNotEmpty
-            | TooManyLinks
-            | OutOfMemory
-    )
-}
-
-/// Runs `op` until it succeeds, fails in a way waiting can't fix, or `budget` has passed,
-/// sleeping between tries (10 ms, doubling up to 250 ms). Only failures wait.
-fn retry_within<T>(budget: Duration, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let started = Instant::now();
-    let mut pause = Duration::from_millis(10);
-    loop {
-        match op() {
-            Err(e) if may_be_busy(&e) && started.elapsed() + pause <= budget => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(250));
-            }
-            r => return r,
-        }
-    }
-}
-
-fn retry_busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    retry_within(BUSY_RETRY, op)
-}
-
-/// Deletes `path`, a temporary file this job created; gone already is fine.
-fn remove_temp(path: &Path) -> io::Result<()> {
-    retry_busy(|| match std::fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        r => r,
-    })
-}
-
-/// Flushes the directory entry where the platform allows opening a directory as a file
-/// (not Windows, where renaming and linking are recorded by the file system's journal).
-fn sync_parent(path: &Path) {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
-}
-
-/// Moves the finished temporary file, the one `file` is open on, from `temp` to `output`,
-/// and only that file: one put at `temp` in its place after the hold ended is never
-/// published ([`ExportFiles::rename`]). Without `overwrite` an existing file at `output` is
-/// never replaced, even one that appears at the last moment: the rename itself refuses a
-/// taken name, atomically (a file system that can't do that fails the export instead of
-/// checking first). With `overwrite` the file replaces what is there, also atomically.
-/// Either way it waits a while for a file another program has open ([`BUSY_RETRY`]).
-fn publish(
-    file: &File,
-    temp: &Path,
-    output: &Path,
-    overwrite: bool,
-    files: &ExportFiles,
-) -> Result<(), ExportError> {
-    let result = retry_busy(|| (files.rename)(file, temp, output, overwrite));
-    result.map_err(|source| match source.kind() {
-        io::ErrorKind::AlreadyExists => ExportError::OutputExists(output.to_path_buf()),
-        _ => ExportError::Io {
-            path: output.to_path_buf(),
-            source,
-        },
-    })
-}
-
-/// Whether two names are equal without case, as file systems that ignore case may compare
-/// them. Windows compares letter by letter in upper case, where `ſ` and `s`, or `ı` and `i`,
-/// are one letter; Rust's lower case keeps those apart, so either case matching counts.
-/// A false match only refuses an export.
-fn same_text_without_case(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase()
-}
-
-/// `path` made absolute and normalized, without an extended-length prefix (`\\?\`,
-/// `\\?\UNC\`), so both spellings of a Windows path compare equal.
-fn plain_absolute(path: &Path) -> Option<String> {
-    let s = std::path::absolute(path)
-        .ok()?
-        .to_string_lossy()
-        .into_owned();
-    Some(if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        s
-    })
-}
-
-/// Whether two paths name the same place, for files that don't exist (so have no identity
-/// to compare): the same name without case, in the same folder. The folders are compared by
-/// identity when both exist (which sees through short names, links, mapped drives and
-/// extended-length spellings), else by their normalized spelling without case.
-fn same_name(a: &Path, b: &Path, files: &ExportFiles) -> bool {
-    let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else {
-        return false;
-    };
-    if !same_text_without_case(&name_a.to_string_lossy(), &name_b.to_string_lossy()) {
-        return false;
-    }
-    let folder = |p: &Path| match p.parent() {
-        Some(d) if d.as_os_str().is_empty() => PathBuf::from("."),
-        Some(d) => d.to_path_buf(),
-        None => PathBuf::new(),
-    };
-    let (dir_a, dir_b) = (folder(a), folder(b));
-    if dir_a.is_dir()
-        && dir_b.is_dir()
-        && let Ok(same) = (files.same_file)(&dir_a, &dir_b)
-    {
-        return same;
-    }
-    match (plain_absolute(&dir_a), plain_absolute(&dir_b)) {
-        (Some(a), Some(b)) => same_text_without_case(&a, &b),
-        _ => false,
-    }
-}
-
-/// Every file an export must never replace: the job's inventory (every file of the project)
-/// and the files the sequence itself uses.
-fn protected_files(job: &ExportJob, ctx: &ExportContext) -> Vec<PathBuf> {
-    let mut files = job.protected.clone();
-    for f in sequence_files(&job.sequence, ctx) {
-        if !files.contains(&f) {
-            files.push(f);
-        }
-    }
-    files
-}
-
-/// The protected file `output` is, if any. An existing output is compared by identity
-/// ([`ExportFiles::same_file`]: volume and file number with the platform's), which sees
-/// through case, short names, links, aliases and other spellings; a missing one by name,
-/// against protected files that are missing too.
-fn protected_at(output: &Path, protected: &[PathBuf], files: &ExportFiles) -> Option<PathBuf> {
-    if !output.exists() {
-        return protected
-            .iter()
-            .find(|p| !p.exists() && same_name(p, output, files))
-            .cloned();
-    }
-    protected
-        .iter()
-        .find(|p| {
-            p.exists()
-                && match (files.same_file)(p, output) {
-                    Ok(same) => same,
-                    // A file system that can't identify files (some network shares):
-                    // compare where links lead.
-                    Err(_) => same_resolved(p, output),
-                }
-        })
-        .cloned()
-}
-
-/// Whether two existing paths lead to the same place after resolving links.
-fn same_resolved(a: &Path, b: &Path) -> bool {
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(a), Ok(b)) if a == b
-    )
-}
-
-/// The temporary file this job created: held open while it is written (see
-/// [`reserve_temp_with`]) and deleted unless it was published. Declared before the
-/// [`EncodeThread`] writing it, so the thread has stopped and closed the file by the time
-/// this runs, also when the export thread panics.
-struct TempFile {
-    path: Option<PathBuf>,
-    held: Option<File>,
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        // Our own hold would stop the deletion too.
-        self.held = None;
-        if let Some(p) = self.path.take() {
-            let _ = remove_temp(&p);
-        }
-    }
 }
 
 enum Msg {
@@ -476,7 +204,12 @@ impl Drop for EncodeThread {
     }
 }
 
-fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64) -> EncodeThread {
+fn spawn_encoder(
+    mut writer: Box<dyn MediaWriter>,
+    size: (u32, u32),
+    frames: u64,
+    division: Division,
+) -> EncodeThread {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(3);
     let (back_tx, back) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
@@ -488,8 +221,14 @@ fn spawn_encoder(mut writer: Box<dyn MediaWriter>, size: (u32, u32), frames: u64
                 finish: Duration::ZERO,
                 done: Vec::with_capacity(frames.min(1 << 20) as usize),
             };
+            let mut threads = division.opened().encode;
             for msg in rx {
                 let t = Instant::now();
+                let now = division.now().threads.encode;
+                if threads != now {
+                    threads = now;
+                    writer.set_threads(now);
+                }
                 let r = match msg {
                     Msg::Video(pts, pixels) => {
                         let r = writer.write_video(
@@ -540,130 +279,191 @@ fn fill_black(buf: &mut Vec<u16>, w: u32, h: u32) {
     buf.extend(std::iter::repeat_n([0u16, 0, 0, 65535], (w * h) as usize).flatten());
 }
 
-/// Files of every clip in `seq`, inside the export range or not: each media's original and
-/// its preview sources (camera or generated proxies), and the LUTs of clip grades. An export
-/// must never replace one.
-fn sequence_files(seq: &Sequence, ctx: &ExportContext) -> Vec<PathBuf> {
-    let clips = || seq.tracks().flat_map(|t| t.clips());
-    let media: HashSet<MediaId> = clips()
-        .map(|c| c.media)
-        .filter(|&m| m != NO_MEDIA)
-        .collect();
-    let mut files: Vec<PathBuf> = Vec::new();
-    for lut in clips().filter_map(|c| GradeParams::from_operations(&c.operations)?.lut) {
-        if !files.contains(&lut) {
-            files.push(lut);
-        }
-    }
-    for m in media {
-        let sources = [
-            ctx.resolver.original(m),
-            ctx.resolver.preview(m, PreviewCeiling::ProxyAtViewerSize),
-            ctx.resolver
-                .preview(m, PreviewCeiling::OriginalsAtViewerSize),
-        ];
-        for src in sources.into_iter().flatten() {
-            if !files.contains(&src.path) {
-                files.push(src.path);
-            }
-        }
-    }
-    files
-}
-
-/// Whether any of `media` decodes in software. Each source is opened the way the export will
-/// open it (on the renderer's device) and, unless it already says it decodes in software,
-/// decodes its first frame, since a hardware decoder can still give up on the first frame.
-/// Stops at the first software one. A source that can't be opened counts as software; the
-/// export reports its error when it gets there.
-fn decodes_in_software(
+/// Opens every original the range uses, picture and sound, the way the export will (on the
+/// renderer's device), so one this machine can't decode fails the export now and not when it
+/// gets there. Returns whether any shown decodes in software: a hardware decoder can still
+/// give up on the first frame, so that is decoded too, until one is found. A damaged first
+/// frame fails nothing: no clip may show it.
+fn open_originals(
+    job: &ExportJob,
     ctx: &ExportContext,
     renderer: &dyn FrameRenderer,
-    media: &[MediaId],
-) -> bool {
+    ready: &Ready,
+    cancel: &CancelToken,
+) -> Result<bool, ExportError> {
+    let refused = |path: &Path, clip: ClipId, at: Time, e: MediaError| ExportError::Decode {
+        path: path.to_path_buf(),
+        message: format!(
+            "{} at {} can't be opened: {e}",
+            name_of(job, ctx, clip),
+            timeline_time(at)
+        ),
+    };
+    let prefs = decode_preferences(renderer, 1);
+    let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
+    let (mut any, mut opened) = (false, HashSet::new());
+    // One at a time: each may take hundreds of megabytes of the device's memory.
+    for &(media, clip, at) in &ready.shown {
+        let Some(Some(source)) = ready.sources.known(media) else {
+            continue;
+        };
+        if !opened.insert(source.id) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        let src = &source.resolved;
+        let mut session = ctx
+            .providers
+            .open_video(&src.path, src.stream, &prefs)
+            .map_err(|e| refused(&src.path, clip, at, e))?;
+        any = any
+            || software(session.as_ref())
+            || session.next_frame().is_err()
+            || software(session.as_ref());
+    }
+    let Some(audio) = job.writer_spec().audio else {
+        return Ok(any);
+    };
+    let sounds = in_parallel(&ready.heard, cancel, |(source, ..)| {
+        let (path, stream) = (&source.path, source.stream);
+        ctx.providers
+            .open_audio_with(path, stream, audio.format, DamagePolicy::Report)
+            .map(drop)
+    });
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    for ((source, clip, at), result) in ready.heard.iter().zip(sounds) {
+        if let Some(Err(e)) = result {
+            return Err(refused(&source.path, *clip, *at, e));
+        }
+    }
+    Ok(any)
+}
+
+/// The files an export reads, as they were before it opened the first. A file put in a source's
+/// place before the export gets to its clip opens like the source, and nothing in its pictures
+/// says that they are of something else.
+struct Originals(Vec<(PathBuf, ClipId, FileState)>);
+
+struct FileState {
+    len: u64,
+    changed: Option<SystemTime>,
+    /// A hash of its first and last [`FileState::END`] bytes; none if they can't be read.
+    ends: Option<u64>,
+}
+
+impl FileState {
+    /// Read at each end: the header, the index and pictures, which differ between any two
+    /// recordings (as `fc-catalog` tells sources apart).
+    const END: u64 = 64 * 1024;
+
+    fn of(path: &Path) -> Option<FileState> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileState {
+            len: meta.len(),
+            changed: meta.modified().ok(),
+            ends: FileState::ends(path, meta.len()).ok(),
+        })
+    }
+
+    fn ends(path: &Path, len: u64) -> std::io::Result<u64> {
+        let mut file = std::fs::File::open(path)?;
+        let mut end = Vec::new();
+        let mut hash = DefaultHasher::new();
+        for from in [0, len.saturating_sub(FileState::END)] {
+            file.seek(SeekFrom::Start(from))?;
+            end.clear();
+            file.by_ref().take(FileState::END).read_to_end(&mut end)?;
+            hash.write(&end);
+        }
+        Ok(hash.finish())
+    }
+
+    /// Whether the file at `path` is still this one. Its size and time say so in one look. A new
+    /// time alone doesn't make it another file (synchronizing, a drive that keeps local time):
+    /// then its ends are compared, so that hours of work aren't thrown away for nothing. One
+    /// that is gone was read to its end: reading from a disk that is disconnected fails by
+    /// itself.
+    fn is_at(&self, path: &Path) -> bool {
+        let Ok(now) = std::fs::metadata(path) else {
+            return true;
+        };
+        now.len() == self.len
+            && (now.modified().ok() == self.changed
+                || self.ends.is_some_and(|before| {
+                    FileState::ends(path, self.len).is_ok_and(|now| now == before)
+                }))
+    }
+}
+
+impl Originals {
+    fn of(ready: &Ready) -> Originals {
+        let shown = ready.shown.iter().filter_map(|&(media, clip, _)| {
+            let source = ready.sources.known(media)??;
+            Some((source.resolved.path.as_path(), clip))
+        });
+        let heard = ready
+            .heard
+            .iter()
+            .map(|(source, clip, _)| (source.path.as_path(), *clip));
+        let mut files: Vec<(PathBuf, ClipId, FileState)> = Vec::new();
+        for (path, clip) in shown.chain(heard) {
+            // One that isn't there fails when it is opened.
+            if !files.iter().any(|(p, ..)| p == path)
+                && let Some(state) = FileState::of(path)
+            {
+                files.push((path.to_path_buf(), clip, state));
+            }
+        }
+        Originals(files)
+    }
+
+    /// Fails if a file is another one now.
+    fn unchanged(&self, job: &ExportJob, ctx: &ExportContext) -> Result<(), ExportError> {
+        for (path, clip, before) in &self.0 {
+            if !before.is_at(path) {
+                return Err(ExportError::Decode {
+                    path: path.clone(),
+                    message: format!(
+                        "the file of {} was changed or replaced during the export",
+                        name_of(job, ctx, *clip)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What people call `clip`.
+fn name_of(job: &ExportJob, ctx: &ExportContext, clip: ClipId) -> String {
+    match job.sequence.clip(clip) {
+        Some(c) => clip_name(c, &*ctx.resolver),
+        None => clip.to_string(),
+    }
+}
+
+/// How originals are decoded for `renderer`: damage is an error, never a held picture.
+/// `frames_held` is set per session by the pool.
+fn decode_preferences(renderer: &dyn FrameRenderer, threads: u16) -> DecodePreferences {
     let device = renderer.device();
-    let prefs = DecodePreferences {
+    DecodePreferences {
         hardware: HardwarePreference::Prefer,
-        max_threads: 1,
+        max_threads: threads,
         keep_on_gpu: device.is_some(),
         device,
         frames_held: renderer.depth().max(1) as u16 + 1,
-    };
-    let software = |s: &dyn VideoSession| matches!(s.info().path, DecodePath::Software { .. });
-    let mut seen = HashSet::new();
-    media.iter().any(|&m| {
-        let Some(src) = ctx.resolver.original(m) else {
-            return true;
-        };
-        if !seen.insert((src.path.clone(), src.stream)) {
-            return false;
-        }
-        match ctx.providers.open_video(&src.path, src.stream, &prefs) {
-            Ok(mut s) => software(s.as_ref()) || s.next_frame().is_err() || software(s.as_ref()),
-            Err(_) => true,
-        }
-    })
+        damage: DamagePolicy::Report,
+    }
 }
 
-/// Checks the job before any file is created: frames to export, every original in the range
-/// online, the output path free (unless overwriting) and not a file the sequence uses.
-/// Returns the first frame, the number of frames, and the media shown in the range.
-fn preflight(
-    job: &ExportJob,
-    ctx: &ExportContext,
-) -> Result<(i64, u64, Vec<MediaId>), ExportError> {
-    let (first, count) = job.frames();
-    if count == 0 {
-        return Err(ExportError::EmptyRange);
-    }
-    let seq = &job.sequence;
-    let rate = seq.frame_rate();
-    let mut media: Vec<MediaId> = Vec::new();
-    let mut seen = HashSet::new();
-    for i in first..first + count as i64 {
-        if let Some(layer) = seq.at(rate.time_of_frame(i)).video.first()
-            && seen.insert(layer.media)
-        {
-            media.push(layer.media);
-        }
-    }
-    let video = media.clone();
-    let range = rate.time_of_frame(first)..rate.time_of_frame(first + count as i64);
-    for part in seq.audible(range) {
-        if seen.insert(part.media) {
-            media.push(part.media);
-        }
-    }
-    for m in media {
-        let src = ctx
-            .resolver
-            .original(m)
-            .ok_or(ExportError::MediaOffline(m))?;
-        if !src.path.exists() {
-            return Err(ExportError::MediaOffline(m));
-        }
-    }
-    // Publishing replaces the output when overwriting is allowed: it may not be any file of
-    // the project (checked again right before publishing). The temporary file is always a
-    // new file.
-    if protected_at(&job.output, &protected_files(job, ctx), &ctx.files).is_some() {
-        return Err(ExportError::WouldOverwriteSource(job.output.clone()));
-    }
-    if job.output.is_dir() {
-        return Err(ExportError::Io {
-            path: job.output.clone(),
-            source: std::io::Error::other("a folder is in the way"),
-        });
-    }
-    if job.output.exists() && !job.overwrite {
-        return Err(ExportError::OutputExists(job.output.clone()));
-    }
-    Ok((first, count, video))
-}
-
-/// Runs `job` on this thread: renders every frame from the originals with `renderer`,
-/// encodes, validates the file and moves it to `job.output`. On any failure or
-/// cancellation the partial file is deleted and nothing appears at the output path.
+/// Runs `job` on this thread: checks it ([`preflight`]), renders every frame from the
+/// originals with `renderer`, encodes, validates the file and moves it to `job.output` (or next
+/// to it, see [`ExportJob::or_next_name`]). On any failure or cancellation the partial file is
+/// deleted and nothing appears at the output path.
 pub fn export(
     job: &ExportJob,
     ctx: &ExportContext,
@@ -672,29 +472,35 @@ pub fn export(
     cancel: &CancelToken,
 ) -> Result<ExportReport, ExportError> {
     let started = Instant::now();
-    let (first, count, video) = preflight(job, ctx)?;
-    let seq = &job.sequence;
-    let rate = seq.frame_rate();
-    let spec = job.preset.writer_spec(rate);
-    let prefs = ctx.encode_preferences();
-
-    let probe = ctx.providers.probe_encoder(&spec.video, &prefs);
-    let Some(encoder) = probe.chosen() else {
-        return Err(ExportError::PresetUnavailable {
-            preset: job.preset.label(),
-            reason: probe.unavailable_reason(),
-        });
-    };
-    // Decoding and encoding share the budget by what each side does on the CPU.
-    let threads = ctx.threads.unwrap_or_else(|| {
-        let work = ExportWork {
-            software_decode: decodes_in_software(ctx, &*renderer, &video),
-            software_encode: !encoder.hardware,
+    // What crashed exports left there also takes up the space this one needs.
+    if let Some(folder) = job.output.parent() {
+        let here = Path::new(".");
+        let folder = if folder == Path::new("") {
+            here
+        } else {
+            folder
         };
-        ExportThreads::split(export_threads(&ctx.profile), work)
-    });
+        sweep_leftovers(folder, &ctx.files);
+    }
+    let check = preflight(job, ctx, cancel)?;
+    if !check.problems.is_empty() {
+        return Err(ExportError::refused(job, check.problems));
+    }
+    let (count, ready) = (check.frames, check.ready);
+    let originals = Originals::of(&ready);
+    let rate = job.sequence.frame_rate();
+    let spec = job.writer_spec();
+    let prefs = ctx.encode_preferences();
+    // Decoding and encoding share the budget by what each side does on the CPU.
+    let work = ExportWork {
+        software_decode: open_originals(job, ctx, &*renderer, &ready, cancel)?,
+        software_encode: !check.encoder.is_some_and(|e| e.hardware),
+    };
+    let division = Division::new(ctx, work);
+    let threads = division.opened();
     let prefs = EncodePreferences {
         max_threads: threads.encode,
+        pictures: Some(count),
         ..prefs
     };
 
@@ -717,15 +523,25 @@ pub fn export(
             frames: count,
             encoder: info.video_encoder.clone(),
             pixel_format: info.pixel_format.clone(),
+            work,
         },
     );
 
-    let size = job.preset.size();
+    let size = (spec.video.width, spec.video.height);
     // Declared after `guard`, so it is dropped (stopped and joined) first.
-    let mut enc = spawn_encoder(writer, size, count);
-    let result = render_frames(
-        job, ctx, renderer, events, cancel, &enc, first, count, started, threads,
-    );
+    let mut enc = spawn_encoder(writer, size, count, division.clone());
+    let run = Run {
+        job,
+        ctx,
+        events,
+        cancel,
+        enc: &enc,
+        count,
+        size,
+        started,
+        division,
+    };
+    let result = run.render_frames(renderer, ready);
     let (times, sources) = match result {
         Ok(r) => r,
         Err(e) => {
@@ -740,6 +556,7 @@ pub fn export(
             });
         }
     };
+    originals.unchanged(job, ctx)?;
     send(events, ExportEvent::Validating);
     let encoded = enc
         .finish()
@@ -770,32 +587,34 @@ pub fn export(
     // Write the data through to the disk, so a crash or power loss after publishing can't
     // leave the output's name on a file the system hadn't finished writing (or, when
     // overwriting, lose the previous file for it). Then let go of the hold, which would keep
-    // out our rename too, keeping a handle that keeps nobody out: opened while the hold
-    // still makes the name ours, it tells our file from one put in its place since.
+    // out our rename too, for a handle that keeps nobody out: opened while the hold still
+    // makes the name ours, it tells our file from one put in its place since.
     let t = Instant::now();
     let io_err = |source| ExportError::Io {
         path: temp.clone(),
         source,
     };
-    let ours = retry_busy(|| File::open(&temp)).map_err(io_err)?;
-    if let Some(held) = guard.held.take() {
-        held.sync_all().map_err(io_err)?;
-    }
+    let held = guard.held.take().expect("held until here");
+    held.sync_all().map_err(io_err)?;
+    let ours = (ctx.files.release)(held, &temp).map_err(io_err)?;
     times.finish += t.elapsed();
     // Right before publishing: a cancel still wins, and a file of the project that appeared
     // at the output since the checks is still never replaced.
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled);
     }
-    if job.overwrite && protected_at(&job.output, &protected_files(job, ctx), &ctx.files).is_some()
-    {
-        return Err(ExportError::WouldOverwriteSource(job.output.clone()));
-    }
-    publish(&ours, &temp, &job.output, job.overwrite, &ctx.files)?;
+    let output = publish_job(&ours, &temp, job, ctx)?;
     guard.path = None;
     drop(ours);
-    sync_parent(&job.output);
+    sync_parent(&output);
     let mut warnings = info.warnings;
+    if output != job.output {
+        warnings.push(format!(
+            "The name {} was taken or in use when the export finished, so it was saved as {}.",
+            file_name(&job.output),
+            file_name(&output)
+        ));
+    }
     // A rename done by linking may leave the temporary name as a second name of the file.
     if temp.exists()
         && let Err(e) = remove_temp(&temp)
@@ -809,7 +628,7 @@ pub fn export(
     let wall = started.elapsed();
     let duration = rate.time_of_frame(count as i64);
     Ok(ExportReport {
-        output: job.output.clone(),
+        output,
         preset: job.preset,
         frames: count,
         duration,
@@ -829,59 +648,105 @@ pub fn export(
     })
 }
 
-/// Fails when the mixer couldn't open or decode the sound of a clip. (Its providers decide
-/// what counts: one that skips damaged packets reports none for them.)
-fn audio_errors(mixer: &TimelineAudio) -> Result<(), ExportError> {
-    if mixer.decode_errors == 0 {
-        return Ok(());
+/// What the parts of a running export share.
+struct Run<'a> {
+    job: &'a ExportJob,
+    ctx: &'a ExportContext,
+    events: Option<&'a Sender<ExportEvent>>,
+    cancel: &'a CancelToken,
+    enc: &'a EncodeThread,
+    count: u64,
+    size: (u32, u32),
+    started: Instant,
+    division: Division,
+}
+
+/// Time left at the pace of the last while. The pace changes along a film (a cut to a source
+/// the GPU can't decode, a stretch of titles), so the average since the start would mislead.
+#[derive(Debug, Default)]
+struct Pace {
+    /// Elapsed time and frames done, oldest first.
+    recent: VecDeque<(Duration, u64)>,
+}
+
+impl Pace {
+    /// How far back the pace looks.
+    const WINDOW: Duration = Duration::from_secs(20);
+    /// The least it needs to say anything.
+    const SHORTEST: Duration = Duration::from_secs(2);
+
+    /// `done` of `total` frames are finished after `elapsed`: about how long the rest takes.
+    fn remaining(&mut self, elapsed: Duration, done: u64, total: u64) -> Option<Duration> {
+        self.recent.push_back((elapsed, done));
+        // Keep one from before the window, so the pace always spans it.
+        while self
+            .recent
+            .get(1)
+            .is_some_and(|(t, _)| elapsed.saturating_sub(*t) >= Pace::WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if done >= total {
+            return Some(Duration::ZERO);
+        }
+        let &(since, before) = self.recent.front()?;
+        let (span, frames) = (elapsed - since, done - before);
+        if span < Pace::SHORTEST || frames == 0 {
+            return None;
+        }
+        let left = span.as_secs_f64() * (total - done) as f64 / frames as f64;
+        Duration::try_from_secs_f64(left).ok()
     }
-    Err(ExportError::Decode {
-        path: PathBuf::new(),
-        message: format!(
-            "the sound of a clip could not be read ({} audio decode errors)",
-            mixer.decode_errors
-        ),
-    })
 }
 
 /// Sends finished pictures and their sound to the encode thread, in output order.
 struct Emitter<'a> {
-    job: &'a ExportJob,
-    ctx: &'a ExportContext,
-    enc: &'a EncodeThread,
-    events: Option<&'a Sender<ExportEvent>>,
+    run: &'a Run<'a>,
     mixer: TimelineAudio,
     /// The file's sound format; `None` writes no sound.
     audio_format: Option<AudioFormat>,
     audio: Vec<f32>,
+    /// Picture buffers there are, and those that came back from the encode thread.
     buffers: usize,
+    spare: Vec<Vec<u16>>,
+    /// First timeline frame.
     first: i64,
-    count: u64,
-    started: Instant,
     last_progress: Instant,
+    pace: Pace,
 }
 
 impl Emitter<'_> {
     /// A picture buffer: a returned one, a new one while fewer than four exist, or wait for
     /// the encode thread to return one.
     fn buffer(&mut self, times: &mut StageTimes) -> Result<Vec<u16>, ExportError> {
-        match self.enc.back.try_recv() {
+        if let Some(b) = self.spare.pop() {
+            return Ok(b);
+        }
+        match self.run.enc.back.try_recv() {
             Ok(b) => Ok(b),
             Err(TryRecvError::Empty) if self.buffers < 4 => {
                 self.buffers += 1;
                 Ok(Vec::new())
             }
-            Err(_) => {
-                let t = Instant::now();
-                let b = self
-                    .enc
-                    .back
-                    .recv()
-                    .map_err(|_| ExportError::Render("encode thread stopped".into()))?;
-                times.waiting_for_encoder += t.elapsed();
-                Ok(b)
-            }
+            Err(_) => self.returned(times),
         }
+    }
+
+    /// Waits for the encode thread to be done with a picture.
+    fn returned(&mut self, times: &mut StageTimes) -> Result<Vec<u16>, ExportError> {
+        let t = Instant::now();
+        let back = self.run.enc.back.recv();
+        times.waiting_for_encoder += t.elapsed();
+        back.map_err(|_| ExportError::Render("encode thread stopped".into()))
+    }
+
+    /// Waits until the encode thread is done with every picture it has.
+    fn settle(&mut self, times: &mut StageTimes) -> Result<(), ExportError> {
+        while self.spare.len() < self.buffers {
+            let back = self.returned(times)?;
+            self.spare.push(back);
+        }
+        Ok(())
     }
 
     /// Sends output frame `i` and its sound.
@@ -891,10 +756,13 @@ impl Emitter<'_> {
         picture: Vec<u16>,
         times: &mut StageTimes,
     ) -> Result<(), ExportError> {
-        let seq = &self.job.sequence;
+        let seq = &self.run.job.sequence;
         let rate = seq.frame_rate();
         let t = Instant::now();
-        let sent = self.enc.send(Msg::Video(rate.time_of_frame(i), picture));
+        let sent = self
+            .run
+            .enc
+            .send(Msg::Video(rate.time_of_frame(i), picture));
         times.waiting_for_encoder += t.elapsed();
         if !sent {
             return Err(ExportError::Render("encode thread stopped".into()));
@@ -911,7 +779,7 @@ impl Emitter<'_> {
             let len = Time::from_seconds(Rational::new(s1 - s0, sr as i64));
             self.mixer.render(
                 seq,
-                self.ctx.resolver.as_ref(),
+                self.run.ctx.resolver.as_ref(),
                 format,
                 start,
                 len,
@@ -919,225 +787,383 @@ impl Emitter<'_> {
             );
             times.audio += t.elapsed();
             // Sound that couldn't be read would leave a silent gap: stop now, not at the end.
-            audio_errors(&self.mixer)?;
+            self.audio_errors(start..start + len)?;
             // Shares the queue with pictures, so it waits for the encoder as often as they do.
             let t = Instant::now();
-            let sent = self.enc.send(Msg::Audio(self.audio.clone()));
+            let sent = self.run.enc.send(Msg::Audio(self.audio.clone()));
             times.waiting_for_encoder += t.elapsed();
             if !sent {
                 return Err(ExportError::Render("encode thread stopped".into()));
             }
         }
 
-        let done = i as u64 + 1;
-        if done == self.count || self.last_progress.elapsed() >= Duration::from_millis(250) {
+        let (done, total) = (i as u64 + 1, self.run.count);
+        if done == total || self.last_progress.elapsed() >= Duration::from_millis(250) {
             self.last_progress = Instant::now();
-            let elapsed = self.started.elapsed();
+            let elapsed = self.run.started.elapsed();
+            let remaining = self.pace.remaining(elapsed, done, total);
             send(
-                self.events,
+                self.run.events,
                 ExportEvent::Progress(ExportProgress {
                     frames_done: done,
-                    frames_total: self.count,
+                    frames_total: total,
                     elapsed,
                     speed: rate.time_of_frame(done as i64).as_secs_f64()
                         / elapsed.as_secs_f64().max(1e-9),
+                    remaining,
                 }),
             );
         }
         Ok(())
     }
-}
 
-/// Reads the oldest picture in flight and emits it.
-fn finish_one(
-    renderer: &mut dyn FrameRenderer,
-    pending: &mut VecDeque<i64>,
-    out: &mut Emitter<'_>,
-    times: &mut StageTimes,
-    size: (u32, u32),
-) -> Result<(), ExportError> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let mut buf = out.buffer(times)?;
-    let i = pending.pop_front().expect("a picture in flight");
-    let t = Instant::now();
-    renderer.finish(&mut buf).map_err(ExportError::Render)?;
-    times.readback += t.elapsed();
-    if buf.len() != (size.0 * size.1 * 4) as usize {
-        return Err(ExportError::Render(format!(
-            "renderer returned {} values for {}x{}",
-            buf.len(),
-            size.0,
-            size.1
-        )));
-    }
-    out.emit(i, buf, times)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_frames(
-    job: &ExportJob,
-    ctx: &ExportContext,
-    renderer: &mut dyn FrameRenderer,
-    events: Option<&Sender<ExportEvent>>,
-    cancel: &CancelToken,
-    enc: &EncodeThread,
-    first: i64,
-    count: u64,
-    started: Instant,
-    threads: ExportThreads,
-) -> Result<(StageTimes, Vec<String>), ExportError> {
-    // Output frames started on the renderer and not yet emitted, oldest first.
-    let mut pending = VecDeque::new();
-    let result = render_all(
-        job,
-        ctx,
-        renderer,
-        events,
-        cancel,
-        enc,
-        first,
-        count,
-        started,
-        threads,
-        &mut pending,
-    );
-    if result.is_err() {
-        // Leave the renderer with nothing in flight, so it can be used again.
-        let mut scratch = Vec::new();
-        for _ in pending.drain(..) {
-            let _ = renderer.finish(&mut scratch);
-        }
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_all(
-    job: &ExportJob,
-    ctx: &ExportContext,
-    renderer: &mut dyn FrameRenderer,
-    events: Option<&Sender<ExportEvent>>,
-    cancel: &CancelToken,
-    enc: &EncodeThread,
-    first: i64,
-    count: u64,
-    started: Instant,
-    threads: ExportThreads,
-    pending: &mut VecDeque<i64>,
-) -> Result<(StageTimes, Vec<String>), ExportError> {
-    let seq = &job.sequence;
-    let rate = seq.frame_rate();
-    let size = job.preset.size();
-    let device = renderer.device();
-    let depth = renderer.depth().max(1);
-    let decode_prefs = DecodePreferences {
-        hardware: HardwarePreference::Prefer,
-        max_threads: threads.decode,
-        keep_on_gpu: device.is_some(),
-        device,
-        // Pictures in flight on the renderer, plus the cursor's look-ahead.
-        frames_held: depth as u16 + 1,
-    };
-    let mut sources = Sources::new(2);
-    let luts = LutCache::default();
-    let mut times = StageTimes::default();
-    let mut out = Emitter {
-        job,
-        ctx,
-        enc,
-        events,
-        mixer: TimelineAudio::new(ctx.providers.clone(), true),
-        audio_format: job.preset.writer_spec(rate).audio.map(|a| a.format),
-        audio: Vec::new(),
-        buffers: 0,
-        first,
-        count,
-        started,
-        last_progress: Instant::now(),
-    };
-    for i in 0..count as i64 {
-        if cancel.is_cancelled() {
-            return Err(ExportError::Cancelled);
-        }
-        let moment = seq.at(rate.time_of_frame(first + i));
-        let Some(layer) = moment.video.first() else {
-            // Gaps are black. Earlier pictures go out first to keep the order.
-            while !pending.is_empty() {
-                finish_one(renderer, pending, &mut out, &mut times, size)?;
-            }
-            let mut buf = out.buffer(&mut times)?;
-            fill_black(&mut buf, size.0, size.1);
-            out.emit(i, buf, &mut times)?;
-            continue;
+    /// Fails when the mixer couldn't open or decode sound of `range` (damage included), naming
+    /// the clips heard there.
+    fn audio_errors(&self, range: Range<Time>) -> Result<(), ExportError> {
+        let Some(failure) = self.mixer.failure() else {
+            return Ok(());
         };
-        let src = ctx
-            .resolver
-            .original(layer.media)
-            .ok_or(ExportError::MediaOffline(layer.media))?;
-        let grade = seq
-            .clip(layer.clip)
-            .and_then(|c| GradeParams::from_operations(&c.operations))
-            .map(|g| luts.settings(&g))
-            .unwrap_or_default();
-        let look = RenderLook {
-            color: src.color.clone(),
-            grade,
-            rotation: src.rotation,
-            pixel_aspect: src.pixel_aspect,
-            output: OutputEncoding::Rec709,
+        let at = timeline_time(range.start);
+        let seq = &self.run.job.sequence;
+        let resolver = &*self.run.ctx.resolver;
+        let mut heard: Vec<_> = seq
+            .audio_parts(range)
+            .iter()
+            .filter(|p| {
+                resolver
+                    .audio(p.media, true)
+                    .is_some_and(|s| s.path == failure.path)
+            })
+            .filter_map(|p| seq.clip(p.clip))
+            .map(|c| clip_name(c, resolver))
+            .collect();
+        heard.dedup();
+        // The path alone, if a resolver changed its mind.
+        let path = match heard.is_empty() {
+            true => failure.path.clone(),
+            false => heard.join(" and ").into(),
         };
+        Err(ExportError::Decode {
+            path,
+            message: format!("the sound at {at} could not be read: {}", failure.message),
+        })
+    }
+
+    /// Reads the oldest picture in flight and emits it.
+    fn finish_one(
+        &mut self,
+        renderer: &mut dyn FrameRenderer,
+        pending: &mut VecDeque<i64>,
+        times: &mut StageTimes,
+    ) -> Result<(), ExportError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut buf = self.buffer(times)?;
+        let i = pending.pop_front().expect("a picture in flight");
         let t = Instant::now();
-        let decode_err = |e: MediaError| ExportError::Decode {
-            path: src.path.clone(),
-            message: e.to_string(),
+        renderer.finish(&mut buf).map_err(ExportError::Render)?;
+        times.readback += t.elapsed();
+        let (w, h) = self.run.size;
+        if buf.len() != w as usize * h as usize * 4 {
+            return Err(ExportError::Render(format!(
+                "renderer returned {} values for {w}x{h}",
+                buf.len()
+            )));
+        }
+        self.emit(i, buf, times)
+    }
+}
+
+/// The decoders of the range's originals, each run of clips with its own.
+struct Decoders<'a> {
+    run: &'a Run<'a>,
+    pool: CursorPool,
+    /// Clips that show at once, most of the time: they share the decoding threads.
+    usual_runs: u16,
+    /// Where the pictures of each source start and end.
+    spans: &'a HashMap<MediaId, Span>,
+    /// The last hole found between two pictures of each source that the file itself has. A
+    /// clip shows a hole for several frames.
+    holes: HashMap<MediaId, (Time, Time)>,
+    /// How each source decodes, for the report.
+    used: Vec<String>,
+}
+
+impl<'a> Decoders<'a> {
+    fn new(run: &'a Run<'a>, ready: &'a Ready, renderer: &dyn FrameRenderer) -> Decoders<'a> {
+        // Room for the busiest frame and one idle session, which the next clip's file switches
+        // to instead of opening a decoder. Each holds what it decodes ahead and the pictures
+        // the renderer still draws.
+        let sessions = ready.peak_runs.max(1) + 1;
+        let mut limits = CompositionLimits {
+            max_sessions: sessions,
+            max_extra_surfaces: 0,
+            min_queue_frames: 1,
+            submissions_in_flight: renderer.depth().max(1) as u16,
         };
-        let cursor = sources
-            .get(&ctx.providers, &src.path, src.stream, &decode_prefs)
-            .map_err(decode_err)?;
-        let at = src.start + layer.source_time;
-        let frame =
-            cursor
-                .frame_at(at)
-                .map_err(decode_err)?
-                .ok_or_else(|| ExportError::Decode {
-                    path: src.path.clone(),
-                    message: format!("no frame at {at}"),
-                })?;
-        // A picture held over time it doesn't cover would export as a frozen film that
-        // validation can't tell from a real one: stop, and say which clip and when.
-        if let Some(why) = cursor.gap_at(at) {
-            let timeline = rate.time_of_frame(first + i);
-            return Err(ExportError::Decode {
-                path: src.path.clone(),
+        // At a cut that needs new decoders for every layer, the old ones close while the
+        // renderer still draws their pictures.
+        let drawn = ready.peak_runs.saturating_mul(limits.submissions_in_flight);
+        limits.max_extra_surfaces = limits
+            .held_per_run(1)
+            .saturating_mul(sessions)
+            .saturating_add(drawn);
+        let threads = (run.division.opened().decode / ready.usual_runs).max(1);
+        let mut pool = CursorPool::new(limits, 1, decode_preferences(renderer, threads));
+        pool.begin(ready.program.id(), 0);
+        Decoders {
+            run,
+            pool,
+            usual_runs: ready.usual_runs,
+            spans: &ready.spans,
+            holes: HashMap::new(),
+            used: Vec::new(),
+        }
+    }
+
+    /// Decoders opened from now on share `threads` threads.
+    fn set_threads(&mut self, threads: u16, renderer: &dyn FrameRenderer) {
+        let each = (threads / self.usual_runs).max(1);
+        self.pool.set_prefs(decode_preferences(renderer, each));
+    }
+
+    /// Decodes every picture `slot` needs, each the one its source shows at exactly that time.
+    fn decode(&mut self, slot: &mut Slot, sources: &Sources) -> Result<(), ExportError> {
+        self.pool
+            .reserve(slot)
+            .map_err(|e| ExportError::Render(e.to_string()))?;
+        for i in 0..slot.requests.len() {
+            let request = slot.requests[i];
+            let fail = |path: &Path, what: &str, why: String| ExportError::Decode {
+                path: path.to_path_buf(),
                 message: format!(
-                    "the clip at {:.3} s on the timeline has no picture for its source time \
-                     {:.3} s: {why}",
-                    timeline.as_secs_f64(),
-                    at.as_secs_f64()
+                    "{} at {} {what} its source time {:.3} s: {why}",
+                    name_of(self.run.job, self.run.ctx, request.clip),
+                    timeline_time(slot.time),
+                    request.wanted_pts.as_secs_f64()
                 ),
-            });
+            };
+            let missing = |path: &Path, why: String| fail(path, "has no picture for", why);
+            let source = request.source.and_then(|id| sources.get(id));
+            let Some(source) = source else {
+                return Err(missing(Path::new(""), "the original can't be found".into()));
+            };
+            let path = &source.resolved.path;
+            let picture = match self.pool.picture(&request, source, &self.run.ctx.providers) {
+                Ok(picture) => picture,
+                Err(RunError::Failed { error, .. }) => {
+                    return Err(fail(path, "can't be read at", error.to_string()));
+                }
+                Err(RunError::NoFrame) => return Err(missing(path, "it holds no pictures".into())),
+                Err(e) => return Err(missing(path, e.to_string())),
+            };
+            // A picture held over time it doesn't cover would export as a frozen film that
+            // validation can't tell from a real one: stop, and say which clip and when. A
+            // file cut without encoding is made that way.
+            let cursor = self.pool.cursor(request.run);
+            let len = picture
+                .frame
+                .frame()
+                .duration
+                .filter(|d| *d > Time::ZERO)
+                .or_else(|| self.spans.get(&request.media).map(|s| s.len));
+            let next = cursor.and_then(|c| c.next_pts());
+            let (pts, wanted) = (picture.actual_pts, request.wanted_pts);
+            if let Some(why) = coverage_gap(pts, len, next, wanted) {
+                let span = self.spans.get(&request.media);
+                let made_so = match next {
+                    Some(next) => {
+                        let hole = self.holes.entry(request.media);
+                        is_hole(hole, &self.run.ctx.providers, source, (pts, next))
+                            .map_err(|e| fail(path, "can't be read at", e.to_string()))?
+                    }
+                    None => span.is_some_and(|s| pts >= s.last && s.holds_last(wanted)),
+                };
+                if !made_so {
+                    return Err(missing(path, why));
+                }
+            }
+            if let Some(cursor) = cursor {
+                let how = describe(cursor.info(), source);
+                if !self.used.contains(&how) {
+                    self.used.push(how);
+                }
+            }
+            slot.pictures[i] = PictureState::Ready(picture);
         }
-        sources.note(&src.path);
-        times.decode += t.elapsed();
+        Ok(())
+    }
+}
 
-        let t = Instant::now();
-        renderer
-            .begin(&frame, &look, size.0, size.1)
-            .map_err(ExportError::Render)?;
-        times.render += t.elapsed();
-        drop(frame);
-        pending.push_back(i);
-        if pending.len() >= depth {
-            finish_one(renderer, pending, &mut out, &mut times, size)?;
+/// Whether the file of `source` itself has nothing between the pictures at these two times.
+/// `known` is the last hole found in it.
+fn is_hole(
+    known: Entry<'_, MediaId, (Time, Time)>,
+    providers: &ProviderRegistry,
+    source: &SourceEntry,
+    hole: (Time, Time),
+) -> Result<bool, MediaError> {
+    if matches!(&known, Entry::Occupied(known) if *known.get() == hole) {
+        return Ok(true);
+    }
+    let file = &source.resolved;
+    match providers.is_gap(&file.path, file.stream, hole.0, hole.1) {
+        Ok(true) => {
+            known.insert_entry(hole);
+            Ok(true)
         }
+        Ok(false) | Err(MediaError::Unsupported(_)) => Ok(false),
+        Err(e) => Err(e),
     }
-    while !pending.is_empty() {
-        finish_one(renderer, pending, &mut out, &mut times, size)?;
+}
+
+/// How `source` decodes, for reports.
+fn describe(info: &VideoSessionInfo, source: &SourceEntry) -> String {
+    let path = match &info.path {
+        DecodePath::Hardware { device, gpu_frames } => {
+            let frames = if *gpu_frames { " (GPU frames)" } else { "" };
+            format!("{} on {device}{frames}", info.decoder)
+        }
+        DecodePath::Software { threads } => {
+            format!("{} in software, {threads} threads", info.decoder)
+        }
+    };
+    let name = source.resolved.path.file_name().unwrap_or_default();
+    let name = name.to_string_lossy();
+    match &info.fallback_reason {
+        Some(r) => format!("{name}: {path} ({r})"),
+        None => format!("{name}: {path}"),
     }
-    audio_errors(&out.mixer)?;
-    Ok((times, std::mem::take(&mut sources.used)))
+}
+
+/// The first clip of `plan` that would be drawn without its picture, grade, LUT or title. A
+/// plan leaves out what isn't ready, which is right for preview and never for an export; the
+/// checks before should make this impossible.
+fn incomplete(plan: &FramePlan<'_>, program: &Program) -> Option<(ClipId, &'static str)> {
+    let sides = plan.slot.layers.iter().flat_map(|l| l.sides());
+    sides.into_iter().find_map(|side| {
+        let missing = match side.input {
+            Input::File { look, .. } => {
+                let (grade, _) = program.grade(look)?;
+                let lut = grade.is_some_and(|g| g.lut.is_some() && g.lut_strength > 0.0);
+                match plan.appearance(look) {
+                    _ if plan.picture(side).is_none() => "picture",
+                    None => "grade",
+                    Some(a) if lut && a.grade.lut.is_none() => "LUT",
+                    Some(_) => return None,
+                }
+            }
+            Input::Title(_) if !plan.titles.cover(plan.slot) => "title image",
+            Input::Title(_) | Input::Solid(_) | Input::Inactive => return None,
+        };
+        Some((side.clip, missing))
+    })
+}
+
+impl Run<'_> {
+    fn render_frames(
+        &self,
+        renderer: &mut dyn FrameRenderer,
+        ready: Ready,
+    ) -> Result<(StageTimes, Vec<String>), ExportError> {
+        // Output frames started on the renderer and not yet emitted, oldest first.
+        let mut pending = VecDeque::new();
+        let result = self.render_all(renderer, ready, &mut pending);
+        if result.is_err() {
+            // Leave the renderer with nothing in flight, so it can be used again.
+            let mut scratch = Vec::new();
+            for _ in pending.drain(..) {
+                let _ = renderer.finish(&mut scratch);
+            }
+        }
+        result
+    }
+
+    fn render_all(
+        &self,
+        renderer: &mut dyn FrameRenderer,
+        mut ready: Ready,
+        pending: &mut VecDeque<i64>,
+    ) -> Result<(StageTimes, Vec<String>), ExportError> {
+        let depth = renderer.depth().max(1);
+        let (width, height) = self.size;
+        let target = renderer.target(width, height);
+        // Every media was resolved by the check; slots only look the answers up.
+        let mut sources = std::mem::replace(&mut ready.sources, Sources::new(Resolve::Original));
+        let mut decoders = Decoders::new(self, &ready, renderer);
+        let program = &*ready.program;
+        let mut evaluator = Evaluator::new(program);
+        let mut slot = program.slot();
+        let mut looks = LookTable::new(program, None);
+        let title_images = TitleCache::default();
+        let mut titles = TitleBindings::empty();
+        let mut times = StageTimes::default();
+        let mut out = Emitter {
+            run: self,
+            mixer: TimelineAudio::new(self.ctx.providers.clone(), true),
+            audio_format: self.job.writer_spec().audio.map(|a| a.format),
+            audio: Vec::new(),
+            buffers: 0,
+            spare: Vec::new(),
+            first: ready.first,
+            last_progress: Instant::now(),
+            pace: Pace::default(),
+        };
+        let mut portion = self.division.start();
+        for i in 0..self.count as i64 {
+            if self.cancel.is_cancelled() {
+                return Err(ExportError::Cancelled);
+            }
+            let now = self.division.now();
+            if portion != now {
+                portion = now;
+                decoders.set_threads(now.threads.decode, renderer);
+                renderer.set_threads(now.total);
+            }
+            if portion.turns {
+                out.settle(&mut times)?;
+            }
+            evaluator.evaluate_into(ready.first + i, 0, &mut slot);
+            if slot.is_empty() {
+                // Gaps are black. Earlier pictures go out first to keep the order.
+                while !pending.is_empty() {
+                    out.finish_one(renderer, pending, &mut times)?;
+                }
+                let mut buf = out.buffer(&mut times)?;
+                fill_black(&mut buf, width, height);
+                out.emit(i, buf, &mut times)?;
+                continue;
+            }
+            let t = Instant::now();
+            sources.resolve_slot(&mut slot, &*self.ctx.resolver);
+            decoders.decode(&mut slot, &sources)?;
+            times.decode += t.elapsed();
+
+            let t = Instant::now();
+            looks.prepare(&slot, program, &sources, &ready.luts);
+            if !titles.cover(&slot) {
+                titles = TitleBindings::for_slot(program, &slot, width, height, &title_images);
+            }
+            let plan = bind(&slot, &looks, &titles, target);
+            if let Some((clip, missing)) = incomplete(&plan, program) {
+                return Err(ExportError::Render(format!(
+                    "{clip} at {} lost its {missing}",
+                    timeline_time(slot.time)
+                )));
+            }
+            renderer.begin_plan(&plan).map_err(ExportError::Render)?;
+            times.render += t.elapsed();
+            pending.push_back(i);
+            if pending.len() >= depth {
+                out.finish_one(renderer, pending, &mut times)?;
+            }
+        }
+        while !pending.is_empty() {
+            out.finish_one(renderer, pending, &mut times)?;
+        }
+        Ok((times, decoders.used))
+    }
 }
 
 /// An export running on its own thread.
@@ -1190,6 +1216,12 @@ impl ExportHandle {
         self.cancel.cancel();
     }
 
+    /// Cancels like [`ExportHandle::cancel`] from anywhere, for callers that hand this to a
+    /// thread waiting for its events.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
     /// Waits for the job to end.
     pub fn wait(self) -> Result<ExportReport, ExportError> {
         self.thread
@@ -1201,55 +1233,6 @@ impl ExportHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The standard library's file operations, with a held temporary file on Windows the way
-    /// the platform adapter holds it: no delete sharing.
-    const FILES: ExportFiles = ExportFiles {
-        #[cfg(windows)]
-        create_held: |path| {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .share_mode(FILE_SHARE_READ_WRITE)
-                .open(path)
-        },
-        ..ExportFiles::PORTABLE
-    };
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "framecut-run-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn temp_file_sits_next_to_the_output() {
-        let out = Path::new("exports").join("film.mp4");
-        let temp = temp_candidate(&out, "1f-0");
-        assert_eq!(
-            temp,
-            Path::new("exports").join("film.framecut-partial-1f-0.mp4")
-        );
-        assert!(is_partial_of(&temp, &out));
-        assert!(!is_partial_of(&out, &out));
-        assert!(!is_partial_of(
-            &Path::new("elsewhere").join("film.framecut-partial-1f-0.mp4"),
-            &out
-        ));
-        // No trailing dot without an extension (Windows would drop it).
-        assert_eq!(
-            temp_candidate(Path::new("film"), "2"),
-            Path::new("film.framecut-partial-2")
-        );
-    }
 
     #[test]
     fn steady_speed_leaves_out_the_start() {
@@ -1266,285 +1249,27 @@ mod tests {
     }
 
     #[test]
-    fn reserving_never_touches_an_existing_file() {
-        let dir = scratch("reserve");
-        let out = dir.join("film.mp4");
-        // Someone's file sits at the first name, and the old fixed temporary name is taken.
-        let taken = temp_candidate(&out, "a");
-        std::fs::write(&taken, b"keep me").unwrap();
-        let old = dir.join("film.framecut-partial.mp4");
-        std::fs::write(&old, b"keep me too").unwrap();
-        let (temp, held) =
-            reserve_temp_with(&out, ["a".to_string(), "b".to_string()], &FILES).unwrap();
-        assert_eq!(temp, temp_candidate(&out, "b"));
-        assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
-        assert_eq!(std::fs::read(&old).unwrap(), b"keep me too");
-        // Every name taken: an error, still nothing touched.
-        assert!(reserve_temp_with(&out, ["a".to_string(), "b".to_string()], &FILES).is_err());
-        assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
-        // Held: the writer reaches it by name, nobody can put another file in its place.
-        std::fs::write(&temp, b"frames").unwrap();
-        if cfg!(windows) {
-            assert!(std::fs::remove_file(&temp).is_err());
-            assert!(std::fs::rename(&taken, &temp).is_err());
-            assert_eq!(std::fs::read(&temp).unwrap(), b"frames");
+    fn time_left_follows_the_pace_of_the_last_while() {
+        let secs = Duration::from_secs;
+        let mut pace = Pace::default();
+        // Ten seconds of checks before the first frame, then ten frames a second.
+        assert_eq!(pace.remaining(secs(10), 1, 1000), None);
+        assert_eq!(pace.remaining(secs(11), 11, 1000), None, "too soon to say");
+        for t in 12..=40 {
+            let done = 1 + (t - 10) * 10;
+            let left = pace.remaining(secs(t), done, 1000).unwrap();
+            let want = (1000 - done) as f64 / 10.0;
+            assert!((left.as_secs_f64() - want).abs() < 1e-6, "{left:?} at {t}");
         }
-        drop(held);
-        // The real names differ per call.
-        let (x, y) = (
-            reserve_temp(&out, &FILES).unwrap().0,
-            reserve_temp(&out, &FILES).unwrap().0,
-        );
-        assert_ne!(x, y);
-        assert!(is_partial_of(&x, &out) && is_partial_of(&y, &out));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A finished temporary file for `out` with `bytes`, no longer held.
-    fn finished(out: &Path, bytes: &[u8]) -> PathBuf {
-        let (temp, held) = reserve_temp(out, &FILES).unwrap();
-        std::fs::write(&temp, bytes).unwrap();
-        drop(held);
-        temp
-    }
-
-    /// The handle publishing moves the file by, as the export opens it.
-    fn opened(temp: &Path) -> File {
-        File::open(temp).unwrap()
-    }
-
-    #[test]
-    fn publishing_replaces_only_when_asked() {
-        let dir = scratch("publish");
-        let out = dir.join("film.mp4");
-        std::fs::write(&out, b"old").unwrap();
-        let temp = finished(&out, b"new");
-        let err = publish(&opened(&temp), &temp, &out, false, &FILES).unwrap_err();
-        assert!(matches!(err, ExportError::OutputExists(_)), "{err}");
-        assert_eq!(std::fs::read(&out).unwrap(), b"old");
-        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
-
-        publish(&opened(&temp), &temp, &out, true, &FILES).unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"new");
-        assert!(!temp.exists());
-
-        // A free name: moved, no second name left behind.
-        let free = dir.join("free.mp4");
-        let temp = finished(&free, b"fresh");
-        publish(&opened(&temp), &temp, &free, false, &FILES).unwrap();
-        assert_eq!(std::fs::read(&free).unwrap(), b"fresh");
-        assert!(!temp.exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn racing_publishers_never_replace_each_other() {
-        let dir = scratch("race");
-        let out = dir.join("film.mp4");
-        for round in 0..20 {
-            let temps: Vec<PathBuf> = (0..4)
-                .map(|i| finished(&out, format!("{round}-{i}").as_bytes()))
-                .collect();
-            let wins: Vec<bool> = std::thread::scope(|s| {
-                let racers: Vec<_> = temps
-                    .iter()
-                    .map(|t| s.spawn(|| publish(&opened(t), t, &out, false, &FILES)))
-                    .collect();
-                racers
-                    .into_iter()
-                    .map(|r| match r.join().unwrap() {
-                        Ok(()) => true,
-                        Err(ExportError::OutputExists(_)) => false,
-                        Err(e) => panic!("{e}"),
-                    })
-                    .collect()
-            });
-            // Exactly one name went to the output; every loser still has its own file.
-            assert_eq!(wins.iter().filter(|w| **w).count(), 1, "round {round}");
-            let content = std::fs::read(&out).unwrap();
-            for (i, (t, won)) in temps.iter().zip(&wins).enumerate() {
-                let mine = format!("{round}-{i}").into_bytes();
-                if *won {
-                    assert_eq!(content, mine);
-                    assert!(!t.exists());
-                } else {
-                    assert_eq!(std::fs::read(t).unwrap(), mine);
-                    std::fs::remove_file(t).unwrap();
-                }
-            }
-            std::fs::remove_file(&out).unwrap();
+        // The film gets slow: one frame a second. The old pace is forgotten.
+        for t in 41..=70 {
+            pace.remaining(secs(t), 301 + (t - 40), 1000);
         }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn only_errors_waiting_can_fix_are_retried() {
-        let budget = Duration::from_secs(5);
-        // Busy twice, then free.
-        let mut tries = 0;
-        let r = retry_within(budget, || {
-            tries += 1;
-            if tries < 3 {
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
-            } else {
-                Ok(tries)
-            }
-        });
-        assert_eq!(r.unwrap(), 3);
-        // A sharing violation has no portable kind; it counts as busy.
-        assert!(may_be_busy(&io::Error::other("in use")));
-        // Answers about the file system are final at once.
-        for kind in [io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound] {
-            let mut tries = 0;
-            let r: io::Result<()> = retry_within(budget, || {
-                tries += 1;
-                Err(kind.into())
-            });
-            assert_eq!((r.unwrap_err().kind(), tries), (kind, 1));
-        }
-        // Busy for good: gives up once the budget is spent, not before.
-        let t = Instant::now();
-        let r: io::Result<()> = retry_within(Duration::from_millis(100), || {
-            Err(io::ErrorKind::PermissionDenied.into())
-        });
-        assert!(r.is_err());
-        let spent = t.elapsed();
-        assert!(
-            spent >= Duration::from_millis(60) && spent < Duration::from_secs(2),
-            "{spent:?}"
-        );
-    }
-
-    /// Opens `path` the way a player or a virus scanner may: reading, without letting
-    /// anyone delete or rename it until the handle closes `after` from now.
-    #[cfg(windows)]
-    fn hold(path: &Path, after: Duration) -> std::thread::JoinHandle<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)
-            .unwrap();
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            drop(file);
-        })
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn publishing_waits_for_a_program_holding_the_files_for_a_moment() {
-        let dir = scratch("busy");
-        // Replacing an output a program has open.
-        let out = dir.join("film.mp4");
-        std::fs::write(&out, b"old").unwrap();
-        let temp = finished(&out, b"new");
-        let held = hold(&out, Duration::from_millis(400));
-        // What the plain rename did before: it fails while the file is held.
-        assert!(std::fs::rename(&temp, &out).is_err());
-        publish(&opened(&temp), &temp, &out, true, &FILES).unwrap();
-        held.join().unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"new");
-        assert!(!temp.exists());
-
-        // A temporary file held while it is deleted.
-        let temp = finished(&dir.join("free.mp4"), b"stale");
-        let held = hold(&temp, Duration::from_millis(400));
-        assert!(std::fs::remove_file(&temp).is_err());
-        remove_temp(&temp).unwrap();
-        held.join().unwrap();
-        assert!(!temp.exists());
-
-        // Held longer than the wait: an error, and both files as they were.
-        let out = dir.join("held.mp4");
-        std::fs::write(&out, b"old").unwrap();
-        let temp = finished(&out, b"new");
-        let held = hold(&out, Duration::from_millis(800));
-        let r = retry_within(Duration::from_millis(100), || std::fs::rename(&temp, &out));
-        assert!(r.is_err());
-        held.join().unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"old");
-        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn protected_files_are_found_by_identity_not_spelling() {
-        let dir = scratch("identity");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let file = dir.join("a.mov");
-        std::fs::write(&file, b"x").unwrap();
-        let other = dir.join("b.mov");
-        std::fs::write(&other, b"y").unwrap();
-        let alias = dir.join("alias.mov");
-        std::fs::write(&alias, b"x").unwrap();
-        let protected = [file.clone()];
-
-        // The platform decides what is the same file (fc-platform compares volume and file
-        // numbers); here `alias.mov` stands for another name of `a.mov`.
-        let identity = ExportFiles {
-            same_file: |a, b| {
-                let key = |p: &Path| {
-                    let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
-                    if name == "alias.mov" {
-                        "a.mov".to_string()
-                    } else {
-                        name
-                    }
-                };
-                Ok(key(a) == key(b))
-            },
-            ..FILES
-        };
-        let found = |p: &Path| protected_at(p, &protected, &identity).is_some();
-        assert!(found(&file));
-        assert!(found(&alias), "another name of a protected file");
-        assert!(!found(&other));
-
-        // A file system that can't identify files: links resolved and compared.
-        let unknown = ExportFiles {
-            same_file: |_, _| Err(io::ErrorKind::Unsupported.into()),
-            ..FILES
-        };
-        let found = |p: &Path| protected_at(p, &protected, &unknown).is_some();
-        assert!(found(&dir.join("sub").join("..").join("a.mov")));
-        assert!(!found(&other));
-
-        // An output that doesn't exist only matches a missing protected file, by name.
-        assert!(protected_at(&dir.join("new.mp4"), &protected, &identity).is_none());
-        let missing = dir.join("offline.mov");
-        let spelled = dir.join("OFFLINE.MOV");
-        assert!(protected_at(&spelled, std::slice::from_ref(&missing), &identity).is_some());
-        // In a folder spelled another way: folders are compared by identity.
-        let around = dir.join("sub").join("..").join("Offline.mov");
-        assert!(protected_at(&around, std::slice::from_ref(&missing), &FILES).is_some());
-        assert!(
-            protected_at(
-                &dir.join("sub").join("offline.mov"),
-                std::slice::from_ref(&missing),
-                &FILES
-            )
-            .is_none()
-        );
-        if cfg!(windows) {
-            // An extended-length spelling of a folder that doesn't exist either.
-            let gone = dir.join("gone").join("offline.mov");
-            let long = PathBuf::from(format!(
-                r"\\?\{}",
-                dir.join("GONE").join("OFFLINE.MOV").display()
-            ));
-            assert!(protected_at(&long, std::slice::from_ref(&gone), &FILES).is_some());
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn names_without_case_match_the_way_windows_compares_them() {
-        assert!(same_text_without_case("Clip.MOV", "clip.mov"));
-        // One letter in upper case: the long s and s, the dotless i and i.
-        assert!(same_text_without_case("ſtudio.mov", "studio.mov"));
-        assert!(same_text_without_case("fıle.mov", "file.mov"));
-        assert!(!same_text_without_case("clip.mov", "clap.mov"));
+        let left = pace.remaining(secs(71), 332, 1000).unwrap();
+        assert!((left.as_secs_f64() - 668.0).abs() < 1.0, "{left:?}");
+        // Nothing done for longer than it looks back: no pace, rather than a made-up one.
+        pace.remaining(secs(100), 332, 1000);
+        assert_eq!(pace.remaining(secs(130), 332, 1000), None);
+        assert_eq!(pace.remaining(secs(131), 1000, 1000), Some(Duration::ZERO));
     }
 }

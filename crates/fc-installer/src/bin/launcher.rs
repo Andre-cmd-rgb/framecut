@@ -32,7 +32,7 @@ fn main() {
 #[cfg(windows)]
 mod app {
     use std::collections::{HashSet, VecDeque};
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -106,11 +106,15 @@ mod app {
         unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
         let app = fixed(APP_EXE).under(&root);
         let child = Command::new(&app)
-            .args(std::env::args_os().skip(1))
+            .args(std::env::args_os().skip(1).map(from_anywhere))
+            // Not the folder of the project that was double-clicked: Windows refuses to rename,
+            // move or eject a folder that is some program's current one, and the app would keep
+            // it until it ends, long after another project was opened.
+            .current_dir(&root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // The app is a console program today; don't open a console window next to it.
+            // Debug builds of the app are console programs: no console window next to it.
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
         let mut child = match child {
@@ -159,6 +163,11 @@ mod app {
                 }
                 exit::LOADER_FAILED
             }
+            // It couldn't open its window, and said so.
+            Some(code) if code == fc_installer::APP_EXPLAINED => {
+                out.report(&[format!("exited 0x{code:08X}")]);
+                exit::EXITED
+            }
             // Ended by itself within seconds: say so, or the user sees nothing happen.
             Some(code) if code != 0 => {
                 let status = format!("0x{code:08X}");
@@ -191,6 +200,15 @@ mod app {
                 exit::OK
             }
         }
+    }
+
+    /// An argument for the app, which starts in another folder: a relative path (anything but an
+    /// `--option`) made absolute.
+    fn from_anywhere(arg: OsString) -> OsString {
+        if arg.as_encoded_bytes().starts_with(b"--") {
+            return arg;
+        }
+        std::path::absolute(&arg).map_or(arg, PathBuf::into_os_string)
     }
 
     /// What an early exit code means, in words.

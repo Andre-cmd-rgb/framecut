@@ -1,8 +1,11 @@
 //! Shared test fixtures.
 #![allow(dead_code)]
 
+pub mod fuzz;
+
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 use fc_timeline::{
@@ -16,6 +19,29 @@ pub fn secs(n: i64) -> Time {
 
 pub fn t(num: i64, den: i64) -> Time {
     Time::from_seconds(Rational::new(num, den))
+}
+
+/// Checks that `work`, which says how long it took for a number of items, grows in proportion
+/// to them: for four times as many it takes about four times as long, not sixteen. A busy
+/// machine gets more tries, most of them with fewer items: there, work of more than a millisecond
+/// or two is interrupted every time and never shows how long it takes by itself.
+pub fn assert_linear(items: usize, work: impl Fn(usize) -> Duration) {
+    let mut seen = Vec::new();
+    for (items, tries) in [(items, 3), (items / 4, 20)] {
+        let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+        for _ in 0..tries {
+            few = few.min(work(items));
+            many = many.min(work(4 * items));
+            if many < few * 7 {
+                return;
+            }
+        }
+        seen.push(format!(
+            "{items} take {few:?} but {} take {many:?}",
+            4 * items
+        ));
+    }
+    panic!("{}", seen.join(", "));
 }
 
 /// A project with one sequence, tracks V1, V2, A1, A2, a 60 s shot and a music file of

@@ -14,6 +14,7 @@ use crate::error::CatalogError;
 use crate::file::SourceFile;
 use crate::identity::SourceIdentity;
 use crate::import::{ImportEvent, ImportedClip};
+use crate::location::{Location, recording_location};
 use crate::pairing::{PairingIssue, PairingStatus, ProxyPairing, TimeMapping};
 use crate::relink::{Invalidation, LostSource};
 use crate::suggest::{ProfileDiagnosis, ProfileSuggestion, SuggestionReason, diagnose_profile};
@@ -103,6 +104,11 @@ impl CatalogEntry {
         self.overrides
             .recording_day
             .or(self.recorded.as_ref().map(|r| r.date))
+    }
+
+    /// Where the clip was recorded, when the camera wrote it into the file.
+    pub fn location(&self) -> Option<Location> {
+        recording_location(&self.original.description.tags)
     }
 
     /// The input profile to use: the user's choice, else the suggestion.

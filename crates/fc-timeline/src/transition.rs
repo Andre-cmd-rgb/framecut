@@ -231,21 +231,15 @@ impl Transition {
     /// starting or ending at one); an odd number of frames starting or ending at the cut
     /// turns half a frame early. A dip shorter than two frames may turn on its first frame;
     /// longer ones never do, so their first frame is the outgoing picture alone. Without a
-    /// frame start inside the dip, the midpoint. `None` only on overflow.
-    pub(crate) fn turn_at(&self, cut: Time, rate: FrameRate) -> Option<Time> {
-        let (before, after) = self.try_around_cut().ok()?;
-        let start = math::sub(cut, before).ok()?;
-        let end = math::add(cut, after).ok()?;
-        let mid = math::add(start, math::mul(self.duration, Rational::new(1, 2)).ok()?).ok()?;
-        let rate = rate.as_rational();
+    /// frame start inside the dip, the midpoint.
+    pub fn turn_at(&self, cut: Time, rate: FrameRate) -> Time {
+        let span = self.span(cut);
+        let half = Rational::new(1, 2);
+        let mid = span.start + self.duration.scale(half);
         // Nearest frame index, halves down: ceil(mid * rate - 1/2).
-        let frames = mid.seconds().checked_mul(rate).ok()?;
-        let nearest = frames.checked_sub(Rational::new(1, 2)).ok()?.ceil();
-        let frame = Rational::from_int(nearest)
-            .checked_div(rate)
-            .ok()
-            .map(Time::from_seconds);
-        Some(frame.filter(|t| start <= *t && *t < end).unwrap_or(mid))
+        let nearest = (mid.seconds() * rate.as_rational() - half).ceil();
+        let frame = rate.time_of_frame(nearest);
+        if span.contains(&frame) { frame } else { mid }
     }
 }
 

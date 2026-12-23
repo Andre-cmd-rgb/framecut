@@ -65,6 +65,15 @@ pub struct TraceEvent {
     /// Of `present_ms`, handing the work to the GPU (flush or present call).
     #[serde(default)]
     pub submit_ms: f64,
+    /// The picture was on screen already (a 24 fps picture held on a 60 fps timeline, a still
+    /// title), so nothing was drawn.
+    #[serde(default)]
+    pub reused: bool,
+    /// Layers drawn over each other, and the distinct shots decoded for them.
+    #[serde(default)]
+    pub layers: u32,
+    #[serde(default)]
+    pub runs: u32,
 }
 
 /// Aggregates for one run.
@@ -73,8 +82,9 @@ pub struct TraceSummary {
     pub frames: u32,
     /// Frames not shown: dropped late, or skipped by the decoder (`skipped`).
     pub dropped: u32,
-    /// Frames still not decoded at their due time during continuous playback (each counted
-    /// once; the first frame after a start, seek or edit is not).
+    /// Times a frame wasn't decoded at its due time during continuous playback. The frames it
+    /// holds up count with it, until one is shown in its own time again; the first frame after
+    /// a start, seek or edit doesn't count.
     pub underflows: u32,
     /// Presented more than half a frame interval late.
     pub late_frames: u32,
@@ -114,6 +124,14 @@ pub struct TraceSummary {
     pub max_lock_wait_ms: f64,
     #[serde(default)]
     pub max_submit_ms: f64,
+    /// Frames whose picture was on screen already, so nothing was drawn.
+    #[serde(default)]
+    pub reused_frames: u32,
+    /// The most layers in one frame, and the most shots decoded for one.
+    #[serde(default)]
+    pub max_layers: u32,
+    #[serde(default)]
+    pub max_runs: u32,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -131,6 +149,8 @@ pub const MAX_EVENTS: usize = 1 << 16;
 #[derive(Debug)]
 pub(crate) struct Recorder {
     pub start: Instant,
+    /// Whether anyone will read `events`; if not, none are kept.
+    pub keeps_frames: bool,
     pub events: Vec<TraceEvent>,
     pub underflows: u32,
     pub risk_entries: u32,
@@ -140,9 +160,10 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(frame_interval_ms: f64) -> Recorder {
+    pub fn new(frame_interval_ms: f64, keeps_frames: bool) -> Recorder {
         Recorder {
             start: Instant::now(),
+            keeps_frames,
             events: Vec::new(),
             underflows: 0,
             risk_entries: 0,
@@ -217,6 +238,9 @@ pub fn summarize(events: &[TraceEvent], underflows: u32, frame_interval_ms: f64)
         max_present_ms: present.last().copied().unwrap_or(0.0),
         max_lock_wait_ms: events.iter().map(|e| e.lock_wait_ms).fold(0.0, f64::max),
         max_submit_ms: events.iter().map(|e| e.submit_ms).fold(0.0, f64::max),
+        reused_frames: events.iter().filter(|e| e.reused).count() as u32,
+        max_layers: events.iter().map(|e| e.layers).max().unwrap_or(0),
+        max_runs: events.iter().map(|e| e.runs).max().unwrap_or(0),
     }
 }
 
@@ -241,7 +265,8 @@ pub fn write_jsonl(events: &[TraceEvent], path: &Path) -> std::io::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecoderUse {
-    /// No decoder was needed (a gap, an offline clip) or none was reached.
+    /// No decoder was needed (a gap, an offline clip, a picture decoded before and kept) or
+    /// none was reached.
     #[default]
     None,
     /// The decoder already open on the file.
@@ -264,8 +289,9 @@ pub enum SeekIntent {
     Exact,
     /// The pointer is moving: show this frame as soon as possible. A still already being
     /// decoded for an earlier move is finished and shown on the way (a preview), so a drag
-    /// faster than the decoder still shows pictures. Asking again for the frame wanted or on
-    /// screen does nothing.
+    /// faster than the decoder still shows pictures. Where that would take too long, keyframes
+    /// near the playhead are shown instead, and the exact frame once the drag slows down or
+    /// stops for a moment. Asking again for the frame wanted or on screen does nothing.
     Dragging,
     /// The drag ended here: show exactly this frame, at once. Preview work for earlier moves
     /// stops; asking for the frame wanted or on screen decodes nothing more.
@@ -288,7 +314,8 @@ pub enum Fate {
     Discarded,
     /// Decoding failed or there was nothing to show.
     Failed,
-    /// Replaced while dragging; its decode was finished and shown on the way.
+    /// Replaced while dragging; its decode was finished and shown on the way, or a picture near
+    /// it was.
     Preview,
     /// Decoding stopped early: a newer request, a pause, a play or an edit made it useless.
     Cancelled,
@@ -356,6 +383,12 @@ pub struct Interaction {
     pub fate: Fate,
     #[serde(default)]
     pub error: Option<String>,
+    /// The time of the picture that stood in for the exact one while the playhead was dragged
+    /// too fast for it, and when the sink had drawn it. What the request took includes it.
+    #[serde(default)]
+    pub near_pts_ms: Option<f64>,
+    #[serde(default)]
+    pub near_shown_ms: Option<f64>,
 }
 
 impl Interaction {
@@ -369,7 +402,9 @@ impl Interaction {
     pub fn settled_fate(&self, superseded: bool) -> Fate {
         match self.fate {
             Fate::Pending if superseded => {
-                if self.decoded_ms.is_some() {
+                if self.near_shown_ms.is_some() {
+                    Fate::Preview
+                } else if self.decoded_ms.is_some() {
                     Fate::Discarded
                 } else if self.start_ms.is_some() {
                     // Still decoding when a newer one came: its work is thrown away too.
@@ -590,6 +625,9 @@ mod tests {
             resolve_ms: 0.0,
             lock_wait_ms: 0.0,
             submit_ms: 0.0,
+            reused: false,
+            layers: 1,
+            runs: 1,
         }
     }
 
@@ -703,7 +741,7 @@ mod tests {
 
     #[test]
     fn the_recorder_keeps_the_most_recent_frames() {
-        let mut r = Recorder::new(1000.0 / 60.0);
+        let mut r = Recorder::new(1000.0 / 60.0, true);
         for n in 0..(MAX_EVENTS + 10) as i64 {
             r.push(ev(n, n as f64, 0.0, 0));
         }
@@ -812,6 +850,57 @@ mod tests {
             (s.previews, s.cancelled, s.discarded, s.max_latency_ms),
             (1, 1, 0, 8.0)
         );
+    }
+
+    /// A move answered with a keyframe on the way was a preview once another replaced it, whatever
+    /// else was begun for it. Its exact picture is no slower for it.
+    #[test]
+    fn moves_answered_with_a_picture_near_them_are_previews() {
+        let near = Interaction {
+            start_ms: Some(1.0),
+            near_pts_ms: Some(500.0),
+            near_shown_ms: Some(20.0),
+            ..request(1, 0.0)
+        };
+        assert_eq!(near.settled_fate(true), Fate::Preview);
+        assert_eq!(near.settled_fate(false), Fate::Pending);
+        let decoded = Interaction {
+            decoded_ms: Some(80.0),
+            ..near.clone()
+        };
+        assert_eq!(decoded.settled_fate(true), Fate::Preview);
+        let exact = Interaction {
+            shown_ms: Some(90.0),
+            fate: Fate::Shown,
+            exact: Some(true),
+            ..decoded
+        };
+        let s = summarize_interactions(&[near, exact]);
+        assert_eq!((s.previews, s.shown, s.pending), (1, 1, 0));
+        assert_eq!((s.inexact, s.max_latency_ms), (0, 90.0));
+    }
+
+    #[test]
+    fn traces_saved_before_compositing_still_load() {
+        // One event and one summary as written then.
+        let event: TraceEvent = serde_json::from_str(
+            r#"{"index":7,"due_ms":116.7,"clock_ms":117.0,"late_ms":0.3,"wall_ms":118.0,
+                "dropped_before":0,"queue_depth":6,"decode_ms":2.5,"present_ms":0.4,
+                "zero_copy":true,"proxy":true,"source":"a.mov","decode_path":"hw:d3d11va",
+                "profile":"PluggedIn","error":null,"starts_run":true}"#,
+        )
+        .unwrap();
+        assert_eq!((event.index, event.reused), (7, false));
+        assert_eq!((event.layers, event.runs), (0, 0), "not known");
+        let summary: TraceSummary = serde_json::from_str(
+            r#"{"frames":1440,"dropped":1,"underflows":0,"late_frames":0,"p50_late_ms":0.2,
+                "p95_late_ms":0.9,"max_late_ms":3.0,"p95_decode_ms":4.0,"max_decode_ms":9.0,
+                "p95_present_ms":0.5,"hitches":0,"frame_interval_ms":41.7,"duration_s":60.0,
+                "zero_copy_frames":1440,"errors":0,"profiles":["PluggedIn"]}"#,
+        )
+        .unwrap();
+        assert_eq!((summary.frames, summary.reused_frames), (1440, 0));
+        assert_eq!((summary.max_layers, summary.max_runs), (0, 0));
     }
 
     #[test]

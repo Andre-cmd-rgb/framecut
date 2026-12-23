@@ -1,7 +1,8 @@
 //! Colors and fonts. Flat neutral panels, thin dividers and one accent color, dark or light to
 //! follow the OS.
 
-use gpui::{Font, FontFallbacks, Global, Hsla, WindowAppearance, font, rgb};
+use fc_render::VIEWER_BACKGROUND;
+use gpui::{Font, FontFallbacks, Global, Hsla, Rgba, WindowAppearance, font, rgb};
 
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -14,6 +15,7 @@ pub struct Theme {
     pub bar: Hsla,
     /// Track lanes and inputs.
     pub sunken: Hsla,
+    /// Around the picture in the viewer.
     pub viewer_bg: Hsla,
     /// Text on the viewer, which stays dark in both themes like a monitor.
     pub viewer_text: Hsla,
@@ -42,6 +44,9 @@ pub struct Theme {
     /// Title and solid-color clips.
     pub clip_title: Hsla,
     pub clip_title_selected: Hsla,
+    /// Clips whose file is missing, changed or can't be read.
+    pub clip_offline: Hsla,
+    pub clip_offline_selected: Hsla,
     pub clip_text: Hsla,
     /// Thin lines drawn over clips: transition chips, fade ramps, badge borders.
     pub overlay_line: Hsla,
@@ -54,6 +59,11 @@ pub struct Theme {
 }
 
 impl Global for Theme {}
+
+fn viewer_bg() -> Hsla {
+    let [r, g, b, a] = VIEWER_BACKGROUND;
+    Rgba { r, g, b, a }.into()
+}
 
 impl Theme {
     /// The theme for the OS appearance. `FRAMECUT_APPEARANCE=light` or `dark` overrides it.
@@ -77,7 +87,7 @@ impl Theme {
             panel: rgb(0x18191d).into(),
             bar: rgb(0x1e2024).into(),
             sunken: rgb(0x131417).into(),
-            viewer_bg: rgb(0x0b0c0e).into(),
+            viewer_bg: viewer_bg(),
             viewer_text: rgb(0x8d939d).into(),
             viewer_text_dim: rgb(0x767b85).into(),
             border: rgb(0x2b2d33).into(),
@@ -98,6 +108,8 @@ impl Theme {
             clip_audio_wave: rgb(0x6fb59e).into(),
             clip_title: rgb(0x4d4468).into(),
             clip_title_selected: rgb(0x655a8a).into(),
+            clip_offline: rgb(0x6a3434).into(),
+            clip_offline_selected: rgb(0x8a4646).into(),
             clip_text: rgb(0xe9edf3).into(),
             overlay_line: Hsla::from(rgb(0xe9edf3)).opacity(0.45),
             error: rgb(0xf0716b).into(),
@@ -115,7 +127,7 @@ impl Theme {
             panel: rgb(0xf6f6f7).into(),
             bar: rgb(0xebecee).into(),
             sunken: rgb(0xe6e7ea).into(),
-            viewer_bg: rgb(0x1b1c1f).into(),
+            viewer_bg: viewer_bg(),
             viewer_text: rgb(0x8d939d).into(),
             viewer_text_dim: rgb(0x7a7f89).into(),
             border: rgb(0xd0d3d8).into(),
@@ -136,6 +148,8 @@ impl Theme {
             clip_audio_wave: rgb(0x2b6f5c).into(),
             clip_title: rgb(0xb9aed9).into(),
             clip_title_selected: rgb(0x9f91cc).into(),
+            clip_offline: rgb(0xe0a5a1).into(),
+            clip_offline_selected: rgb(0xd18a85).into(),
             clip_text: rgb(0x111419).into(),
             overlay_line: Hsla::from(rgb(0x111419)).opacity(0.45),
             error: rgb(0xc62f28).into(),
@@ -157,4 +171,20 @@ pub fn mono_font() -> Font {
         "monospace".into(),
     ]));
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The native surface and the panel around it are the same on an 8-bit screen, whatever
+    /// the panel's color goes through on its way there.
+    #[test]
+    fn no_edge_shows_around_the_viewers_picture() {
+        let bits = |c: [f32; 4]| c.map(|v| (v * 255.0).round() as u8);
+        for theme in [Theme::dark(), Theme::light()] {
+            let Rgba { r, g, b, a } = theme.viewer_bg.into();
+            assert_eq!(bits([r, g, b, a]), bits(VIEWER_BACKGROUND));
+        }
+    }
 }

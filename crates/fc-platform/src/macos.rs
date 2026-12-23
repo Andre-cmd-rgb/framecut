@@ -418,7 +418,7 @@ impl Shared {
         for f in listeners {
             // Runs inside a run-loop callback: unwinding into C would abort.
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).is_err() {
-                eprintln!("framecut: a power change listener panicked");
+                log::error!("a power change listener panicked");
             }
         }
     }

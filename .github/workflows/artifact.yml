@@ -76,9 +76,11 @@ jobs:
           echo "kind=$kind profile=$profile cache=$cache crates:$args"
           { echo "kind=$kind"; echo "profile=$profile"; echo "args=$args"; echo "cache=$cache"; } >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         if: steps.req.outputs.kind == 'tests'
         with:
           tool: cargo-nextest
@@ -96,18 +98,10 @@ jobs:
             "[target.x86_64-pc-windows-msvc]`nlinker = '$llvm\lld-link.exe'" | Add-Content "$home_\config.toml"
           }
 
-      - name: Restore FFmpeg
-        id: ffmpeg
-        uses: actions/cache/restore@v6
-        with:
-          path: third_party/ffmpeg
-          key: ffmpeg-win64-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
-      - name: Fetch FFmpeg
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: ./scripts/fetch-ffmpeg.ps1
+      - name: FFmpeg
+        uses: ./.github/actions/ffmpeg
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust # ci.yml's cache version
           shared-key: ${{ steps.req.outputs.cache }}

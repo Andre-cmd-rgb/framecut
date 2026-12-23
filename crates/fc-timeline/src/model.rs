@@ -6,11 +6,11 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fc_core::{ClipId, FrameRate, IdAllocator, MediaId, Rational, Time, TrackId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::file::DroppedTransition;
@@ -18,6 +18,7 @@ use crate::generator::{ClipSource, Generator, is_no_media, no_media};
 use crate::history::History;
 use crate::identity::ProjectId;
 use crate::levels::{Gain, Opacity};
+use crate::operations::Operations;
 use crate::transition::{Transition, TransitionId};
 use crate::{EditError, NewClip, math};
 
@@ -33,6 +34,9 @@ use crate::{EditError, NewClip, math};
 ///   and 1.1 files load unchanged; a 1.1 build keeps a name as an unknown field.
 /// - 1.3: the project's identity (`project_id`, a UUID; see [`ProjectId`]). Older files load
 ///   with an identity derived from their contents; a 1.2 build keeps it as an unknown field.
+/// - 1.4: whether the user chose a sequence's frame rate (an optional `frame_rate_chosen`; see
+///   [`Sequence::frame_rate_chosen`]). Older files load without an answer; a 1.3 build keeps it
+///   as an unknown field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FormatVersion {
     pub major: u32,
@@ -41,7 +45,7 @@ pub struct FormatVersion {
 
 impl FormatVersion {
     /// The version this build writes.
-    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 3 };
+    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 4 };
 }
 
 impl fmt::Display for FormatVersion {
@@ -197,6 +201,7 @@ impl Project {
         self.sequences.push(Sequence {
             name: name.into(),
             frame_rate,
+            frame_rate_chosen: Some(false),
             audio_sample_rate: DEFAULT_SAMPLE_RATE,
             tracks: Vec::new(),
             extra: Map::new(),
@@ -229,7 +234,9 @@ impl Project {
             // A duration is the catalog's (set through `media_mut`, so no edit checks it): one
             // beyond MAX_TIME, from a damaged movie say, is read as unknown rather than make
             // the project impossible to open. The catalog measures it again.
-            if m.duration.is_some_and(|d| crate::validate::check_range(d).is_err()) {
+            if m.duration
+                .is_some_and(|d| crate::validate::check_range(d).is_err())
+            {
                 m.duration = None;
             }
             max = max.max(m.id.0);
@@ -263,20 +270,22 @@ impl Project {
                 if stale.is_empty() {
                     continue;
                 }
+                // Both are in cut order, so one pass takes the stale ones out.
+                let mut stale = stale.into_iter().peekable();
                 let track = Arc::make_mut(track);
-                for (id, reason) in stale {
-                    let Some(i) = track.transitions.iter().position(|tr| tr.id == id) else {
-                        continue;
-                    };
-                    dropped.push(DroppedTransition {
-                        sequence: index,
-                        track: track.id,
-                        transition: track.transitions.remove(i),
-                        reason,
-                    });
+                for transition in std::mem::take(&mut track.transitions) {
+                    match stale.next_if(|(id, _)| *id == transition.id) {
+                        Some((_, reason)) => dropped.push(DroppedTransition {
+                            sequence: index,
+                            track: track.id,
+                            transition,
+                            reason,
+                        }),
+                        None => track.transitions.push(transition),
+                    }
                 }
             }
-            crate::validate::check_sequence(seq, &self.media)?;
+            crate::validate::check_sequence(None, seq, |id| seen_media.contains(id))?;
         }
         self.dropped = dropped;
         self.ids.observe(max);
@@ -299,10 +308,13 @@ fn default_sample_rate() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRef {
     pub(crate) id: MediaId,
-    /// The original file.
+    /// The original file. JSON holds only Unicode: any other part of a path is saved as
+    /// U+FFFD, so the file is missing when the project is opened again and can be relinked,
+    /// rather than the whole project being impossible to save.
+    #[serde(serialize_with = "path_text")]
     pub path: PathBuf,
     /// A proxy paired with the original by the media catalog.
-    #[serde(default)]
+    #[serde(default, serialize_with = "proxy_text")]
     pub proxy: Option<PathBuf>,
     /// Length from the first presentation time, when known. Edits keep the source ranges
     /// they create or extend inside it.
@@ -313,6 +325,14 @@ pub struct MediaRef {
     pub metadata: Value,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
+}
+
+fn path_text<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
+}
+
+fn proxy_text<S: Serializer>(proxy: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    proxy.as_deref().map(Path::to_string_lossy).serialize(s)
 }
 
 impl MediaRef {
@@ -326,6 +346,8 @@ impl MediaRef {
 pub struct Sequence {
     pub(crate) name: String,
     pub(crate) frame_rate: FrameRate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_rate_chosen: Option<bool>,
     #[serde(default = "default_sample_rate")]
     pub(crate) audio_sample_rate: u32,
     /// Shared copy-on-write, so undo steps and snapshots only copy the tracks an edit changes.
@@ -342,6 +364,12 @@ impl Sequence {
 
     pub fn frame_rate(&self) -> FrameRate {
         self.frame_rate
+    }
+
+    /// Whether the user chose the frame rate ([`crate::Edit::ChooseFrameRate`]), so that the
+    /// first shot doesn't change it. `None` in files saved before format 1.4, which don't say.
+    pub fn frame_rate_chosen(&self) -> Option<bool> {
+        self.frame_rate_chosen
     }
 
     pub fn audio_sample_rate(&self) -> u32 {
@@ -370,6 +398,33 @@ impl Sequence {
     /// The track holding clip `id`.
     pub fn track_of(&self, id: ClipId) -> Option<&Track> {
         self.tracks().find(|t| t.clips.iter().any(|c| c.id == id))
+    }
+
+    /// The clips `ids` with their tracks, in that order, without those that don't exist. One
+    /// pass over the timeline however many there are: for more than a few, looking each up with
+    /// [`Sequence::clip`] would read the whole timeline for every one.
+    pub fn clips_of(&self, ids: &[ClipId]) -> Vec<(&Track, &Clip)> {
+        let mut wanted: Vec<(ClipId, Option<(&Track, &Clip)>)> =
+            ids.iter().map(|id| (*id, None)).collect();
+        wanted.sort_unstable_by_key(|(id, _)| *id);
+        wanted.dedup_by_key(|(id, _)| *id);
+        let mut left = wanted.len();
+        for track in self.tracks() {
+            for clip in &track.clips {
+                if left == 0 {
+                    break;
+                }
+                if let Ok(i) = wanted.binary_search_by_key(&clip.id, |(id, _)| *id) {
+                    wanted[i].1 = Some((track, clip));
+                    left -= 1;
+                }
+            }
+        }
+        let found = |id: &ClipId| {
+            let i = wanted.binary_search_by_key(id, |(id, _)| *id).ok()?;
+            wanted[i].1
+        };
+        ids.iter().filter_map(found).collect()
     }
 
     pub fn transition(&self, id: TransitionId) -> Option<&Transition> {
@@ -508,12 +563,18 @@ impl Track {
         self.transitions.iter().find(|tr| tr.to == id)
     }
 
+    /// Whether a transition is at the in point of clip `id`, and at its out point.
+    pub fn joined(&self, id: ClipId) -> (bool, bool) {
+        (
+            self.transition_to(id).is_some(),
+            self.transition_from(id).is_some(),
+        )
+    }
+
     /// The timeline range `transition` covers, if it belongs to this track.
     pub fn transition_span(&self, transition: &Transition) -> Option<Range<Time>> {
         let from = self.clips.iter().find(|c| c.id == transition.from)?;
-        let (before, after) = transition.try_around_cut().ok()?;
-        let cut = from.try_end().ok()?;
-        Some(math::sub(cut, before).ok()?..math::add(cut, after).ok()?)
+        Some(transition.span(from.timeline_end()))
     }
 
     pub fn id(&self) -> TrackId {
@@ -561,6 +622,13 @@ impl Track {
             .partition_point(|c| c.timeline_start < clip.timeline_start);
         self.clips.insert(i, clip);
     }
+
+    /// Puts `clips`, which are in timeline order, among the others in one pass.
+    pub(crate) fn insert_all_sorted(&mut self, clips: Vec<Clip>) {
+        self.clips.extend(clips);
+        // Two sorted runs, which the sort merges.
+        self.clips.sort_by_key(|c| c.timeline_start);
+    }
 }
 
 /// Reads a saved track name; an empty one is no name, as [`crate::Edit::RenameTrack`] makes it.
@@ -599,8 +667,8 @@ pub struct Clip {
     pub link: Option<LinkGroup>,
     /// Effects and grades in order, including the clip's opacity ([`Opacity`]) and gain
     /// ([`Gain`]). Unknown kinds are kept unchanged.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "no_operations")]
+    pub operations: Operations,
     /// What a generator clip draws instead of decoding `media`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generator: Option<Generator>,
@@ -610,6 +678,10 @@ pub struct Clip {
 
 fn one() -> Rational {
     Rational::ONE
+}
+
+fn no_operations(operations: &Operations) -> bool {
+    operations.is_empty()
 }
 
 impl Clip {
@@ -628,7 +700,7 @@ impl Clip {
             source_in: spec.source_in,
             speed: spec.speed,
             link,
-            operations: Vec::new(),
+            operations: Operations::default(),
             generator: generator.cloned(),
             extra: Map::new(),
         }
@@ -676,17 +748,38 @@ impl Clip {
 
     /// The exact source time shown at timeline time `t`, or `None` outside the clip.
     pub fn source_time_at(&self, t: Time) -> Option<Time> {
-        if self.contains(t) {
-            self.map_to_source(t)
-        } else {
-            None
-        }
+        self.contains(t).then(|| self.map_to_source(t))
     }
 
-    /// Source time for timeline time `t`, without a range check. `None` only on overflow.
-    pub(crate) fn map_to_source(&self, t: Time) -> Option<Time> {
-        let offset = math::sub(t, self.timeline_start).ok()?;
-        math::add(self.source_in, math::mul(offset, self.speed).ok()?).ok()
+    /// Source time for timeline time `t`, without a range check.
+    pub(crate) fn map_to_source(&self, t: Time) -> Time {
+        self.source_in + (t - self.timeline_start).scale(self.speed)
+    }
+
+    /// Equal in everything but where it is on the timeline. Destructures so a new field cannot
+    /// be missed.
+    pub fn eq_ignoring_start(&self, other: &Clip) -> bool {
+        let Clip {
+            id,
+            media,
+            timeline_start: _,
+            duration,
+            source_in,
+            speed,
+            link,
+            operations,
+            generator,
+            extra,
+        } = self;
+        *id == other.id
+            && *media == other.media
+            && *duration == other.duration
+            && *source_in == other.source_in
+            && *speed == other.speed
+            && *link == other.link
+            && *operations == other.operations
+            && *generator == other.generator
+            && *extra == other.extra
     }
 
     /// Equal in everything but the link group. Destructures so a new field cannot be missed.

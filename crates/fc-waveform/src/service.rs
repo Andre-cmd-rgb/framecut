@@ -6,20 +6,19 @@
 //!
 //! Two priorities, as for thumbnails:
 //!
-//! - [`WaveformPriority::Visible`]: on screen or asked for. Runs in every power profile, on
-//!   up to `decoder_threads` (at most 4) workers of its own, so it never waits for
-//!   background work to finish.
-//! - [`WaveformPriority::Background`]: media in the project but not on screen. Runs only when
-//!   the profile allows background waveforms (plugged in) and background work is not
-//!   paused, with at most `background_threads` workers; otherwise it waits, holding no
-//!   thread, until the profile changes or it is cancelled.
+//! - [`WaveformPriority::Visible`]: on screen or asked for. Has workers of its own, so it
+//!   never waits for background work to finish.
+//! - [`WaveformPriority::Background`]: media in the project but not on screen.
+//!
+//! How many of each run at once is [`Workers`]: at first what the power profile allows
+//! (background work only plugged in), then what the service is given
+//! ([`WaveformService::set_workers`]), which may be none. Work that gets no worker waits,
+//! holding no thread.
 //!
 //! Workers start when there is runnable work and exit as soon as there is none. Nothing
-//! polls or sleeps. A new power profile changes how many jobs start at the next job
-//! boundary, except that background work stops at once: a background job already decoding
-//! parks after its current block (its thread blocked, using no CPU) and continues where it
-//! was when background work is allowed again, a ticket raises it to visible, or it is
-//! cancelled.
+//! polls or sleeps. Fewer workers take effect at once, since a long file takes a while: the
+//! jobs that started last park after their current block (their threads blocked, using no
+//! CPU) and continue where they were when they may again, or stop when they are cancelled.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -32,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use fc_core::Time;
 use fc_media::{AudioFormat, MediaError, ProviderRegistry};
-use fc_power::PowerProfile;
+use fc_power::{PowerProfile, Workers};
 
 use crate::WaveformError;
 use crate::cache::{FileStamp, WaveformCache, WaveformKey, providers_key};
@@ -42,9 +41,9 @@ use crate::summary::Waveform;
 /// How urgent a request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaveformPriority {
-    /// On screen, or asked for by the user: runs in every power profile.
+    /// On screen, or asked for by the user.
     Visible,
-    /// Not on screen: runs only when the power profile allows background waveforms.
+    /// Not on screen.
     Background,
 }
 
@@ -136,6 +135,8 @@ struct Job {
     lane: Option<usize>,
 }
 
+type Listener = dyn Fn(Workers) + Send + Sync;
+
 #[derive(Default)]
 struct State {
     next_ticket: u64,
@@ -143,43 +144,71 @@ struct State {
     jobs: HashMap<u64, Job>,
     by_source: HashMap<SourceKey, u64>,
     lanes: [VecDeque<u64>; 2],
-    running: [usize; 2],
+    /// Jobs with a worker, in the order they started.
+    running: Vec<u64>,
+    /// Workers each lane may have.
     limits: [usize; 2],
-    max_threads: usize,
     threads: usize,
-    /// Jobs whose workers are parked while background work is held. A job told to go on
-    /// stays listed until its worker wakes.
+    /// Jobs whose workers are parked. A job told to go on stays listed until its worker
+    /// wakes.
     parked: Vec<u64>,
-    background_paused: bool,
+    /// Hears how many workers the jobs could use, when that changes, and what it heard last.
+    listener: Option<Box<Listener>>,
+    told: Option<Workers>,
     /// Summaries someone still holds, so a repeat request needs no disk read.
     loaded: HashMap<WaveformKey, Weak<Waveform>>,
 }
 
 impl State {
-    fn limit(&self, lane: usize) -> usize {
-        if lane == 1 && self.background_paused {
-            0
-        } else {
-            self.limits[lane]
+    /// The lane a running job counts in: its most urgent ticket's. `None` when it is to stop.
+    fn lane_of(&self, job_id: u64) -> Option<usize> {
+        let job = self.jobs.get(&job_id)?;
+        if job.cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        job.waiters.iter().map(|(_, p)| p.lane()).min()
+    }
+
+    fn running_in(&self, lane: usize) -> impl Iterator<Item = u64> + '_ {
+        let running = self.running.iter().copied();
+        running.filter(move |&id| self.lane_of(id) == Some(lane))
+    }
+
+    /// Whether `lane` may start another job.
+    fn has_room(&self, lane: usize) -> bool {
+        self.running_in(lane).count() < self.limits[lane]
+    }
+
+    /// Whether a running job should park: its lane has fewer workers than jobs that started
+    /// before it.
+    fn should_park(&self, job_id: u64) -> bool {
+        self.lane_of(job_id).is_some_and(|lane| {
+            let before = self.running_in(lane).take_while(|&id| id != job_id);
+            before.count() >= self.limits[lane]
+        })
+    }
+
+    /// Tells the listener how many workers the jobs could use, if that changed.
+    fn tell(&mut self) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        let jobs = |lane: usize| {
+            let jobs = self.lanes[lane].len() + self.running_in(lane).count();
+            jobs.min(Workers::MOST.into()) as u16
+        };
+        let now = Workers {
+            on_screen: jobs(0),
+            background: jobs(1),
+        };
+        if self.told != Some(now) {
+            listener(now);
+            self.told = Some(now);
         }
     }
 
-    /// Whether background work may not run now.
-    fn background_held(&self) -> bool {
-        self.limit(1) == 0
-    }
-
-    /// Whether a running job should park: background work is held and no ticket that
-    /// wants it is visible. A job that is gone or cancelled stops instead.
-    fn should_park(&self, job_id: u64) -> bool {
-        self.background_held()
-            && self.jobs.get(&job_id).is_some_and(|job| {
-                !job.cancel.load(Ordering::Acquire)
-                    && job
-                        .waiters
-                        .iter()
-                        .all(|&(_, p)| p == WaveformPriority::Background)
-            })
+    fn most_threads(&self) -> usize {
+        self.limits.iter().sum()
     }
 
     /// Parked workers that are to stay parked; ones told to go on count as busy.
@@ -247,8 +276,6 @@ struct Shared {
     /// Signalled whenever a job finishes, a worker exits or parks, or anything a parked job
     /// waits for changes (limits, priorities, cancellation).
     changed: Condvar,
-    /// [`State::background_held`], readable between blocks without the lock.
-    background_held: AtomicBool,
 }
 
 impl Shared {
@@ -256,23 +283,23 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// After a change to limits or pausing: publish whether background work is held, start
-    /// workers for what became runnable and wake parked jobs that may continue.
-    fn limits_changed(self: &Arc<Self>, s: &mut State) {
-        self.background_held
-            .store(s.background_held(), Ordering::Release);
+    /// After a change to the jobs, their priorities or the limits: starts workers for what
+    /// became runnable and wakes parked jobs, which may continue or stop.
+    fn update(self: &Arc<Self>, s: &mut State) {
+        s.tell();
         self.spawn_needed(s);
         self.changed.notify_all();
     }
 
     /// Blocks a running job between blocks while [`State::should_park`] says so.
-    fn park(&self, job_id: u64) {
+    fn park(self: &Arc<Self>, job_id: u64) {
         let mut s = self.lock();
         if !s.should_park(job_id) {
             return;
         }
         s.parked.push(job_id);
-        self.changed.notify_all();
+        // Its thread no longer counts, which can leave room for work of the other priority.
+        self.update(&mut s);
         while s.should_park(job_id) {
             s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
         }
@@ -282,18 +309,17 @@ impl Shared {
     fn spawn_needed(self: &Arc<Self>, s: &mut State) {
         let runnable: usize = (0..2)
             .map(|l| {
-                s.lanes[l]
-                    .len()
-                    .min(s.limit(l).saturating_sub(s.running[l]))
+                let room = s.limits[l].saturating_sub(s.running_in(l).count());
+                s.lanes[l].len().min(room)
             })
             .sum();
-        let busy: usize = s.running.iter().sum();
+        let busy = s.running.len();
         // Threads between jobs pick up work themselves. Parked ones use no CPU and don't
         // count against the limit.
         let between = s.threads.saturating_sub(busy);
         let want = runnable
             .saturating_sub(between)
-            .min(s.max_threads.saturating_sub(s.threads - s.parked.len()));
+            .min(s.most_threads().saturating_sub(s.threads - s.parked.len()));
         for _ in 0..want {
             let shared = Arc::clone(self);
             let spawned = std::thread::Builder::new()
@@ -306,7 +332,7 @@ impl Shared {
         }
     }
 
-    fn run(&self, job_id: u64, spec: &WaveformSpec, cancel: &AtomicBool) -> Outcome {
+    fn run(self: &Arc<Self>, job_id: u64, spec: &WaveformSpec, cancel: &AtomicBool) -> Outcome {
         match self.try_run(job_id, spec, cancel) {
             Ok((key, waveform, cached)) => Outcome::Ready(key, waveform, cached),
             Err(WaveformError::Cancelled) => Outcome::Cancelled,
@@ -315,7 +341,7 @@ impl Shared {
     }
 
     fn try_run(
-        &self,
+        self: &Arc<Self>,
         job_id: u64,
         spec: &WaveformSpec,
         cancel: &AtomicBool,
@@ -347,15 +373,16 @@ impl Shared {
         }
         let mut last = Instant::now();
         let waveform = summarize(&self.registry, &path, spec.stream, format, cancel, |done| {
-            if self.background_held.load(Ordering::Acquire) {
-                self.park(job_id);
-            }
+            self.park(job_id);
             if last.elapsed() >= self.progress_interval {
                 last = Instant::now();
                 self.progress(job_id, done, duration);
             }
         })?;
-        let _ = self.cache.store(&key, &waveform);
+        // Another file may have taken the path's place while this one was read.
+        if FileStamp::read(&path).is_ok_and(|now| now == stamp) {
+            let _ = self.cache.store(&key, &waveform);
+        }
         Ok((key, Arc::new(waveform), false))
     }
 
@@ -416,18 +443,15 @@ impl Shared {
 fn worker(shared: Arc<Shared>) {
     let mut s = shared.lock();
     loop {
-        let picked = if s.threads - s.parked.len() > s.max_threads {
+        let picked = if s.threads - s.parked.len() > s.most_threads() {
             None
         } else {
-            (0..2).find_map(|lane| {
-                if s.running[lane] < s.limit(lane) {
-                    s.lanes[lane].pop_front().map(|id| (lane, id))
-                } else {
-                    None
-                }
+            (0..2).find_map(|lane| match s.has_room(lane) {
+                true => s.lanes[lane].pop_front(),
+                false => None,
             })
         };
-        let Some((lane, job_id)) = picked else {
+        let Some(job_id) = picked else {
             s.threads -= 1;
             shared.changed.notify_all();
             return;
@@ -438,27 +462,16 @@ fn worker(shared: Arc<Shared>) {
         job.lane = None;
         let spec = job.spec.clone();
         let cancel = Arc::clone(&job.cancel);
-        s.running[lane] += 1;
+        s.running.push(job_id);
         drop(s);
         let outcome = catch_unwind(AssertUnwindSafe(|| shared.run(job_id, &spec, &cancel)))
             .unwrap_or_else(|_| Outcome::Failed("waveform job panicked".into()));
         s = shared.lock();
-        s.running[lane] -= 1;
+        s.running.retain(|&id| id != job_id);
         shared.finish(&mut s, job_id, outcome);
+        s.tell();
         shared.changed.notify_all();
     }
-}
-
-/// Most workers in all, and per lane. Each lane has its own workers, so visible requests
-/// never wait for background jobs to finish.
-fn limits(power: &PowerProfile) -> (usize, [usize; 2]) {
-    let visible = usize::from(power.decoder_threads).clamp(1, 4);
-    let background = if power.background.waveforms {
-        usize::from(power.background_threads).clamp(1, 4)
-    } else {
-        0
-    };
-    (visible + background, [visible, background])
 }
 
 /// A pending request. Dropping it does not cancel it; call [`WaveformTicket::cancel`].
@@ -504,7 +517,7 @@ impl WaveformTicket {
             }
         }
         // A parked job may now stop, or park because only background tickets are left.
-        self.shared.changed.notify_all();
+        self.shared.update(&mut s);
     }
 
     /// Changes this request's priority and moves a waiting job to the front of its lane,
@@ -521,13 +534,15 @@ impl WaveformTicket {
             }
         }
         s.requeue(self.job, true);
-        self.shared.spawn_needed(&mut s);
-        self.shared.changed.notify_all();
+        self.shared.update(&mut s);
     }
 }
 
-/// Summarizes audio streams on a small pool, visible requests first, within the power
-/// profile.
+fn lane_limits(workers: Workers) -> [usize; 2] {
+    [workers.on_screen, workers.background].map(usize::from)
+}
+
+/// Summarizes audio streams on a small pool, visible requests first.
 pub struct WaveformService {
     shared: Arc<Shared>,
 }
@@ -569,12 +584,10 @@ impl WaveformService {
         power: &PowerProfile,
     ) -> (WaveformService, Receiver<WaveformEvent>) {
         let (tx, rx) = channel();
-        let (max_threads, lane_limits) = limits(power);
         let state = State {
             next_ticket: 1,
             next_job: 1,
-            limits: lane_limits,
-            max_threads,
+            limits: lane_limits(Workers::alone(power, power.background.waveforms)),
             ..State::default()
         };
         let shared = Arc::new(Shared {
@@ -586,7 +599,6 @@ impl WaveformService {
                 .map_or_else(WaveformCache::disabled, WaveformCache::new),
             progress_interval: options.progress_interval,
             events: tx,
-            background_held: AtomicBool::new(state.background_held()),
             state: Mutex::new(state),
             changed: Condvar::new(),
         });
@@ -611,9 +623,8 @@ impl WaveformService {
                 if job.spec.duration.is_none() {
                     job.spec.duration = spec.duration;
                 }
+                // A visible ticket joining a parked job may let it continue.
                 s.requeue(job_id, false);
-                // A visible ticket joining a parked job lets it continue.
-                self.shared.changed.notify_all();
                 job_id
             }
             None => {
@@ -634,7 +645,7 @@ impl WaveformService {
                 job_id
             }
         };
-        self.shared.spawn_needed(&mut s);
+        self.shared.update(&mut s);
         WaveformTicket {
             id: ticket,
             job: job_id,
@@ -642,24 +653,21 @@ impl WaveformService {
         }
     }
 
-    /// Applies a new power profile: thread counts at the next job boundary, and when it
-    /// allows no background waveforms, running background jobs park after their current
-    /// block.
-    pub fn set_power_profile(&self, power: &PowerProfile) {
+    /// How many jobs run at once from now on. With fewer than are running, the ones that
+    /// started last park after their current block until they may go on.
+    pub fn set_workers(&self, workers: Workers) {
         let mut s = self.shared.lock();
-        let (max_threads, lane_limits) = limits(power);
-        s.max_threads = max_threads;
-        s.limits = lane_limits;
-        self.shared.limits_changed(&mut s);
+        s.limits = lane_limits(workers);
+        self.shared.update(&mut s);
     }
 
-    /// Holds background jobs while a playback frame is at risk, whatever the profile allows:
-    /// waiting ones don't start and running ones park after their current block. Visible
-    /// requests still run.
-    pub fn set_background_paused(&self, paused: bool) {
+    /// Calls `listener` with the workers the jobs could use, now and whenever that changes,
+    /// from whichever thread changed it: it must not wait or call the service.
+    pub fn on_demand(&self, listener: impl Fn(Workers) + Send + Sync + 'static) {
         let mut s = self.shared.lock();
-        s.background_paused = paused;
-        self.shared.limits_changed(&mut s);
+        s.listener = Some(Box::new(listener));
+        s.told = None;
+        s.tell();
     }
 
     /// Withdraws every waiting background job, for example after a big scroll.
@@ -669,10 +677,10 @@ impl WaveformService {
         for job_id in waiting {
             s.drop_waiting(job_id);
         }
-        self.shared.changed.notify_all();
+        self.shared.update(&mut s);
     }
 
-    /// Jobs waiting, including background ones held by the power profile.
+    /// Jobs waiting, including ones that get no worker now.
     pub fn queued(&self) -> usize {
         let s = self.shared.lock();
         s.lanes[0].len() + s.lanes[1].len()
@@ -684,8 +692,7 @@ impl WaveformService {
     }
 
     /// Blocks until no worker is doing anything: every worker has exited, which happens once
-    /// nothing runnable is left, or is parked in a held background job. Held background jobs
-    /// stay queued or parked.
+    /// nothing runnable is left, or is parked. Jobs that get no worker stay queued or parked.
     pub fn wait_idle(&self) {
         let mut s = self.shared.lock();
         while s.threads > s.held_parked() {

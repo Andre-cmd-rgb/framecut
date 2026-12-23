@@ -20,11 +20,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use fc_color::Lut3d;
 use fc_playback::plan::{FramePlan, Input};
 use fc_titles::TitleImage;
-use windows::Win32::Graphics::Direct3D::{D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SRV_DIMENSION_TEXTURE3D};
+use windows::Win32::Graphics::Direct3D::{
+    D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SRV_DIMENSION_TEXTURE3D,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::D3d11Device;
+use crate::composite::Pipeline;
 use crate::renderer::RenderError;
 
 /// LUTs resident at most, beyond the pinned ones: a 65³ LUT takes 4.4 MB, a 33³ one 0.6 MB.
@@ -51,7 +54,12 @@ struct ByteCache<T> {
 
 impl<T> ByteCache<T> {
     fn new(budget: usize) -> ByteCache<T> {
-        ByteCache { entries: Vec::new(), bytes: 0, budget, uploads: 0 }
+        ByteCache {
+            entries: Vec::new(),
+            bytes: 0,
+            budget,
+            uploads: 0,
+        }
     }
 
     /// Drops entries whose value nobody holds anymore: they can't be hit again.
@@ -68,19 +76,33 @@ impl<T> ByteCache<T> {
     }
 
     fn find(&mut self, value: &Arc<T>, now: u64) -> Option<ID3D11ShaderResourceView> {
-        let e = self.entries.iter_mut().find(|e| std::ptr::eq(e.held.as_ptr(), Arc::as_ptr(value)))?;
+        let e = self
+            .entries
+            .iter_mut()
+            .find(|e| std::ptr::eq(e.held.as_ptr(), Arc::as_ptr(value)))?;
         e.last_use = now;
         Some(e.view.clone())
     }
 
     /// Adds `view` for `value` unless another thread did meanwhile (then its view is kept),
     /// then evicts unpinned entries beyond the budget.
-    fn insert(&mut self, value: &Arc<T>, view: ID3D11ShaderResourceView, bytes: usize, now: u64) -> ID3D11ShaderResourceView {
+    fn insert(
+        &mut self,
+        value: &Arc<T>,
+        view: ID3D11ShaderResourceView,
+        bytes: usize,
+        now: u64,
+    ) -> ID3D11ShaderResourceView {
         if let Some(existing) = self.find(value, now) {
             return existing;
         }
         self.purge();
-        self.entries.push(Entry { held: Arc::downgrade(value), view: view.clone(), bytes, last_use: now });
+        self.entries.push(Entry {
+            held: Arc::downgrade(value),
+            view: view.clone(),
+            bytes,
+            last_use: now,
+        });
         self.bytes += bytes;
         self.uploads += 1;
         while self.bytes > self.budget {
@@ -108,9 +130,11 @@ struct State {
     luts: ByteCache<Lut3d>,
     titles: ByteCache<TitleImage>,
     clock: u64,
+    /// The compositing shaders and states, once something composites.
+    pipeline: Option<Arc<Pipeline>>,
 }
 
-/// A renderer's LUT and title textures. Shared (`Arc`) with the sink that owns the renderer.
+/// A renderer's LUT and title textures and its compositing pipeline. Shared (`Arc`) with the sink that owns the renderer.
 pub(crate) struct Assets {
     device: Arc<D3d11Device>,
     state: Mutex<State>,
@@ -119,7 +143,10 @@ pub(crate) struct Assets {
 impl std::fmt::Debug for Assets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = self.lock();
-        f.debug_struct("Assets").field("luts", &s.luts.entries.len()).field("titles", &s.titles.entries.len()).finish()
+        f.debug_struct("Assets")
+            .field("luts", &s.luts.entries.len())
+            .field("titles", &s.titles.entries.len())
+            .finish()
     }
 }
 
@@ -142,6 +169,7 @@ impl Assets {
                 luts: ByteCache::new(LUT_BUDGET),
                 titles: ByteCache::new(TITLE_BUDGET),
                 clock: 0,
+                pipeline: None,
             }),
         }
     }
@@ -156,6 +184,20 @@ impl Assets {
         s.clock += 1;
         s.luts.purge();
         s.titles.purge();
+    }
+
+    /// The compositing pipeline, made on first use (kept from then on: it is small).
+    pub(crate) fn pipeline(&self) -> Result<Arc<Pipeline>, RenderError> {
+        if let Some(p) = &self.lock().pipeline {
+            return Ok(Arc::clone(p));
+        }
+        let made = Arc::new(Pipeline::new(&self.device.device)?);
+        // Two threads may make it at once; the first one's is kept.
+        Ok(Arc::clone(self.lock().pipeline.get_or_insert(made)))
+    }
+
+    pub(crate) fn has_pipeline(&self) -> bool {
+        self.lock().pipeline.is_some()
     }
 
     /// The texture of `lut` (RGBA32F, n³), uploaded on first use.
@@ -185,7 +227,11 @@ impl Assets {
 
     /// The texture of a title crop (RGBA16 UNORM at the crop's size, read 1:1), uploaded on
     /// first use. `pixels` are the image's, row by row over the crop.
-    pub(crate) fn title(&self, image: &Arc<TitleImage>, pixels: &[u16]) -> Result<ID3D11ShaderResourceView, RenderError> {
+    pub(crate) fn title(
+        &self,
+        image: &Arc<TitleImage>,
+        pixels: &[u16],
+    ) -> Result<ID3D11ShaderResourceView, RenderError> {
         {
             let mut s = self.lock();
             let now = s.clock;
@@ -214,7 +260,10 @@ impl Assets {
         for side in plan.slot.layers.iter().flat_map(|l| l.sides()) {
             match side.input {
                 Input::File { look, .. } => {
-                    let lut = plan.appearance(look).and_then(|a| a.grade.lut.as_ref()).filter(|l| l.strength > 0.0);
+                    let lut = plan
+                        .appearance(look)
+                        .and_then(|a| a.grade.lut.as_ref())
+                        .filter(|l| l.strength > 0.0);
                     if let Some(l) = lut {
                         self.lut(&l.lut)?;
                     }
@@ -251,7 +300,11 @@ impl Assets {
     }
 }
 
-pub(crate) fn create_lut_texture(d: &ID3D11Device, n: u32, data: &[[f32; 4]]) -> Result<ID3D11ShaderResourceView, RenderError> {
+pub(crate) fn create_lut_texture(
+    d: &ID3D11Device,
+    n: u32,
+    data: &[[f32; 4]],
+) -> Result<ID3D11ShaderResourceView, RenderError> {
     let desc = D3D11_TEXTURE3D_DESC {
         Width: n,
         Height: n,
@@ -271,9 +324,17 @@ pub(crate) fn create_lut_texture(d: &ID3D11Device, n: u32, data: &[[f32; 4]]) ->
     let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
         ViewDimension: D3D11_SRV_DIMENSION_TEXTURE3D,
-        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D11_TEX3D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D11_TEX3D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
     };
-    assert!(data.len() as u64 >= u64::from(n).pow(3), "LUT data smaller than n³");
+    assert!(
+        data.len() as u64 >= u64::from(n).pow(3),
+        "LUT data smaller than n³"
+    );
     // SAFETY: `data` holds n³ RGBA f32 texels.
     unsafe {
         let mut tex = None;
@@ -292,7 +353,8 @@ pub(crate) fn create_title_texture(
 ) -> Result<ID3D11ShaderResourceView, RenderError> {
     // SAFETY: any u16 is two initialized bytes; Direct3D reads them little-endian, the byte
     // order of every machine it runs on.
-    let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 2) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 2) };
     create_texture_2d(d, size, DXGI_FORMAT_R16G16B16A16_UNORM, bytes, size.0 * 8)
 }
 
@@ -305,7 +367,10 @@ pub(crate) fn create_texture_2d(
     data: &[u8],
     pitch: u32,
 ) -> Result<ID3D11ShaderResourceView, RenderError> {
-    assert!(data.len() as u64 >= u64::from(pitch) * u64::from(size.1), "texture data smaller than its rows");
+    assert!(
+        data.len() as u64 >= u64::from(pitch) * u64::from(size.1),
+        "texture data smaller than its rows"
+    );
     let data = data.as_ptr() as *const c_void;
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size.0,
@@ -313,17 +378,29 @@ pub(crate) fn create_texture_2d(
         MipLevels: 1,
         ArraySize: 1,
         Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_IMMUTABLE,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
-    let init = D3D11_SUBRESOURCE_DATA { pSysMem: data, SysMemPitch: pitch, SysMemSlicePitch: 0 };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: data,
+        SysMemPitch: pitch,
+        SysMemSlicePitch: 0,
+    };
     let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
     };
     // SAFETY: `data` holds `size.1` rows of `pitch` bytes (checked above).
     unsafe {

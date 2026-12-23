@@ -18,13 +18,17 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use fc_timeline::{Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions, Saved};
+use fc_timeline::{
+    DiskVersion, Edit, Expect, FileError, LoadLimits, Loaded, Project, ProjectId, SaveOptions,
+    Saved,
+};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::alerts::{self, AlertKind};
-use crate::media::MediaItem;
+use crate::notice::Notice;
 use crate::project_file::{self, Copies, ProjectFile, Recovery, Sidecar, Snapshot};
 use crate::project_save::{self, AfterSave, PlatformFs, Problem, SaveTo};
+use crate::start::is_gone;
 use crate::workspace::Workspace;
 
 /// What to do after the user agreed to leave the current project.
@@ -57,6 +61,27 @@ impl Workspace {
         self.schedule_autosave(cx);
     }
 
+    /// The text being typed into a title changed, or it was committed or taken back
+    /// (`typing` is false). A recovery copy holds it as far as it was typed, so typing alone
+    /// makes an autosave follow, and a copy left with text taken back doesn't stay.
+    pub(crate) fn typing_changed(&mut self, typing: bool, cx: &mut Context<Self>) {
+        if typing {
+            self.file.typed();
+        } else {
+            self.file.typing_ended();
+            // A write under way looks at what it left when it ends.
+            if self.autosave_writing.is_none()
+                && let Some(dir) = project_file::autosave_dir()
+            {
+                let now = Snapshot::of(&self.project);
+                let copy = self.file.autosave_path(&dir, now.id);
+                let session = project_file::session();
+                project_file::remove_saved_copy(&mut self.file, &copy, now, session);
+            }
+        }
+        self.schedule_autosave(cx);
+    }
+
     /// Starts the autosave timer, if there are changes no copy holds and neither a timer nor
     /// a write is under way.
     pub(crate) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
@@ -77,7 +102,8 @@ impl Workspace {
         }));
     }
 
-    /// What autosave writes for the project as it is now, and where. A file an earlier
+    /// What autosave writes for the project as it is now, with the text being typed, and
+    /// where. A file an earlier
     /// session or another running Framecut left under the copy's name (the recovery bar may
     /// offer it) moves aside first: autosave writes only over the project's own copy,
     /// written by this session.
@@ -93,7 +119,10 @@ impl Workspace {
                 copy.display()
             ));
         }
+        // The typed text goes into the copy alone: committed or taken back, the project's
+        // revision says whether a save holds the rest.
         let wrote = Snapshot::of(&self.project);
+        let project = with_typed(&self.project, self.seq, self.typed_edit());
         let sidecar = Sidecar::new(
             wrote,
             self.file.path(),
@@ -102,12 +131,12 @@ impl Workspace {
             project_file::session(),
         );
         Ok(RecoveryJob {
-            project: self.project.clone(),
+            project,
             sidecar,
             done: AutosaveDone {
                 copy,
                 file: self.file.id(),
-                generation: self.file.generation(),
+                version: self.file.version(),
                 wrote,
             },
         })
@@ -164,7 +193,7 @@ impl Workspace {
         let AutosaveDone {
             copy,
             file,
-            generation,
+            version,
             wrote,
         } = done;
         let session = project_file::session();
@@ -181,7 +210,7 @@ impl Workspace {
                     .map(|d| self.file.autosave_path(&d, self.project.id()));
                 let safe = project_file::record_autosave(
                     &mut self.file,
-                    generation,
+                    version,
                     &copy,
                     wrote,
                     own.as_deref(),
@@ -197,7 +226,8 @@ impl Workspace {
                 if let Some(dir) = project_file::autosave_dir()
                     && self.file.autosave_path(&dir, self.project.id()) == copy
                 {
-                    project_file::remove_saved_copy(&mut self.file, &copy, session);
+                    let now = Snapshot::of(&self.project);
+                    project_file::remove_saved_copy(&mut self.file, &copy, now, session);
                 }
                 if self.file.needs_autosave() {
                     self.autosave_failed(&e, cx);
@@ -275,6 +305,7 @@ impl Workspace {
     }
 
     pub fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         match self.file.path().map(Path::to_path_buf) {
             Some(path) => self.write_project(path, SaveTo::Same, None, None, window, cx),
             None => self.save_project_as(window, cx),
@@ -282,6 +313,7 @@ impl Workspace {
     }
 
     pub fn save_project_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title_draft(cx);
         self.save_as_then(None, window, cx);
     }
 
@@ -291,12 +323,13 @@ impl Workspace {
         let chosen =
             cx.prompt_for_new_path(&self.project_dir(), Some(&self.file.suggested_file_name()));
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(chosen))) = chosen.await {
-                let (path, to) = project_save::save_as_target(chosen);
-                let _ = this.update_in(cx, move |this, window, cx| {
-                    this.write_project(path, to, None, then, window, cx)
-                });
-            }
+            let chosen = chosen.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                if let Some(chosen) = this.picked(chosen, cx) {
+                    let (path, to) = project_save::save_as_target(chosen);
+                    this.write_project(path, to, None, then, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -325,13 +358,14 @@ impl Workspace {
                     prompt: Some("Open".into()),
                 });
                 cx.spawn_in(window, async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = chosen.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.open_project_at(path, window, cx)
-                        });
-                    }
+                    let chosen = chosen.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let paths = this.picked(chosen, cx).unwrap_or_default();
+                        match paths.into_iter().next() {
+                            Some(path) => this.open_project_at(path, window, cx),
+                            None => this.stay_open(cx),
+                        }
+                    });
                 })
                 .detach();
             }),
@@ -348,12 +382,15 @@ impl Workspace {
         let reading = cx.background_executor().spawn(async move {
             let result = read_project(&target, true);
             let backup = result.is_err() && Project::backup_path(&target).is_file();
-            (result, backup)
+            let gone = result.as_ref().is_err_and(|e| is_gone(e, &target));
+            (result, backup, gone)
         });
         self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (result, backup) = reading.await;
+            let (result, backup, gone) = reading.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.open_task = None;
+                // Text typed meanwhile is a change too.
+                this.commit_title_draft(cx);
                 match result {
                     Ok(opened) if (this.file.id(), this.file.generation()) == before => {
                         this.finish_open(path, opened, window, cx)
@@ -367,6 +404,10 @@ impl Workspace {
                     ),
                     Err(e) => {
                         log::warn!("cannot open {}: {e}", path.display());
+                        if gone {
+                            this.forget_project(&path);
+                        }
+                        this.stay_open(cx);
                         let problem = project_save::open_problem(&e, &path, backup);
                         this.show_problem(problem, window, cx);
                     }
@@ -391,19 +432,15 @@ impl Workspace {
             copy,
         } = opened;
         log::info!("opened {} ({} bytes)", path.display(), on_disk.size());
-        let file = ProjectFile::loaded(path.clone(), on_disk);
+        self.remember_project(&path);
+        let file = opened_file(path.clone(), on_disk, &project);
         let name = file.name().to_string();
-        let (present, total) = self.open_loaded_project(project, file, &present, window, cx);
-        let offline = total - present;
-        if offline > 0 {
-            self.show_message(
-                format!("Opened {name}; {offline} source files are offline"),
-                true,
-                cx,
-            );
-        } else {
-            self.show_message(format!("Opened {name}"), false, cx);
-        }
+        // Missing and replaced media have their own alert, with what to do about them.
+        self.open_loaded_project(project, file, &present, window, cx);
+        let dropped = self.project.dropped_transitions().len();
+        self.show_notice(opened_notice(&name, dropped), cx);
+        // A project that lost transitions to loading has unsaved changes from the start.
+        self.schedule_autosave(cx);
         if let Some(copy) = copy {
             self.offer_copy_of_open_project(copy, cx);
         }
@@ -411,8 +448,7 @@ impl Workspace {
 
     /// Makes `project`, loaded from disk, the open project with `file` as its file state, and
     /// imports its media. `present` says which of its media files are there, in
-    /// [`Project::media`]'s order ([`read_project`] looked, off this thread). Returns how
-    /// many are, and of how many.
+    /// [`Project::media`]'s order ([`read_project`] looked, off this thread).
     pub(crate) fn open_loaded_project(
         &mut self,
         mut project: Project,
@@ -420,40 +456,14 @@ impl Workspace {
         present: &[bool],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (usize, usize) {
+    ) {
         if project.sequences().is_empty() {
             crate::demo::add_default_sequence(&mut project);
         }
-        let there = |index: usize| present.get(index).copied().unwrap_or(false);
-        let media: Vec<MediaItem> = project
-            .media()
-            .iter()
-            .enumerate()
-            .map(|(index, m)| MediaItem {
-                id: m.id(),
-                name: project_file::name_of(&m.path),
-                path: m.path.clone(),
-                duration: m.duration,
-                day: "Unknown".into(),
-                proxy_status: if there(index) {
-                    "Reading…".into()
-                } else {
-                    "Offline".into()
-                },
-                thumbnail: None,
-            })
-            .collect();
-        // Only files: a media path that names a folder must not import the whole folder.
-        let files: Vec<PathBuf> = media
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| there(*index))
-            .map(|(_, m)| m.path.clone())
-            .collect();
-        let (found, total) = (files.len(), media.len());
+        let media = Workspace::items_of(&project, present);
         self.replace_project(project, file, media, window, cx);
-        self.library.import_files(files);
-        (found, total)
+        self.read_checked_sources();
+        self.check_luts(cx);
     }
 
     /// Saves the project as it is now to `path` on a background thread, then runs `then` if
@@ -469,6 +479,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // What is saved stays a step to come back to.
+        self.values.keys.forget_last();
         let mut project = self.project.clone();
         let was = project.id();
         project.set_id(id.unwrap_or_else(|| self.identity_for(&path, to)));
@@ -580,6 +592,8 @@ impl Workspace {
                 if current {
                     // A Save As copy: the open project is the copy now.
                     self.project.set_id(id);
+                    // Nor does its file hold transitions that no longer fit any more.
+                    self.project.clear_dropped_transitions();
                     // The project's own recovery copy goes once the file holds what it does;
                     // a copy the recovery bar offers under the same name is not its own.
                     let dir = project_file::autosave_dir();
@@ -609,13 +623,15 @@ impl Workspace {
                 }
                 let name = project_file::name_of(&path);
                 log::info!("saved {} ({} bytes)", path.display(), saved.on_disk.size());
+                self.remember_project(&path);
                 self.show_message(format!("Saved {name}"), false, cx);
                 // What the user asked to do next (quit, open or restore another project)
                 // leaves this one behind, and the file holds it only as it was when the save
                 // began: it goes ahead only if the open project is still the one saved and
-                // nothing changed since. A change made while it was written is asked about
-                // again, not lost.
+                // nothing changed since. A change made while it was written, or text typed, is
+                // asked about again, not lost.
                 if let Some(then) = then {
+                    self.commit_title_draft(cx);
                     let now = Snapshot::of(&self.project);
                     let dirty = self.file.is_dirty();
                     match project_save::after_save((file, snapshot), (self.file.id(), now), dirty) {
@@ -696,6 +712,9 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: Then,
     ) {
+        self.commit_title_draft(cx);
+        // Let go of under the question, it would still be dropped.
+        self.cancel_drag(cx);
         if self.save_task.is_some() {
             // One step waits; a later one takes its place.
             self.after_saves = Some(then);
@@ -746,6 +765,13 @@ impl Workspace {
         }
     }
 
+    /// The project that was to take this one's place isn't opened. If the user gave this one's
+    /// changes up for it, they are still open and unsaved: they get their recovery copy back.
+    pub(crate) fn stay_open(&mut self, cx: &mut Context<Self>) {
+        self.file.keep();
+        self.autosave_now(cx);
+    }
+
     /// Saves (asking where for a new project), then runs `then` once the file is written. If
     /// the save fails or the user cancels the dialog, `then` never runs.
     fn save_then(&mut self, window: &mut Window, cx: &mut Context<Self>, then: Then) {
@@ -755,13 +781,14 @@ impl Workspace {
         }
     }
 
-    /// The window's close button: asks about unsaved changes, then quits. A save being
-    /// written is finished first, also when nothing else is unsaved (a Save As).
+    /// The window's close button: asks about exports and unsaved changes, then quits. A save
+    /// being written is finished first, also when nothing else is unsaved (a Save As).
     pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.file.is_dirty() && self.save_task.is_none() {
+        self.commit_title_draft(cx);
+        if !self.file.is_dirty() && self.save_task.is_none() && !self.exports_keep_open() {
             return true;
         }
-        self.confirm_discard(window, cx, Box::new(|_, _, cx| cx.quit()));
+        self.quit(window, cx);
         false
     }
 
@@ -777,6 +804,18 @@ impl Workspace {
     }
 }
 
+/// A copy of `project` with `typed`, the edit that would commit the text being typed. The
+/// project itself gets no step to undo.
+fn with_typed(project: &Project, seq: usize, typed: Option<Edit>) -> Project {
+    let mut copy = project.clone();
+    if let Some(typed) = typed
+        && let Err(e) = copy.apply(seq, typed)
+    {
+        log::warn!("autosave leaves out the text being typed: {e}");
+    }
+    copy
+}
+
 /// What an autosave writes: the project as it is when the write is asked for.
 struct RecoveryJob {
     project: Project,
@@ -789,7 +828,8 @@ struct AutosaveDone {
     copy: PathBuf,
     /// The [`ProjectFile::id`] it belongs to.
     file: u64,
-    generation: u64,
+    /// The [`ProjectFile::version`] the copy holds.
+    version: u64,
     /// The project and revision the copy holds.
     wrote: Snapshot,
 }
@@ -836,6 +876,27 @@ pub(crate) fn read_project(path: &Path, find_copy: bool) -> Result<Opened, FileE
     })
 }
 
+/// The file state of `project`, just read from `path`: unsaved changes if loading left
+/// something out ([`Project::dropped_transitions`]), as the file still holds it.
+fn opened_file(path: PathBuf, on_disk: DiskVersion, project: &Project) -> ProjectFile {
+    let mut file = ProjectFile::loaded(path, on_disk);
+    if !project.dropped_transitions().is_empty() {
+        file.changed();
+    }
+    file
+}
+
+/// What the status bar says about the project `name`, just opened, and the transitions that no
+/// longer fitted.
+fn opened_notice(name: &str, dropped: usize) -> Notice {
+    let text = crate::recovery::dropped_transitions_text(dropped);
+    if text.is_empty() {
+        Notice::info(format!("Opened {name}"))
+    } else {
+        Notice::info(text).held(crate::notice::LONG_TIME)
+    }
+}
+
 /// What a finished save was, for [`Workspace::saved`].
 struct SaveDone {
     path: PathBuf,
@@ -850,7 +911,7 @@ struct SaveDone {
 /// Saves `project` to `path` if `expect` allows what is there, never over one of the
 /// `protected` files. A file the user confirmed or is creating gets its folder made if it is
 /// missing; a plain Save to a folder that went away asks first (the file is gone too).
-fn write(
+pub(crate) fn write(
     project: &Project,
     path: &Path,
     expect: Expect,
@@ -874,6 +935,51 @@ fn write(
 mod tests {
     use super::*;
     use crate::testing::TempDir;
+
+    /// The recovery copy holds a title as far as it is typed; the project doesn't, and has
+    /// nothing to undo.
+    #[test]
+    fn an_autosave_holds_the_text_being_typed() {
+        use crate::titles::{Onto, Title, placement, read_title, title_generator};
+        use fc_core::Time;
+        use fc_titles::{Template, TitleSpec};
+
+        let title = |text: &str| title_generator(&TitleSpec::new(Template::CenteredTitle, [text]));
+        let text_in = |project: &Project| {
+            let seq = project.sequence(0).unwrap();
+            let clip = seq.tracks().flat_map(|t| t.clips()).next().unwrap();
+            match read_title(clip.generator.as_ref().unwrap()) {
+                Some(Title::Editable(spec)) => spec.lines[0].text.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut project = crate::demo::empty();
+        let seq = project.sequence(0).unwrap();
+        let second = Time::from_secs_int(1);
+        let place = placement(seq, Onto::NewTrack, Time::ZERO, title("Fes"), second);
+        let clip = project.apply(0, place).unwrap().clips[0];
+        let before = (Snapshot::of(&project), project.undo_label());
+
+        let generator = title("Fes, Mor");
+        let typed = Edit::SetGenerator { clip, generator };
+        let copy = with_typed(&project, 0, Some(typed));
+        assert_eq!(text_in(&copy), "Fes, Mor");
+        assert_eq!(text_in(&project), "Fes");
+        assert_eq!((Snapshot::of(&project), project.undo_label()), before);
+        assert_eq!(text_in(&with_typed(&project, 0, None)), "Fes");
+        // Text for a title that is gone costs only the text.
+        let gone = Edit::Delete {
+            clips: vec![clip],
+            with_linked: false,
+        };
+        let typed = Edit::SetGenerator {
+            clip,
+            generator: title("Fes, Mor"),
+        };
+        project.apply(0, gone).unwrap();
+        let copy = with_typed(&project, 0, Some(typed));
+        assert_eq!(copy.to_json().unwrap(), project.to_json().unwrap());
+    }
 
     /// Opening a project looks which of its media files exist while it reads the file, off
     /// the UI thread: a folder under a media file's name is not that file, and something
@@ -901,5 +1007,56 @@ mod tests {
             read_project(&here, false),
             Err(FileError::NotAProject(_))
         ));
+    }
+
+    /// A file with a transition that no longer fits opens without it, with unsaved changes,
+    /// and says so; one that loads whole opens as saved.
+    #[test]
+    fn transitions_lost_on_open_are_reported_and_leave_unsaved_changes() {
+        use fc_core::Time;
+        use fc_timeline::{Edit, TrackKind, TransitionSpec};
+        let mut project = crate::demo::demo().project;
+        let v1 = project.sequence(0).unwrap();
+        let clip = v1.tracks_of(TrackKind::Video).next().unwrap().clips()[0].id;
+        project
+            .apply(
+                0,
+                Edit::AddTransition {
+                    clip,
+                    transition: TransitionSpec::cross_dissolve(Time::from_secs_int(1)),
+                    with_linked: true,
+                },
+            )
+            .unwrap();
+        let dir = TempDir::new("dropped-transitions");
+        let path = dir.path().join("Trip.framecut");
+        project.save(&path).unwrap();
+        let whole = read_project(&path, false).unwrap().loaded;
+        assert!(!opened_file(path.clone(), whole.on_disk, &whole.project).is_dirty());
+
+        // The clips no longer meet, as after an edit by a build that knows no transitions.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for track in json["sequences"][0]["tracks"].as_array_mut().unwrap() {
+            let transitions = track.get_mut("transitions").and_then(|t| t.as_array_mut());
+            for tr in transitions.into_iter().flatten() {
+                tr["to"] = tr["from"].clone();
+            }
+        }
+        std::fs::write(&path, json.to_string()).unwrap();
+        let mut lost = read_project(&path, false).unwrap().loaded;
+        assert_eq!(lost.project.dropped_transitions().len(), 2);
+        assert!(opened_file(path.clone(), lost.on_disk, &lost.project).is_dirty());
+        // Saved, the file no longer holds them: nothing left to report.
+        lost.project.clear_dropped_transitions();
+        assert!(lost.project.dropped_transitions().is_empty());
+
+        assert_eq!(opened_notice("Trip", 0).text, "Opened Trip");
+        let text = "2 transitions no longer fit their clips and were left out. Save to keep the \
+                    project this way.";
+        let notice = opened_notice("Trip", 2);
+        assert_eq!(notice.text, text);
+        assert!(!notice.is_error());
+        assert_eq!(notice.lifetime(), crate::notice::LONG_TIME);
     }
 }

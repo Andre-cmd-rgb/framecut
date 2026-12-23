@@ -7,8 +7,8 @@
 //! decodes.
 //!
 //! The result is a [`RelinkProposal`] per source for the user to review: identical files
-//! first, then files that share only the name (shown with what differs, never offered as the
-//! source). Nothing is relinked here. Once the user accepts a candidate,
+//! first, then files that may be it or share only the name (shown with what is known, never
+//! offered as the source). Nothing is relinked here. Once the user accepts a candidate,
 //! [`Importer::relink_clip`] imports it and [`crate::Catalog::relink`] points the entry at
 //! it, keeping its [`MediaId`] and the user's overrides, and returns the [`Invalidation`]
 //! saying what the caller must refresh.
@@ -46,6 +46,13 @@ pub enum MatchQuality {
     Exact,
     /// Identical, under another file name.
     Renamed,
+    /// The same file name and longer, beginning with all the source had: the source was a copy
+    /// that stopped halfway ([`SourceIdentity::is_start_of`]).
+    Longer,
+    /// Sound of the same size with the same ends, under another file name. It may be the
+    /// source or another stem of the same mix ([`SourceIdentity::is_distinctive`]). The user
+    /// must confirm it.
+    Alike,
     /// The same file name; the source has no saved identity to compare, so the content is
     /// unconfirmed. The user must confirm it.
     NameOnly,
@@ -75,7 +82,7 @@ impl RelinkCandidate {
 }
 
 /// Candidates for one lost source, best first: identical files (same name before renamed,
-/// then the most shared folder names, then path), then name-only and different files.
+/// then the most shared folder names, then path), then unconfirmed and different files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelinkProposal {
     pub media: MediaId,
@@ -359,8 +366,12 @@ impl<'a> FileLook<'a> {
         };
         if saved.size != self.size {
             return same_name.then(|| {
+                let longer = saved.is_start_of(path).unwrap_or(false);
                 candidate(
-                    MatchQuality::Different,
+                    match longer {
+                        true => MatchQuality::Longer,
+                        false => MatchQuality::Different,
+                    },
                     vec![IdentityDifference::Size {
                         saved: saved.size,
                         found: self.size,
@@ -393,8 +404,10 @@ impl<'a> FileLook<'a> {
             MatchQuality::NameOnly
         } else if same_name {
             MatchQuality::Exact
-        } else {
+        } else if saved.is_distinctive() {
             MatchQuality::Renamed
+        } else {
+            MatchQuality::Alike
         };
         Some(candidate(quality, differences))
     }

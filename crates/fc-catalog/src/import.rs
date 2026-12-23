@@ -9,12 +9,14 @@
 //! workers. When a provider supports packet-timestamp scanning
 //! ([`fc_media::MediaProvider::stream_times`]), proxy verification needs no decoding and runs
 //! eagerly right after probing in every power profile so preview uses the verified camera proxy
-//! immediately instead of falling back to software-decoding the original. Providers without
+//! immediately instead of falling back to software-decoding the original. So is reading where
+//! the pictures of each original end, which its clips' length goes by. Providers without
 //! `stream_times` fall back to decoding timestamps in a lower-priority lane only when the
 //! profile allows offscreen work (`background.thumbnails_offscreen`, true when plugged in); on
 //! battery they are left for [`Importer::verify_pairing`] when a clip is opened. Results
 //! already in the cache are used in every profile, since they cost nothing.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -29,13 +31,12 @@ use fc_power::PowerProfile;
 
 use crate::cache::{PROBE_CACHE_FORMAT, ProbeCache, ProbeKey, ProbeRecord, providers_key};
 use crate::day::{RecordingDay, recording_day_from_maps};
-use crate::discover::{self, DiscoveryHints, Found, WalkItem};
+use crate::discover::{self, DiscoveryHints, Found, Neighbors, WalkItem};
 use crate::error::CatalogError;
 use crate::file::{FileStamp, SourceFile, absolute, file_name_of};
 use crate::identity::{SourceIdentity, read_slices};
 use crate::pairing::{
-    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, packet_frame_span,
-    read_frame_span,
+    FrameSpan, PairingIssue, ProxyPairing, Side, check_timestamps, read_frame_span,
 };
 use crate::pool::{WorkPool, panic_message};
 use crate::suggest::{ProfileSuggestion, suggest_profile};
@@ -76,9 +77,10 @@ pub struct ImportOptions {
     /// Read every original's identity slices again (128 KiB each) even when the probe cache
     /// already knows the file, so each clip's [`SourceFile::identity`] describes the bytes on
     /// disk now. The cache recognizes a file by path, size and modified time; a different
-    /// file with the same three would otherwise be reported with the old identity. Set it
-    /// when reopening a project, whose clips are then checked against their saved
-    /// identities; a plain folder import does not need it.
+    /// file with the same three would otherwise be reported with the old identity. Files named
+    /// one by one are also read as named: one in a proxy folder is not taken for the original
+    /// next to that folder. Set it when reopening a project, whose clips are then checked
+    /// against their saved identities; a plain folder import does not need it.
     pub recheck_content: bool,
 }
 
@@ -127,6 +129,55 @@ pub enum SkipReason {
     NotMedia,
 }
 
+/// What went wrong with a file that could not be imported, for telling the user in plain
+/// words what to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    /// No file at that path (any more).
+    NotFound,
+    /// The system would not let the file or folder be read: permissions, a lock, a disk that
+    /// went away.
+    Unreadable,
+    /// Not a format any provider reads.
+    Unsupported,
+    /// A provider recognized the format but could not read the file: damaged or incomplete.
+    Damaged,
+    /// It doesn't say when its pictures are shown ([`CatalogError::NoLength`]).
+    NoLength,
+    /// Its name, or a folder's, is not valid Unicode: a project could not be saved with it.
+    Name,
+    /// A bug in Framecut or a provider.
+    Internal,
+}
+
+impl FailureKind {
+    pub fn of(error: &CatalogError) -> FailureKind {
+        match error {
+            CatalogError::Media(e) => match e {
+                MediaError::NotFound(_) => FailureKind::NotFound,
+                MediaError::Io { .. } => FailureKind::Unreadable,
+                MediaError::Unsupported(_) => FailureKind::Unsupported,
+                MediaError::Damaged { .. }
+                | MediaError::PathUnavailable { .. }
+                | MediaError::NoSuchStream { .. }
+                | MediaError::Provider { .. }
+                | MediaError::Cancelled => FailureKind::Damaged,
+            },
+            CatalogError::Io { .. } => FailureKind::Unreadable,
+            CatalogError::NoLength(_) => FailureKind::NoLength,
+            CatalogError::NotUnicode(_) => FailureKind::Name,
+            CatalogError::NotMedia(_)
+            | CatalogError::NoVideo(_)
+            | CatalogError::PixelLayout(_)
+            | CatalogError::Profile(_) => FailureKind::Unsupported,
+            CatalogError::UnknownMedia(_)
+            | CatalogError::DuplicateId(_)
+            | CatalogError::Cancelled
+            | CatalogError::Internal(_) => FailureKind::Internal,
+        }
+    }
+}
+
 /// Progress of an import, in the order work completes.
 #[derive(Debug)]
 pub enum ImportEvent {
@@ -152,6 +203,8 @@ pub enum ImportEvent {
     /// A file or folder could not be read or probed.
     Failed {
         path: PathBuf,
+        kind: FailureKind,
+        /// The error in the provider's or the system's words, for logs and details.
         error: String,
     },
     /// Always the last event.
@@ -408,11 +461,11 @@ impl Importer {
         if file.frame_span.is_some() {
             return Ok(false);
         }
-        let (stream, _) = file.video().ok_or_else(|| {
-            MediaError::Unsupported(format!("{} has no video", file.path().display()))
+        let stream = file.main_stream().ok_or_else(|| {
+            MediaError::Unsupported(format!("{} has no video or audio", file.path().display()))
         })?;
-        let span = packet_frame_span(&self.registry, file.path(), stream.index)?;
-        file.frame_span = Some(span);
+        let times = self.registry.stream_times(file.path(), stream.index)?;
+        file.measured(times);
         Ok(true)
     }
 
@@ -441,7 +494,7 @@ impl Importer {
     /// [`crate::Catalog::relink`].
     pub fn relink_clip(&self, path: &Path) -> Result<ImportedClip, CatalogError> {
         let path = absolute(path);
-        let proxy = discover::proxy_for(&path, &DiscoveryHints::default());
+        let proxy = Neighbors::new(&DiscoveryHints::default()).proxy_for(&path);
         self.import_clip_counted(
             &path,
             None,
@@ -475,6 +528,9 @@ impl Importer {
             bundled_cache,
             identify,
         } = steps;
+        if original.to_str().is_none() {
+            return Err(CatalogError::NotUnicode(original.to_path_buf()));
+        }
         let (mut file, mut orig_dirty) = self.probe_file_staged(
             original,
             original_stamp,
@@ -489,15 +545,46 @@ impl Importer {
             }
             return Err(CatalogError::NotMedia(file.path().to_path_buf()));
         }
-        // A video stream without a duration of its own (common in Matroska) would be bounded
-        // by the container's, which may include a longer audio tail: read where its pictures
-        // end from packet times (no decoding) when a provider can, so clips stop at the last
-        // picture (`SourceFile::duration`). Otherwise the container's duration stays.
-        if file.video().is_some_and(|(s, _)| s.duration.is_none())
-            && let Ok(true) = self.try_packet_frame_span(&mut file)
+        // How long clips may be depends on where the pictures or the sound end, which what the
+        // file declares doesn't tell (`SourceFile::duration`): read it from packet times (no
+        // decoding) when a provider can. Of a file that was cut off, only what is left counts,
+        // which is known.
+        let mut nothing_there = None;
+        while file.main_stream().is_some_and(|s| s.cut_off.is_none()) {
+            match self.try_packet_frame_span(&mut file) {
+                Ok(fresh) => {
+                    orig_dirty |= fresh;
+                    *spans_measured += usize::from(fresh);
+                }
+                Err(MediaError::Unsupported(_)) => {}
+                // Recorders set up a track for pictures and then get none: the sound is good.
+                Err(e @ MediaError::Damaged { .. }) if file.leave_out_empty() => {
+                    orig_dirty = true;
+                    nothing_there = Some(e);
+                    continue;
+                }
+                // Nothing of it is there, whatever its header promises.
+                Err(
+                    e @ (MediaError::Damaged { .. }
+                    | MediaError::Io { .. }
+                    | MediaError::NotFound(_)),
+                ) => return Err(e.into()),
+                // A photo has no times to be missing.
+                Err(e) if file.duration().is_none() && !file.description.photo => {
+                    return Err(match file.video() {
+                        Some(_) => CatalogError::NoLength(file.path().to_path_buf()),
+                        None => e.into(),
+                    });
+                }
+                // What can be read of a damaged file is worth having.
+                Err(_) => {}
+            }
+            break;
+        }
+        if let Some(e) = nothing_there
+            && file.stops_early()
         {
-            orig_dirty = true;
-            *spans_measured += 1;
+            return Err(e.into());
         }
         let mut proxy_dirty = false;
         let mut proxy = match proxy {
@@ -613,10 +700,10 @@ impl Importer {
             .duration
             .or(file.description.duration)
             .map(|d| stream.start.unwrap_or_default().max(fc_core::Time::ZERO) + d);
-        let span = read_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
-        file.frame_span = Some(span);
+        let times = read_frame_span(&self.registry, file.path(), stream.index, end, prefs)?;
+        file.measured(times);
         self.store_source_file(file, bundled_cache);
-        Ok((span, true))
+        Ok((times.into(), true))
     }
 
     /// Stage 2 of pairing: decodes (or reads from the cache) the first and last timestamps of
@@ -683,96 +770,86 @@ impl Importer {
         power: &PowerProfile,
         options: ImportOptions,
     ) -> ImportJob {
-        let folder = absolute(folder);
-        let recursive = options.recursive;
-        let job = ImportJob::start(self.clone(), power, options);
-        let shared = Arc::clone(&job.shared);
-        let pool = job.pool.clone();
-        shared.outstanding.fetch_add(1, Ordering::AcqRel);
-        let scan = move || {
-            let mut clips = 0;
-            let hints = shared.options.discovery.clone();
-            let walked =
-                catch_unwind(AssertUnwindSafe(|| {
-                    discover::walk(&folder, &hints, recursive, &shared.cancelled, &mut |item| {
-                        match item {
-                            WalkItem::Clip(found) => {
-                                clips += 1;
-                                shared.enqueue(&pool, ImportTask::Probe(found));
-                            }
-                            WalkItem::OrphanProxy(path) => {
-                                shared.summary().skipped += 1;
-                                shared.send(ImportEvent::Skipped {
-                                    path,
-                                    reason: SkipReason::OrphanProxy,
-                                });
-                            }
-                            WalkItem::Ignored(_) => shared.summary().ignored += 1,
-                            WalkItem::Unreadable(path, error) => {
-                                shared.summary().failed += 1;
-                                shared.send(ImportEvent::Failed { path, error });
-                            }
-                        }
-                    })
-                }));
-            if let Err(panic) = walked {
-                shared.summary().failed += 1;
-                shared.send(ImportEvent::Failed {
-                    path: folder.clone(),
-                    error: format!("internal error: {}", panic_message(panic.as_ref())),
-                });
-            }
-            shared.send(ImportEvent::ScanFinished { clips });
-            shared.task_done();
-        };
-        if let Err(e) = std::thread::Builder::new()
-            .name("fc-catalog-scan".into())
-            .spawn(scan)
-        {
-            // Without a scan thread nothing will run; finish with the error.
-            job.shared.send(ImportEvent::Failed {
-                path: PathBuf::new(),
-                error: format!("could not start the folder scan: {e}"),
-            });
-            job.shared.task_done();
-        }
-        job
+        let folder = folder.to_path_buf();
+        self.scan_job(power, options, move |shared, pool| {
+            shared.walk(pool, &absolute(&folder), &mut HashSet::new())
+        })
     }
 
     /// Imports individual files, each with the proxy next to it if there is one. A file
     /// listed twice is imported once, and a camera proxy picked from its `Proxy/` folder
-    /// imports its original (paired with it) instead, when the original is there.
+    /// imports its original (paired with it) instead, when the original is there. Looking
+    /// around the files happens on the job's scan thread, never on the caller's.
     pub fn import_files(
         &self,
         files: Vec<PathBuf>,
         power: &PowerProfile,
         options: ImportOptions,
     ) -> ImportJob {
-        let job = ImportJob::start(self.clone(), power, options);
-        job.shared.outstanding.fetch_add(1, Ordering::AcqRel);
-        let hints = &job.shared.options.discovery;
-        let mut seen = std::collections::HashSet::new();
-        let mut clips = 0;
-        for file in files {
-            let file = absolute(&file);
-            let original = discover::original_for_proxy(&file, hints).unwrap_or(file);
-            if !seen.insert(original.clone()) {
-                continue;
+        self.scan_job(power, options, move |shared, pool| {
+            shared.files(pool, &files, &mut HashSet::new())
+        })
+    }
+
+    /// Imports files and folders together, as a drop delivers them: folders as
+    /// [`Importer::import_folder`] does, files as [`Importer::import_files`] does, in one job.
+    /// An original reached twice (a folder and a file inside it) is imported once. Telling
+    /// files from folders happens on the scan thread too.
+    pub fn import_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        power: &PowerProfile,
+        options: ImportOptions,
+    ) -> ImportJob {
+        self.scan_job(power, options, move |shared, pool| {
+            let mut seen = HashSet::new();
+            let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+            let mut clips = shared.files(pool, &files, &mut seen);
+            for folder in folders {
+                clips += shared.walk(pool, &absolute(&folder), &mut seen);
             }
-            clips += 1;
-            let proxy = discover::proxy_for(&original, hints);
-            job.shared.enqueue(
-                &job.pool,
-                ImportTask::Probe(Found {
-                    original,
-                    original_stamp: None,
-                    proxy,
-                    proxy_stamp: None,
-                }),
+            clips
+        })
+    }
+
+    /// Starts a job whose sources `scan` finds on a thread of its own, returning how many it
+    /// queued.
+    fn scan_job(
+        &self,
+        power: &PowerProfile,
+        options: ImportOptions,
+        scan: impl FnOnce(&Shared, &WorkPool<ImportTask>) -> usize + Send + 'static,
+    ) -> ImportJob {
+        let job = ImportJob::start(self.clone(), power, options);
+        let shared = Arc::clone(&job.control.shared);
+        let pool = job.control.pool.clone();
+        shared.outstanding.fetch_add(1, Ordering::AcqRel);
+        let run = move || {
+            let clips = match catch_unwind(AssertUnwindSafe(|| scan(&shared, &pool))) {
+                Ok(clips) => clips,
+                Err(panic) => {
+                    shared.fail(
+                        PathBuf::new(),
+                        &CatalogError::Internal(panic_message(panic.as_ref())),
+                    );
+                    0
+                }
+            };
+            shared.send(ImportEvent::ScanFinished { clips });
+            shared.task_done();
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("fc-catalog-scan".into())
+            .spawn(run)
+        {
+            // Without a scan thread nothing will run; finish with the error.
+            let shared = &job.control.shared;
+            shared.fail(
+                PathBuf::new(),
+                &CatalogError::Internal(format!("could not start the import: {e}")),
             );
+            shared.task_done();
         }
-        job.shared.send(ImportEvent::ScanFinished { clips });
-        job.shared.task_done();
         job
     }
 }
@@ -801,6 +878,95 @@ struct Shared {
 }
 
 impl Shared {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Queues the originals below `folder` that are not in `seen` yet; returns how many.
+    fn walk(
+        &self,
+        pool: &WorkPool<ImportTask>,
+        folder: &Path,
+        seen: &mut HashSet<PathBuf>,
+    ) -> usize {
+        let mut clips = 0;
+        let options = &self.options;
+        discover::walk(
+            folder,
+            &options.discovery,
+            options.recursive,
+            &self.cancelled,
+            &mut |item| match item {
+                WalkItem::Clip(found) => {
+                    if seen.insert(found.original.clone()) {
+                        clips += 1;
+                        self.enqueue(pool, ImportTask::Probe(found));
+                    }
+                }
+                WalkItem::OrphanProxy(path) => {
+                    self.summary().skipped += 1;
+                    self.send(ImportEvent::Skipped {
+                        path,
+                        reason: SkipReason::OrphanProxy,
+                    });
+                }
+                WalkItem::Ignored => self.summary().ignored += 1,
+                WalkItem::Unreadable(path, error) => {
+                    self.fail(path.clone(), &CatalogError::io(path, error));
+                }
+            },
+        );
+        clips
+    }
+
+    /// Queues single files that are not in `seen` yet, each with the proxy next to it;
+    /// returns how many.
+    fn files(
+        &self,
+        pool: &WorkPool<ImportTask>,
+        files: &[PathBuf],
+        seen: &mut HashSet<PathBuf>,
+    ) -> usize {
+        let mut near = Neighbors::new(&self.options.discovery);
+        let mut clips = 0;
+        for file in files {
+            if self.is_cancelled() {
+                break;
+            }
+            let file = absolute(file);
+            // A project's own source is what it is, even when it lies in a proxy folder and an
+            // original has appeared next to that since.
+            let original = match self.options.recheck_content {
+                true => file,
+                false => near.original_for_proxy(&file).unwrap_or(file),
+            };
+            if !seen.insert(original.clone()) {
+                continue;
+            }
+            clips += 1;
+            let proxy = near.proxy_for(&original);
+            self.enqueue(
+                pool,
+                ImportTask::Probe(Found {
+                    original,
+                    original_stamp: None,
+                    proxy,
+                    proxy_stamp: None,
+                }),
+            );
+        }
+        clips
+    }
+
+    fn fail(&self, path: PathBuf, error: &CatalogError) {
+        self.summary().failed += 1;
+        self.send(ImportEvent::Failed {
+            path,
+            kind: FailureKind::of(error),
+            error: error.to_string(),
+        });
+    }
+
     fn summary(&self) -> std::sync::MutexGuard<'_, ImportSummary> {
         self.summary.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -829,7 +995,7 @@ impl Shared {
             cache.release_clean_bundles();
             let summary = {
                 let mut s = self.summary();
-                s.cancelled = self.cancelled.load(Ordering::Acquire);
+                s.cancelled = self.is_cancelled();
                 s.elapsed = self.started.elapsed();
                 s.clone()
             };
@@ -840,7 +1006,7 @@ impl Shared {
     }
 
     fn run(&self, pool: &WorkPool<ImportTask>, task: ImportTask) {
-        if !self.cancelled.load(Ordering::Acquire) {
+        if !self.is_cancelled() {
             let path = match &task {
                 ImportTask::Probe(found) => found.original.clone(),
                 ImportTask::Verify { original, .. } => original.path().to_path_buf(),
@@ -852,11 +1018,7 @@ impl Shared {
                 ImportTask::Verify { original, pairing } => self.verify(&original, &pairing),
             }));
             if let Err(panic) = outcome {
-                self.summary().failed += 1;
-                self.send(ImportEvent::Failed {
-                    path,
-                    error: format!("internal error: {}", panic_message(panic.as_ref())),
-                });
+                self.fail(path, &CatalogError::Internal(panic_message(panic.as_ref())));
             }
         }
         self.task_done();
@@ -889,7 +1051,7 @@ impl Shared {
             s.probed += stats.probed;
             s.cache_hits += stats.cache_hits;
             s.decoded_spans += spans_measured;
-            if stats.probed > 0 && s.probed % 256 < stats.probed {
+            if flush_due(s.probed - stats.probed, s.probed) {
                 drop(s);
                 self.importer.cache().flush_bundles();
             }
@@ -935,13 +1097,7 @@ impl Shared {
                     reason: SkipReason::NotMedia,
                 });
             }
-            Err(e) => {
-                self.summary().failed += 1;
-                self.send(ImportEvent::Failed {
-                    path: found.original,
-                    error: e.to_string(),
-                });
-            }
+            Err(e) => self.fail(found.original, &e),
         }
     }
 
@@ -971,16 +1127,17 @@ impl Shared {
     }
 }
 
-/// A running import. Dropping it cancels whatever has not started yet.
-pub struct ImportJob {
+/// Steers a running import from anywhere: the thread reading its events holds the
+/// [`ImportJob`], the UI holds this. Cloning shares the job; dropping one does nothing.
+#[derive(Clone)]
+pub struct ImportControl {
     shared: Arc<Shared>,
     pool: WorkPool<ImportTask>,
-    events: Receiver<ImportEvent>,
 }
 
-impl fmt::Debug for ImportJob {
+impl fmt::Debug for ImportControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ImportJob")
+        f.debug_struct("ImportControl")
             .field(
                 "outstanding",
                 &self.shared.outstanding.load(Ordering::Relaxed),
@@ -991,50 +1148,27 @@ impl fmt::Debug for ImportJob {
     }
 }
 
-fn pool_limits(power: &PowerProfile, verify: bool) -> (usize, [usize; 2]) {
-    let workers = usize::from(power.background_threads).max(1);
-    (workers, [workers, if verify { workers } else { 0 }])
+/// A running import. Dropping it cancels whatever has not started yet.
+#[derive(Debug)]
+pub struct ImportJob {
+    control: ImportControl,
+    events: Receiver<ImportEvent>,
 }
 
-impl ImportJob {
-    fn start(importer: Importer, power: &PowerProfile, options: ImportOptions) -> ImportJob {
-        let (tx, rx) = channel();
-        let verify = verify_during_import(options.verify, power);
-        let shared = Arc::new(Shared {
-            importer,
-            options,
-            events: Mutex::new(Some(tx)),
-            cancelled: AtomicBool::new(false),
-            outstanding: AtomicUsize::new(0),
-            summary: Mutex::new(ImportSummary::default()),
-            verify: Mutex::new((verify, verification_preferences(power))),
-            started: Instant::now(),
-        });
-        let worker_shared = Arc::clone(&shared);
-        let pool = WorkPool::new("import", 2, move |task, pool| worker_shared.run(pool, task));
-        let (threads, lanes) = pool_limits(power, verify);
-        pool.set_limits(threads, &lanes);
-        ImportJob {
-            shared,
-            pool,
-            events: rx,
-        }
+impl ImportControl {
+    /// How many files are read at once from now on, at least one: the user asked for the
+    /// import, so it always gets on. Files being read already finish.
+    pub fn set_workers(&self, workers: u16) {
+        let workers = usize::from(workers).max(1);
+        self.pool.set_limits(workers, &[workers; 2]);
     }
 
-    /// Events in completion order; the last one is [`ImportEvent::Finished`], after which the
-    /// channel closes.
-    pub fn events(&self) -> &Receiver<ImportEvent> {
-        &self.events
-    }
-
-    /// Applies a new power profile at the next job boundary. Switching to a profile without
-    /// offscreen work drops queued timestamp checks; they become on-demand.
+    /// Whether timestamps are checked during the import, by a new power profile. Switching to
+    /// a profile without offscreen work drops queued checks; they become on-demand.
     pub fn set_power_profile(&self, power: &PowerProfile) {
         let verify = verify_during_import(self.shared.options.verify, power);
         *self.shared.verify.lock().unwrap_or_else(|e| e.into_inner()) =
             (verify, verification_preferences(power));
-        let (threads, lanes) = pool_limits(power, verify);
-        self.pool.set_limits(threads, &lanes);
         if !verify {
             let dropped = self
                 .pool
@@ -1057,6 +1191,56 @@ impl ImportJob {
         }
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.is_cancelled()
+    }
+}
+
+impl ImportJob {
+    fn start(importer: Importer, power: &PowerProfile, options: ImportOptions) -> ImportJob {
+        let (tx, rx) = channel();
+        let verify = verify_during_import(options.verify, power);
+        let shared = Arc::new(Shared {
+            importer,
+            options,
+            events: Mutex::new(Some(tx)),
+            cancelled: AtomicBool::new(false),
+            outstanding: AtomicUsize::new(0),
+            summary: Mutex::new(ImportSummary::default()),
+            verify: Mutex::new((verify, verification_preferences(power))),
+            started: Instant::now(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let pool = WorkPool::new("import", 2, move |task, pool| worker_shared.run(pool, task));
+        let control = ImportControl { shared, pool };
+        control.set_workers(power.background_threads);
+        ImportJob {
+            control,
+            events: rx,
+        }
+    }
+
+    /// A handle to cancel or re-budget the job from another thread.
+    pub fn control(&self) -> ImportControl {
+        self.control.clone()
+    }
+
+    /// Events in completion order; the last one is [`ImportEvent::Finished`], after which the
+    /// channel closes.
+    pub fn events(&self) -> &Receiver<ImportEvent> {
+        &self.events
+    }
+
+    /// See [`ImportControl::set_power_profile`].
+    pub fn set_power_profile(&self, power: &PowerProfile) {
+        self.control.set_power_profile(power);
+    }
+
+    /// See [`ImportControl::cancel`].
+    pub fn cancel(&self) {
+        self.control.cancel();
+    }
+
     /// Blocks until the import finishes and returns every event, `Finished` last.
     pub fn wait(self) -> Vec<ImportEvent> {
         self.events.iter().collect()
@@ -1066,5 +1250,26 @@ impl ImportJob {
 impl Drop for ImportJob {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// Whether the probe cache is written now that an import has probed `after` files, `before` of
+/// them earlier: after 256, and then each time there are twice as many. A folder's results are
+/// one file, and writing it every so many clips took longer with each one.
+fn flush_due(before: usize, after: usize) -> bool {
+    let doubled = |n: usize| (n / 256).checked_ilog2();
+    doubled(after) > doubled(before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flush_due;
+
+    /// Two at a time, as an original and its proxy are.
+    #[test]
+    fn a_folder_twice_as_large_is_written_once_more() {
+        let times = |n: usize| (0..n / 2).filter(|i| flush_due(2 * i, 2 * i + 2)).count();
+        assert_eq!([100, 256, 511, 1000, 20_000].map(times), [0, 1, 1, 2, 7]);
+        assert!(!flush_due(300, 300), "nothing new");
     }
 }

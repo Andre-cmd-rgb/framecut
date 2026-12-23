@@ -126,7 +126,9 @@ impl TitleSpec {
 
     /// Reads a stored title. Refuses newer format versions; keeps unknown fields.
     pub fn from_json(json: &str) -> Result<TitleSpec, SpecError> {
-        Ok(serde_json::from_str(json)?)
+        // Through a value, as parameters are read: read straight into an `f32`, a number beyond
+        // its range is infinite or refused depending on serde_json's features.
+        TitleSpec::from_value(serde_json::from_str(json)?)
     }
 
     /// Reads a title from an already parsed JSON value, such as a generator clip's
@@ -173,9 +175,12 @@ impl TitleSpec {
     }
 
     /// A string that identifies how the title looks, for caching rendered images: the
-    /// serialized title without its fades, which don't change the image.
+    /// serialized title without its fades and fill marks, which don't change the image.
     pub fn appearance_key(&self) -> String {
         let mut still = self.clone();
+        for line in &mut still.lines {
+            line.filled = None;
+        }
         still.fade_in = Time::ZERO;
         still.fade_out = Time::ZERO;
         still.fade_curve = FadeCurve::Linear;
@@ -235,7 +240,7 @@ impl TryFrom<RawTitleSpec> for TitleSpec {
         if raw.version == 0 {
             return Err(SpecError::UnsupportedVersion(raw.version));
         }
-        Ok(TitleSpec {
+        let mut spec = TitleSpec {
             version: FORMAT_VERSION,
             template: raw.template,
             lines: raw.lines,
@@ -248,7 +253,33 @@ impl TryFrom<RawTitleSpec> for TitleSpec {
             fade_out: raw.fade_out,
             fade_curve: raw.fade_curve,
             extra: raw.extra,
-        })
+        };
+        spec.keep_finite();
+        Ok(spec)
+    }
+}
+
+impl TitleSpec {
+    /// Brings numbers beyond the range of `f32`, which JSON can hold, back to its ends. Kept
+    /// as infinite they would be written as `null`, and the title could not be read again.
+    fn keep_finite(&mut self) {
+        let sa = &mut self.safe_area;
+        let mut numbers = vec![&mut sa.left, &mut sa.top, &mut sa.right, &mut sa.bottom];
+        for line in &mut self.lines {
+            numbers.extend(line.size.as_mut());
+            numbers.extend(line.tracking.as_mut());
+        }
+        if let Some(b) = &mut self.backing {
+            numbers.extend([&mut b.opacity, &mut b.padding_x, &mut b.padding_y]);
+            numbers.push(&mut b.corner_radius);
+        }
+        if let Some(s) = &mut self.shadow {
+            numbers.extend([&mut s.opacity, &mut s.offset_x, &mut s.offset_y]);
+            numbers.push(&mut s.blur);
+        }
+        for number in numbers {
+            *number = number.clamp(f32::MIN, f32::MAX);
+        }
     }
 }
 
@@ -319,6 +350,11 @@ pub struct TitleLine {
     /// Show the text in capitals (the stored text is unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
+    /// What an automatic fill wrote here last (the recording date of the clip underneath).
+    /// While the text still says it, filling again may replace it; text the user wrote is
+    /// never replaced. Has no effect on how the line looks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -549,6 +585,7 @@ mod tests {
         let mut spec = TitleSpec::new(Template::LowerThird, ["Amina Haddad", "Guide"]);
         spec.lines[1].weight = Some(300);
         spec.lines[1].color = Some(Color::rgb(230, 200, 120));
+        spec.lines[1].filled = Some("Guide".into());
         spec.align = Some(Align::Right);
         spec.shadow = Some(Shadow::default());
         spec.fade_curve = FadeCurve::Smooth;
@@ -602,6 +639,23 @@ mod tests {
         assert!(err.to_string().contains("newer"), "{err}");
         assert!(TitleSpec::from_json(r#"{"version": 0}"#).is_err());
         assert!(TitleSpec::from_json(r##"{"color": "#12345"}"##).is_err());
+    }
+
+    /// A number too large for the title's fields is read as the largest, and the title can
+    /// still be saved and read again.
+    #[test]
+    fn huge_numbers_survive_a_round_trip() {
+        let json = r#"{
+            "lines": [{"text": "a", "size": 1e300, "tracking": -1e300}],
+            "safe_area": {"left": 1e300, "top": -1e300},
+            "backing": {"padding_x": 1e300, "opacity": 1e300},
+            "shadow": {"blur": 1e300, "offset_y": -1e300}
+        }"#;
+        let spec = TitleSpec::from_json(json).unwrap();
+        assert_eq!(spec.safe_area.left, f32::MAX);
+        assert_eq!(spec.lines[0].tracking, Some(f32::MIN));
+        assert_eq!(TitleSpec::from_json(&spec.to_json()).unwrap(), spec);
+        assert_eq!(TitleSpec::from_value(spec.to_value()).unwrap(), spec);
     }
 
     #[test]
@@ -668,8 +722,8 @@ mod tests {
         let spec = TitleSpec::from_json(json).unwrap();
         assert_eq!(spec.lines[0].text, "");
         assert_eq!(spec.lines[0].weight, Some(700));
-        // Out-of-range numbers are kept as written and clamped at layout time.
-        assert_eq!(spec.lines[1].size, Some(f32::NEG_INFINITY));
+        // Out-of-range numbers are kept as far as `f32` goes and clamped at layout time.
+        assert_eq!(spec.lines[1].size, Some(f32::MIN));
         let image = crate::render(&spec, 640, 360, crate::PixelFormat::Rgba8);
         assert!(!image.is_empty());
         // Wrong types are refused rather than guessed.
@@ -683,6 +737,7 @@ mod tests {
         let mut b = a.clone();
         b.fade_in = secs(2, 1);
         b.fade_curve = FadeCurve::Smooth;
+        b.lines[0].filled = Some("Morocco".into());
         assert_eq!(a.appearance_key(), b.appearance_key());
         b.lines[0].text.push('!');
         assert_ne!(a.appearance_key(), b.appearance_key());

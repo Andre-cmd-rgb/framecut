@@ -21,8 +21,8 @@ use std::time::Instant;
 use fc_media::VideoFrame;
 use fc_playback::plan::{self, FrameLease, FramePlan, Target, TitleId, TitleView};
 use fc_render::{
-    Blend, ColorSetup, Draw, Entry, Finish, GradeSettings, Group, Input as RenderInput, OutputEncoding, Pass,
-    PassTarget, PixelRect, Shape, Side as RenderSide, matte_for,
+    Blend, ColorSetup, Draw, Entry, Finish, GradeSettings, Group, Input as RenderInput,
+    OutputEncoding, Pass, PassTarget, PixelRect, Shape, Side as RenderSide, matte_for,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -31,8 +31,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::assets::{Assets, create_texture_2d};
 use crate::renderer::{
-    BoundFile, Held, RenderError, RenderStats, Renderer, RgbaImage, array_srv_desc, blob_bytes, compile,
-    constant_buffer_desc, write_constants,
+    BoundFile, Held, RenderError, RenderStats, Renderer, RgbaImage, array_srv_desc, blob_bytes,
+    compile, constant_buffer_desc, write_constants,
 };
 use crate::{COMPOSITE_HLSL, D3d11Device, composite_entry_points as entries};
 
@@ -78,13 +78,15 @@ pub trait SideInputs {
 
 impl SideInputs for Vec<[SideInput<'_>; 2]> {
     fn input(&self, group: usize, side: usize) -> SideInput<'_> {
-        self.get(group).map_or(SideInput::Nothing, |s| s[side.min(1)])
+        self.get(group)
+            .map_or(SideInput::Nothing, |s| s[side.min(1)])
     }
 }
 
 impl<const N: usize> SideInputs for [[SideInput<'_>; 2]; N] {
     fn input(&self, group: usize, side: usize) -> SideInput<'_> {
-        self.get(group).map_or(SideInput::Nothing, |s| s[side.min(1)])
+        self.get(group)
+            .map_or(SideInput::Nothing, |s| s[side.min(1)])
     }
 }
 
@@ -118,7 +120,11 @@ impl std::fmt::Debug for Composition<'_> {
 
 impl<'a> Composition<'a> {
     /// For `target`'s size, finish and matte.
-    pub fn new(groups: &'a [Group], inputs: &'a dyn SideInputs, target: &Target) -> Composition<'a> {
+    pub fn new(
+        groups: &'a [Group],
+        inputs: &'a dyn SideInputs,
+        target: &Target,
+    ) -> Composition<'a> {
         Composition {
             groups,
             inputs,
@@ -134,7 +140,9 @@ impl<'a> Composition<'a> {
 /// `FramePlan::groups_into` reads them).
 pub(crate) fn plan_title<'p>(plan: &FramePlan<'p>, id: TitleId) -> Option<TitleView<'p>> {
     let titles = plan.titles;
-    if titles.program() != plan.slot.program || titles.size() != (plan.target.width, plan.target.height) {
+    if titles.program() != plan.slot.program
+        || titles.size() != (plan.target.width, plan.target.height)
+    {
         return None;
     }
     titles.get(id)
@@ -148,7 +156,11 @@ impl SideInputs for PlanInputs<'_> {
     fn input(&self, group: usize, side: usize) -> SideInput<'_> {
         let plan = &self.0;
         let layers = &plan.slot.layers;
-        let Some(layer) = layers.len().checked_sub(group + 1).and_then(|i| layers.get(i)) else {
+        let Some(layer) = layers
+            .len()
+            .checked_sub(group + 1)
+            .and_then(|i| layers.get(i))
+        else {
             return SideInput::Nothing;
         };
         let side = match (side, &layer.b) {
@@ -157,18 +169,22 @@ impl SideInputs for PlanInputs<'_> {
             (_, None) => return SideInput::Nothing,
         };
         match side.input {
-            plan::Input::File { picture, look, .. } => match (plan.slot.picture(picture), plan.appearance(look)) {
-                (Some(p), Some(a)) => SideInput::File(FileInput {
-                    frame: p.frame.frame(),
-                    lease: Some(&p.frame),
-                    color: &a.color,
-                    grade: &a.grade,
-                    rotation: p.rotation,
-                    pixel_aspect: p.pixel_aspect,
-                }),
-                _ => SideInput::Nothing,
-            },
-            plan::Input::Title(id) => plan_title(plan, id).map_or(SideInput::Nothing, SideInput::Title),
+            plan::Input::File { picture, look, .. } => {
+                match (plan.slot.picture(picture), plan.appearance(look)) {
+                    (Some(p), Some(a)) => SideInput::File(FileInput {
+                        frame: p.frame.frame(),
+                        lease: Some(&p.frame),
+                        color: &a.color,
+                        grade: &a.grade,
+                        rotation: p.rotation,
+                        pixel_aspect: p.pixel_aspect,
+                    }),
+                    _ => SideInput::Nothing,
+                }
+            }
+            plan::Input::Title(id) => {
+                plan_title(plan, id).map_or(SideInput::Nothing, SideInput::Title)
+            }
             plan::Input::Solid(_) | plan::Input::Inactive => SideInput::Nothing,
         }
     }
@@ -205,7 +221,9 @@ fn reconcile(groups: &mut [Group], inputs: &dyn SideInputs) -> u16 {
                 (RenderInput::File { .. }, SideInput::File(_)) => true,
                 (RenderInput::Title { crop }, SideInput::Title(view)) => {
                     let (w, h) = (view.image.width, view.image.height);
-                    crop.width == w && crop.height == h && view.pixels.len() as u64 == u64::from(w) * u64::from(h) * 4
+                    crop.width == w
+                        && crop.height == h
+                        && view.pixels.len() as u64 == u64::from(w) * u64::from(h) * 4
                 }
                 _ => false,
             };
@@ -235,7 +253,9 @@ pub(crate) struct Bytecode {
 /// Compiles every compositing entry point (`vs_canvas`, `fs_group`, `fs_group_finish`,
 /// `fs_finish`) of [`COMPOSITE_HLSL`].
 pub(crate) fn compile_all() -> Result<Bytecode, RenderError> {
-    let bytes = |entry: &str, target: &str| compile(COMPOSITE_HLSL, entry, target).map(|b| blob_bytes(&b).to_vec());
+    let bytes = |entry: &str, target: &str| {
+        compile(COMPOSITE_HLSL, entry, target).map(|b| blob_bytes(&b).to_vec())
+    };
     Ok(Bytecode {
         vs: bytes(entries::VS_CANVAS, "vs_5_0")?,
         group: bytes(entries::FS_GROUP, "ps_5_0")?,
@@ -263,9 +283,11 @@ pub fn warm_compositing() {
     if BYTECODE.get().is_some() || STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let spawned = std::thread::Builder::new().name("framecut-shaders".into()).spawn(|| {
-        let _ = bytecode();
-    });
+    let spawned = std::thread::Builder::new()
+        .name("framecut-shaders".into())
+        .spawn(|| {
+            let _ = bytecode();
+        });
     if spawned.is_err() {
         // The first composite compiles them instead.
         STARTED.store(false, Ordering::Release);
@@ -283,22 +305,31 @@ struct Accumulator {
     last_use: u64,
 }
 
-/// A renderer's compositing shaders, states, constant buffers, dummy views and accumulator.
-pub(crate) struct Compositor {
+/// The compositing shaders, states and dummy views on one device. Never written after they are
+/// made, so any thread can make them ahead of the first composite
+/// ([`Assets::pipeline`](crate::assets::Assets::pipeline)): creating shader objects is where a
+/// driver compiles them for its GPU, too slow for the present thread.
+pub(crate) struct Pipeline {
     vs: ID3D11VertexShader,
     group: ID3D11PixelShader,
     group_finish: ID3D11PixelShader,
     finish: ID3D11PixelShader,
-    /// Bindings 0, 6 and 11.
-    params_a: ID3D11Buffer,
-    params_b: ID3D11Buffer,
-    params_comp: ID3D11Buffer,
     over: ID3D11BlendState,
     scissor: ID3D11RasterizerState,
     /// For plane slots a draw doesn't read (`texture_2d_array`).
     dummy_planes: ID3D11ShaderResourceView,
     /// For title and accumulator slots a draw doesn't read (`texture_2d`).
     dummy_2d: ID3D11ShaderResourceView,
+}
+
+/// What a renderer composites with: the device's [`Pipeline`], its own constant buffers and
+/// its accumulator.
+pub(crate) struct Compositor {
+    pipeline: Arc<Pipeline>,
+    /// Bindings 0, 6 and 11.
+    params_a: ID3D11Buffer,
+    params_b: ID3D11Buffer,
+    params_comp: ID3D11Buffer,
     accumulator: Option<Accumulator>,
 }
 
@@ -332,8 +363,28 @@ impl Scratch {
     }
 }
 
-impl Compositor {
-    fn new(d: &ID3D11Device) -> Result<Compositor, RenderError> {
+/// The blend state for premultiplied over: D = L + (1 - L.a)·D for color and alpha alike.
+pub(crate) fn premultiplied_over(d: &ID3D11Device) -> Result<ID3D11BlendState, RenderError> {
+    let mut blend = D3D11_BLEND_DESC::default();
+    blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D11_BLEND_ONE,
+        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ONE,
+        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut over = None;
+    // SAFETY: a valid descriptor.
+    unsafe { d.CreateBlendState(&blend, Some(&mut over))? };
+    Ok(over.expect("blend state"))
+}
+
+impl Pipeline {
+    /// Waits for the shader compiler if [`warm_compositing`] hasn't finished.
+    pub(crate) fn new(d: &ID3D11Device) -> Result<Pipeline, RenderError> {
         let code = bytecode()?;
         let pixel = |bytes: &[u8]| -> Result<ID3D11PixelShader, RenderError> {
             let mut ps = None;
@@ -341,29 +392,10 @@ impl Compositor {
             unsafe { d.CreatePixelShader(bytes, None, Some(&mut ps))? };
             Ok(ps.expect("pixel shader"))
         };
-        let buffer = |bytes: usize| -> Result<ID3D11Buffer, RenderError> {
-            let mut b = None;
-            // SAFETY: a valid descriptor.
-            unsafe { d.CreateBuffer(&constant_buffer_desc(bytes), None, Some(&mut b))? };
-            Ok(b.expect("constant buffer"))
-        };
         let mut vs = None;
         // SAFETY: bytecode compiled for vs_5_0.
         unsafe { d.CreateVertexShader(&code.vs, None, Some(&mut vs))? };
 
-        // Premultiplied over: D = L + (1 - L.a)·D for color and alpha alike.
-        let mut blend = D3D11_BLEND_DESC::default();
-        blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D11_BLEND_ONE,
-            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D11_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D11_BLEND_ONE,
-            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-            BlendOpAlpha: D3D11_BLEND_OP_ADD,
-            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-        let mut over = None;
         // The default rasterizer state with the scissor test on (and no culling).
         let raster = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID,
@@ -378,23 +410,34 @@ impl Compositor {
             AntialiasedLineEnable: false.into(),
         };
         let mut scissor = None;
-        // SAFETY: valid descriptors.
-        unsafe {
-            d.CreateBlendState(&blend, Some(&mut over))?;
-            d.CreateRasterizerState(&raster, Some(&mut scissor))?;
-        }
-        Ok(Compositor {
+        // SAFETY: a valid descriptor.
+        unsafe { d.CreateRasterizerState(&raster, Some(&mut scissor))? };
+        Ok(Pipeline {
             vs: vs.expect("vertex shader"),
             group: pixel(&code.group)?,
             group_finish: pixel(&code.group_finish)?,
             finish: pixel(&code.finish)?,
-            params_a: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
-            params_b: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
-            params_comp: buffer(std::mem::size_of::<fc_render::CompositeParams>())?,
-            over: over.expect("blend state"),
+            over: premultiplied_over(d)?,
             scissor: scissor.expect("rasterizer state"),
             dummy_planes: dummy_plane_array(d)?,
             dummy_2d: create_texture_2d(d, (1, 1), DXGI_FORMAT_R16G16B16A16_UNORM, &[0; 8], 8)?,
+        })
+    }
+}
+
+impl Compositor {
+    fn new(d: &ID3D11Device, pipeline: Arc<Pipeline>) -> Result<Compositor, RenderError> {
+        let buffer = |bytes: usize| -> Result<ID3D11Buffer, RenderError> {
+            let mut b = None;
+            // SAFETY: a valid descriptor.
+            unsafe { d.CreateBuffer(&constant_buffer_desc(bytes), None, Some(&mut b))? };
+            Ok(b.expect("constant buffer"))
+        };
+        Ok(Compositor {
+            pipeline,
+            params_a: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
+            params_b: buffer(std::mem::size_of::<fc_render::ShaderParams>())?,
+            params_comp: buffer(std::mem::size_of::<fc_render::CompositeParams>())?,
             accumulator: None,
         })
     }
@@ -405,13 +448,19 @@ impl Compositor {
 
     /// Releases the accumulator when no submission used it for a while.
     pub(crate) fn age(&mut self, now: u64) {
-        if self.accumulator.as_ref().is_some_and(|a| a.last_use + ACCUMULATOR_STALE < now) {
+        if self
+            .accumulator
+            .as_ref()
+            .is_some_and(|a| a.last_use + ACCUMULATOR_STALE < now)
+        {
             self.accumulator = None;
         }
     }
 
     pub(crate) fn accumulator_bytes(&self) -> usize {
-        self.accumulator.as_ref().map_or(0, |a| a.size.0 as usize * a.size.1 as usize * 8)
+        self.accumulator
+            .as_ref()
+            .map_or(0, |a| a.size.0 as usize * a.size.1 as usize * 8)
     }
 
     /// The accumulator at `size`, made (or remade at a new size) as needed.
@@ -433,7 +482,10 @@ impl Compositor {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             CPUAccessFlags: 0,
@@ -450,7 +502,12 @@ impl Compositor {
             d.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             (rtv.expect("rtv"), srv.expect("srv"))
         };
-        self.accumulator = Some(Accumulator { size, rtv: rtv.clone(), srv: srv.clone(), last_use: now });
+        self.accumulator = Some(Accumulator {
+            size,
+            rtv: rtv.clone(),
+            srv: srv.clone(),
+            last_use: now,
+        });
         Ok((rtv, srv))
     }
 
@@ -473,15 +530,16 @@ impl Compositor {
         sampler: &ID3D11SamplerState,
         dummy_lut: &ID3D11ShaderResourceView,
     ) -> Result<(), RenderError> {
+        let pipeline = &*self.pipeline;
         // Shader resource slots t1..t14 (t5, t6 and t11 are unused).
         let mut views: [Option<ID3D11ShaderResourceView>; 14] = Default::default();
         for (s, buffer) in [&self.params_a, &self.params_b].into_iter().enumerate() {
             let (planes, lut, title) = if s == 0 { (0, 3, 11) } else { (6, 9, 12) };
             for v in &mut views[planes..planes + 3] {
-                *v = Some(self.dummy_planes.clone());
+                *v = Some(pipeline.dummy_planes.clone());
             }
             views[lut] = Some(dummy_lut.clone());
-            views[title] = Some(self.dummy_2d.clone());
+            views[title] = Some(pipeline.dummy_2d.clone());
             match sides.and_then(|sides| sides[s].as_ref()) {
                 Some(BoundSide::File(f)) => {
                     for (v, plane) in views[planes..planes + 3].iter_mut().zip(&f.views) {
@@ -497,13 +555,17 @@ impl Compositor {
         }
         views[13] = Some(match (d.entry, accumulator) {
             (Entry::Finish, Some(acc)) => acc.clone(),
-            (Entry::Finish, None) => return Err(RenderError::Unsupported("a finish without an accumulator".into())),
-            _ => self.dummy_2d.clone(),
+            (Entry::Finish, None) => {
+                return Err(RenderError::Unsupported(
+                    "a finish without an accumulator".into(),
+                ));
+            }
+            _ => pipeline.dummy_2d.clone(),
         });
         let pixel = match d.entry {
-            Entry::Group => &self.group,
-            Entry::GroupFinish => &self.group_finish,
-            Entry::Finish => &self.finish,
+            Entry::Group => &pipeline.group,
+            Entry::GroupFinish => &pipeline.group_finish,
+            Entry::Finish => &pipeline.finish,
         };
         // SAFETY: the caller's contract. The target is set before the views: a view of the
         // accumulator bound while it is still a target would be forced to null.
@@ -520,19 +582,19 @@ impl Compositor {
             }]));
             match d.scissor {
                 Some(r) => {
-                    ctx.RSSetState(&self.scissor);
+                    ctx.RSSetState(&pipeline.scissor);
                     ctx.RSSetScissorRects(Some(&[scissor_rect(r, canvas)]));
                 }
                 None => ctx.RSSetState(None),
             }
             match d.blend {
                 Blend::Replace => ctx.OMSetBlendState(None, None, u32::MAX),
-                Blend::PremultipliedOver => ctx.OMSetBlendState(&self.over, None, u32::MAX),
+                Blend::PremultipliedOver => ctx.OMSetBlendState(&pipeline.over, None, u32::MAX),
             }
             ctx.OMSetDepthStencilState(None, 0);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
-            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetShader(&pipeline.vs, None);
             ctx.PSSetShader(pixel, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params_a.clone())]));
             ctx.PSSetConstantBuffers(6, Some(&[Some(self.params_b.clone())]));
@@ -582,31 +644,51 @@ fn dummy_plane_array(d: &ID3D11Device) -> Result<ID3D11ShaderResourceView, Rende
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_R8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_IMMUTABLE,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
     let zero = [0u8; 4];
-    let init = D3D11_SUBRESOURCE_DATA { pSysMem: zero.as_ptr() as *const _, SysMemPitch: 4, SysMemSlicePitch: 4 };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: zero.as_ptr() as *const _,
+        SysMemPitch: 4,
+        SysMemSlicePitch: 4,
+    };
     // SAFETY: a valid descriptor with one row of initial data.
     unsafe {
         let mut tex = None;
         d.CreateTexture2D(&desc, Some(&init), Some(&mut tex))?;
         let mut srv = None;
-        d.CreateShaderResourceView(tex.as_ref().expect("texture"), Some(&array_srv_desc(desc.Format, 0)), Some(&mut srv))?;
+        d.CreateShaderResourceView(
+            tex.as_ref().expect("texture"),
+            Some(&array_srv_desc(desc.Format, 0)),
+            Some(&mut srv),
+        )?;
         Ok(srv.expect("view"))
     }
 }
 
 /// The target a sink at `size` with an 8-bit `background` describes for frame plans.
-pub(crate) fn sink_target(device: &D3d11Device, size: (u32, u32), output: OutputEncoding, background: [f32; 4], surface: u64) -> Target {
+pub(crate) fn sink_target(
+    device: &D3d11Device,
+    size: (u32, u32),
+    output: OutputEncoding,
+    background: [f32; 4],
+    surface: u64,
+) -> Target {
     let rgb = [background[0], background[1], background[2]];
     Target {
         width: size.0,
         height: size.1,
-        finish: Finish { output, dither_bits: Some(8) },
+        finish: Finish {
+            output,
+            dither_bits: Some(8),
+        },
         // Linear and sRGB output never composite; their matte is never drawn.
         matte: matte_for(rgb, output).unwrap_or(rgb),
         device: device.id(),
@@ -614,11 +696,21 @@ pub(crate) fn sink_target(device: &D3d11Device, size: (u32, u32), output: Output
     }
 }
 
-/// Uploads `plan`'s titles and LUTs, starts the compositing shaders' compilation if the plan
-/// may need them and hands decoders' queued work to the GPU. Off the present thread.
-pub(crate) fn prepare(device: &D3d11Device, assets: &Assets, plan: &FramePlan<'_>) -> Result<(), RenderError> {
+/// Uploads `plan`'s titles and LUTs, gets the compositing pipeline ready if the plan may need
+/// it (starts the shader compiler; once that is done, makes the shader objects) and hands
+/// decoders' queued work to the GPU. Off the present thread.
+pub(crate) fn prepare(
+    device: &D3d11Device,
+    assets: &Assets,
+    plan: &FramePlan<'_>,
+) -> Result<(), RenderError> {
     if may_composite(plan) {
         warm_compositing();
+        // Never waits for the compiler: plans prepared until it is done leave the pipeline to
+        // a later one, or to the first composite.
+        if BYTECODE.get().is_some() {
+            assets.pipeline()?;
+        }
     }
     assets.prepare_plan(plan)?;
     let gpu = plan
@@ -649,7 +741,10 @@ impl Renderer {
     ) -> Result<RenderStats, RenderError> {
         let start = Instant::now();
         if c.width == 0 || c.height == 0 {
-            return Err(RenderError::Unsupported(format!("a {}x{} target", c.width, c.height)));
+            return Err(RenderError::Unsupported(format!(
+                "a {}x{} target",
+                c.width, c.height
+            )));
         }
         self.begin_submission();
         self.scratch.drawn.clear();
@@ -673,9 +768,15 @@ impl Renderer {
         background: [f32; 4],
         start: Instant,
     ) -> Result<RenderStats, RenderError> {
-        let passes = fc_render::passes(groups, c.matte, c.finish).map_err(|e| RenderError::Unsupported(e.to_string()))?;
+        let passes = fc_render::passes(groups, c.matte, c.finish)
+            .map_err(|e| RenderError::Unsupported(e.to_string()))?;
         let canvas = (c.width, c.height);
-        let whole = PixelRect { x: 0, y: 0, width: c.width, height: c.height };
+        let whole = PixelRect {
+            x: 0,
+            y: 0,
+            width: c.width,
+            height: c.height,
+        };
         let shape = passes.shape();
         match shape {
             Shape::Empty => {
@@ -687,14 +788,29 @@ impl Renderer {
                 let lock_wait = waiting.elapsed();
                 // SAFETY: clearing a target of this device.
                 unsafe { dev.context.ClearRenderTargetView(rtv, &background) };
-                return Ok(RenderStats { cpu_time: start.elapsed(), lock_wait, rect: whole, ..Default::default() });
+                return Ok(RenderStats {
+                    cpu_time: start.elapsed(),
+                    lock_wait,
+                    rect: whole,
+                    ..Default::default()
+                });
             }
             Shape::Direct { group, side } => {
                 let SideInput::File(file) = c.inputs.input(group, side) else {
-                    return Err(RenderError::Unsupported("a direct draw without its file".into()));
+                    return Err(RenderError::Unsupported(
+                        "a direct draw without its file".into(),
+                    ));
                 };
                 self.scratch.drawn.push((group, side));
-                return self.draw_direct(&file, c.finish.output, rtv, canvas, c.finish.dither_bits, background, start);
+                return self.draw_direct(
+                    &file,
+                    c.finish.output,
+                    rtv,
+                    canvas,
+                    c.finish.dither_bits,
+                    background,
+                    start,
+                );
             }
             Shape::Single { .. } | Shape::Layered => {}
         }
@@ -702,7 +818,15 @@ impl Renderer {
         list.clear();
         list.extend(passes);
         let mut bound = std::mem::take(&mut self.scratch.bound);
-        let result = self.composite(c, groups, &list, &mut bound, shape == Shape::Layered, rtv, start);
+        let result = self.composite(
+            c,
+            groups,
+            &list,
+            &mut bound,
+            shape == Shape::Layered,
+            rtv,
+            start,
+        );
         // Release this frame's views now, not when the buffer is next reused.
         bound.clear();
         self.scratch.bound = bound;
@@ -724,11 +848,16 @@ impl Renderer {
         let canvas = (c.width, c.height);
         // Outside the context lock: the pipeline, the accumulator and every input a draw reads.
         if self.compositor.is_none() {
-            self.compositor = Some(Compositor::new(&self.dev.device)?);
+            let pipeline = self.assets.pipeline()?;
+            self.compositor = Some(Compositor::new(&self.dev.device, pipeline)?);
         }
         let now = self.submission;
         let accumulator = if layered {
-            Some(self.compositor.as_mut().expect("made above").accumulator(&self.dev.device, canvas, now)?)
+            Some(self.compositor.as_mut().expect("made above").accumulator(
+                &self.dev.device,
+                canvas,
+                now,
+            )?)
         } else {
             None
         };
@@ -736,12 +865,19 @@ impl Renderer {
         bound.resize_with(groups.len(), || [None, None]);
         let (mut files, mut uploaded, mut upload_bytes) = (0u32, 0u32, 0usize);
         for pass in list {
-            let Pass::Draw(Draw { group: Some(g), params, .. }) = *pass else { continue };
-            for s in 0..2 {
-                if !params.reads(s) || bound[g][s].is_some() {
+            let Pass::Draw(Draw {
+                group: Some(g),
+                params,
+                ..
+            }) = *pass
+            else {
+                continue;
+            };
+            for (s, slot) in bound[g].iter_mut().enumerate() {
+                if !params.reads(s) || slot.is_some() {
                     continue;
                 }
-                bound[g][s] = Some(match c.inputs.input(g, s) {
+                *slot = Some(match c.inputs.input(g, s) {
                     SideInput::File(file) => {
                         let b = self.bind_file(&file, canvas, None)?;
                         files += 1;
@@ -750,12 +886,22 @@ impl Renderer {
                         self.scratch.drawn.push((g, s));
                         BoundSide::File(b)
                     }
-                    SideInput::Title(view) => BoundSide::Title(self.assets.title(view.image, view.pixels)?),
+                    SideInput::Title(view) => {
+                        BoundSide::Title(self.assets.title(view.image, view.pixels)?)
+                    }
                     SideInput::Nothing => {
-                        return Err(RenderError::Unsupported(format!("side {s} of group {g} has nothing to draw")));
+                        return Err(RenderError::Unsupported(format!(
+                            "side {s} of group {g} has nothing to draw"
+                        )));
                     }
                 });
             }
+        }
+
+        if files == 0 {
+            // Titles and solids alone, like a gap: nothing decoded is on screen, and this may
+            // be the last draw for a long time (a paused title).
+            self.release_decoder_views();
         }
 
         // One locked sequence: uploads, then every pass, then unbind.
@@ -765,7 +911,10 @@ impl Renderer {
         let lock_wait = waiting.elapsed();
         for (g, sides) in bound.iter().enumerate() {
             for (s, side) in sides.iter().enumerate() {
-                if let Some(BoundSide::File(BoundFile { upload: Some((set, _)), .. })) = side
+                if let Some(BoundSide::File(BoundFile {
+                    upload: Some((set, _)),
+                    ..
+                })) = side
                     && let SideInput::File(file) = c.inputs.input(g, s)
                 {
                     self.write_upload(*set, file.frame);
@@ -783,19 +932,27 @@ impl Renderer {
                             (PassTarget::Output, _) => rtv,
                             (PassTarget::Accumulator, Some((acc, _))) => acc,
                             (PassTarget::Accumulator, None) => {
-                                return Err(RenderError::Unsupported("a clear of a missing accumulator".into()));
+                                return Err(RenderError::Unsupported(
+                                    "a clear of a missing accumulator".into(),
+                                ));
                             }
                         };
                         // SAFETY: clearing a target of this device under the lock.
                         unsafe { ctx.ClearRenderTargetView(view, rgba) };
                     }
-                    Pass::Direct { .. } => return Err(RenderError::Unsupported("a direct pass in a composite".into())),
+                    Pass::Direct { .. } => {
+                        return Err(RenderError::Unsupported(
+                            "a direct pass in a composite".into(),
+                        ));
+                    }
                     Pass::Draw(d) => {
                         let target = match (d.target, &accumulator) {
                             (PassTarget::Output, _) => rtv,
                             (PassTarget::Accumulator, Some((acc, _))) => acc,
                             (PassTarget::Accumulator, None) => {
-                                return Err(RenderError::Unsupported("a draw into a missing accumulator".into()));
+                                return Err(RenderError::Unsupported(
+                                    "a draw into a missing accumulator".into(),
+                                ));
                             }
                         };
                         let sides = d.group.and_then(|g| bound.get(g));
@@ -803,7 +960,16 @@ impl Renderer {
                         // SAFETY: every view and target was made on this device (decoder
                         // textures were checked) and the lock is held.
                         unsafe {
-                            comp.draw(ctx, d, sides, target, acc_view, canvas, &self.sampler, &self.dummy_lut)?;
+                            comp.draw(
+                                ctx,
+                                d,
+                                sides,
+                                target,
+                                acc_view,
+                                canvas,
+                                &self.sampler,
+                                &self.dummy_lut,
+                            )?;
                         }
                         draws += 1;
                     }
@@ -820,8 +986,17 @@ impl Renderer {
             upload_bytes,
             cpu_time: start.elapsed(),
             lock_wait,
-            rect: PixelRect { x: 0, y: 0, width: c.width, height: c.height },
-            layers: groups.iter().filter(|g| g.contributes()).count().min(usize::from(u16::MAX)) as u16,
+            rect: PixelRect {
+                x: 0,
+                y: 0,
+                width: c.width,
+                height: c.height,
+            },
+            layers: groups
+                .iter()
+                .filter(|g| g.contributes())
+                .count()
+                .min(usize::from(u16::MAX)) as u16,
             draws,
             intermediate: layered,
             missing: 0,
@@ -837,14 +1012,40 @@ impl Renderer {
     }
 
     /// Draws `plan` into `rtv` (a target of the plan's size): [`Renderer::draw_composition`]
-    /// of the plan's groups and inputs.
+    /// of the plan's groups and inputs. The decoders' frames it draws stay leased until the
+    /// GPU has read them; the caller submits the work next (a flush or present).
     pub(crate) fn draw_plan(
         &mut self,
         plan: &FramePlan<'_>,
         rtv: &ID3D11RenderTargetView,
         background: [f32; 4],
     ) -> Result<RenderStats, RenderError> {
-        self.with_plan(plan, |r, c| r.draw_composition(c, rtv, background))
+        self.with_plan(plan, |r, c| r.draw_held(c, rtv, background))
+    }
+
+    /// [`Renderer::draw_composition`], keeping the decoders' frames it draws until the GPU has
+    /// read them. Frames in CPU memory were copied when they were drawn.
+    pub(crate) fn draw_held(
+        &mut self,
+        c: &Composition<'_>,
+        rtv: &ID3D11RenderTargetView,
+        background: [f32; 4],
+    ) -> Result<RenderStats, RenderError> {
+        let stats = self.draw_composition(c, rtv, background)?;
+        let context = self.dev.lock_context();
+        let frames = self.drawn(c).filter(|f| f.frame.is_gpu()).map(Held::of);
+        self.dev.watch().hold(&context, frames);
+        Ok(stats)
+    }
+
+    /// The files the last submission, of `c`, drew.
+    fn drawn<'c>(&self, c: &Composition<'c>) -> impl Iterator<Item = FileInput<'c>> {
+        let inputs = c.inputs;
+        let drawn = self.scratch.drawn.iter();
+        drawn.filter_map(move |&(g, s)| match inputs.input(g, s) {
+            SideInput::File(f) => Some(f),
+            _ => None,
+        })
     }
 
     /// Runs `f` with `plan` as a composition, its groups in a reused buffer.
@@ -867,35 +1068,46 @@ impl Renderer {
     /// reading and submitted, without waiting for the GPU. The frames it draws stay leased
     /// until [`Renderer::finish_rgba16`] has read it or [`Renderer::cancel_in_flight`]
     /// abandons it. Use [`Renderer::export_target`] (Rec.709 delivery without dither) as the
-    /// plan's target.
+    /// plan's target. A plan with a side there is nothing to draw for, which a preview shows
+    /// without it, is refused ([`RenderError::Incomplete`]) and leaves nothing in flight.
     pub fn begin_plan_rgba16(&mut self, plan: &FramePlan<'_>) -> Result<(), RenderError> {
         self.with_plan(plan, |r, c| r.begin_composition_rgba16(c))
     }
 
     /// [`Renderer::begin_plan_rgba16`] for a composition.
     pub fn begin_composition_rgba16(&mut self, c: &Composition<'_>) -> Result<(), RenderError> {
-        self.begin_with((c.width, c.height), |r, rtv| r.draw_composition(c, rtv, OPAQUE_BLACK))?;
-        let mut held = std::mem::take(&mut self.in_flight.back_mut().expect("queued above").held);
-        for &(g, s) in &self.scratch.drawn {
-            if let SideInput::File(f) = c.inputs.input(g, s) {
-                held.push(match f.lease {
-                    Some(lease) => Held::Lease(lease.clone()),
-                    None => Held::Data(f.frame.data.clone()),
-                });
+        self.begin_with((c.width, c.height), |r, rtv| {
+            let stats = r.draw_composition(c, rtv, OPAQUE_BLACK)?;
+            match stats.missing {
+                0 => Ok(stats),
+                n => Err(RenderError::Incomplete(n)),
             }
-        }
+        })?;
+        let mut held = std::mem::take(&mut self.in_flight.back_mut().expect("queued above").held);
+        held.extend(self.drawn(c).map(Held::of));
         self.in_flight.back_mut().expect("queued above").held = held;
         Ok(())
     }
 
     /// Renders `c` into a new RGBA8 image and reads it back, for tests, thumbnails and stills.
-    pub fn render_composition_to_image(&mut self, c: &Composition<'_>) -> Result<RgbaImage, RenderError> {
+    pub fn render_composition_to_image(
+        &mut self,
+        c: &Composition<'_>,
+    ) -> Result<RgbaImage, RenderError> {
         let (width, height) = (c.width, c.height);
         let mut pixels = vec![0; width as usize * height as usize * 4];
-        self.readback_into((width, height), DXGI_FORMAT_R8G8B8A8_UNORM, 4, &mut pixels, |r, rtv| {
-            r.draw_composition(c, rtv, OPAQUE_BLACK)
-        })?;
-        Ok(RgbaImage { width, height, pixels })
+        self.readback_into(
+            (width, height),
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            &mut pixels,
+            |r, rtv| r.draw_composition(c, rtv, OPAQUE_BLACK),
+        )?;
+        Ok(RgbaImage {
+            width,
+            height,
+            pixels,
+        })
     }
 
     /// Renders `plan` into a new RGBA8 image and reads it back.
@@ -906,7 +1118,14 @@ impl Renderer {
     /// The target for export pictures of `width` x `height` on this renderer: Rec.709
     /// delivery without dither, black around fitted files.
     pub fn export_target(&self, width: u32, height: u32) -> Target {
-        Target { width, height, finish: Finish::DELIVERY, matte: [0.0; 3], device: self.dev.id(), surface: 0 }
+        Target {
+            width,
+            height,
+            finish: Finish::DELIVERY,
+            matte: [0.0; 3],
+            device: self.dev.id(),
+            surface: 0,
+        }
     }
 
     /// Uploads the titles and LUTs `plan` draws, starts compiling the compositing shaders if

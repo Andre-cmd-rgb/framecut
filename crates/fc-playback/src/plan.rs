@@ -35,11 +35,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fc_core::{ClipId, MediaId, Rational, Time, TrackId};
+use fc_media::VideoSessionInfo;
 use fc_render::{Finish, PixelRect};
 use fc_timeline::TransitionId;
 
 mod cursors;
 mod evaluator;
+mod history;
 mod horizon;
 mod looks;
 mod program;
@@ -50,12 +52,13 @@ pub use cursors::{
     Accepted, CursorPool, FrameLease, FramePool, OpenJob, OpenReply, OpenTicket, PoolStats,
     RunCursor, RunError, RunKey, decode_slot, open_run, wanted_frames,
 };
+pub(crate) use cursors::{Around, SlotReport, decode_slot_with};
 pub use evaluator::Evaluator;
 pub use horizon::{Horizon, Prewarm, TitleNeed};
 pub use looks::{Appearance, LookTable, LutId};
 pub use program::{Program, Run, TitleAsset};
 pub use sources::{Resolve, SourceEntry, Sources};
-pub use titles::{TitleBindings, TitleKey, TitlePrep, TitleView};
+pub use titles::{TitleBindings, TitleHolder, TitleKey, TitlePrep, TitleView};
 
 /// One compiled [`Program`]. Never reused within a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -179,12 +182,90 @@ impl Slot {
             .all(|p| !matches!(p, PictureState::Pending))
     }
 
+    /// The titles it shows, one per side showing one.
+    pub fn titles(&self) -> impl Iterator<Item = TitleId> + '_ {
+        self.layers
+            .iter()
+            .flat_map(Layer::sides)
+            .filter_map(|side| match side.input {
+                Input::Title(id) => Some(id),
+                _ => None,
+            })
+    }
+
+    /// Every picture it has is the one that shows at its wanted time. Only such a frame counts
+    /// as shown: playback goes on from it, and it is kept over an edit.
+    pub fn is_exact(&self) -> bool {
+        !self
+            .pictures
+            .iter()
+            .any(|p| matches!(p, PictureState::Near(_)))
+    }
+
+    /// Takes over every picture `held` has that this slot still misses: the same source at the
+    /// same wanted time is the same picture, whatever the edit in between did to the layers.
+    /// Pictures that were only near their time stay behind.
+    /// Call it after [`Sources::resolve_slot`]. Returns whether the slot is sealed now.
+    pub fn adopt(&mut self, held: &Slot) -> bool {
+        for (request, picture) in self.requests.iter().zip(&mut self.pictures) {
+            if !matches!(picture, PictureState::Pending) {
+                continue;
+            }
+            let found = held.requests.iter().zip(&held.pictures).find(|(r, p)| {
+                r.source.is_some()
+                    && r.source == request.source
+                    && r.wanted_pts == request.wanted_pts
+                    && matches!(p, PictureState::Ready(_))
+            });
+            if let Some((_, held)) = found {
+                *picture = held.clone();
+            }
+        }
+        self.is_sealed()
+    }
+
+    /// Lets go of its pictures, so their decoder surfaces can be reused.
+    pub(crate) fn release(&mut self) {
+        self.pictures.clear();
+        self.requests.clear();
+        self.layers.clear();
+        self.error = None;
+    }
+
     /// The decoded picture for `ix`, if it has one.
     pub fn picture(&self, ix: PicIx) -> Option<&Picture> {
         match self.pictures.get(usize::from(ix.0)) {
-            Some(PictureState::Ready(p)) => Some(p),
+            Some(PictureState::Ready(p) | PictureState::Near(p)) => Some(p),
             _ => None,
         }
+    }
+
+    /// Whether there is anything to draw, taking titles as rasterized: false for a gap and
+    /// for files that are all offline or failed.
+    pub(crate) fn has_picture(&self) -> bool {
+        self.shows(|_| true)
+    }
+
+    /// Whether anything is drawn, given which titles have an image.
+    fn shows(&self, title: impl Fn(TitleId) -> bool) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.mix.dip_weight() > 0.0
+                || layer.sides().any(|side| match side.input {
+                    Input::File { picture, .. } => self.picture(picture).is_some(),
+                    Input::Title(id) => title(id),
+                    Input::Solid(_) => true,
+                    Input::Inactive => false,
+                })
+        })
+    }
+
+    /// Seals the slot without the pictures it still misses.
+    pub(crate) fn fail_pending(&mut self, error: &str) {
+        let pending = |p: &&mut PictureState| matches!(p, PictureState::Pending);
+        for picture in self.pictures.iter_mut().filter(pending) {
+            *picture = PictureState::Failed(Arc::from(error));
+        }
+        self.note_error(|| error.to_string());
     }
 
     /// Records the first problem only.
@@ -242,8 +323,8 @@ pub enum Input {
     File {
         media: MediaId,
         run: RunId,
-        /// Media time to show: the resolved source's start plus the source time. Equal to the
-        /// source time until [`Sources::resolve_slot`] runs.
+        /// Media time to show ([`SourceEntry::media_time`]). Equal to the source time until
+        /// [`Sources::resolve_slot`] runs.
         wanted_pts: Time,
         picture: PicIx,
         look: LookIx,
@@ -314,7 +395,7 @@ pub struct Request {
     pub source_time: Time,
     /// Set by [`Sources::resolve_slot`]; `None` until then and for offline media.
     pub source: Option<SourceId>,
-    /// Media time wanted: the source's start plus `source_time`, once resolved.
+    /// Media time wanted, once resolved ([`SourceEntry::media_time`]).
     pub wanted_pts: Time,
 }
 
@@ -323,6 +404,9 @@ pub struct Request {
 pub enum PictureState {
     Pending,
     Ready(Picture),
+    /// Another picture of the source, near the time wanted: a stand-in while the playhead is
+    /// dragged faster than the source decodes. Drawn like the right one, and never taken for it.
+    Near(Picture),
     /// The media resolves to no file.
     Offline,
     /// The run failed twice this epoch, or no session fit the ledger.
@@ -349,6 +433,8 @@ pub struct Picture {
     pub rotation: u16,
     /// Sample aspect ratio, width:height.
     pub pixel_aspect: (u32, u32),
+    /// How it was decoded, and why not on the GPU if it wasn't.
+    pub decoded: Arc<VideoSessionInfo>,
 }
 
 /// What a frame is drawn into.
@@ -417,6 +503,18 @@ impl FramePlan<'_> {
             Input::File { picture, .. } => self.slot.picture(picture),
             _ => None,
         }
+    }
+
+    /// Whether nothing is drawn: a gap, or only files without a picture (offline, failed) and
+    /// titles without an image. The preview shows its background.
+    pub fn is_gap(&self) -> bool {
+        !self.slot.shows(|id| self.title(id).is_some())
+    }
+
+    /// The topmost picture of a file drawn, for the status line.
+    pub fn top_picture(&self) -> Option<&Picture> {
+        let sides = self.slot.layers.iter().flat_map(Layer::sides);
+        sides.filter_map(|side| self.picture(side)).next()
     }
 
     /// `fc_render`'s groups for this frame, bottom first: files fitted into the target with
@@ -543,7 +641,8 @@ impl FramePlan<'_> {
                         a.key == b.key
                             && a.rotation == b.rotation
                             && a.pixel_aspect == b.pixel_aspect
-                            && (fa.width, fa.height, fa.visible) == (fb.width, fb.height, fb.visible)
+                            && (fa.width, fa.height, fa.visible)
+                                == (fb.width, fb.height, fb.visible)
                     }
                     (None, None) => true,
                     _ => false,

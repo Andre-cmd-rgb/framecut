@@ -96,9 +96,9 @@ fn names_are_saved_and_read_back() {
     assert_eq!(loaded.to_json().unwrap(), json);
     assert_eq!(
         loaded.format_version(),
-        FormatVersion { major: 1, minor: 3 }
+        FormatVersion { major: 1, minor: 4 }
     );
-    assert_eq!(FormatVersion::CURRENT, FormatVersion { major: 1, minor: 3 });
+    assert_eq!(FormatVersion::CURRENT, FormatVersion { major: 1, minor: 4 });
 
     let mut value: Value = serde_json::from_str(&json).unwrap();
     let tracks = &value["sequences"][0]["tracks"];
@@ -161,7 +161,7 @@ fn version_1_1_files_load_unchanged() {
     let seq = loaded.sequence(0).unwrap();
     assert!(seq.tracks().all(|t| t.name().is_none()));
     let mut expected = old;
-    expected["format_version"]["minor"] = json!(3);
+    expected["format_version"]["minor"] = json!(4);
     expected["project_id"] = json!(loaded.id().to_string());
     let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
     assert_eq!(saved, expected);
@@ -333,7 +333,7 @@ fn a_generator_on_a_new_track_is_one_undo_step() {
         generator: title.clone(),
         duration: secs(4),
     });
-    assert_eq!(fx.p.undo_label(), Some("Add generator"));
+    assert_eq!(fx.p.undo_label(), Some("Add title"));
     let top = created.track.unwrap();
     let [clip] = created.clips[..] else {
         panic!("{created:?}");

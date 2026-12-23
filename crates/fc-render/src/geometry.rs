@@ -1,5 +1,9 @@
 //! Where the picture goes in the viewer, and how output pixels map to source texels.
 
+/// What the viewer shows around the picture, display-encoded: the same in the native surface as
+/// in the panel around it, so that no edge shows between them.
+pub const VIEWER_BACKGROUND: [f32; 4] = [0.06, 0.06, 0.065, 1.0];
+
 /// A rectangle in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PixelRect {
@@ -27,6 +31,51 @@ pub fn fit_rect(image: (u32, u32), area: (u32, u32)) -> PixelRect {
         width: w,
         height: h,
     }
+}
+
+/// Where two pictures go side by side in the middle of `area`, `gutter` pixels apart, left and
+/// right: both of one size and of the area's own shape, so that each looks like the one picture
+/// that fills the area, only smaller. The shape is exact when it is a simple one, like 16:9:
+/// titles then break their lines alike. `None` when there is no room for them.
+pub fn side_by_side(area: (u32, u32), gutter: u32) -> Option<[PixelRect; 2]> {
+    let room = area.0.checked_sub(gutter)? / 2;
+    if room == 0 || area.1 == 0 {
+        return None;
+    }
+    let (width, height) = exact_shape(area, (room, area.1)).unwrap_or_else(|| {
+        let fit = fit_rect(area, (room, area.1));
+        (fit.width, fit.height.max(1))
+    });
+    let left = PixelRect {
+        x: ((area.0 - gutter - 2 * width) / 2) as i32,
+        y: ((area.1 - height) / 2) as i32,
+        width,
+        height,
+    };
+    let right = PixelRect {
+        x: left.x + (width + gutter) as i32,
+        ..left
+    };
+    Some([left, right])
+}
+
+/// The largest size in `room` of exactly the shape of `area`, when that is a simple one, like
+/// 16:9: exactness then costs only a few pixels, and titles break their lines alike in both.
+pub fn exact_shape(area: (u32, u32), room: (u32, u32)) -> Option<(u32, u32)> {
+    let unit = common_divisor(area.0, area.1).max(1);
+    let shape = (area.0 / unit, area.1 / unit);
+    if shape.0 == 0 || shape.1 == 0 || shape.0 > SIMPLE {
+        return None;
+    }
+    let n = (room.0 / shape.0).min(room.1 / shape.1);
+    (n > 0).then_some((n * shape.0, n * shape.1))
+}
+
+/// The widest shape, in its smallest whole numbers, that [`exact_shape`] keeps.
+const SIMPLE: u32 = 32;
+
+fn common_divisor(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { common_divisor(b, a % b) }
 }
 
 /// Affine map from output uv (top-left origin, over the displayed picture) to source
@@ -112,6 +161,59 @@ pub fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_pictures_share_the_area_with_a_gutter() {
+        let rect = |x, y, width, height| PixelRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let halves = side_by_side((1920, 1080), 8).unwrap();
+        assert_eq!(halves, [rect(12, 274, 944, 531), rect(964, 274, 944, 531)]);
+        for area in [(1280, 720), (641, 361), (300, 900), (2000, 90), (12, 3)] {
+            for gutter in [0, 1, 8, 9] {
+                let [l, r] = side_by_side(area, gutter).unwrap();
+                assert_eq!((l.width, l.height, l.y), (r.width, r.height, r.y));
+                assert_eq!(r.x - l.x, (l.width + gutter) as i32);
+                // In the middle, whole, and of the area's shape to the nearest pixel.
+                let after = area.0 as i32 - r.x - r.width as i32;
+                let below = area.1 as i32 - l.y - l.height as i32;
+                assert!(l.x >= 0 && (0..=1).contains(&(after - l.x)), "{l:?}");
+                assert!(l.y >= 0 && (0..=1).contains(&(below - l.y)), "{l:?}");
+                let height = f64::from(l.width) * f64::from(area.1) / f64::from(area.0);
+                assert!((f64::from(l.height) - height).abs() <= 0.5 || l.height == 1);
+            }
+        }
+        for (area, gutter) in [((8, 8), 8), ((9, 8), 8), ((4, 8), 8), ((0, 0), 0)] {
+            assert_eq!(side_by_side(area, gutter), None, "{area:?}");
+        }
+        assert_eq!(side_by_side((100, 0), 8), None);
+        let huge = side_by_side((u32::MAX, u32::MAX), 1).unwrap();
+        assert_eq!(huge[0].width, u32::MAX / 2);
+    }
+
+    /// Titles are laid out for the shape they are drawn in, and a pixel can move a word to the
+    /// next line: the halves of a film's picture have exactly its shape.
+    #[test]
+    fn halves_of_a_simple_shape_have_exactly_that_shape() {
+        for (w, h) in [(16, 9), (4, 3), (3, 2), (1, 1), (9, 16)] {
+            for n in 1..300 {
+                for gutter in [8, 10, 12, 16] {
+                    let Some([half, _]) = side_by_side((w * n, h * n), gutter) else {
+                        continue;
+                    };
+                    let room = (w * n - gutter) / 2;
+                    if room < w {
+                        continue; // Too small for one of that shape.
+                    }
+                    assert_eq!(half.width * h, half.height * w, "{w}:{h} x {n}");
+                    assert!(room - half.width < w, "as large as fits");
+                }
+            }
+        }
+    }
 
     #[test]
     fn placement_fits_the_displayed_shape_and_reads_the_visible_texels() {

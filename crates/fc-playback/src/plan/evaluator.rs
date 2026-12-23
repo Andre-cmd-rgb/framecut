@@ -72,8 +72,8 @@ impl<'p> Evaluator<'p> {
             if !active && !positive(mix.dip_weight()) {
                 continue;
             }
-            let covers = vl.opaque
-                || (covering(&a, wa) && b.as_ref().is_none_or(|b| covering(b, wb)));
+            let covers =
+                vl.opaque || (covering(&a, wa) && b.as_ref().is_none_or(|b| covering(b, wb)));
             request(slot, &mut a, false);
             if let Some(b) = &mut b {
                 request(slot, b, true);

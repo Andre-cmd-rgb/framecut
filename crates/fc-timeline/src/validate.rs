@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use fc_core::{ClipId, FrameRate, Rational, Time};
+use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
+use serde_json::Value;
 
+use crate::file::{LoadLimits, NESTING, OPERATIONS};
 use crate::generator::NO_MEDIA;
 use crate::levels::check_levels;
 use crate::model::{Clip, LinkGroup, MediaRef, Operation, Sequence, Track, TrackKind};
@@ -48,31 +50,89 @@ pub(crate) fn check_frame_rate(rate: FrameRate) -> Result<(), EditError> {
 /// Source ranges are checked against media durations only by the edits that create or extend
 /// them (see [`check_handles`] for transitions), so a project stays loadable when the catalog
 /// later reports a shorter file.
-pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), EditError> {
+///
+/// `known` says whether the project has a file. `old` is the sequence an edit was made to,
+/// valid itself with the same media: what the edit left as it was needs no second look, so
+/// checking takes little on a long film.
+pub(crate) fn check_sequence(
+    old: Option<&Sequence>,
+    seq: &Sequence,
+    known: impl Fn(&MediaId) -> bool,
+) -> Result<(), EditError> {
     check_frame_rate(seq.frame_rate)?;
     if seq.audio_sample_rate == 0 || seq.audio_sample_rate > MAX_SAMPLE_RATE {
         return Err(EditError::InvalidSampleRate(seq.audio_sample_rate));
     }
-    let known: HashSet<_> = media.iter().map(|m| m.id).collect();
     for track in &seq.tracks {
-        let mut previous: Option<(&Clip, Time)> = None;
+        let before = old.and_then(|old| old.tracks.iter().find(|t| t.id == track.id));
+        if before.is_some_and(|b| Arc::ptr_eq(b, track)) {
+            continue;
+        }
+        // A track keeps its kind, so its old clips are valid on it.
+        let mut before = before.map_or(&[][..], |t| &t.clips);
+        // The clip before this one, and whether it stands before this one in `before` too,
+        // both unchanged.
+        let mut previous: Option<(&Clip, bool)> = None;
         for clip in &track.clips {
-            check_source(track, clip, &known)?;
-            check_clip_shape(clip)?;
-            check_operations(clip.id, &clip.operations)?;
-            let end = clip.try_end()?;
-            if let Some((prev, prev_end)) = previous
-                && prev_end > clip.timeline_start
-            {
-                return Err(EditError::Overlap {
-                    track: track.id,
-                    first: prev.id,
-                    second: clip.id,
-                });
+            // Clips are taken out or put in at a few places, so the old version of one is
+            // next, or one further.
+            let skipped = before.iter().take(2).position(|c| c.id == clip.id);
+            let was = skipped.map(|i| &before[i]);
+            if let Some(i) = skipped {
+                before = &before[i + 1..];
             }
-            previous = Some((clip, end));
+            let same = was.is_some_and(|w| w.eq_ignoring_start(clip));
+            let in_place = same && was.is_some_and(|w| w.timeline_start == clip.timeline_start);
+            if !same {
+                check_content(track, clip, &known)?;
+            }
+            if !in_place {
+                check_clip_shape(clip)?;
+            }
+            if let Some((prev, prev_in_place)) = previous
+                && !(in_place && prev_in_place && skipped == Some(0))
+            {
+                check_follows(track, prev, clip)?;
+            }
+            previous = Some((clip, in_place));
         }
         check_transitions(track)?;
+    }
+    Ok(())
+}
+
+/// What `clip` of `track` plays and its operations are valid.
+pub(crate) fn check_content(
+    track: &Track,
+    clip: &Clip,
+    known: impl Fn(&MediaId) -> bool,
+) -> Result<(), EditError> {
+    check_source(track, clip, known)?;
+    check_operations(clip.id, &clip.operations)
+}
+
+/// [`check_sequence`] for a clip put at the end of `track`, valid without it.
+pub(crate) fn check_last_clip(
+    track: &Track,
+    known: impl Fn(&MediaId) -> bool,
+) -> Result<(), EditError> {
+    let Some((last, rest)) = track.clips.split_last() else {
+        return Ok(());
+    };
+    check_content(track, last, known)?;
+    check_clip_shape(last)?;
+    rest.last()
+        .map_or(Ok(()), |before| check_follows(track, before, last))
+}
+
+/// `next` starts where `clip`, the one before it on `track`, ends, or later.
+fn check_follows(track: &Track, clip: &Clip, next: &Clip) -> Result<(), EditError> {
+    if clip.try_end()? > next.timeline_start {
+        return Err(EditError::Overlap {
+            track: track.id,
+            first: clip.id,
+            second: next.id,
+        });
     }
     Ok(())
 }
@@ -81,10 +141,10 @@ pub(crate) fn check_sequence(seq: &Sequence, media: &[MediaRef]) -> Result<(), E
 fn check_source(
     track: &Track,
     clip: &Clip,
-    known: &HashSet<fc_core::MediaId>,
+    known: impl Fn(&MediaId) -> bool,
 ) -> Result<(), EditError> {
     match &clip.generator {
-        None if !known.contains(&clip.media) => Err(EditError::NoSuchMedia(clip.media)),
+        None if !known(&clip.media) => Err(EditError::NoSuchMedia(clip.media)),
         None => Ok(()),
         Some(_) if track.kind != TrackKind::Video => Err(EditError::WrongTrackKind {
             track: track.id,
@@ -95,9 +155,41 @@ fn check_source(
     }
 }
 
-/// Operation IDs are unique within a clip, and the opacity and gain this build reads are
-/// valid.
+/// Levels of objects and arrays around the parameters of an operation in a project file.
+pub(crate) const AROUND_OPERATION: u32 = 9;
+/// Levels of objects and arrays around the parameters of a generator in a project file.
+pub(crate) const AROUND_GENERATOR: u32 = 8;
+
+/// A project file holding `params` inside `around` levels is not nested too deep to open.
+/// Checked where an edit brings parameters, not for every clip after every edit.
+pub(crate) fn check_nesting(params: &Value, around: u32) -> Result<(), EditError> {
+    fn fits(value: &Value, levels: u32) -> bool {
+        match value {
+            Value::Array(items) => levels > 0 && items.iter().all(|v| fits(v, levels - 1)),
+            Value::Object(fields) => levels > 0 && fields.values().all(|v| fits(v, levels - 1)),
+            _ => true,
+        }
+    }
+    let limit = LoadLimits::DEFAULT.max_depth;
+    if !fits(params, limit - around) {
+        return Err(EditError::TooComplex {
+            what: NESTING,
+            limit: limit.into(),
+        });
+    }
+    Ok(())
+}
+
+/// There are no more operations than a project file may hold for one clip, their IDs are
+/// unique, and the opacity and gain this build reads are valid.
 pub(crate) fn check_operations(clip: ClipId, operations: &[Operation]) -> Result<(), EditError> {
+    let limit = LoadLimits::DEFAULT.max_operations;
+    if u64::try_from(operations.len()).unwrap_or(u64::MAX) > limit {
+        return Err(EditError::TooComplex {
+            what: OPERATIONS,
+            limit,
+        });
+    }
     // Pairwise for the few a clip usually has; a set for long lists from a file.
     if operations.len() <= 32 {
         for (i, op) in operations.iter().enumerate() {
@@ -287,7 +379,7 @@ pub(crate) fn stale_transitions(track: &Track) -> Vec<(TransitionId, EditError)>
 
 /// The incoming file clip has `before` of timeline time of source material before its in
 /// point. This does not depend on the catalog: source time 0 is the first frame.
-fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError> {
+pub(crate) fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError> {
     if to.is_generator() || before == Time::ZERO {
         return Ok(());
     }
@@ -309,72 +401,84 @@ fn check_head(tr: &Transition, to: &Clip, before: Time) -> Result<(), EditError>
 /// a handle the catalog shortened after the transition was made, so projects stay editable.
 /// Tracks the edit did not change are skipped, and so are transitions whose outgoing clip
 /// plays the same source range as before (a track's flags or name changed, or another clip
-/// on it moved), so an edit is only refused for what it changes.
+/// on it moved), so an edit is only refused for what it changes. Transitions must be in cut
+/// order in both sequences.
 pub(crate) fn check_handles(
     old: &Sequence,
     new: &Sequence,
     media: &[MediaRef],
 ) -> Result<(), EditError> {
+    let mut durations = None;
     for track in &new.tracks {
         if track.transitions.is_empty() || old.tracks.iter().any(|t| Arc::ptr_eq(t, track)) {
             continue;
         }
         let old_track = old.tracks.iter().find(|t| t.id == track.id);
-        for tr in &track.transitions {
-            let Some(from) = track.clips.iter().find(|c| c.id == tr.from) else {
-                continue;
-            };
-            if from.is_generator() || old_track.is_some_and(|t| plays_as_before(t, tr, from)) {
+        let before: HashMap<TransitionId, (&Transition, &Clip)> = old_track
+            .into_iter()
+            .flat_map(|t| outgoing(t))
+            .map(|(tr, from)| (tr.id, (tr, from)))
+            .collect();
+        for (tr, from) in outgoing(track) {
+            let before = before.get(&tr.id).copied();
+            if from.is_generator() || before.is_some_and(|b| plays_as_before(b, (tr, from))) {
                 continue;
             }
-            let Some(duration) = media
-                .iter()
-                .find(|m| m.id == from.media)
-                .and_then(|m| m.duration)
-            else {
-                continue;
-            };
-            let (_, after) = tr.try_around_cut()?;
-            let out = from.try_source_out()?;
-            let reach = math::add(out, math::mul(after, from.speed)?)?;
-            // How far the transition reached before the edit; a new one reached nothing past
-            // its clip's out point.
-            let previous = || -> Option<Time> {
-                let t = old_track?;
-                let o = t.transitions.iter().find(|o| o.id == tr.id)?;
-                let f = t.clips.iter().find(|c| c.id == o.from)?;
-                if f.media != from.media {
-                    return None;
-                }
-                let (_, after) = o.try_around_cut().ok()?;
-                math::add(f.try_source_out().ok()?, math::mul(after, f.speed).ok()?).ok()
-            };
-            if reach > previous().unwrap_or(out) && reach > duration {
-                let available = math::div(math::sub(duration, out)?, from.speed)?;
-                return Err(EditError::NotEnoughHandles {
-                    transition: tr.id,
-                    clip: from.id,
-                    edge: Edge::Out,
-                    needed: after,
-                    available: available.max(Time::ZERO),
-                });
-            }
+            let durations = durations.get_or_insert_with(|| {
+                let known = media.iter().filter_map(|m| Some((m.id, m.duration?)));
+                known.collect::<HashMap<MediaId, Time>>()
+            });
+            check_tail(before, (tr, from), durations.get(&from.media).copied())?;
         }
     }
     Ok(())
 }
 
-/// Whether `old` held transition `tr` unchanged with outgoing clip `from` playing the same
-/// source range at the same speed, so `tr` reaches exactly as far past it as before.
-fn plays_as_before(old: &Track, tr: &Transition, from: &Clip) -> bool {
-    old.transitions.iter().any(|o| o == tr)
-        && old.clips.iter().any(|c| {
-            c.id == from.id
-                && c.media == from.media
-                && c.source_in == from.source_in
-                && c.duration == from.duration
-                && c.speed == from.speed
-        })
+/// [`check_handles`] for one transition and its outgoing clip, whose media is `known` to be
+/// that long. `before`: the two before the edit, if the transition was there.
+pub(crate) fn check_tail(
+    before: Option<(&Transition, &Clip)>,
+    (tr, from): (&Transition, &Clip),
+    known: Option<Time>,
+) -> Result<(), EditError> {
+    let Some(duration) = known.filter(|_| !from.is_generator()) else {
+        return Ok(());
+    };
+    let (_, after) = tr.try_around_cut()?;
+    let out = from.try_source_out()?;
+    let reach = math::add(out, math::mul(after, from.speed)?)?;
+    // How far the transition reached before the edit; a new one reached nothing past its
+    // clip's out point.
+    let previous = || -> Option<Time> {
+        let (o, f) = before.filter(|(_, f)| f.media == from.media)?;
+        let (_, after) = o.try_around_cut().ok()?;
+        math::add(f.try_source_out().ok()?, math::mul(after, f.speed).ok()?).ok()
+    };
+    if reach > previous().unwrap_or(out) && reach > duration {
+        let available = math::div(math::sub(duration, out)?, from.speed)?;
+        return Err(EditError::NotEnoughHandles {
+            transition: tr.id,
+            clip: from.id,
+            edge: Edge::Out,
+            needed: after,
+            available: available.max(Time::ZERO),
+        });
+    }
+    Ok(())
+}
+
+/// Each transition of `track`, which must be in cut order, with its outgoing clip.
+fn outgoing(track: &Track) -> impl Iterator<Item = (&Transition, &Clip)> {
+    let mut clips = track.clips.iter();
+    let transitions = track.transitions.iter();
+    transitions.filter_map(move |tr| Some((tr, clips.find(|c| c.id == tr.from)?)))
+}
+
+/// Whether a transition is unchanged and its outgoing clip plays the same source range at the
+/// same speed, so it reaches exactly as far past the clip as before.
+fn plays_as_before(old: (&Transition, &Clip), new: (&Transition, &Clip)) -> bool {
+    let range = |c: &Clip| (c.media, c.source_in, c.duration, c.speed);
+    old.0 == new.0 && range(old.1) == range(new.1)
 }
 
 /// A locked track must keep its clips and transitions and cannot be removed. Its flags may
@@ -476,5 +580,80 @@ fn out_of_sync((clip, shift): (ClipId, Time), other: ClipId) -> EditError {
             moved: clip,
             partner: other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Edit, NewClip, Project};
+
+    /// Looking only at what changed finds exactly what looking at everything finds, whatever
+    /// was done to a valid sequence.
+    #[test]
+    fn checking_the_change_is_checking_everything() {
+        let f = |n: i64| FrameRate::FPS_24.time_of_frame(n);
+        let mut p = Project::new();
+        let media = p.add_media("a.mov");
+        let seq = p.add_sequence("s", FrameRate::FPS_24);
+        let track = p.apply(
+            seq,
+            Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: None,
+            },
+        );
+        let track = track.unwrap().track.unwrap();
+        for i in 0..12 {
+            // Half of the cuts have a gap after them.
+            let edit = Edit::Overwrite {
+                tracks: vec![track],
+                at: f(i * 20 + i / 2),
+                clip: NewClip::new(media, f(30), f(20)),
+            };
+            p.apply(seq, edit).unwrap();
+        }
+        let old = p.sequence(seq).unwrap().clone();
+        let mut state = 7_u64;
+        let mut random = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let (mut refused, mut fine) = (0, 0);
+        for _ in 0..4000 {
+            let mut new = old.clone();
+            let clips = &mut Arc::make_mut(&mut new.tracks[0]).clips;
+            for _ in 0..1 + random(3) {
+                let i = random(clips.len());
+                match random(8) {
+                    0 => clips[i].timeline_start += f(random(5) as i64 - 2),
+                    1 => clips[i].duration += f(random(4) as i64 - 2),
+                    2 => clips[i].duration = Time::ZERO,
+                    3 => clips[i].media = fc_core::MediaId(99),
+                    4 => clips[i].source_in = -f(1),
+                    5 => {
+                        clips.remove(i);
+                    }
+                    6 => {
+                        let clip = clips[i].clone();
+                        clips.insert(random(clips.len()), clip);
+                    }
+                    _ => clips.swap(i, random(12).min(i)),
+                }
+            }
+            let known = |id: &MediaId| p.media.iter().any(|m| m.id == *id);
+            let whole = check_sequence(None, &new, known);
+            assert_eq!(check_sequence(Some(&old), &new, known), whole);
+            match whole {
+                Ok(()) => fine += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(
+            refused > 1000 && fine > 200,
+            "{refused} refused, {fine} fine"
+        );
     }
 }

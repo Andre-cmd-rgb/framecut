@@ -3,17 +3,20 @@
 
 use std::rc::Rc;
 
-use fc_core::{Rounding, Time};
+use fc_core::{FrameRate, Time, TimeBase};
 use gpui::{
-    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled, canvas,
-    div, prelude::*, px,
+    Context, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Role, Styled,
+    Toggled, canvas, div, prelude::*, px,
 };
 
 use crate::commands;
 use crate::icons::Icon;
+use crate::media::MediaItem;
 use crate::theme::{Theme, mono_font};
-use crate::timecode::{rate_label, timecode};
+use crate::timecode::{picture_timecode, rate_label, timecode};
 use crate::transport::{rate_chip, sound_off};
+use crate::ui::focus::Control;
+use crate::ui::timecode_entry::TimecodeBox;
 use crate::ui::{
     TEXT, TEXT_SMALL, TEXT_XS, accent_button, action_tooltip, header_note, header_title, icon,
     icon_button, labeled_button, panel_header, segment, segmented, separator, tooltip,
@@ -22,8 +25,26 @@ use crate::workspace::{Page, ViewerMode, Workspace};
 
 /// Below this width the transport leaves Go to start and Go to end to Home and End.
 const COMPACT_VIEWER: f32 = 480.0;
-/// Room for the rate chip and the sound-off mark (`{2212}4{d7} 🔇`).
+/// Below this one Append is only its icon while a clip shows, whose bar has two buttons more.
+const APPEND_ICON: f32 = 440.0;
+/// Below this one its parts move together.
+const TIGHT_VIEWER: f32 = 380.0;
+/// What the position needs, `00:00:00:00`.
+const POSITION_W: f32 = 86.0;
+/// Room for the rate chip and the sound-off mark (`−4× 🔇`).
 const RATE_SLOT: f32 = 40.0;
+
+/// The line where the picture would be: how fast its pictures come and where they are `shown`
+/// from. Music has neither.
+fn viewer_detail(rate: FrameRate, shown: Option<&str>, only_sound: bool, playing: &str) -> String {
+    let rate = rate_label(rate);
+    let parts = match (only_sound, shown) {
+        (true, _) => vec!["Sound only", playing],
+        (false, Some(shown)) => vec![rate.as_str(), shown, playing],
+        (false, None) => vec![rate.as_str(), playing],
+    };
+    parts.join(" \u{00b7} ")
+}
 
 impl Workspace {
     pub fn source_scrub_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -35,11 +56,11 @@ impl Workspace {
         if width <= 0.0 {
             return;
         }
-        let rate = self.source_frame_rate();
-        let frames = rate.frame_at(duration, Rounding::Up).max(1);
-        let fraction = (f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0) as f64;
-        let index = ((fraction * frames as f64).floor() as i64).min(frames - 1);
-        self.seek_source(rate.time_of_frame(index), cx);
+        let fraction = f64::from(f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0);
+        // The pointer is only so exact; the seek lands on a picture's own time.
+        let micros = (duration.as_secs_f64() * fraction * 1e6) as i64;
+        let at = Time::from_ticks(micros, TimeBase::new(1, 1_000_000));
+        self.seek_source(at, cx);
     }
 
     fn render_source_scrub(
@@ -102,6 +123,10 @@ impl Workspace {
                     .border_color(theme.border_soft)
                     .rounded(px(2.))
                     .cursor_pointer()
+                    // The mouse's way through the clip; the keyboard has the step keys.
+                    .role(Role::Slider)
+                    .aria_label("Position in the clip")
+                    .aria_value(picture_timecode(self.source_time, self.viewer_rate()))
                     .child(
                         canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
                             .absolute()
@@ -122,8 +147,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                            this.scrubbing_source = true;
-                            this.source_scrub_to(e.position.x, cx);
+                            this.start_source_scrub(e.position.x, cx);
                         }),
                     ),
             )
@@ -138,6 +162,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let compact = width < COMPACT_VIEWER;
+        let tight = width < TIGHT_VIEWER;
         let mac = self.is_mac(cx);
         let mode = self.effective_viewer();
         let rate = self.viewer_rate();
@@ -146,6 +171,9 @@ impl Workspace {
         let surface = self.surface.clone();
         let viewer_cell = Rc::clone(&self.viewer_bounds);
         let playing = !play_rate.is_zero();
+        // A trim takes over the bars: what is trimmed, by how much, and the new lengths.
+        let trim = self.trim_readout().cloned();
+        let trimming = self.trim_held();
         let clip_name = self.selected_item().map(|m| m.name.clone());
 
         // The top bar names the project and sequence; the viewer names only what is special
@@ -196,12 +224,20 @@ impl Workspace {
                     .map(|c| self.clip_name(c));
                 header
                     .child(header_title("Timeline"))
-                    .when_some(target, |d, name| d.child(header_note(name, theme)))
+                    .when_some(target.filter(|_| trim.is_none()), |d, name| {
+                        d.child(header_note(name, theme))
+                    })
             }
             Page::Deliver => header.child(header_title("Timeline")),
         };
-        header = header.child(div().flex_1());
-        if self.page == Page::Color {
+        header = header
+            .when_some(trim.as_ref(), |d, t| {
+                d.child(header_note(t.title.clone(), theme).text_color(theme.text))
+            })
+            .child(div().flex_1());
+        // On the other pages only while it is on (`Shift+D` works there too, and it stays on
+        // from page to page): the film must not look as if its grades were gone.
+        if self.page == Page::Color || (self.grade.bypass && mode == ViewerMode::Timeline) {
             let compare = if self.grade.bypass {
                 accent_button("grade-compare", Icon::Compare, "Ungraded", true, theme)
             } else {
@@ -209,17 +245,26 @@ impl Workspace {
             };
             header = header.child(
                 compare
-                    .tooltip(action_tooltip::<commands::ToggleGradeBypass>(mac))
+                    .runs::<commands::ToggleGradeBypass>(mac)
+                    .aria_toggled(Toggled::from(self.grade.bypass))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_grade_bypass(w, cx))),
             );
         }
         // Playback stepped the preview down to keep every frame on time: a quiet dot, and the
         // size in the tooltip. Nothing while paused.
         let reduced = self.reduced_preview();
-        let quality = labeled_button("viewer-quality", Icon::Monitor, self.quality_label(), theme)
-            .role(Role::Button)
-            .aria_label(self.quality_label())
-            .on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx)));
+        let shown = self.quality_label();
+        let quality = match shown {
+            Some(label) => labeled_button("viewer-quality", Icon::Monitor, label, theme)
+                .role(Role::Button)
+                .aria_label(label),
+            // The choice stays where it is while a title or a gap goes by.
+            None => {
+                icon_button("viewer-quality", Icon::Monitor, theme).aria_label("Preview quality")
+            }
+        };
+        let quality =
+            quality.on_click(cx.listener(|this, _, w, cx| this.toggle_preview_quality(w, cx)));
         header = match reduced {
             Some((w, h)) => {
                 // The dot is all a sighted user gets; a screen reader gets the sentence.
@@ -241,17 +286,24 @@ impl Workspace {
                             .tooltip(tooltip(note, None)),
                     )
             }
-            None => header
-                .child(quality.tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac))),
+            None => {
+                header.child(quality.tooltip(action_tooltip::<commands::TogglePreviewQuality>(mac)))
+            }
         };
 
-        // Without a picture the viewer says where it is; with one, the native surface covers
-        // all of this. The viewer stays dark in both themes, like a monitor.
+        // Without a picture the viewer says where it is. Not beside one: in a low viewer the
+        // words are wider than the native surface over them. The viewer stays dark in both
+        // themes, like a monitor.
+        let offline = self
+            .selected_item()
+            .and_then(|m| m.state.explanation(&m.name));
+        let start = self.is_blank().then(|| self.render_start_panel(theme, cx));
         let (headline, detail) = match mode {
+            ViewerMode::Source if offline.is_some() => (None, offline.unwrap_or_default()),
             ViewerMode::Source if clip_name.is_none() => (
                 None,
                 if self.media.is_empty() {
-                    "Import a folder of clips to start"
+                    "Import clips to view them here"
                 } else {
                     "Select a clip to view it"
                 }
@@ -259,24 +311,34 @@ impl Workspace {
             ),
             ViewerMode::Timeline if self.sequence().duration() <= Time::ZERO => (
                 None,
-                "The timeline is empty. Mark a clip in Source and press E to append it."
+                "The timeline is empty. Drag a clip onto it, or select one and press E."
                     .to_string(),
             ),
             _ => (
-                Some(timecode(time, rate)),
-                format!(
-                    "{} \u{00b7} {} \u{00b7} {}",
-                    rate_label(rate),
-                    self.quality_label(),
-                    if playing { "Playing" } else { "Paused" }
+                Some(picture_timecode(time, rate)),
+                viewer_detail(
+                    rate,
+                    shown,
+                    mode == ViewerMode::Source
+                        && self.selected_item().is_some_and(MediaItem::is_audio_only),
+                    self.playing_label(playing),
                 ),
             ),
         };
+        // The clip shown can be dragged onto the timeline, as its row in the browser can.
+        let held = self.selected_media;
+        let held = held.filter(|_| mode == ViewerMode::Source && self.page == Page::Edit);
         let video = div()
             .flex_1()
             .min_h_0()
             .relative()
             .bg(theme.viewer_bg)
+            .when_some(held, |d, clip| {
+                let press = cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.hold_media(vec![clip], None, e, cx);
+                });
+                d.cursor_grab().on_mouse_down(MouseButton::Left, press)
+            })
             .flex()
             .flex_col()
             .items_center()
@@ -285,31 +347,35 @@ impl Workspace {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        viewer_cell.set(bounds);
-                        surface.update_bounds(bounds, window)
+                        viewer_cell.set(surface.update_bounds(bounds, window));
                     },
                     |_, _, _, _| {},
                 )
                 .absolute()
                 .size_full(),
             )
-            .when_some(headline, |d, tc| {
-                d.child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(26.))
-                        .text_color(theme.viewer_text)
-                        .child(tc),
-                )
-            })
-            .child(
-                div()
-                    .px_4()
-                    .text_center()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.viewer_text_dim)
-                    .child(detail),
-            );
+            .map(|d| match start {
+                Some(start) => d.child(start),
+                None if self.surface.is_visible() => d,
+                None => d
+                    .when_some(headline, |d, tc| {
+                        d.child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(26.))
+                                .text_color(theme.viewer_text)
+                                .child(tc),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_4()
+                            .text_center()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(theme.viewer_text_dim)
+                            .child(detail),
+                    ),
+            });
 
         let source = mode == ViewerMode::Source;
         let transport_button = |id: &'static str, glyph: Icon| icon_button(id, glyph, theme);
@@ -319,22 +385,38 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .px_3()
-            .gap_2()
+            .map(|d| {
+                if tight {
+                    d.px_2().gap_1()
+                } else {
+                    d.px_3().gap_2()
+                }
+            })
             .bg(theme.panel)
             .border_t_1()
             .border_color(theme.border)
-            // The two sides share what the buttons leave, so the buttons stay centered.
+            // The two sides share what the buttons leave, so the buttons stay centered while
+            // the position has room.
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(POSITION_W))
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font(mono_font())
-                    .text_size(px(TEXT))
-                    .text_color(theme.accent_text)
-                    .child(timecode(time, rate)),
+                    .flex()
+                    .child(match &trim {
+                        Some(t) => div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font(mono_font())
+                            .text_size(px(TEXT))
+                            .text_color(theme.accent_text)
+                            .child(t.delta.clone())
+                            .into_any_element(),
+                        None => self
+                            .render_timecode(TimecodeBox::Viewer, TEXT, theme, cx)
+                            .into_any_element(),
+                    }),
             )
             .child(
                 div()
@@ -343,10 +425,11 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .gap(px(2.))
+                    .when(trimming, |d| d.opacity(0.6))
                     .when(source, |d| {
                         d.child(
                             transport_button("mark-in", Icon::MarkIn)
-                                .tooltip(action_tooltip::<commands::MarkIn>(mac))
+                                .runs::<commands::MarkIn>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.mark_in(w, cx))),
                         )
                         .child(separator(theme))
@@ -354,13 +437,13 @@ impl Workspace {
                     .when(!compact, |d| {
                         d.child(
                             transport_button("go-start", Icon::GoStart)
-                                .tooltip(action_tooltip::<commands::GoToStart>(mac))
+                                .runs::<commands::GoToStart>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.go_to_start(w, cx))),
                         )
                     })
                     .child(
                         transport_button("step-back", Icon::StepBack)
-                            .tooltip(action_tooltip::<commands::StepBack>(mac))
+                            .runs::<commands::StepBack>(mac)
                             .on_click(cx.listener(|this, _, w, cx| this.step_back(w, cx))),
                     )
                     .child(
@@ -376,31 +459,32 @@ impl Workspace {
                             .rounded(px(4.))
                             .bg(theme.hover)
                             .cursor_pointer()
+                            .control(Role::Button, "Play / pause", theme.accent_text)
                             .hover(move |s| s.bg(active))
                             .child(icon(
                                 if playing { Icon::Pause } else { Icon::Play },
                                 16.,
                                 theme.text,
                             ))
-                            .tooltip(action_tooltip::<commands::PlayPause>(mac))
+                            .runs::<commands::PlayPause>(mac)
                             .on_click(cx.listener(|this, _, w, cx| this.play_pause(w, cx))),
                     )
                     .child(
                         transport_button("step-forward", Icon::StepForward)
-                            .tooltip(action_tooltip::<commands::StepForward>(mac))
+                            .runs::<commands::StepForward>(mac)
                             .on_click(cx.listener(|this, _, w, cx| this.step_forward(w, cx))),
                     )
                     .when(!compact, |d| {
                         d.child(
                             transport_button("go-end", Icon::GoEnd)
-                                .tooltip(action_tooltip::<commands::GoToEnd>(mac))
+                                .runs::<commands::GoToEnd>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.go_to_end(w, cx))),
                         )
                     })
                     .when(source, |d| {
                         d.child(separator(theme)).child(
                             transport_button("mark-out", Icon::MarkOut)
-                                .tooltip(action_tooltip::<commands::MarkOut>(mac))
+                                .runs::<commands::MarkOut>(mac)
                                 .on_click(cx.listener(|this, _, w, cx| this.mark_out(w, cx))),
                         )
                     }),
@@ -409,7 +493,7 @@ impl Workspace {
             .child(
                 div()
                     .id("rate-chip")
-                    .w(px(RATE_SLOT))
+                    .when(!tight, |d| d.w(px(RATE_SLOT)))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -440,22 +524,24 @@ impl Workspace {
                     .justify_end()
                     .map(|d| {
                         if source {
-                            d.child(
+                            let append = if width < APPEND_ICON {
+                                icon_button("append", Icon::Append, theme)
+                            } else {
                                 accent_button("append", Icon::Append, "Append", false, theme)
-                                    .tooltip(action_tooltip::<commands::AppendToTimeline>(mac))
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.append_to_timeline(w, cx)
-                                        }),
-                                    ),
-                            )
+                            };
+                            d.child(append.runs::<commands::AppendToTimeline>(mac).on_click(
+                                cx.listener(|this, _, w, cx| this.append_to_timeline(w, cx)),
+                            ))
                         } else {
                             d.child(
                                 div()
                                     .font(mono_font())
                                     .text_size(px(TEXT_SMALL))
                                     .text_color(theme.text_dim)
-                                    .child(timecode(duration, rate)),
+                                    .child(match trim {
+                                        Some(t) => t.lengths,
+                                        None => timecode(duration, rate).into(),
+                                    }),
                             )
                         }
                     }),
@@ -472,5 +558,23 @@ impl Workspace {
             .child(video)
             .children(scrub)
             .child(transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_viewer_says_only_what_it_shows() {
+        let detail = |shown, only_sound| {
+            viewer_detail(FrameRate::FPS_24, shown, only_sound, "Paused").replace('\u{b7}', "/")
+        };
+        assert_eq!(
+            detail(Some("Camera proxy"), false),
+            "24 fps / Camera proxy / Paused"
+        );
+        assert_eq!(detail(None, true), "Sound only / Paused");
+        assert_eq!(detail(None, false), "24 fps / Paused", "a title or a gap");
     }
 }

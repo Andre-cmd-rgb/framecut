@@ -1,6 +1,7 @@
 //! Problems that stay on screen until they are solved or the user hides them: autosave
-//! failing (the user's changes are then only in memory) and, at startup, an earlier session
-//! that ended in a crash. Unlike the status bar's notice, which a later message or an edit
+//! failing (the user's changes are then only in memory), missing source files and LUTs, no video
+//! or no sound (`devices.rs`), sound with gaps (`late_sound.rs`) and, at startup, an earlier session that ended in a crash. Unlike
+//! the status bar's notice, which a later message or an edit
 //! replaces, an alert stays. Each shows as one line under the top bar (`ui/alert_bar.rs`).
 
 /// What an alert is about. At most one alert of each kind shows.
@@ -12,6 +13,18 @@ pub enum AlertKind {
     /// An earlier session ended without a clean quit (a crash, a forced quit, a power loss).
     /// Shown at startup until the user saves a diagnostic report or dismisses it.
     PreviousCrash,
+    /// Source files of the project are missing, can't be read or were replaced. Cleared when
+    /// each was relinked or is there again.
+    MissingMedia,
+    /// A grade's LUT file is missing or can't be used. Cleared when it was chosen again.
+    MissingLut,
+    /// The viewer can't show video. Cleared when it does (`devices.rs`).
+    NoVideo,
+    /// No sound output works. Cleared when one does (`devices.rs`).
+    NoSound,
+    /// A file is read too slowly for its sound. Cleared when sound has played without gaps for
+    /// a while (`late_sound.rs`).
+    LateSound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

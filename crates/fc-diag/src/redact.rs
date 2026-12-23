@@ -8,7 +8,8 @@
 //!    or `home` becomes `<user>`, and every other component that isn't on a short list of
 //!    well-known, impersonal names (`AppData`, `Program Files`, `Framecut`, …) becomes a
 //!    placeholder `<name-1a2b3c>`, keeping a media extension (`<name-1a2b3c>.mov`).
-//! 2. **Media file names** standing alone (`decoding C0075.MP4`), recognized by extension.
+//! 2. **Media file names** standing alone (`decoding C0075.MP4`), recognized by extension. Of
+//!    names of several words only those the app registered are found whole, so they go first.
 //! 3. **Words the app registers**: the user and computer names, clip names from the catalog.
 //!
 //! Placeholders are stable within one [`Redactor`] (the same name always gives the same
@@ -106,6 +107,10 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "caf", "jpg", "jpeg", "png", "tif", "tiff", "dng", "heic", "heif", "exr", "dpx", "cube", "3dl",
     "framecut", "xml", "fcpxml", "edl", "srt", "vtt", "aaf", "otio",
 ];
+
+/// The longest file name file systems allow, in characters. What comes after that many isn't the
+/// name any more (which also keeps a very long line from taking long).
+const LONGEST_NAME: usize = 255;
 
 /// Registered words shorter than this many characters are replaced only as whole words.
 const WHOLE_WORD_BELOW: usize = 5;
@@ -230,8 +235,9 @@ impl Redactor {
     /// Redacts `text`. See the module docs.
     pub fn redact(&self, text: &str) -> String {
         let pass1 = self.redact_paths(text);
-        let pass2 = self.redact_media_names(&pass1);
-        self.redact_words(&pass2)
+        let known = self.redact_words(&pass1, true);
+        let pass2 = self.redact_media_names(&known);
+        self.redact_words(&pass2, false)
     }
 
     fn keep_component(&self, c: &str) -> bool {
@@ -268,6 +274,11 @@ impl Redactor {
             .checked_sub(1)
             .map(|p| c[p])
             .filter(|q| matches!(*q, '"' | '\'' | '`'));
+        // `(` in `(D:\Films)`: the first `)` that no name opened closes it.
+        let bracket = start
+            .checked_sub(1)
+            .map(|p| c[p])
+            .filter(|b| matches!(*b, '(' | '[' | '{'));
         let windows = kind != Kind::Unix && kind != Kind::Tilde;
         let is_sep = |ch: char| ch == '/' || (windows && ch == '\\');
         let mut i = start;
@@ -312,10 +323,15 @@ impl Redactor {
                 comp.extend(&c[i..i + 2]);
                 i += 2;
             } else {
+                let first = i;
                 while i < c.len() {
                     let ch = c[i];
                     if is_sep(ch)
-                        || ends_path(c, i, quote, windows)
+                        // (Quoted names can be longer: `{:?}` writes some letters as `\u{301}`.)
+                        || (quote.is_none() && i - first >= LONGEST_NAME)
+                        || (ends_path(c, i, quote, windows)
+                            && !Self::punctuation_continues(c, i, quote, bracket, &comp))
+                        || (ch == ':' && line_number(c, i) && names_a_file(&comp))
                         || (ch == ' ' && !self.space_continues(c, i, quote, windows, &comp))
                     {
                         break;
@@ -323,8 +339,8 @@ impl Redactor {
                     comp.push(ch);
                     i += 1;
                 }
-                // A trailing dot ends a sentence, not a name.
-                while comp.ends_with('.') && comp != "." && comp != ".." {
+                // A trailing dot ends a sentence, not a name (but a folder's may end with one).
+                while comp.ends_with('.') && comp != "." && comp != ".." && !next_is_sep(i) {
                     comp.pop();
                     i -= 1;
                 }
@@ -418,10 +434,11 @@ impl Redactor {
         out
     }
 
-    /// Whether a space at `i` is part of the current component. Inside quotes, always.
-    /// Otherwise it is if a following word holds a separator before the path visibly ends,
-    /// or (for the last component) if the name has no extension yet and the next word ends
-    /// with one ("my clip.mov").
+    /// Whether a space at `i` is part of the current component `comp`. Inside quotes, always.
+    /// Otherwise a name goes on until it ends like a file's (`my clip.mov`) or the path visibly
+    /// ends: names of several words are common, and swallowing the words after a folder costs
+    /// less than showing half of its name. After a file name, a separator among the next words
+    /// still means that it was a folder's.
     fn space_continues(
         &self,
         c: &[char],
@@ -434,33 +451,67 @@ impl Redactor {
             return true;
         }
         let is_sep = |ch: char| ch == '/' || (windows && ch == '\\');
-        let mut j = i;
-        for word in 0..8 {
-            while j < c.len() && c[j] == ' ' {
+        let next_word = |mut j: usize| {
+            while c.get(j) == Some(&' ') {
                 j += 1;
             }
-            if j >= c.len() || path_start(c, j).is_some() {
+            (j < c.len() && path_start(c, j).is_none()).then_some(j)
+        };
+        if !names_a_file(comp) {
+            return next_word(i).is_some_and(|j| !c[j].is_control());
+        }
+        let mut j = i;
+        for _ in 0..8 {
+            let Some(begin) = next_word(j) else {
                 return false;
-            }
-            let begin = j;
+            };
+            j = begin;
             while j < c.len() && c[j] != ' ' && !is_sep(c[j]) && !ends_path(c, j, None, windows) {
                 j += 1;
             }
             if j < c.len() && is_sep(c[j]) {
                 return true;
             }
-            if word == 0 && split_ext(comp).1.is_none() {
-                let w: String = c[begin..j].iter().collect();
-                let w = w.trim_end_matches('.');
-                if split_ext(w).1.is_some() {
-                    return true;
-                }
-            }
-            if j >= c.len() || c[j] != ' ' {
+            if c.get(j) != Some(&' ') {
                 return false;
             }
         }
         false
+    }
+
+    /// Whether punctuation at `i` that would end the path belongs to the name instead
+    /// (`Trip, day 2.mov`, `Weber (Berlin) cut`): it closes a bracket the name opened, or words
+    /// follow it, and the name doesn't end like a file's yet. `bracket` is one right before the
+    /// path.
+    fn punctuation_continues(
+        c: &[char],
+        i: usize,
+        quote: Option<char>,
+        bracket: Option<char>,
+        comp: &str,
+    ) -> bool {
+        if quote.is_some() || names_a_file(comp) {
+            return false;
+        }
+        let open = match c[i] {
+            ')' => Some('('),
+            ']' => Some('['),
+            '}' => Some('{'),
+            ',' | ';' | '\'' | '!' | '?' => None,
+            _ => return false,
+        };
+        if let Some(open) = open {
+            let count = |ch: char| comp.matches(ch).count();
+            if count(open) > count(c[i]) {
+                return true;
+            }
+            if bracket == Some(open) {
+                return false;
+            }
+        }
+        let word = (i + 1..c.len()).find(|&k| c[k] != ' ');
+        c.get(i + 1) == Some(&' ')
+            && word.is_some_and(|k| !c[k].is_control() && path_start(c, k).is_none())
     }
 
     // ---- pass 2: media file names --------------------------------------------------------
@@ -475,7 +526,7 @@ impl Redactor {
             }
         };
         for ch in text.chars() {
-            if ch.is_whitespace() || "\"'`()[]{}<>,;=|*".contains(ch) {
+            if between_names(ch) {
                 flush(&mut token, &mut out);
                 out.push(ch);
             } else {
@@ -524,7 +575,10 @@ impl Redactor {
 
     // ---- pass 3: registered words --------------------------------------------------------
 
-    fn redact_words(&self, text: &str) -> String {
+    /// With `files`, only whole names of media files (registered with their extension or not):
+    /// the pass over media file names would replace their last word alone, and the rest would
+    /// stay.
+    fn redact_words(&self, text: &str, files: bool) -> String {
         if self.words.is_empty() {
             return text.to_owned();
         }
@@ -535,6 +589,7 @@ impl Redactor {
             for (word, placeholder) in &self.words {
                 let whole = |k: usize| chars.get(k).is_none_or(|ch| !ch.is_alphanumeric());
                 if starts_with_ci(&chars[i..], word)
+                    && (!files || file_name_at(&chars, i, word))
                     && (word.len() >= WHOLE_WORD_BELOW
                         || (i.checked_sub(1).is_none_or(whole) && whole(i + word.len())))
                 {
@@ -607,8 +662,8 @@ fn path_start(c: &[char], i: usize) -> Option<Kind> {
             || file_url(6)
             || file_url(7);
         // `file:///C:/…` is left to the drive path that starts after the slash.
-        let drive_next = at(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic())
-            && at(i + 2) == Some(':');
+        let drive_next =
+            at(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic()) && at(i + 2) == Some(':');
         if before_ok && at(i + 1) != Some('/') && !drive_next && name_char(at(i + 1)) {
             return Some(Kind::Unix);
         }
@@ -619,11 +674,20 @@ fn path_start(c: &[char], i: usize) -> Option<Kind> {
 /// Whether the character at `i` ends a path (outside a separator).
 fn ends_path(c: &[char], i: usize, quote: Option<char>, windows: bool) -> bool {
     let ch = c[i];
-    if ch.is_control() || ch == '"' || Some(ch) == quote {
+    let next = c.get(i + 1);
+    let word_over = next.is_none_or(|n| !n.is_alphanumeric());
+    if ch.is_control() || ch == '"' {
         return true;
+    }
+    if Some(ch) == quote {
+        // An apostrophe (`'/films/Anna's trip.mov'`) isn't the quote's end.
+        return ch != '\'' || word_over;
     }
     if windows && matches!(ch, '<' | '>' | '|' | '*' | ':' | '?') {
         return true;
+    }
+    if quote.is_some() {
+        return false;
     }
     // Punctuation that usually follows a path in prose: ends it when followed by a space or
     // the end ("(see /a/b)", "/a/b: error", "C:\a, then").
@@ -631,10 +695,18 @@ fn ends_path(c: &[char], i: usize, quote: Option<char>, windows: bool) -> bool {
         ch,
         ',' | ';' | ')' | ']' | '}' | '>' | ':' | '\'' | '!' | '?'
     ) {
-        let next = c.get(i + 1);
         return next.is_none_or(|n| n.is_whitespace() || matches!(*n, '"' | '\'' | ')' | ','));
     }
     false
+}
+
+/// Whether a line number follows the colon at `i` (`/src/div.rs:866:9`).
+fn line_number(c: &[char], i: usize) -> bool {
+    let digits = c[i + 1..]
+        .iter()
+        .take_while(|ch| ch.is_ascii_digit())
+        .count();
+    digits > 0 && c.get(i + 1 + digits).is_none_or(|ch| !ch.is_alphanumeric())
 }
 
 fn components(path: &str) -> impl Iterator<Item = &str> {
@@ -667,6 +739,35 @@ fn split_ext(name: &str) -> (&str, Option<&str>) {
         }
         _ => (name, None),
     }
+}
+
+/// Whether `ch` separates words when looking for media file names in text.
+fn between_names(ch: char) -> bool {
+    ch.is_whitespace() || "\"'`()[]{}<>,;=|*".contains(ch)
+}
+
+/// Whether `word`, found at `i`, is a whole media file name there, with its extension or before it.
+fn file_name_at(c: &[char], i: usize, word: &[char]) -> bool {
+    let begins = |ch: char| between_names(ch) || matches!(ch, ':' | '“' | '‘' | '„' | '«');
+    if !i.checked_sub(1).is_none_or(|k| begins(c[k])) {
+        return false;
+    }
+    let media = |ext: &[char]| {
+        let ext = lower(&String::from_iter(ext));
+        MEDIA_EXTENSIONS.contains(&ext.as_str())
+    };
+    let after = c.get(i + word.len()..).unwrap_or_default();
+    let letters = |s: &[char]| s.iter().take_while(|ch| ch.is_alphanumeric()).count();
+    match word.iter().rposition(|ch| *ch == '.') {
+        Some(dot) if media(&word[dot + 1..]) => letters(after) == 0,
+        _ => after.first() == Some(&'.') && media(&after[1..=letters(&after[1..])]),
+    }
+}
+
+/// Whether `name` ends like a file's: with a known extension, whatever punctuation follows.
+fn names_a_file(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'']);
+    split_ext(name).1.is_some_and(known_extension)
 }
 
 fn starts_with_ci(text: &[char], word: &[char]) -> bool {
@@ -829,11 +930,145 @@ mod tests {
     }
 
     #[test]
+    fn names_of_several_words_go_whole() {
+        let red = r();
+        let secrets = [
+            "anna", "tom", "wedding", "smith", "party", "rome", "weber", "berlin", "day 2",
+        ];
+        for (line, end) in [
+            (
+                r"opened D:\Films\Anna and Tom wedding.framecut (1234 bytes)",
+                ".framecut (1234 bytes)",
+            ),
+            (
+                r"cannot read D:\Films\Anna Smith's birthday party.mp4: Invalid data",
+                ".mp4: Invalid data",
+            ),
+            (
+                r"cannot write to E:\Wedding Anna Smith: Access is denied. (os error 5)",
+                ">: Access is denied. (os error 5)",
+            ),
+            (r"The disk is full (E:\Wedding Anna Smith)", ">)"),
+            (
+                r"cannot write to E:\Wedding (Berlin) Smith & Co.\day 2: denied",
+                ">: denied",
+            ),
+            (
+                r"D:\Films\Trip to Rome, day 2, with Anna.mov is a proxy without its original",
+                ".mov is a proxy without its original",
+            ),
+            (
+                r"D:\Films\Dr. Weber (Berlin) and Anna.Smith final cut.mov ends early",
+                ".mov ends early",
+            ),
+            (r"moved E:\Wedding Anna Smith to D:\Rome", r" D:\<name->"),
+            (
+                "gone: /media/usb/the very long name of a folder about Anna and Tom/a b c.mov",
+                ".mov",
+            ),
+            (
+                "first C:\\Films\\Anna and Tom\nsecond line",
+                "\nsecond line",
+            ),
+        ] {
+            let out = red.redact(line);
+            assert_clean(&out, &secrets);
+            let end = end.trim_end_matches("<name->");
+            assert!(out.contains(end), "{out}");
+        }
+    }
+
+    #[test]
     fn quoted_paths_keep_their_spaces() {
         let red = r();
         let out = red.redact("'/srv/my footage/the end' and more");
         assert_clean(&out, &["my footage", "the end", "footage"]);
         assert!(out.ends_with("' and more"), "{out}");
+    }
+
+    #[test]
+    fn odd_names_go_whole() {
+        let red = r();
+        let secrets = ["anna", "tom", "o'hara", "rome", "weber", "day"];
+        for (line, end) in [
+            // Folders with punctuation, and no file after them.
+            (r"cannot write to E:\Weber, Anna: denied", ">: denied"),
+            (r"The disk is full (E:\Rome! Anna & Tom)", ">)"),
+            (r"caches: E:\Day 1) Rome\Anna; Tom", ">"),
+            (
+                "cannot open /films/Rome? Anna/Tom.mov: denied",
+                ".mov: denied",
+            ),
+            // Quotes, with an apostrophe or punctuation in the name.
+            (
+                "no preview: '/films/Anna O'Hara, Rome.mov' failed",
+                ".mov' failed",
+            ),
+            (
+                r#"Io { path: "D:\\Rome, Anna! Tom\\day 2", error: 5 }"#,
+                r#">", error: 5 }"#,
+            ),
+        ] {
+            let out = red.redact(line);
+            assert_clean(&out, &secrets);
+            assert!(out.ends_with(end), "{out}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_source_line_stays() {
+        let red = r();
+        for path in [
+            "/rustc/4a4ef4/library/core/src/option.rs",
+            r"C:\b\src\option.rs",
+        ] {
+            let out = red.redact(&format!("panic at {path}:2178:5 · build dev · session 17"));
+            assert!(
+                out.ends_with("option.rs:2178:5 · build dev · session 17"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_ends_somewhere() {
+        // A very long line: what follows the longest possible name stays, and it takes no time.
+        let start = std::time::Instant::now();
+        for words in ["word ", "a) (b, c "] {
+            let line = format!("D:\\Films\\{}the end", words.repeat(20_000));
+            assert!(r().redact(&line).ends_with("the end"), "{words}");
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn registered_file_names_of_several_words() {
+        let red = r().names(["Trip to Rome, day 2.mov", "Anna and Tom"]);
+        for (line, expected) in [
+            (
+                "copied Trip to Rome, day 2.mov twice",
+                "copied <>.mov twice",
+            ),
+            ("“trip to rome, day 2.MOV” is gone", "“<>.MOV” is gone"),
+            (
+                "exporting Anna and Tom.mp4 failed",
+                "exporting <>.mp4 failed",
+            ),
+            ("exporting Anna and Tom failed", "exporting <> failed"),
+        ] {
+            let out = red.redact(line);
+            let mut parts = out.split("<name-");
+            let mut shape = parts.next().unwrap().to_owned();
+            for p in parts {
+                shape.push_str("<>");
+                shape.push_str(p.split_once('>').unwrap().1);
+            }
+            assert_eq!(shape.to_lowercase(), expected.to_lowercase(), "{out}");
+        }
+        // The same placeholder as in a path.
+        let path = red.redact("/films/Anna and Tom.mp4");
+        let bare = red.redact("Anna and Tom.mp4");
+        assert!(path.ends_with(&bare), "{path} vs {bare}");
     }
 
     #[test]

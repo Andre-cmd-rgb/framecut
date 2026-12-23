@@ -3,10 +3,16 @@
 //! Decoding can be cancelled through a [`DecodeControl`]: between packet reads, sends and
 //! receives, through the preroll to a seek target and its backward retries, and inside
 //! blocking reads through FFmpeg's I/O interrupt callback. Cancelling loses nothing: the
-//! session remembers where it stopped (the preroll's progress, a seek still to be made, an
-//! input to reopen after an interrupted read) and goes on from there with the next call.
+//! session remembers where it stopped (the preroll's progress, a seek still to be made, a
+//! packet not sent yet) and goes on from there with the next call.
+//!
+//! An interrupted or failed read leaves the demuxer in an unknown state, and FFmpeg doesn't
+//! always say that it was interrupted: the call may return half a packet, the end of the file
+//! or invalid data. So whatever a call returned that the callback stopped is thrown away, the
+//! input is reopened, and the place is found again ([`FfmpegVideoSession::lose_place`]).
 
 use std::ffi::{c_int, c_void};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
@@ -14,36 +20,46 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{
-    DecodeControl, DecodeCounters, DecodePath, DecodePreferences, FrameData, HardwarePreference,
-    MediaError, Rect, VideoFrame, VideoSession, VideoSessionInfo,
+    DamageKind, DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences,
+    DeviceLoss, Fallback, FallbackCause, FrameData, HardwarePreference, Keyframes, MediaError,
+    Rect, VideoFrame, VideoSession, VideoSessionInfo,
 };
 use ffmpeg_next::ffi;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::packet::{Mut as _, Ref as _};
 
-use crate::convert::{self, NOPTS, cstr};
+use crate::convert::{self, NOPTS, RawColor, cstr};
+use crate::damage::{self, PacketTag, PictureWatch, Reading};
 use crate::frames::{FfmpegCpuFrame, FfmpegHwFrame, OwnedFrame};
 use crate::hw::{self, DeviceKey, FormatKey, HwDevice, HwDeviceKind};
+use crate::raw::{self, read_enum};
 use crate::{
-    AVERROR_EAGAIN, PROVIDER, av_err, discard_other_streams, ff_err, open_input_for_decoding_with,
-    read_packet,
+    AVERROR_EAGAIN, PROVIDER, av_err, decoder_for, discard_other_streams, ff_err, io_failure,
+    open_input_for_decoding_with, read_packet,
 };
 
 /// What FFmpeg's I/O interrupt callback checks during a cancellable call: the generation
-/// counter of that call's control and the value it must keep. Owned by the session at a
-/// stable address (boxed) that outlives its inputs; only atomics are read.
+/// counter of that call's control and the value it must keep. Shared by whoever opens the
+/// inputs and, through a raw pointer, the inputs, which it must outlive; only atomics are
+/// read.
 #[derive(Debug, Default)]
-struct Interrupt {
+pub(crate) struct Interrupt {
     /// Null outside cancellable calls.
     generation: AtomicPtr<AtomicU64>,
     expected: AtomicU64,
+    /// The callback stopped I/O since it was last armed.
+    fired: AtomicBool,
+    /// Tests: cancel through the armed counter at this check from now (1 is the next).
+    #[cfg(test)]
+    cancel_at: std::sync::atomic::AtomicU32,
 }
 
 impl Interrupt {
-    fn callback(&self) -> ffi::AVIOInterruptCB {
+    /// The callback for an input that `this` outlives.
+    pub(crate) fn callback(this: &Arc<Interrupt>) -> ffi::AVIOInterruptCB {
         ffi::AVIOInterruptCB {
             callback: Some(interrupted),
-            opaque: self as *const Interrupt as *mut c_void,
+            opaque: Arc::as_ptr(this) as *mut c_void,
         }
     }
 }
@@ -51,22 +67,36 @@ impl Interrupt {
 /// FFmpeg's I/O interrupt callback: non-zero once the call in progress is cancelled. FFmpeg
 /// calls it on the thread doing the I/O.
 unsafe extern "C" fn interrupted(opaque: *mut c_void) -> c_int {
-    // SAFETY: `opaque` is the session's boxed `Interrupt`, which outlives its inputs.
+    // SAFETY: `opaque` is the session's shared `Interrupt`, which outlives its inputs.
     let i = unsafe { &*(opaque as *const Interrupt) };
     let generation = i.generation.load(Ordering::Acquire);
     if generation.is_null() {
         return 0;
     }
+    #[cfg(test)]
+    if i.cancel_at.load(Ordering::Acquire) > 0 && i.cancel_at.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // SAFETY: as below.
+        unsafe { (*generation).fetch_add(1, Ordering::AcqRel) };
+    }
     // SAFETY: set only while a call holds the control, and so its counter, alive.
     let now = unsafe { (*generation).load(Ordering::Acquire) };
-    c_int::from(now != i.expected.load(Ordering::Acquire))
+    let stop = now != i.expected.load(Ordering::Acquire);
+    if stop {
+        i.fired.store(true, Ordering::Release);
+    }
+    c_int::from(stop)
 }
 
-/// Lets `control` interrupt FFmpeg's I/O until dropped.
-struct Armed(*const Interrupt);
+/// Lets `control` interrupt FFmpeg's I/O until dropped. Borrows both, so that neither the
+/// callback's state nor the counter it reads can go away meanwhile.
+pub(crate) struct Armed<'a> {
+    interrupt: &'a Interrupt,
+    _control: PhantomData<&'a DecodeControl>,
+}
 
-impl Armed {
-    fn new(interrupt: &Interrupt, control: &DecodeControl) -> Armed {
+impl<'a> Armed<'a> {
+    pub(crate) fn new(interrupt: &'a Interrupt, control: &'a DecodeControl) -> Armed<'a> {
+        interrupt.fired.store(false, Ordering::Release);
         if let Some((generation, expected)) = control.watch() {
             interrupt.expected.store(expected, Ordering::Release);
             interrupt.generation.store(
@@ -74,45 +104,157 @@ impl Armed {
                 Ordering::Release,
             );
         }
-        Armed(interrupt)
+        Armed {
+            interrupt,
+            _control: PhantomData,
+        }
+    }
+
+    /// Whether I/O was stopped, so that whatever the call returned means nothing.
+    fn fired(&self) -> bool {
+        self.interrupt.fired.load(Ordering::Acquire)
     }
 }
 
-impl Drop for Armed {
+impl Drop for Armed<'_> {
     fn drop(&mut self) {
-        // SAFETY: the session's boxed `Interrupt`, alive for the call that armed it.
-        unsafe {
-            (*self.0)
-                .generation
-                .store(ptr::null_mut(), Ordering::Release)
-        };
+        self.interrupt
+            .generation
+            .store(ptr::null_mut(), Ordering::Release);
     }
 }
 
-/// How far the preroll to a seek target got, kept across a cancelled call.
-#[derive(Debug, Default)]
-struct Preroll {
-    /// The last frame at or before the target so far.
+/// What decoding forward from a keyframe looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Goal {
+    /// The frame displayed at this time: the last one at or before it (or the first of all).
+    At(Time),
+    /// The frame after the last one returned, when the place in the stream was lost.
+    After(Place),
+}
+
+/// The last frame returned: its time, and how many frames of that time were passed with it
+/// ([`Place::ALL`] when it was the last of them). Two frames may share a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    pts: Time,
+    passed: u32,
+}
+
+impl Place {
+    const ALL: u32 = u32::MAX;
+
+    /// The place after a frame at `pts` follows this one.
+    fn next(this: Option<Place>, pts: Time) -> Place {
+        let passed = match this {
+            Some(p) if p.pts == pts => p.passed.saturating_add(1),
+            _ => 1,
+        };
+        Place { pts, passed }
+    }
+}
+
+impl Goal {
+    fn time(self) -> Time {
+        match self {
+            Goal::At(t) => t,
+            Goal::After(p) => p.pts,
+        }
+    }
+
+    /// Whether decoding that starts with a frame at `t` starts too late to reach the goal.
+    /// To count frames of one time, decoding must start before the first of them.
+    fn is_late(self, t: Time) -> bool {
+        match self {
+            Goal::At(target) => t > target,
+            Goal::After(p) => t >= p.pts,
+        }
+    }
+}
+
+/// The first packet a seek landed on.
+#[derive(Debug, Clone, Copy)]
+struct Landing {
+    pts: Option<Time>,
+    /// The earlier of its times, in stream ticks.
+    ticks: Option<i64>,
+}
+
+/// A seek whose frame wasn't returned yet, kept across cancelled calls.
+#[derive(Debug)]
+struct Seek {
+    goal: Goal,
+    /// Where the demuxer was sent last (stream ticks), and what it landed on, once known.
+    asked: i64,
+    landing: Option<Landing>,
+    /// The earliest landing so far, how often the seek went back from one, and how many of
+    /// the last times it didn't land any earlier.
+    earliest: Option<i64>,
+    tries: u32,
+    stuck: u32,
+    /// Decoding starts where a newly opened file does: nothing comes before.
+    from_start: bool,
+    /// Frames decoded since the landing, and the last one at or before [`Goal::At`]'s time.
+    decoded: bool,
     last: Option<VideoFrame>,
-    /// The earliest first frame a seek landed on, and how often it went back (see
-    /// [`FfmpegVideoSession::next_frame`]).
-    landed: Option<Time>,
-    retries: u32,
+    /// Frames of [`Goal::After`]'s time seen since the landing.
+    seen: u32,
+}
+
+impl Seek {
+    fn new(goal: Goal, tb: TimeBase) -> Seek {
+        Seek {
+            goal,
+            asked: convert::seek_ticks(goal.time(), tb),
+            landing: None,
+            earliest: None,
+            tries: 0,
+            stuck: 0,
+            from_start: false,
+            decoded: false,
+            last: None,
+            seen: 0,
+        }
+    }
+}
+
+/// What was read from the file and not used yet.
+#[derive(Debug, Default)]
+enum Ahead {
+    #[default]
+    Nothing,
+    /// The session's packet, to be sent to the decoder.
+    Packet,
+    End,
+    /// The container itself is damaged here.
+    Unreadable(String),
 }
 
 /// Damaged packets or frames skipped in a row before decoding gives up. A truncated file or a
 /// few corrupt frames shouldn't stop playback or an export; a file that is all damage should.
 const MAX_SKIPPED: u32 = 32;
 
-/// Extra seeks to an earlier keyframe when a seek lands after its target (see
-/// [`FfmpegVideoSession::next_frame`]).
-const MAX_SEEK_RETRIES: u32 = 3;
+/// Seeks toward an earlier keyframe that may land no earlier than the one before, before the
+/// file is opened again to get to its start. (Seeks in MPEG-TS never land on a first packet
+/// without a decode time.)
+const MAX_STUCK_SEEKS: u32 = 3;
+
+/// How much further back than where the last one landed the second of them goes (the first
+/// goes just before it); each one after goes twice as far. Some demuxers shift the time asked
+/// for (MOV, by the longest delay between decoding and showing a picture), and some don't
+/// land on keyframes at all (MPEG-TS).
+const FURTHER_BACK: Rational = Rational::from_int(1);
 
 /// How far ahead of a seek cut short a new target may be for the seek to go on toward it
 /// rather than start over: as far as the engine's cursor decodes through rather than seek.
 const GO_ON_AHEAD: Rational = Rational::from_int(2);
 
 const REJECTED: &str = "the GPU decoder rejected this stream (profile or chroma format)";
+const REFUSED: &str = "the GPU decoder failed on a picture";
+
+/// The largest picture decoded: 16384x8192, more than any camera's. A damaged header can ask
+/// for one that fills the memory several times over.
+const MAX_PIXELS: i64 = 16384 * 8192;
 
 struct Decoder {
     // Owns the AVCodecContext.
@@ -123,12 +265,40 @@ struct Decoder {
     threads: u16,
     /// The stream format, when known, for remembering hardware rejections.
     format: Option<FormatKey>,
+    /// What the context's `opaque` points at, so declared after it (it is dropped first).
+    /// More than the packets the decoder's threads can hold.
+    tags: Box<[PacketTag]>,
 }
 
 impl Decoder {
     fn ptr(&mut self) -> *mut ffi::AVCodecContext {
         // SAFETY: the context lives as long as `inner`.
         unsafe { self.inner.as_mut_ptr() }
+    }
+
+    /// Points the context's `opaque` at tag `i`, for the packet sent next.
+    fn tag_packets(&mut self, i: usize) {
+        if let Some(tag) = self.tags.get(i) {
+            let tag = tag as *const PacketTag as *mut c_void;
+            // SAFETY: an open context; the tags outlive it.
+            unsafe { (*self.ptr()).opaque = tag };
+        }
+    }
+}
+
+/// What a session that reports damage keeps track of.
+struct Strict {
+    pictures: PictureWatch,
+    reading: Reading,
+}
+
+impl Strict {
+    fn new(decoder: &mut Decoder) -> Strict {
+        Strict {
+            // SAFETY: an open context.
+            pictures: PictureWatch::new(unsafe { &*decoder.ptr() }),
+            reading: Reading::default(),
+        }
     }
 }
 
@@ -143,26 +313,51 @@ pub struct FfmpegVideoSession {
     info: VideoSessionInfo,
     verified: bool,
     draining: bool,
-    seek_target: Option<Time>,
-    /// Progress toward `seek_target`.
-    preroll: Preroll,
+    /// The seek being made, until its frame is returned.
+    seek: Option<Seek>,
     pending: Option<VideoFrame>,
     packet: ffmpeg_next::Packet,
-    /// Parameter sets of a newly switched-in source, sent with its first packet.
+    ahead: Ahead,
+    /// The parameter sets (codec extradata) the decoder was given last: when it was opened,
+    /// or with a packet.
+    extradata: Vec<u8>,
+    /// Others the input goes on with (a newly opened one, or where the file changes them),
+    /// to be sent with the next packet.
     new_extradata: Option<Vec<u8>>,
+    /// What the container says about color. Decoders keep it for streams that say nothing.
+    container_color: RawColor,
     /// Packets sent and pictures received so far, for traces.
     counters: DecodeCounters,
     /// Where the demuxer must be moved (stream ticks) before decoding on: a seek asked for,
     /// or one a cancellation cut short.
     reposition: Option<i64>,
-    /// A read was interrupted half way: the input is reopened before decoding on.
+    /// A read was interrupted or failed: the input is reopened before decoding on.
     broken: bool,
-    /// The last frame returned, and frames at or before `skip_through` are not returned
-    /// again (after the input was reopened in the middle of sequential reading).
-    last_pts: Option<Time>,
-    skip_through: Option<Time>,
+    /// Decoding goes on from the very start of the file, where only opening it again goes,
+    /// unless a seek comes first.
+    rewind: bool,
+    /// How long after its entry's time in the container's index a keyframe is shown (stream
+    /// ticks): the longest of those a seek landed on. The first of a file is shown sooner than
+    /// those of open groups, which are decoded before pictures shown earlier.
+    key_shift: Option<i64>,
+    /// The time of the stream's first packet, as in [`Landing::ticks`], once a seek had to
+    /// start there.
+    start: Option<i64>,
+    /// Where a picture without any time belongs: after the one before it.
+    after: Option<i64>,
+    /// There was none before it since the last seek: only decoding from further back tells.
+    untimed: bool,
+    /// Decoding gave up on packets that may only lack the ones before them, which a seek
+    /// passed over.
+    gave_up: bool,
+    /// The last frame returned, to go on after it when the place in the stream is lost.
+    place: Option<Place>,
+    /// With [`DamagePolicy::Report`]: finds damage. A picture that came out after some is
+    /// `held` while the damage is reported.
+    strict: Option<Strict>,
+    held: Option<OwnedFrame>,
     /// Declared after `input`, which closes first: its I/O may call the interrupt callback.
-    interrupt: Box<Interrupt>,
+    interrupt: Arc<Interrupt>,
     /// Tests: cancel through this counter after so many more decoded pictures.
     #[cfg(test)]
     cancel_after: Option<(u32, Arc<AtomicU64>)>,
@@ -192,12 +387,11 @@ fn format_key(
     params: &ffmpeg_next::codec::Parameters,
     codec: *const ffi::AVCodec,
 ) -> Option<FormatKey> {
+    const NONE: i32 = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
     // SAFETY: parameters of a stream of an open input.
     let par = unsafe { &*params.as_ptr() };
     let mut key = FormatKey::of(par);
-    if key.format == ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
-        || key.profile == ffi::AV_PROFILE_UNKNOWN
-    {
+    if key.format == NONE || key.profile == ffi::AV_PROFILE_UNKNOWN {
         let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone()).ok()?;
         // SAFETY: a fresh context opened with one thread, read, then freed by its wrapper.
         unsafe {
@@ -206,17 +400,16 @@ fn format_key(
             if ffi::avcodec_open2(raw, codec, ptr::null_mut()) < 0 {
                 return None;
             }
-            if (*raw).pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-                key.format = (*raw).pix_fmt as i32;
+            let format = read_enum(ptr::addr_of!((*raw).pix_fmt));
+            if format != NONE {
+                key.format = format;
             }
             if (*raw).profile != ffi::AV_PROFILE_UNKNOWN {
                 key.profile = (*raw).profile;
             }
         }
     }
-    (key.format != ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
-        && key.profile != ffi::AV_PROFILE_UNKNOWN)
-        .then_some(key)
+    (key.format != NONE && key.profile != ffi::AV_PROFILE_UNKNOWN).then_some(key)
 }
 
 fn open_decoder(
@@ -224,7 +417,7 @@ fn open_decoder(
     stream: usize,
     prefs: &DecodePreferences,
     try_hw: bool,
-) -> Result<(Decoder, Option<String>), MediaError> {
+) -> Result<(Decoder, Option<Fallback>), MediaError> {
     let st = input
         .stream(stream)
         .ok_or_else(|| MediaError::Unsupported(format!("stream {stream} missing")))?;
@@ -236,18 +429,16 @@ fn open_decoder(
     // SAFETY: as above. Decoders need the stream time base to compute frame durations and to
     // shift timestamps for skipped samples or frames.
     unsafe { (*raw).pkt_timebase = st.time_base().into() };
-    // SAFETY: lookup by the context's codec id.
-    let codec = unsafe { ffi::avcodec_find_decoder((*raw).codec_id) };
-    if codec.is_null() {
-        // SAFETY: name lookup accepts any codec id.
-        let name = cstr(unsafe { ffi::avcodec_get_name((*raw).codec_id) }).unwrap_or_default();
-        return Err(MediaError::Unsupported(format!("no decoder for {name}")));
-    }
+    // SAFETY: parameters of a stream of an open input.
+    let decoder = decoder_for(unsafe { raw::codec_id(params.as_ptr()) })?;
+    // SAFETY: a codec of libavcodec's static list.
+    let codec = unsafe { decoder.as_ptr() };
 
     let mut hw = None;
     let mut gpu_frames = false;
     let mut reason = None;
     let mut format = None;
+    let mut hw_format = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
     if try_hw {
         // With the renderer's device, only that device's kind: frames from another device
         // type couldn't be drawn.
@@ -258,7 +449,10 @@ fn open_decoder(
             .filter(|k| renderer_api.is_none() || k.shared_api() == renderer_api)
             .collect();
         if supported.is_empty() {
-            reason = Some("decoder has no hardware configuration".to_string());
+            reason = Some(Fallback::new(
+                FallbackCause::Format,
+                "decoder has no hardware configuration",
+            ));
         } else {
             format = format_key(&params, codec);
         }
@@ -270,7 +464,10 @@ fn open_decoder(
                     format.is_some_and(|f| hw::was_rejected(DeviceKey::for_prefs(*k, prefs), f));
                 if known_bad {
                     reason.get_or_insert_with(|| {
-                        format!("{REJECTED} (known from an earlier session)")
+                        Fallback::new(
+                            FallbackCause::Format,
+                            format!("{REJECTED} (known from an earlier session)"),
+                        )
                     });
                 }
                 !known_bad
@@ -282,7 +479,7 @@ fn open_decoder(
                 unsafe {
                     (*raw).hw_device_ctx = ffi::av_buffer_ref(dev.buf);
                     (*raw).get_format = Some(hw::get_format);
-                    (*raw).opaque = hw::opaque_for(kind);
+                    hw_format = kind.pixel_format() as i32;
                     // Fixed-size surface pools must cover the frames the consumer holds.
                     // Copied frames give their surface back at once.
                     (*raw).extra_hw_frames = if gpu { prefs.frames_held as i32 } else { 0 };
@@ -292,7 +489,12 @@ fn open_decoder(
                 break;
             }
             // The most preferred device's reason explains the most.
-            reason.get_or_insert_with(|| format!("{} device unavailable", kind.name()));
+            reason.get_or_insert_with(|| {
+                Fallback::new(
+                    FallbackCause::NoDevice,
+                    format!("{} device unavailable", kind.name()),
+                )
+            });
         }
     }
 
@@ -303,13 +505,26 @@ fn open_decoder(
     } else {
         software_threads(prefs)
     };
+    let tags: Box<[PacketTag]> = (0..damage::tags_for(threads))
+        .map(|_| PacketTag::new(hw_format))
+        .collect();
+    // SAFETY: the context is not open yet. The tags outlive it: it is dropped before them,
+    // here when opening fails and in the `Decoder` otherwise.
+    unsafe { (*raw).opaque = &raw const tags[0] as *mut c_void };
+    // SAFETY: as above. Without the flag, pictures keep up to 63 columns at the left that the
+    // stream hides, so that rows start where processors like them to.
+    unsafe {
+        (*raw).max_pixels = MAX_PIXELS;
+        (*raw).flags |= ffi::AV_CODEC_FLAG_UNALIGNED as i32;
+    }
     ctx.set_threading(ffmpeg_next::codec::threading::Config {
         kind: ffmpeg_next::codec::threading::Type::Frame,
         count: threads as usize,
     });
     let inner = ctx
         .decoder()
-        .video()
+        .open_as(decoder)
+        .and_then(|d| d.video())
         .map_err(|e| ff_err("open decoder", e))?;
     Ok((
         Decoder {
@@ -318,6 +533,7 @@ fn open_decoder(
             gpu_frames,
             threads,
             format,
+            tags,
         },
         reason,
     ))
@@ -345,7 +561,7 @@ fn decode_device(
     kind: HwDeviceKind,
     prefs: &DecodePreferences,
     format: Option<FormatKey>,
-    reason: &mut Option<String>,
+    reason: &mut Option<Fallback>,
 ) -> Option<(HwDevice, bool)> {
     let Some(consumer) = prefs.device.as_deref() else {
         return HwDevice::open(kind)
@@ -364,10 +580,14 @@ fn decode_device(
     };
     log_unshared_once(&why);
     let own = HwDevice::open(kind).filter(|d| !format.is_some_and(|f| hw::was_rejected(d.key, f)));
-    *reason = Some(match &own {
-        Some(_) => format!("{why}; decoding on a separate device, frames copied to memory"),
-        None => format!("{why}; decoding in software"),
-    });
+    let instead = match &own {
+        Some(_) => "decoding on a separate device, frames copied to memory",
+        None => "decoding in software",
+    };
+    *reason = Some(Fallback::new(
+        FallbackCause::NotShared,
+        format!("{why}; {instead}"),
+    ));
     own.map(|d| (d, frames_may_stay_on_gpu(prefs.keep_on_gpu, true, false)))
 }
 
@@ -375,8 +595,8 @@ fn decode_device(
 fn log_unshared_once(why: &str) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "framecut: hardware decoders can't use the renderer's GPU device ({why}); \
+        ::log::warn!(
+            "hardware decoders can't use the renderer's GPU device ({why}); \
              they decode on a separate device with frames copied to memory, or in software"
         );
     }
@@ -388,8 +608,8 @@ impl FfmpegVideoSession {
         stream: u32,
         prefs: &DecodePreferences,
     ) -> Result<FfmpegVideoSession, MediaError> {
-        let interrupt = Box::new(Interrupt::default());
-        let mut input = open_input_for_decoding_with(path, Some(interrupt.callback()))?;
+        let interrupt = Arc::new(Interrupt::default());
+        let mut input = open_input_for_decoding_with(path, Some(Interrupt::callback(&interrupt)))?;
         let index = stream as usize;
         let st = input
             .stream(index)
@@ -397,24 +617,32 @@ impl FfmpegVideoSession {
                 file: path.into(),
                 index: stream,
             })?;
-        if st.parameters().medium() != ffmpeg_next::media::Type::Video {
+        let params = st.parameters();
+        // SAFETY: parameters of a stream of an open input.
+        if unsafe { raw::media_type(params.as_ptr()) } != raw::VIDEO {
             return Err(MediaError::Unsupported(format!(
                 "stream {stream} is not video"
             )));
         }
         let tb = convert::time_base(st.time_base().into())
             .ok_or_else(|| MediaError::Unsupported("stream has no time base".into()))?;
+        // SAFETY: as above.
+        let (sets, container_color) = unsafe {
+            let par = &*params.as_ptr();
+            (extradata(par).to_vec(), convert::codecpar_color(par))
+        };
         discard_other_streams(&mut input, index);
 
         let try_hw = prefs.hardware != HardwarePreference::Avoid;
-        let (decoder, reason) = open_decoder(&input, index, prefs, try_hw)?;
+        let (mut decoder, reason) = open_decoder(&input, index, prefs, try_hw)?;
         if prefs.hardware == HardwarePreference::Require && decoder.hw.is_none() {
             return Err(MediaError::PathUnavailable {
                 path: "hardware decode",
-                reason: reason.unwrap_or_else(|| "no device".into()),
+                reason: reason.map_or_else(|| "no device".into(), |r| r.detail),
             });
         }
         let info = session_info(&decoder, prefs.keep_on_gpu, reason);
+        let strict = (prefs.damage == DamagePolicy::Report).then(|| Strict::new(&mut decoder));
         Ok(FfmpegVideoSession {
             path: path.to_path_buf(),
             input,
@@ -425,238 +653,599 @@ impl FfmpegVideoSession {
             info,
             verified: false,
             draining: false,
-            seek_target: None,
-            preroll: Preroll::default(),
+            seek: None,
             pending: None,
             packet: ffmpeg_next::Packet::empty(),
+            ahead: Ahead::Nothing,
+            extradata: sets,
             new_extradata: None,
+            container_color,
             counters: DecodeCounters::default(),
             reposition: None,
             broken: false,
-            last_pts: None,
-            skip_through: None,
+            rewind: false,
+            key_shift: None,
+            start: None,
+            after: None,
+            untimed: false,
+            gave_up: false,
+            place: None,
+            strict,
+            held: None,
             interrupt,
             #[cfg(test)]
             cancel_after: None,
         })
     }
 
+    /// Reads the next packet of our stream into `ahead`, unless something is there already.
+    ///
+    /// Stops with [`MediaError::Cancelled`] before a read once `control` is cancelled. When a
+    /// read is interrupted half way, or fails, the place in the stream is lost.
+    fn read(&mut self, control: &DecodeControl) -> Result<(), MediaError> {
+        while matches!(self.ahead, Ahead::Nothing) {
+            control.check()?;
+            let (read, fired) = {
+                let armed = Armed::new(&self.interrupt, control);
+                let read = read_packet(&mut self.packet, &mut self.input);
+                (read, armed.fired())
+            };
+            if fired {
+                self.lose_place();
+                return Err(MediaError::Cancelled);
+            }
+            if let Some(code) = io_failure(&mut self.input) {
+                self.lose_place();
+                return Err(ff_err("read packet", av_err(code)));
+            }
+            self.ahead = match read {
+                Ok(()) if self.packet.stream() != self.stream => continue,
+                Ok(()) => {
+                    // SAFETY: the packet just read.
+                    let packet = unsafe { &*self.packet.as_ptr() };
+                    if let Some(s) = &mut self.strict {
+                        s.reading.note(packet);
+                    }
+                    if let Some(sets) = packet_extradata(&self.packet) {
+                        // The demuxer says so once, and this packet may never be sent.
+                        self.new_extradata = Some(sets.to_vec());
+                    }
+                    if damage::is_empty(packet) {
+                        continue;
+                    }
+                    Ahead::Packet
+                }
+                Err(ffmpeg_next::Error::Eof) => Ahead::End,
+                Err(e @ ffmpeg_next::Error::InvalidData) => Ahead::Unreadable(e.to_string()),
+                Err(e) => {
+                    self.lose_place();
+                    return Err(ff_err("read packet", e));
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Whether the open decoder would decode a stream of its own codec and format as one
+    /// opened for it does, given what decoders keep: parameter sets, and what the container
+    /// said about color and the order of pictures.
+    fn takes(&self, par: &ffi::AVCodecParameters, color: RawColor) -> bool {
+        use ffi::AVCodecID as Id;
+        // SAFETY: the open decoder's context.
+        let ctx = unsafe { &*self.decoder.inner.as_ptr() };
+        let new = extradata(par);
+        // SAFETY: live parameters.
+        let id = unsafe { raw::codec_id(par) };
+        let one_of = |ids: &[Id]| ids.iter().any(|&i| i as i32 == id);
+        let same_sets = new == self.extradata;
+        // Of the decoders FFmpeg has, these take new parameter sets with a packet. Without
+        // any, the stream's packets may not even be framed like the last one's.
+        let takes_sets = one_of(&[Id::AV_CODEC_ID_H264, Id::AV_CODEC_ID_HEVC]);
+        if !same_sets && (!takes_sets || new.is_empty()) {
+            return false;
+        }
+        // H.264 needn't say how many pictures it reorders; the decoder then starts from the
+        // container's word and drops pictures until it knows better.
+        if par.video_delay > ctx.has_b_frames {
+            return false;
+        }
+        // These say what their colors are with every keyframe, even that they are unknown.
+        // Other decoders keep the container's tags, or the last stream's, for a stream that
+        // says nothing, and there is no way to take them back (each decoding thread has its
+        // own). Then both must come out the same: the same containers' tags, with streams
+        // that say the same, or that say what the container does.
+        let says = one_of(&[
+            Id::AV_CODEC_ID_HEVC,
+            Id::AV_CODEC_ID_PRORES,
+            Id::AV_CODEC_ID_AV1,
+        ]);
+        // SAFETY: as above.
+        let kept = unsafe { convert::context_color(ctx) };
+        says || color == self.container_color
+            && (same_sets && !new.is_empty() || self.place.is_some() && kept == color)
+    }
+
+    /// The parameter sets in the input's header.
+    fn header_parameter_sets(&self) -> Vec<u8> {
+        self.input.stream(self.stream).map_or(Vec::new(), |st| {
+            let params = st.parameters();
+            // SAFETY: parameters of a stream of an open input.
+            extradata(unsafe { &*params.as_ptr() }).to_vec()
+        })
+    }
+
+    /// After opening an input: sends its parameter sets with the next packet, if the decoder
+    /// was given others last.
+    fn renew_parameter_sets(&mut self) {
+        let sets = self.header_parameter_sets();
+        self.new_extradata = (sets != self.extradata && !sets.is_empty()).then_some(sets);
+    }
+
+    /// Sends the packet in `ahead`, which stays there while the decoder takes no more.
+    fn send(&mut self, skipped: &mut u32) -> Result<(), MediaError> {
+        if let Some(data) = &self.new_extradata
+            && packet_extradata(&self.packet).is_none()
+        {
+            // SAFETY: side data of exactly `data.len()` bytes, owned by the packet.
+            unsafe {
+                let sd = ffi::av_packet_new_side_data(
+                    self.packet.as_mut_ptr(),
+                    ffi::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
+                    data.len(),
+                );
+                if sd.is_null() {
+                    return Err(ff_err("send packet", "out of memory"));
+                }
+                ptr::copy_nonoverlapping(data.as_ptr(), sd, data.len());
+            }
+        }
+        if let Some(s) = &mut self.strict {
+            // SAFETY: a packet read before.
+            let packet = unsafe { &*self.packet.as_ptr() };
+            let tag = s.pictures.sending(packet, &self.decoder.tags);
+            self.decoder.tag_packets(tag);
+        }
+        // SAFETY: valid decoder and packet.
+        let r = unsafe { ffi::avcodec_send_packet(self.decoder.ptr(), self.packet.as_ptr()) };
+        self.collect_tags();
+        if r == AVERROR_EAGAIN {
+            // It had no frame to give either, which FFmpeg rules out.
+            return Err(ff_err("send packet", "the decoder takes and gives nothing"));
+        }
+        // Any other error is about decoding: the packet was taken.
+        self.ahead = Ahead::Nothing;
+        if let Some(sent) = self.new_extradata.take() {
+            self.extradata = sent;
+        }
+        if r < 0 {
+            return self.skip_damage("send packet", r, skipped);
+        }
+        self.counters.packets += 1;
+        Ok(())
+    }
+
     /// Receives one decoded frame, reading packets as needed. `None` at end of stream.
     ///
-    /// Stops with [`MediaError::Cancelled`] before reading a packet once `control` is
-    /// cancelled, holding nothing: the next call goes on. A read interrupted half way marks
-    /// the input broken (see [`FfmpegVideoSession::restore`]).
+    /// Stops with [`MediaError::Cancelled`] once `control` is cancelled (see
+    /// [`FfmpegVideoSession::read`]); the next call goes on.
+    ///
+    /// Damaged packets and frames are skipped. With [`DamagePolicy::Report`] they are
+    /// reported once every picture shown before them was returned.
     fn receive(&mut self, control: &DecodeControl) -> Result<Option<OwnedFrame>, MediaError> {
+        if let Some(frame) = self.held.take() {
+            return Ok(Some(frame));
+        }
         let frame = OwnedFrame::alloc();
         let mut skipped = 0;
         loop {
             // SAFETY: valid open decoder and frame.
             let r = unsafe { ffi::avcodec_receive_frame(self.decoder.ptr(), frame.0) };
+            self.collect_tags();
             if r == 0 {
                 self.counters.frames += 1;
                 #[cfg(test)]
                 self.count_down();
+                let ticks = best_ts(frame.get()).or(self.after);
+                self.untimed |= ticks.is_none();
+                let ticks = ticks.unwrap_or(0);
+                self.after = Some(ticks.saturating_add(frame.get().duration.max(1)));
+                // SAFETY: our own frame.
+                unsafe { (*frame.0).pts = ticks };
+                let found = self
+                    .strict
+                    .as_mut()
+                    .and_then(|s| s.pictures.picture(frame.get()));
+                if let Some(found) = found {
+                    self.held = Some(frame);
+                    return Err(found.error(self.stream, self.tb));
+                }
                 return Ok(Some(frame));
             }
-            if r == ffi::AVERROR_EOF {
-                return Ok(None);
-            }
-            if r == ffi::AVERROR_INVALIDDATA && skipped < MAX_SKIPPED {
-                // A damaged frame (frame threads report it here): go on with the next.
-                skipped += 1;
-                continue;
+            if r == ffi::AVERROR_EOF || (r == AVERROR_EAGAIN && self.draining) {
+                return match self.strict.as_mut().and_then(|s| s.pictures.end()) {
+                    Some(found) => Err(found.error(self.stream, self.tb)),
+                    None => Ok(None),
+                };
             }
             if r != AVERROR_EAGAIN {
-                return Err(ff_err("decode", av_err(r)));
+                // Frame threads report a damaged packet here.
+                self.skip_damage("decode", r, &mut skipped)?;
+                continue;
             }
-            if self.draining {
-                return Ok(None);
-            }
-            // Feed the next packet of our stream. Stopping before a read holds nothing back:
-            // every packet read was sent.
-            loop {
-                control.check()?;
-                let read = {
-                    let _armed = Armed::new(&self.interrupt, control);
-                    read_packet(&mut self.packet, &mut self.input)
-                };
-                match read {
-                    Ok(()) => {
-                        if self.packet.stream() != self.stream {
-                            continue;
-                        }
-                        if let Some(data) = self.new_extradata.take() {
-                            // SAFETY: side data of exactly `data.len()` bytes, owned by the packet.
-                            unsafe {
-                                let sd = ffi::av_packet_new_side_data(
-                                    self.packet.as_mut_ptr(),
-                                    ffi::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
-                                    data.len(),
-                                );
-                                if !sd.is_null() {
-                                    std::ptr::copy_nonoverlapping(data.as_ptr(), sd, data.len());
-                                }
-                            }
-                        }
-                        // SAFETY: valid decoder and packet.
-                        let s = unsafe {
-                            ffi::avcodec_send_packet(self.decoder.ptr(), self.packet.as_ptr())
-                        };
-                        if s == ffi::AVERROR_INVALIDDATA && skipped < MAX_SKIPPED {
-                            // A damaged packet: skip it.
-                            skipped += 1;
-                            continue;
-                        }
-                        if s < 0 && s != AVERROR_EAGAIN {
-                            return Err(ff_err("send packet", av_err(s)));
-                        }
-                        if s >= 0 {
-                            self.counters.packets += 1;
-                        }
-                        break;
+            control.check()?;
+            self.read(control)?;
+            match std::mem::take(&mut self.ahead) {
+                Ahead::Nothing => {}
+                Ahead::Packet => {
+                    self.ahead = Ahead::Packet;
+                    self.send(&mut skipped)?;
+                }
+                Ahead::End => {
+                    if let Some(s) = &mut self.strict
+                        && let Some(found) = s.reading.cut_short(&self.input, self.stream)
+                    {
+                        s.pictures.add(found);
                     }
-                    Err(ffmpeg_next::Error::Eof) => {
-                        // SAFETY: a null packet starts draining.
-                        unsafe { ffi::avcodec_send_packet(self.decoder.ptr(), ptr::null()) };
-                        self.draining = true;
-                        break;
-                    }
-                    Err(ffmpeg_next::Error::Exit) if control.is_cancelled() => {
-                        // Interrupted inside the read: where the demuxer stands is unknown.
-                        self.mark_broken();
-                        return Err(MediaError::Cancelled);
-                    }
-                    Err(e) => return Err(ff_err("read packet", e)),
+                    self.drain();
+                }
+                Ahead::Unreadable(why) => {
+                    let Some(s) = &mut self.strict else {
+                        return Err(ff_err("read packet", why));
+                    };
+                    // Everything read before is shown first.
+                    s.pictures.add(s.reading.unreadable(why));
+                    self.drain();
                 }
             }
         }
     }
 
-    /// The input is in an unknown state (a read or seek interrupted half way): reopen it
-    /// before decoding on, and find the place again. Within a seek, the seek starts over;
-    /// after sequential reading, the frame after the last one returned is found by seeking
-    /// to that frame and not returning it again.
-    fn mark_broken(&mut self) {
-        self.broken = true;
-        if self.reposition.is_some() {
-            return;
+    /// Nothing is left to send: the decoder gives out what it still holds.
+    fn drain(&mut self) {
+        // SAFETY: valid decoder; a null packet starts draining.
+        unsafe { ffi::avcodec_send_packet(self.decoder.ptr(), ptr::null()) };
+        self.draining = true;
+        if let Some(s) = &mut self.strict {
+            s.pictures.draining();
         }
-        if self.seek_target.is_none()
-            && let Some(last) = self.last_pts
-        {
-            self.seek_target = Some(last);
-            self.skip_through = Some(last);
-        }
-        self.preroll = Preroll::default();
-        self.pending = None;
-        self.reposition = Some(match self.seek_target {
-            Some(t) => t.to_ticks(self.tb, Rounding::Down),
-            None => self.stream_start(),
-        });
     }
 
-    /// The stream's first timestamp, in its ticks (0 when unknown).
-    fn stream_start(&self) -> i64 {
-        self.input
-            .stream(self.stream)
-            .map(|s| s.start_time())
-            .filter(|&t| t != NOPTS)
-            .unwrap_or(0)
+    /// After a call into the decoder: which packets it skipped slices of.
+    fn collect_tags(&mut self) {
+        if let Some(s) = &mut self.strict {
+            s.pictures.collect(&self.decoder.tags);
+        }
+    }
+
+    /// The decoder returned `code` for a packet. Damage is skipped (and noted, where it is to
+    /// be reported), unless it goes on and on; everything else is an error.
+    fn skip_damage(&mut self, what: &str, code: i32, skipped: &mut u32) -> Result<(), MediaError> {
+        if let Some(loss) = self.lost_device() {
+            // Hardware decoders fail with the codes damaged packets have.
+            self.lose_place();
+            return Err(ff_err(what, loss));
+        }
+        if !damage::is_damage(code) {
+            self.lose_place();
+            return Err(ff_err(what, av_err(code)));
+        }
+        *skipped += 1;
+        if let Some(s) = &mut self.strict {
+            s.pictures.refused(av_err(code));
+        }
+        if *skipped <= MAX_SKIPPED {
+            return Ok(());
+        }
+        let pictures = self.strict.as_mut().map(|s| &mut s.pictures);
+        let found = match pictures {
+            Some(p) => p.give_up().or_else(|| {
+                self.gave_up = true;
+                p.doubt()
+            }),
+            None => {
+                self.gave_up = true;
+                None
+            }
+        };
+        Err(match found {
+            Some(found) => found.error(self.stream, self.tb),
+            None => ff_err(what, av_err(code)),
+        })
+    }
+
+    /// Why the consumer's device stopped working, when pictures are decoded in hardware.
+    fn lost_device(&self) -> Option<DeviceLoss> {
+        self.decoder.hw.as_ref()?;
+        self.prefs.device.as_deref()?.lost()
+    }
+
+    /// Empties the decoder: decoding goes on somewhere else (at `ticks`, if known).
+    fn flush(&mut self, ticks: Option<i64>) {
+        // SAFETY: valid decoder.
+        unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
+        self.draining = false;
+        self.held = None;
+        self.pending = None;
+        (self.after, self.untimed) = (None, false);
+        self.ahead = Ahead::Nothing;
+        if let Some(s) = &mut self.strict {
+            s.pictures.reset();
+            s.reading.restart(ticks);
+        }
+    }
+
+    /// The input is in an unknown state (a read or seek interrupted half way, or failed): it
+    /// is reopened before decoding on, and the place found again.
+    fn lose_place(&mut self) {
+        self.broken = true;
+        self.start_over();
+    }
+
+    /// Decodes again what was decoded for nothing: a seek starts over; after sequential
+    /// reading, the frame after the last one returned is found again; before any frame, the
+    /// file is opened again, which is the one way to its very start in every container.
+    fn start_over(&mut self) {
+        let goal = match (&self.seek, self.place) {
+            (Some(s), _) => s.goal,
+            (None, Some(place)) => Goal::After(place),
+            (None, None) => {
+                self.rewind = true;
+                return;
+            }
+        };
+        self.start_seek(goal);
     }
 
     /// Brings the demuxer where decoding must go on: reopens a broken input, then makes the
-    /// seek asked for or cut short. Cancellable; what isn't done yet stays to do.
+    /// seek asked for or cut short, and makes sure that it landed early enough. Cancellable;
+    /// what isn't done yet stays to do, also after an error.
     fn restore(&mut self, control: &DecodeControl) -> Result<(), MediaError> {
-        if self.broken {
-            control.check()?;
-            let callback = self.interrupt.callback();
-            let opened = {
-                let _armed = Armed::new(&self.interrupt, control);
-                open_input_for_decoding_with(&self.path, Some(callback))
+        loop {
+            if self.broken || self.rewind {
+                self.reopen(control)?;
+            }
+            if let Some(ticks) = self.reposition {
+                if !self.seek_ticks(ticks, control)? {
+                    // Some containers can't seek to before their first packet, and some
+                    // files can't be sought in at all.
+                    self.go_to_start();
+                    continue;
+                }
+                self.reposition = None;
+            }
+            let Some(Seek {
+                goal,
+                landing: None,
+                ..
+            }) = self.seek
+            else {
+                return Ok(());
             };
-            let mut input = match opened {
-                Ok(i) => i,
-                Err(_) if control.is_cancelled() => return Err(MediaError::Cancelled),
-                Err(e) => return Err(e),
+            // The first packet tells where the seek landed. Demuxers look for the target
+            // among decode times, or among keyframes by when they are decoded, and with
+            // B-frames a keyframe is decoded well before it is shown.
+            self.read(control)?;
+            let mut landing = Landing {
+                pts: None,
+                ticks: None,
             };
-            discard_other_streams(&mut input, self.stream);
-            self.input = input;
-            self.broken = false;
-            // SAFETY: valid decoder; it held packets of the closed input.
-            unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
-            self.draining = false;
+            if let Ahead::Packet = self.ahead {
+                // SAFETY: the packet just read.
+                let p = unsafe { &*self.packet.as_ptr() };
+                landing.pts = convert::ts(p.pts, self.tb);
+                landing.ticks = [p.pts, p.dts].into_iter().filter(|&t| t != NOPTS).min();
+                self.landed_on_key();
+            }
+            let late = landing.pts.is_some_and(|t| goal.is_late(t));
+            if let Some(s) = &mut self.seek {
+                s.landing = Some(landing);
+                if s.from_start {
+                    self.start = landing.ticks;
+                }
+            }
+            if !late || !self.go_back() {
+                return Ok(());
+            }
         }
-        if let Some(ticks) = self.reposition {
-            self.seek_ticks(ticks, control)?;
-            self.reposition = None;
+    }
+
+    /// Opens the file again after its input broke.
+    fn reopen(&mut self, control: &DecodeControl) -> Result<(), MediaError> {
+        control.check()?;
+        let callback = Interrupt::callback(&self.interrupt);
+        let (opened, fired) = {
+            let armed = Armed::new(&self.interrupt, control);
+            let opened = open_input_for_decoding_with(&self.path, Some(callback));
+            (opened, armed.fired())
+        };
+        if fired {
+            // Even one that opened may have only part of its index.
+            return Err(MediaError::Cancelled);
         }
+        let mut input = opened?;
+        let same = input.stream(self.stream).is_some_and(|st| {
+            // SAFETY: parameters of a stream of an open input, and the open decoder.
+            let same_codec = unsafe {
+                raw::codec_id(st.parameters().as_ptr())
+                    == raw::context_codec_id(&*self.decoder.inner.as_ptr())
+            };
+            same_codec && convert::time_base(st.time_base().into()) == Some(self.tb)
+        });
+        if !same {
+            return Err(ff_err(
+                &format!("reopen {}", self.path.display()),
+                "the file changed",
+            ));
+        }
+        discard_other_streams(&mut input, self.stream);
+        self.input = input;
+        self.broken = false;
+        self.rewind = false;
+        // The decoder held packets of the closed input.
+        self.flush(None);
+        self.renew_parameter_sets();
         Ok(())
+    }
+
+    /// The seek landed too late for its goal: plans one that lands on an earlier keyframe,
+    /// unless this one is the first of the stream.
+    fn go_back(&mut self) -> bool {
+        let start = self.first_indexed().or(self.start);
+        let further = Time::from_seconds(FURTHER_BACK).to_ticks(self.tb, Rounding::Up);
+        let Some(s) = self.seek.as_mut().filter(|s| !s.from_start) else {
+            return false;
+        };
+        let Some(landing) = s.landing else {
+            return false;
+        };
+        let at_start = |t: i64| start.is_some_and(|first| t <= first);
+        s.stuck = match (landing.ticks, s.earliest) {
+            (Some(t), _) if at_start(t) => return false,
+            (Some(t), None) => {
+                s.earliest = Some(t);
+                0
+            }
+            (Some(t), Some(e)) if t < e => {
+                s.earliest = Some(t);
+                0
+            }
+            _ => s.stuck + 1,
+        };
+        if s.stuck >= MAX_STUCK_SEEKS {
+            self.go_to_start();
+            return true;
+        }
+        let back = match s.tries {
+            0 => 1,
+            n => further.saturating_mul(1 << (n - 1).min(16)),
+        };
+        s.tries = s.tries.saturating_add(1);
+        s.asked = landing
+            .ticks
+            .map_or(s.asked, |t| t.min(s.asked))
+            .saturating_sub(back);
+        self.reposition = Some(s.asked);
+        (s.landing, s.decoded, s.last, s.seen) = (None, false, None, 0);
+        true
+    }
+
+    /// Makes the seek decode from the very start of the stream, where opening the file goes.
+    fn go_to_start(&mut self) {
+        if let Some(s) = &mut self.seek {
+            s.from_start = true;
+            (s.landing, s.decoded, s.last, s.seen) = (None, false, None, 0);
+        }
+        self.reposition = None;
+        self.broken = true;
+    }
+
+    /// The decode time of the stream's first packet, if the container lists them all.
+    fn first_indexed(&self) -> Option<i64> {
+        // SAFETY: an open input and its stream; the entry is read before any other call.
+        unsafe {
+            let ctx = self.input.as_ptr();
+            if !damage::complete_index(&self.input) || self.stream >= (*ctx).nb_streams as usize {
+                return None;
+            }
+            let st = *(*ctx).streams.add(self.stream);
+            let first = ffi::avformat_index_get_entry(st, 0);
+            (!first.is_null()).then(|| (*first).timestamp)
+        }
     }
 
     /// Next decoded frame as a `VideoFrame`, checking the decode path on the first frame.
     fn decode_one(&mut self, control: &DecodeControl) -> Result<Option<VideoFrame>, MediaError> {
-        let Some(frame) = self.receive(control)? else {
-            return Ok(None);
-        };
-        let hw_kind = HwDeviceKind::from_pixel_format(frame.get().format);
-
-        if !self.verified {
-            self.verified = true;
-            if let (Some(dev), None) = (&self.decoder.hw, hw_kind) {
-                // The device opened but this stream decoded in software (for example HEVC
-                // 4:2:2 on a GPU without that profile). Remember that for this device, then
-                // reopen with proper software threads.
-                if let Some(format) = self.decoder.format {
-                    hw::remember_rejected(dev.key, format);
+        loop {
+            let frame = match self.receive(control) {
+                Err(MediaError::Damaged { kind, .. })
+                    if kind != DamageKind::EndsEarly
+                        && self.decoder.hw.is_some()
+                        && self.prefs.hardware == HardwarePreference::Prefer =>
+                {
+                    // Or the device was too busy, or failed: a software decoder says whether
+                    // it is the file.
+                    self.start_over();
+                    self.reopen_software(Fallback::new(FallbackCause::Failed, REFUSED))?;
+                    self.restore(control)?;
+                    continue;
                 }
-                if self.prefs.hardware == HardwarePreference::Require {
-                    return Err(MediaError::PathUnavailable {
-                        path: "hardware decode",
-                        reason: REJECTED.into(),
-                    });
-                }
-                let resume = convert::time(best_ts(frame.get()), self.tb)?;
-                drop(frame);
-                self.reopen_software(REJECTED)?;
-                // Decode again in software from the same place. Inside a seek, the caller's
-                // loop goes on looking for its original target. Otherwise the caller asked for
-                // exactly this frame: make it the target and let `next_frame` find it, which
-                // also clears the target. (Returning the first frame after the seek left the
-                // target set, and the next call went back and returned that frame again.)
-                // The new seek is state, so a cancellation from here on is picked up again by
-                // the next call; it never counts as a rejection.
-                let inside_seek = self.seek_target.is_some();
-                self.start_seek(self.seek_target.unwrap_or(resume));
+                frame => frame?,
+            };
+            let Some(frame) = frame else {
+                return Ok(None);
+            };
+            let Some(frame) = self.check_path(frame)? else {
+                // What is left to do is state, so a cancellation or an error from here on is
+                // picked up again by the next call.
                 self.restore(control)?;
-                return if inside_seek {
-                    self.decode_one(control)
-                } else {
-                    self.next_inner(control)
-                };
-            }
+                continue;
+            };
+            return Ok(Some(self.to_video_frame(frame)?));
         }
-        Ok(Some(self.to_video_frame(frame, hw_kind)?))
     }
 
-    fn reopen_software(&mut self, reason: &str) -> Result<(), MediaError> {
-        let (decoder, _) = open_decoder(&self.input, self.stream, &self.prefs, false)?;
+    /// Checks on the first frame that the stream is decoded the way it was opened for. `None`
+    /// when the GPU turned it down and a software decoder took over, which has to decode it
+    /// again from the same place.
+    fn check_path(&mut self, frame: OwnedFrame) -> Result<Option<OwnedFrame>, MediaError> {
+        if self.verified {
+            return Ok(Some(frame));
+        }
+        let hw_kind = HwDeviceKind::from_pixel_format(frame.get().format);
+        let (Some(dev), None) = (&self.decoder.hw, hw_kind) else {
+            self.verified = true;
+            return Ok(Some(frame));
+        };
+        if let Some(loss) = self.lost_device() {
+            // It turns everything down; the next one may be at its address.
+            drop(frame);
+            self.start_over();
+            return Err(ff_err("hardware decode", loss));
+        }
+        // The device opened but this stream decoded in software (for example HEVC 4:2:2 on a
+        // GPU without that profile). Remember that for this device, then decode again in
+        // software from the same place, with proper threads.
+        if let Some(format) = self.decoder.format {
+            hw::remember_rejected(dev.key, format);
+        }
+        drop(frame);
+        self.start_over();
+        if self.prefs.hardware == HardwarePreference::Require {
+            return Err(MediaError::PathUnavailable {
+                path: "hardware decode",
+                reason: REJECTED.into(),
+            });
+        }
+        self.reopen_software(Fallback::new(FallbackCause::Format, REJECTED))?;
+        Ok(None)
+    }
+
+    fn reopen_software(&mut self, reason: Fallback) -> Result<(), MediaError> {
+        let (mut decoder, _) = open_decoder(&self.input, self.stream, &self.prefs, false)?;
+        // It starts with the parameter sets in the container's header, the input goes on from
+        // the ones it brought last.
+        let last = std::mem::take(&mut self.extradata);
+        let last = self.new_extradata.take().unwrap_or(last);
+        self.extradata = self.header_parameter_sets();
+        self.new_extradata = (last != self.extradata).then_some(last);
+        self.strict = self.strict.is_some().then(|| Strict::new(&mut decoder));
+        self.held = None;
+        self.ahead = Ahead::Nothing;
         self.decoder = decoder;
-        self.info = session_info(&self.decoder, false, Some(reason.to_string()));
+        self.info = session_info(&self.decoder, false, Some(reason));
         self.verified = true;
         Ok(())
     }
 
-    fn to_video_frame(
-        &self,
-        frame: OwnedFrame,
-        hw_kind: Option<HwDeviceKind>,
-    ) -> Result<VideoFrame, MediaError> {
+    fn to_video_frame(&self, frame: OwnedFrame) -> Result<VideoFrame, MediaError> {
         let f = frame.get();
-        let pts = convert::time(best_ts(f), self.tb)?;
+        let hw_kind = HwDeviceKind::from_pixel_format(f.format);
+        let pts = convert::time(f.pts, self.tb)?;
         let duration = (f.duration > 0)
             .then(|| Time::checked_from_ticks(f.duration, self.tb).ok())
             .flatten();
         let (width, height) = (f.width.max(0) as u32, f.height.max(0) as u32);
+        let visible = visible(f);
         // SAFETY: a live frame; its color fields are read as numbers, not as enums.
         let color = unsafe { convert::frame_color_tags(frame.0) };
 
@@ -667,10 +1256,11 @@ impl FfmpegVideoSession {
                 }
                 // SAFETY: hardware frames carry a frames context describing the software layout.
                 let sw = unsafe {
-                    (*((*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext)).sw_format
+                    let frames = (*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext;
+                    read_enum(ptr::addr_of!((*frames).sw_format))
                 };
                 (
-                    convert::pixel_layout(sw),
+                    convert::pixel_layout(convert::pix_fmt(sw)),
                     FrameData::Gpu(Arc::new(FfmpegHwFrame::new(frame, kind))),
                 )
             }
@@ -688,12 +1278,12 @@ impl FfmpegVideoSession {
                 }
                 (
                     convert::pixel_layout(convert::pix_fmt(cpu.get().format)),
-                    FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(cpu))),
+                    FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(cpu)?)),
                 )
             }
             None => (
                 convert::pixel_layout(convert::pix_fmt(f.format)),
-                FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(frame))),
+                FrameData::Cpu(Arc::new(FfmpegCpuFrame::new(frame)?)),
             ),
         };
         Ok(VideoFrame {
@@ -702,138 +1292,299 @@ impl FfmpegVideoSession {
             duration,
             width,
             height,
-            visible: Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
+            visible,
             layout,
             color,
             data,
         })
     }
 
-    /// Moves the demuxer to the keyframe at or before `ticks` and empties the decoder.
-    /// Callers keep the seek in `reposition` until this succeeds, so a cancelled one is made
-    /// by the next call.
-    fn seek_ticks(&mut self, ticks: i64, control: &DecodeControl) -> Result<(), MediaError> {
+    /// Moves the demuxer to the keyframe at or before `ticks` and empties the decoder, or says
+    /// that the container can't go there. Callers keep the seek in `reposition` until this
+    /// succeeds, so a cancelled one is made by the next call.
+    fn seek_ticks(&mut self, ticks: i64, control: &DecodeControl) -> Result<bool, MediaError> {
         control.check()?;
-        let r = {
-            let _armed = Armed::new(&self.interrupt, control);
+        let (r, fired) = {
+            let armed = Armed::new(&self.interrupt, control);
             // SAFETY: valid format context and stream index.
-            unsafe {
+            let r = unsafe {
                 ffi::av_seek_frame(
                     self.input.as_mut_ptr(),
                     self.stream as i32,
                     ticks,
                     ffi::AVSEEK_FLAG_BACKWARD,
                 )
-            }
+            };
+            (r, armed.fired())
         };
-        if r < 0 {
-            if control.is_cancelled() {
-                // Interrupted inside the seek: the input may be half way somewhere.
-                self.broken = true;
-                return Err(MediaError::Cancelled);
-            }
-            return Err(ff_err("seek", av_err(r)));
+        if fired {
+            // Interrupted inside the seek: the input may be half way somewhere.
+            self.broken = true;
+            return Err(MediaError::Cancelled);
         }
-        // SAFETY: valid decoder.
-        unsafe { ffi::avcodec_flush_buffers(self.decoder.ptr()) };
-        self.draining = false;
-        self.pending = None;
-        Ok(())
+        if let Some(code) = io_failure(&mut self.input) {
+            self.broken = true;
+            return Err(ff_err("seek", av_err(code)));
+        }
+        if r < 0 {
+            return Ok(false);
+        }
+        self.flush(Some(ticks));
+        Ok(true)
     }
 
     /// Turns a seek cut short toward `time` instead of starting over, and says whether it did:
     /// the same target; or, once the demuxer is placed and decoding forward, a target ahead
     /// of the old one by at most [`GO_ON_AHEAD`] (frames up to it are still to come), or
-    /// behind it but not passed yet (no frame after it decoded). A keyframe that turns out
-    /// to be shown after the new target is handled as for any seek.
+    /// behind it when the frame shown then is known to be the last one decoded or still to
+    /// come.
     fn go_on_toward(&mut self, time: Time) -> bool {
-        let Some(old) = self.seek_target else {
+        let Some(s) = &mut self.seek else {
             return false;
         };
-        if self.skip_through.is_some() {
+        let Goal::At(old) = s.goal else {
             return false;
-        }
+        };
         if time == old {
             return true;
         }
-        if self.broken || self.reposition.is_some() {
+        let Some(landing) = s.landing else {
             // Nothing decoded yet that a new seek wouldn't decode too.
             return false;
-        }
+        };
         let reachable = if time > old {
             (time - old).seconds() <= GO_ON_AHEAD
         } else {
-            self.preroll.last.as_ref().is_none_or(|l| l.pts <= time)
+            match &s.last {
+                Some(l) => l.pts <= time,
+                None => landing.pts.is_some_and(|t| t <= time),
+            }
         };
         if reachable {
-            self.seek_target = Some(time);
+            s.goal = Goal::At(time);
         }
         reachable
     }
 
-    /// Starts a seek to `time`: the frame displayed then comes next. The demuxer moves at the
-    /// next [`FfmpegVideoSession::restore`].
-    fn start_seek(&mut self, time: Time) {
-        self.seek_target = Some(time);
-        self.preroll = Preroll::default();
-        self.skip_through = None;
+    /// Starts a seek to `goal`, whose frame comes next. The demuxer moves at the next
+    /// [`FfmpegVideoSession::restore`].
+    fn start_seek(&mut self, goal: Goal) {
+        let seek = Seek::new(goal, self.tb);
+        self.reposition = Some(seek.asked);
+        self.seek = Some(seek);
         self.pending = None;
-        self.reposition = Some(time.to_ticks(self.tb, Rounding::Down));
+        self.rewind = false;
     }
 
-    /// The next frame, without the bookkeeping of [`VideoSession::next_frame_with`].
-    fn next_inner(&mut self, control: &DecodeControl) -> Result<Option<VideoFrame>, MediaError> {
-        self.restore(control)?;
-        if let Some(target) = self.seek_target {
+    // -- keyframes alone -------------------------------------------------------------------
+
+    /// The index entry of a keyframe that isn't hidden by an edit list: the last at or before
+    /// `ticks`, or the first after. Its time is when the picture is decoded or shown, which
+    /// differs between containers.
+    fn key_entry(&self, ticks: i64, after: bool) -> Option<i64> {
+        let (mut ticks, flags) = if after {
+            (ticks.checked_add(1)?, 0)
+        } else {
+            (ticks, ffi::AVSEEK_FLAG_BACKWARD)
+        };
+        // SAFETY: an open input and its stream; the entry is read before any other call.
+        unsafe {
+            let ctx = self.input.as_ptr();
+            // Where times may jump there is no index by time: FFmpeg lists the places it came
+            // by while it looked for a time, whatever pictures they hold.
+            let jumps = (*(*ctx).iformat).flags & ffi::AVFMT_TS_DISCONT != 0;
+            if jumps || self.stream >= (*ctx).nb_streams as usize {
+                return None;
+            }
+            let st = *(*ctx).streams.add(self.stream);
             loop {
-                match self.decode_one(control)? {
-                    None => {
-                        self.seek_target = None;
-                        return Ok(std::mem::take(&mut self.preroll).last);
+                let entry = ffi::avformat_index_get_entry_from_timestamp(st, ticks, flags);
+                let entry = entry.as_ref()?;
+                if entry.flags() & ffi::AVINDEX_DISCARD_FRAME == 0 {
+                    return Some(entry.timestamp);
+                }
+                if !after || entry.timestamp < ticks {
+                    return None;
+                }
+                ticks = entry.timestamp.checked_add(1)?;
+            }
+        }
+    }
+
+    /// The entry a packet has in the index, if it is a keyframe with one, and when it is shown.
+    fn key_of(&self, packet: &ffi::AVPacket) -> Option<(i64, i64)> {
+        if packet.flags & ffi::AV_PKT_FLAG_KEY == 0 || packet.pts == NOPTS {
+            return None;
+        }
+        let listed = |t: &i64| *t != NOPTS && self.key_entry(*t, false) == Some(*t);
+        let entry = [packet.dts, packet.pts].into_iter().find(listed)?;
+        Some((entry, packet.pts))
+    }
+
+    /// A seek landed on the packet in `ahead`: a keyframe tells how the index counts time.
+    fn landed_on_key(&mut self) {
+        // SAFETY: the packet just read.
+        let packet = unsafe { &*self.packet.as_ptr() };
+        if let Some((entry, shown)) = self.key_of(packet) {
+            self.key_shift = self.key_shift.max(shown.checked_sub(entry));
+        }
+    }
+
+    /// The entries of the keyframes around `time`.
+    fn key_entries(&self, time: Time) -> [Option<i64>; 2] {
+        let ticks = time.to_ticks(self.tb, Rounding::Down);
+        let ticks = ticks.saturating_sub(self.key_shift.unwrap_or(0));
+        [false, true].map(|after| self.key_entry(ticks, after))
+    }
+
+    /// About when the keyframe of an entry is shown.
+    fn key_time(&self, entry: i64) -> Option<Time> {
+        let shown = entry.checked_add(self.key_shift.unwrap_or(0))?;
+        convert::ts(shown, self.tb)
+    }
+
+    /// Decodes the keyframe nearest to `near` and nothing else: its packet, and then the
+    /// decoder is told that there are no more, so that it gives the picture out at once. The
+    /// decoder and the demuxer are left somewhere else than they were.
+    fn decode_key(
+        &mut self,
+        near: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        let [before, after] = self.key_entries(near);
+        let time = |entry: Option<i64>| entry.and_then(|e| self.key_time(e));
+        let around = Keyframes {
+            before: time(before),
+            after: time(after),
+        };
+        let nearest = around.nearest(near);
+        let entry = if nearest.is_some() && nearest == around.after {
+            after
+        } else {
+            before
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        if self.broken {
+            self.reopen(control)?;
+        }
+        // Demuxers find a keyframe by its time in the index or by about when it is shown, some
+        // pictures later. Just before the next one, both find this one.
+        let ask = match self.key_entry(entry, true) {
+            Some(next) => next - 1,
+            None => {
+                let group = self
+                    .key_entry(entry - 1, false)
+                    .map_or(0, |last| entry - last);
+                entry.saturating_add(group)
+            }
+        };
+        loop {
+            if !self.seek_ticks(ask, control)? {
+                return Ok(None);
+            }
+            self.read(control)?;
+            if !matches!(self.ahead, Ahead::Packet) {
+                return Ok(None);
+            }
+            // SAFETY: the packet just read.
+            if self.key_of(unsafe { &*self.packet.as_ptr() }).is_none() {
+                // Not a keyframe, or one that doesn't say when it is shown.
+                return Ok(None);
+            }
+            self.landed_on_key();
+            self.send(&mut 0)?;
+            if matches!(self.ahead, Ahead::Nothing) {
+                self.drain();
+            }
+            let Some(frame) = self.receive(control)? else {
+                // Damaged, or no picture without the ones before it.
+                return Ok(None);
+            };
+            let whole = frame.get().flags & ffi::AV_FRAME_FLAG_CORRUPT == 0
+                && frame.get().decode_error_flags == 0;
+            match self.check_path(frame)? {
+                Some(frame) if whole => return Ok(Some(self.to_video_frame(frame)?)),
+                Some(_) => return Ok(None),
+                // In software then.
+                None => {}
+            }
+        }
+    }
+
+    /// The next frame. Whatever stops it (a cancellation, damage, an error), what it had
+    /// left to do stays to do, and the next call goes on with it.
+    fn advance(&mut self, control: &DecodeControl) -> Result<Option<VideoFrame>, MediaError> {
+        self.restore(control)?;
+        loop {
+            let frame = match self.pending.take() {
+                Some(f) => Some(f),
+                None => match self.decode_one(control) {
+                    Err(_) if std::mem::take(&mut self.gave_up) && self.landed_too_late() => {
+                        self.restore(control)?;
+                        continue;
                     }
-                    Some(frame) if frame.pts <= target => self.preroll.last = Some(frame),
-                    Some(frame) => {
-                        // The seek landed on a keyframe shown after the target. Demuxers seek
-                        // by decode time, and with B-frames a keyframe is shown later than it
-                        // is decoded, so the frame on screen at the target is in the group
-                        // before: go back one keyframe and decode forward again. At the start
-                        // of the stream the seek lands on the same frame, which is then the
-                        // right one.
-                        let p = &mut self.preroll;
-                        if p.last.is_none()
-                            && p.retries < MAX_SEEK_RETRIES
-                            && p.landed.is_none_or(|l| frame.pts < l)
-                        {
-                            p.retries += 1;
-                            p.landed = Some(frame.pts);
-                            // Kept until made: a cancelled seek is made by the next call.
-                            let before = frame.pts.to_ticks(self.tb, Rounding::Down) - 1;
-                            self.reposition = Some(before);
-                            self.restore(control)?;
-                            continue;
-                        }
-                        self.seek_target = None;
-                        return Ok(match std::mem::take(&mut self.preroll).last {
-                            Some(l) => {
-                                self.pending = Some(frame);
-                                Some(l)
-                            }
-                            // Target is before the first frame: show the first frame.
-                            None => Some(frame),
-                        });
-                    }
+                    frame => frame?,
+                },
+            };
+            // Looked at only now: decoding may have started the seek over.
+            let Some(s) = &mut self.seek else {
+                match &frame {
+                    Some(f) => self.place = Some(Place::next(self.place, f.pts)),
+                    None => self.nothing_but_damage()?,
+                }
+                return Ok(frame);
+            };
+            if !s.decoded {
+                // Damage may have taken what came before, or everything there was.
+                let untimed = std::mem::take(&mut self.untimed);
+                let late = untimed || frame.as_ref().is_none_or(|f| s.goal.is_late(f.pts));
+                if late && self.go_back() {
+                    self.restore(control)?;
+                    continue;
+                }
+                if frame.is_none() {
+                    self.nothing_but_damage()?;
+                }
+            }
+            let Some(s) = &mut self.seek else { continue };
+            s.decoded = true;
+            match (s.goal, frame) {
+                (Goal::At(target), Some(f)) if f.pts <= target => s.last = Some(f),
+                (Goal::After(place), Some(f)) if f.pts < place.pts => {}
+                (Goal::After(place), Some(f)) if f.pts == place.pts && s.seen < place.passed => {
+                    s.seen += 1;
+                }
+                (_, frame) => {
+                    let last = s.last.take();
+                    self.seek = None;
+                    self.pending = frame;
+                    let Some(last) = last else {
+                        // What comes next, or (before the first frame) the first.
+                        continue;
+                    };
+                    self.place = Some(Place {
+                        pts: last.pts,
+                        passed: Place::ALL,
+                    });
+                    return Ok(Some(last));
                 }
             }
         }
-        if let Some(f) = self.pending.take() {
-            return Ok(Some(f));
+    }
+
+    /// Nothing was decoded since a seek landed: goes back further, if there is more.
+    fn landed_too_late(&mut self) -> bool {
+        self.seek.as_ref().is_some_and(|s| !s.decoded) && self.go_back()
+    }
+
+    /// At the end of the stream: an error when there was damage and not one picture.
+    fn nothing_but_damage(&mut self) -> Result<(), MediaError> {
+        match self.strict.as_mut().and_then(|s| s.pictures.doubt()) {
+            Some(found) => Err(found.error(self.stream, self.tb)),
+            None => Ok(()),
         }
-        self.decode_one(control)
     }
 
     /// Tests: counts a decoded picture toward a planned cancellation.
@@ -849,20 +1600,81 @@ impl FfmpegVideoSession {
     }
 }
 
-fn best_ts(f: &ffi::AVFrame) -> i64 {
-    if f.best_effort_timestamp != NOPTS {
-        f.best_effort_timestamp
-    } else if f.pts != NOPTS {
-        f.pts
-    } else {
-        0
+/// When a frame is shown, in stream ticks: its presentation time, or FFmpeg's guess where the
+/// container has none. (The guess turns to decode times for good once two frames share a
+/// time, so it isn't asked about frames that say.) `None` where neither knows.
+fn best_ts(f: &ffi::AVFrame) -> Option<i64> {
+    [f.pts, f.best_effort_timestamp]
+        .into_iter()
+        .find(|&t| t != NOPTS)
+}
+
+/// The part of a decoded picture that is to be seen. FFmpeg leaves out what a stream hides at
+/// the edges, but of pictures in a graphics card's memory only the right and the bottom: where
+/// such a one starts is up to who reads it (`av_frame_apply_cropping`).
+pub(crate) fn visible(f: &ffi::AVFrame) -> Rect {
+    let rest = |size: i32, from: usize| {
+        let size = size.max(0) as u32;
+        let from = u32::try_from(from).unwrap_or(size).min(size);
+        (from, size - from)
+    };
+    let (x, width) = rest(f.width, f.crop_left);
+    let (y, height) = rest(f.height, f.crop_top);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Whether a stream of this profile and pixel layout can be decoded by `ctx`, as far as is
+/// known. A hardware context reports its surface format; the stream's layout is in
+/// `sw_pix_fmt` then. A different layout would need another surface pool (or isn't decodable
+/// on the GPU at all), so it takes a new decoder.
+fn same_layout(ctx: &ffi::AVCodecContext, profile: i32, layout: i32) -> bool {
+    const NONE: i32 = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
+    // SAFETY: fields of a live context.
+    let (software, any) = unsafe {
+        (
+            read_enum(ptr::addr_of!(ctx.sw_pix_fmt)),
+            read_enum(ptr::addr_of!(ctx.pix_fmt)),
+        )
+    };
+    let old = if software != NONE { software } else { any };
+    let same = |a: i32, b: i32, unknown: i32| a == b || a == unknown || b == unknown;
+    same(profile, ctx.profile, ffi::AV_PROFILE_UNKNOWN) && same(layout, old, NONE)
+}
+
+/// A stream's parameter sets, as its container stores them.
+fn extradata(par: &ffi::AVCodecParameters) -> &[u8] {
+    match usize::try_from(par.extradata_size) {
+        // SAFETY: FFmpeg keeps `extradata_size` bytes there.
+        Ok(n) if n > 0 && !par.extradata.is_null() => unsafe {
+            std::slice::from_raw_parts(par.extradata, n)
+        },
+        _ => &[],
+    }
+}
+
+/// The parameter sets a packet brings for its decoder, if any.
+fn packet_extradata(packet: &ffmpeg_next::Packet) -> Option<&[u8]> {
+    let mut size = 0;
+    // SAFETY: a live packet, which owns its side data; `size` is how much there is.
+    unsafe {
+        let data = ffi::av_packet_get_side_data(
+            packet.as_ptr(),
+            ffi::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
+            &mut size,
+        );
+        (!data.is_null() && size > 0).then(|| std::slice::from_raw_parts(data, size))
     }
 }
 
 fn session_info(
     decoder: &Decoder,
     keep_on_gpu: bool,
-    fallback_reason: Option<String>,
+    fallback_reason: Option<Fallback>,
 ) -> VideoSessionInfo {
     // SAFETY: the codec pointer of an open context is valid.
     let name = unsafe {
@@ -891,7 +1703,8 @@ fn session_info(
 
 impl VideoSession for FfmpegVideoSession {
     fn switch_source(&mut self, path: &Path, stream: u32) -> Result<bool, MediaError> {
-        let mut input = open_input_for_decoding_with(path, Some(self.interrupt.callback()))?;
+        let callback = Interrupt::callback(&self.interrupt);
+        let mut input = open_input_for_decoding_with(path, Some(callback))?;
         let index = stream as usize;
         let st = input
             .stream(index)
@@ -904,46 +1717,22 @@ impl VideoSession for FfmpegVideoSession {
         };
         let params = st.parameters();
         // SAFETY: parameters of an open input and the decoder's open context.
-        let (compatible, extradata) = unsafe {
-            let par = &*params.as_ptr();
-            let ctx = &*self.decoder.inner.as_ptr();
-            // The new stream's profile and layout, which MOV headers often leave out.
-            let (profile, format) = if par.codec_id == ctx.codec_id {
-                format_key(&params, ctx.codec)
-                    .map_or((par.profile, par.format), |k| (k.profile, k.format))
-            } else {
-                (par.profile, par.format)
-            };
-            // A hardware context reports its surface format; the stream's layout is in
-            // `sw_pix_fmt` then. A different layout would need another surface pool (or
-            // isn't decodable on the GPU at all), so it takes a new decoder.
-            let layout = if ctx.sw_pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-                ctx.sw_pix_fmt
-            } else {
-                ctx.pix_fmt
-            } as i32;
-            let unknown = |v: i32, none: i32| v == none;
-            let none_fmt = ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
-            let same = par.codec_type == ffi::AVMediaType::AVMEDIA_TYPE_VIDEO
-                && par.codec_id == ctx.codec_id
-                && par.width == ctx.width
-                && par.height == ctx.height
-                && (unknown(profile, ffi::AV_PROFILE_UNKNOWN)
-                    || unknown(ctx.profile, ffi::AV_PROFILE_UNKNOWN)
-                    || profile == ctx.profile)
-                && (unknown(format, none_fmt) || unknown(layout, none_fmt) || format == layout);
-            let bytes = |p: *const u8, n: i32| -> &[u8] {
-                if p.is_null() || n <= 0 {
-                    &[]
-                } else {
-                    std::slice::from_raw_parts(p, n as usize)
-                }
-            };
-            let new = bytes(par.extradata, par.extradata_size);
-            let old = bytes(ctx.extradata, ctx.extradata_size);
-            (same, (new != old && !new.is_empty()).then(|| new.to_vec()))
-        };
-        if !compatible {
+        let (par, ctx) = unsafe { (&*params.as_ptr(), &*self.decoder.inner.as_ptr()) };
+        // SAFETY: as above.
+        let (medium, id) = unsafe { (raw::media_type(par), raw::codec_id(par)) };
+        if medium != raw::VIDEO || id != raw::context_codec_id(ctx) {
+            return Ok(false);
+        }
+        // The new stream's profile and layout, which MOV headers often leave out.
+        let format = format_key(&params, ctx.codec);
+        let (profile, layout) = format.map_or((par.profile, par.format), |k| (k.profile, k.format));
+        // SAFETY: as above.
+        let color = unsafe { convert::codecpar_color(par) };
+        if par.width != ctx.width
+            || par.height != ctx.height
+            || !same_layout(ctx, profile, layout)
+            || !self.takes(par, color)
+        {
             return Ok(false);
         }
         discard_other_streams(&mut input, index);
@@ -951,25 +1740,28 @@ impl VideoSession for FfmpegVideoSession {
         self.stream = index;
         self.tb = tb;
         self.path = path.to_path_buf();
-        self.new_extradata = extradata;
         let (num, den) = (tb.as_rational().num(), tb.as_rational().den());
-        // SAFETY: valid open decoder; drops references to the old stream's frames. The time
-        // base came from an AVRational, so it fits.
+        // Drops references to the old stream's frames.
+        self.flush(None);
+        self.renew_parameter_sets();
+        self.container_color = color;
+        // SAFETY: valid open decoder. The time base came from an AVRational, so it fits.
         unsafe {
-            ffi::avcodec_flush_buffers(self.decoder.ptr());
             (*self.decoder.ptr()).pkt_timebase = ffi::AVRational {
                 num: num as i32,
                 den: den as i32,
             };
         }
-        self.draining = false;
-        self.pending = None;
-        self.seek_target = None;
-        self.preroll = Preroll::default();
+        self.seek = None;
         self.reposition = None;
         self.broken = false;
-        self.last_pts = None;
-        self.skip_through = None;
+        self.rewind = false;
+        self.key_shift = None;
+        self.start = None;
+        self.place = None;
+        // The device may turn down this stream although it took the last one.
+        self.decoder.format = format;
+        self.verified = self.decoder.hw.is_none();
         Ok(true)
     }
 
@@ -995,7 +1787,7 @@ impl VideoSession for FfmpegVideoSession {
     fn seek_with(&mut self, time: Time, control: &DecodeControl) -> Result<(), MediaError> {
         control.check()?;
         if !self.go_on_toward(time) {
-            self.start_seek(time);
+            self.start_seek(Goal::At(time));
         }
         self.restore(control)
     }
@@ -1004,31 +1796,50 @@ impl VideoSession for FfmpegVideoSession {
         &mut self,
         control: &DecodeControl,
     ) -> Result<Option<VideoFrame>, MediaError> {
-        loop {
-            let result = self.next_inner(control);
-            match &result {
-                // Found again after the input was reopened: already returned.
-                Ok(Some(f)) if self.skip_through.is_some_and(|s| f.pts <= s) => {
-                    self.skip_through = None;
-                    continue;
-                }
-                Ok(Some(f)) => {
-                    self.last_pts = Some(f.pts);
-                    self.skip_through = None;
-                }
-                Ok(None) => self.skip_through = None,
-                Err(e) if e.is_cancelled() => {}
-                // A failed seek doesn't linger: seeking again starts over.
-                Err(_) => {
-                    self.seek_target = None;
-                    self.preroll = Preroll::default();
-                    self.skip_through = None;
-                }
-            }
-            return result;
+        self.advance(control)
+    }
+
+    /// From the container's index. MOV and MP4 have it from the start, Matroska reads it with
+    /// the first seek, and some have none. Sessions that report damage know none: a keyframe
+    /// alone would hide what is wrong around it.
+    fn keyframes_around(&self, time: Time) -> Option<Keyframes> {
+        if self.strict.is_some() {
+            return None;
         }
+        let [before, after] = self.key_entries(time);
+        let time = |entry: Option<i64>| entry.and_then(|e| self.key_time(e));
+        let (before, after) = (time(before), time(after));
+        (before.is_some() || after.is_some()).then_some(Keyframes { before, after })
+    }
+
+    fn keyframe_with(
+        &mut self,
+        near: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        control.check()?;
+        if self.strict.is_some() {
+            return Ok(None);
+        }
+        let found = self.decode_key(near, control);
+        // The next frame, or the seek cut short, is found again from here, however this ended.
+        self.start_over();
+        self.flush(None);
+        found
     }
 }
+
+#[cfg(test)]
+#[path = "cancel_tests.rs"]
+mod cancel_tests;
+
+#[cfg(test)]
+#[path = "keyframe_tests.rs"]
+mod keyframe_tests;
+
+#[cfg(test)]
+#[path = "switch_tests.rs"]
+mod switch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1103,7 +1914,9 @@ mod tests {
             ),
             "{info:?}"
         );
-        let reason = info.fallback_reason.unwrap_or_default();
+        let reason = info.fallback_reason.expect("says why");
+        assert_eq!(reason.cause, FallbackCause::NotShared);
+        let reason = reason.detail;
         assert!(reason.contains("no native handle"), "{reason}");
         for _ in 0..5 {
             assert!(!s.next_frame().unwrap().unwrap().is_gpu());
@@ -1279,11 +2092,11 @@ mod tests {
             }
         }
         assert!(stopped, "the interrupt callback never stopped a read");
-        s.mark_broken();
+        s.lose_place();
         let mut got = Vec::new();
         for i in 0.. {
             if i % 37 == 5 {
-                s.mark_broken();
+                s.lose_place();
             }
             match s.next_frame().unwrap() {
                 Some(f) => got.push(f.pts),
@@ -1292,7 +2105,7 @@ mod tests {
         }
         assert_eq!(got, reference);
         s.seek(reference[200]).unwrap();
-        s.mark_broken();
+        s.lose_place();
         assert_eq!(s.next_frame().unwrap().unwrap().pts, reference[200]);
         assert_eq!(s.next_frame().unwrap().unwrap().pts, reference[201]);
     }

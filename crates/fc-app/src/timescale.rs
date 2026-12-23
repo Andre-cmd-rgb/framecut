@@ -6,7 +6,8 @@
 
 use fc_core::{FrameRate, Rounding, Time};
 
-/// Narrowest zoom: a frame is 1/50 px wide (about 10 minutes of 24 fps on 300 px).
+/// Narrowest zoom: a frame is 1/50 px wide (about 10 minutes of 24 fps on 300 px). Narrower
+/// only as far as it takes to show all of a long film ([`TimeScale::narrowest`]).
 pub const MIN_PX_PER_FRAME: f64 = 0.02;
 /// Widest zoom: a frame is 60 px wide.
 pub const MAX_PX_PER_FRAME: f64 = 60.0;
@@ -30,6 +31,14 @@ impl TimeScale {
         }
     }
 
+    /// Counts in frames of `rate` from now on, with the same stretch of time in view.
+    pub fn set_rate(&mut self, rate: FrameRate) {
+        let frames = rate.as_f64() / self.rate.as_f64();
+        self.rate = rate;
+        self.px_per_frame = (self.px_per_frame / frames).min(MAX_PX_PER_FRAME);
+        self.scroll_frames *= frames;
+    }
+
     /// `time` in (fractional) frames. Display only.
     pub fn frames_f64(&self, time: Time) -> f64 {
         (time.seconds() * self.rate.as_rational()).to_f64()
@@ -38,6 +47,11 @@ impl TimeScale {
     /// X position of `time`, relative to the left edge of the track area.
     pub fn x_of(&self, time: Time) -> f64 {
         (self.frames_f64(time) - self.scroll_frames) * self.px_per_frame
+    }
+
+    /// Where what `was` had at `x` is now, after a scroll or a zoom.
+    pub fn x_from(&self, was: &TimeScale, x: f64) -> f64 {
+        (x / was.px_per_frame + was.scroll_frames - self.scroll_frames) * self.px_per_frame
     }
 
     /// Width of a duration in pixels.
@@ -67,10 +81,27 @@ impl TimeScale {
         (dx / self.px_per_frame).round() as i64
     }
 
-    /// Multiplies the zoom by `factor`, keeping the time under `anchor_x` in place.
-    pub fn zoom_around(&mut self, factor: f64, anchor_x: f64) {
+    /// The zoom that shows all of `film`, and a small margin, in `width` pixels.
+    fn fitting(&self, film: Time, width: f64) -> f64 {
+        let frames = self.frames_f64(film).max(self.rate.as_f64() * 5.0);
+        (width / (frames * 1.05)).min(MAX_PX_PER_FRAME)
+    }
+
+    /// The narrowest zoom for `film` in a view `width` pixels wide: all of it can be shown.
+    pub fn narrowest(&self, film: Time, width: f64) -> f64 {
+        match self.fitting(film, width) {
+            fits if fits > 0.0 => fits.min(MIN_PX_PER_FRAME),
+            _ => MIN_PX_PER_FRAME,
+        }
+    }
+
+    /// Multiplies the zoom by `factor`, down to `narrowest`, keeping the time under `anchor_x`
+    /// in place.
+    pub fn zoom_around(&mut self, factor: f64, anchor_x: f64, narrowest: f64) {
         let anchor_frame = anchor_x / self.px_per_frame + self.scroll_frames;
-        self.px_per_frame = (self.px_per_frame * factor).clamp(MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+        // Already narrower (the film got shorter), it stays there.
+        let narrowest = narrowest.min(self.px_per_frame);
+        self.px_per_frame = (self.px_per_frame * factor).clamp(narrowest, MAX_PX_PER_FRAME);
         self.scroll_frames = (anchor_frame - anchor_x / self.px_per_frame).max(0.0);
     }
 
@@ -99,8 +130,10 @@ impl TimeScale {
 
     /// Fits `duration` (plus a small margin) into `width` pixels and scrolls to the start.
     pub fn fit(&mut self, duration: Time, width: f64) {
-        let frames = self.frames_f64(duration).max(self.rate.as_f64() * 5.0);
-        self.px_per_frame = (width / (frames * 1.05)).clamp(MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+        self.px_per_frame = match self.fitting(duration, width) {
+            fits if fits > 0.0 => fits,
+            _ => MIN_PX_PER_FRAME,
+        };
         self.scroll_frames = 0.0;
     }
 
@@ -137,13 +170,15 @@ impl TimeScale {
             (600 * fps, 60 * fps),
             (1800 * fps, 300 * fps),
             (3600 * fps, 600 * fps),
+            (2 * 3600 * fps, 1800 * fps),
+            (6 * 3600 * fps, 3600 * fps),
         ];
         for (major, minor) in candidates {
             if major > 0 && major as f64 * self.px_per_frame >= min_label_px {
                 return (major, minor.max(1));
             }
         }
-        (3600 * fps, 600 * fps)
+        (24 * 3600 * fps, 6 * 3600 * fps)
     }
 }
 
@@ -167,19 +202,28 @@ pub fn snap_to(candidate: Time, targets: &[Time], threshold: Time) -> (Time, boo
     }
 }
 
+/// How far things dragged together go so that one of their `edges` meets a target, and that
+/// target. The edge that needs the smallest move wins, the earlier one of equals.
+pub fn snap_edges(edges: &[Time], targets: &[Time], threshold: Time) -> Option<(Time, Time)> {
+    let away = |by: Time| if by < Time::ZERO { -by } else { by };
+    let hits = edges.iter().filter_map(|&edge| {
+        let (to, hit) = snap_to(edge, targets, threshold);
+        hit.then(|| (to - edge, to))
+    });
+    hits.min_by_key(|(by, _)| away(*by))
+}
+
 /// Snaps a dragged range `start..start + len` so either end meets a target. Returns the new
-/// start. The end that needs the smaller move wins.
-pub fn snap_range(start: Time, len: Time, targets: &[Time], threshold: Time) -> Time {
-    let (s, s_hit) = snap_to(start, targets, threshold);
-    let end = start + len;
-    let (e, e_hit) = snap_to(end, targets, threshold);
-    let ds = if s > start { s - start } else { start - s };
-    let de = if e > end { e - end } else { end - e };
-    match (s_hit, e_hit) {
-        (true, true) if de < ds => e - len,
-        (true, _) => s,
-        (false, true) => e - len,
-        (false, false) => start,
+/// start and the target it met. The end that needs the smaller move wins.
+pub fn snap_range(
+    start: Time,
+    len: Time,
+    targets: &[Time],
+    threshold: Time,
+) -> (Time, Option<Time>) {
+    match snap_edges(&[start, start + len], targets, threshold) {
+        Some((by, target)) => (start + by, Some(target)),
+        None => (start, None),
     }
 }
 
@@ -195,6 +239,35 @@ mod tests {
 
     fn secs(s: i64) -> Time {
         Time::from_secs_int(s)
+    }
+
+    #[test]
+    fn another_rate_keeps_the_same_time_in_view() {
+        let mut s = TimeScale::new(FrameRate::FPS_24);
+        s.scroll_frames = 240.0;
+        let (left, second) = (s.x_of(secs(10)), s.width_of(secs(1)));
+        for rate in [FrameRate::FPS_60, FrameRate::new(24_000, 1001)] {
+            s.set_rate(rate);
+            assert_eq!(s.rate, rate);
+            assert!((s.x_of(secs(10)) - left).abs() < 1e-6, "{s:?}");
+            assert!((s.width_of(secs(1)) - second).abs() < 1e-6, "{s:?}");
+        }
+    }
+
+    /// Of a grabbed clip and all that moves with it, whichever edge is closest to something.
+    #[test]
+    fn of_several_edges_the_closest_snaps() {
+        let edges = [secs(10), secs(12), secs(4), secs(30)];
+        let ms = |n| Time::from_seconds(Rational::new(n, 1000));
+        let near = ms(500);
+        let snap = |targets: &[Time]| snap_edges(&edges, targets, near);
+        assert_eq!(snap(&[secs(20)]), None);
+        let (a, b) = (ms(4_300), ms(29_900));
+        assert_eq!(snap(&[a]), Some((ms(300), a)));
+        assert_eq!(snap(&[a, b]), Some((ms(-100), b)));
+        // As close: the grabbed clip's.
+        let c = ms(9_900);
+        assert_eq!(snap(&[b, c]), Some((ms(-100), c)));
     }
 
     #[test]
@@ -232,14 +305,57 @@ mod tests {
         s.scroll_frames = 100.0;
         let anchor_x = 300.0;
         let before = anchor_x / s.px_per_frame + s.scroll_frames;
-        s.zoom_around(2.0, anchor_x);
+        s.zoom_around(2.0, anchor_x, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, 4.0);
         let after = anchor_x / s.px_per_frame + s.scroll_frames;
         assert!((before - after).abs() < 1e-9);
-        s.zoom_around(1e9, 0.0);
+        s.zoom_around(1e9, 0.0, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, MAX_PX_PER_FRAME);
-        s.zoom_around(1e-12, 0.0);
+        s.zoom_around(1e-12, 0.0, MIN_PX_PER_FRAME);
         assert_eq!(s.px_per_frame, MIN_PX_PER_FRAME);
+    }
+
+    /// A clip held by the mouse stays under it while the wheel scrolls and zooms.
+    #[test]
+    fn a_place_is_found_again_after_a_scroll_and_a_zoom() {
+        let was = TimeScale::new(FrameRate::FPS_24);
+        let mut now = was;
+        now.scroll_by_px(500.0);
+        assert_eq!(now.x_from(&was, 300.0), -200.0);
+        now.zoom_around(2.0, 40.0, MIN_PX_PER_FRAME);
+        let place = was.x_of(secs(7));
+        assert!((now.x_from(&was, place) - now.x_of(secs(7))).abs() < 1e-9);
+        assert_eq!(now.x_from(&now, 12.0), 12.0);
+    }
+
+    /// Zoom to fit stopped at 18 minutes of 60 fps in 1300 px: the rest of the film stayed out
+    /// of view.
+    #[test]
+    fn all_of_a_long_film_fits() {
+        for (rate, hours, width) in [
+            (FrameRate::FPS_60, 1, 1275.0),
+            (FrameRate::FPS_24, 4, 800.0),
+            (FrameRate::FPS_60, 24, 400.0),
+        ] {
+            let mut s = TimeScale::new(rate);
+            let film = secs(hours * 3600);
+            s.fit(film, width);
+            assert!((0.9 * width..=width).contains(&s.x_of(film)), "{hours} h");
+            let (major, _) = s.ruler_steps(84.0);
+            assert!(major as f64 * s.px_per_frame >= 84.0, "{hours} h: {major}");
+            // Zoomed in, it can be zoomed out to all of it again, and no further.
+            let fits = s.px_per_frame;
+            s.zoom_around(8.0, 0.0, s.narrowest(film, width));
+            s.zoom_around(1e-6, 0.0, s.narrowest(film, width));
+            assert_eq!(s.px_per_frame, fits);
+            // The film got short: zooming out doesn't zoom in.
+            s.zoom_around(0.5, 0.0, s.narrowest(secs(10), width));
+            assert_eq!(s.px_per_frame, fits);
+        }
+        // A short one can be made smaller than the view, as before.
+        let s = TimeScale::new(FrameRate::FPS_24);
+        assert_eq!(s.narrowest(secs(60), 1000.0), MIN_PX_PER_FRAME);
+        assert_eq!(s.narrowest(secs(60), 0.0), MIN_PX_PER_FRAME);
     }
 
     #[test]
@@ -329,11 +445,17 @@ mod tests {
         // With a 1.5 s threshold, both hit at equal distance and the start wins.
         let th = Time::from_seconds(Rational::new(3, 2));
         let start = Time::from_seconds(Rational::new(35, 4));
-        assert_eq!(snap_range(start, secs(10), &targets, th), secs(10));
+        assert_eq!(
+            snap_range(start, secs(10), &targets, th),
+            (secs(10), Some(secs(10)))
+        );
         let start = Time::from_seconds(Rational::new(95, 10));
         let len = Time::from_seconds(Rational::new(103, 10));
         // Start 9.5 is 0.5 from 10; end 19.8 is 0.2 from 20: the end wins.
-        assert_eq!(snap_range(start, len, &targets, th), secs(20) - len);
+        assert_eq!(
+            snap_range(start, len, &targets, th),
+            (secs(20) - len, Some(secs(20)))
+        );
         assert_eq!(
             snap_to_frame(
                 Time::from_seconds(Rational::new(1, 47)),

@@ -11,18 +11,22 @@
 pub mod audio;
 pub mod error;
 pub mod frame;
+pub mod frame_times;
 pub mod provider;
 pub mod source;
 pub mod writer;
 
 pub use audio::{AudioBlock, AudioFormat, AudioSession};
-pub use error::MediaError;
+pub use error::{DamageKind, MediaError};
 pub use frame::{
-    CpuPlanes, FrameData, GpuApi, GpuDevice, GpuSurface, NativeTexture, Rect, VideoFrame,
+    CpuPlanes, DeviceLoss, DeviceLossKind, FrameData, GpuApi, GpuDevice, GpuSurface, NativeTexture,
+    Rect, VideoFrame,
 };
+pub use frame_times::FrameTimes;
 pub use provider::{
-    DecodeControl, DecodeCounters, DecodePath, DecodePreferences, HardwarePreference,
-    MediaProvider, ProviderRegistry, StreamTimes, VideoSession, VideoSessionInfo,
+    DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences, Fallback,
+    FallbackCause, HardwarePreference, Keyframes, MediaProvider, ProviderRegistry, StreamTimes,
+    VideoSession, VideoSessionInfo,
 };
 pub use source::{
     AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients,

@@ -4,13 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
-use fc_core::{FrameRate, Time};
+use fc_core::{FrameRate, Rational, Rounding, Time, TimeBase};
 use fc_ffmpeg::FfmpegProvider;
 use fc_media::{
     AudioCodec, AudioEncoding, AudioFormat, ChromaSubsampling, ColorPrimaries, ColorRange,
-    ColorTags, Container, DecodePreferences, EncodePreferences, FrameData, HardwarePreference,
-    MatrixCoefficients, MediaError, MediaProvider, ProResProfile, ProviderRegistry, RateControl,
-    Rgba16Picture, TransferCharacteristic, VideoCodec, VideoEncoding, WriterSpec,
+    ColorTags, Container, DamagePolicy, DecodePreferences, EncodePreferences, FrameData,
+    HardwarePreference, MatrixCoefficients, MediaError, MediaProvider, ProResProfile,
+    ProviderRegistry, RateControl, Rgba16Picture, TransferCharacteristic, VideoCodec,
+    VideoEncoding, WriterSpec,
 };
 
 const REC709: ColorTags = ColorTags {
@@ -264,6 +265,33 @@ fn hevc_master_is_10_bit() {
     let _ = std::fs::remove_file(path);
 }
 
+/// ProRes has no word for the shape of its pixels, so only the container says it. Read as
+/// square, a widescreen film stored as 1440x1080 would come out squeezed.
+#[test]
+fn pixel_shapes_only_the_container_gives_are_read() {
+    let s = spec(
+        VideoCodec::ProRes(ProResProfile::Hq),
+        240,
+        180,
+        10,
+        ChromaSubsampling::Cs422,
+    );
+    let path = out_dir().join("wide-pixels.mov");
+    write(&path, &s, 2, [0.5; 3]).unwrap();
+    let shape = || {
+        let described = registry().probe(&path).unwrap();
+        described.video().unwrap().1.sample_aspect_ratio
+    };
+    assert!(matches!(shape(), None | Some((1, 1))), "{:?}", shape());
+    let mut file = std::fs::read(&path).unwrap();
+    let square = [&b"pasp"[..], &[0, 0, 0, 1], &[0, 0, 0, 1]].concat();
+    let at = file.windows(12).position(|w| w == square).unwrap();
+    (file[at + 7], file[at + 11]) = (4, 3);
+    std::fs::write(&path, file).unwrap();
+    assert_eq!(shape(), Some((4, 3)));
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn prores_hq_mov_is_exact() {
     let s = spec(
@@ -343,6 +371,132 @@ fn missing_encoders_fail_clearly_without_substitutes() {
     }
 }
 
+/// FFmpeg's AAC encoder can shape its noise over time (TNS). In FFmpeg 9.1 that turned the
+/// start or end of a high tone, or a moment of a voice, into something else for 20 ms, with an
+/// error as loud as the sound.
+#[test]
+fn sound_comes_back_as_it_was_written() {
+    const RATE: usize = 48_000;
+    // Short enough that a wrong moment stands out, long enough to measure.
+    const WINDOW: usize = 512;
+    let pixels = solid(64, 64, [0.5; 3]);
+    for bitrate in [192_000, 320_000] {
+        for hz in [8_500.0, 11_500.0, 12_000.0] {
+            let mut s = spec(
+                VideoCodec::ProRes(ProResProfile::Proxy),
+                64,
+                64,
+                10,
+                ChromaSubsampling::Cs422,
+            );
+            s.audio.as_mut().unwrap().bitrate = bitrate;
+            let path = out_dir().join(format!("beeps-{bitrate}-{hz}.mov"));
+            let mut w = registry()
+                .create_writer(&path, &s, &EncodePreferences::default())
+                .unwrap();
+            let picture = Rgba16Picture {
+                width: 64,
+                height: 64,
+                pixels: &pixels,
+            };
+            w.write_video(Time::ZERO, picture).unwrap();
+            // Two seconds of beeps, five a second.
+            let beeps: Vec<f32> = (0..2 * RATE)
+                .map(|n| {
+                    let t = n as f64 / RATE as f64;
+                    let on = (t * 5.0).fract() < 0.5;
+                    (if on {
+                        0.3 * (std::f64::consts::TAU * hz * t).sin()
+                    } else {
+                        0.0
+                    }) as f32
+                })
+                .collect();
+            let stereo: Vec<f32> = beeps.iter().flat_map(|s| [*s; 2]).collect();
+            w.write_audio(&stereo).unwrap();
+            w.finish().unwrap();
+
+            let (start, samples) = sound(&path, AudioFormat::STEREO_48K);
+            assert_eq!((start, samples.len()), (Time::ZERO, beeps.len()));
+            for (i, (got, want)) in samples.chunks(WINDOW).zip(beeps.chunks(WINDOW)).enumerate() {
+                let sum: f32 = got.iter().zip(want).map(|(a, b)| (a - b).powi(2)).sum();
+                let error = (sum / got.len() as f32).sqrt();
+                // The beeps' own level is 0.21.
+                assert!(
+                    error < 0.03,
+                    "{hz} Hz at {bitrate} bit/s: off by {error} at sample {}",
+                    i * WINDOW
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// What differs between left and right is soft in most sound: a room around a voice. FFmpeg
+/// 9.1's AAC encoder lost a sixth of it at any bit rate while it held that in every moment.
+#[test]
+fn the_room_around_a_voice_comes_back() {
+    const RATE: usize = 48_000;
+    let len = 3 * RATE;
+    // A voice's overtones, gliding up and down.
+    let mut phase = 0.0;
+    let voice: Vec<f64> = (0..len)
+        .map(|n| {
+            let t = n as f64 / RATE as f64;
+            phase += (140.0 + 15.0 * (4.4 * t).sin()) / RATE as f64;
+            let sum =
+                |sum, k| sum + (std::f64::consts::TAU * phase * f64::from(k)).sin() / f64::from(k);
+            0.2 * (1..60).fold(0.0, sum)
+        })
+        .collect();
+    // Echoes, 16 dB softer, with the other sign on the other side.
+    let echoes = [(311, 0.8), (733, 0.6), (1201, -0.7), (1777, 0.5)];
+    let room = |n: usize| {
+        let echo =
+            |(late, level): (usize, f64)| n.checked_sub(late).map_or(0.0, |n| level * voice[n]);
+        0.16 * echoes.into_iter().map(echo).sum::<f64>()
+    };
+    let stereo: Vec<f32> = (0..len)
+        .flat_map(|n| [(voice[n] + room(n)) as f32, (voice[n] - room(n)) as f32])
+        .collect();
+    let mut s = spec(
+        VideoCodec::ProRes(ProResProfile::Proxy),
+        64,
+        64,
+        10,
+        ChromaSubsampling::Cs422,
+    );
+    s.audio.as_mut().unwrap().bitrate = 320_000;
+    let path = out_dir().join("room.mov");
+    let mut w = registry()
+        .create_writer(&path, &s, &EncodePreferences::default())
+        .unwrap();
+    let picture = Rgba16Picture {
+        width: 64,
+        height: 64,
+        pixels: &solid(64, 64, [0.5; 3]),
+    };
+    w.write_video(Time::ZERO, picture).unwrap();
+    w.write_audio(&stereo).unwrap();
+    w.finish().unwrap();
+
+    let (_, got) = every_channel(&path, AudioFormat::STEREO_48K);
+    assert_eq!(got.len(), stereo.len());
+    let (mut error, mut level) = (0.0, 0.0);
+    let sides = |s: &[f32]| -> Vec<f64> {
+        let (pairs, _) = s.as_chunks::<2>();
+        pairs.iter().map(|[l, r]| f64::from(l - r)).collect()
+    };
+    for (got, want) in sides(&got).into_iter().zip(sides(&stereo)) {
+        error += (got - want).powi(2);
+        level += want.powi(2);
+    }
+    let off = (error / level).sqrt();
+    assert!(off < 0.1, "the room is off by {off:.3} of its level");
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn video_times_must_advance() {
     let s = spec(
@@ -410,8 +564,8 @@ fn hardware_preference_is_honored() {
     );
 }
 
-/// Top-level box types of an MP4 or MOV file, in order.
-fn top_level_boxes(path: &Path) -> Vec<String> {
+/// Top-level box types of an MP4 or MOV file, in order, with where they start.
+fn top_level_boxes(path: &Path) -> Vec<(String, usize)> {
     let data = std::fs::read(path).unwrap();
     let mut boxes = Vec::new();
     let mut at = 0usize;
@@ -423,7 +577,7 @@ fn top_level_boxes(path: &Path) -> Vec<String> {
             0 => (data.len() - at) as u64,
             s => s,
         };
-        boxes.push(kind);
+        boxes.push((kind, at));
         if size < 8 {
             break;
         }
@@ -446,10 +600,79 @@ fn fast_start_puts_the_index_first() {
         let path = out_dir().join(format!("faststart-{fast}.mov"));
         write(&path, &s, 12, [0.5, 0.5, 0.5]).unwrap();
         let boxes = top_level_boxes(&path);
-        let moov = boxes.iter().position(|b| b == "moov").expect("moov");
-        let mdat = boxes.iter().position(|b| b == "mdat").expect("mdat");
-        assert_eq!(moov < mdat, fast, "{boxes:?}");
+        let at = |kind| boxes.iter().find(|b| b.0 == kind).expect(kind).1;
+        assert_eq!(at("moov") < at("mdat"), fast, "{boxes:?}");
         check_file(&path, &s, 12);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// With the number of pictures known, finishing only fills in the index: a film's gigabytes
+/// aren't read and written once more, for minutes in which nobody can cancel. Whatever the
+/// index has to list fits its room, and the file takes nothing that wouldn't.
+#[test]
+fn the_index_of_a_known_number_of_pictures_has_its_room_at_the_front() {
+    let prores = VideoCodec::ProRes(ProResProfile::Proxy);
+    let reg = registry();
+    for (codec, chroma, depth, pictures) in [
+        (prores, ChromaSubsampling::Cs422, 10, 1),
+        (prores, ChromaSubsampling::Cs422, 10, 7),
+        (VideoCodec::H264, ChromaSubsampling::Cs420, 8, 2000),
+        (VideoCodec::Hevc, ChromaSubsampling::Cs420, 8, 500),
+    ] {
+        let mut s = spec(codec, 320, 184, depth, chroma);
+        s.video.frame_rate = FrameRate::new(24_000, 1001);
+        if !reg
+            .probe_encoder(&s.video, &Default::default())
+            .is_available()
+        {
+            eprintln!("skipping {codec}: no encoder");
+            continue;
+        }
+        let path = out_dir().join(format!("room-{pictures}.{}", s.container.extension()));
+        let prefs = EncodePreferences {
+            max_threads: 2,
+            pictures: Some(pictures),
+            ..Default::default()
+        };
+        let mut w = reg.create_writer(&path, &s, &prefs).unwrap();
+        let pixels = solid(320, 184, [0.5, 0.4, 0.3]);
+        let picture = Rgba16Picture {
+            width: 320,
+            height: 184,
+            pixels: &pixels,
+        };
+        let time = |n: u64| s.video.frame_rate.time_of_frame(n as i64);
+        let second = TimeBase::new(1, 48_000);
+        for n in 0..pictures {
+            w.write_video(time(n), picture).unwrap();
+            let samples =
+                time(n + 1).to_ticks(second, Rounding::Up) - time(n).to_ticks(second, Rounding::Up);
+            w.write_audio(&vec![0.0; samples as usize * 2]).unwrap();
+        }
+        // More than was said is refused, and harms nothing.
+        let more = w.write_video(time(pictures), picture);
+        assert!(matches!(more, Err(MediaError::Unsupported(_))), "{more:?}");
+        let more = w.write_audio(&vec![0.0; 48_000]);
+        assert!(matches!(more, Err(MediaError::Unsupported(_))), "{more:?}");
+
+        let on_disk = std::fs::read(&path).unwrap();
+        let before = on_disk.windows(4).position(|w| w == b"mdat");
+        w.finish().unwrap();
+        let boxes = top_level_boxes(&path);
+        let kinds: Vec<&str> = boxes.iter().map(|b| b.0.as_str()).collect();
+        assert!(kinds.starts_with(&["ftyp", "moov", "free"]), "{kinds:?}");
+        let (last, at) = boxes.last().unwrap();
+        assert_eq!(last, "mdat");
+        // The first pictures of a short film may not be on the disk yet.
+        match before {
+            Some(before) => assert_eq!(before, at + 4, "{codec}: the pictures moved"),
+            None => assert!(pictures < 10, "{codec}: nothing written yet"),
+        }
+        let desc = FfmpegProvider::new().probe(&path).unwrap();
+        let (vs, _) = desc.video().unwrap();
+        assert_eq!(vs.frame_count, Some(pictures), "{codec}");
+        assert_eq!(vs.duration, Some(time(pictures)), "{codec}");
         let _ = std::fs::remove_file(path);
     }
 }
@@ -481,4 +704,183 @@ fn bad_paths_and_junk_files_fail_cleanly() {
     );
     assert!(FfmpegProvider::new().stream_times(&junk, 0).is_err());
     let _ = std::fs::remove_file(junk);
+}
+
+/// Times of every picture of `path`, and the end of the last.
+fn picture_times(path: &Path) -> (Vec<Time>, Option<Time>) {
+    let prefs = DecodePreferences {
+        hardware: HardwarePreference::Avoid,
+        damage: DamagePolicy::Report,
+        ..Default::default()
+    };
+    let mut s = FfmpegProvider::new().open_video(path, 0, &prefs).unwrap();
+    let (mut times, mut end) = (Vec::new(), None);
+    while let Some(f) = s.next_frame().unwrap() {
+        times.push(f.pts);
+        end = f.end();
+    }
+    (times, end)
+}
+
+/// All samples of the first channel of `path`'s sound, and when they start.
+fn sound(path: &Path, format: AudioFormat) -> (Time, Vec<f32>) {
+    let (start, samples) = every_channel(path, format);
+    let one = samples.into_iter().step_by(format.channels.into());
+    (start, one.collect())
+}
+
+/// [`sound`] of all channels, interleaved.
+fn every_channel(path: &Path, format: AudioFormat) -> (Time, Vec<f32>) {
+    let mut s = FfmpegProvider::new()
+        .open_audio_with(path, 1, format, DamagePolicy::Report)
+        .unwrap();
+    let (mut start, mut samples) = (None, Vec::new());
+    while let Some(b) = s.next_block().unwrap() {
+        let from = *start.get_or_insert(b.start);
+        let rate = Rational::from_int(i64::from(format.sample_rate));
+        let frames = samples.len() / usize::from(format.channels);
+        let at = from + Time::from_seconds(Rational::from_int(frames as i64) / rate);
+        assert_eq!(b.start, at, "sound has no gaps");
+        samples.extend(b.samples.iter());
+    }
+    (start.expect("some sound"), samples)
+}
+
+#[test]
+fn pictures_and_sound_keep_exact_times() {
+    let rates = [
+        (24_000, 1001),
+        (25, 1),
+        (30_000, 1001),
+        (60_000, 1001),
+        (120, 1),
+    ];
+    let codecs = [
+        (VideoCodec::H264, 8, ChromaSubsampling::Cs420),
+        (VideoCodec::Hevc, 8, ChromaSubsampling::Cs420),
+        (
+            VideoCodec::ProRes(ProResProfile::Proxy),
+            10,
+            ChromaSubsampling::Cs422,
+        ),
+    ];
+    for (i, (num, den)) in rates.into_iter().enumerate() {
+        for (j, (codec, depth, chroma)) in codecs.into_iter().enumerate() {
+            for sample_rate in [48_000, 44_100] {
+                let what = format!("{codec:?} at {num}/{den}, {sample_rate} Hz");
+                let mut s = spec(codec, 64, 64, depth, chroma);
+                let rate = FrameRate::new(num, den);
+                s.video.frame_rate = rate;
+                let format = AudioFormat {
+                    sample_rate,
+                    ..AudioFormat::STEREO_48K
+                };
+                s.audio.as_mut().unwrap().format = format;
+                let path = out_dir().join(format!("times-{i}-{j}-{sample_rate}.mov"));
+                let prefs = EncodePreferences {
+                    hardware: HardwarePreference::Avoid,
+                    ..Default::default()
+                };
+                let mut w = match registry().create_writer(&path, &s, &prefs) {
+                    Ok(w) => w,
+                    Err(MediaError::PathUnavailable { reason, .. }) => {
+                        eprintln!("skipping {what}: {reason}");
+                        continue;
+                    }
+                    Err(e) => panic!("{what}: {e}"),
+                };
+                // Pictures one after another, then some hours later.
+                let hours = 3 * 3600 * num / den;
+                let frames: Vec<i64> = (0..30).chain(hours..hours + 30).collect();
+                let pixels = solid(64, 64, [0.5; 3]);
+                for &n in &frames {
+                    let picture = Rgba16Picture {
+                        width: 64,
+                        height: 64,
+                        pixels: &pixels,
+                    };
+                    w.write_video(rate.time_of_frame(n), picture).unwrap();
+                }
+                // A click every 10,000 samples, and a length no packet has.
+                let n = 50_123;
+                let tone: Vec<f32> = (0..n)
+                    .flat_map(|i| [if i % 10_000 == 5_000 { 0.9 } else { 0.0 }; 2])
+                    .collect();
+                for part in tone.chunks(2 * 777) {
+                    w.write_audio(part).unwrap();
+                }
+                w.finish().unwrap();
+
+                let (times, end) = picture_times(&path);
+                let want: Vec<Time> = frames.iter().map(|&n| rate.time_of_frame(n)).collect();
+                assert_eq!(times, want, "{what}");
+                assert_eq!(end, Some(rate.time_of_frame(hours + 30)), "{what}");
+                let (start, samples) = sound(&path, format);
+                assert_eq!((start, samples.len()), (Time::ZERO, n), "{what}");
+                let clicks: Vec<usize> = (0..n).filter(|&i| samples[i] > 0.4).collect();
+                assert_eq!(clicks, [5_000, 15_000, 25_000, 35_000, 45_000], "{what}");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_no_file_can_hold_is_refused() {
+    let reg = registry();
+    let prefs = EncodePreferences {
+        hardware: HardwarePreference::Avoid,
+        ..Default::default()
+    };
+    let prores = VideoCodec::ProRes(ProResProfile::Proxy);
+    let good = spec(prores, 64, 64, 10, ChromaSubsampling::Cs422);
+    type Change = fn(&mut WriterSpec);
+    let changes: [(&str, Change); 6] = [
+        ("full-range ProRes", |s| {
+            s.video.color.range = ColorRange::Full
+        }),
+        ("ProRes in MP4", |s| s.container = Container::Mp4),
+        ("constant luminance", |s| {
+            s.video.color.matrix = MatrixCoefficients::Bt2020Cl
+        }),
+        ("RGB", |s| s.video.color.matrix = MatrixCoefficients::Rgb),
+        ("a matrix nobody knows", |s| {
+            s.video.color.matrix = MatrixCoefficients::Other("ycgco".into())
+        }),
+        ("a rate no encoder takes", |s| {
+            s.video.frame_rate = FrameRate::new((24 << 32) + 1, 1 << 32)
+        }),
+    ];
+    for (i, (what, change)) in changes.into_iter().enumerate() {
+        let mut s = good.clone();
+        change(&mut s);
+        let path = out_dir().join(format!("refused-{i}.mov"));
+        let e = reg.create_writer(&path, &s, &prefs).expect_err(what);
+        assert!(
+            matches!(
+                e,
+                MediaError::Unsupported(_) | MediaError::PathUnavailable { .. }
+            ),
+            "{what}: {e}"
+        );
+        assert!(!path.exists(), "{what}: a file was made");
+    }
+
+    // Times before the file's start, and beyond what it can count.
+    let path = out_dir().join("times-refused.mov");
+    let mut w = reg.create_writer(&path, &good, &prefs).unwrap();
+    let pixels = solid(64, 64, [0.5; 3]);
+    let picture = Rgba16Picture {
+        width: 64,
+        height: 64,
+        pixels: &pixels,
+    };
+    let before = FrameRate::FPS_24.time_of_frame(-1);
+    for time in [before, Time::from_seconds(Rational::from_int(i64::MAX))] {
+        assert!(w.write_video(time, picture).is_err(), "{time:?}");
+    }
+    // A picture that was refused isn't missing: the file goes on.
+    w.write_video(Time::ZERO, picture).unwrap();
+    assert_eq!(w.finish().unwrap().video_frames, 1);
+    let _ = std::fs::remove_file(path);
 }

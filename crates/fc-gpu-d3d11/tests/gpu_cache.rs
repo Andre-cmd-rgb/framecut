@@ -1,33 +1,38 @@
-//! Renderer caches against synthetic decoder-like textures. Needs a Direct3D 11 GPU (skips
-//! otherwise), no footage. Offscreen only.
+//! Renderer caches against synthetic decoder-like textures. Needs a Direct3D 11
+//! device (WARP will do), no footage. Offscreen only.
 #![cfg(windows)]
+
+mod common;
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::Time;
-use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, RenderLook, Renderer};
+use fc_gpu_d3d11::{D3d11Device, OffscreenSink, RenderLook, Renderer};
 use fc_media::{
-    ChromaSubsampling, ColorTags, FrameData, GpuApi, GpuSurface, NativeTexture, PixelLayout, Rect,
-    VideoFrame,
+    ChromaSubsampling, ColorTags, DecodePath, FrameData, GpuApi, GpuSurface, NativeTexture,
+    PixelLayout, Rect, VideoFrame, VideoSessionInfo,
 };
 use fc_render::{ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown_Vtbl, Interface};
 
-const SIZE: u32 = 64;
+use common::{device, skipped};
 
-fn device() -> Option<Arc<D3d11Device>> {
-    match D3d11Device::new(AdapterPreference::MinimumPower) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            eprintln!("skipping: no Direct3D 11 device ({e})");
-            None
-        }
-    }
+/// How the pictures these tests make up were decoded.
+fn decoded() -> Arc<VideoSessionInfo> {
+    Arc::new(VideoSessionInfo {
+        provider: "test",
+        decoder: "made up".into(),
+        path: DecodePath::Software { threads: 1 },
+        fallback_reason: None,
+    })
 }
+
+const SIZE: u32 = 64;
 
 /// A shader-readable NV12 texture array, like a decoder's surface pool.
 #[derive(Debug)]
@@ -77,7 +82,9 @@ fn pool(dev: &D3d11Device) -> Option<ID3D11Texture2D> {
     } {
         Ok(()) => tex,
         Err(e) => {
-            eprintln!("skipping: NV12 textures are not shader-readable here ({e})");
+            skipped(format_args!(
+                "NV12 textures: not shader-readable here ({e})"
+            ));
             None
         }
     }
@@ -128,6 +135,87 @@ fn look(grade: GradeSettings) -> RenderLook {
     }
 }
 
+/// The one file of a timeline.
+#[derive(Debug)]
+struct OneFile;
+
+impl fc_playback::SourceResolver for OneFile {
+    fn preview(
+        &self,
+        media: fc_core::MediaId,
+        _: fc_power::PreviewCeiling,
+    ) -> Option<fc_playback::ResolvedSource> {
+        self.original(media)
+    }
+    fn original(&self, _: fc_core::MediaId) -> Option<fc_playback::ResolvedSource> {
+        Some(fc_playback::ResolvedSource {
+            path: "a.mov".into(),
+            version: None,
+            stream: 0,
+            rotation: 0,
+            color: look(GradeSettings::default()).color,
+            start: Time::ZERO,
+            rounded: None,
+            audio_stream: None,
+            pixel_aspect: (1, 1),
+            is_proxy: false,
+        })
+    }
+    fn unsupported_color(&self, _: fc_core::MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: fc_core::MediaId, original: bool) -> Option<fc_playback::AudioSource> {
+        fc_playback::AudioSource::from_pictures(self, media, original)
+    }
+}
+
+/// Shows a timeline of one clip in `sink`, with `texture` as its decoded frame.
+fn show(sink: &OffscreenSink, texture: &ID3D11Texture2D) {
+    use fc_playback::plan::{
+        Evaluator, FramePool, LookTable, Picture, PictureKey, PictureState, Program, Resolve,
+        Sources, TitleBindings, bind,
+    };
+    use fc_timeline::{Edit, NewClip, Project, TrackKind};
+    let mut p = Project::new();
+    p.add_sequence("t", fc_core::FrameRate::FPS_24);
+    let add = Edit::AddTrack {
+        kind: TrackKind::Video,
+        index: None,
+    };
+    let track = p.apply(0, add).unwrap().track.unwrap();
+    let media = p.add_media("a.mov");
+    let append = Edit::Append {
+        tracks: vec![track],
+        clip: NewClip::new(media, Time::ZERO, Time::from_secs_int(1)),
+    };
+    p.apply(0, append).unwrap();
+    let program = Program::compile(Arc::new(p.sequence(0).unwrap().clone()), None);
+    let mut slot = program.slot();
+    Evaluator::new(&program).evaluate_into(0, 1, &mut slot);
+    let mut sources = Sources::new(Resolve::Original);
+    sources.resolve_slot(&mut slot, &OneFile);
+    let request = slot.requests[0];
+    slot.pictures[0] = PictureState::Ready(Picture {
+        key: PictureKey {
+            source: request.source.unwrap(),
+            pts: request.wanted_pts,
+            serial: 0,
+        },
+        actual_pts: request.wanted_pts,
+        frame: FramePool::new(1).lease(frame(texture)),
+        rotation: 0,
+        pixel_aspect: (1, 1),
+        decoded: decoded(),
+    });
+    let mut looks = LookTable::new(&program, None);
+    let luts = fc_playback::grade::LutCache::default();
+    looks.prepare(&slot, &program, &sources, &luts);
+    let titles = TitleBindings::empty();
+    let target = sink.target(OutputEncoding::Rec709);
+    sink.show_plan(&bind(&slot, &looks, &titles, target))
+        .unwrap();
+}
+
 /// The public reference count of a COM object.
 fn refs(object: &impl Interface) -> u32 {
     let raw = object.as_raw();
@@ -172,23 +260,27 @@ fn views_of_a_closed_decoders_pool_are_released() {
 
 #[test]
 fn a_sink_that_drops_its_frame_lets_the_pool_go_at_once() {
-    use fc_playback::VideoSink;
+    use fc_playback::VideoSink as _;
     let Some(dev) = device() else { return };
     let Some(texture) = pool(&dev) else { return };
-    let sink = OffscreenSink::new(dev, (SIZE, SIZE)).unwrap();
+    let sink = OffscreenSink::new(dev.clone(), (SIZE, SIZE)).unwrap();
     let before = refs(&texture);
-    sink.show(frame(&texture), look(GradeSettings::default()))
-        .unwrap();
+    show(&sink, &texture);
     assert_eq!(sink.cached_decoder_views(), 1);
     assert!(
         refs(&texture) > before,
         "the cache holds the texture it views"
     );
-    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool,
-    // with no further draws needed.
+    // The timeline closes (or a gap): no frame held, so nothing pins the decoder's pool once
+    // the GPU is done with the draw, with no further draws needed.
     sink.show_gap().unwrap();
     assert_eq!(sink.cached_decoder_views(), 0);
-    assert_eq!(refs(&texture), before, "the pool is no longer pinned");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refs(&texture) != before {
+        assert!(Instant::now() < deadline, "the pool is still pinned");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(dev.frames_held(), 0);
 }
 
 #[test]

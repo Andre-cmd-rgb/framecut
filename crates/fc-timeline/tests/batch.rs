@@ -2,9 +2,13 @@
 
 mod common;
 
-use common::{Fx, secs};
-use fc_core::FrameRate;
-use fc_timeline::{Edge, Edit, EditError, NewClip, TrackFlags, TrackKind};
+use common::{Fx, fuzz, secs};
+use fc_core::{ClipId, FrameRate, MediaId, TrackId};
+use fc_timeline::{
+    Clip, Edge, Edit, EditError, Gain, Generator, NewClip, Opacity, Operation, Placement,
+    TrackFlags, TrackKind, TransitionKind, TransitionSpec,
+};
+use serde_json::json;
 
 fn fx() -> Fx {
     Fx::new(FrameRate::FPS_24)
@@ -224,4 +228,257 @@ fn batches_report_what_they_created() {
     });
     assert_eq!(nested.clips.len(), 2);
     assert_eq!(fx.p.undo_label(), Some("Split"));
+}
+
+/// Steps that a batch makes in place do what they do on their own, and are refused for the
+/// same reasons, alone or after another step.
+#[test]
+fn a_batch_does_what_its_steps_do() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let title = |text: &str| Generator::title(1, json!({ "lines": [text] }));
+    let t = fx
+        .edit(Edit::PlaceGenerator {
+            tracks: vec![fx.v2],
+            placement: Placement::Append,
+            generator: title("One"),
+            duration: secs(3),
+        })
+        .clips[0];
+    let grade = |clip, ids: &[u64]| Edit::SetOperations {
+        clip,
+        operations: ids
+            .iter()
+            .map(|&id| Operation::new(id, "color.grade", 2, json!({ "exposure": 0.5 })))
+            .collect(),
+    };
+    let opacity = |clip, value, fade| Edit::SetOpacity {
+        clip,
+        opacity: Opacity::new(value).with_fades(secs(fade), secs(0)),
+    };
+    let gain = |clip, db| Edit::SetGain {
+        clip,
+        gain: Gain::new(db),
+    };
+    let append = |tracks: &[_], clip| Edit::Append {
+        tracks: tracks.to_vec(),
+        clip,
+    };
+    let titled = |tracks: &[_], generator| Edit::PlaceGenerator {
+        tracks: tracks.to_vec(),
+        placement: Placement::Append,
+        generator,
+        duration: secs(1),
+    };
+    let lock = |track, locked| Edit::SetTrackFlags {
+        track,
+        flags: TrackFlags {
+            locked,
+            ..TrackFlags::default()
+        },
+    };
+    let gone = fc_core::ClipId(999);
+    let edits = [
+        grade(v, &[1, 2]),
+        grade(v, &[1, 1]),
+        grade(gone, &[1]),
+        grade(gone, &[1, 1]),
+        opacity(v, 0.5, 1),
+        opacity(v, 1.0, 0), // no change
+        opacity(v, 0.5, 9),
+        opacity(v, f64::NAN, 0),
+        opacity(a, 0.5, 0),
+        gain(a, -6.0),
+        gain(v, -6.0),
+        Edit::SetGenerator {
+            clip: t,
+            generator: title("Two"),
+        },
+        Edit::SetGenerator {
+            clip: v,
+            generator: title("Two"),
+        },
+        append(&[fx.v1, fx.a1], fx.shot(10, 2)),
+        append(&[fx.v2], fx.shot(10, 2)),
+        append(&[fx.v1, fx.v1], fx.shot(10, 2)),
+        append(&[], fx.shot(10, 2)),
+        append(&[fx.v1], fx.shot(10, 0)),
+        append(
+            &[fx.v1],
+            NewClip::new(fc_core::MediaId(999), secs(0), secs(1)),
+        ),
+        append(&[fc_core::TrackId(999)], fx.shot(10, 2)),
+        titled(&[fx.v1], title("Three")),
+        titled(&[fx.a1], title("Three")),
+        lock(fx.v1, true),
+        lock(fx.v1, false),
+    ];
+    let mut refused = 0;
+    for first in &edits {
+        for second in &edits {
+            let mut one = fx.p.clone();
+            let alone = [first, second].map(|e| one.apply(0, e.clone()));
+            let mut both = fx.p.clone();
+            let edits = vec![first.clone(), second.clone()];
+            let batch = both.apply(0, Edit::Batch { edits });
+            match alone {
+                [Ok(a), Ok(b)] => {
+                    let batch = batch.unwrap_or_else(|e| panic!("{first:?}, {second:?}: {e}"));
+                    assert_eq!(batch.clips, [a.clips, b.clips].concat());
+                    assert_eq!(both.sequence(0), one.sequence(0), "{first:?}, {second:?}");
+                    // Two that change nothing leave nothing to undo.
+                    if both.sequence(0) != fx.p.sequence(0) {
+                        assert!(both.undo());
+                    }
+                }
+                [Err(e), _] | [Ok(_), Err(e)] => {
+                    assert_eq!(batch.unwrap_err(), e, "{first:?}, {second:?}");
+                    refused += 1;
+                }
+            }
+            assert_eq!(both.sequence(0), fx.p.sequence(0));
+        }
+    }
+    assert!(refused > 100, "{refused}");
+}
+
+/// Transitions put on several cuts at once are those that adding them one after the other makes,
+/// with the same IDs, and a refusal is that of the first that would be refused.
+#[test]
+fn transitions_added_at_once_are_those_added_one_by_one() {
+    let (mut made, mut refused) = (0, 0);
+    for seed in fuzz::seeds(400) {
+        let rng = &mut fuzz::Rng::new(seed);
+        let mut p = fuzz::project(rng);
+        for _ in 0..rng.below(60) {
+            let edit = fuzz::edit(rng, &p, p.sequence(0).unwrap());
+            let _ = p.apply(0, edit);
+        }
+        for _ in 0..20 {
+            let seq = p.sequence(0).unwrap();
+            // Mostly cuts without one, each once.
+            let mut cuts: Vec<ClipId> = Vec::new();
+            for track in seq.tracks() {
+                let meet = |c: &&[Clip]| c[0].timeline_end() == c[1].timeline_start;
+                let ids = track.clips().windows(2).filter(meet).map(|c| c[0].id);
+                cuts.extend(ids.filter(|id| track.transition_from(*id).is_none()));
+            }
+            let mut edits = Vec::new();
+            for _ in 0..1 + rng.below(6) {
+                if rng.chance(5) {
+                    edits.push(fuzz::edit(rng, &p, seq));
+                    continue;
+                }
+                let clip = if rng.chance(3) {
+                    rng.pick(&fuzz::all_clips(seq))
+                } else {
+                    let i = rng.below(cuts.len() as u64) as usize;
+                    (i < cuts.len()).then(|| cuts.swap_remove(i))
+                };
+                let Some(clip) = clip else { continue };
+                let mut transition = fuzz::transition(rng, seq);
+                if rng.chance(90) {
+                    transition.duration = seq.frame_rate().time_of_frame(1);
+                }
+                edits.push(Edit::AddTransition {
+                    clip,
+                    transition,
+                    with_linked: rng.chance(60),
+                });
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            let mut one = p.clone();
+            let alone: Result<Vec<_>, _> =
+                (edits.iter()).map(|e| one.apply(0, e.clone())).collect();
+            let mut all = p.clone();
+            let adds = edits
+                .iter()
+                .filter(|e| matches!(e, Edit::AddTransition { .. }));
+            let adds = adds.count();
+            let batch = all.apply(0, Edit::Batch { edits });
+            match alone {
+                Ok(steps) => {
+                    let batch = batch.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    let steps = steps.into_iter().flat_map(|s| s.transitions);
+                    assert_eq!(batch.transitions, steps.collect::<Vec<_>>(), "seed {seed}");
+                    assert_eq!(all.sequence(0), one.sequence(0), "seed {seed}");
+                    made += usize::from(adds > 1);
+                    if rng.chance(30) {
+                        p = all;
+                    }
+                }
+                Err(e) => {
+                    assert_eq!(batch, Err(e), "seed {seed}");
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        made > 300 && refused > 300,
+        "{made} made, {refused} refused"
+    );
+}
+
+/// Undo says what was changed, also where the edit writes a level and its fades together.
+#[test]
+fn a_fade_is_undone_as_a_fade() {
+    let mut fx = fx();
+    let (v, a) = fx.append_av(0, 4);
+    let opacity = |value, fade| Edit::SetOpacity {
+        clip: v,
+        opacity: Opacity::new(value).with_fades(secs(fade), secs(0)),
+    };
+    let gain = |db, fade| Edit::SetGain {
+        clip: a,
+        gain: Gain::new(db).with_fades(secs(fade), secs(0)),
+    };
+    fx.edit(gain(3.0, 0));
+    assert_eq!(fx.p.undo_label(), Some("Change gain"));
+    fx.edit(gain(3.0, 1));
+    assert_eq!(fx.p.undo_label(), Some("Change fade"));
+    fx.edit(opacity(0.5, 0));
+    assert_eq!(fx.p.undo_label(), Some("Change opacity"));
+    // Picture and sound faded together, then a level and a fade.
+    fx.edit(Edit::Batch {
+        edits: vec![opacity(0.5, 2), gain(3.0, 2)],
+    });
+    assert_eq!(fx.p.undo_label(), Some("Change fade"));
+    fx.edit(Edit::Batch {
+        edits: vec![opacity(1.0, 2), gain(3.0, 1)],
+    });
+    assert_eq!(fx.p.undo_label(), Some("Edits"));
+}
+
+/// A step is called what the user did: the tracks made for the clips that go on them, and the
+/// transitions that go along with moved clips, are part of it.
+#[test]
+fn what_comes_with_a_placement_or_a_move_is_not_named() {
+    let batch = |edits| Edit::Batch { edits }.label();
+    let track = || Edit::AddTrack {
+        kind: TrackKind::Video,
+        index: None,
+    };
+    let clip = || Edit::Overwrite {
+        tracks: vec![TrackId(1)],
+        at: secs(0),
+        clip: NewClip::new(MediaId(2), secs(0), secs(1)),
+    };
+    let moved = || Edit::Move {
+        clip: ClipId(3),
+        to: secs(1),
+        track: None,
+        with_linked: false,
+    };
+    let dissolve = || Edit::AddTransition {
+        clip: ClipId(3),
+        transition: TransitionSpec::new(TransitionKind::CrossDissolve, secs(1)),
+        with_linked: false,
+    };
+    assert_eq!(batch(vec![track(), track(), clip()]), clip().label());
+    assert_eq!(batch(vec![track(), track()]), track().label());
+    assert_eq!(batch(vec![moved(), moved(), dissolve()]), moved().label());
+    assert_eq!(batch(vec![clip(), dissolve()]), "Edits");
 }

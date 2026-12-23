@@ -6,7 +6,7 @@
 //! ```text
 //! Framecut.exe          launcher: checks app\ against manifest.txt, then starts app\framecut.exe
 //! app\                  framecut.exe and the FFmpeg DLLs it imports
-//! licenses\             FFmpeg's license, font licenses, Rust crate notices
+//! licenses\             FFmpeg's licenses, source and libraries, font licenses, Rust notices
 //! uninstall.exe         the setup without program files: uninstall, repair, modify
 //! setup\                a copy of the full setup, so Repair works offline
 //! manifest.txt          every file above with its size and SHA-256
@@ -39,7 +39,7 @@ pub mod exit {
     pub const FAILED: i32 = 1;
     pub const USAGE: i32 = 2;
     pub const CANCELLED: i32 = 3;
-    /// Framecut is running; close it and try again.
+    /// Framecut, or another setup, is running; close it and try again.
     pub const RUNNING: i32 = 4;
     /// A newer version is installed and `--allow-downgrade` wasn't given.
     pub const NEWER_INSTALLED: i32 = 5;
@@ -50,6 +50,10 @@ pub mod exit {
     /// The installation folder can't be used (too long, a data folder, a network path).
     pub const BAD_FOLDER: i32 = 8;
 }
+
+/// The app's exit code when it ended before its window opened and told the user why itself
+/// (`fc-app`, `no_window.rs`).
+pub const APP_EXPLAINED: u32 = 70;
 
 /// Process exit codes of the launcher when `FRAMECUT_LAUNCHER_REPORT` names a report file.
 pub mod launcher_exit {

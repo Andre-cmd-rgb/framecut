@@ -18,6 +18,8 @@ pub enum EditError {
     NoSuchClip(ClipId),
     #[error("{0} is not in the project")]
     NoSuchMedia(MediaId),
+    #[error("{0} is used by clips on a timeline")]
+    MediaInUse(MediaId),
     #[error("the edit names no tracks or clips")]
     NoTarget,
     #[error("{0} is named more than once")]
@@ -60,8 +62,15 @@ pub enum EditError {
     Overflow,
     #[error("{0} is not a supported sequence frame rate")]
     InvalidFrameRate(FrameRate),
+    /// The frame rate can change only while [`crate::Sequence::frame_rate_is_free`].
+    #[error("the frame rate can only change while the timeline has no shots")]
+    SequenceNotEmpty,
     #[error("{0} Hz is not a supported audio sample rate")]
     InvalidSampleRate(u32),
+    /// An edit would give a clip more of something than a project file may hold
+    /// ([`crate::LoadLimits`]), so the project could not be saved.
+    #[error("the clip would have more {what} than the {limit} a project file holds")]
+    TooComplex { what: &'static str, limit: u64 },
     #[error("saved IDs reach {0}, beyond the supported range")]
     IdOutOfRange(u64),
     #[error("no clip starts where {0} ends")]

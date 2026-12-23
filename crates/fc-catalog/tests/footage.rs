@@ -92,7 +92,7 @@ fn import(importer: &Importer, folder: &Path, power: &PowerProfile) -> Imported 
             first_clip.get_or_insert(start.elapsed());
             all_clips = start.elapsed();
         }
-        if let ImportEvent::Failed { path, error } = &event {
+        if let ImportEvent::Failed { path, error, .. } = &event {
             panic!("{}: {error}", path.display());
         }
         catalog.apply(&event, &mut ids);

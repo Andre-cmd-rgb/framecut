@@ -1,14 +1,13 @@
 //! What a run showed, checked against the timeline.
 //!
 //! [`coverage`] counts the frames that need compositing (transitions, titles, translucent or
-//! stacked layers). Until compositing lands, the engine shows only the top file layer there;
-//! the counts say how much of a run each wave changes.
+//! stacked layers).
 //!
-//! [`check_frames`] pairs each traced present with the source timestamp the sink received for
-//! that timeline frame (the engine reports each present's frame right after the sink call, so
-//! pairing is exact, never a best fit that could absorb a lag) and compares it with what the
-//! timeline asks for at that frame: the right file, and the last
-//! source frame at or before the wanted time. Where the next source frame starts comes from
+//! [`check_frames`] pairs each traced present with the source timestamp of the topmost file on
+//! screen for that timeline frame (the engine reports each present's frame right after the
+//! sink call, so pairing is exact, never a best fit that could absorb a lag) and compares it
+//! with what the timeline asks for at that frame ([`top_file`]): the right file, and the last
+//! source frame at or before the wanted time (allowing for timestamps the file had to round). Where the next source frame starts comes from
 //! the run itself (the same file's frames it showed) or, when the run never showed it, from
 //! the frame's duration. A present is stale when that next frame was already due, frozen
 //! when two were. Nothing is decoded again.
@@ -17,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fc_core::{MediaId, Time};
-use fc_playback::TraceEvent;
+use fc_playback::{RoundedTimes, TraceEvent};
 use fc_timeline::{ClipSource, LayerContent, Sequence, TrackKind, TransitionKind};
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +25,7 @@ use serde::{Deserialize, Serialize};
 pub struct Coverage {
     /// Presented frames counted.
     pub frames: u32,
-    /// Frames that are more than one full-opacity file (or a gap): the current engine shows
-    /// only the top file there.
+    /// Frames that are more than one full-opacity file (or a gap).
     pub needs_compositing: u32,
     /// Frames with more than one layer (titles or files over files).
     pub layered: u32,
@@ -108,7 +106,7 @@ pub struct FrameChecks {
     /// not resolve. At most [`MAX_UNCHECKED`] is expected: a present at either end of the
     /// measured stretch that only one side saw.
     pub unchecked: u32,
-    /// Showed another file than the timeline's top file layer, or a picture in a gap, or a
+    /// Showed another file than the timeline's topmost one, or a picture in a gap, or a
     /// gap over a clip.
     pub wrong_source: u32,
     /// Showed a source frame when the next one (shown elsewhere in the run) was already due.
@@ -118,8 +116,8 @@ pub struct FrameChecks {
     /// Showed a source frame later than the wanted time while an earlier one existed.
     pub ahead: u32,
     /// Presents repeating the picture before them (a 24 fps source on a 60 fps timeline
-    /// repeats every source frame two or three times). Not a failure: what compositing can
-    /// skip redrawing.
+    /// repeats every source frame two or three times). Not a failure: nothing needs drawing
+    /// for them.
     pub repeated: u32,
     /// The largest |video - audio clock| offset at hand-off, when the audio device timed the
     /// run. `None` when headless or silent: no audio clock to compare with.
@@ -237,12 +235,13 @@ fn median_gap(frames: &[Time]) -> Option<Time> {
 /// gap, else the file name and the wanted media time.
 type Wanted = Option<Option<(Arc<str>, Time)>>;
 
-/// What a source resolves to for preview: the file name traces show, and the media time of
-/// source time zero.
+/// What a source resolves to for preview: the file name traces show, the media time of source
+/// time zero, and whether its timestamps are rounded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
     pub name: String,
     pub start: Time,
+    pub rounded: Option<RoundedTimes>,
 }
 
 /// What the sink got for one present while the run was measured: the present's timeline
@@ -276,6 +275,35 @@ fn pair(events: &[TraceEvent], shown: &[Shown]) -> Vec<Option<Option<Picture>>> 
         .collect()
 }
 
+/// The media and source time of the topmost file seen at timeline frame `index`: what traces
+/// name and [`Picture`]s come from. In a transition the outgoing clip comes first, for as long
+/// as it has any weight.
+pub fn top_file(seq: &Sequence, index: i64) -> Option<(MediaId, Time)> {
+    for layer in &seq.composite_at_frame(index).layers {
+        let sides = match &layer.content {
+            LayerContent::Clip(c) => [Some((c, 1.0)), None],
+            LayerContent::Transition(t) => {
+                let (a, b) = t.weights();
+                [Some((&t.outgoing, a)), Some((&t.incoming, b))]
+            }
+        };
+        let seen = || sides.iter().flatten().filter(|(_, weight)| *weight > 0.0);
+        for (c, _) in seen().filter(|(c, _)| c.opacity > 0.0) {
+            if let ClipSource::Media(media) = c.source {
+                return Some((media, c.source_time));
+            }
+        }
+        // Colors that hide what is below, a dip's too.
+        if seen().all(|(c, _)| {
+            c.opacity >= 1.0
+                && matches!(c.source, ClipSource::Generator(g) if g.solid_rgb().is_some())
+        }) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Checks `events` (one per present, from the trace) against `seq`. `shown` holds, per sink
 /// call while the run was measured, the present's timeline index and the timestamp of the
 /// frame it got (`None` for a gap); each event pairs with the entry for its own index, never
@@ -294,14 +322,16 @@ pub fn check_frames(
     let expected: Vec<Wanted> = events
         .iter()
         .map(|e| {
-            let Some(layer) = seq.at_frame(e.index).video.first().copied() else {
+            let Some((media, source_time)) = top_file(seq, e.index) else {
                 return Some(None);
             };
             let r = resolved
-                .entry(layer.media)
-                .or_insert_with(|| resolve(layer.media))
+                .entry(media)
+                .or_insert_with(|| resolve(media))
                 .clone()?;
-            Some(Some((Arc::from(r.name), r.start + layer.source_time)))
+            let at = r.start + source_time;
+            let wanted = r.rounded.map_or(at, |times| times.time_for(at));
+            Some(Some((Arc::from(r.name), wanted)))
         })
         .collect();
 
@@ -448,6 +478,9 @@ pub(crate) fn test_event(index: i64, source: &str) -> TraceEvent {
         resolve_ms: 0.0,
         lock_wait_ms: 0.0,
         submit_ms: 0.0,
+        reused: false,
+        layers: 1,
+        runs: 1,
     }
 }
 
@@ -455,7 +488,10 @@ pub(crate) fn test_event(index: i64, source: &str) -> TraceEvent {
 mod tests {
     use super::*;
     use crate::script;
-    use fc_core::{FrameRate, Rational};
+    use fc_core::{FrameRate, Rational, Rounding, TimeBase};
+    use fc_media::{
+        ChromaSubsampling, ColorTags, PixelLayout, StreamDescription, StreamKind, VideoStreamInfo,
+    };
     use std::path::Path;
 
     fn event(index: i64, source: &str) -> TraceEvent {
@@ -475,14 +511,14 @@ mod tests {
         let mut events = Vec::new();
         let mut shown = Vec::new();
         for i in 0..n {
-            let Some(l) = seq.at_frame(i).video.first().copied() else {
+            let Some((media, source_time)) = top_file(&seq, i) else {
                 events.push(event(i, ""));
                 shown.push((i, None));
                 continue;
             };
-            let (name, src_rate) = source(&s, l.media);
+            let (name, src_rate) = source(&s, media);
             // Last source frame at or before the wanted time, on the source's own grid.
-            let k = src_rate.frame_at(l.source_time, fc_core::Rounding::Down);
+            let k = src_rate.frame_at(source_time, fc_core::Rounding::Down);
             events.push(event(i, &name));
             shown.push((
                 i,
@@ -512,6 +548,7 @@ mod tests {
             Some(Resolved {
                 name: source(&s, m).0,
                 start: START,
+                rounded: None,
             })
         }
     }
@@ -521,6 +558,7 @@ mod tests {
         for (name, rate) in [
             ("cuts", FrameRate::FPS_24),
             ("mixed-rate", FrameRate::FPS_60),
+            ("dissolves", FrameRate::FPS_24),
         ] {
             let (seq, events, shown) = perfect(name, rate, 30.0);
             let c = check_frames(&seq, &events, &shown, &resolver(name, rate), false);
@@ -533,6 +571,85 @@ mod tests {
                 assert!(c.repeated as usize > events.len() / 2, "{}", c.repeated);
             }
         }
+    }
+
+    #[test]
+    fn pictures_with_rounded_timestamps_are_not_ahead() {
+        let rate = FrameRate::FPS_24;
+        let (seq, events, mut shown) = perfect("cuts", rate, 30.0);
+        let ms = TimeBase::new(1, 1000);
+        let film: Vec<&str> = (script::CLIPS.iter())
+            .filter(|c| c.average_rate == (24, 1))
+            .map(|c| c.file.rsplit('/').next().unwrap())
+            .collect();
+        for (e, (_, picture)) in events.iter().zip(&mut shown) {
+            if let Some(p) = picture
+                && film.contains(&&*e.source)
+            {
+                p.pts = Time::from_ticks(p.pts.to_ticks(ms, Rounding::Nearest), ms);
+            }
+        }
+        let stream = StreamDescription {
+            index: 0,
+            time_base: ms,
+            start: Some(START),
+            duration: None,
+            cut_off: None,
+            frame_count: None,
+            codec: "test".into(),
+            profile: None,
+            codec_tag: None,
+            kind: StreamKind::Video(VideoStreamInfo {
+                width: 1,
+                height: 1,
+                rotation: 0,
+                nominal_rate: Some(rate),
+                average_rate: Some(rate),
+                pixel: PixelLayout {
+                    format: "test".into(),
+                    bit_depth: 8,
+                    chroma: ChromaSubsampling::Cs420,
+                    planar: true,
+                    alpha: false,
+                },
+                color: ColorTags::UNKNOWN,
+                sample_aspect_ratio: None,
+            }),
+            tags: Default::default(),
+        };
+        let plain = resolver("cuts", rate);
+        let failures = |rounded: Option<RoundedTimes>| {
+            let resolve = |m| {
+                let r = plain(m)?;
+                let rounded = rounded.filter(|_| film.contains(&&*r.name));
+                Some(Resolved { rounded, ..r })
+            };
+            check_frames(&seq, &events, &shown, &resolve, false).failures()
+        };
+        assert_eq!(failures(RoundedTimes::of(&stream)), 0);
+        assert!(failures(None) > 0, "the timestamps make a difference");
+    }
+
+    #[test]
+    fn the_file_expected_in_a_transition_is_the_outgoing_one_while_it_shows() {
+        let rate = FrameRate::FPS_24;
+        let s = script::build_unchecked("dissolves", rate, 24.0, Path::new("m"), false).unwrap();
+        let seq = s.project.sequence(s.sequence).unwrap();
+        let at = |index: i64| {
+            let (media, time) = top_file(seq, index)?;
+            Some((
+                source(&s, media).0,
+                rate.frame_at(time, fc_core::Rounding::Down),
+            ))
+        };
+        let c076 = "A001_06150834_C076.mov".to_string();
+        // Three-second shots of C076 from 1 s and from 13 s, dissolving over frames 66..78.
+        assert_eq!(at(0), Some((c076.clone(), 24)));
+        assert_eq!(at(77), Some((c076.clone(), 24 + 77)));
+        assert_eq!(at(78), Some((c076, 13 * 24 + 6)));
+        // The dip to black between the third shot and the fourth, all black at its cut.
+        assert!(at(215).is_some() && at(217).is_some());
+        assert_eq!(at(216), None);
     }
 
     #[test]

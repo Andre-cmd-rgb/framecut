@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::model::Operation;
+use crate::operations::Operations;
 use crate::{Edge, EditError};
 
 /// A video clip's opacity and fades, saved as its `video.opacity` operation (version 1).
@@ -49,6 +50,12 @@ impl Opacity {
             .read(operations)
             .unwrap_or_else(|| OPACITY.default_level())
             .into()
+    }
+
+    /// The opacity `operation` sets, or `None` if it isn't a valid `video.opacity` operation of
+    /// version 1. For checks that must not fall back to opaque, such as an export's.
+    pub fn from_operation(operation: &Operation) -> Option<Opacity> {
+        OPACITY.read_valid(operation).map(Opacity::from)
     }
 
     fn level(self) -> Level {
@@ -121,6 +128,12 @@ impl Gain {
         GAIN.read(operations)
             .unwrap_or_else(|| GAIN.default_level())
             .into()
+    }
+
+    /// The gain `operation` sets, or `None` if it isn't a valid `audio.gain` operation of
+    /// version 1. For checks that must not fall back to unity, such as an export's.
+    pub fn from_operation(operation: &Operation) -> Option<Gain> {
+        GAIN.read_valid(operation).map(Gain::from)
     }
 
     /// The gain as a factor on sample values.
@@ -229,6 +242,16 @@ impl LevelKind {
         }
     }
 
+    /// The level of one operation, if it is this kind in version 1 and valid.
+    fn read_valid(&self, operation: &Operation) -> Option<Level> {
+        if operation.kind != self.kind || operation.version != 1 {
+            return None;
+        }
+        let level = self.parse(&operation.params)?;
+        let fades = !level.fade_in.is_negative() && !level.fade_out.is_negative();
+        ((self.valid)(level.value) && fades).then_some(level)
+    }
+
     fn parse(&self, params: &Value) -> Option<Level> {
         let map = match params {
             Value::Null => return Some(self.default_level()),
@@ -272,8 +295,13 @@ impl LevelKind {
     }
 
     /// Stores `level`, editing the operation in place so its unknown params and fields are
-    /// kept. A level at the default removes an operation that holds nothing else.
+    /// kept. A level at the default removes an operation that holds nothing else, unless a
+    /// later one of its kind would set the level then.
     pub(crate) fn write(&self, operations: &mut Vec<Operation>, level: &Level) {
+        // The level the clip has already is no change, however the operation spells it.
+        if self.read(operations).is_some_and(|now| now.same(level)) {
+            return;
+        }
         let at = self.position(operations);
         let mut map = at
             .and_then(|i| operations[i].params.as_object().cloned())
@@ -286,7 +314,11 @@ impl LevelKind {
         set(&mut map, FADE_IN, fade_value(level.fade_in));
         set(&mut map, FADE_OUT, fade_value(level.fade_out));
         match at {
-            Some(i) if map.is_empty() && operations[i].extra.is_empty() => {
+            Some(i)
+                if map.is_empty()
+                    && operations[i].extra.is_empty()
+                    && self.position(&operations[i + 1..]).is_none() =>
+            {
                 operations.remove(i);
             }
             Some(i) => operations[i].params = Value::Object(map),
@@ -303,17 +335,26 @@ impl LevelKind {
         }
     }
 
+    /// Whether the operation this build reads holds a fade at `edge`.
+    fn has_fade(&self, operations: &[Operation], edge: Edge) -> bool {
+        self.position(operations)
+            .is_some_and(|i| operations[i].params.get(fade_key(edge)).is_some())
+    }
+
     /// Removes the fade at `edge`, for an edge made by cutting the clip.
-    pub(crate) fn drop_fade(&self, operations: &mut [Operation], edge: Edge) {
-        let key = match edge {
-            Edge::In => FADE_IN,
-            Edge::Out => FADE_OUT,
-        };
+    fn drop_fade(&self, operations: &mut [Operation], edge: Edge) {
         if let Some(i) = self.position(operations)
             && let Some(map) = operations[i].params.as_object_mut()
         {
-            map.remove(key);
+            map.remove(fade_key(edge));
         }
+    }
+}
+
+fn fade_key(edge: Edge) -> &'static str {
+    match edge {
+        Edge::In => FADE_IN,
+        Edge::Out => FADE_OUT,
     }
 }
 
@@ -333,10 +374,17 @@ fn set(map: &mut Map<String, Value>, key: &str, value: Option<Value>) {
 }
 
 /// Removes the fades at the edges a cut made: `Edge::Out` on a left piece, `Edge::In` on a
-/// right one.
-pub(crate) fn drop_fades(operations: &mut [Operation], edge: Edge) {
-    OPACITY.drop_fade(operations, edge);
-    GAIN.drop_fade(operations, edge);
+/// right one. A clip without fades keeps sharing its operations.
+pub(crate) fn drop_fades(operations: &mut Operations, edge: Edge) {
+    if [&OPACITY, &GAIN]
+        .iter()
+        .any(|k| k.has_fade(operations, edge))
+    {
+        operations.edit(|list| {
+            OPACITY.drop_fade(list, edge);
+            GAIN.drop_fade(list, edge);
+        });
+    }
 }
 
 /// Checks the opacity and gain operations this build reads.
@@ -351,4 +399,33 @@ pub(crate) fn opacity_level(o: &Opacity) -> Level {
 
 pub(crate) fn gain_level(g: &Gain) -> Level {
     g.level()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn strict_reading_falls_back_to_nothing() {
+        let op = |kind: &str, version, params| Operation::new(1, kind, version, params);
+        let half = op(Opacity::KIND, 1, json!({ "opacity": 0.5, "later": true }));
+        assert_eq!(Opacity::from_operation(&half), Some(Opacity::new(0.5)));
+        assert_eq!(Gain::from_operation(&half), None, "another kind");
+        let quiet = op(Gain::KIND, 1, json!({ "gain_db": -6.0 }));
+        assert_eq!(Gain::from_operation(&quiet), Some(Gain::new(-6.0)));
+
+        // What the tolerant readers show at full opacity or unity gain.
+        for bad in [
+            op(Opacity::KIND, 2, json!({ "opacity": 0.5 })),
+            op(Opacity::KIND, 1, json!({ "opacity": 1.5 })),
+            op(Opacity::KIND, 1, json!({ "opacity": "half" })),
+            op(Gain::KIND, 2, json!({ "gain_db": -6.0 })),
+            op(Gain::KIND, 1, json!({ "gain_db": 100.0 })),
+        ] {
+            assert_eq!(Opacity::from_operation(&bad), None, "{bad:?}");
+            assert_eq!(Gain::from_operation(&bad), None, "{bad:?}");
+        }
+    }
 }

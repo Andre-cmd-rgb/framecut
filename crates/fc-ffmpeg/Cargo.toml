@@ -10,6 +10,7 @@ publish.workspace = true
 fc-core.workspace = true
 fc-media.workspace = true
 ffmpeg-next.workspace = true
+log.workspace = true
 
 [lints]
 workspace = true

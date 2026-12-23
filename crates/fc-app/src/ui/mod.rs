@@ -1,32 +1,56 @@
 //! Drawing the workspace: top bar, pages, dividers and status bar. Panels live in submodules.
 
 pub mod alert_bar;
+pub(crate) mod clip_decor;
 pub mod deliver;
+pub mod dialog;
+pub mod export_queue;
+pub(crate) mod fades;
+pub mod focus;
+pub mod import_strip;
 pub mod inspector;
+mod level_rows;
 pub mod media_browser;
+pub mod media_keys;
 pub mod menu;
 pub mod palette;
 pub mod panel;
+pub mod profile_dialog;
 pub mod recovery_bar;
+pub mod relink_dialog;
 pub mod report_dialog;
 pub mod shots;
+pub mod start_panel;
+mod text_geometry;
+mod text_history;
 pub mod text_input;
+pub mod timecode_entry;
 pub mod timeline;
+mod title_tab;
+pub mod toolbox;
+mod tooltip_place;
+mod transition_panel;
 pub mod value_field;
+pub mod value_keys;
 pub mod viewer_panel;
+pub(crate) mod wave_tiles;
 
 use gpui::{
     Action, AnyElement, AnyView, App, Context, CursorStyle, Div, ElementId, ExternalPaths,
     FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, Stateful, Styled, Svg, Window, div, prelude::*, px, svg,
+    ParentElement, Render, Role, SharedString, Stateful, Styled, Svg, Toggled, Window, div,
+    prelude::*, px, svg,
 };
 
 use crate::commands::{self, command_for};
 use crate::icons::Icon;
-use panel::{KeyHasher, PanelKind, Panels};
-use crate::settings::Layout;
+use crate::notice::Notice;
+use crate::settings::{Layout, MIN_TIMELINE, MIN_VIEWER_HEIGHT};
 use crate::theme::Theme;
 use crate::workspace::{DividerDrag, DividerKind, Page, Workspace};
+use focus::{Control, icon_name};
+use panel::{KeyHasher, PanelKind, Panels};
+use tooltip_place::{BesideVideo, VideoArea};
 
 pub const TOP_BAR: f32 = 40.0;
 pub const STATUS_BAR: f32 = 26.0;
@@ -52,7 +76,7 @@ pub struct TooltipView {
 impl Render for TooltipView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>();
-        div()
+        let tip = div()
             .flex()
             .items_center()
             .gap_2()
@@ -65,8 +89,10 @@ impl Render for TooltipView {
             .shadow_md()
             .text_size(px(TEXT_SMALL))
             .text_color(theme.text)
-            .child(self.text.clone())
-            .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)))
+            // Long ones (why an export failed) wrap.
+            .child(div().max_w(px(420.)).child(self.text.clone()))
+            .when_some(self.keys.clone(), |d, k| d.child(keycap(k, theme)));
+        BesideVideo::new(tip)
     }
 }
 
@@ -120,6 +146,7 @@ pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, theme: &Theme) -> Stat
         .size(px(26.))
         .rounded(px(4.))
         .cursor_pointer()
+        .control(Role::Button, icon_name(glyph), theme.accent_text)
         .hover(move |s| s.bg(hover))
         .child(
             icon(glyph, 15., theme.text_muted)
@@ -135,7 +162,7 @@ pub fn icon_toggle(
     theme: &Theme,
 ) -> Stateful<Div> {
     if !on {
-        return icon_button(id, glyph, theme);
+        return icon_button(id, glyph, theme).aria_toggled(Toggled::False);
     }
     div()
         .id(id)
@@ -146,6 +173,8 @@ pub fn icon_toggle(
         .size(px(26.))
         .rounded(px(4.))
         .cursor_pointer()
+        .control(Role::Button, icon_name(glyph), theme.accent_text)
+        .aria_toggled(Toggled::True)
         .bg(theme.accent_soft)
         .child(icon(glyph, 15., theme.accent_text))
 }
@@ -178,8 +207,16 @@ pub fn command_tooltip(
     )
 }
 
-fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+/// `text` colors the label, `bright` under the pointer. An element takes one hover style only
+/// (a second one panics in debug builds), so buttons that keep their color come from here.
+fn button_base(
+    id: impl Into<ElementId>,
+    name: &SharedString,
+    text: Hsla,
+    bright: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hover = theme.hover;
     div()
         .id(id)
         .flex()
@@ -192,9 +229,10 @@ fn button_base(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
         .px_2()
         .rounded(px(4.))
         .text_size(px(TEXT_SMALL))
-        .text_color(theme.text_muted)
+        .text_color(text)
         .whitespace_nowrap()
         .cursor_pointer()
+        .control(Role::Button, name.clone(), theme.accent_text)
         .hover(move |s| s.bg(hover).text_color(bright))
 }
 
@@ -204,7 +242,18 @@ pub fn button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    button_base(id, theme).child(label.into())
+    let label = label.into();
+    button_base(id, &label, theme.text_muted, theme.text, theme).child(label)
+}
+
+/// A [`button`] with its text in the accent: what a notice or an alert offers to do.
+pub fn accent_text_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (label, accent) = (label.into(), theme.accent_text);
+    button_base(id, &label, accent, accent, theme).child(label)
 }
 
 /// A text button with a leading icon.
@@ -214,15 +263,15 @@ pub fn labeled_button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let bright = theme.text;
-    button_base(id, theme)
+    let (label, bright) = (label.into(), theme.text);
+    button_base(id, &label, theme.text_muted, bright, theme)
         .group("labeled-button")
         .pl(px(6.))
         .child(
             icon(glyph, 14., theme.text_muted)
                 .group_hover("labeled-button", move |s| s.text_color(bright)),
         )
-        .child(label.into())
+        .child(label)
 }
 
 /// A labeled button drawn in the accent: a lit toggle (with `lit`) or a panel's main action.
@@ -233,14 +282,12 @@ pub fn accent_button(
     lit: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let accent = theme.accent_text;
-    button_base(id, theme)
+    let (label, accent) = (label.into(), theme.accent_text);
+    button_base(id, &label, accent, accent, theme)
         .pl(px(6.))
-        .text_color(accent)
-        .hover(move |s| s.text_color(accent))
         .when(lit, |d| d.bg(theme.accent_soft))
         .child(icon(glyph, 14., accent))
-        .child(label.into())
+        .child(label)
 }
 
 /// The one strong button of a panel: accent fill.
@@ -250,7 +297,7 @@ pub fn primary_button(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let accent = theme.accent;
+    let (label, accent) = (label.into(), theme.accent);
     div()
         .id(id)
         .flex()
@@ -267,9 +314,10 @@ pub fn primary_button(
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .cursor_pointer()
+        .control(Role::Button, label.clone(), theme.on_accent)
         .hover(move |s| s.bg(accent.opacity(0.88)))
         .when_some(glyph, |d, g| d.child(icon(g, 14., theme.on_accent)))
-        .child(label.into())
+        .child(label)
 }
 
 /// A toggle button: accent text when on.
@@ -279,15 +327,48 @@ pub fn toggle(
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let b = button(id, label, theme);
     if on {
-        let accent = theme.accent_text;
-        b.text_color(accent)
-            .bg(theme.accent_soft)
-            .hover(move |s| s.text_color(accent))
+        accent_text_button(id, label, theme).bg(theme.accent_soft)
     } else {
-        b
+        button(id, label, theme)
     }
+    .aria_toggled(Toggled::from(on))
+}
+
+/// A box to tick, with its label.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .control(Role::CheckBox, label.clone(), theme.accent_text)
+        .aria_toggled(Toggled::from(on))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(px(3.))
+        .text_size(px(TEXT_SMALL))
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(14.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if on { theme.accent } else { theme.text_dim })
+                .when(on, |d| {
+                    d.bg(theme.accent)
+                        .child(icon(Icon::Check, 11., theme.on_accent))
+                }),
+        )
+        .child(label)
 }
 
 /// Mutually exclusive choices drawn as one control: `[ Source | Timeline ]`.
@@ -311,7 +392,7 @@ pub fn segment(
     active: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let (hover, bright) = (theme.hover, theme.text);
+    let (label, hover, bright) = (label.into(), theme.hover, theme.text);
     div()
         .id(id)
         .h(px(20.))
@@ -323,6 +404,8 @@ pub fn segment(
         .text_size(px(TEXT_SMALL))
         .whitespace_nowrap()
         .cursor_pointer()
+        .control(Role::RadioButton, label.clone(), theme.accent_text)
+        .aria_toggled(Toggled::from(active))
         .map(|d| {
             if active {
                 d.bg(theme.active).text_color(theme.text)
@@ -331,7 +414,7 @@ pub fn segment(
                     .hover(move |s| s.bg(hover).text_color(bright))
             }
         })
-        .child(label.into())
+        .child(label)
 }
 
 pub fn panel_header(theme: &Theme) -> Div {
@@ -396,32 +479,67 @@ pub fn fit_name(name: &str, width: f64, char_w: f64) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Width of the Deliver page's panel.
+fn deliver_panel_width(layout: Layout) -> f32 {
+    layout.inspector_width.max(DELIVER_PANEL_MIN)
+}
+
+/// `layout` in a window of `width` x `height` (without the alert bars) showing `page`: what is
+/// between its panels keeps room for the viewer.
+fn fitted(layout: Layout, page: Page, width: f32, height: f32) -> Layout {
+    let room = height - TOP_BAR - STATUS_BAR;
+    layout.clamped(width, room - shots_height(page, room))
+}
+
+/// Height of the shots over the timeline on `page`, of the `room` for the viewer, the shots
+/// and the timeline. In a window too low for all three the shots give way: the timeline shows
+/// the same clips, and with them the picture being graded was a few pixels high.
+fn shots_height(page: Page, room: f32) -> f32 {
+    let fits = room >= MIN_VIEWER_HEIGHT + shots::SHOTS_H + MIN_TIMELINE;
+    match page {
+        Page::Color if fits => shots::SHOTS_H,
+        _ => 0.0,
+    }
+}
+
 impl Workspace {
-    fn divider(
+    /// Width of the timeline: the window's, less the panel next to it on the Deliver page.
+    pub(crate) fn timeline_width(&self, window: &Window) -> f32 {
+        let panel = match self.page {
+            Page::Deliver => deliver_panel_width(self.frame_layout) + 1.0,
+            _ => 0.0,
+        };
+        f32::from(window.viewport_size().width) - panel
+    }
+
+    /// What is dragged to resize a panel, over the line next to it.
+    pub(crate) fn divider_handle(
         &self,
         kind: DividerKind,
-        theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let vertical = kind != DividerKind::Timeline;
+    ) -> gpui::Stateful<gpui::Div> {
         let handle = div()
             .id(match kind {
                 DividerKind::Media => "divider-media",
                 DividerKind::Inspector => "divider-inspector",
                 DividerKind::Timeline => "divider-timeline",
+                DividerKind::TrackHeaders => "divider-track-headers",
             })
             .absolute()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    // From the size on screen: the window, the page or the tracks may hold it
+                    // below the one the user chose, which would be a stretch without effect.
+                    let shown = this.frame_layout;
                     let start_value = match kind {
-                        DividerKind::Media => this.layout.media_width,
-                        DividerKind::Inspector => this.layout.inspector_width,
-                        // From the height on screen, which the tracks may hold below the
-                        // height the user chose.
-                        DividerKind::Timeline => {
-                            this.timeline_shown_height(this.layout.timeline_height)
+                        DividerKind::Media => shown.media_width,
+                        DividerKind::Inspector if this.page == Page::Deliver => {
+                            deliver_panel_width(shown)
                         }
+                        DividerKind::Inspector => shown.inspector_width,
+                        DividerKind::Timeline => this.timeline_shown_height(shown.timeline_height),
+                        DividerKind::TrackHeaders => shown.track_header_width,
                     };
                     this.divider_drag = Some(DividerDrag {
                         kind,
@@ -431,41 +549,70 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             );
-        let handle = if vertical {
-            handle
-                .top_0()
-                .bottom_0()
-                .left(px(-3.))
-                .w(px(7.))
-                .cursor(CursorStyle::ResizeLeftRight)
-        } else {
+        if kind == DividerKind::Timeline {
             handle
                 .left_0()
                 .right_0()
                 .top(px(-3.))
                 .h(px(7.))
                 .cursor(CursorStyle::ResizeUpDown)
-        };
-        let line = div().flex_none().relative().bg(theme.border).child(handle);
-        if vertical {
-            line.w(px(1.)).h_full()
         } else {
-            line.h(px(1.)).w_full()
+            handle
+                .top_0()
+                .bottom_0()
+                .left(px(-3.))
+                .w(px(7.))
+                .cursor(CursorStyle::ResizeLeftRight)
         }
     }
 
-    fn root_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let dragging = self.divider_drag.is_some()
+    fn divider(
+        &self,
+        kind: DividerKind,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let handle = self.divider_handle(kind, cx);
+        let line = div().flex_none().relative().bg(theme.border).child(handle);
+        if kind == DividerKind::Timeline {
+            line.h(px(1.)).w_full()
+        } else {
+            line.w(px(1.)).h_full()
+        }
+    }
+
+    /// Whether the mouse holds anything that follows it.
+    fn holds_drag(&self) -> bool {
+        self.divider_drag.is_some()
             || self.tl.drag.is_some()
             || self.scrubbing_source
             || self.grade.drag.is_some()
-            || self.values.scrub.is_some();
-        if !dragging {
+            || self.levels.drag.is_some()
+            || self.levels.handles.drag.is_some()
+            || self.values.scrub.is_some()
+    }
+
+    /// Ends what the mouse held when the window may not hear of its release: it was outside the
+    /// window, or another one has the mouse now.
+    pub(crate) fn drags_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.holds_drag() {
+            self.lost_drag(cx);
+            self.end_drags(window, cx);
+        }
+    }
+
+    pub(crate) fn root_mouse_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.holds_drag() {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
             // The button was released outside the window.
-            self.end_drags(window, cx);
+            self.drags_lost(window, cx);
             return;
         }
         if self.values.scrub.is_some() {
@@ -482,27 +629,70 @@ impl Workspace {
                 DividerKind::Media => self.layout.media_width = d.start_value + dx,
                 DividerKind::Inspector => self.layout.inspector_width = d.start_value - dx,
                 DividerKind::Timeline => self.layout.timeline_height = d.start_value - dy,
+                DividerKind::TrackHeaders => self.layout.track_header_width = d.start_value + dx,
             }
-            let size = window.viewport_size();
-            self.layout = self.layout.clamped(
-                f32::from(size.width),
-                f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
-            );
+            // The others keep the size they have in a larger window or on another page.
+            let fitted = self.fitted_layout(window);
+            match d.kind {
+                DividerKind::Media => self.layout.media_width = fitted.media_width,
+                DividerKind::Inspector => self.layout.inspector_width = fitted.inspector_width,
+                DividerKind::Timeline => self.layout.timeline_height = fitted.timeline_height,
+                DividerKind::TrackHeaders => {
+                    self.layout.track_header_width = fitted.track_header_width
+                }
+            }
             cx.notify();
         } else if self.tl.drag.is_some() {
             self.timeline_drag_move(e.position, e.modifiers, cx);
         } else if self.scrubbing_source {
-            self.source_scrub_to(e.position.x, cx);
+            self.source_scrub_move(e.position.x, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_move(e.position.x, cx);
+        } else if self.levels.drag.is_some() {
+            self.level_slider_move(e.position.x, cx);
+        } else {
+            self.drag_fade(e.position.x, e.modifiers.alt, cx);
         }
     }
 
-    fn root_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// The panels as large as this window and the page leave them room.
+    fn fitted_layout(&self, window: &Window) -> Layout {
+        let size = window.viewport_size();
+        fitted(
+            self.layout,
+            self.page,
+            f32::from(size.width),
+            f32::from(size.height) - self.bars_height(),
+        )
+    }
+
+    pub(crate) fn root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.end_drags(window, cx);
     }
 
+    /// Hears of the button's release wherever the pointer is. An element doesn't while it is
+    /// outside the window, nor after a key until it moves: what was let go stayed held.
+    fn watch_release(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let released = cx.listener(Self::root_mouse_up);
+        let listen = move |window: &mut Window| {
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase.bubble() && e.button == MouseButton::Left {
+                    released(e, window, cx);
+                }
+            });
+        };
+        gpui::canvas(|_, _, _| {}, move |_, _, window, _| listen(window))
+            .absolute()
+            .size_0()
+    }
+
     fn end_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_key_steps(cx);
         if self.divider_drag.take().is_some() {
             self.save_settings();
             cx.notify();
@@ -510,16 +700,20 @@ impl Workspace {
         if self.tl.drag.is_some() {
             self.timeline_drag_end(cx);
         }
-        if std::mem::take(&mut self.scrubbing_source) {
-            // The exact final frame, at once.
-            self.flush_seek();
+        self.end_fade(true, cx);
+        if self.scrubbing_source {
+            self.end_source_scrub();
         }
+        let before = self.project.revision();
         // A value field's scrub previews through the grade drag; it ends both.
         if self.values.scrub.is_some() {
             self.value_scrub_end(window, cx);
         } else if self.grade.drag.is_some() {
             self.grade_drag_end(cx);
+        } else {
+            self.end_level(true, cx);
         }
+        self.slider_released(before);
     }
 
     fn render_top_bar(
@@ -565,6 +759,8 @@ impl Workspace {
                         }),
                 )
                 .child(page.label())
+                .control(Role::Tab, page.label(), theme.accent_text)
+                .aria_selected(active)
                 .tooltip(command_tooltip(tip, mac))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_page(page, window, cx)))
         });
@@ -599,11 +795,13 @@ impl Workspace {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .flex_none()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(self.file.name().to_string()),
                             )
-                            .child(div().text_color(theme.text_dim).child("/"))
+                            .child(div().flex_none().text_color(theme.text_dim).child("/"))
                             .child(
                                 div()
                                     .min_w_0()
@@ -620,6 +818,8 @@ impl Workspace {
                                         .size(px(6.))
                                         .rounded_full()
                                         .bg(theme.text_dim)
+                                        .role(Role::Status)
+                                        .aria_label("Unsaved changes")
                                         .tooltip(tooltip(
                                             "Unsaved changes",
                                             command_for::<commands::SaveProject>()
@@ -662,7 +862,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let battery = self.power.kind == fc_power::ProfileKind::Battery;
-        let notice = self.notices.current().cloned();
+        // What stops the drag in progress comes before what happened earlier.
+        let notice = match self.tl.edit.limit() {
+            Some(limit) => Some(Notice::error(limit.to_string())),
+            // An error of the last try isn't about this one.
+            None => (self.notices.current())
+                .filter(|n| !n.is_error() || !self.holds_something())
+                .cloned(),
+        };
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
         // A status item: icon and text, clickable when it has a handler.
@@ -708,20 +915,20 @@ impl Workspace {
                 )),
             )
             // The viewer's header shows and switches the preview quality.
-            .when_some(self.decode_label(), |d, label| {
-                let gpu = self
-                    .surface
-                    .adapter_name()
-                    .map_or_else(String::new, |a| format!(" on {a}"));
+            .when_some(self.decode_status(), |d, status| {
                 d.child(
                     div()
                         .id("decode-status")
                         .px_1p5()
                         .whitespace_nowrap()
-                        .text_color(theme.text_dim)
-                        .child(label)
+                        .text_color(if status.dropping {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        })
+                        .child(status.text())
                         .tooltip(tooltip(
-                            format!("The frame on screen: its source and how it was decoded{gpu}"),
+                            status.help(self.surface.adapter_name().as_deref()),
                             None,
                         )),
                 )
@@ -738,7 +945,6 @@ impl Workspace {
                     .gap_1()
                     .overflow_hidden()
                     .when_some(notice, |d, n| {
-                        let accent = theme.accent_text;
                         d.child(
                             div()
                                 .min_w_0()
@@ -754,10 +960,8 @@ impl Workspace {
                         )
                         .when_some(n.action, |d, action| {
                             d.child(
-                                button("notice-action", action.label, theme)
+                                accent_text_button("notice-action", action.label, theme)
                                     .h(px(20.))
-                                    .text_color(accent)
-                                    .hover(move |s| s.text_color(accent))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         (action.run)(this, window, cx)
                                     })),
@@ -765,8 +969,29 @@ impl Workspace {
                         })
                     }),
             )
+            .children(self.render_export_status(theme, cx))
             // Snapping and linked selection are switched in the timeline's header.
-            .child(div().px_1p5().whitespace_nowrap().child(rate))
+            .child(match self.rate_fixed_because() {
+                Some(why) => div()
+                    .id("sequence-rate")
+                    .px_1p5()
+                    .whitespace_nowrap()
+                    .child(rate)
+                    .tooltip(tooltip(why, None)),
+                None => button("sequence-rate", rate, theme)
+                    .h(px(20.))
+                    .px_1p5()
+                    .aria_label("Choose the timeline's frame rate")
+                    // Its menu opens over it, and the tooltip would cover the last row.
+                    .when(self.menu.is_none(), |b| {
+                        b.tooltip(tooltip(
+                            "The timeline's frame rate. It follows the first clip unless you \
+                             choose one.",
+                            None,
+                        ))
+                    })
+                    .on_click(cx.listener(Self::open_rate_menu)),
+            })
             .child(div().px_1p5().whitespace_nowrap().child(khz))
     }
 
@@ -776,7 +1001,10 @@ impl Workspace {
     pub fn panel_key(&self, kind: PanelKind, cx: &App) -> u64 {
         let mut h = KeyHasher::new(kind);
         let dark = cx.global::<Theme>().dark;
-        h.add(dark).add(self.page as u8);
+        h.add(dark)
+            .add(self.page as u8)
+            .add(self.thumbnails.arrivals(kind))
+            .add(self.head_frames.arrivals(kind));
         match kind {
             PanelKind::Lanes => self.lanes_key(&mut h, cx),
             PanelKind::Ruler => self.ruler_key(&mut h),
@@ -785,6 +1013,10 @@ impl Workspace {
                     .add(self.marks_rev)
                     .add(self.media.len())
                     .add(self.selected_media)
+                    .add(self.bin.also_selected())
+                    .add(self.menu.is_some())
+                    .add(self.toolbox.open)
+                    .add(self.toolbox.row)
                     .add_f32(self.frame_layout.media_width);
             }
             PanelKind::Inspector => {
@@ -796,9 +1028,17 @@ impl Workspace {
                     .add(self.inspector_tab as u8)
                     .add(self.grade_target())
                     .add(self.grade.bypass)
-                    .add(self.values.focused)
+                    .add(self.safe_guides)
                     .add(self.values.typing.as_ref().map(|t| t.key))
-                    .add(self.values.scrub.as_ref().map(|s| s.0));
+                    .add(self.values.scrub.as_ref().map(|s| s.0))
+                    // A dragged transition's own duration shows; nothing else here follows a
+                    // drag, and with thousands of clips selected each time costs.
+                    .add(self.selection.transition().map(|_| self.tl.edit.revision()))
+                    .add(self.live.key())
+                    .add(self.title.key());
+                if let Some(d) = &self.levels.drag {
+                    h.add(d.field).add_f64(d.value);
+                }
                 if let Some(d) = &self.grade.drag {
                     h.add(d.clip).add(d.field).add_f64(d.field.get(&d.live));
                 }
@@ -807,6 +1047,8 @@ impl Workspace {
                 h.add(self.file.id())
                     .add(self.file.generation())
                     .add(self.seq)
+                    .add(&self.selection)
+                    .add(self.menu.is_some())
                     .add(self.library_rev)
                     .add(self.grade_target())
                     .add(self.shots_shown)
@@ -824,6 +1066,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.global::<Theme>().clone();
+        self.thumbnails.begin(kind);
+        self.head_frames.begin(kind);
         match kind {
             PanelKind::Lanes => self.render_lanes(window, cx),
             PanelKind::Ruler => self.render_ruler(window, cx),
@@ -834,13 +1078,15 @@ impl Workspace {
                 } else {
                     self.frame_layout.media_width
                 };
-                self.render_media_browser(grid, width, &theme, cx)
+                let window_h = f32::from(window.viewport_size().height);
+                self.render_media_browser(grid, width, window_h, &theme, window, cx)
                     .into_any_element()
             }
-            PanelKind::Inspector => self
-                .render_inspector(&theme, window, cx)
-                .into_any_element(),
-            PanelKind::Shots => self.render_shots(&theme, cx).into_any_element(),
+            PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),
+            PanelKind::Shots => {
+                let width = window.viewport_size().width;
+                self.render_shots(width, &theme, cx).into_any_element()
+            }
         }
     }
 
@@ -878,17 +1124,58 @@ impl Workspace {
                     )
                     .into_any_element()
             }
-            Page::Edit | Page::Color | Page::Deliver => {
+            Page::Deliver => {
+                let panel_w = deliver_panel_width(layout);
+                let window_w = f32::from(window.viewport_size().width);
+                let timeline_h = self.timeline_shown_height(layout.timeline_height);
+                // The panel is as tall as the window allows: its settings, the queue and the
+                // buttons need the height more than the timeline needs the width.
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.render_viewer(theme, window_w - panel_w - 1.0, cx)),
+                            )
+                            .child(self.divider(DividerKind::Timeline, theme, cx))
+                            .child(
+                                div()
+                                    .h(px(timeline_h))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.render_timeline(theme, timeline_h, window, cx)),
+                            ),
+                    )
+                    .child(self.divider(DividerKind::Inspector, theme, cx))
+                    .child(
+                        div()
+                            .w(px(panel_w))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_deliver_panel(panel_w, theme, window, cx)),
+                    )
+                    .into_any_element()
+            }
+            Page::Edit | Page::Color => {
                 let page = self.page;
                 // What the side panels leave the viewer (each with a 1 px divider).
                 let media_w =
                     (page == Page::Edit && layout.media_open).then_some(layout.media_width + 1.0);
-                let side_w = if page == Page::Deliver {
-                    Some(layout.inspector_width.max(DELIVER_PANEL_MIN) + 1.0)
-                } else {
-                    (layout.inspector_open || page == Page::Color)
-                        .then_some(layout.inspector_width + 1.0)
-                };
+                let side_w = (layout.inspector_open || page == Page::Color)
+                    .then_some(layout.inspector_width + 1.0);
                 let viewer_w = f32::from(window.viewport_size().width)
                     - media_w.unwrap_or(0.0)
                     - side_w.unwrap_or(0.0);
@@ -913,18 +1200,7 @@ impl Workspace {
                         .flex_col()
                         .child(self.render_viewer(theme, viewer_w, cx)),
                 );
-                if page == Page::Deliver {
-                    top = top
-                        .child(self.divider(DividerKind::Inspector, theme, cx))
-                        .child(
-                            div()
-                                .w(px(layout.inspector_width.max(DELIVER_PANEL_MIN)))
-                                .flex_none()
-                                .flex()
-                                .flex_col()
-                                .child(self.render_deliver_panel(theme, cx)),
-                        );
-                } else if layout.inspector_open || page == Page::Color {
+                if layout.inspector_open || page == Page::Color {
                     top = top
                         .child(self.divider(DividerKind::Inspector, theme, cx))
                         .child(
@@ -938,9 +1214,12 @@ impl Workspace {
                 }
                 // Never taller than its tracks need: the viewer keeps the rest.
                 let timeline_h = self.timeline_shown_height(layout.timeline_height);
-                let shots = (page == Page::Color).then(|| {
+                let bars = TOP_BAR + STATUS_BAR + self.bars_height();
+                let room = f32::from(window.viewport_size().height) - bars;
+                let shots_h = shots_height(page, room);
+                let shots = (shots_h > 0.0).then(|| {
                     div()
-                        .h(px(shots::SHOTS_H))
+                        .h(px(shots_h))
                         .flex_none()
                         .border_t_1()
                         .border_color(theme.border)
@@ -966,6 +1245,17 @@ impl Workspace {
             }
         }
     }
+}
+
+/// A frame around the window while files are dragged over it: they can be dropped anywhere.
+fn drop_frame(theme: &Theme) -> Div {
+    let (line, tint) = (theme.accent, theme.accent.opacity(0.08));
+    div()
+        .absolute()
+        .inset_0()
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(line).bg(tint))
 }
 
 /// With `FRAMECUT_TRACE_RENDERS=1`, every workspace render is logged to stderr, to check that
@@ -997,15 +1287,30 @@ impl Render for Workspace {
         crate::stats::begin_frame();
         // A scrub or a held step key asked for a frame since the last one: one seek, the latest.
         self.flush_seek();
+        // Pictures that were replaced or let go leave the renderer's memory too.
+        for image in self
+            .thumbnails
+            .take_released()
+            .into_iter()
+            .chain(self.head_frames.take_released())
+        {
+            cx.drop_image(image, Some(window));
+        }
+        self.flush_live();
         let theme = cx.global::<Theme>().clone();
         let size = window.viewport_size();
         self.scale_factor = window.scale_factor();
         // The alert and recovery bars, when they show, push the page down.
-        let layout = self.layout.clamped(
-            f32::from(size.width),
-            f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
-        );
+        let layout = self.fitted_layout(window);
         self.frame_layout = layout;
+        // A key opened the palette, a menu or a dialog: a drop under it would go unseen.
+        if self.tl.drag.is_some() && self.overlay_focus().is_some() {
+            self.cancel_drag(cx);
+        }
+        self.follow_held(window, cx);
+        self.follow_held_clip(window, cx);
+        self.refresh_preview(cx);
+        self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
         let viewer = self.viewer_bounds.get();
@@ -1013,13 +1318,14 @@ impl Render for Workspace {
             .menu
             .as_ref()
             .is_some_and(|m| m.bounds().intersects(&viewer));
-        self.surface
-            .set_visible(
-                self.palette.is_none()
-                    && self.report.is_none()
-                    && !menu_over_video
-                    && self.viewer_has_picture(),
-            );
+        let video_shows = self.palette.is_none()
+            && self.report.is_none()
+            && self.bin.dialog.is_none()
+            && !menu_over_video
+            && self.viewer_has_picture();
+        self.surface.set_visible(video_shows);
+        self.sync_guides(&theme);
+        VideoArea::set(video_shows.then_some(viewer), cx);
         let title = self.file.window_title();
         if title != self.window_title {
             window.set_window_title(&title);
@@ -1031,9 +1337,12 @@ impl Render for Workspace {
         let recovery_bar = self.render_recovery_bar(&theme, cx);
         let body = self.render_body(layout, &theme, window, cx);
         let status = self.render_status_bar(&theme, cx);
-        let palette = self.render_palette(&theme, cx);
+        let palette = self.render_palette(f32::from(size.height), &theme, cx);
         let report = self.render_report_dialog(&theme, cx);
+        let relink = self.render_relink_dialog(&theme, cx);
+        let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
+        let held = self.render_held(&theme, window, cx);
 
         let editor = div()
             .id("editor")
@@ -1043,8 +1352,10 @@ impl Render for Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                if this.palette.is_none() && this.menu.is_none() {
+            .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                this.end_typing_unless_at(e.position, cx);
+                this.end_value_typing_unless_at(e.position, window, cx);
+                if this.overlay_focus().is_none() {
                     window.focus(&this.editor_focus, cx);
                 }
             }))
@@ -1060,10 +1371,15 @@ impl Render for Workspace {
             .bg(theme.app_bg)
             .text_color(theme.text)
             .text_size(px(TEXT))
+            .capture_key_up(cx.listener(Self::key_released))
+            .on_action(cx.listener(Self::next_control))
+            .on_action(cx.listener(Self::previous_control))
+            .on_action(cx.listener(Self::leave_control))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.import_paths(paths.paths(), cx)
+            .on_modifiers_changed(cx.listener(Self::trim_modifiers_changed))
+            .child(self.watch_release(cx))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx)
             }))
             .child(top_bar)
             .children(alert_bar)
@@ -1072,7 +1388,11 @@ impl Render for Workspace {
             .child(status)
             .children(palette)
             .children(report)
+            .children(relink)
+            .children(profile)
             .children(menu)
+            .children(held)
+            .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {
                 d.child(
@@ -1087,7 +1407,64 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_name;
+    use super::*;
+
+    /// GPUI refuses a second hover style on an element, in debug builds with a panic: every
+    /// button can be made.
+    #[test]
+    fn buttons_have_one_hover_style() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let _ = button("a", "A", &theme);
+            let _ = accent_text_button("b", "B", &theme);
+            let _ = labeled_button("c", Icon::Folder, "C", &theme);
+            let _ = accent_button("d", Icon::Folder, "D", true, &theme);
+            let _ = primary_button("e", Some(Icon::Folder), "E", &theme);
+            let _ = icon_button("f", Icon::Folder, &theme);
+            let _ = icon_toggle("g", Icon::Folder, true, &theme);
+            let _ = segment("h", "H", false, &theme);
+            let _ = toggle("i", "I", true, &theme);
+        }
+    }
+
+    /// The Color page's shots pushed the transport out of a low window: the timeline makes
+    /// room for them too.
+    #[test]
+    fn every_page_keeps_room_for_the_viewer() {
+        let tall = Layout {
+            timeline_height: 1000.0,
+            ..Layout::default()
+        };
+        let panels = TOP_BAR + STATUS_BAR;
+        for (page, shots) in [(Page::Edit, 0.0), (Page::Color, shots::SHOTS_H)] {
+            let timeline = fitted(tall, page, 1280.0, 720.0).timeline_height;
+            assert_eq!(
+                720.0 - panels - shots - timeline,
+                MIN_VIEWER_HEIGHT,
+                "{page:?}"
+            );
+        }
+    }
+
+    /// In the smallest window with an alert, the Color page left a picture 6 px high.
+    #[test]
+    fn the_shots_give_way_to_the_picture_in_a_low_window() {
+        let alert = alert_bar::ALERT_H + 1.0;
+        for (height, bars) in [(440.0, 0.0), (440.0, alert), (440.0, 2.0 * alert)] {
+            let height = height - bars;
+            let room = height - TOP_BAR - STATUS_BAR;
+            assert_eq!(shots_height(Page::Color, room), 0.0);
+            let layout = Layout::default();
+            let timeline = fitted(layout, Page::Color, 960.0, height).timeline_height;
+            let viewer = room - timeline;
+            let most = room - MIN_TIMELINE;
+            assert!(viewer >= MIN_VIEWER_HEIGHT.min(most), "{height}: {viewer}");
+        }
+        // They stay as soon as there is room for them.
+        let least = MIN_VIEWER_HEIGHT + shots::SHOTS_H + MIN_TIMELINE;
+        assert_eq!(shots_height(Page::Color, least), shots::SHOTS_H);
+        assert_eq!(shots_height(Page::Color, least - 1.0), 0.0);
+        assert_eq!(shots_height(Page::Edit, 2000.0), 0.0);
+    }
 
     #[test]
     fn names_keep_what_tells_clips_apart() {

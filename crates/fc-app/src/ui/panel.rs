@@ -15,8 +15,8 @@
 use std::hash::{Hash, Hasher};
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, IntoElement, Render, StyleRefinement, Styled,
-    Subscription, WeakEntity, Window, div,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement,
+    Styled, Subscription, WeakEntity, Window, div,
 };
 
 use crate::workspace::Workspace;
@@ -67,7 +67,14 @@ impl Render for Panel {
             (ws.panel_key(kind, cx), ws.render_panel(kind, window, cx))
         });
         self.drawn = Some(key);
-        element
+        // The root of a cached view is laid out on its own and shrinks to its content unless
+        // it says otherwise.
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(element)
+            .into_any_element()
     }
 }
 
@@ -148,7 +155,13 @@ mod tests {
         };
         assert_eq!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Lanes, 1, 0.5));
         assert_ne!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Lanes, 2, 0.5));
-        assert_ne!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Lanes, 1, 0.25));
-        assert_ne!(key(PanelKind::Lanes, 1, 0.5), key(PanelKind::Inspector, 1, 0.5));
+        assert_ne!(
+            key(PanelKind::Lanes, 1, 0.5),
+            key(PanelKind::Lanes, 1, 0.25)
+        );
+        assert_ne!(
+            key(PanelKind::Lanes, 1, 0.5),
+            key(PanelKind::Inspector, 1, 0.5)
+        );
     }
 }

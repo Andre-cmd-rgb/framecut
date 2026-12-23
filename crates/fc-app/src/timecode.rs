@@ -37,6 +37,17 @@ pub fn timecode_of_frame(index: i64, rate: FrameRate) -> String {
     )
 }
 
+/// Timecode of the picture a clip shows from `time`: of the frame nearest to it, because
+/// files round their timestamps and rarely say exactly when a nominal frame starts.
+pub fn picture_timecode(time: Time, rate: FrameRate) -> String {
+    timecode_of_frame(rate.frame_at(time, Rounding::Nearest), rate)
+}
+
+/// [`out_timecode`] for the end of a clip's picture (see [`picture_timecode`]).
+pub fn picture_out_timecode(end: Time, rate: FrameRate) -> String {
+    timecode_of_frame((rate.frame_at(end, Rounding::Nearest) - 1).max(0), rate)
+}
+
 /// Timecode of the last frame before an exclusive end such as an out mark or a clip end:
 /// an out mark set on frame 72 is stored as the start of frame 73 and shown as frame 72.
 pub fn out_timecode(end: Time, rate: FrameRate) -> String {
@@ -65,6 +76,39 @@ pub fn copy_time(time: Time, rate: FrameRate) -> String {
     copy_frames(if time.is_negative() { -frames } else { frames }, rate)
 }
 
+/// Reads a typed duration in frames: as [`copy_frames`] writes it (`0:12`, `1:00`, up to full
+/// timecode), a number of frames (`12`, `12f`) or of seconds (`1.5s`).
+pub fn parse_frames(text: &str, rate: FrameRate) -> Option<i64> {
+    let t = text.trim().to_lowercase();
+    let digits = |s: &str| -> Option<i64> {
+        (!s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    if t.contains([':', ';']) {
+        let mut parts = t.rsplit([':', ';']);
+        let mut frames = digits(parts.next()?)?;
+        let mut unit = nominal_fps(rate);
+        for (i, part) in parts.enumerate() {
+            if i >= 3 {
+                return None;
+            }
+            // `:12` is twelve frames.
+            let n = if part.is_empty() { 0 } else { digits(part)? };
+            frames = frames.checked_add(n.checked_mul(unit)?)?;
+            unit *= 60;
+        }
+        return Some(frames);
+    }
+    if let Some(seconds) = t.strip_suffix('s') {
+        let seconds: f64 = seconds.trim().replace(',', ".").parse().ok()?;
+        return (0.0..=1e6)
+            .contains(&seconds)
+            .then(|| (seconds * rate.as_f64()).round() as i64);
+    }
+    digits(t.strip_suffix('f').unwrap_or(&t).trim())
+}
+
 /// Compact ruler label: `MM:SS` below an hour, `H:MM:SS` above, plus `:FF` when the label does
 /// not fall on a whole second.
 pub fn ruler_label(index: i64, rate: FrameRate) -> String {
@@ -83,10 +127,15 @@ pub fn ruler_label(index: i64, rate: FrameRate) -> String {
     s
 }
 
-/// Short duration for media lists: `M:SS`, or `H:MM:SS` from an hour, rounded down to the
-/// second.
+/// Short duration for media lists: `M:SS`, or `H:MM:SS` from an hour, to the nearest second, as
+/// photo and file browsers and other editors' media lists have it: a clip of 11.97 s is `0:12`.
+/// Only nothing at all is `0:00`.
 pub fn short_duration(duration: Time) -> String {
-    let secs = duration.seconds().floor().max(0);
+    // In 128 bits, where the length of no file overflows.
+    let (num, den) = (duration.seconds().num(), duration.seconds().den());
+    let (num, den) = (i128::from(num), i128::from(den));
+    let nearest = (2 * num + den).div_euclid(2 * den);
+    let secs = nearest.max(i128::from(duration > Time::ZERO));
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
     } else {
@@ -108,6 +157,41 @@ pub fn rate_label(rate: FrameRate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_durations_read_as_they_are_written() {
+        let rate = FrameRate::FPS_24;
+        for n in [0, 1, 12, 24, 100, 1439, 1440, 90_000] {
+            assert_eq!(parse_frames(&copy_frames(n, rate), rate), Some(n), "{n}");
+        }
+        for (text, frames) in [
+            (" 12 ", 12),
+            ("12f", 12),
+            (":12", 12),
+            ("1:0", 24),
+            ("0:30", 30),
+            ("1.5s", 36),
+            ("0,5 s", 12),
+            ("1:00:00", 1440),
+        ] {
+            assert_eq!(parse_frames(text, rate), Some(frames), "{text:?}");
+        }
+        let ntsc = FrameRate::new(24000, 1001);
+        assert_eq!(parse_frames("1:00", ntsc), Some(24));
+        assert_eq!(parse_frames("00:01:00;00", ntsc), Some(1440));
+        for text in [
+            "",
+            "abc",
+            "-3",
+            "1:",
+            "1:x",
+            "nan s",
+            "1:1:1:1:1",
+            "99999999999",
+        ] {
+            assert_eq!(parse_frames(text, rate), None, "{text:?}");
+        }
+    }
     use fc_core::Rational;
 
     #[test]
@@ -123,6 +207,22 @@ mod tests {
         assert_eq!(timecode_of_frame(-1, r), "-00:00:00:01");
         assert_eq!(out_timecode(r.time_of_frame(73), r), "00:00:03:00");
         assert_eq!(out_timecode(Time::ZERO, r), "00:00:00:00");
+    }
+
+    #[test]
+    fn pictures_with_rounded_timestamps_keep_their_frame_numbers() {
+        let rate = FrameRate::new(24_000, 1001);
+        // What a file that counts milliseconds says of frames 0 to 99.
+        let ms = fc_core::TimeBase::new(1, 1000);
+        let rounded = |i| {
+            let ticks = rate.time_of_frame(i).to_ticks(ms, Rounding::Nearest);
+            Time::from_ticks(ticks, ms)
+        };
+        for i in 0..100 {
+            let label = timecode_of_frame(i, rate);
+            assert_eq!(picture_timecode(rounded(i), rate), label);
+            assert_eq!(picture_out_timecode(rounded(i + 1), rate), label);
+        }
     }
 
     #[test]
@@ -144,6 +244,21 @@ mod tests {
         assert_eq!(ruler_label(24 * 3725, r), "1:02:05");
         assert_eq!(short_duration(Time::from_secs_int(252)), "4:12");
         assert_eq!(short_duration(Time::from_secs_int(3725)), "1:02:05");
+        // To the nearest second, up to the next minute and hour too.
+        for (thousandths, text) in [
+            (0, "0:00"),
+            (-500, "0:00"),
+            (40, "0:01"),
+            (11_499, "0:11"),
+            (11_500, "0:12"),
+            (11_970, "0:12"),
+            (59_600, "1:00"),
+            (3_599_700, "1:00:00"),
+        ] {
+            let length = Time::from_seconds(Rational::new(thousandths, 1000));
+            assert_eq!(short_duration(length), text, "{thousandths} ms");
+        }
+        assert!(short_duration(Time::from_secs_int(i64::MAX)).ends_with(":07"));
         assert_eq!(rate_label(r), "24 fps");
         assert_eq!(rate_label(FrameRate::new(24000, 1001)), "23.976 fps");
         assert_eq!(rate_label(FrameRate::new(30000, 1001)), "29.97 fps");

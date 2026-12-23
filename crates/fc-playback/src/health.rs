@@ -3,20 +3,27 @@
 //! The present thread reports every frame it shows during playback. Playback is **at risk**
 //! when, after the queue first filled, a frame is dropped, late or missing at its due time,
 //! or the queue ahead of the playhead runs low. It stays at risk until the queue has been
-//! healthy for [`RECOVER`], so a single bad moment holds for a while and the state never
+//! healthy for at least [`RECOVER`], so a single bad moment holds for a while and the state never
 //! flaps from frame to frame. Expected moments are not trouble: the first frame after a
 //! start, seek or restart (due at once), and the queue emptying at the end of the timeline.
 //!
-//! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs). When the
+//! While at risk the app pauses background work (thumbnails, waveforms, proxy jobs) and leaves a
+//! running export only what it can't do without. When the trouble comes back soon after they
+//! got it back, they were the cause, and wait twice as long each further time: an export that
+//! playback can't stand beside it doesn't make it stumble every few seconds. When the
 //! trouble repeats within the same at-risk stretch (a decoder or renderer that can't keep up,
 //! rather than one slow moment) the engine also asks the viewer for
 //! [`PreviewQuality::Reduced`]. It steps back up after the same healthy stretch, and after
 //! twice as long each further time it had to step down while playing, so a picture too heavy
 //! at full quality settles at reduced quality rather than stepping up and down every few
 //! seconds. The frame rate, the audio clock and export are never touched.
+//!
+//! When frames are dropped even then, this machine can't play the picture in time however small
+//! it is drawn: [`PlaybackHealth::dropping`] says so, so that the app can tell the user.
 
 use std::time::{Duration, Instant};
 
+use fc_render::exact_shape;
 use serde::{Deserialize, Serialize};
 
 /// How the viewer renders frames during playback.
@@ -32,7 +39,8 @@ pub enum PreviewQuality {
 
 impl PreviewQuality {
     /// The size to render a viewer of `full` size at: itself at full quality; reduced, two
-    /// thirds of it and at most 720 lines, keeping its shape.
+    /// thirds of it and at most 720 lines, keeping its shape: a simple one, like the film's
+    /// 16:9, exactly, so that titles break their lines as at full quality.
     pub fn render_size(self, full: (u32, u32)) -> (u32, u32) {
         match self {
             PreviewQuality::Full => full,
@@ -41,7 +49,8 @@ impl PreviewQuality {
                 // Two thirds, or 720 lines when that is less: scale = min(2/3, 720/h).
                 let (num, den) = if 720 * 3 < h * 2 { (720, h) } else { (2, 3) };
                 let scale = |v: u64| ((v * num + den / 2) / den).max(1) as u32;
-                (scale(w), scale(h))
+                let size = (scale(w), scale(h));
+                exact_shape(full, size).unwrap_or(size)
             }
         }
     }
@@ -54,6 +63,9 @@ pub struct PlaybackHealth {
     pub at_risk: bool,
     /// The quality the viewer renders at now.
     pub quality: PreviewQuality,
+    /// Frames are dropped although the preview was stepped down (or should have been, for a
+    /// viewer that can't). Clears once none was for [`RECOVER`].
+    pub dropping: bool,
 }
 
 /// Healthy time needed to leave the at-risk state.
@@ -77,8 +89,18 @@ pub(crate) struct Shown {
     pub draining: bool,
 }
 
-/// The longest playback must stay healthy before the preview steps back up.
+/// The longest playback must stay healthy before the preview steps back up, or before other
+/// work gets its share back.
 const MAX_HOLD: Duration = Duration::from_secs(32);
+
+/// Trouble this soon after the risk ended came with the work that went on then: an export takes
+/// its threads back with its next frame, and what is queued hides it for a moment.
+const SOON: Duration = Duration::from_secs(8);
+
+/// Healthy time needed after `times` attempts that came too early.
+fn backed_off(times: u32) -> Duration {
+    RECOVER.saturating_mul(1 << times.min(8)).min(MAX_HOLD)
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct RiskMonitor {
@@ -89,14 +111,22 @@ pub(crate) struct RiskMonitor {
     primed: bool,
     /// Frames shown since the run started.
     run_frames: usize,
-    /// Signs of trouble since playback last became at risk.
+    /// Signs of trouble since playback last became at risk, or since it was healthy for
+    /// [`RECOVER`] while the risk is held for longer.
     episode: u32,
+    /// When the risk last ended, unless the preview stepped up since: then that is what may
+    /// have been too early.
+    ended: Option<Instant>,
+    /// Times in a row the trouble came back when the risk had ended.
+    returns: u32,
     /// The preview is stepped down (see [`RiskMonitor::step_down`]).
     reduced: bool,
     /// Step-downs since playback started. Each doubles how long playback must stay healthy
     /// before stepping back up, so a picture too heavy at full quality settles at reduced
     /// quality instead of stepping up and back down every few seconds.
     step_downs: u32,
+    /// The last frame dropped while stepped down, until that is long enough ago.
+    last_drop: Option<Instant>,
 }
 
 fn low_water(capacity: usize) -> usize {
@@ -121,11 +151,14 @@ impl RiskMonitor {
         self.reduced
     }
 
+    /// Whether stepping down wasn't enough: frames are still dropped.
+    pub fn dropping(&self) -> bool {
+        self.last_drop.is_some()
+    }
+
     /// Healthy time needed to step back up.
     fn hold(&self) -> Duration {
-        RECOVER
-            .saturating_mul(1 << self.step_downs.saturating_sub(1).min(8))
-            .min(MAX_HOLD)
+        backed_off(self.step_downs.saturating_sub(1))
     }
 
     /// Takes in a shown frame. Returns the new state when it changed.
@@ -140,6 +173,14 @@ impl RiskMonitor {
         if f.queue_depth >= high_water(f.capacity) || self.run_frames > f.capacity {
             self.primed = true;
         }
+        if self.reduced && !f.starts_run && f.dropped > 0 {
+            self.last_drop = Some(f.at);
+        } else if self
+            .last_drop
+            .is_some_and(|t| f.at.saturating_duration_since(t) >= RECOVER)
+        {
+            self.last_drop = None;
+        }
         let low = !f.draining && f.queue_depth < low_water(f.capacity);
         let trouble = self.primed
             && !f.starts_run
@@ -152,14 +193,20 @@ impl RiskMonitor {
             self.last_trouble
                 .is_none_or(|t| f.at.saturating_duration_since(t) >= hold)
         };
-        if self.reduced && healthy && quiet_for(self.hold()) {
-            self.reduced = false;
-        }
+        let mut changed = None;
         if self.at_risk && healthy && quiet_for(RECOVER) {
-            self.at_risk = false;
-            return Some(false);
+            self.episode = 0;
+            if quiet_for(backed_off(self.returns)) {
+                self.at_risk = false;
+                self.ended = Some(f.at);
+                changed = Some(false);
+            }
         }
-        None
+        if self.reduced && !self.at_risk && healthy && quiet_for(self.hold()) {
+            self.reduced = false;
+            self.ended = None;
+        }
+        changed
     }
 
     /// A frame missed its due time (or another sign of trouble). Returns the new state when
@@ -167,6 +214,10 @@ impl RiskMonitor {
     pub fn trouble(&mut self, at: Instant) -> Option<bool> {
         self.last_trouble = Some(at);
         if self.at_risk {
+            if self.episode == 0 {
+                // Without the others, too: it wasn't them.
+                self.returns = 0;
+            }
             self.episode = self.episode.saturating_add(1);
             if self.episode >= 2 && !self.reduced {
                 self.reduced = true;
@@ -176,6 +227,10 @@ impl RiskMonitor {
         }
         self.at_risk = true;
         self.episode = 1;
+        if let Some(ended) = self.ended {
+            let soon = at.saturating_duration_since(ended) < SOON;
+            self.returns = if soon { self.returns + 1 } else { 0 };
+        }
         Some(true)
     }
 
@@ -190,6 +245,8 @@ impl RiskMonitor {
 
 #[cfg(test)]
 mod tests {
+    use fc_titles::{Template, TitleSpec, layout};
+
     use super::*;
 
     const CAPACITY: usize = 18;
@@ -301,10 +358,89 @@ mod tests {
         assert!(ups.len() <= 5, "stepped up {} times: {ups:?}", ups.len());
         assert!(gaps.windows(2).all(|g| g[1] > g[0] * 3 / 2), "{gaps:?}");
         assert!(was, "settled at reduced quality");
+        assert_eq!(r.monitor.returns, 0, "other work isn't made to wait for it");
         // Pausing forgets it: the next run starts at full quality with the short hold.
         r.monitor.reset();
         assert!(!r.monitor.step_down());
         assert_eq!(r.monitor.hold(), RECOVER);
+    }
+
+    /// Plays for `seconds` beside an export that has its threads while nothing is at risk: a
+    /// frame or `several` are late when it had them for `after` seconds. Returns when playback
+    /// became at risk, in seconds.
+    fn beside_an_export(r: &mut Run, seconds: u32, after: u32, several: bool) -> Vec<u32> {
+        let (mut risks, mut full_for) = (Vec::new(), 0);
+        for _ in 0..60 * seconds {
+            let hurts = full_for >= 60 * after && !r.monitor.at_risk();
+            let again = several && r.monitor.at_risk() && full_for > 0;
+            let late = if hurts || again { 12.0 } else { 0.3 };
+            // It gives them up with its next frame.
+            full_for = if r.monitor.at_risk() { 0 } else { full_for + 1 };
+            if r.show(17, 0, late) == Some(true) {
+                risks.push(r.frame / 60);
+            }
+        }
+        risks
+    }
+
+    #[test]
+    fn others_who_come_back_too_early_come_back_later_each_time() {
+        for (after, several) in [(1, false), (1, true), (3, false), (3, true)] {
+            let mut r = Run::new();
+            let risks = beside_an_export(&mut r, 180, after, several);
+            let context = format!("{after} s, {several}: {risks:?}");
+            assert!((5..=12).contains(&risks.len()), "{context}");
+            let last = &risks[risks.len() - 2..];
+            assert!(last[1] - last[0] >= 30, "{context}");
+            assert!(
+                several || !r.monitor.step_down(),
+                "one late frame at a time isn't the picture's fault: {context}"
+            );
+        }
+    }
+
+    /// A film with a slow cut every five seconds, whatever else runs: other work gets its turn
+    /// in between, and the picture stays as it is.
+    #[test]
+    fn trouble_that_comes_without_the_others_too_does_not_shut_them_out() {
+        let mut r = Run::new();
+        let mut held = 0;
+        for i in 0..60 * 120 {
+            r.show(17, 0, if i % 300 == 299 { 12.0 } else { 0.3 });
+            assert!(!r.monitor.step_down());
+            held += u32::from(r.monitor.at_risk());
+        }
+        assert!(held < 60 * 120 * 4 / 5, "{} s of 120", held / 60);
+    }
+
+    #[test]
+    fn frames_dropped_at_reduced_quality_are_told_until_they_stop() {
+        let mut r = Run::new();
+        r.healthy(60);
+        // The two that step the quality down were dropped at full quality.
+        r.show(17, 1, 0.3);
+        r.show(17, 1, 0.3);
+        assert!(r.monitor.step_down() && !r.monitor.dropping());
+        r.healthy(10);
+        assert!(!r.monitor.dropping(), "stepping down was enough");
+        // It wasn't. One a second is told as one state, not once a second.
+        for _ in 0..5 {
+            r.show(17, 1, 0.3);
+            for _ in 0..58 {
+                r.show(17, 0, 0.3);
+                assert!(r.monitor.dropping());
+            }
+        }
+        // A late frame is shown all the same.
+        r.show(17, 0, 12.0);
+        r.healthy(61);
+        assert!(!r.monitor.dropping(), "none for two seconds");
+        assert!(r.monitor.step_down(), "the late one holds the quality");
+        // Pausing ends it at once.
+        r.show(17, 1, 0.3);
+        assert!(r.monitor.dropping());
+        r.monitor.reset();
+        assert!(!r.monitor.dropping());
     }
 
     #[test]
@@ -345,11 +481,30 @@ mod tests {
         let reduced = PreviewQuality::Reduced;
         assert_eq!(full.render_size((1920, 1080)), (1920, 1080));
         assert_eq!(reduced.render_size((1920, 1080)), (1280, 720));
-        assert_eq!(reduced.render_size((1280, 720)), (853, 480));
+        // 853 x 480 isn't quite 16:9.
+        assert_eq!(reduced.render_size((1280, 720)), (848, 477));
+        assert_eq!(reduced.render_size((1279, 720)), (853, 480));
         // A tall 4K viewer goes down to 720 lines, not just two thirds.
         assert_eq!(reduced.render_size((3840, 2160)), (1280, 720));
         assert_eq!(reduced.render_size((1, 1)), (1, 1));
         assert_eq!(reduced.render_size((0, 0)), (1, 1));
+    }
+
+    /// Whether a title's last word still fits on a line can hang on a thousandth of the shape.
+    #[test]
+    fn titles_break_their_lines_alike_at_reduced_quality() {
+        let text = "desert The to Morocco to Amina and";
+        let mut title = TitleSpec::new(Template::CenteredTitle, [text]);
+        title.lines[0].size = Some(0.097);
+        let lines = |(width, height)| {
+            let lines = layout(&title, width, height).lines;
+            lines.into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        for units in 20..=240 {
+            let full = (units * 16, units * 9);
+            let reduced = PreviewQuality::Reduced.render_size(full);
+            assert_eq!(lines(reduced), lines(full), "{full:?} at {reduced:?}");
+        }
     }
 
     #[test]

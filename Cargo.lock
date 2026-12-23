@@ -1232,6 +1232,8 @@ dependencies = [
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
+ "fc-waveform",
  "futures",
  "gpui",
  "gpui_platform",
@@ -1241,6 +1243,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "unicode-bidi",
  "unicode-segmentation",
  "windows-sys 0.101.0",
 ]
@@ -1253,7 +1256,6 @@ dependencies = [
  "fc-core",
  "fc-ffmpeg",
  "fc-media",
- "rtrb",
  "thiserror 2.0.21",
 ]
 
@@ -1269,6 +1271,7 @@ dependencies = [
  "fc-platform",
  "fc-playback",
  "fc-power",
+ "fc-render",
  "fc-timeline",
  "serde",
  "serde_json",
@@ -1322,10 +1325,13 @@ dependencies = [
  "fc-ffmpeg",
  "fc-gpu-d3d11",
  "fc-media",
+ "fc-platform",
  "fc-playback",
  "fc-power",
  "fc-render",
  "fc-timeline",
+ "fc-titles",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1353,6 +1359,7 @@ dependencies = [
  "fc-core",
  "fc-media",
  "ffmpeg-next",
+ "log",
  "serde_json",
 ]
 
@@ -1369,6 +1376,7 @@ dependencies = [
  "fc-render",
  "fc-timeline",
  "fc-titles",
+ "log",
  "naga",
  "windows 0.101.0",
 ]
@@ -1400,6 +1408,8 @@ name = "fc-platform"
 version = "0.1.0"
 dependencies = [
  "fc-power",
+ "libc",
+ "log",
  "windows-sys 0.101.0",
 ]
 
@@ -1416,6 +1426,7 @@ dependencies = [
  "fc-render",
  "fc-timeline",
  "fc-titles",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -4390,12 +4401,6 @@ checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
-
-[[package]]
-name = "rtrb"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-demangle"

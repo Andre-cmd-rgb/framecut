@@ -19,19 +19,20 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CStr;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::raw::c_int;
 use std::path::Path;
 use std::ptr;
 
-use fc_core::{Time, TimeBase};
+use fc_core::{Rational, Time, TimeBase};
 use fc_media::{
     AudioStreamInfo, MediaError, SourceDescription, StreamDescription, StreamKind, VideoStreamInfo,
 };
 use ffmpeg_next::ffi;
-use ffmpeg_next::media::Type as Medium;
 
 use crate::convert::{self, NOPTS, cstr};
-use crate::{AVERROR_EAGAIN, log, open_container, open_input};
+use crate::raw::{self, read_enum, write_enum};
+use crate::{AVERROR_EAGAIN, log, open_container, open_input, open_input_far};
 
 /// Which path [`probe_with_mode`] took.
 #[cfg(test)]
@@ -50,8 +51,27 @@ pub fn probe(path: &Path, probed_by: String) -> Result<SourceDescription, MediaE
 
 /// The reference: the description after `avformat_find_stream_info`.
 pub(crate) fn probe_full(path: &Path, probed_by: String) -> Result<SourceDescription, MediaError> {
-    let input = open_input(path)?;
+    let mut input = open_input(path)?;
+    if has_unknown_pictures(&input) {
+        // What is known of the rest is as good as it was.
+        input = open_input_far(path).unwrap_or(input);
+    }
     Ok(describe(&input, path, probed_by))
+}
+
+/// Whether `input` has pictures that can be decoded, of which nothing says how they are stored.
+fn has_unknown_pictures(input: &ffmpeg_next::format::context::Input) -> bool {
+    input.streams().any(|s| {
+        let params = s.parameters();
+        // SAFETY: a stream of an open input and its parameters.
+        unsafe {
+            let par = params.as_ptr();
+            raw::media_type(par) == raw::VIDEO
+                && (*s.as_ptr()).disposition & ffi::AV_DISPOSITION_ATTACHED_PIC == 0
+                && convert::pix_fmt((*par).format) == ffi::AVPixelFormat::AV_PIX_FMT_NONE
+                && raw::find_decoder(raw::codec_id(par)).is_some()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -134,40 +154,6 @@ const PACKET_DECODERS: [(&CStr, bool); 4] = [
     (c"prores", true),
     (c"aac", false),
 ];
-
-// Enum fields are read and written as numbers: decoders store what the bitstream says (ProRes
-// copies header bytes), which need not be a variant of the bindings' enums.
-const _: () = assert!(
-    size_of::<ffi::AVColorRange>() == 4
-        && size_of::<ffi::AVColorPrimaries>() == 4
-        && size_of::<ffi::AVColorTransferCharacteristic>() == 4
-        && size_of::<ffi::AVColorSpace>() == 4
-        && size_of::<ffi::AVChromaLocation>() == 4
-        && size_of::<ffi::AVPixelFormat>() == 4
-        && size_of::<ffi::AVSampleFormat>() == 4
-        && size_of::<ffi::AVDiscard>() == 4
-        && size_of::<ffi::AVStreamGroupParamsType>() == 4
-);
-
-/// Reads a 4-byte C enum field as its number.
-///
-/// # Safety
-///
-/// `field` points to a live 4-byte enum field.
-unsafe fn read_enum<E>(field: *const E) -> i32 {
-    // SAFETY: per the contract; the sizes are checked above.
-    unsafe { field.cast::<i32>().read() }
-}
-
-/// Writes a number into a 4-byte C enum field.
-///
-/// # Safety
-///
-/// `field` points to a live, writable 4-byte enum field.
-unsafe fn write_enum<E>(field: *mut E, value: i32) {
-    // SAFETY: per the contract; the sizes are checked above.
-    unsafe { field.cast::<i32>().write(value) }
-}
 
 /// What the replay knows about one stream.
 struct Track {
@@ -259,7 +245,6 @@ unsafe fn replay_stream_info(ic: *mut ffi::AVFormatContext) -> Replayed<()> {
 ///
 /// `ic` is an open input format context.
 unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
-    use ffi::AVMediaType as M;
     // SAFETY: per the contract.
     unsafe {
         let mut tracks = Vec::with_capacity((*ic).nb_streams as usize);
@@ -283,32 +268,32 @@ unsafe fn tracks(ic: *mut ffi::AVFormatContext) -> Replayed<Vec<Track>> {
             if (*st).disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 {
                 return Err("attached picture");
             }
-            let id = (*par).codec_id;
-            let media = match (*par).codec_type {
-                M::AVMEDIA_TYPE_VIDEO => {
-                    if !VIDEO_CODECS.contains(&id) {
+            let id = raw::codec_id(par);
+            let media = match raw::media_type(par) {
+                raw::VIDEO => {
+                    if !VIDEO_CODECS.iter().any(|&c| c as i32 == id) {
                         return Err("video codec not replayed");
                     }
                     let (r, a) = ((*st).r_frame_rate, (*st).avg_frame_rate);
                     if r.num <= 0 || r.den <= 0 || a.num <= 0 || a.den <= 0 {
                         return Err("video stream without frame rates");
                     }
-                    if id != ffi::AVCodecID::AV_CODEC_ID_PRORES
+                    if id != ffi::AVCodecID::AV_CODEC_ID_PRORES as i32
                         && ((*par).extradata.is_null() || (*par).extradata_size <= 0)
                     {
                         return Err("video stream without decoder configuration");
                     }
                     true
                 }
-                M::AVMEDIA_TYPE_AUDIO => {
-                    if !AUDIO_CODECS.contains(&id) {
+                raw::AUDIO => {
+                    if !AUDIO_CODECS.iter().any(|&c| c as i32 == id) {
                         return Err("audio codec not replayed");
                     }
                     true
                 }
                 // Timecode and metadata tracks: nothing decodes them.
-                M::AVMEDIA_TYPE_DATA => {
-                    if !ffi::avcodec_find_decoder(id).is_null() {
+                raw::DATA => {
+                    if raw::find_decoder(id).is_some() {
                         return Err("data stream with a decoder");
                     }
                     false
@@ -513,32 +498,32 @@ impl Drop for Frame {
 /// `c` is a live codec context.
 unsafe fn has_codec_parameters(c: *const ffi::AVCodecContext) -> bool {
     use ffi::AVCodecID as C;
-    use ffi::AVMediaType as M;
-    // SAFETY: per the contract. Codec id and type come from the stream parameters the demuxer
-    // set; formats are read as numbers.
+    // SAFETY: per the contract.
     unsafe {
-        let (id, kind) = ((*c).codec_id, (*c).codec_type);
-        if id == C::AV_CODEC_ID_NONE && kind != M::AVMEDIA_TYPE_DATA {
+        let id = read_enum(ptr::addr_of!((*c).codec_id));
+        let kind = read_enum(ptr::addr_of!((*c).codec_type));
+        if id == C::AV_CODEC_ID_NONE as i32 && kind != raw::DATA {
             return false;
         }
         match kind {
-            M::AVMEDIA_TYPE_AUDIO => {
-                let determinable_frame_size = matches!(
-                    id,
-                    C::AV_CODEC_ID_MP1
-                        | C::AV_CODEC_ID_MP2
-                        | C::AV_CODEC_ID_MP3
-                        | C::AV_CODEC_ID_CODEC2
-                );
+            raw::AUDIO => {
+                let determinable_frame_size = [
+                    C::AV_CODEC_ID_MP1,
+                    C::AV_CODEC_ID_MP2,
+                    C::AV_CODEC_ID_MP3,
+                    C::AV_CODEC_ID_CODEC2,
+                ]
+                .iter()
+                .any(|&c| c as i32 == id);
                 // DTS also needs a decoded frame; it isn't replayed.
                 !((*c).frame_size == 0 && determinable_frame_size)
                     && read_enum(ptr::addr_of!((*c).sample_fmt))
                         != ffi::AVSampleFormat::AV_SAMPLE_FMT_NONE as i32
                     && (*c).sample_rate != 0
                     && (*c).ch_layout.nb_channels != 0
-                    && id != C::AV_CODEC_ID_DTS
+                    && id != C::AV_CODEC_ID_DTS as i32
             }
-            M::AVMEDIA_TYPE_VIDEO => {
+            raw::VIDEO => {
                 (*c).width != 0
                     && read_enum(ptr::addr_of!((*c).pix_fmt))
                         != ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32
@@ -550,32 +535,21 @@ unsafe fn has_codec_parameters(c: *const ffi::AVCodecContext) -> bool {
 
 /// `find_probe_decoder`: FFmpeg's own H.264 decoder, else the registered decoder for the
 /// codec, avoiding one that asks not to be used for probing.
-fn find_probe_decoder(id: ffi::AVCodecID) -> *const ffi::AVCodec {
+fn find_probe_decoder(id: i32) -> *const ffi::AVCodec {
     let avoid = (ffi::AV_CODEC_CAP_AVOID_PROBING | ffi::AV_CODEC_CAP_EXPERIMENTAL) as c_int;
-    // SAFETY: lookups in libavcodec's static codec list.
-    unsafe {
-        if id == ffi::AVCodecID::AV_CODEC_ID_H264 {
-            return ffi::avcodec_find_decoder_by_name(c"h264".as_ptr());
-        }
-        let codec = ffi::avcodec_find_decoder(id);
-        if codec.is_null() || (*codec).capabilities & ffi::AV_CODEC_CAP_AVOID_PROBING as c_int == 0
-        {
-            return codec;
-        }
-        let mut iter = ptr::null_mut();
-        loop {
-            let probe = ffi::av_codec_iterate(&mut iter);
-            if probe.is_null() {
-                return codec;
-            }
-            if (*probe).id == id
-                && ffi::av_codec_is_decoder(probe) != 0
-                && (*probe).capabilities & avoid == 0
-            {
-                return probe;
-            }
-        }
+    if id == ffi::AVCodecID::AV_CODEC_ID_H264 as i32 {
+        // SAFETY: a lookup in libavcodec's static codec list.
+        return unsafe { ffi::avcodec_find_decoder_by_name(c"h264".as_ptr()) };
     }
+    let Some(codec) = raw::find_decoder(id) else {
+        return ptr::null();
+    };
+    if codec.capabilities & ffi::AV_CODEC_CAP_AVOID_PROBING as c_int == 0 {
+        return codec;
+    }
+    raw::decoders(id)
+        .find(|c| c.capabilities & avoid == 0)
+        .unwrap_or(codec)
 }
 
 /// Opens the decoder the way `avformat_find_stream_info` does: one thread, no `lowres`.
@@ -586,7 +560,7 @@ fn find_probe_decoder(id: ffi::AVCodecID) -> *const ffi::AVCodec {
 unsafe fn open_like_probe(c: *mut ffi::AVCodecContext) -> Replayed<()> {
     // SAFETY: per the contract; the options dictionary is freed before returning.
     unsafe {
-        let codec = find_probe_decoder((*c).codec_id);
+        let codec = find_probe_decoder(read_enum(ptr::addr_of!((*c).codec_id)));
         if codec.is_null() {
             return Err("no decoder");
         }
@@ -685,7 +659,7 @@ unsafe fn would_decode_first(c: *const ffi::AVCodecContext) -> bool {
         let channel_conf =
             (*(*c).codec).capabilities & ffi::AV_CODEC_CAP_CHANNEL_CONF as c_int != 0;
         !has_codec_parameters(c)
-            || (*c).codec_id == ffi::AVCodecID::AV_CODEC_ID_H264
+            || read_enum(ptr::addr_of!((*c).codec_id)) == ffi::AVCodecID::AV_CODEC_ID_H264 as i32
             || channel_conf
     }
 }
@@ -872,10 +846,7 @@ unsafe fn update_stream_timings(ic: *mut ffi::AVFormatContext) {
         for i in 0..(*ic).nb_streams as usize {
             let st = *(*ic).streams.add(i);
             let tb = (*st).time_base;
-            let text = matches!(
-                (*(*st).codecpar).codec_type,
-                ffi::AVMediaType::AVMEDIA_TYPE_SUBTITLE | ffi::AVMediaType::AVMEDIA_TYPE_DATA
-            );
+            let text = matches!(raw::media_type((*st).codecpar), raw::SUBTITLE | raw::DATA);
             if (*st).start_time != NOPTS && tb.den != 0 {
                 let start1 = ffi::av_rescale_q((*st).start_time, tb, q);
                 if text {
@@ -981,17 +952,164 @@ unsafe fn rotation(par: *const ffi::AVCodecParameters) -> u16 {
     }
     // SAFETY: a live side data entry.
     let sd = unsafe { &*sd };
-    if sd.size < 9 * 4 || sd.data.is_null() {
+    if sd.size < size_of::<[i32; 9]>() || sd.data.is_null() {
         return 0;
     }
-    // `av_display_rotation_get` is counterclockwise; negate for the clockwise display turn.
     // SAFETY: display matrix side data holds nine i32 values (size checked).
-    let ccw = unsafe { ffi::av_display_rotation_get(sd.data as *const i32) };
-    if ccw.is_nan() {
+    upright(unsafe { sd.data.cast::<[i32; 9]>().read_unaligned() })
+}
+
+/// The clockwise turn that puts a picture shown through `matrix` upright.
+///
+/// A phone that mirrors its front camera flips the picture in the matrix, left to right on the
+/// screen. Mirrored pictures are shown as they were stored, but not upside down: the turn is
+/// where the matrix leaves the picture's top (its second column), which such a flip doesn't
+/// change. `av_display_rotation_get` goes by the picture's side, and calls a flip half a turn.
+fn upright(matrix: [i32; 9]) -> u16 {
+    let [a, b, _, c, d, ..] = matrix.map(i64::from);
+    if a * d == b * c {
         return 0;
     }
-    let cw = (-ccw).round() as i64;
-    (((cw % 360) + 360) % 360) as u16 / 90 * 90
+    let clockwise = (b as f64).atan2(d as f64).to_degrees().round() as i64;
+    clockwise.rem_euclid(360) as u16 / 90 * 90
+}
+
+/// From when on `st` is missing because its file is only `size` bytes long. The sample index of
+/// a MOV or MP4 file says where every sample should be.
+///
+/// # Safety
+///
+/// `st` is a stream of an open format context of the MOV demuxer.
+unsafe fn samples_cut_off(st: *mut ffi::AVStream, size: i64, tb: TimeBase) -> Option<Time> {
+    // SAFETY: per the contract.
+    let entries = unsafe { ffi::avformat_index_get_entries_count(st) };
+    let missing = (0..entries).filter_map(|i| {
+        // SAFETY: per the contract.
+        let (pos, time, len) = unsafe { index_entry(st, i) }.ok()?;
+        (pos.saturating_add(len) > size).then_some(time)
+    });
+    convert::ts(missing.min()?, tb)
+}
+
+/// How many bytes of sound the WAV file `f` holds, if it says that there are more. FFmpeg takes
+/// such a file for whole, or for as long as it should be, depending on what else its header says.
+///
+/// Only the sound counts: a chunk with pictures or notes that is cut off behind it takes nothing
+/// away, and neither does a file size that some program didn't update.
+fn wav_cut_off(mut f: impl Read + Seek) -> std::io::Result<Option<u64>> {
+    // Some programs miscount by a few bytes.
+    const SLACK: u64 = 1024;
+    // The sound is behind a handful of chunks; a file of nothing but empty ones ends the search.
+    const CHUNKS: usize = 256;
+    let size = f.seek(SeekFrom::End(0))?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = [0; 12];
+    f.read_exact(&mut head)?;
+    // RF64 and BW64 are for more than 4 GB: the real sizes are in a chunk of their own.
+    let large = matches!(&head[..4], b"RF64" | b"BW64");
+    if !(large || head.starts_with(b"RIFF")) {
+        return Ok(None);
+    }
+    let mut large_size = None;
+    let mut at = head.len() as u64;
+    for _ in 0..CHUNKS {
+        let mut chunk = [0; 8];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut chunk)?;
+        at += chunk.len() as u64;
+        let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        match &chunk[..4] {
+            b"ds64" if large => {
+                let mut sizes = [0; 16];
+                f.read_exact(&mut sizes)?;
+                let data = sizes.last_chunk().copied().unwrap_or_default();
+                large_size = Some(u64::from_le_bytes(data));
+            }
+            b"data" => {
+                // Numbers about as large as they can be say that the size isn't known, as when
+                // a recording is sent through a pipe. So does none at all.
+                let unknown = [0, i32::MAX as u32, u32::MAX];
+                let claimed = match large_size {
+                    Some(large) => large,
+                    None if unknown.iter().any(|u| len.abs_diff(*u) <= 0x1_0000) => {
+                        return Ok(None);
+                    }
+                    None => u64::from(len),
+                };
+                let there = size.saturating_sub(at);
+                return Ok((claimed > there.saturating_add(SLACK)).then_some(there));
+            }
+            _ => {}
+        }
+        at += u64::from(len) + u64::from(len % 2);
+    }
+    Ok(None)
+}
+
+/// From when on the sound of the WAV file at `path` is missing, `st` being its stream.
+///
+/// # Safety
+///
+/// `st` is a stream of an open format context.
+unsafe fn wav_sound_cut_off(path: &Path, st: *mut ffi::AVStream) -> Option<Time> {
+    let there = match std::fs::File::open(path).and_then(wav_cut_off) {
+        Ok(there) => i64::try_from(there?).ok()?,
+        // The header ends with the file: FFmpeg has said what it makes of that.
+        Err(e) => {
+            ::log::debug!("{}: {e}", path.display());
+            return None;
+        }
+    };
+    // SAFETY: per the contract.
+    let (bits, rate, block) = unsafe {
+        let par = (*st).codecpar;
+        ((*par).bit_rate, (*par).sample_rate, (*par).block_align)
+    };
+    if bits <= 0 || rate <= 0 {
+        return None;
+    }
+    let whole = there - there % i64::from(block.max(1));
+    let seconds = Rational::new(whole.checked_mul(8)?, bits);
+    Some(Time::from_seconds(seconds))
+}
+
+/// Whether FFmpeg's MOV and MP4 demuxer reads `input`.
+pub(crate) fn is_mov(input: &ffmpeg_next::format::context::Input) -> bool {
+    // SAFETY: an open input, whose format is a static description with a name.
+    let name = unsafe { cstr((*(*input.as_ptr()).iformat).name) };
+    name.is_some_and(|n| n.as_bytes() == MOV_DEMUXER.to_bytes())
+}
+
+/// Whether the length FFmpeg gives `input` is the file's size divided by how much its first
+/// packets take a second: songs that get louder, saved so (AAC on its own, MP3 without the
+/// header that counts its packets), are off by any factor.
+pub(crate) fn length_is_a_guess(input: &ffmpeg_next::format::context::Input) -> bool {
+    use ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE;
+    // SAFETY: an open input; the field is read as a number.
+    let from = unsafe { read_enum(ptr::addr_of!((*input.as_ptr()).duration_estimation_method)) };
+    from == AVFMT_DURATION_FROM_BITRATE as i32
+}
+
+/// Whether `container`, FFmpeg's name of a file's format, is one for photos, or the `brand` of an
+/// MP4 file says so: HEIC and AVIF photos are such files (ISO/IEC 23008-12). Sequences of
+/// pictures have brands of their own, and formats for moving ones are none of these.
+fn is_photo(container: &str, brand: Option<&str>) -> bool {
+    const PHOTOS: [&str; 7] = [
+        "image2",
+        "image2pipe",
+        "jpeg_mpf",
+        "ico",
+        "alias_pix",
+        "brender_pix",
+        "fits",
+    ];
+    const BRANDS: [&str; 8] = [
+        "heic", "heix", "heim", "heis", "mif1", "mif2", "avif", "avci",
+    ];
+    // One demuxer for each format: `png_pipe`, `tiff_pipe`.
+    container.ends_with("_pipe")
+        || PHOTOS.contains(&container)
+        || brand.is_some_and(|b| BRANDS.contains(&b.trim_end()))
 }
 
 fn describe(
@@ -1000,9 +1118,19 @@ fn describe(
     probed_by: String,
 ) -> SourceDescription {
     let container = input.format().name().to_string();
+    // SAFETY: the format context is valid while `input` lives, and so is the file it reads.
+    let size = unsafe {
+        let pb = (*input.as_ptr()).pb;
+        if pb.is_null() { 0 } else { ffi::avio_size(pb) }
+    };
+    let is_mov = is_mov(input);
+    let is_wav = container == "wav";
     // SAFETY: the format context is valid while `input` lives.
     let raw_duration = unsafe { (*input.as_ptr()).duration };
-    let duration = convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64));
+    // A file that says nothing of how long it is is better known not to than taken at a guess.
+    let guess = length_is_a_guess(input);
+    let duration =
+        convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64)).filter(|_| !guess);
 
     let mut streams = Vec::new();
     for stream in input.streams() {
@@ -1014,16 +1142,12 @@ fn describe(
         // are no variant of their enums.
         // SAFETY: parameters stay valid while `input` lives.
         let par = unsafe { params.as_ptr() };
-        // SAFETY: fields of live parameters; FFmpeg's name lookups accept any codec and
-        // profile and return static strings or null.
-        let (codec, profile, codec_tag) = unsafe {
-            let id = (*par).codec_id;
-            let profile = (*par).profile;
+        // SAFETY: fields of live parameters.
+        let (id, medium, profile, codec_tag) = unsafe {
             (
-                cstr(ffi::avcodec_get_name(id)).unwrap_or_default(),
-                (profile != ffi::AV_PROFILE_UNKNOWN)
-                    .then(|| cstr(ffi::avcodec_profile_name(id, profile)))
-                    .flatten(),
+                raw::codec_id(par),
+                raw::media_type(par),
+                (*par).profile,
                 (*par).codec_tag,
             )
         };
@@ -1034,11 +1158,23 @@ fn describe(
                 .collect::<String>()
         });
 
-        let kind = match params.medium() {
-            // SAFETY: fields of live parameters; the enum fields are read as numbers.
-            Medium::Video => unsafe {
+        // SAFETY: a field of a live stream.
+        let disposition = unsafe { (*stream.as_ptr()).disposition };
+        let kind = match medium {
+            // The cover of an album or a movie: music with one has no picture to edit.
+            raw::VIDEO if disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 => StreamKind::Data,
+            // SAFETY: fields of live parameters; the enum fields are read as numbers. FFmpeg only
+            // reads from the context and its stream, and takes no frame to be none.
+            raw::VIDEO => unsafe {
                 let pix = convert::pix_fmt((*par).format);
-                let sar = convert::rational((*par).sample_aspect_ratio)
+                // What the container says counts before what the codec does: files of codecs
+                // that can't say it (ProRes) only have it there.
+                let sar = ffi::av_guess_sample_aspect_ratio(
+                    input.as_ptr().cast_mut(),
+                    stream.as_ptr().cast_mut(),
+                    std::ptr::null_mut(),
+                );
+                let sar = convert::rational(sar)
                     .filter(|r| r.is_positive())
                     .map(|r| (r.num() as u32, r.den() as u32));
                 StreamKind::Video(VideoStreamInfo {
@@ -1055,7 +1191,7 @@ fn describe(
             // SAFETY: fields of live parameters; the layout description is written into a
             // buffer of the given size, NUL-terminated, and the sample format name lookup
             // accepts any variant.
-            Medium::Audio => unsafe {
+            raw::AUDIO => unsafe {
                 let fmt = convert::sample_fmt((*par).format);
                 let mut layout_buf = [0 as std::os::raw::c_char; 64];
                 let n = ffi::av_channel_layout_describe(
@@ -1065,24 +1201,41 @@ fn describe(
                 );
                 StreamKind::Audio(AudioStreamInfo {
                     sample_rate: (*par).sample_rate.max(0) as u32,
-                    channels: (*par).ch_layout.nb_channels.max(0) as u16,
+                    channels: u16::try_from((*par).ch_layout.nb_channels.max(0))
+                        .unwrap_or(u16::MAX),
                     channel_layout: (n > 0).then(|| cstr(layout_buf.as_ptr())).flatten(),
                     sample_format: cstr(ffi::av_get_sample_fmt_name(fmt)).unwrap_or_default(),
                 })
             },
-            Medium::Data | Medium::Attachment | Medium::Subtitle => StreamKind::Data,
+            raw::DATA | raw::ATTACHMENT | raw::SUBTITLE => StreamKind::Data,
             _ => StreamKind::Unknown,
         };
 
         let frames = stream.frames();
+        let start = convert::ts(stream.start_time(), tb);
+        let duration = convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO && !guess);
+        let cut_off = if is_mov && size > 0 {
+            // SAFETY: a stream of the open MOV `input`.
+            unsafe { samples_cut_off(stream.as_ptr().cast_mut(), size, tb) }
+        } else if is_wav && matches!(kind, StreamKind::Audio(_)) {
+            // SAFETY: a stream of the open `input`.
+            unsafe { wav_sound_cut_off(path, stream.as_ptr().cast_mut()) }
+        } else {
+            // Half-copied files of other containers aren't noticed. MPEG-TS has no length to
+            // compare with. Matroska may say how large it should be, but not where the pictures
+            // stop, which takes reading the rest of the file. Neither freezes or fails: what is
+            // left is as long as its pictures go, for FFmpeg or the catalog's measuring.
+            None
+        };
         streams.push(StreamDescription {
             index: stream.index() as u32,
             time_base: tb,
-            start: convert::ts(stream.start_time(), tb),
-            duration: convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO),
+            start,
+            duration,
             frame_count: (frames > 0).then_some(frames as u64),
-            codec,
-            profile,
+            cut_off,
+            codec: raw::codec_name(id),
+            profile: raw::profile_name(id, profile),
             codec_tag,
             kind,
             // SAFETY: the stream's metadata, live while `input` lives.
@@ -1090,13 +1243,15 @@ fn describe(
         });
     }
 
+    // SAFETY: the container's metadata, live while `input` lives.
+    let tags = unsafe { tags((*input.as_ptr()).metadata) };
     SourceDescription {
         path: path.to_path_buf(),
+        photo: is_photo(&container, tags.get("major_brand").map(String::as_str)),
         container,
         duration,
         streams,
-        // SAFETY: the container's metadata, live while `input` lives.
-        tags: unsafe { tags((*input.as_ptr()).metadata) },
+        tags,
         probed_by,
     }
 }

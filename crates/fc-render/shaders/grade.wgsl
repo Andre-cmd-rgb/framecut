@@ -39,6 +39,8 @@ struct Params {
     lut_min: vec4<f32>,    // LUT input domain min per channel (xyz)
     lut_max: vec4<f32>,    // LUT input domain max per channel (xyz)
     shoulder: vec4<f32>,   // highlight knee (0 = hard clip), shoulder scale a
+    luma_box: vec4<f32>,   // the uv that read only the picture's texels: left, top, right, bottom
+    chroma_box: vec4<f32>, // likewise for chroma
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -236,11 +238,22 @@ fn dither(color: vec3<f32>, pos: vec2<f32>, amplitude: f32) -> vec3<f32> {
     return color + vec3<f32>(noise * amplitude);
 }
 
+// Where luma and chroma are read for a source uv: held where the filter would reach texels
+// around the picture, which a decoder's larger surface leaves undefined.
+fn luma_uv(src: Params, uv: vec2<f32>) -> vec2<f32> {
+    return clamp(uv, src.luma_box.xy, src.luma_box.zw);
+}
+
+fn chroma_uv(src: Params, uv: vec2<f32>) -> vec2<f32> {
+    let sited = uv + vec2<f32>(src.uv0.w, src.uv1.w);
+    return clamp(sited, src.chroma_box.xy, src.chroma_box.zw);
+}
+
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     // 1. Code values.
-    let y = textureSample(plane_y, samp, v.uv, 0).r * p.fmt.x;
-    let cuv = v.uv + vec2<f32>(p.uv0.w, p.uv1.w);
+    let y = textureSample(plane_y, samp, luma_uv(p, v.uv), 0).r * p.fmt.x;
+    let cuv = chroma_uv(p, v.uv);
     var cb: f32;
     var cr: f32;
     if (p.fmt.z < 2.5) {

@@ -5,12 +5,11 @@
 //! covered. Audio parts carry an envelope with the clip's gain, fades and crossfades.
 
 use std::f64::consts::FRAC_PI_2;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time, TrackId};
 
 use crate::generator::ClipSource;
-use crate::math;
 use crate::model::{Clip, Sequence, Track, TrackKind};
 use crate::transition::{Transition, TransitionId, TransitionKind};
 
@@ -171,16 +170,12 @@ impl Ramp {
         if time <= self.start {
             return 0.0;
         }
-        match (
-            time.checked_sub(self.start),
-            self.end.checked_sub(self.start),
-        ) {
-            (Ok(done), Ok(length)) => done.seconds().checked_div(length.seconds()).map_or_else(
-                |_| done.as_secs_f64() / length.as_secs_f64(),
-                Rational::to_f64,
-            ),
-            _ => 0.5,
-        }
+        let (done, length) = (time - self.start, self.end - self.start);
+        done.seconds().checked_div(length.seconds()).map_or_else(
+            // Too fine to divide exactly; one too short to measure is complete.
+            |_| (done.as_secs_f64() / length.as_secs_f64()).min(1.0),
+            Rational::to_f64,
+        )
     }
 }
 
@@ -228,6 +223,29 @@ impl Sequence {
     /// so a mixer asking block after block allocates nothing once the list has grown.
     pub fn audio_parts_into(&self, range: Range<Time>, out: &mut Vec<AudioPart>) {
         out.clear();
+        self.each_audio_part(range, |part| {
+            out.push(part);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Whether anything is heard at all: [`Sequence::audio_parts`] of the whole sequence isn't
+    /// empty. Looks no further than the first part.
+    pub fn has_sound(&self) -> bool {
+        let mut found = false;
+        self.each_audio_part(Time::ZERO..self.duration(), |_| {
+            found = true;
+            ControlFlow::Break(())
+        });
+        found
+    }
+
+    /// Hands [`Sequence::audio_parts`] to `visit` one by one, until it breaks off.
+    fn each_audio_part(
+        &self,
+        range: Range<Time>,
+        mut visit: impl FnMut(AudioPart) -> ControlFlow<()>,
+    ) {
         for track in self.active_tracks(TrackKind::Audio) {
             // The clip before the first one under the range may cross-fade into it.
             let first = track
@@ -235,9 +253,7 @@ impl Sequence {
                 .partition_point(|c| c.timeline_end() <= range.start)
                 .saturating_sub(1);
             for (ci, clip) in track.clips.iter().enumerate().skip(first) {
-                let Some((heard, envelope)) = audible_extent(track, ci, self.frame_rate) else {
-                    continue;
-                };
+                let (heard, envelope) = audible_extent(track, ci, self.frame_rate);
                 // Later clips are heard no earlier than this one starts.
                 if clip.timeline_start >= range.end && heard.start >= range.end {
                     break;
@@ -246,19 +262,18 @@ impl Sequence {
                 if start >= end || clip.is_generator() {
                     continue;
                 }
-                let (Some(from), Some(to)) = (clip.map_to_source(start), clip.map_to_source(end))
-                else {
-                    continue;
-                };
-                out.push(AudioPart {
+                let part = AudioPart {
                     track: track.id,
                     clip: clip.id,
                     media: clip.media,
                     timeline: start..end,
-                    source: from..to,
+                    source: clip.map_to_source(start)..clip.map_to_source(end),
                     speed: clip.speed,
                     envelope,
-                });
+                };
+                if visit(part).is_break() {
+                    return;
+                }
             }
         }
     }
@@ -271,21 +286,15 @@ fn video_layer(track: &Track, time: Time, rate: FrameRate) -> Option<VideoLayer<
         .partition_point(|c| c.timeline_start <= time)
         .checked_sub(1)?;
     let clip = &track.clips[ci];
-    if clip.try_end().ok()? <= time {
+    if clip.timeline_end() <= time {
         return None;
     }
     let content = match running_transition(track, ci, time) {
         Some((tr, oi, start)) => {
-            let progress_at = |t: Time| {
-                math::sub(t, start)
-                    .ok()?
-                    .seconds()
-                    .checked_div(tr.duration.seconds())
-                    .ok()
-            };
-            let progress = progress_at(time)?;
+            let progress_at = |t: Time| (t - start).seconds() / tr.duration.seconds();
+            let progress = progress_at(time);
             let turn = if tr.kind.is_dip() {
-                progress_at(tr.turn_at(track.clips[oi].try_end().ok()?, rate)?)?
+                progress_at(tr.turn_at(track.clips[oi].timeline_end(), rate))
             } else {
                 Rational::new(1, 2)
             };
@@ -294,11 +303,11 @@ fn video_layer(track: &Track, time: Time, rate: FrameRate) -> Option<VideoLayer<
                 kind: &tr.kind,
                 progress,
                 turn,
-                outgoing: clip_layer(track, &track.clips[oi], time)?,
-                incoming: clip_layer(track, &track.clips[oi + 1], time)?,
+                outgoing: clip_layer(track, &track.clips[oi], time),
+                incoming: clip_layer(track, &track.clips[oi + 1], time),
             })
         }
-        None => LayerContent::Clip(clip_layer(track, clip, time)?),
+        None => LayerContent::Clip(clip_layer(track, clip, time)),
     };
     let opaque = match &content {
         LayerContent::Clip(c) => c.is_opaque(),
@@ -318,8 +327,7 @@ fn running_transition(track: &Track, ci: usize, time: Time) -> Option<(&Transiti
     if let Some(tr) = track.transition_from(clip.id)
         && track.clips.get(ci + 1).is_some_and(|next| next.id == tr.to)
     {
-        let (before, _) = tr.try_around_cut().ok()?;
-        let start = math::sub(clip.try_end().ok()?, before).ok()?;
+        let start = tr.span(clip.timeline_end()).start;
         if time >= start {
             return Some((tr, ci, start));
         }
@@ -328,15 +336,15 @@ fn running_transition(track: &Track, ci: usize, time: Time) -> Option<(&Transiti
         && ci > 0
         && track.clips[ci - 1].id == tr.from
     {
-        let (before, after) = tr.try_around_cut().ok()?;
-        if time < math::add(clip.timeline_start, after).ok()? {
-            return Some((tr, ci - 1, math::sub(clip.timeline_start, before).ok()?));
+        let span = tr.span(clip.timeline_start);
+        if time < span.end {
+            return Some((tr, ci - 1, span.start));
         }
     }
     None
 }
 
-fn clip_layer<'a>(track: &'a Track, clip: &'a Clip, time: Time) -> Option<ClipLayer<'a>> {
+fn clip_layer<'a>(track: &'a Track, clip: &'a Clip, time: Time) -> ClipLayer<'a> {
     let o = clip.opacity();
     let mut opacity = o.value.clamp(0.0, 1.0);
     if let Some(r) = fade_in(track, clip, o.fade_in) {
@@ -345,13 +353,13 @@ fn clip_layer<'a>(track: &'a Track, clip: &'a Clip, time: Time) -> Option<ClipLa
     if let Some(r) = fade_out(track, clip, o.fade_out) {
         opacity *= 1.0 - r.position(time);
     }
-    Some(ClipLayer {
+    ClipLayer {
         clip: clip.id,
         source: clip.source(),
-        source_time: clip.map_to_source(time)?,
+        source_time: clip.map_to_source(time),
         speed: clip.speed,
         opacity: opacity as f32,
-    })
+    }
 }
 
 /// The fade at the clip's in point, shortened to the clip, unless a transition is there.
@@ -359,10 +367,9 @@ fn fade_in(track: &Track, clip: &Clip, fade: Time) -> Option<Ramp> {
     if !fade.seconds().is_positive() || track.transition_to(clip.id).is_some() {
         return None;
     }
-    let end = math::add(clip.timeline_start, fade.min(clip.duration)).ok()?;
     Some(Ramp {
         start: clip.timeline_start,
-        end,
+        end: clip.timeline_start + fade.min(clip.duration),
     })
 }
 
@@ -371,22 +378,22 @@ fn fade_out(track: &Track, clip: &Clip, fade: Time) -> Option<Ramp> {
     if !fade.seconds().is_positive() || track.transition_from(clip.id).is_some() {
         return None;
     }
-    let end = clip.try_end().ok()?;
+    let end = clip.timeline_end();
     Some(Ramp {
-        start: math::sub(end, fade.min(clip.duration)).ok()?,
+        start: end - fade.min(clip.duration),
         end,
     })
 }
 
 /// Where clip `ci` of an audio track (on a sequence at `rate`) is heard, and its envelope.
-fn audible_extent(track: &Track, ci: usize, rate: FrameRate) -> Option<(Range<Time>, Envelope)> {
+fn audible_extent(track: &Track, ci: usize, rate: FrameRate) -> (Range<Time>, Envelope) {
     let clip = &track.clips[ci];
     let gain = clip.gain();
-    let mut heard = clip.timeline_start..clip.try_end().ok()?;
+    let mut heard = clip.timeline_start..clip.timeline_end();
     let mut rise = fade_in(track, clip, gain.fade_in);
     let mut fall = fade_out(track, clip, gain.fade_out);
     if let Some(tr) = track.transition_to(clip.id) {
-        let (span, turn) = sound_span(tr, clip.timeline_start, rate)?;
+        let (span, turn) = sound_span(tr, clip.timeline_start, rate);
         let ramp = Ramp {
             start: turn.unwrap_or(span.start),
             end: span.end,
@@ -395,7 +402,7 @@ fn audible_extent(track: &Track, ci: usize, rate: FrameRate) -> Option<(Range<Ti
         rise = Some(ramp);
     }
     if let Some(tr) = track.transition_from(clip.id) {
-        let (span, turn) = sound_span(tr, clip.try_end().ok()?, rate)?;
+        let (span, turn) = sound_span(tr, clip.timeline_end(), rate);
         let ramp = Ramp {
             start: span.start,
             end: turn.unwrap_or(span.end),
@@ -408,18 +415,12 @@ fn audible_extent(track: &Track, ci: usize, rate: FrameRate) -> Option<(Range<Ti
         rise,
         fall,
     };
-    Some((heard, envelope))
+    (heard, envelope)
 }
 
 /// The span of `tr` at `cut` and, for a dip, where it is silent: the instant the picture
 /// shows only the dip's color ([`Transition::turn_at`]).
-fn sound_span(tr: &Transition, cut: Time, rate: FrameRate) -> Option<(Range<Time>, Option<Time>)> {
-    let (before, after) = tr.try_around_cut().ok()?;
-    let span = math::sub(cut, before).ok()?..math::add(cut, after).ok()?;
-    let turn = if tr.kind.is_dip() {
-        Some(tr.turn_at(cut, rate)?)
-    } else {
-        None
-    };
-    Some((span, turn))
+fn sound_span(tr: &Transition, cut: Time, rate: FrameRate) -> (Range<Time>, Option<Time>) {
+    let turn = tr.kind.is_dip().then(|| tr.turn_at(cut, rate));
+    (tr.span(cut), turn)
 }

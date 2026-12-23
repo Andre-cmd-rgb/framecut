@@ -2,8 +2,10 @@
 //! (`clip#12`); these name them as the timeline does (`A001_06150832_C075`, `V1`) and say
 //! what to do about it.
 
+use std::collections::HashSet;
+
 use fc_core::{ClipId, FrameRate, MediaId, Rounding, TrackId};
-use fc_timeline::{Edge, Edit, EditError, Project, Sequence, TrackKind};
+use fc_timeline::{Edit, EditError, Project, Sequence, TrackKind};
 
 use crate::media::MediaItem;
 use crate::names;
@@ -34,6 +36,11 @@ impl ErrorNames<'_> {
         Some(names::clip_name(clip, self.media, self.project))
     }
 
+    /// The clip's name, or `fallback` for one that is not on the timeline.
+    pub fn clip_or(&self, id: ClipId, fallback: &str) -> String {
+        self.clip(id).unwrap_or_else(|| fallback.into())
+    }
+
     fn media(&self, id: MediaId) -> Option<String> {
         if let Some(item) = self.media.iter().find(|m| m.id == id) {
             return Some(item.name.clone());
@@ -45,17 +52,13 @@ impl ErrorNames<'_> {
     fn track(&self, id: TrackId) -> String {
         let label = self
             .sequence()
-            .map(|s| names::track_label(s, id))
+            .map(|s| names::track_title(s, id))
             .unwrap_or_default();
         if label.is_empty() {
             "That track".to_string()
         } else {
             label
         }
-    }
-
-    fn track_of(&self, clip: ClipId) -> Option<TrackId> {
-        self.sequence()?.track_of(clip).map(|t| t.id())
     }
 }
 
@@ -65,6 +68,9 @@ fn named(edit: &Edit, seq: Option<&Sequence>, clips: &mut Vec<ClipId>, tracks: &
         Edit::Split { clip, .. }
         | Edit::Trim { clip, .. }
         | Edit::Roll { clip, .. }
+        | Edit::RippleTrim { clip, .. }
+        | Edit::Slip { clip, .. }
+        | Edit::Slide { clip, .. }
         | Edit::RippleDelete { clip, .. }
         | Edit::SetSpeed { clip, .. }
         | Edit::SetOperations { clip, .. }
@@ -88,7 +94,10 @@ fn named(edit: &Edit, seq: Option<&Sequence>, clips: &mut Vec<ClipId>, tracks: &
         | Edit::Insert { tracks: t, .. }
         | Edit::Overwrite { tracks: t, .. }
         | Edit::PlaceGenerator { tracks: t, .. } => tracks.extend(t),
-        Edit::RemoveTrack { track } | Edit::SetTrackFlags { track, .. } => tracks.push(*track),
+        Edit::Paste { tracks: t, .. } => tracks.extend(t.iter().flatten()),
+        Edit::RemoveTrack { track }
+        | Edit::SetTrackFlags { track, .. }
+        | Edit::RenameTrack { track, .. } => tracks.push(*track),
         Edit::Batch { edits } => {
             for e in edits {
                 named(e, seq, clips, tracks);
@@ -104,13 +113,15 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
     let mut clips = Vec::new();
     let mut tracks = Vec::new();
     named(edit, seq, &mut clips, &mut tracks);
-    let clip_or = |id: ClipId, fallback: &str| names.clip(id).unwrap_or_else(|| fallback.into());
+    let clip_or = |id: ClipId, fallback: &str| names.clip_or(id, fallback);
     let rate = names.rate();
     match e {
         EditError::TrackLocked(t) => {
-            let follower = !tracks.contains(t)
-                && !clips.is_empty()
-                && clips.iter().all(|c| names.track_of(*c) != Some(*t));
+            let ids: HashSet<ClipId> = clips.iter().copied().collect();
+            let on_it = seq
+                .and_then(|s| s.track(*t))
+                .is_some_and(|t| t.clips().iter().any(|c| ids.contains(&c.id)));
+            let follower = !tracks.contains(t) && !clips.is_empty() && !on_it;
             let track = names.track(*t);
             if follower {
                 let what = match seq.and_then(|s| s.track(*t)).map(|t| t.kind()) {
@@ -137,16 +148,19 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             names.track(*track)
         ),
         EditError::OutsideMedia { media, .. } => {
-            let clip = clips
-                .iter()
-                .find(|c| {
-                    seq.and_then(|s| s.clip(**c))
-                        .is_some_and(|c| c.media == *media)
+            let clip = seq
+                .and_then(|s| {
+                    let there = s.clips_of(&clips);
+                    there.into_iter().find(|(_, c)| c.media == *media)
                 })
-                .and_then(|c| names.clip(*c))
+                .and_then(|(_, c)| names.clip(c.id))
                 .or_else(|| names.media(*media))
                 .unwrap_or_else(|| "The clip".into());
-            format!("{clip} has no more frames on that side.")
+            if clips.is_empty() {
+                format!("{clip} is shorter than the part of it to place.")
+            } else {
+                format!("{clip} has no more frames on that side.")
+            }
         }
         EditError::NotAdjacent(c) => format!(
             "No clip starts where {} ends, so there is no cut to change.",
@@ -159,14 +173,11 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             available,
             ..
         } => {
-            let side = match edge {
-                Edge::In => "before its in point",
-                Edge::Out => "after its out point",
-            };
             format!(
-                "{} has {} of spare frames {side}; the transition needs {}.",
+                "{} has {} of spare frames {}; the transition needs {}.",
                 clip_or(*clip, "The clip"),
                 copy_time(*available, rate),
+                crate::transitions::side_of(*edge),
                 copy_frames(rate.frame_at(*needed, Rounding::Up), rate)
             )
         }
@@ -179,7 +190,17 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             "The fades of {} can't be longer than the clip.",
             clip_or(*clip, "the clip")
         ),
+        EditError::SequenceNotEmpty => {
+            "The frame rate is fixed once there are shots on the timeline.".to_string()
+        }
         EditError::EmptyClip => "A clip must keep at least one frame.".to_string(),
+        EditError::EmptyTransition => "A transition must last at least one frame.".to_string(),
+        EditError::NegativeTime(_) => "Nothing can start before the timeline does.".to_string(),
+        EditError::RippleConflict(track) => format!(
+            "This ripple can't keep the linked clips on {} together. Trim without ripple, or \
+             unlink them first.",
+            names.track(*track)
+        ),
         EditError::BreaksSync { moved, partner } => format!(
             "This ripple would move {} out of sync with its linked {}. Trim without ripple, or \
              unlink them first.",
@@ -190,6 +211,13 @@ pub fn edit_error_text(edit: &Edit, e: &EditError, names: &ErrorNames) -> String
             "That would reach more than {} hours into the timeline or its media, beyond what \
              Framecut supports.",
             longest_hours()
+        ),
+        EditError::Overflow => "That would put a clip at a time too finely divided to keep \
+                                exactly. Move or trim it by whole frames first."
+            .to_string(),
+        EditError::TooComplex { limit, .. } => format!(
+            "A clip can't hold that much: with more than {limit} effects, or settings nested \
+             that deep, the project could not be saved."
         ),
         other => format!("{}: {other}", edit.label()),
     }
@@ -214,7 +242,7 @@ fn longest_hours() -> String {
 mod tests {
     use super::*;
     use fc_core::Time;
-    use fc_timeline::{Alignment, NewClip, Opacity, TrackFlags, TransitionSpec};
+    use fc_timeline::{Alignment, Edge, NewClip, Opacity, TrackFlags, TransitionSpec};
 
     struct Fixture {
         project: Project,
@@ -508,5 +536,17 @@ mod tests {
              what Framecut supports."
         );
         assert_eq!(longest_hours(), "18,641");
+
+        let text = edit_error_text(&edit, &EditError::Overflow, &f.names());
+        assert!(
+            text.ends_with("Move or trim it by whole frames first."),
+            "{text}"
+        );
+        let e = EditError::TooComplex {
+            what: "operations on a clip",
+            limit: 1000,
+        };
+        let text = edit_error_text(&edit, &e, &f.names());
+        assert!(text.contains("more than 1000 effects"), "{text}");
     }
 }

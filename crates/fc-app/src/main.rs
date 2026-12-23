@@ -11,62 +11,97 @@
 //! reaches a clean quit, or the end of the user's Windows session, is reported at the next
 //! start.
 //!
-//! Usage: `framecut [--demo] [project.framecut]`. The demo project also opens on first launch.
+//! Usage: `framecut [--demo] [project.framecut | files and folders to import]`. Without a
+//! project it starts with an empty one; `--demo` fills it with made-up clips, for trying the
+//! editor and for screenshots.
 //!
 //! Release builds are Windows GUI programs: no console window opens, and the log replaces
 //! stderr. Debug builds keep the console.
 
 mod alerts;
+mod append;
+mod cache_limits;
+mod clip_copy;
 mod commands;
+mod decode_status;
 mod delivery;
 mod demo;
+mod devices;
 mod diagnostics;
 mod edit_errors;
 mod edit_preview;
+mod export_checks;
+mod export_queue;
+mod export_run;
+#[cfg(test)]
+mod film_test;
 mod grade;
+mod grade_copy;
 mod grading;
+mod held_keys;
 mod icons;
+mod images;
+mod imports;
+mod late_sound;
+mod levels;
 mod library;
+mod live_edit;
+mod lut_files;
 mod media;
+mod media_bin;
+mod media_page;
 mod names;
+mod no_window;
 mod notice;
 mod paths;
 mod platform;
 mod playback;
 mod power;
+mod profiles;
 mod project_commands;
 mod project_file;
 mod project_save;
 mod recovery;
+mod relink;
 mod report;
 mod resolver;
+mod safe_guides;
 mod selection;
 mod settings;
+mod sound_room;
+mod source_frames;
+mod sources;
+mod start;
 mod stats;
 #[cfg(test)]
 mod testing;
 mod theme;
 mod timecode;
 mod timescale;
+mod title_editor;
+mod titles;
+mod toolbox;
+mod transitions;
 mod transport;
 mod ui;
 mod ui_bench;
 mod viewer;
+mod waveforms;
+mod work_shares;
 mod workspace;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use fc_ffmpeg::DamagedAudio;
 use fc_media::ProviderRegistry;
 use fc_power::PowerProfile;
 use futures::channel::mpsc;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use raw_window_handle::HasWindowHandle;
 
 use crate::settings::Settings;
 use crate::theme::Theme;
-use crate::viewer::{StubSurface, VideoSurface};
 use crate::workspace::{Workspace, WorkspaceInit};
 
 /// How long the watcher for the end of the Windows session leaves the app's quit handlers to
@@ -81,10 +116,20 @@ fn media_providers() -> ProviderRegistry {
     r
 }
 
+/// The providers exports use: a file with damaged sound fails the export instead of leaving a
+/// silent gap in it, which playback bridges.
+fn export_providers() -> ProviderRegistry {
+    let provider = fc_ffmpeg::FfmpegProvider::new().with_damaged_audio(DamagedAudio::Fail);
+    let mut r = ProviderRegistry::new();
+    r.register(Arc::new(provider));
+    r
+}
+
 fn main() {
     // Before anything can load a DLL at run time.
     let dll_search = platform::harden_dll_search();
     let diag = diagnostics::start(platform::os_description());
+    no_window::install();
     if let Err(e) = dll_search {
         log::warn!("DLL search not restricted: {e}");
     }
@@ -119,23 +164,17 @@ fn main() {
     // Not args(): a project path that isn't valid Unicode (Windows allows lone surrogates)
     // would make it panic.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let force_demo = args.iter().any(|a| a == "--demo");
-    let open = args
+    let demo = args.iter().any(|a| a == "--demo");
+    let open: Vec<PathBuf> = args
         .iter()
-        .find(|a| !a.as_encoded_bytes().starts_with(b"--"))
-        .map(PathBuf::from);
+        .filter(|a| !a.as_encoded_bytes().starts_with(b"--"))
+        .map(PathBuf::from)
+        .collect();
     let settings_path = Settings::default_path();
-    let (settings, existed) = settings_path
+    let settings = settings_path
         .as_deref()
         .map(Settings::load)
         .unwrap_or_default();
-    if !existed && let Some(path) = &settings_path {
-        // Remember that Framecut has run, so the demo opens only the first time.
-        if let Err(e) = settings.save(path) {
-            log::warn!("cannot save settings to {}: {e}", path.display());
-        }
-    }
-    let demo = force_demo || (!existed && open.is_none());
     if let Err(e) = diagnostics::apply_crash_dumps(diag.as_ref(), settings.crash_dumps) {
         log::warn!("crash dumps: {e}");
     }
@@ -155,7 +194,11 @@ fn main() {
             let quit_diag = app_diag.clone();
             cx.bind_keys(commands::key_bindings(cx));
             cx.bind_keys(ui::text_input::key_bindings(cx));
-            cx.bind_keys(ui::value_field::key_bindings());
+            cx.bind_keys(ui::focus::key_bindings());
+            cx.bind_keys(ui::value_keys::key_bindings());
+            cx.bind_keys(ui::media_keys::key_bindings());
+            cx.bind_keys(ui::toolbox::key_bindings());
+            cx.bind_keys(ui::deliver::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -165,25 +208,14 @@ fn main() {
                     title: Some("Framecut".into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(960.), px(600.))),
+                // Fits a 1920x1080 screen at 200 % scaling, with the taskbar and title bar.
+                window_min_size: Some(size(px(960.), px(440.))),
                 app_id: Some("framecut".into()),
                 ..Default::default()
             };
             let opening = cx.open_window(options, move |window, cx| {
                 cx.set_global(Theme::for_appearance(window.appearance()));
-                let surface: Box<dyn VideoSurface> = match HasWindowHandle::window_handle(window) {
-                    Ok(handle) => platform::VIDEO_SURFACE(handle.as_raw(), &profile),
-                    Err(e) => {
-                        log::error!("no native window handle ({e}); video surface disabled");
-                        Box::new(StubSurface)
-                    }
-                };
-                if let Some(d) = &app_diag {
-                    let gpu = surface
-                        .adapter_name()
-                        .unwrap_or_else(|| "none (no video surface)".to_string());
-                    d.set_detail("gpu", &gpu);
-                }
+                let surface = devices::video_surface(window, &profile);
                 let init = WorkspaceInit {
                     settings,
                     settings_path,
@@ -193,14 +225,21 @@ fn main() {
                     power,
                     power_changes,
                     providers: media_providers(),
+                    export_providers: export_providers(),
                     diag: app_diag,
                 };
                 cx.new(|cx| Workspace::new(window, cx, init))
             });
             cx.spawn(async move |cx| {
                 match opening.await {
-                    Ok(window) => cx.update(|cx| ui_bench::start(window, cx)),
-                    Err(e) => log::error!("cannot open the main window: {e:#}"),
+                    Ok(window) => {
+                        no_window::opened();
+                        cx.update(|cx| {
+                            cache_limits::start(paths::cache_dir(), cx);
+                            ui_bench::start(window, cx);
+                        });
+                    }
+                    Err(e) => no_window::failed(quit_diag.as_ref(), &format!("{e:#}")),
                 }
                 // Quitting (the window closed, Quit, or Windows ending the session through
                 // GPUI) ends the session cleanly. Registered once the workspace exists, so it

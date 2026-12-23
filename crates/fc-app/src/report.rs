@@ -68,13 +68,12 @@ impl Workspace {
             .sum();
         let text = format!(
             "cores: {} physical, {} logical\npower profile: {}\nvideo surface: {}\n\
-             project: {} media files, {} sequences, {clips} clips\n",
+             sound output: {}\nproject: {} media files, {} sequences, {clips} clips\n",
             machine.physical_cores,
             machine.logical_cpus,
             self.power_label(),
-            self.surface
-                .adapter_name()
-                .unwrap_or_else(|| "none".to_string()),
+            self.video_label(),
+            self.devices.sound_label(),
             self.project.media().len(),
             self.project.sequences().len(),
         );
@@ -110,7 +109,8 @@ impl Workspace {
         let name = diagnostics::report_file_name(&jiff::Zoned::now());
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         self.report_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(chosen))) = chosen.await else {
+            let chosen = chosen.await;
+            let Ok(Some(chosen)) = this.update(cx, |this, cx| this.picked(chosen, cx)) else {
                 return;
             };
             let dest = diagnostics::zip_path(chosen.clone());

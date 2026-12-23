@@ -4,6 +4,8 @@
 # Windows tests and lints the whole workspace. No macOS runners (owner's decision: 10x
 # minutes, and the Linux cross-check keeps the crates portable). Agents' remote checks are
 # check.yml, which shares this file's setup and restores its caches (keep them in step).
+# The `package` job builds the Windows package and tests it, installed, on a fresh machine
+# (package.yml).
 #
 # Caches (Rust, FFmpeg, apt packages) are written only by runs on `main`; pull requests and
 # check branches restore them.
@@ -25,6 +27,8 @@ on:
       - '.github/check-crates.sh'
       - '.github/workflows/check.yml'
       - '.github/workflows/artifact.yml'
+      - '.github/workflows/mirror-ffmpeg.yml'
+      - '.github/workflows/release.yml'
       - 'scripts/run-tests.sh'
   pull_request:
     paths-ignore: *not-built
@@ -52,11 +56,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      # The Linux twin of the pinned Windows build in scripts/fetch-ffmpeg.ps1 (same
-      # autobuild, FFmpeg 9.1, LGPL, shared). Update both together (and check.yml); see
-      # third_party/README.md.
-      FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44/ffmpeg-n9.1-54-gc04ebf51dc-linux64-lgpl-shared-9.1.tar.xz
-      FFMPEG_SHA256: 6d5cb02fdf3943d23e0bb16027b94ba0a278786a155fff46f7e9c7a6c97a5228
       # .cargo/config.toml points FFMPEG_DIR at third_party/ffmpeg; tests load its .so files.
       LD_LIBRARY_PATH: ${{ github.workspace }}/third_party/ffmpeg/lib
       # ALSA headers for cpal. FFmpeg-Builds' Linux libraries load libva lazily and abort
@@ -95,33 +94,26 @@ jobs:
           path: ~/apt-debs
           key: apt-${{ steps.image.outputs.id }}-${{ env.APT_PACKAGES }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Actions of other people are pinned to a commit: a tag somebody moves can't change what
+      # builds a release. To update one, change the commit and the version behind it everywhere.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
           targets: aarch64-apple-darwin
 
       # Prebuilt; .config/nextest.toml (profile `ci`) kills a test hung for 2 minutes.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
 
-      - name: Cache FFmpeg
-        id: ffmpeg
-        uses: actions/cache@v6
+      - name: FFmpeg
+        uses: ./.github/actions/ffmpeg
         with:
-          path: third_party/ffmpeg
-          key: ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}
-
-      - name: Fetch FFmpeg
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
-          echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
-          mkdir -p third_party/ffmpeg
-          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C third_party/ffmpeg --strip-components=1
+          save: true
 
       # shared-key: check.yml restores this cache under the same name.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: cache
         with:
           # Cache version: bump when a change alters every build without changing Cargo.lock
@@ -151,14 +143,19 @@ jobs:
     name: Windows (workspace)
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      # Runners have no GPU, but Direct3D's CPU rasterizer (WARP): fc-gpu-d3d11's tests run
+      # on it, and fail rather than skip if there is no Direct3D 11 device at all.
+      FRAMECUT_REQUIRE_D3D11: 1
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
 
@@ -174,19 +171,12 @@ jobs:
           $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
           "[target.x86_64-pc-windows-msvc]`nlinker = '$llvm\lld-link.exe'" | Add-Content "$home_\config.toml"
 
-      - name: Cache FFmpeg
-        id: ffmpeg
-        uses: actions/cache@v6
+      - name: FFmpeg
+        uses: ./.github/actions/ffmpeg
         with:
-          path: third_party/ffmpeg
-          key: ffmpeg-win64-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+          save: true
 
-      - name: Fetch FFmpeg
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: ./scripts/fetch-ffmpeg.ps1
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: cache
         with:
           # Cache version: bump when a change alters every build without changing Cargo.lock
@@ -197,7 +187,7 @@ jobs:
           cache-on-failure: true
 
       # No separate build step: nextest builds every test target, and clippy --all-targets
-      # checks the rest. Tests that need footage (media/) or a Direct3D 11 GPU skip themselves.
+      # checks the rest. Tests that need footage (media/) or a hardware decoder skip themselves.
       - name: Test
         run: cargo nextest run --locked --profile ci --workspace
 
@@ -208,14 +198,7 @@ jobs:
       # --no-deps: lint only the named crates, not the workspace crates they pull in.
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: >-
-          cargo clippy --locked --no-deps --workspace --all-targets
-          --exclude fc-gpu-d3d11 -- -D warnings
-
-      # TODO: fc-gpu-d3d11 joins the strict step once its warnings are fixed (engine work).
-      - name: Clippy (warnings allowed, TODO)
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --no-deps --all-targets -p fc-gpu-d3d11
+        run: cargo clippy --locked --no-deps --workspace --all-targets -- -D warnings
 
   # Builds what `scripts/remote.sh --artifact release` builds, so main saves the release cache
   # those runs restore (artifact.yml). Same setup as the Windows job.
@@ -227,7 +210,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: LLVM
         shell: pwsh
@@ -238,19 +223,12 @@ jobs:
           $home_ = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
           "[target.x86_64-pc-windows-msvc]`nlinker = '$llvm\lld-link.exe'" | Add-Content "$home_\config.toml"
 
-      - name: Cache FFmpeg
-        id: ffmpeg
-        uses: actions/cache@v6
+      - name: FFmpeg
+        uses: ./.github/actions/ffmpeg
         with:
-          path: third_party/ffmpeg
-          key: ffmpeg-win64-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+          save: true
 
-      - name: Fetch FFmpeg
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: ./scripts/fetch-ffmpeg.ps1
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
           shared-key: windows-release
@@ -259,3 +237,7 @@ jobs:
 
       - name: Build
         run: cargo build --locked --release --workspace --bins --examples
+
+  package:
+    name: Windows package
+    uses: ./.github/workflows/package.yml

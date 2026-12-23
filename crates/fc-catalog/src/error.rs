@@ -18,6 +18,15 @@ pub enum CatalogError {
     /// The file probed fine but holds neither video nor audio.
     #[error("{0} has no audio or video stream")]
     NotMedia(PathBuf),
+    /// Neither what the file says nor what is in it tells how long it is, without which nothing
+    /// of it can be put into a film: pictures saved without a container, or a copy that lacks
+    /// the index at the end.
+    #[error("{0} doesn't say when its pictures are shown")]
+    NoLength(PathBuf),
+    /// The file's name or one of its folders' is not valid Unicode, which neither a saved
+    /// project nor every provider can hold.
+    #[error("the path {0:?} is not valid Unicode")]
+    NotUnicode(PathBuf),
     /// The operation needs a video stream.
     #[error("{0} has no video stream")]
     NoVideo(PathBuf),

@@ -1,4 +1,4 @@
-//! The mix kernel and slot rings allocate nothing once warmed up, counted by a global
+//! The mix kernel allocates nothing once warmed up, counted by a global
 //! allocator; and how fast the kernel mixes (an ignored test, for release builds):
 //!
 //! ```text
@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use fc_audio::{Envelope, Mix, MixInput, MixPart, Ramp, SlotRing, limit, mix};
+use fc_audio::{Envelope, Mix, MixInput, MixPart, Ramp, limit, mix};
 use fc_core::{Time, TimeBase};
 use fc_media::{AudioBlock, AudioFormat};
 
@@ -167,30 +167,6 @@ fn mixing_allocates_nothing() {
         }
     });
     assert_eq!((allocs, frees), (0, 0));
-}
-
-#[test]
-fn slot_rings_allocate_nothing_once_made() {
-    let (mut producer, mut consumer) = SlotRing::new((0..4).map(|_| vec![0.0f32; BLOCK * 2]))
-        .on_free(|| {})
-        .on_ready(|| {})
-        .split();
-    let (allocs, frees) = counted(|| {
-        for round in 0..1000 {
-            // Fill what is free, hand it over, use it, recycle it: stale or not, nothing
-            // is ever dropped.
-            while let Some(mut slot) = producer.take_or_notify() {
-                slot[0] = round as f32;
-                producer.send(slot).unwrap();
-            }
-            while let Some(slot) = consumer.recv_or_notify() {
-                assert_eq!(slot[0], round as f32);
-                consumer.recycle(slot).unwrap();
-            }
-        }
-    });
-    assert_eq!((allocs, frees), (0, 0));
-    assert_eq!(producer.free(), 4);
 }
 
 #[test]

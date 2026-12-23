@@ -1,0 +1,51 @@
+# The pinned FFmpeg build (third_party/ffmpeg.pin) in third_party/ffmpeg, from the Actions cache
+# or downloaded and checked. Used by every workflow that builds, so the pin, the cache key and
+# the download live in one place. Needs a checkout first.
+name: Pinned FFmpeg
+description: Restores or downloads the FFmpeg build named in third_party/ffmpeg.pin.
+inputs:
+  save:
+    description: Save the cache when it was missing ('true' or 'false'). Check branches only restore.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # The key is the archive's checksum: editing comments or the mirror doesn't lose the cache.
+    - name: FFmpeg pin
+      id: pin
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          Windows) os=win64 ;;
+          Linux) os=linux64 ;;
+          *) echo "::error::no pinned FFmpeg for $RUNNER_OS"; exit 1 ;;
+        esac
+        sha="$(sed -n "s/^FFMPEG_${os^^}_SHA256=//p" third_party/ffmpeg.pin | tr -d '\r')"
+        [ "${#sha}" -eq 64 ] || { echo "::error file=third_party/ffmpeg.pin::no checksum for $os"; exit 1; }
+        echo "key=ffmpeg-$os-$sha" >> "$GITHUB_OUTPUT"
+
+    - name: Cache FFmpeg
+      id: cache
+      if: inputs.save == 'true'
+      uses: actions/cache@v6
+      with:
+        path: third_party/ffmpeg
+        key: ${{ steps.pin.outputs.key }}
+
+    - name: Restore FFmpeg
+      id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: third_party/ffmpeg
+        key: ${{ steps.pin.outputs.key }}
+
+    - name: Fetch FFmpeg
+      if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash scripts/fetch-ffmpeg.sh
+
+    - name: Fetch FFmpeg
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: ./scripts/fetch-ffmpeg.ps1

@@ -34,7 +34,10 @@ mod identity;
 mod levels;
 mod math;
 mod model;
+mod operations;
+mod patch;
 mod query;
+mod rate;
 mod save;
 mod transition;
 mod validate;
@@ -42,7 +45,7 @@ mod validate;
 pub use composite::{
     AudioPart, ClipLayer, Composite, Envelope, LayerContent, Ramp, TransitionLayer, VideoLayer,
 };
-pub use edit::{Created, Edge, Edit, NewClip, Placement};
+pub use edit::{Clipping, ClippingTrack, Created, Edge, Edit, NewClip, Placement};
 pub use error::{EditError, FileError, NotProject};
 pub use file::{DroppedTransition, LoadLimits, Loaded, PROJECT_EXTENSION};
 pub use generator::{ClipSource, Generator, NO_MEDIA};
@@ -53,6 +56,7 @@ pub use model::{
     Clip, FormatVersion, LinkGroup, MediaRef, Operation, Project, Sequence, Track, TrackFlags,
     TrackKind,
 };
+pub use operations::Operations;
 pub use query::{AudibleRange, Layer, Moment};
 pub use save::{DiskVersion, Expect, PortableFs, SaveFs, SaveOptions, Saved};
 pub use transition::{Alignment, Transition, TransitionId, TransitionKind, TransitionSpec};

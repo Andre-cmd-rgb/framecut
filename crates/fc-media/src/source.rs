@@ -14,6 +14,10 @@ pub struct SourceDescription {
     pub path: PathBuf,
     /// Container short name as the provider reports it, for example `mov,mp4,m4a,3gp,3g2,mj2`.
     pub container: String,
+    /// The file is a photo: a format for one still picture, however it is compressed. It is
+    /// described like a film of one picture; a film that has only one is none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub photo: bool,
     pub duration: Option<Time>,
     pub streams: Vec<StreamDescription>,
     /// Container metadata such as `com.apple.quicktime.make` or `creation_time`.
@@ -31,12 +35,43 @@ impl SourceDescription {
         })
     }
 
-    /// The first audio stream, if any.
+    /// The first audio stream, if any. A movie that was cut off before all of its sound, as one
+    /// that stores it behind the pictures, is a movie without sound.
     pub fn audio(&self) -> Option<(&StreamDescription, &AudioStreamInfo)> {
-        self.streams.iter().find_map(|s| match &s.kind {
+        self.usable().find_map(|s| match &s.kind {
             StreamKind::Audio(a) => Some((s, a)),
             _ => None,
         })
+    }
+
+    /// From when on a picture or sound is missing at the end of the file, if one is (see
+    /// [`StreamDescription::cut_off`]).
+    pub fn cut_off(&self) -> Option<Time> {
+        self.played().filter_map(|s| s.cut_off).min()
+    }
+
+    /// Up to when picture and sound are both there, if the file was cut off. Sound of which
+    /// nothing is there (see [`SourceDescription::audio`]) doesn't count.
+    pub fn complete_until(&self) -> Option<Time> {
+        self.usable().filter_map(|s| s.cut_off).min()
+    }
+
+    /// Whether the file was cut off before any of the sound it had, in one stream or more.
+    pub fn has_lost_sound(&self) -> bool {
+        let sound = |s: &StreamDescription| matches!(s.kind, StreamKind::Audio(_));
+        self.streams.iter().any(|s| sound(s) && s.is_gone())
+    }
+
+    fn played(&self) -> impl Iterator<Item = &StreamDescription> {
+        let played = |k: &StreamKind| matches!(k, StreamKind::Video(_) | StreamKind::Audio(_));
+        self.streams.iter().filter(move |s| played(&s.kind))
+    }
+
+    fn usable(&self) -> impl Iterator<Item = &StreamDescription> {
+        let movie = self.video().is_some();
+        let gone_sound =
+            |s: &StreamDescription| s.is_gone() && matches!(s.kind, StreamKind::Audio(_));
+        self.played().filter(move |s| !(movie && gone_sound(s)))
     }
 }
 
@@ -48,6 +83,13 @@ pub struct StreamDescription {
     pub start: Option<Time>,
     pub duration: Option<Time>,
     pub frame_count: Option<u64>,
+    /// The file ends before the stream does, as a copy that stopped halfway leaves it: from
+    /// this presentation time on, its data is not there. `duration` and `frame_count` are what
+    /// the file says all the same. It may name a time a few pictures early where they are stored
+    /// out of order, never one that is too late. `None` when nothing is missing, as far as the
+    /// container tells without reading the media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_off: Option<Time>,
     /// Codec short name as the provider reports it, for example `hevc`, `h264`, `prores`.
     pub codec: String,
     pub profile: Option<String>,
@@ -57,11 +99,19 @@ pub struct StreamDescription {
     pub tags: BTreeMap<String, String>,
 }
 
+impl StreamDescription {
+    /// Whether the file was cut off before any of it.
+    fn is_gone(&self) -> bool {
+        self.cut_off
+            .is_some_and(|end| end <= self.start.unwrap_or(Time::ZERO))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamKind {
     Video(VideoStreamInfo),
     Audio(AudioStreamInfo),
-    /// Timecode, metadata and other non-media tracks.
+    /// Timecode, metadata, cover art and other tracks that are no media to edit.
     Data,
     Unknown,
 }
@@ -210,5 +260,82 @@ mod tests {
         assert_eq!(v.display_size(), (2160, 3840));
         v.rotation = 180;
         assert_eq!(v.display_size(), (3840, 2160));
+    }
+
+    fn stream(index: u32, start: i64, cut_off: Option<i64>, kind: StreamKind) -> StreamDescription {
+        StreamDescription {
+            index,
+            time_base: TimeBase::new(1, 1000),
+            start: Some(Time::from_secs_int(start)),
+            duration: Some(Time::from_secs_int(10)),
+            frame_count: None,
+            cut_off: cut_off.map(Time::from_secs_int),
+            codec: String::new(),
+            profile: None,
+            codec_tag: None,
+            kind,
+            tags: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_movie_cut_off_before_its_sound_has_none() {
+        let picture = || {
+            StreamKind::Video(VideoStreamInfo {
+                width: 64,
+                height: 36,
+                rotation: 0,
+                nominal_rate: Some(FrameRate::FPS_24),
+                average_rate: None,
+                pixel: PixelLayout {
+                    format: "yuv420p".into(),
+                    bit_depth: 8,
+                    chroma: ChromaSubsampling::Cs420,
+                    planar: true,
+                    alpha: false,
+                },
+                color: ColorTags::UNKNOWN,
+                sample_aspect_ratio: None,
+            })
+        };
+        let sound = || {
+            StreamKind::Audio(AudioStreamInfo {
+                sample_rate: 48_000,
+                channels: 2,
+                sample_format: "s16".into(),
+                channel_layout: None,
+            })
+        };
+        let of = |streams| {
+            let d = SourceDescription {
+                path: PathBuf::new(),
+                container: "mov".into(),
+                photo: false,
+                duration: None,
+                streams,
+                tags: BTreeMap::new(),
+                probed_by: String::new(),
+            };
+            let heard = d.audio().map(|(s, _)| s.index);
+            let secs = |t: Option<Time>| t.map(|t| t.as_secs_f64() as i64);
+            let lost = d.has_lost_sound();
+            (heard, secs(d.cut_off()), secs(d.complete_until()), lost)
+        };
+        let movie = |p, s| of(vec![stream(0, 0, p, picture()), stream(1, 1, s, sound())]);
+        assert_eq!(movie(None, None), (Some(1), None, None, false));
+        let some = |heard, cut_off, complete| (heard, Some(cut_off), complete, false);
+        assert_eq!(movie(Some(5), Some(4)), some(Some(1), 4, Some(4)));
+        assert_eq!(movie(Some(5), Some(6)), some(Some(1), 5, Some(5)));
+        // From the sound's start on, all of it is missing.
+        let none = |complete| (None, Some(1), complete, true);
+        assert_eq!(movie(Some(5), Some(1)), none(Some(5)));
+        assert_eq!(movie(None, Some(1)), none(None));
+        // Music of which nothing is there is still music.
+        let music = of(vec![stream(0, 0, Some(0), sound())]);
+        assert_eq!(music, (Some(0), Some(0), Some(0), true));
+        // Timecode doesn't count.
+        let timecode = stream(2, 0, Some(2), StreamKind::Data);
+        let all = of(vec![stream(0, 0, Some(5), picture()), timecode]);
+        assert_eq!(all, (None, Some(5), Some(5), false));
     }
 }

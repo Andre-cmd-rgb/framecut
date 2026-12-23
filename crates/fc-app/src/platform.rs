@@ -3,6 +3,7 @@
 //! platform: Windows presents through Direct3D 11, other platforms keep the stub surface (and
 //! the placeholder transport) until their adapter exists.
 
+use crate::export_run::Launch;
 use crate::viewer::VideoSurfaceFactory;
 
 /// The video surface factory for this platform.
@@ -10,6 +11,21 @@ use crate::viewer::VideoSurfaceFactory;
 pub const VIDEO_SURFACE: VideoSurfaceFactory = d3d11::surface;
 #[cfg(not(windows))]
 pub const VIDEO_SURFACE: VideoSurfaceFactory = crate::viewer::stub_surface;
+
+/// Starts an export with this platform's renderer.
+#[cfg(windows)]
+pub const LAUNCH_EXPORT: Launch = |job, context| {
+    fc_export::ExportHandle::spawn(job, context, fc_export::d3d11::D3d11FrameRenderer::new)
+};
+
+/// No GPU renderer for this platform yet: the CPU draws the same pictures, slowly.
+#[cfg(not(windows))]
+pub const LAUNCH_EXPORT: Launch = |job, context| {
+    let threads = fc_export::export_threads(&context.profile);
+    fc_export::ExportHandle::spawn(job, context, move || {
+        Ok(fc_export::CpuFrameRenderer::new(threads))
+    })
+};
 
 /// The operating system and its version, for logs and diagnostic reports:
 /// `Windows 10.0.26300 (Windows 11)`.
@@ -43,6 +59,62 @@ pub fn harden_dll_search() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Tells the user something while Framecut has no window: a message box of Windows', until it is
+/// closed. Elsewhere (no packaged builds yet), and where nobody could see or close the box, only
+/// the terminal hears it.
+pub fn tell(text: &str) {
+    use std::io::Write as _;
+    // Not eprintln!, which panics on a closed stderr.
+    let _ = writeln!(std::io::stderr(), "framecut: {text}");
+    #[cfg(windows)]
+    if has_desktop() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        let (text, title) = (wide(&text.replace('\0', "")), wide("Framecut"));
+        // On a thread of its own: the box runs a message loop, which on the main thread would
+        // go on running the app that just failed.
+        let shown = std::thread::Builder::new().spawn(move || {
+            // SAFETY: NUL-terminated strings that outlive the call; no owner window.
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                )
+            }
+        });
+        if let Ok(shown) = shown {
+            let _ = shown.join();
+        }
+    }
+}
+
+/// Whether this process's windows are on a desktop somebody can see. Those of a service, a
+/// scheduled task that runs without its user, or a login over SSH aren't: a message box there
+/// would wait forever.
+#[cfg(windows)]
+fn has_desktop() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE;
+    let mut flags = USEROBJECTFLAGS::default();
+    // SAFETY: the station is the process's own (never closed here); `flags` takes the size passed.
+    let known = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation(),
+            UOI_FLAGS,
+            (&raw mut flags).cast(),
+            size_of::<USEROBJECTFLAGS>() as u32,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    known && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
 /// Calls `ended` when the user's session ends (sign-out, shutdown, restart) and the system is
@@ -234,10 +306,10 @@ mod d3d11 {
     use fc_gpu_d3d11::{AdapterPreference, D3d11Device, Viewer};
     use fc_playback::VideoSink;
     use fc_power::{GpuPreference, PowerProfile};
-    use fc_render::RenderLook;
+    use fc_render::ViewerGuides;
     use raw_window_handle::RawWindowHandle;
 
-    use crate::viewer::{Latest, StubSurface, VideoSurface};
+    use crate::viewer::{NoVideo, StubSurface, VideoSurface};
 
     /// Integrated by default in every profile. Playback is not a job that measurably benefits
     /// from a discrete GPU, and switching adapters live is a later optimization.
@@ -253,40 +325,24 @@ mod d3d11 {
     /// drawn without copies, and the viewer's child window over the GPUI window.
     pub(super) fn surface(window: RawWindowHandle, power: &PowerProfile) -> Box<dyn VideoSurface> {
         let RawWindowHandle::Win32(handle) = window else {
-            log::error!("not a Win32 window; video surface disabled");
-            return Box::new(StubSurface);
+            return none("not a Win32 window".to_string());
         };
         let device = match D3d11Device::new(adapter_preference(power.gpu)) {
             Ok(d) => d,
-            Err(e) => {
-                log::error!("no Direct3D 11 device ({e}); video surface disabled");
-                return Box::new(StubSurface);
-            }
+            Err(e) => return none(format!("no Direct3D 11 device: {e}")),
         };
         match Viewer::new(Arc::clone(&device), handle.hwnd.get()) {
-            Ok(viewer) => Box::new(D3d11Surface::new(viewer)),
-            Err(e) => {
-                log::error!("cannot create the viewer ({e}); video surface disabled");
-                Box::new(StubSurface)
-            }
+            Ok(viewer) => Box::new(D3d11Surface { viewer }),
+            Err(e) => none(format!("the viewer can't be made: {e}")),
         }
+    }
+
+    fn none(why: String) -> Box<dyn VideoSurface> {
+        Box::new(StubSurface(NoVideo::Failed(why)))
     }
 
     struct D3d11Surface {
         viewer: Arc<Viewer>,
-        regrades: Latest<RenderLook>,
-    }
-
-    impl D3d11Surface {
-        fn new(viewer: Arc<Viewer>) -> D3d11Surface {
-            let target = Arc::clone(&viewer);
-            let regrades = Latest::new("framecut-regrade", move |look| {
-                if let Err(e) = target.regrade(look) {
-                    log::warn!("regrade failed: {e}");
-                }
-            });
-            D3d11Surface { viewer, regrades }
-        }
     }
 
     impl VideoSurface for D3d11Surface {
@@ -298,12 +354,12 @@ mod d3d11 {
             self.viewer.set_visible(visible);
         }
 
-        fn sink(&self) -> Option<Arc<dyn VideoSink>> {
-            Some(Arc::clone(&self.viewer) as Arc<dyn VideoSink>)
+        fn set_guides(&self, guides: Option<ViewerGuides>) {
+            self.viewer.set_guides(guides);
         }
 
-        fn regrade(&self, look: RenderLook) {
-            self.regrades.submit(look);
+        fn sink(&self) -> Option<Arc<dyn VideoSink>> {
+            Some(Arc::clone(&self.viewer) as Arc<dyn VideoSink>)
         }
 
         fn adapter_name(&self) -> Option<String> {

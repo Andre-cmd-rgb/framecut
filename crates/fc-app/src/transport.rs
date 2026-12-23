@@ -1,8 +1,8 @@
 //! Transport: play, pause, shuttle and seek one program (the timeline or a source clip).
 //!
 //! The playback engine implements [`Transport`] (see `playback.rs`). Where no video surface
-//! exists, [`StubTransport`] advances a clock with a GPUI timer while playing and does nothing
-//! at all while paused. Listeners may be called from any thread; [`pump_updates`] forwards them
+//! exists, [`StubTransport`] moves the playhead for editing and doesn't play (see
+//! `devices.rs`). Listeners may be called from any thread; [`pump_updates`] forwards them
 //! to the UI and redraws at most 30 times a second while playing, and only on change otherwise.
 
 use std::cell::RefCell;
@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fc_core::{FrameRate, MediaId, Rational, Rounding, Time};
+use fc_playback::trace::SeekIntent;
 use fc_timeline::Sequence;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -33,8 +34,13 @@ pub enum Program {
         media: MediaId,
         frame_rate: FrameRate,
         duration: Time,
+        /// Whether it has a picture: music has none.
+        has_video: bool,
         /// Play its sound too.
         has_audio: bool,
+        /// The source time of the picture the program's first frame shows; its sound starts
+        /// half a frame before it. The program is `duration` long from there.
+        offset: Time,
     },
 }
 
@@ -78,6 +84,17 @@ pub trait Transport {
     fn pause(&self);
     /// Shows the frame at `time` (clamped to the program).
     fn seek(&self, time: Time);
+    /// [`Transport::seek`] for a drag of the playhead: `intent` says whether the pointer still
+    /// moves, so that pictures keep coming while it does, or came to rest. Pause once when the
+    /// drag starts, and settle once when it ends.
+    ///
+    /// Like the rest of this trait it has no default, so that a transport around another one
+    /// can't forget to pass it on.
+    fn scrub(&self, time: Time, intent: SeekIntent);
+    /// Shows the frames at `left` and `right` side by side while something is trimmed, until
+    /// the next seek or play; the time stays. Only the latest two asked for count. Returns
+    /// false, changing nothing, where only one picture can be shown.
+    fn show_pair(&self, left: Time, right: Time) -> bool;
     /// The time of the frame a seek to `time` shows: on the program's frame grid and inside
     /// the program. The position reported once that frame is on screen carries this time, so
     /// a caller that waits for its seek waits for this, not for `time`.
@@ -88,12 +105,10 @@ pub trait Transport {
     fn subscribe(&self, listener: Listener) -> TransportSubscription;
     /// Whether [`Transport::play`] can run at `rate` natively. Callers map other shuttle
     /// speeds to what is supported.
-    fn supports_rate(&self, _rate: Rational) -> bool {
-        true
-    }
+    fn supports_rate(&self, rate: Rational) -> bool;
     /// The viewer now shows this program. Transports that share one output (the engine)
     /// switch to it; others need nothing.
-    fn activate(&self) {}
+    fn activate(&self);
 }
 
 /// What a position the transport reports means for the playhead the UI shows.
@@ -174,7 +189,9 @@ impl std::fmt::Debug for TransportSubscription {
     }
 }
 
-/// Stand-in for the playback engine: moves the playhead with a GPUI timer while playing.
+/// Stand-in for the playback engine where there is no video surface. It seeks and steps, for
+/// editing; it doesn't play, unless it was asked to simulate playback (`devices::simulated`):
+/// then it moves the playhead with a GPUI timer.
 ///
 /// Time comes from a monotonic clock measured from the moment playback started, converted
 /// exactly to a frame of the program, so it does not drift with timer jitter. It ticks once
@@ -184,6 +201,7 @@ pub struct StubTransport {
     state: Rc<RefCell<StubState>>,
     foreground: ForegroundExecutor,
     background: BackgroundExecutor,
+    simulate: bool,
 }
 
 struct StubState {
@@ -202,7 +220,11 @@ struct StubState {
 const MIN_TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 impl StubTransport {
-    pub fn new(foreground: ForegroundExecutor, background: BackgroundExecutor) -> StubTransport {
+    pub fn new(
+        foreground: ForegroundExecutor,
+        background: BackgroundExecutor,
+        simulate: bool,
+    ) -> StubTransport {
         StubTransport {
             state: Rc::new(RefCell::new(StubState {
                 rate_grid: FrameRate::FPS_24,
@@ -216,6 +238,7 @@ impl StubTransport {
             })),
             foreground,
             background,
+            simulate,
         }
     }
 
@@ -302,7 +325,10 @@ impl StubState {
     /// The frame a seek to `time` shows: snapped down to the grid, inside the program.
     fn frame_at(&self, time: Time) -> Time {
         self.rate_grid
-            .time_of_frame(self.rate_grid.frame_at(time.max(Time::ZERO), Rounding::Down))
+            .time_of_frame(
+                self.rate_grid
+                    .frame_at(time.max(Time::ZERO), Rounding::Down),
+            )
             .min(self.last_frame_start())
     }
 }
@@ -336,7 +362,7 @@ impl Transport for StubTransport {
     }
 
     fn play(&self, rate: Rational) {
-        if rate.is_zero() {
+        if rate.is_zero() || !self.simulate {
             self.pause();
             return;
         }
@@ -381,6 +407,16 @@ impl Transport for StubTransport {
         StubTransport::emit(&self.state);
     }
 
+    /// Every seek shows its frame at once.
+    fn scrub(&self, time: Time, _: SeekIntent) {
+        self.seek(time);
+    }
+
+    /// There is no picture.
+    fn show_pair(&self, _: Time, _: Time) -> bool {
+        false
+    }
+
     fn frame_at(&self, time: Time) -> Time {
         self.state.borrow().frame_at(time)
     }
@@ -392,6 +428,12 @@ impl Transport for StubTransport {
             rate: s.rate,
         }
     }
+
+    fn supports_rate(&self, _: Rational) -> bool {
+        true
+    }
+
+    fn activate(&self) {}
 
     fn subscribe(&self, listener: Listener) -> TransportSubscription {
         let id = {
@@ -436,12 +478,15 @@ pub fn sound_off(rate: Rational) -> bool {
     rate.is_negative() || rate > Rational::from_int(2)
 }
 
-/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops.
+/// Next J/K/L shuttle rate: L speeds up forwards (1, 2, 4, 8), J backwards, K stops. L while
+/// playing backwards stops first (zero).
 pub fn shuttle(current: Rational, forward: bool) -> Rational {
     let max = Rational::from_int(8);
     if forward {
         if current.is_positive() {
             (current * Rational::from_int(2)).min(max)
+        } else if current.is_negative() {
+            Rational::ZERO
         } else {
             Rational::ONE
         }
@@ -464,7 +509,9 @@ mod tests {
         assert_eq!(shuttle(Rational::from_int(8), true), Rational::from_int(8));
         assert_eq!(shuttle(Rational::from_int(4), false), -one);
         assert_eq!(shuttle(-one, false), Rational::from_int(-2));
-        assert_eq!(shuttle(-one, true), one);
+        // From reverse, L stops; the next press plays.
+        assert_eq!(shuttle(-one, true), Rational::ZERO);
+        assert_eq!(shuttle(Rational::from_int(-8), true), Rational::ZERO);
     }
 
     #[test]
@@ -474,9 +521,15 @@ mod tests {
         assert_eq!(rate_chip(Rational::ONE), None);
         assert_eq!(rate_chip(r(2)).as_deref(), Some("2\u{d7}"));
         assert_eq!(rate_chip(r(8)).as_deref(), Some("8\u{d7}"));
-        assert_eq!(rate_chip(-Rational::ONE).as_deref(), Some("\u{2212}1\u{d7}"));
+        assert_eq!(
+            rate_chip(-Rational::ONE).as_deref(),
+            Some("\u{2212}1\u{d7}")
+        );
         assert_eq!(rate_chip(r(-4)).as_deref(), Some("\u{2212}4\u{d7}"));
-        assert_eq!(rate_chip(Rational::new(1, 2)).as_deref(), Some("\u{bd}\u{d7}"));
+        assert_eq!(
+            rate_chip(Rational::new(1, 2)).as_deref(),
+            Some("\u{bd}\u{d7}")
+        );
         assert_eq!(
             rate_chip(Rational::new(-1, 2)).as_deref(),
             Some("\u{2212}\u{bd}\u{d7}")

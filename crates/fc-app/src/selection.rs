@@ -3,15 +3,13 @@
 //! Edits that remove things leave the selection pointing at IDs that no longer exist;
 //! [`TimelineSelection::retain_existing`] drops them after every change to the project.
 
+use std::collections::HashSet;
+
 use fc_core::ClipId;
-use fc_timeline::{Clip, Sequence, Track, TransitionId};
+use fc_timeline::{Clip, LinkGroup, Sequence, Track, TransitionId};
 
 /// Which side of an edit point is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    dead_code,
-    reason = "edit points are selected by the trim tools (chunks 9, 10)"
-)]
 pub enum EditSide {
     /// The out point of the clip before the edit (a trim of its end).
     Out,
@@ -23,8 +21,7 @@ pub enum EditSide {
 
 impl EditSide {
     /// `U` cycles a cut's sides: Both, Out, In, Both.
-    #[allow(dead_code, reason = "the U key (chunk 10)")]
-    pub fn next(self) -> EditSide {
+    fn next(self) -> EditSide {
         match self {
             EditSide::Both => EditSide::Out,
             EditSide::Out => EditSide::In,
@@ -47,10 +44,11 @@ pub enum TimelineSelection {
     None,
     /// Never empty: an empty list is `None`.
     Clips(Vec<ClipId>),
-    #[allow(dead_code, reason = "selected by clicking a transition chip (chunk 4)")]
     Transition(TransitionId),
-    #[allow(dead_code, reason = "selected by the trim tools (chunks 9, 10)")]
-    EditPoint { clip: ClipId, side: EditSide },
+    EditPoint {
+        clip: ClipId,
+        side: EditSide,
+    },
 }
 
 impl TimelineSelection {
@@ -83,7 +81,6 @@ impl TimelineSelection {
         self.clips().first().copied()
     }
 
-    #[allow(dead_code, reason = "the transition inspector (chunk 5)")]
     pub fn transition(&self) -> Option<TransitionId> {
         match self {
             TimelineSelection::Transition(t) => Some(*t),
@@ -91,7 +88,6 @@ impl TimelineSelection {
         }
     }
 
-    #[allow(dead_code, reason = "the trim tools (chunks 9, 10)")]
     pub fn edit_point(&self) -> Option<(ClipId, EditSide)> {
         match self {
             TimelineSelection::EditPoint { clip, side } => Some((*clip, *side)),
@@ -123,7 +119,6 @@ impl TimelineSelection {
 
     /// The outgoing clip of the selected edit point's cut, if there is a cut there: the clip
     /// itself for `Out` and `Both`, the clip ending where it starts for `In`.
-    #[allow(dead_code, reason = "Ctrl+T and the roll drag (chunks 5, 9)")]
     pub fn cut(&self, seq: &Sequence) -> Option<ClipId> {
         let (clip, side) = self.edit_point()?;
         match side {
@@ -132,19 +127,29 @@ impl TimelineSelection {
         }
     }
 
+    /// The selected edit point with its next side ([`EditSide::next`]). `None` for a free
+    /// edge, which has one side.
+    pub fn other_side(&self, seq: &Sequence) -> Option<TimelineSelection> {
+        let (_, side) = self.edit_point()?;
+        let before = self.cut(seq)?;
+        let side = side.next();
+        let clip = match side {
+            EditSide::Out | EditSide::Both => before,
+            EditSide::In => next_clip(seq, before)?.id,
+        };
+        Some(TimelineSelection::EditPoint { clip, side })
+    }
+
     /// Drops what no longer exists in `seq`: deleted clips and transitions. A cut whose
     /// clips no longer meet becomes the out point of the clip before it. Returns whether the
     /// selection changed.
     pub fn retain_existing(&mut self, seq: &Sequence) -> bool {
         let next = match &*self {
             TimelineSelection::None => TimelineSelection::None,
-            TimelineSelection::Clips(clips) => TimelineSelection::clips_from(
-                clips
-                    .iter()
-                    .copied()
-                    .filter(|id| seq.clip(*id).is_some())
-                    .collect(),
-            ),
+            TimelineSelection::Clips(clips) => {
+                let there = seq.clips_of(clips);
+                TimelineSelection::clips_from(there.into_iter().map(|(_, c)| c.id).collect())
+            }
             TimelineSelection::Transition(t) => {
                 if seq.transition(*t).is_some() {
                     TimelineSelection::Transition(*t)
@@ -186,13 +191,29 @@ pub fn next_clip(seq: &Sequence, clip: ClipId) -> Option<&Clip> {
 }
 
 /// The clip that ends exactly where `clip` starts on its track.
-#[allow(dead_code, reason = "the trim tools (chunks 9, 10)")]
 pub fn previous_clip(seq: &Sequence, clip: ClipId) -> Option<&Clip> {
     let (track, i) = track_and_index(seq, clip)?;
     let c = &track.clips()[i];
     i.checked_sub(1)
         .map(|p| &track.clips()[p])
         .filter(|p| p.timeline_end() == c.timeline_start)
+}
+
+/// `clips`, then the clips linked to them if `linked`, each once. One pass over the timeline
+/// however many there are.
+pub fn with_partners(seq: &Sequence, linked: bool, clips: &[ClipId]) -> Vec<ClipId> {
+    let there = seq.clips_of(clips);
+    let mut seen = HashSet::new();
+    let mut out: Vec<ClipId> = (there.iter().map(|(_, c)| c.id))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let groups: HashSet<LinkGroup> = there.iter().filter_map(|(_, c)| c.link).collect();
+    if linked && !groups.is_empty() {
+        let partners = (seq.tracks().flat_map(|t| t.clips()))
+            .filter(|c| c.link.is_some_and(|g| groups.contains(&g)));
+        out.extend(partners.map(|c| c.id).filter(|id| seen.insert(*id)));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -299,12 +320,18 @@ mod tests {
             side: EditSide::In,
         };
         assert_eq!(incoming.cut(seq), Some(v1[0]), "named by the outgoing clip");
+        // U goes around the cut's sides, each named by the clip it belongs to.
+        let out = cut.other_side(seq).unwrap();
+        assert_eq!(out.edit_point(), Some((v1[0], EditSide::Out)));
+        assert_eq!(out.other_side(seq), Some(incoming.clone()));
+        assert_eq!(incoming.other_side(seq), Some(cut.clone()));
         // The first clip's in point is a free edge: no cut.
         let free = TimelineSelection::EditPoint {
             clip: v1[0],
             side: EditSide::In,
         };
         assert_eq!(free.cut(seq), None);
+        assert_eq!(free.other_side(seq), None);
 
         // Deleting the incoming clip leaves the outgoing clip's out point, a free edge.
         p.apply(
@@ -355,5 +382,24 @@ mod tests {
         assert_eq!(EditSide::Both.next(), EditSide::Out);
         assert_eq!(EditSide::Out.next(), EditSide::In);
         assert_eq!(EditSide::In.next(), EditSide::Both);
+    }
+
+    #[test]
+    fn partners_are_found_once_and_after_what_was_named() {
+        let p = demo();
+        let seq = p.sequence(0).unwrap();
+        let shots: Vec<ClipId> = (seq.tracks_of(TrackKind::Video).next().unwrap())
+            .clips()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        let pair = seq.linked(shots[0]);
+        assert_eq!(pair[0], shots[0]);
+        let named = [shots[1], shots[0], pair[1], shots[1]];
+        let all = with_partners(seq, true, &named);
+        assert_eq!(all[..3], [shots[1], shots[0], pair[1]]);
+        assert_eq!(all[3..], seq.linked(shots[1])[1..]);
+        assert_eq!(with_partners(seq, false, &named), all[..3]);
+        assert!(with_partners(seq, true, &[]).is_empty());
     }
 }

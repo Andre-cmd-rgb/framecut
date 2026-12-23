@@ -180,7 +180,10 @@ fn empty_files_and_damaged_projects_may_be_replaced() {
     // doesn't make a project binary data that no save may replace.
     let mut named = fx.p.clone();
     named.set_id(ProjectId::new());
-    let named_json = named.to_json().unwrap().replace("\"Main\"", "\"Caf\u{e9}\"");
+    let named_json = named
+        .to_json()
+        .unwrap()
+        .replace("\"Main\"", "\"Caf\u{e9}\"");
     let at = named_json.find("Caf\u{e9}").unwrap() + 4;
     for (name, bytes) in [
         ("cut-in-char.framecut", named_json.as_bytes()[..at].to_vec()),
@@ -216,7 +219,9 @@ fn a_damaged_version_never_replaces_a_good_backup() {
     let cut = &current[..current.len() / 2];
     fs::write(&path, cut).unwrap();
     let other = sample();
-    let saved = other.p.save_with(&path, SaveOptions::new(Expect::AnyProject));
+    let saved = other
+        .p
+        .save_with(&path, SaveOptions::new(Expect::AnyProject));
     let saved = saved.unwrap();
     assert_eq!(saved.backup, None, "the damaged version was not kept");
     assert_eq!(fs::read(&backup).unwrap(), good, "the good backup is kept");
@@ -519,18 +524,16 @@ fn read_only_projects_are_never_replaced() {
 fn projects_too_large_to_open_again_are_not_written() {
     let dir = TempDir::new("too-large");
     let mut fx = sample();
-    let clip = fx.seq().track(fx.v1).unwrap().clips()[0].id;
-    let operations = (0..1001)
-        .map(|i| Operation::new(i, "vendor.effect", 1, json!({})))
-        .collect();
-    fx.edit(Edit::SetOperations { clip, operations });
+    // Edits refuse what doesn't fit; what the catalog describes isn't an edit.
+    let metadata = (0..64).fold(json!(1), |inner, _| json!([inner]));
+    fx.p.media_mut(fx.shot).unwrap().metadata = metadata;
     let err = fx.p.save(dir.path("film.framecut")).unwrap_err();
     assert!(
         matches!(
             err,
             FileError::TooComplex {
-                what: "operations on a clip",
-                limit: 1000
+                what: "levels of nesting",
+                limit: 64
             }
         ),
         "{err}"
@@ -599,6 +602,20 @@ fn a_byte_order_mark_is_accepted() {
     assert_eq!(loaded.sequences(), fx.p.sequences());
 }
 
+/// Levels and grades come back bit for bit: a number read back one step off would change the
+/// picture a little with each save.
+#[test]
+fn numbers_come_back_exactly() {
+    let mut fx = sample();
+    let clip = fx.seq().track(fx.v1).unwrap().clips()[0].id;
+    // Numbers whose shortest decimal form a fast parser rounds the wrong way.
+    let params = json!({ "lift": 107.42857142857143, "gain": [0.1, 1.0 / 3.0, 5e-324] });
+    let operations = vec![Operation::new(1, "color.grade", 1, params)];
+    fx.edit(Edit::SetOperations { clip, operations });
+    let loaded = Project::from_json(&fx.p.to_json().unwrap()).unwrap();
+    assert_eq!(loaded.sequences(), fx.p.sequences());
+}
+
 #[test]
 fn limits_bound_what_loading_accepts() {
     let mut fx = sample();
@@ -634,7 +651,8 @@ fn limits_bound_what_loading_accepts() {
         (change, what)
     }
     for (change, what) in [
-        case(|l| l.max_values = 50, "JSON values"),
+        case(|l| l.max_values = 50, "saved values"),
+        case(|l| l.max_objects = 5, "saved items"),
         case(|l| l.max_depth = 5, "levels of nesting"),
         case(|l| l.max_media = 1, "media files"),
         case(|l| l.max_sequences = 0, "sequences"),
@@ -799,7 +817,11 @@ fn times_stay_within_conversion_range() {
     let mut v: Value = serde_json::from_str(&json).unwrap();
     v["media"][2]["duration"] = over.clone();
     let loaded = Project::from_json(&v.to_string()).unwrap();
-    assert_eq!(loaded.media_ref(long).unwrap().duration, None, "read as unknown");
+    assert_eq!(
+        loaded.media_ref(long).unwrap().duration,
+        None,
+        "read as unknown"
+    );
     let mut fx = sample();
     let shot = fx.shot;
     fx.p.media_mut(shot).unwrap().duration = Some(Time::from_secs_int(1 << 40));
@@ -829,7 +851,7 @@ fn times_stay_within_conversion_range() {
 // ---- Old files ----
 
 /// A 1.2 file (track names, no identity) loads, gets a derived identity that is the same
-/// every time the file is read, and saves as 1.3 with it.
+/// every time the file is read, and saves as the current version with it.
 #[test]
 fn version_1_2_files_load_and_gain_an_identity() {
     let old = json!({
@@ -870,7 +892,7 @@ fn version_1_2_files_load_and_gain_an_identity() {
     assert_eq!(track.name(), Some("Picture"));
     let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
     let mut expected = old;
-    expected["format_version"]["minor"] = json!(3);
+    expected["format_version"]["minor"] = json!(4);
     expected["project_id"] = json!(loaded.id().to_string());
     assert_eq!(saved, expected);
     // Saved with it, the identity no longer depends on the contents.

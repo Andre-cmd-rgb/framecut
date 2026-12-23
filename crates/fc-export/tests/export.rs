@@ -11,7 +11,7 @@ use fc_core::{FrameRate, MediaId, Time, TrackId};
 use fc_export::d3d11::D3d11FrameRenderer;
 use fc_export::{
     ExportContext, ExportError, ExportEvent, ExportFiles, ExportHandle, ExportJob, FrameRenderer,
-    Preset, REC709_LIMITED, available_presets, is_partial_of,
+    Preset, ProblemKind, REC709_LIMITED, available_presets, is_partial_of,
 };
 use fc_ffmpeg::{DamagedAudio, FfmpegProvider};
 use fc_media::{
@@ -19,6 +19,7 @@ use fc_media::{
     HardwarePreference, MediaProvider, ProviderRegistry, VideoFrame,
 };
 use fc_playback::ProbeResolver;
+use fc_playback::plan::FramePlan;
 use fc_render::{GradeSettings, OutputEncoding, RenderLook};
 use fc_timeline::{Edit, NewClip, Project, Sequence, TrackKind};
 
@@ -33,7 +34,7 @@ fn c075() -> Option<PathBuf> {
             .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
     )
     .join("../../media")
-        .join(C075);
+    .join(C075);
     if p.exists() {
         Some(p)
     } else {
@@ -59,6 +60,11 @@ fn renderer() -> Option<D3d11FrameRenderer> {
     match D3d11FrameRenderer::new() {
         Ok(r) => Some(r),
         Err(e) => {
+            // CI's Windows jobs set it, so a runner without a device can't pass by skipping.
+            assert!(
+                std::env::var_os("FRAMECUT_REQUIRE_D3D11").is_none_or(|v| v != "1"),
+                "FRAMECUT_REQUIRE_D3D11=1, but there is no Direct3D 11 device: {e}"
+            );
             eprintln!("skipping: no Direct3D 11 device ({e})");
             None
         }
@@ -128,6 +134,7 @@ fn fixture(layout: impl FnOnce(&mut Project, usize, [TrackId; 2], MediaId)) -> O
             files: ExportFiles::PORTABLE,
             profile,
             excluded_encoders: Vec::new(),
+            share: Default::default(),
             threads: None,
         },
         media,
@@ -247,7 +254,9 @@ fn preview(fx: &Fixture, r: &mut D3d11FrameRenderer, t: Time, size: (u32, u32)) 
         output: OutputEncoding::Rec709,
     };
     let mut out = Vec::new();
-    r.render(&frame, &look, size.0, size.1, &mut out).unwrap();
+    r.renderer()
+        .render_to_rgba16(&frame, &look, size.0, size.1, &mut out)
+        .unwrap();
     out
 }
 
@@ -387,7 +396,7 @@ impl FrameRenderer for NoRenderer {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         None
     }
-    fn begin(&mut self, _: &VideoFrame, _: &RenderLook, _: u32, _: u32) -> Result<(), String> {
+    fn begin_plan(&mut self, _: &FramePlan<'_>) -> Result<(), String> {
         panic!("nothing should render");
     }
     fn finish(&mut self, _: &mut Vec<u16>) -> Result<(), String> {
@@ -559,10 +568,13 @@ fn gaps_are_black_and_offline_media_stops_the_export() {
     };
     let err = fc_export::export(&job, &offline, &mut r, None, &fc_export::CancelToken::new())
         .unwrap_err();
-    assert!(
-        matches!(err, ExportError::MediaOffline(m) if m == fx.media),
-        "{err}"
-    );
+    let ExportError::Problems(problems) = &err else {
+        panic!("{err}");
+    };
+    // Its picture and its sound: one file to relink, one problem.
+    assert_eq!(problems.len(), 1, "{err}");
+    assert_eq!(problems[0].kind, ProblemKind::Offline);
+    assert_eq!(problems[0].media, Some(fx.media));
     assert!(!out.exists() && no_partials(&out));
 }
 
@@ -621,6 +633,7 @@ fn never_writes_over_a_source() {
             fc_power::MachineInfo::detect(),
         ),
         excluded_encoders: Vec::new(),
+        share: Default::default(),
         threads: None,
     };
     let seq = Arc::new(project.sequence(seq).unwrap().clone());

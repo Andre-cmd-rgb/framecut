@@ -18,8 +18,6 @@ pub struct Run {
     pub track: TrackId,
     pub media: MediaId,
     pub speed: Rational,
-    /// Its clips in timeline order: one, or split pieces that continue each other.
-    pub clips: Vec<ClipId>,
 }
 
 /// A title appearance: the parsed spec and its cache key, computed once.
@@ -62,7 +60,7 @@ pub(crate) struct LookAsset {
     pub rev: u64,
 }
 
-fn next_rev() -> u64 {
+pub(super) fn next_rev() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -87,25 +85,30 @@ pub struct Program {
     /// Clips the program can't draw as saved (a title from a newer version, say), for the
     /// status line. Preview leaves them out; export refuses them in its own preflight.
     problems: Vec<String>,
+    /// The frames at which a clip or transition starts or ends, in order.
+    edges: Vec<i64>,
 }
 
 impl Program {
     /// Compiles `seq`. Parsed grades and titles of clips unchanged since `previous` carry over.
     pub fn compile(seq: Arc<Sequence>, previous: Option<&Program>) -> Program {
         let rate = seq.frame_rate();
-        let frames = rate.frame_at(seq.duration(), Rounding::Up);
+        let frames = seq.frames();
+        let clips = seq.tracks_of(TrackKind::Video).map(|t| t.clips().len());
+        let clips = clips.sum();
         let mut p = Program {
             id: ProgramId::next(),
             seq: Arc::clone(&seq),
             rate,
             frames,
             video_tracks: 0,
-            clips: HashMap::new(),
-            positions: HashMap::new(),
-            runs: Vec::new(),
+            clips: HashMap::with_capacity(clips),
+            positions: HashMap::with_capacity(clips),
+            runs: Vec::with_capacity(clips),
             titles: Arc::new(Vec::new()),
-            looks: Vec::new(),
+            looks: Vec::with_capacity(clips),
             problems: Vec::new(),
+            edges: Vec::with_capacity(2 * clips),
         };
         let mut appearances: HashMap<Arc<str>, TitleId> = HashMap::new();
         for (ti, track) in seq.tracks_of(TrackKind::Video).enumerate() {
@@ -117,17 +120,13 @@ impl Program {
                 let kind = match clip.source() {
                     ClipSource::Media(media) => {
                         let run = match open {
-                            Some((run, prev)) if continues(track, prev, clip) => {
-                                p.runs[run as usize].clips.push(clip.id);
-                                run
-                            }
+                            Some((run, prev)) if continues(track, prev, clip) => run,
                             _ => {
                                 p.runs.push(Run {
                                     id: RunId(clip.id.0),
                                     track: track.id(),
                                     media,
                                     speed: clip.speed,
-                                    clips: vec![clip.id],
                                 });
                                 (p.runs.len() - 1) as u32
                             }
@@ -142,9 +141,37 @@ impl Program {
                     }
                 };
                 p.clips.insert(clip.id, kind);
+                p.edge(clip.timeline_start);
+                p.edge(clip.timeline_end());
+            }
+            for tr in track.transitions() {
+                let Some(from) = p.clip(tr.from) else {
+                    continue;
+                };
+                let span = tr.span(from.timeline_end());
+                p.edge(span.start);
+                p.edge(span.end);
             }
         }
+        p.edges.sort_unstable();
+        p.edges.dedup();
         p
+    }
+
+    /// The set of clips drawn changes at `time`: from the first frame at or after it.
+    fn edge(&mut self, time: Time) {
+        self.edges.push(self.rate.frame_at(time, Rounding::Up));
+    }
+
+    /// Whether frames `a` and `b` show the same clips.
+    pub fn same_shots(&self, a: i64, b: i64) -> bool {
+        let stretch = |index: i64| self.edges.partition_point(|&edge| edge <= index);
+        a == b || stretch(a) == stretch(b)
+    }
+
+    /// Source time at the out point of a video clip.
+    pub(crate) fn source_out(&self, clip: ClipId) -> Option<Time> {
+        self.clip(clip).map(Clip::source_out)
     }
 
     fn look(&mut self, clip: &Clip, previous: Option<&Program>) -> LookIx {
@@ -299,6 +326,14 @@ impl Program {
         }
     }
 
+    /// The look slot of a file clip.
+    pub fn look_of(&self, clip: ClipId) -> Option<LookIx> {
+        match self.clips.get(&clip)? {
+            ClipKind::File { look, .. } => Some(*look),
+            _ => None,
+        }
+    }
+
     pub fn titles(&self) -> &[TitleAsset] {
         &self.titles
     }
@@ -317,6 +352,11 @@ impl Program {
         self.looks
             .get(look.0 as usize)
             .map(|l| (l.grade.as_ref(), l.rev))
+    }
+
+    /// The grades of every look slot that has one.
+    pub(crate) fn grades(&self) -> impl Iterator<Item = &GradeParams> {
+        self.looks.iter().filter_map(|l| l.grade.as_ref())
     }
 
     /// Clips the program leaves out because it can't read them.
@@ -354,4 +394,3 @@ fn continues(track: &Track, prev: &Clip, clip: &Clip) -> bool {
         && prev.source_out() == clip.source_in
         && track.transition_from(prev.id).is_none()
 }
-

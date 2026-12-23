@@ -18,9 +18,11 @@
 //! Elsewhere, or when an adapter fails to start, the monitor is [`fc_power::FixedMonitor`],
 //! which reports a plugged-in machine. That is safe: the plugged-in profile is efficient too.
 //!
-//! Files a job writes and then publishes ([`create_held`], [`rename_no_replace`],
-//! [`rename_checked`], [`FileId`]) live here too: holding a file against renames, renaming without replacing and telling
-//! files apart all need the OS.
+//! Files a job writes and then publishes ([`create_held`], [`release_hold`],
+//! [`remove_unused`], [`rename_no_replace`], [`rename_checked`], [`FileId`], [`user_on_machine`],
+//! [`free_space`]) live here too: holding a file against renames, knowing whether anyone uses
+//! it, renaming without replacing, telling files apart, whose they are and a volume's free
+//! space all need the OS.
 
 use fc_power::{MachineInfo, PowerMonitor};
 
@@ -28,7 +30,10 @@ mod energy;
 mod files;
 
 pub use energy::{EnergyChannel, EnergyMeter, EnergyReading, EnergyUse, Rail};
-pub use files::{FileId, create_held, rename_checked, rename_no_replace};
+pub use files::{
+    FileId, create_held, free_space, largest_file, release_hold, remove_unused, rename_checked,
+    rename_no_replace, user_on_machine,
+};
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -56,6 +61,8 @@ mod windows_device;
 mod windows_emi;
 #[cfg(windows)]
 mod windows_memory;
+#[cfg(windows)]
+mod windows_screen;
 
 /// The power monitor for this platform.
 pub fn power_monitor() -> Box<dyn PowerMonitor> {
@@ -64,7 +71,7 @@ pub fn power_monitor() -> Box<dyn PowerMonitor> {
         match windows::WindowsPowerMonitor::new() {
             Ok(m) => return Box::new(m),
             Err(e) => {
-                eprintln!("framecut: power notifications unavailable ({e}); assuming plugged in")
+                log::warn!("power notifications unavailable ({e}); assuming plugged in")
             }
         }
     }
@@ -77,7 +84,7 @@ pub fn power_monitor() -> Box<dyn PowerMonitor> {
         match macos::MacPowerMonitor::new() {
             Ok(m) => return Box::new(m),
             Err(e) => {
-                eprintln!("framecut: power notifications unavailable ({e}); assuming plugged in")
+                log::warn!("power notifications unavailable ({e}); assuming plugged in")
             }
         }
     }
@@ -118,6 +125,33 @@ pub fn energy_meter() -> EnergyMeter {
         sources.extend(energy::BatterySource::open(macos::battery));
     }
     EnergyMeter::from_sources(sources)
+}
+
+/// Keeps the screen on, and with it the computer awake, while the user watches without touching
+/// anything. Until dropped. Closing the lid still puts the computer to sleep.
+#[derive(Debug)]
+pub struct ScreenOn {
+    #[cfg(windows)]
+    _request: windows_screen::ScreenRequest,
+}
+
+impl ScreenOn {
+    /// `reason` is what the OS tells people who ask what keeps their screen on. `None` where
+    /// it can't be done: on Windows the log says why, other platforms have no adapter yet.
+    pub fn hold(reason: &str) -> Option<ScreenOn> {
+        #[cfg(windows)]
+        {
+            windows_screen::ScreenRequest::new(reason)
+                .inspect_err(|e| log::warn!("the screen may turn off during playback: {e}"))
+                .ok()
+                .map(|request| ScreenOn { _request: request })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = reason;
+            None
+        }
+    }
 }
 
 /// Crash dumps of this app, written by the OS when the process crashes, to diagnose a crash
