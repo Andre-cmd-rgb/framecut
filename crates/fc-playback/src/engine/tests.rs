@@ -762,6 +762,29 @@ fn paused_seeks_show_exactly_the_requested_frame() {
     assert_eq!(r.engine.trace_summary().frames, 0);
 }
 
+/// The app plays for hours and reads no trace: what is on screen is the same without one.
+#[test]
+fn a_trace_nobody_reads_is_not_kept() {
+    let shown = |trace| {
+        let config = EngineConfig {
+            trace,
+            ..EngineConfig::default()
+        };
+        let r = rig_with(Duration::ZERO, config);
+        let (seq, resolver) = timeline(&[("a.mov", 12)]);
+        r.engine.set_timeline(seq, resolver);
+        r.screen.wait(|s| s.len() == 1);
+        r.engine.play();
+        wait_for_state(&r.engine, PlaybackState::Paused);
+        let last = r.screen.shown().last().cloned().flatten();
+        (last.map(|s| s.1), r.engine.trace_events().len())
+    };
+    let ((last, kept), (last_without, kept_without)) = (shown(true), shown(false));
+    assert_eq!((last, last_without), (Some(11), Some(11)));
+    assert!(kept > 0);
+    assert_eq!(kept_without, 0);
+}
+
 /// Waits for the first still to be on screen and recorded.
 fn shown_first(r: &Rig) {
     r.screen.wait(|s| s.len() == 1);
