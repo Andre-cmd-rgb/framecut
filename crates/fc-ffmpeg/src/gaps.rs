@@ -52,7 +52,7 @@ pub(crate) fn is_gap(
 
 /// Whether the header listed every packet the demuxer knows of by now. It doesn't list those
 /// of a fragmented file, where whole fragments can be lost: each says what is in it only.
-pub(crate) fn lists_all_read(input: &Input, stream: usize) -> bool {
+fn lists_all_read(input: &Input, stream: usize) -> bool {
     // SAFETY: a stream of an open input. Only the header sets `nb_frames`, fragments add to
     // the index.
     unsafe {

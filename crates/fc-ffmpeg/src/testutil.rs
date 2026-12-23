@@ -65,6 +65,9 @@ pub struct Clip {
     /// Timestamps start this many frames before zero, which MP4 and MOV files hide with an
     /// edit list.
     pub hidden: i64,
+    /// The first picture is shown for this many frames more, as the first slide of a show is,
+    /// and decoded that much earlier, as encoders have it that store pictures out of order.
+    pub first_slide: i64,
     /// Pictures shown at the same time as the one before them.
     pub same_time: Vec<i64>,
     /// How many packets reach the file, for one cut without encoding: it ends in the middle
@@ -112,6 +115,7 @@ impl Clip {
             color: REC709,
             container_color: None,
             hidden: 0,
+            first_slide: 0,
             same_time: Vec::new(),
             packets: usize::MAX,
             lost: 0..0,
@@ -285,6 +289,11 @@ impl Clip {
                     // Decoded early enough to be shown a picture sooner.
                     p.dts -= 1;
                     p.pts -= i64::from(self.same_time.contains(&p.pts));
+                }
+                if self.first_slide > 0 {
+                    let after = |t: i64| if t > 0 { t + self.first_slide } else { t };
+                    (p.pts, p.dts) = (after(p.pts), after(p.dts));
+                    p.dts -= if index == 0 { self.first_slide } else { 0 };
                 }
                 p.pts -= self.hidden;
                 p.dts -= self.hidden;

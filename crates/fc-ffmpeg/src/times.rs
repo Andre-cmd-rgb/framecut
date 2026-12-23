@@ -16,7 +16,6 @@ use ffmpeg_next::packet::Ref as _;
 
 use crate::convert::{self, NOPTS};
 use crate::damage::complete_index;
-use crate::gaps::lists_all_read;
 use crate::raw;
 use crate::{
     av_err, discard_other_streams, ff_err, io_failure, open_input_for_decoding_with, read_packet,
@@ -225,9 +224,7 @@ pub(crate) fn stream_times(
             .flatten(),
         cut_off: false,
     };
-    // What a header lists is all there ever was; whether it is all there, the probe tells.
-    let listed = lists_all_read(&input, index);
-    if duration > 0 && start != NOPTS && says_lengths(&input) && !listed {
+    if duration > 0 && start != NOPTS && is_mxf(&input) {
         let usual = input
             .stream(index)
             .and_then(|st| convert::frame_rate(st.avg_frame_rate().into()));
@@ -241,12 +238,15 @@ pub(crate) fn stream_times(
     Ok(times)
 }
 
-/// Whether the container says how long each stream is. Others only say how long all of it is,
-/// and the sound may go on after the last picture.
-fn says_lengths(input: &Input) -> bool {
+/// Whether a file is MXF, which says how long each stream is and lists its pictures in parts.
+/// Of the other containers that say so, MOV and MP4, the probe finds what is missing by their
+/// index. What fragments of a movie declare is no use here: it counts from the first picture
+/// decoded, which can be long before the first one shown, or from the start of a longer
+/// recording they are a part of.
+fn is_mxf(input: &Input) -> bool {
     // SAFETY: an open input, whose format is a static description with a name.
     let name = unsafe { convert::cstr((*(*input.as_ptr()).iformat).name) };
-    name.is_some_and(|n| n.split(',').any(|n| matches!(n, "mov" | "mxf")))
+    name.as_deref() == Some("mxf")
 }
 
 #[cfg(test)]

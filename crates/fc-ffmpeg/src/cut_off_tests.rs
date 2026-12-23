@@ -86,6 +86,31 @@ fn pictures_that_end_before_the_file_says_were_cut_off() {
     }
 }
 
+/// Movies in fragments declare how long they take to decode, and pictures stored out of order
+/// are decoded as much earlier as the first ones are shown.
+#[test]
+fn whole_movies_in_fragments_are_not_cut_off() {
+    let hevc = Clip::new(Encoder::Hevc).option("kvazaar-params", "gop=8,period=16,owf=0");
+    for clip in [Clip::new(Encoder::H264), hevc] {
+        let name = format!("whole-fragments-{:?}", clip.encoder);
+        let clip = Clip {
+            fragmented: true,
+            first_slide: 72,
+            ..clip
+        };
+        let Some(whole) = clip.write(&name) else {
+            continue;
+        };
+        let all = packets(&whole, 0);
+        let last = all.iter().map(|p| p.pts).max().unwrap();
+        let desc = crate::probe::probe(&whole, "test".into()).unwrap();
+        let last = convert::time(last, desc.streams[0].time_base).unwrap();
+        let found = crate::times::stream_times(&whole, 0, None).unwrap();
+        assert_eq!(all.len(), 48);
+        assert_eq!((found.last, found.cut_off), (last, false), "{name}");
+    }
+}
+
 /// Why these aren't said to be cut off: what is left of them is a whole file, as long as its
 /// pictures go. The catalog takes a length the stream declares, or measures it as here.
 #[test]
