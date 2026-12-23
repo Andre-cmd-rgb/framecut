@@ -323,6 +323,14 @@ fn drags_that_files_keep_up_with_show_exact_frames_only() {
     for n in 1..30 {
         exact(&r, drag(&r, 100 * n), 100 * n);
     }
+    // A proxy, though it is as slow as the first one here.
+    let mut tl = Tl::new(1);
+    tl.place(0, "a.proxy", 0, 0, 3600);
+    let r = slow_files(&tl, &[20]);
+    for n in 1..10 {
+        exact(&r, drag(&r, 300 * n), 300 * n);
+    }
+    assert_eq!(keys(&r), []);
     // Files that don't know their keyframes: as before there were any.
     r.counts.keyframes.store(false, Ordering::SeqCst);
     one_file().set(&r);

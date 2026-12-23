@@ -161,8 +161,8 @@ impl Counts {
 
 /// Fake 60 fps files: `a.mov` is source 1, `b.mov` source 2 and so on. A frame's width is
 /// its source and `visible.x` its frame number. `*.alt` files have another format, so a
-/// decoder can't switch to them, `*.film` files 24 fps, and in `*.intra` files every frame is a
-/// keyframe. Frame `fail_at` of `bad.mov` fails to decode.
+/// decoder can't switch to them, `*.film` files 24 fps, in `*.intra` files every frame is a
+/// keyframe, and `*.proxy` files stand in for originals. Frame `fail_at` of `bad.mov` fails to decode.
 #[derive(Debug)]
 struct Files {
     counts: Arc<Counts>,
@@ -632,7 +632,10 @@ struct Names(Vec<(MediaId, &'static str)>);
 impl SourceResolver for Names {
     fn preview(&self, media: MediaId, _: PreviewCeiling) -> Option<ResolvedSource> {
         let (_, name) = self.0.iter().find(|(m, _)| *m == media)?;
-        (*name != "offline.mov").then(|| source(Path::new(name)))
+        (*name != "offline.mov").then(|| ResolvedSource {
+            is_proxy: name.ends_with(".proxy"),
+            ..source(Path::new(name))
+        })
     }
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.preview(media, PreviewCeiling::ProxyAtViewerSize)

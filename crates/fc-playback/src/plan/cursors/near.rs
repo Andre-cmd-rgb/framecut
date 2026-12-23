@@ -135,8 +135,11 @@ impl RunCursor {
     /// decodes at, and at up to about twice that speed they come more often. In between is the
     /// speed itself; it counts as much more as there is less to decode. So a drag forward that
     /// the decoder almost keeps up with shows picture after picture until it has fallen back.
-    fn slow(&self, wanted: Time, paces: &Paces) -> Option<(Keyframes, f64)> {
-        if self.no_keyframes {
+    ///
+    /// Proxies are made to be fast enough, and keep showing exact pictures on a machine too
+    /// busy to decode them so as well.
+    fn slow(&self, source: &SourceEntry, wanted: Time, paces: &Paces) -> Option<(Keyframes, f64)> {
+        if self.no_keyframes || source.resolved.is_proxy {
             return None;
         }
         let around = self.cursor.keyframes_around(wanted)?;
@@ -216,7 +219,9 @@ impl CursorPool {
                 open.find(|(_, s)| on(s)).map(|(i, _)| i)
             };
             let cursor = session.and_then(|s| self.sessions[s].cursor.as_ref());
-            if let Some((_, limit)) = cursor.and_then(|c| c.slow(request.wanted_pts, &self.paces)) {
+            if let Some((_, limit)) =
+                cursor.and_then(|c| c.slow(source, request.wanted_pts, &self.paces))
+            {
                 load += slot_speed(slot, i) / limit;
             }
         }
@@ -258,7 +263,7 @@ impl CursorPool {
             };
             let wanted = request.wanted_pts;
             let cursor = self.sessions[s].cursor.as_ref();
-            let Some((around, _)) = cursor.and_then(|c| c.slow(wanted, &self.paces)) else {
+            let Some((around, _)) = cursor.and_then(|c| c.slow(source, wanted, &self.paces)) else {
                 continue;
             };
             let out = program.source_out(request.clip);
