@@ -398,11 +398,25 @@ impl Workspace {
                 Some(tip),
             )
         });
-        section("Safe area", theme).child(labeled(
-            "Margins",
-            self.choices("title-margins", "Margins", options, theme, cx),
+        let guides = checkbox(
+            "show-guides",
+            "Show guides in viewer",
+            self.safe_guides,
             theme,
+        )
+        .h(px(26.))
+        .tooltip(tooltip(
+            "Lines at 3.5% and 5% from the edges, and a box around the text, while paused on the title",
+            None,
         ))
+        .on_click(cx.listener(|this, _, w, cx| this.toggle_safe_guides(w, cx)));
+        section("Safe area", theme)
+            .child(labeled(
+                "Margins",
+                self.choices("title-margins", "Margins", options, theme, cx),
+                theme,
+            ))
+            .child(guides)
     }
 
     fn render_title_fades(

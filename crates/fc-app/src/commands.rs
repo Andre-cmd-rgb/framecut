@@ -153,6 +153,7 @@ commands! {
     ToggleInspector, "Toggle inspector", ["secondary-alt-b"], EDITOR, Workspace::toggle_inspector;
     ToggleViewerSource, "Viewer: switch source / timeline", ["q"], EDITOR, Workspace::toggle_viewer_source;
     TogglePreviewQuality, "Toggle preview quality (proxy / original)", [], EDITOR, Workspace::toggle_preview_quality;
+    ToggleSafeGuides, "Viewer: show safe-area guides (on / off)", [], EDITOR, Workspace::toggle_safe_guides;
     ToggleGradeBypass, "Color: compare with ungraded (before / after)", ["shift-d"], EDITOR, Workspace::toggle_grade_bypass;
     ChooseLut, "Color: choose LUT…", [], EDITOR, Workspace::choose_lut;
     CopyGrade, "Color: copy grade", ["alt-c"], EDITOR, Workspace::copy_grade;

@@ -63,6 +63,7 @@ mod recovery;
 mod relink;
 mod report;
 mod resolver;
+mod safe_guides;
 mod selection;
 mod settings;
 mod source_frames;

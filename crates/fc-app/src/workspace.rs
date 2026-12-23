@@ -352,6 +352,8 @@ pub struct Workspace {
     pub(crate) report_task: Option<Task<()>>,
     /// Whether the system writes crash dumps of Framecut (a setting).
     pub crash_dumps: bool,
+    /// Whether a selected title has guides in the viewer (a setting, see `safe_guides.rs`).
+    pub(crate) safe_guides: bool,
     /// How the last frame shown was decoded (on the GPU), as the session details say it.
     pub(crate) decode_detail: Option<bool>,
 }
@@ -677,6 +679,7 @@ impl Workspace {
             report_focus,
             report_task: None,
             crash_dumps: init.settings.crash_dumps,
+            safe_guides: init.settings.safe_guides,
             decode_detail: None,
         };
         ws.note_surface();
@@ -1203,6 +1206,7 @@ impl Workspace {
                 export: self.deliver.choices(),
                 recent: self.bin.recent.clone(),
                 waveforms: self.waves.on,
+                safe_guides: self.safe_guides,
             };
             if let Err(e) = settings.save(path) {
                 log::warn!("cannot save settings to {}: {e}", path.display());
@@ -1473,11 +1477,11 @@ impl Workspace {
                 } else if transport.supports_rate(next) {
                     // Each press changes the speed; holding the key keeps it.
                     if !repeated {
-                        transport.play(next);
+                        self.play(&*transport, next);
                     }
                 } else if f {
                     if rate != Rational::ONE {
-                        transport.play(Rational::ONE);
+                        self.play(&*transport, Rational::ONE);
                     }
                     self.shuttle_hint(cx);
                 } else {
@@ -1528,7 +1532,7 @@ impl Workspace {
         let mode = self.effective_viewer();
         let transport = self.transport(mode);
         if transport.status().rate.is_zero() {
-            transport.play(Rational::ONE);
+            self.play(&*transport, Rational::ONE);
         } else {
             transport.pause();
         }

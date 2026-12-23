@@ -77,6 +77,8 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// The timeline shows the waveforms of its audio clips.
     pub waveforms: bool,
+    /// The viewer shows safe-area guides around the selected title.
+    pub safe_guides: bool,
     pub export: ExportChoices,
 }
 
@@ -87,6 +89,7 @@ impl Default for Settings {
             crash_dumps: false,
             recent: Vec::new(),
             waveforms: true,
+            safe_guides: true,
             export: ExportChoices::default(),
         }
     }
@@ -142,6 +145,7 @@ mod tests {
         let mut s = Settings::default();
         s.layout.media_width = 333.0;
         s.layout.inspector_open = false;
+        s.safe_guides = false;
         s.export = crate::delivery::ExportChoices {
             folder: Some(PathBuf::from("films")),
             preset: Some("share-1080p".into()),
@@ -161,6 +165,7 @@ mod tests {
         assert_eq!(partial.layout.timeline_height, 222.0);
         assert_eq!(partial.layout.media_width, Layout::default().media_width);
         assert!(partial.waveforms, "on unless the user turned them off");
+        assert!(partial.safe_guides);
 
         let dir = temp_dir("corrupt");
         fs::create_dir_all(&dir).unwrap();

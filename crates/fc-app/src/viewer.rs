@@ -8,15 +8,18 @@
 //! GPUI draws a dark area with the timecode and quality, which shows when the surface is hidden
 //! or no adapter is registered.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use fc_playback::VideoSink;
 use fc_power::PowerProfile;
+use fc_render::ViewerGuides;
 use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::RawWindowHandle;
+
+use crate::safe_guides::TitleGuides;
 
 /// A rectangle in physical pixels relative to the window's client area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +52,9 @@ pub trait VideoSurface {
     /// Moves and resizes the surface. Physical pixels relative to the window client area.
     fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32);
     fn set_visible(&self, visible: bool);
+    /// Draws `guides` over the pictures it presents, or none, from the next one on; the one it
+    /// shows is drawn again if that changes something.
+    fn set_guides(&self, guides: Option<ViewerGuides>);
     /// Where the playback engine presents frames. `None` when the surface cannot show video
     /// (the stub); the app then keeps its placeholder transport.
     fn sink(&self) -> Option<Arc<dyn VideoSink>> {
@@ -85,6 +91,7 @@ pub struct StubSurface(pub NoVideo);
 impl VideoSurface for StubSurface {
     fn set_bounds(&self, _x: i32, _y: i32, _width: u32, _height: u32) {}
     fn set_visible(&self, _visible: bool) {}
+    fn set_guides(&self, _guides: Option<ViewerGuides>) {}
     fn problem(&self) -> Option<NoVideo> {
         Some(self.0.clone())
     }
@@ -104,6 +111,14 @@ pub struct SurfaceLink {
     surface: Rc<dyn VideoSurface>,
     bounds: Rc<Cell<Option<PhysicalRect>>>,
     visible: Rc<Cell<Option<bool>>>,
+    guides: Rc<RefCell<Guides>>,
+}
+
+/// The title that has guides, and what the surface was told for the size it has.
+#[derive(Default)]
+struct Guides {
+    title: Option<TitleGuides>,
+    sent: Option<ViewerGuides>,
 }
 
 impl fmt::Debug for SurfaceLink {
@@ -121,16 +136,22 @@ impl SurfaceLink {
             surface: Rc::from(surface),
             bounds: Rc::new(Cell::new(None)),
             visible: Rc::new(Cell::new(None)),
+            guides: Rc::default(),
         }
     }
 
     /// Called from the viewer element's prepaint with its layout bounds.
     pub fn update_bounds(&self, bounds: Bounds<Pixels>, window: &Window) {
-        let rect = PhysicalRect::from_logical(bounds, window.scale_factor());
+        self.set_bounds(PhysicalRect::from_logical(bounds, window.scale_factor()));
+    }
+
+    pub(crate) fn set_bounds(&self, rect: PhysicalRect) {
         if self.bounds.get() != Some(rect) {
             self.bounds.set(Some(rect));
             self.surface
                 .set_bounds(rect.x, rect.y, rect.width, rect.height);
+            // Titles are laid out for the shape of the area.
+            self.send_guides();
         }
     }
 
@@ -138,6 +159,25 @@ impl SurfaceLink {
         if self.visible.get() != Some(visible) {
             self.visible.set(Some(visible));
             self.surface.set_visible(visible);
+        }
+    }
+
+    /// Shows the guides of a title over the picture, or none.
+    pub fn set_guides(&self, title: Option<TitleGuides>) {
+        if self.guides.borrow().title != title {
+            self.guides.borrow_mut().title = title;
+            self.send_guides();
+        }
+    }
+
+    fn send_guides(&self) {
+        let mut guides = self.guides.borrow_mut();
+        let area = self.bounds.get().filter(|b| b.width > 0 && b.height > 0);
+        let title = guides.title.as_ref();
+        let wanted = title.zip(area).map(|(t, b)| t.on(b.width, b.height));
+        if guides.sent != wanted {
+            guides.sent.clone_from(&wanted);
+            self.surface.set_guides(wanted);
         }
     }
 
@@ -157,6 +197,7 @@ impl SurfaceLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fc_titles::{Template, TitleSpec};
     use gpui::{point, px, size};
 
     #[test]
@@ -195,6 +236,7 @@ mod tests {
             fn set_visible(&self, _: bool) {
                 CALLS.fetch_add(1, Ordering::SeqCst);
             }
+            fn set_guides(&self, _: Option<ViewerGuides>) {}
         }
         let link = SurfaceLink::new(Box::new(Counting));
         link.set_visible(true);
@@ -202,5 +244,55 @@ mod tests {
         link.set_visible(false);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
         assert!(link.sink().is_none());
+    }
+
+    /// Remembers the guides it was told.
+    struct Lined(Rc<RefCell<Vec<Option<ViewerGuides>>>>);
+
+    impl VideoSurface for Lined {
+        fn set_bounds(&self, _: i32, _: i32, _: u32, _: u32) {}
+        fn set_visible(&self, _: bool) {}
+        fn set_guides(&self, guides: Option<ViewerGuides>) {
+            self.0.borrow_mut().push(guides);
+        }
+    }
+
+    #[test]
+    fn guides_follow_the_title_and_the_shape_of_the_area() {
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let link = SurfaceLink::new(Box::new(Lined(Rc::clone(&told))));
+        let news = || told.take();
+        let area = |x, width, height| PhysicalRect {
+            x,
+            y: 0,
+            width,
+            height,
+        };
+        let title = |text: &str| TitleGuides {
+            title: TitleSpec::new(Template::LowerThird, [text]),
+            accent: [1.0, 0.5, 0.0],
+            scale: 1.0,
+        };
+        let amina = title("Amina Haddad");
+        // Nothing to draw on yet: they are told once there is.
+        link.set_guides(Some(amina.clone()));
+        assert_eq!(news(), []);
+        link.set_bounds(area(0, 1280, 720));
+        assert_eq!(news(), [Some(amina.on(1280, 720))]);
+        // Again, or moved: nothing new.
+        link.set_guides(Some(amina.clone()));
+        link.set_bounds(area(30, 1280, 720));
+        assert_eq!(news(), []);
+        link.set_bounds(area(30, 900, 720));
+        assert_eq!(news(), [Some(amina.on(900, 720))]);
+        let other = title("Omar");
+        link.set_guides(Some(other.clone()));
+        assert_eq!(news(), [Some(other.on(900, 720))]);
+        // A closed panel leaves no area.
+        link.set_bounds(area(30, 0, 720));
+        assert_eq!(news(), [None]);
+        link.set_guides(None);
+        link.set_bounds(area(30, 900, 720));
+        assert_eq!(news(), []);
     }
 }
