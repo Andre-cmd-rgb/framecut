@@ -3,6 +3,8 @@
 //! `FRAMECUT_FUZZ=<n>` runs n times as many cases; a failure prints its case number and values.
 
 use std::cmp::Ordering;
+use std::ops::{Add, Div, Mul, Sub};
+use std::panic::AssertUnwindSafe;
 
 use fc_core::{FrameRate, Rational, RationalError, Rounding, Time, TimeBase};
 
@@ -122,56 +124,98 @@ fn check(got: Result<Rational, RationalError>, num: i128, den: i128, what: &str)
     }
 }
 
+/// What an operator `gives` is `num / den`: exactly if that fits, and otherwise at most half a
+/// step from it, a step being the finest power of two that leaves the numerator 62 bits. It
+/// panics only where `num / den` is beyond `i64`, or no number.
+fn check_operator(gives: impl FnOnce() -> Rational, num: i128, den: i128, what: &str) {
+    let got = std::panic::catch_unwind(AssertUnwindSafe(gives));
+    let whole = num.unsigned_abs().checked_div(den.unsigned_abs());
+    let Some(whole) = whole.filter(|w| *w < i64::MAX as u128) else {
+        // The last whole number may be reached or not, depending on the rounding.
+        assert!(whole == Some(i64::MAX as u128) || got.is_err(), "{what}");
+        return;
+    };
+    let got = got.unwrap_or_else(|_| panic!("{what} panicked"));
+    let common = gcd(num.unsigned_abs(), den.unsigned_abs());
+    let limit = i64::MAX as u128;
+    if num.unsigned_abs() / common <= limit && den.unsigned_abs() / common <= limit {
+        return check(Ok(got), num, den, what);
+    }
+    let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
+    let half_steps = 1_i128 << (63 - (u128::BITS - whole.leading_zeros()).min(62));
+    let (n, d) = parts(got);
+    assert_eq!(half_steps % d, 0, "{what}: {got}");
+    let middle = n * (half_steps / d);
+    let low = compare((middle - 1, half_steps), (num, den));
+    let high = compare((middle + 1, half_steps), (num, den));
+    assert!(low.is_le() && high.is_ge(), "{what}: {got}");
+}
+
 #[test]
 fn rational_arithmetic_is_exact_or_refused() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for case in 0..cases(60_000) {
-        let (n, d) = (rng.int(), rng.int());
-        check(
-            Rational::try_new(n, d),
-            n.into(),
-            d.into(),
-            &format!("{case}: {n}/{d}"),
-        );
+    quietly(|| {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..cases(60_000) {
+            let (n, d) = (rng.int(), rng.int());
+            check(
+                Rational::try_new(n, d),
+                n.into(),
+                d.into(),
+                &format!("{case}: {n}/{d}"),
+            );
 
-        let (a, b) = (rng.rational(), rng.rational());
-        let ((an, ad), (bn, bd)) = (parts(a), parts(b));
-        let what = |op: &str| format!("{case}: {a} {op} {b}");
-        check(a.checked_add(b), an * bd + bn * ad, ad * bd, &what("+"));
-        check(a.checked_sub(b), an * bd - bn * ad, ad * bd, &what("-"));
-        check(a.checked_mul(b), an * bn, ad * bd, &what("*"));
-        check(a.checked_div(b), an * bd, ad * bn, &what("/"));
-        if let Ok(sum) = a.checked_add(b) {
-            assert_eq!(sum.checked_sub(b), Ok(a), "{}", what("+ then -"));
-        }
-        if let Some(back) = a.checked_mul(b).ok().filter(|_| !b.is_zero()) {
-            assert_eq!(back.checked_div(b), Ok(a), "{}", what("* then /"));
-        }
-        if let Some(r) = a.recip() {
-            assert_eq!(r.recip(), Some(a), "{}", what("recip"));
-        }
-        assert_eq!(-(-a), a);
-        assert_eq!(a.abs(), if a.is_negative() { -a } else { a });
+            let (a, b) = (rng.rational(), rng.rational());
+            let ((an, ad), (bn, bd)) = (parts(a), parts(b));
+            let what = |op: &str| format!("{case}: {a} {op} {b}");
+            check(a.checked_add(b), an * bd + bn * ad, ad * bd, &what("+"));
+            check(a.checked_sub(b), an * bd - bn * ad, ad * bd, &what("-"));
+            check(a.checked_mul(b), an * bn, ad * bd, &what("*"));
+            check(a.checked_div(b), an * bd, ad * bn, &what("/"));
+            for (gives, num, den, op) in [
+                (
+                    Rational::add as fn(_, _) -> _,
+                    an * bd + bn * ad,
+                    ad * bd,
+                    "+",
+                ),
+                (Rational::sub, an * bd - bn * ad, ad * bd, "-"),
+                (Rational::mul, an * bn, ad * bd, "*"),
+                (Rational::div, an * bd, ad * bn, "/"),
+            ] {
+                check_operator(|| gives(a, b), num, den, &format!("operator {}", what(op)));
+            }
+            if let Ok(sum) = a.checked_add(b) {
+                assert_eq!(sum.checked_sub(b), Ok(a), "{}", what("+ then -"));
+            }
+            if let Some(back) = a.checked_mul(b).ok().filter(|_| !b.is_zero()) {
+                assert_eq!(back.checked_div(b), Ok(a), "{}", what("* then /"));
+            }
+            if let Some(r) = a.recip() {
+                assert_eq!(r.recip(), Some(a), "{}", what("recip"));
+            }
+            assert_eq!(-(-a), a);
+            assert_eq!(a.abs(), if a.is_negative() { -a } else { a });
 
-        let order = compare((an, ad), (bn, bd));
-        assert_eq!(a.cmp(&b), order, "{}", what("cmp"));
-        assert_eq!(b.cmp(&a), order.reverse(), "{}", what("cmp"));
-        assert_eq!(a == b, order == Ordering::Equal, "{}", what("=="));
-        assert_eq!((a.min(b) == a, a.max(b) == b), (a <= b, a <= b));
-        if let Ok(difference) = a.checked_sub(b) {
-            assert_eq!(difference.cmp(&Rational::ZERO), order, "{}", what("- sign"));
-        }
+            let order = compare((an, ad), (bn, bd));
+            assert_eq!(a.cmp(&b), order, "{}", what("cmp"));
+            assert_eq!(b.cmp(&a), order.reverse(), "{}", what("cmp"));
+            assert_eq!(a == b, order == Ordering::Equal, "{}", what("=="));
+            assert_eq!((a.min(b) == a, a.max(b) == b), (a <= b, a <= b));
+            if let Ok(difference) = a.checked_sub(b) {
+                assert_eq!(difference.cmp(&Rational::ZERO), order, "{}", what("- sign"));
+            }
 
-        let f = a.to_f64();
-        if a.is_zero() {
-            assert_eq!(f, 0.0);
-        } else {
-            let error = f * a.den() as f64 / a.num() as f64 - 1.0;
-            assert!(error.abs() < 1e-15, "{case}: {a} as {f}");
+            let f = a.to_f64();
+            if a.is_zero() {
+                assert_eq!(f, 0.0);
+            } else {
+                let error = f * a.den() as f64 / a.num() as f64 - 1.0;
+                assert!(error.abs() < 1e-15, "{case}: {a} as {f}");
+            }
+            let saved = serde_json::to_string(&a).unwrap();
+            assert_eq!(serde_json::from_str::<Rational>(&saved).unwrap(), a);
         }
-        let saved = serde_json::to_string(&a).unwrap();
-        assert_eq!(serde_json::from_str::<Rational>(&saved).unwrap(), a);
-    }
+    });
 }
 
 /// `n` is `num / den` (`den > 0`) rounded as `rounding` says, by definition.
@@ -208,7 +252,10 @@ fn quietly(test: impl FnOnce() + std::panic::UnwindSafe) {
     std::panic::set_hook(Box::new(|info| {
         // Refused conversions are expected; a failed check is not.
         let text = info.payload_as_str().unwrap_or_default();
-        if !text.ends_with("does not fit in 64 bits") {
+        if !["does not fit in 64 bits", "denominator is zero"]
+            .iter()
+            .any(|expected| text.ends_with(expected))
+        {
             eprintln!("{info}");
         }
     }));

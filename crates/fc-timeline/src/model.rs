@@ -515,9 +515,7 @@ impl Track {
     /// The timeline range `transition` covers, if it belongs to this track.
     pub fn transition_span(&self, transition: &Transition) -> Option<Range<Time>> {
         let from = self.clips.iter().find(|c| c.id == transition.from)?;
-        let (before, after) = transition.try_around_cut().ok()?;
-        let cut = from.try_end().ok()?;
-        Some(math::sub(cut, before).ok()?..math::add(cut, after).ok()?)
+        Some(transition.span(from.timeline_end()))
     }
 
     pub fn id(&self) -> TrackId {
@@ -680,17 +678,12 @@ impl Clip {
 
     /// The exact source time shown at timeline time `t`, or `None` outside the clip.
     pub fn source_time_at(&self, t: Time) -> Option<Time> {
-        if self.contains(t) {
-            self.map_to_source(t)
-        } else {
-            None
-        }
+        self.contains(t).then(|| self.map_to_source(t))
     }
 
-    /// Source time for timeline time `t`, without a range check. `None` only on overflow.
-    pub(crate) fn map_to_source(&self, t: Time) -> Option<Time> {
-        let offset = math::sub(t, self.timeline_start).ok()?;
-        math::add(self.source_in, math::mul(offset, self.speed).ok()?).ok()
+    /// Source time for timeline time `t`, without a range check.
+    pub(crate) fn map_to_source(&self, t: Time) -> Time {
+        self.source_in + (t - self.timeline_start).scale(self.speed)
     }
 
     /// Equal in everything but the link group. Destructures so a new field cannot be missed.

@@ -45,7 +45,9 @@ fn wide(a: i64, b: i64) -> i128 {
     i128::from(a) * i128::from(b)
 }
 
-/// An exact point in time or duration, in seconds.
+/// An exact point in time or duration, in seconds. Its operators and [`Time::scale`] are exact
+/// or, only for a fraction too fine for 64 bits, the nearest time that fits, as [`Rational`]'s;
+/// the `checked_*` operations refuse those.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Time(Rational);
@@ -93,23 +95,23 @@ impl Time {
         rounding.apply(wide(t.num(), b.den()), wide(t.den(), b.num()), "tick count")
     }
 
-    /// Scales a duration, for example by a clip speed. Panics on overflow.
+    /// Scales a duration, for example by a clip speed. Panics only beyond the range of `i64`.
     #[track_caller]
     pub fn scale(self, factor: Rational) -> Time {
         Time(self.0 * factor)
     }
 
-    /// `self * factor`, or an error on overflow.
+    /// `self * factor`, or an error if that does not fit exactly.
     pub fn checked_scale(self, factor: Rational) -> Result<Time, RationalError> {
         self.0.checked_mul(factor).map(Time)
     }
 
-    /// `self + rhs`, or an error on overflow. `+` panics instead.
+    /// `self + rhs`, or an error if that does not fit exactly.
     pub fn checked_add(self, rhs: Time) -> Result<Time, RationalError> {
         self.0.checked_add(rhs.0).map(Time)
     }
 
-    /// `self - rhs`, or an error on overflow. `-` panics instead.
+    /// `self - rhs`, or an error if that does not fit exactly.
     pub fn checked_sub(self, rhs: Time) -> Result<Time, RationalError> {
         self.0.checked_sub(rhs.0).map(Time)
     }

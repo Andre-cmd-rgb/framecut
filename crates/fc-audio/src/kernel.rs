@@ -67,16 +67,12 @@ impl Ramp {
         if time <= self.start {
             return 0.0;
         }
-        match (
-            time.checked_sub(self.start),
-            self.end.checked_sub(self.start),
-        ) {
-            (Ok(done), Ok(length)) => done.seconds().checked_div(length.seconds()).map_or_else(
-                |_| done.as_secs_f64() / length.as_secs_f64(),
-                |p| p.to_f64(),
-            ),
-            _ => 0.5,
-        }
+        let (done, length) = (time - self.start, self.end - self.start);
+        done.seconds().checked_div(length.seconds()).map_or_else(
+            // Too fine to divide exactly; one too short to measure is complete.
+            |_| (done.as_secs_f64() / length.as_secs_f64()).min(1.0),
+            |p| p.to_f64(),
+        )
     }
 }
 
@@ -243,10 +239,7 @@ fn round_div(num: i128, den: i128) -> i128 {
 /// The frame of `time` counted from `start` at `rate`, rounded up (`up`) or to the nearest
 /// frame, kept within [`FAR`].
 fn grid(start: Time, rate: i128, time: Time, up: bool) -> i64 {
-    let Ok(d) = time.checked_sub(start) else {
-        let far = if time > start { FAR } else { -FAR };
-        return far as i64;
-    };
+    let d = time - start;
     let (num, den) = (
         i128::from(d.seconds().num()) * rate,
         i128::from(d.seconds().den()),
