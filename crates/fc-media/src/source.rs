@@ -107,7 +107,7 @@ impl StreamDescription {
 pub enum StreamKind {
     Video(VideoStreamInfo),
     Audio(AudioStreamInfo),
-    /// Timecode, metadata and other non-media tracks.
+    /// Timecode, metadata, cover art and other tracks that are no media to edit.
     Data,
     Unknown,
 }

@@ -1088,7 +1088,11 @@ fn describe(
                 .collect::<String>()
         });
 
+        // SAFETY: a field of a live stream.
+        let disposition = unsafe { (*stream.as_ptr()).disposition };
         let kind = match medium {
+            // The cover of an album or a movie: music with one has no picture to edit.
+            raw::VIDEO if disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 => StreamKind::Data,
             // SAFETY: fields of live parameters; the enum fields are read as numbers. FFmpeg only
             // reads from the context and its stream, and takes no frame to be none.
             raw::VIDEO => unsafe {
