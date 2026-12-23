@@ -1016,10 +1016,14 @@ mod tests {
     }
 
     /// A film of `shots` on V1 with linked sound on A1 and cutaways without on V2, with gaps
-    /// between some, used whole or not, and cut into pieces of their own now and then.
+    /// between some, used whole or not, and cut into pieces of their own now and then. Some
+    /// play at another speed, and media lasts as long as it does, not whole frames.
     fn random_film(shots: usize, below: &mut impl FnMut(u64) -> u64) -> Project {
         let mut p = Project::new();
-        let seq = p.add_sequence("S", RATE);
+        let rate = [(24, 1), (24000, 1001), (30000, 1001), (60, 1)][below(4) as usize];
+        let rate = FrameRate::new(rate.0, rate.1);
+        let frames = |n| rate.time_of_frame(n);
+        let seq = p.add_sequence("S", rate);
         let mut track = |kind| {
             let made = p.apply(seq, Edit::AddTrack { kind, index: None }).unwrap();
             made.track.unwrap()
@@ -1029,7 +1033,8 @@ mod tests {
         let media: Vec<_> = (0..4)
             .map(|n| {
                 let id = p.add_media(format!("{n}.mov"));
-                p.media_mut(id).unwrap().duration = (n > 0).then(|| frames(60 + 20 * n));
+                let spare = Time::from_seconds(Rational::new(below(50) as i64, 1000));
+                p.media_mut(id).unwrap().duration = (n > 0).then(|| frames(60 + 20 * n) + spare);
                 id
             })
             .collect();
@@ -1063,6 +1068,19 @@ mod tests {
                     },
                 );
             }
+            let clip = p.sequence(0).unwrap().track(v1).unwrap().clips().first();
+            if let Some(clip) = clip.map(|c| c.id).filter(|_| below(3) == 0) {
+                let speed = [Rational::new(1, 2), Rational::new(3, 2)][below(2) as usize];
+                let _ = p.apply(
+                    seq,
+                    Edit::SetSpeed {
+                        clip,
+                        speed,
+                        ripple: below(2) == 0,
+                        with_linked: true,
+                    },
+                );
+            }
         }
         p
     }
@@ -1077,7 +1095,7 @@ mod tests {
             seed ^= seed << 17;
             seed % n
         };
-        let (mut planned, mut refused, mut changed) = (0, 0, 0);
+        let (mut planned, mut refused, mut changed, mut applied) = (0, 0, 0, 0);
         for _ in 0..400 {
             let shots = 2 + below(24) as usize;
             let mut p = random_film(shots, &mut below);
@@ -1119,6 +1137,14 @@ mod tests {
                         Ok(plan) => {
                             planned += 1;
                             changed += usize::from(plan.notice.is_some());
+                            // One step to undo, whatever it adds.
+                            let mut edited = p.clone();
+                            if edited.apply(0, plan.edit).is_ok() {
+                                assert_ne!(edited.sequence(0), p.sequence(0));
+                                assert!(edited.undo());
+                                assert_eq!(edited.sequence(0), p.sequence(0));
+                                applied += 1;
+                            }
                         }
                         Err(_) => refused += 1,
                     }
@@ -1126,6 +1152,7 @@ mod tests {
             }
         }
         assert!(planned > 500 && refused > 100 && changed > 200);
+        assert!(applied > planned / 2, "{applied} of {planned}");
     }
 
     /// Planning transitions for every cut of a film takes as long for each however long the film
