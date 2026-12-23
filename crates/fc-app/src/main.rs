@@ -76,6 +76,7 @@ mod timecode;
 mod timescale;
 mod title_editor;
 mod titles;
+mod toolbox;
 mod transitions;
 mod transport;
 mod ui;
@@ -191,6 +192,7 @@ fn main() {
             cx.bind_keys(ui::focus::key_bindings());
             cx.bind_keys(ui::value_keys::key_bindings());
             cx.bind_keys(ui::media_keys::key_bindings());
+            cx.bind_keys(ui::toolbox::key_bindings());
             cx.bind_keys(ui::deliver::key_bindings());
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 

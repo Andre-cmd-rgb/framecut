@@ -342,6 +342,8 @@ impl Workspace {
             return;
         }
         let source = source_name(paths);
+        // The clips it brings are not in the Toolbox.
+        self.toolbox.open = false;
         // Progress and failures show in the media browser; pages without it say what goes on.
         if self.page == Page::Edit && !self.layout.media_open {
             self.layout.media_open = true;

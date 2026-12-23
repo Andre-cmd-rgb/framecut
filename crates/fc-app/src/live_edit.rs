@@ -144,7 +144,7 @@ mod tests {
 
     use super::*;
     use crate::playback::PlaybackHub;
-    use crate::titles::{placement, title_generator};
+    use crate::titles::{Onto, placement, title_generator};
     use crate::transport::{Slot, Transport};
 
     /// What the viewer was last given to draw.
@@ -242,7 +242,7 @@ mod tests {
             title_generator(&spec)
         };
         let over = project.sequence(seq).unwrap();
-        let edit = placement(over, Time::ZERO, spec("Fes"), cut + second);
+        let edit = placement(over, Onto::Free, Time::ZERO, spec("Fes"), cut + second);
         let title = project.apply(seq, edit).unwrap().clips[0];
 
         let screen = Arc::new(Screen::default());

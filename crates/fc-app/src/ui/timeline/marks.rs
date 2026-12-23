@@ -14,6 +14,7 @@ use super::TimelineDrag;
 use super::chips::ChipPaint;
 use super::edge::{EdgeKind, edge_time};
 use super::paint::{RowPaint, offset};
+use super::tool_drag::Over;
 use crate::selection::{EditSide, next_clip, previous_clip};
 use crate::theme::{Theme, mono_font};
 use crate::timecode::copy_time;
@@ -63,6 +64,13 @@ pub(super) fn bracket(x: f64, edge: Edge, side: (f32, f32)) -> [Bounds<Pixels>; 
 /// A bar over the cut at `x`.
 pub(super) fn cut_bar(x: f64, (top, height): (f32, f32)) -> Bounds<Pixels> {
     Bounds::new(point(px(gap(x)), px(top)), size(px(BAR_W), px(height)))
+}
+
+/// The bar over the cut at `x` that a transition would be dropped on, wider than a
+/// [`cut_bar`] by a pixel on its left.
+fn drop_bar(x: f64, side: (f32, f32)) -> Bounds<Pixels> {
+    let bar = cut_bar(x, side);
+    Bounds::from_corners(bar.origin - point(px(1.), px(0.)), bar.bottom_right())
 }
 
 /// Whether the edit point is at a cut of `refused` (cuts are named by the clip before them).
@@ -240,6 +248,14 @@ impl Workspace {
                 let bar = cut_bar(scale.x_of(c.timeline_end()), row.clips());
                 marks.bars.push((bar, theme.error));
             }
+        }
+        if let Some(Over::Cut(cut)) = self.held_tool().map(|drag| drag.over)
+            && let (Some(row), Some(c)) = (row(cut), seq.clip(cut))
+        {
+            let refused = self.tl.edit.shown.is_none();
+            let color = if refused { theme.error } else { theme.accent };
+            let bar = drop_bar(scale.x_of(c.timeline_end()), row.clips());
+            marks.bars.push((bar, color));
         }
         if let Some(TimelineDrag::Edge(drag)) = &self.tl.drag {
             let stopped = drag.frames != drag.asked;

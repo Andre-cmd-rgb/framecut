@@ -58,6 +58,7 @@ use crate::source_frames::{PictureTimes, SourceTransport};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
 use crate::title_editor::TitleEditor;
+use crate::toolbox::Toolbox;
 use crate::transport::{
     Program, Slot, Transport, TransportStatus, TransportSubscription, judge, pump_updates, shuttle,
 };
@@ -228,6 +229,8 @@ pub struct Workspace {
     pub head_frames: ImageCache<HeadKey>,
     /// Imports, the browser's selection and its dialogs.
     pub bin: MediaBin,
+    /// Transitions, titles and colors, in the clips' place on the Edit page.
+    pub toolbox: Toolbox,
     /// The Color page's shot strip: its shots, its scroll, and the shot it last brought into
     /// view.
     pub shots: ShotList,
@@ -576,6 +579,7 @@ impl Workspace {
             thumbnails: ImageCache::new(POSTER_BYTES),
             head_frames: ImageCache::new(HEAD_FRAME_BYTES),
             bin,
+            toolbox: Toolbox::new(cx),
             shots: ShotList::default(),
             shots_scroll: ScrollHandle::new(),
             shots_focus: cx.focus_handle().tab_stop(true),

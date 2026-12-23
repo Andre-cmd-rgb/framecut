@@ -23,6 +23,7 @@ mod lanes;
 mod marks;
 mod paint;
 mod scrub;
+mod tool_drag;
 mod transitions;
 mod trim_view;
 mod trims;
@@ -428,6 +429,10 @@ impl Workspace {
                 self.tl.scroll_y =
                     clamp_scroll(self.tl.scroll_y + down as f32, content, self.tl.view_h);
             }
+        }
+        // A tool held still is over another place now.
+        if matches!(self.tl.drag, Some(TimelineDrag::Tool(_))) {
+            self.timeline_drag_move(e.position, e.modifiers, cx);
         }
         cx.stop_propagation();
         cx.notify();
@@ -936,8 +941,10 @@ impl Workspace {
         }
         // Tracks grow to fill the panel, so a short sequence leaves no empty band below; a
         // panel too short for them scrolls.
-        self.tl.view_h = (height - HEADER - RULER_H - 1.0).max(0.0);
-        self.tl.row_fill = self.row_fill_for(self.tl.view_h);
+        let lanes_h = height - HEADER - RULER_H - 1.0;
+        self.tl.row_fill = self.row_fill_for(lanes_h);
+        // The strip for a new track moves the tracks down, but doesn't change their height.
+        self.tl.view_h = (lanes_h - self.new_track_strip_height()).max(0.0);
         let content = self.rows_height();
         self.tl.scroll_y = clamp_scroll(self.tl.scroll_y, content, self.tl.view_h);
         self.refresh_lane_cache();
@@ -1038,6 +1045,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(ruler_row)
+            .children(self.new_track_strip(theme))
             .child(body)
             .child(resize);
 

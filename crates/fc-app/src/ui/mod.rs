@@ -27,6 +27,7 @@ pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
+pub mod toolbox;
 mod tooltip_place;
 mod transition_panel;
 pub mod value_field;
@@ -560,7 +561,12 @@ impl Workspace {
         }
     }
 
-    fn root_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn root_mouse_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dragging = self.divider_drag.is_some()
             || self.tl.drag.is_some()
             || self.scrubbing_source
@@ -611,7 +617,12 @@ impl Workspace {
         }
     }
 
-    fn root_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.end_drags(window, cx);
     }
 
@@ -934,6 +945,8 @@ impl Workspace {
                     .add(self.selected_media)
                     .add(self.bin.also_selected())
                     .add(self.menu.is_some())
+                    .add(self.toolbox.open)
+                    .add(self.toolbox.row)
                     .add_f32(self.frame_layout.media_width);
             }
             PanelKind::Inspector => {
@@ -1248,6 +1261,7 @@ impl Render for Workspace {
         let relink = self.render_relink_dialog(&theme, cx);
         let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
+        let held_tool = self.render_held_tool(&theme, window, cx);
 
         let editor = div()
             .id("editor")
@@ -1296,6 +1310,7 @@ impl Render for Workspace {
             .children(relink)
             .children(profile)
             .children(menu)
+            .children(held_tool)
             .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {
