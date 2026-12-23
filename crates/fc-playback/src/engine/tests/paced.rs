@@ -11,7 +11,7 @@ use crate::audio::{AudioCmd, AudioFeed};
 /// A rig whose time stands still between the steps of its test.
 pub(super) struct Paced {
     rig: Rig,
-    timer: Timer,
+    pub timer: Timer,
 }
 
 impl std::ops::Deref for Paced {
