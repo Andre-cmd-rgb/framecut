@@ -20,15 +20,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use std::{fs, io};
 
-use fc_catalog::ExportGate;
-use fc_color::CubeLut;
+use fc_catalog::{ExportGate, FileStamp};
 use fc_core::{MediaId, Time};
 use fc_export::{Preset, estimated_bytes};
 use fc_platform::FileId;
 use fc_playback::SourceResolver;
-use fc_timeline::{ClipSource, Sequence};
+use fc_timeline::{Clip, ClipSource, Sequence};
 
 use crate::export_queue::size_label;
+use crate::lut_files::lut_problem;
 
 /// What the app knows about a source when an export is asked for.
 #[derive(Debug, Clone)]
@@ -146,10 +146,10 @@ pub enum Problem {
     Offline(Vec<String>),
     Unreadable(Vec<String>),
     SoundOnly(Vec<String>),
-    /// A LUT of a grade in the range, and why it can't be used.
+    /// A LUT of a grade in the range, and why it can't be used ([`lut_problem`]).
     Lut {
         name: String,
-        why: String,
+        why: &'static str,
     },
     /// A source nothing converts correctly, and why.
     Color {
@@ -231,7 +231,7 @@ impl Problem {
                 if names.len() == 1 { "it" } else { "them" }
             ),
             Problem::Lut { name, why } => {
-                format!("The LUT {name} can't be used: {why}. Choose it again in Color.")
+                format!("The LUT {name} {why}. Choose it again in Color.")
             }
             Problem::Color { name, why } => {
                 format!(
@@ -445,6 +445,12 @@ fn can_write(folder: &Path) -> bool {
 
 // ----- The timeline ------------------------------------------------------------------------
 
+/// The LUT `clip` is drawn with: one turned down to nothing isn't read, so it may be gone.
+fn drawn_lut(clip: &Clip) -> Option<PathBuf> {
+    let grade = crate::grade::is_graded(clip).then(|| crate::grade::clip_grade(clip))?;
+    grade.lut.filter(|_| grade.lut_strength > 0.0)
+}
+
 /// The sources (and whether each is seen, not only heard) and LUTs the frames and sound of a
 /// range need, each once, in the order they come up: what is covered or outside the range
 /// doesn't count.
@@ -467,8 +473,7 @@ fn used(sequence: &Sequence, range: &Range<Time>) -> (Vec<(MediaId, bool)>, Vec<
                 media.push((id, true));
             }
             if let Some(clip) = sequence.clip(layer.clip)
-                && crate::grade::is_graded(clip)
-                && let Some(lut) = crate::grade::clip_grade(clip).lut
+                && let Some(lut) = drawn_lut(clip)
                 && !luts.contains(&lut)
             {
                 luts.push(lut);
@@ -490,31 +495,21 @@ pub struct CheckCache {
     /// may be back.
     folder: Option<PathBuf>,
     /// Why a LUT can't be used (nothing: it can), for the version of the file read.
-    luts: HashMap<PathBuf, (u64, Option<SystemTime>, Option<String>)>,
+    luts: HashMap<PathBuf, (FileStamp, Option<&'static str>)>,
 }
 
 impl CheckCache {
-    fn lut_problem(&mut self, path: &Path) -> Option<String> {
-        let meta = match fs::metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Some("the file isn't there".into());
-            }
-            Err(e) => return Some(e.to_string()),
-        };
-        let (len, modified) = (meta.len(), meta.modified().ok());
-        if let Some((l, m, why)) = self.luts.get(path)
-            && (*l, *m) == (len, modified)
+    fn lut_problem(&mut self, path: &Path) -> Option<&'static str> {
+        let stamp = FileStamp::read(path).ok();
+        if let Some((seen, why)) = self.luts.get(path)
+            && stamp == Some(*seen)
         {
-            return why.clone();
+            return *why;
         }
-        let why = match CubeLut::load(path) {
-            Ok(CubeLut::ThreeD(_)) => None,
-            Ok(CubeLut::OneD(_)) => Some("it has curves only (a 1D LUT)".into()),
-            Err(e) => Some(e.to_string()),
-        };
-        self.luts
-            .insert(path.to_path_buf(), (len, modified, why.clone()));
+        let why = lut_problem(path);
+        if let Some(stamp) = stamp {
+            self.luts.insert(path.to_path_buf(), (stamp, why));
+        }
         why
     }
 
@@ -1198,22 +1193,15 @@ mod tests {
     fn luts_have_to_be_readable() {
         let mut fx = Fixture::new("luts", &[&["a.mov", "b.mov"]]);
         let lut = fx.dir.path().join("look.cube");
-        let clips: Vec<_> = fx
-            .project
-            .sequence(0)
-            .unwrap()
-            .tracks()
-            .next()
-            .unwrap()
-            .clips()[..]
-            .iter()
-            .map(|c| c.id)
-            .collect();
+        let ids: Vec<_> = {
+            let track = fx.project.sequence(0).unwrap().tracks().next().unwrap();
+            track.clips().iter().map(|c| c.id).collect()
+        };
         let grade = GradeParams {
             lut: Some(lut.clone()),
             ..Default::default()
         };
-        for clip in clips {
+        for &clip in &ids {
             let c = fx.project.sequence(0).unwrap().clip(clip).unwrap();
             let edit = crate::grade::grade_edit(c, &grade).unwrap();
             fx.project.apply(0, edit).unwrap();
@@ -1224,13 +1212,13 @@ mod tests {
         let why = |p: &[Problem]| match p {
             [Problem::Lut { name, why }] => {
                 assert_eq!(name, "look.cube");
-                why.clone()
+                *why
             }
             p => panic!("one LUT problem for both clips, not {p:?}"),
         };
-        assert_eq!(why(&problems()), "the file isn't there");
+        assert_eq!(why(&problems()), "is missing");
         fs::write(&lut, "not a lut at all").unwrap();
-        assert!(!why(&problems()).is_empty());
+        assert_eq!(why(&problems()), "is not a .cube LUT");
         fs::write(&lut, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
         assert!(why(&problems()).contains("1D"));
         let cube: String = (0..8)
@@ -1240,6 +1228,21 @@ mod tests {
         assert_eq!(problems(), []);
         assert_eq!(problems(), [], "from the cache");
         fs::remove_file(&lut).unwrap();
-        assert!(!problems().is_empty());
+        assert_eq!(
+            texts(&check(&request, &mut cache, false)),
+            ["The LUT look.cube is missing. Choose it again in Color."]
+        );
+
+        // Turned down to nothing it isn't drawn, so nothing needs its file.
+        let grade = GradeParams {
+            lut_strength: 0.0,
+            ..grade
+        };
+        for clip in ids {
+            let c = fx.project.sequence(0).unwrap().clip(clip).unwrap();
+            let edit = crate::grade::grade_edit(c, &grade).unwrap();
+            fx.project.apply(0, edit).unwrap();
+        }
+        assert_eq!(texts(&run(&fx.request("Trip"))), [""; 0]);
     }
 }
