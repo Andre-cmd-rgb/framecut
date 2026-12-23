@@ -816,26 +816,48 @@ impl Model {
                 if m.rate == *rate {
                     return Ok(m);
                 }
-                for t in m.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
+                let mut sounds: Vec<(usize, usize, C)> = Vec::new();
+                for (ti, t) in m.tracks.iter_mut().enumerate() {
+                    if t.clips.is_empty() {
+                        continue;
+                    }
                     let shots =
                         t.kind == TrackKind::Video && t.clips.iter().any(|c| c.generator.is_none());
                     ensure(!shots && t.cuts.is_empty(), "clips at the old rate")?;
                     ensure(!t.flags.locked, "locked")?;
                     let mut last = 0;
-                    for c in &mut t.clips {
+                    for (ci, c) in t.clips.iter_mut().enumerate() {
+                        if c.generator.is_none() {
+                            sounds.push((ti, ci, c.clone()));
+                        }
                         let start = c.start.frame(*rate, Rounding::Nearest).max(last);
                         last = c.end().frame(*rate, Rounding::Nearest).max(start + 1);
-                        let old = c.len;
                         c.start = Time::of_frame(*rate, start);
                         c.len = Time::of_frame(*rate, last) - c.start;
-                        let length = match c.generator {
-                            Some(_) => None,
-                            None => length_of(media, c.media)?,
-                        };
-                        // Only as much as the file has, if it was not past its end before.
-                        if last > start + 1 && c.len > old && length.is_some_and(|l| c.out() > l) {
-                            c.len = Time::of_frame(*rate, last - 1) - c.start;
-                        }
+                    }
+                }
+                // Each file is heard when it was. If one of its clips now starts before the file
+                // does, the whole file is earlier, in all clips where it lies in the same place.
+                let begins = |c: &C| c.start - c.src.scale(c.speed.recip().unwrap());
+                let frame = Time::of_frame(*rate, 1);
+                let mut heard = Vec::new();
+                for (ti, ci, old) in &sounds {
+                    let together = sounds.iter().filter(|(_, _, o)| {
+                        o.media == old.media && o.speed == old.speed && begins(o) == begins(old)
+                    });
+                    let begin = together
+                        .map(|(ti, ci, _)| m.tracks[*ti].clips[*ci].start)
+                        .fold(begins(old), |at, start| at.min(start));
+                    heard.push((*ti, *ci, begin, old.out()));
+                }
+                for (ti, ci, begin, old_out) in heard {
+                    let c = &mut m.tracks[ti].clips[ci];
+                    c.src = (c.start - begin).scale(c.speed);
+                    // Only as much as the file has, if it was not past its end before.
+                    let length = length_of(media, c.media)?;
+                    let past = c.out() > old_out && length.is_some_and(|l| c.out() > l);
+                    if past && c.len > frame {
+                        c.len -= frame;
                     }
                 }
                 m.rate = *rate;
