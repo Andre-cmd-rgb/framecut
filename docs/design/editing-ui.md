@@ -304,10 +304,10 @@ Field by field:
 
 ### 2.4 Safe-area guides in the viewer — **should**
 
-Drawn by the renderer over the presented picture (rule 3), never into exports. **Missing:** `VideoSurface::set_guides(Option<ViewerGuides>)` in `fc-app/src/viewer.rs`, implemented in `fc-gpu-d3d11`'s present pass; one extra draw when guides change while paused (the viewer calls its target-change listener, and the engine draws the frame again).
+Drawn by the renderer over the presented picture (rule 3), never into exports or anything read back. The app gives them to `VideoSurface::set_guides(Option<ViewerGuides>)` (`fc-app/src/safe_guides.rs`); `fc-render` turns them into rectangles of whole pixels, and `fc-gpu-d3d11` draws those as it presents. A change while paused draws the frame once more (the viewer calls its target-change listener). A gap has no guides, nor do two pictures side by side (4.3).
 
 ```rust
-struct ViewerGuides { rects: Vec<GuideRect>, center_cross: bool }   // normalized 0..1 of the picture
+struct ViewerGuides { rects: Vec<GuideRect>, center_cross: bool, accent: [f32; 3], line: f32 }  // normalized 0..1; `line` in window pixels
 struct GuideRect { x0: f32, y0: f32, x1: f32, y1: f32, style: GuideStyle }  // Outer, Inner, Selected
 ```
 
@@ -324,7 +324,7 @@ struct GuideRect { x0: f32, y0: f32, x1: f32, y1: f32, style: GuideStyle }  // O
 └──────────────────────────────────────────────────┘
 ```
 
-Each white line has a 1 px black line at 0.25 on its outside so it reads on bright footage. Rectangles come from `SafeArea::ACTION_SAFE`, `SafeArea::TITLE_SAFE` and `fc_titles::layout(...)`.
+Each white line has a 1 px black line at 0.25 on its outside so it reads on bright footage. Rectangles come from `SafeArea::ACTION_SAFE`, `SafeArea::TITLE_SAFE` and `fc_titles::layout(...)`. They cover what titles are laid out in: the whole picture area, not a letterboxed file in it. That has the shape of every export, 16:9, whatever the viewer's (`picture_rect` in `fc-app/src/viewer.rs`), so the margins are the export's too.
 
 Shown when all hold: "Show guides in viewer" is on (default on; a view setting saved in `Settings`, not in the project), a title clip is selected, the playhead is inside it, and playback is paused. Hidden during playback. Command: `Viewer: show safe-area guides (on / off)`.
 
@@ -538,7 +538,7 @@ Transitions during a trim drag: chips follow the preview. One that would be remo
 
 **Picture, one-up — must.** The timeline transport shows the preview sequence (`Transport::load(Program::Timeline(preview))`) and seeks to the frame at the moving edit point: the last frame of the clip for an out edge (`new end − 1 frame`), the first for an in edge, the first frame of the incoming clip for a roll, the clip's new first frame for a slip. On release the real sequence loads (as after any edit) and the playhead returns to where it was before the drag. Seeks are latest-wins (the `Latest<T>` helper in `viewer.rs`).
 
-**Picture, two-up for roll and slip — should.** The outgoing clip's last frame on the left and the incoming clip's first frame on the right, each letterboxed in half the viewer with an 8 px `viewer_bg` gutter. Slip shows the clip's new first and last frames. **Missing:** a way to ask the engine for two frames side by side, for example `Transport::show_pair(left: Time, right: Time)` on the preview sequence, rendered by `fc-gpu-d3d11` into the two halves of the surface, and `Transport::show_single()` to leave. Until it exists roll uses the one-up rule above. Labels under each half are not possible over the picture; the header note names the two clips in left-to-right order, which is enough.
+**Picture, two-up for roll and slip — should.** The outgoing clip's last frame on the left and the incoming clip's first frame on the right, each letterboxed in half the picture area (2.4) with an 8 px `viewer_bg` gutter. Slip shows the clip's new first and last frames. `Transport::show_pair(left, right)` asks for both on the preview sequence (`Engine::show_pair`, `VideoSink::show_pair`); the next seek, play or change of program leaves. The decode thread takes the sides in turn and each is shown when it is there. A half is 16:9 too, about half as large, so titles and letterboxing look like the one picture. A side that can't be decoded leaves its half as the picture alone would be drawn: without that file. Where only one picture can be shown (no video surface, a viewer too small for two), the one-up rule above applies. Labels under each half are not possible over the picture; the header note names the two clips in left-to-right order, which is enough.
 
 ### 4.4 Snapping — **must**
 
@@ -864,13 +864,13 @@ Never-saved projects restore as untitled and dirty (`ProjectFile::new(name)`).
 | Titles | add, Title tab (template, text, color, fades, safe margins), clip names, place-and-date date fill | guides in viewer, weight, curve, size per line, coordinates helper | color picker, more than two lines, inline editing on the picture |
 | Levels | opacity and gain in the inspector, fades in the inspector | fade handles on clips, gain and opacity badges, gain keys | gain line, keyframes |
 | Waveforms | drawn on audio clips, cached images, hidden rules | progress line while decoding | split stereo |
-| Trimming | modes, zones, roll, ripple (needs `RippleTrim`), drag loop with limits, readouts, one-up picture, snap line, nudge keys | slip (needs `Slip`), two-up (needs engine), `K`+`J`/`L` step | slide, extend edit, dynamic trim |
+| Trimming | modes, zones, roll, ripple (needs `RippleTrim`), drag loop with limits, readouts, one-up picture, snap line, nudge keys | slip, two-up, `K`+`J`/`L` step | slide, extend edit, dynamic trim |
 | Transport | rate chip, health indicator, playhead snapping | timecode entry, auto-scroll while scrubbing | audio scrub, loop, half speed |
 | Track headers | names (needs model), focus track, rename | menu, add and delete commands, resize | per-track height, meters |
 | Deliver | range, destination, checks, export, queue, cancel, battery buttons, status item | warnings, size estimate | saved queue, re-budget on power change, OS notification |
 | Recovery | bar, restore, discard, sidecar | "opened project has a newer copy" variant | version history |
 
-**Status, 23 December 2026.** Every Must is built, and every Should except these: safe-area guides in the viewer (`set_guides`) and two pictures side by side for roll and slip (`show_pair`). The tests are next to the code: `transitions.rs`, `titles.rs`, `toolbox.rs`, `levels.rs`, `waveforms.rs`, `transport.rs`, `export_queue.rs`, `recovery.rs` and `ui/timeline/` in `fc-app`.
+**Status, 23 December 2026.** Every Must and every Should is built. The tests are next to the code: `transitions.rs`, `titles.rs`, `safe_guides.rs`, `toolbox.rs`, `levels.rs`, `waveforms.rs`, `transport.rs`, `export_queue.rs`, `recovery.rs` and `ui/timeline/` in `fc-app`.
 
 ---
 
@@ -923,7 +923,7 @@ Remove `ToggleWaitForPower`. `DeleteSelection` and `Deselect` gain the behaviors
 
 ## 11. Missing APIs, in one place
 
-Built since: everything in `fc-timeline`, compositing, the mixer's envelopes, `CatalogEntry::location()` and the fallback reason. Still missing: rates other than 1× and reverse (cut from v1), `set_guides` and `show_pair`.
+Built since: everything in `fc-timeline`, compositing, the mixer's envelopes, `CatalogEntry::location()`, the fallback reason, `set_guides` and `show_pair`. Still missing: rates other than 1× and reverse (cut from v1).
 
 | Crate | What | Used by | Blocks |
 |---|---|---|---|
@@ -937,8 +937,8 @@ Built since: everything in `fc-timeline`, compositing, the mixer's envelopes, `C
 | fc-playback | mixer gain envelopes and crossfades (already in `TODO.md`) | 3 | hearing gain and fades |
 | fc-playback | rates other than 1× and reverse (already in `TODO.md`) | 5.1 | fast and reverse shuttle |
 | fc-playback | the fallback reason in `Shown` (built, as is `PlaybackHealth::dropping`) | 5.3 | one row of the degrade table |
-| fc-app + fc-gpu-d3d11 | `VideoSurface::set_guides` | 2.4 | safe-area guides |
-| fc-app + fc-playback + fc-gpu-d3d11 | two frames side by side (`show_pair`) | 4.3 | two-up |
+| fc-app + fc-render + fc-gpu-d3d11 | `VideoSurface::set_guides` (built) | 2.4 | safe-area guides |
+| fc-app + fc-playback + fc-gpu-d3d11 | two frames side by side: `show_pair` (built) | 4.3 | two-up |
 | fc-export | `ExportContext::share` (`ExportShare`) | 7.3 | re-budgeting on power change and beside playback |
 | fc-app | `TextInput`, `ValueField`, `Menu`, `Notice`, `TimelineSelection`, recovery sidecar and `list_recoveries` | throughout | built in chunk 1 and 12 |
 

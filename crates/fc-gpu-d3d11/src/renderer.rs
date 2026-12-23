@@ -28,6 +28,8 @@ use windows::core::{IUnknown, Interface, PCSTR};
 
 use crate::assets::{Assets, create_lut_texture};
 use crate::composite::{Compositor, FileInput, Scratch};
+use crate::fills::FillPipeline;
+use crate::pair::HalfTarget;
 use crate::{D3d11Device, GRADE_HLSL, entry_points};
 
 #[derive(Debug)]
@@ -134,6 +136,8 @@ pub struct Resources {
     pub title_bytes: usize,
     /// The compositing accumulator, if one is allocated.
     pub accumulator_bytes: usize,
+    /// The target each of two pictures side by side is drawn in, if one is allocated.
+    pub pair_bytes: usize,
     /// Readback targets: in flight, spare and the one for synchronous reads.
     pub readback_slots: usize,
     /// Export pictures started and not yet finished, and the frames they hold.
@@ -313,6 +317,10 @@ pub struct Renderer {
     pub(crate) submission: u64,
     /// The compositing pipeline, made on the first composite.
     pub(crate) compositor: Option<Compositor>,
+    /// What draws rectangles over a picture, made on the first one.
+    pub(crate) fills: Option<FillPipeline>,
+    /// Where each of two pictures side by side is drawn, while they are shown.
+    pub(crate) half: Option<HalfTarget>,
     pub(crate) scratch: Scratch,
     readback_targets: Option<ReadbackTargets>,
     /// Pipelined export readback: pictures submitted and not yet read, oldest first, and
@@ -515,6 +523,8 @@ impl Renderer {
                 upload_sets_made: 0,
                 submission: 0,
                 compositor: None,
+                fills: None,
+                half: None,
                 scratch: Scratch::default(),
                 readback_targets: None,
                 in_flight: VecDeque::new(),
@@ -545,6 +555,11 @@ impl Renderer {
         self.compositor.is_some() || self.assets.has_pipeline()
     }
 
+    /// Lets go of what only two pictures side by side need, for a sink that shows one again.
+    pub(crate) fn release_half(&mut self) {
+        self.half = None;
+    }
+
     /// Releases every GPU resource the renderer holds beyond its shaders and states: decoder
     /// views, upload textures, LUTs, titles, the accumulator and readback targets, and the
     /// export pictures in flight with the frames they hold. For a closed timeline or a lost
@@ -556,6 +571,7 @@ impl Renderer {
         if let Some(c) = self.compositor.as_mut() {
             c.release();
         }
+        self.half = None;
         self.scratch.release();
         self.readback_targets = None;
         self.in_flight.clear();
@@ -578,6 +594,7 @@ impl Renderer {
                 .compositor
                 .as_ref()
                 .map_or(0, Compositor::accumulator_bytes),
+            pair_bytes: self.half.as_ref().map_or(0, HalfTarget::bytes),
             readback_slots: self.in_flight.len()
                 + self.spare_targets.len()
                 + usize::from(self.readback_targets.is_some()),
@@ -1220,7 +1237,7 @@ impl Renderer {
 ///
 /// `staging` is a CPU-readable texture of this context with at least `out.len() / row_bytes`
 /// rows of `row_bytes` bytes.
-unsafe fn read_staging(
+pub(crate) unsafe fn read_staging(
     ctx: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     out: &mut [u8],

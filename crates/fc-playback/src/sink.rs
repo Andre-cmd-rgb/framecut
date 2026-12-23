@@ -42,6 +42,21 @@ pub trait VideoSink: Send + Sync {
     /// the device is lost: a sink that replaces its device when it draws, or gave up trying,
     /// tries then.
     fn show_gap(&self) -> Result<SinkPresent, SinkError>;
+    /// What each half of two pictures side by side is drawn into ([`VideoSink::show_pair`]),
+    /// encoded as `output`: smaller than [`VideoSink::target`] and of the same shape, so that
+    /// titles sit on the picture where they do alone. As cheap as `target`. `None`, the
+    /// default, in a sink that shows one picture at a time.
+    fn pair_target(&self, output: OutputEncoding) -> Option<Target> {
+        let _ = output;
+        None
+    }
+    /// Draws two plans bound for [`VideoSink::pair_target`] side by side, left and right, and
+    /// presents them as one picture. `None` leaves its half empty: that picture isn't there
+    /// yet. Fails like [`VideoSink::show_plan`].
+    fn show_pair(&self, halves: [Option<&FramePlan<'_>>; 2]) -> Result<SinkPresent, SinkError> {
+        let _ = halves;
+        Err(SinkError::Failed("it shows one picture at a time".into()))
+    }
     /// Renders the frames that follow at `quality` (see [`PreviewQuality`]). The engine asks
     /// for [`PreviewQuality::Reduced`] while frames stay at risk and for full quality again
     /// once playback is healthy or paused. With `redraw` (paused), the engine shows the frame

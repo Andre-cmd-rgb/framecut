@@ -214,6 +214,12 @@ impl VideoSink for RecordingSink {
         self.note(None);
         Ok(present)
     }
+    fn pair_target(&self, output: OutputEncoding) -> Option<Target> {
+        self.inner.pair_target(output)
+    }
+    fn show_pair(&self, plans: [Option<&FramePlan<'_>>; 2]) -> Result<SinkPresent, SinkError> {
+        self.inner.show_pair(plans)
+    }
     fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
         self.inner.set_preview_quality(quality, redraw)
     }

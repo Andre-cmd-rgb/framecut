@@ -977,6 +977,7 @@ impl Workspace {
                     .add(self.inspector_tab as u8)
                     .add(self.grade_target())
                     .add(self.grade.bypass)
+                    .add(self.safe_guides)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
                     .add(self.tl.edit.revision())
@@ -1264,6 +1265,7 @@ impl Render for Workspace {
             && !menu_over_video
             && self.viewer_has_picture();
         self.surface.set_visible(video_shows);
+        self.sync_guides(&theme);
         VideoArea::set(video_shows.then_some(viewer), cx);
         let title = self.file.window_title();
         if title != self.window_title {

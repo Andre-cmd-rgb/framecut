@@ -6,7 +6,8 @@
 //!   (`fc-render/shaders/grade.wgsl`, translated to HLSL at build time), and composites
 //!   frame plans (layers, transitions, titles) through `composite.wgsl` appended to it.
 //! - [`Viewer`]: a child window with its own flip-model swap chain, placed over the app's
-//!   viewer area, so video presentation never waits on UI redraws.
+//!   viewer area, so video presentation never waits on UI redraws. It alone draws safe-area
+//!   guides over the picture ([`Viewer::set_guides`]).
 //!
 //! # Compositing
 //!
@@ -31,7 +32,7 @@
 //! call the target listener; frames, decoders and plans of the old device are the engine's to
 //! make anew ([`Viewer::set_on_target_change`]).
 //!
-//! On other platforms only [`GRADE_HLSL`] and [`COMPOSITE_HLSL`] are built (the shader
+//! On other platforms only [`GRADE_HLSL`], [`COMPOSITE_HLSL`] and [`FILLS_HLSL`] are built (the shader
 //! translation and its portability checks run everywhere); their adapters live in their own
 //! crates.
 
@@ -53,6 +54,15 @@ pub mod composite_entry_points {
     include!(concat!(env!("OUT_DIR"), "/composite_entry_points.rs"));
 }
 
+/// The shader for flat rectangles over the viewer's picture (`fills.wgsl`) translated to HLSL
+/// by `build.rs`. Register: `b0`, for the vertex shader.
+pub const FILLS_HLSL: &str = include_str!(concat!(env!("OUT_DIR"), "/fills.hlsl"));
+
+/// Entry point names in [`FILLS_HLSL`].
+pub mod fills_entry_points {
+    include!(concat!(env!("OUT_DIR"), "/fills_entry_points.rs"));
+}
+
 #[cfg(windows)]
 mod assets;
 #[cfg(windows)]
@@ -60,7 +70,11 @@ mod composite;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod fills;
+#[cfg(windows)]
 mod offscreen;
+#[cfg(windows)]
+mod pair;
 #[cfg(all(test, windows))]
 mod playback_tests;
 #[cfg(windows)]
@@ -131,6 +145,9 @@ mod tests {
                 "`{decl}` missing from the translated compositing shader"
             );
         }
+        // The rectangles of one draw, for the vertex shader.
+        assert!(FILLS_HLSL.contains("cbuffer fills : register(b0)"));
+        assert!(!FILLS_HLSL.contains("register(t") && !FILLS_HLSL.contains("register(s"));
         for hlsl in [GRADE_HLSL, COMPOSITE_HLSL] {
             assert!(!hlsl.contains("SamplerHeap") && !hlsl.contains("SamplerIndexArray"));
             assert_eq!(hlsl.matches(": register(s").count(), 1, "one sampler");
@@ -165,6 +182,7 @@ mod tests {
     fn hlsl_compiles_for_shader_model_5() {
         renderer::compile(GRADE_HLSL, entry_points::VS_MAIN, "vs_5_0").unwrap();
         renderer::compile(GRADE_HLSL, entry_points::FS_MAIN, "ps_5_0").unwrap();
+        fills::compile_all().unwrap();
         let started = std::time::Instant::now();
         composite::compile_all().unwrap();
         eprintln!("compositing shaders compiled in {:?}", started.elapsed());

@@ -1,5 +1,6 @@
-//! What the viewer shows while something is trimmed: the frame at the edge that moves, how far
-//! it moved, and how long its clips are now. For a drag, until it ends; after a keyboard trim,
+//! What the viewer shows while something is trimmed: the frame at the edge that moves (both
+//! sides of the cut for a roll, both ends of the clip for a slip), how far it moved, and how
+//! long its clips are now. For a drag, until it ends; after a keyboard trim,
 //! for a moment. The playhead stays where it is and the viewer returns to it.
 
 use std::time::Duration;
@@ -14,7 +15,7 @@ use super::edge::{EdgeKind, edge_time};
 use crate::selection::next_clip;
 use crate::timecode::{copy_frames, copy_time, out_timecode, timecode};
 use crate::timescale::snap_to_frame;
-use crate::transport::Program;
+use crate::transport::{Program, Transport};
 use crate::workspace::{ViewerMode, Workspace};
 
 /// How long the viewer stays at an edge that was trimmed with the keyboard.
@@ -34,8 +35,8 @@ pub struct Readout {
 #[derive(Debug, Default)]
 pub struct TrimView {
     readout: Option<Readout>,
-    /// The frame to show with the next drawn frame.
-    pending: Option<Time>,
+    /// What to show with the next drawn frame.
+    pending: Option<AtEdge>,
     /// The viewer shows an edge, not the playhead.
     away: bool,
     /// The engine plays the timeline as a drag would leave it, not the project's.
@@ -64,26 +65,63 @@ impl TrimView {
     }
 }
 
-/// The frame that shows the edge a trim moves: the last one before an out point, the first
-/// one from an in point; after the cut for a roll. `None` for what is not a trim.
-fn frame_at_edge(kind: &EdgeKind, seq: &Sequence) -> Option<Time> {
-    let rate = seq.frame_rate();
-    let first = |clip| {
-        let start = edge_time(seq, clip, Edge::In)?;
-        Some(rate.time_of_frame(rate.frame_at(start, Rounding::Up)))
-    };
-    match *kind {
-        EdgeKind::Trim {
-            clip,
-            edge: Edge::Out,
-            ..
-        } => {
+/// The frames that show a trim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AtEdge {
+    /// Left and right, when the trim changes two pictures.
+    pair: Option<[Time; 2]>,
+    /// The one to show where there is one picture at a time.
+    frame: Time,
+}
+
+impl AtEdge {
+    /// The last frame before an out point, the first one from an in point. Both sides of the
+    /// cut for a roll, the clip's first and last frame for a slip. `None` for what is not a
+    /// trim.
+    fn of(kind: &EdgeKind, seq: &Sequence) -> Option<AtEdge> {
+        let rate = seq.frame_rate();
+        let first = |clip| {
+            let start = edge_time(seq, clip, Edge::In)?;
+            Some(rate.time_of_frame(rate.frame_at(start, Rounding::Up)))
+        };
+        let last = |clip| {
             let end = edge_time(seq, clip, Edge::Out)?;
             Some(rate.time_of_frame(rate.frame_at(end, Rounding::Up) - 1))
+        };
+        let one = |frame| AtEdge { pair: None, frame };
+        Some(match *kind {
+            EdgeKind::Trim {
+                clip,
+                edge: Edge::Out,
+                ..
+            } => one(last(clip)?),
+            EdgeKind::Trim { clip, .. } => one(first(clip)?),
+            EdgeKind::Roll { clip } => {
+                let frame = first(next_clip(seq, clip)?.id)?;
+                let pair = Some([last(clip)?, frame]);
+                AtEdge { pair, frame }
+            }
+            EdgeKind::Slip { clip } => {
+                let frame = first(clip)?;
+                let pair = Some([frame, last(clip)?]);
+                AtEdge { pair, frame }
+            }
+            EdgeKind::Transition { .. } => return None,
+        })
+    }
+
+    /// Has `transport` show it. `dragging`: the pointer still moves, so pictures keep coming.
+    fn show(self, transport: &dyn Transport, dragging: bool) {
+        if let Some([left, right]) = self.pair
+            && transport.show_pair(left, right)
+        {
+            return;
         }
-        EdgeKind::Trim { clip, .. } | EdgeKind::Slip { clip } => first(clip),
-        EdgeKind::Roll { clip } => first(next_clip(seq, clip)?.id),
-        EdgeKind::Transition { .. } => None,
+        if dragging {
+            transport.scrub(self.frame, SeekIntent::Dragging);
+        } else {
+            transport.seek(self.frame);
+        }
     }
 }
 
@@ -171,7 +209,7 @@ impl Workspace {
     fn show_edge(&mut self, kind: &EdgeKind, frames: i64, was: &Sequence) {
         let now = self.shown_sequence();
         let (Some(at), Some(readout)) = (
-            frame_at_edge(kind, now),
+            AtEdge::of(kind, now),
             readout(kind, frames, was, now, |c| self.clip_name(c)),
         ) else {
             return;
@@ -240,21 +278,25 @@ impl Workspace {
             return;
         };
         self.tl.seek_target = None;
-        if let Some(TimelineDrag::Edge(_)) = &self.tl.drag {
+        let dragging = matches!(&self.tl.drag, Some(TimelineDrag::Edge(_)));
+        if dragging {
             let seq = self.shown_sequence().clone();
             self.timeline_transport.load(Program::Timeline(seq));
             self.tl.edit.view.previewing = true;
-            self.timeline_transport.scrub(at, SeekIntent::Dragging);
-        } else {
-            self.timeline_transport.seek(at);
         }
+        at.show(&*self.timeline_transport, dragging);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::RefCell;
+
+    use fc_core::Rational;
     use fc_timeline::{Project, TrackKind};
+
+    use super::*;
+    use crate::transport::{Listener, TransportStatus, TransportSubscription};
 
     const RATE: FrameRate = FrameRate::FPS_24;
 
@@ -266,8 +308,9 @@ mod tests {
         (p, ids)
     }
 
-    /// What the viewer says and shows after moving `kind` by `n` frames.
-    fn after(kind: EdgeKind, n: i64) -> (String, String, String, i64) {
+    /// What the viewer says and shows after moving `kind` by `n` frames: the frames side by
+    /// side, or the one alone.
+    fn after(kind: EdgeKind, n: i64) -> (String, String, String, Vec<i64>) {
         let (p, _) = demo();
         let was = p.sequence(0).unwrap();
         let edit = kind.edit(n, kind.time(was).unwrap(), RATE, true);
@@ -277,12 +320,19 @@ mod tests {
         };
         let name = |c: &Clip| crate::names::clip_name(c, &crate::demo::demo().media, &p);
         let r = readout(&kind, n, was, &now, name).unwrap();
-        let at = frame_at_edge(&kind, &now).unwrap();
+        let at = AtEdge::of(&kind, &now).unwrap();
+        let frames = at.pair.map_or(vec![at.frame], |pair| pair.to_vec());
+        assert!(
+            frames.contains(&at.frame),
+            "one of them, when there is room for one"
+        );
         (
             r.title.to_string(),
             r.delta.to_string(),
             r.lengths.to_string(),
-            RATE.frame_at(at, Rounding::Down),
+            (frames.iter())
+                .map(|t| RATE.frame_at(*t, Rounding::Down))
+                .collect(),
         )
     }
 
@@ -292,26 +342,26 @@ mod tests {
     fn the_viewer_names_the_trim_and_shows_its_edge() {
         let (_, [a, b]) = demo();
         let trim = |clip, edge, ripple| EdgeKind::Trim { clip, edge, ripple };
-        let say = |title: &str, delta: &str, lengths: &str, at| {
-            (title.into(), delta.into(), lengths.into(), at)
+        let say = |title: &str, delta: &str, lengths: &str, at: &[i64]| {
+            (title.into(), delta.into(), lengths.into(), at.to_vec())
         };
         let (out, head) = (Edge::Out, Edge::In);
         assert_eq!(
             after(trim(a, out, false), -12),
-            say("Trim out · Arrival", "−0:12", "5:06 → 4:18", 113)
+            say("Trim out · Arrival", "−0:12", "5:06 → 4:18", &[113])
         );
         assert_eq!(
             after(trim(b, head, false), 27),
-            say("Trim in · Market", "+1:03", "7:00 → 5:21", 153)
+            say("Trim in · Market", "+1:03", "7:00 → 5:21", &[153])
         );
         assert_eq!(
             after(trim(a, out, true), 12),
-            say("Ripple out · Arrival", "+0:12", "5:06 → 5:18", 137)
+            say("Ripple out · Arrival", "+0:12", "5:06 → 5:18", &[137])
         );
         // The clip keeps its place when its in point ripples.
         assert_eq!(
             after(trim(b, head, true), 24),
-            say("Ripple in · Market", "+1:00", "7:00 → 6:00", 126)
+            say("Ripple in · Market", "+1:00", "7:00 → 6:00", &[126])
         );
         assert_eq!(
             after(EdgeKind::Roll { clip: a }, -6),
@@ -319,22 +369,102 @@ mod tests {
                 "Roll · Arrival → Market",
                 "−0:06",
                 "5:06 → 5:00 · 7:00 → 7:06",
-                120
+                &[119, 120]
             )
         );
         // Dragged right, a clip shows earlier frames.
         assert_eq!(
             after(EdgeKind::Slip { clip: a }, 12),
-            say("Slip · Arrival", "−0:12", "00:00:01:12 → 00:00:06:17", 0)
+            say(
+                "Slip · Arrival",
+                "−0:12",
+                "00:00:01:12 → 00:00:06:17",
+                &[0, 125]
+            )
         );
         assert_eq!(after(trim(a, out, false), 0).1, "0:00");
+    }
+
+    /// Writes down what it is asked to show, two pictures only if it `splits`.
+    #[derive(Default)]
+    struct Screen {
+        splits: bool,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Transport for Screen {
+        fn load(&self, _: Program) {}
+        fn unload(&self) {}
+        fn play(&self, _: Rational) {}
+        fn pause(&self) {}
+        fn seek(&self, time: Time) {
+            let frame = RATE.frame_at(time, Rounding::Down);
+            self.asked.borrow_mut().push(format!("seek {frame}"));
+        }
+        fn scrub(&self, time: Time, intent: SeekIntent) {
+            let frame = RATE.frame_at(time, Rounding::Down);
+            self.asked.borrow_mut().push(format!("{intent:?} {frame}"));
+        }
+        fn show_pair(&self, left: Time, right: Time) -> bool {
+            if self.splits {
+                let [l, r] = [left, right].map(|t| RATE.frame_at(t, Rounding::Down));
+                self.asked.borrow_mut().push(format!("{l} | {r}"));
+            }
+            self.splits
+        }
+        fn frame_at(&self, time: Time) -> Time {
+            time
+        }
+        fn status(&self) -> TransportStatus {
+            TransportStatus {
+                time: Time::ZERO,
+                rate: Rational::ZERO,
+            }
+        }
+        fn subscribe(&self, _: Listener) -> TransportSubscription {
+            TransportSubscription::new(|| {})
+        }
+        fn supports_rate(&self, _: Rational) -> bool {
+            true
+        }
+        fn activate(&self) {}
+    }
+
+    #[test]
+    fn a_viewer_without_room_for_two_pictures_shows_the_one_that_matters() {
+        let at = |n| RATE.time_of_frame(n);
+        let trim = AtEdge {
+            pair: None,
+            frame: at(7),
+        };
+        let roll = AtEdge {
+            pair: Some([at(8), at(9)]),
+            frame: at(9),
+        };
+        for (splits, asked) in [
+            (true, ["Dragging 7", "8 | 9", "seek 7", "8 | 9"]),
+            (false, ["Dragging 7", "Dragging 9", "seek 7", "seek 9"]),
+        ] {
+            let screen = Screen {
+                splits,
+                ..Screen::default()
+            };
+            for dragging in [true, false] {
+                trim.show(&screen, dragging);
+                roll.show(&screen, dragging);
+            }
+            assert_eq!(*screen.asked.borrow(), asked);
+        }
     }
 
     #[test]
     fn leaving_forgets_the_edge_but_not_the_preview() {
         let mut view = TrimView {
             readout: None,
-            pending: Some(Time::ZERO),
+            pending: Some(AtEdge {
+                pair: None,
+                frame: Time::ZERO,
+            }),
             away: true,
             previewing: true,
             timer: None,
