@@ -108,6 +108,8 @@ fn over(
 impl Workspace {
     /// A press on the Toolbox's row of `tool`: it is held, and follows the pointer.
     pub(crate) fn hold_tool(&mut self, tool: Tool, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        // Something still held: its release never came.
+        self.lost_drag(cx);
         self.tl.edit.targets = self.snap_targets(&[]);
         self.tl.drag = Some(TimelineDrag::Tool(ToolDrag {
             tool,

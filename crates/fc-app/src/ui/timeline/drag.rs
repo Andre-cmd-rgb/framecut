@@ -515,6 +515,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The button was let go where the window heard nothing of it. An edit is made as it is
+    /// shown; what was on its way to the timeline goes back, as nothing takes it out there.
+    pub(crate) fn lost_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tl.drag.as_ref().is_some_and(TimelineDrag::is_held) {
+            self.cancel_drag(cx);
+        } else {
+            self.timeline_drag_end(cx);
+        }
+    }
+
     /// Stops the drag in progress without applying it. Returns whether there was one.
     pub fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(drag) = self.tl.drag.take() else {

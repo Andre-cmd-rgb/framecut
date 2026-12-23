@@ -713,6 +713,8 @@ impl Workspace {
         then: Then,
     ) {
         self.commit_title_draft(cx);
+        // Let go of under the question, it would still be dropped.
+        self.cancel_drag(cx);
         if self.save_task.is_some() {
             // One step waits; a later one takes its place.
             self.after_saves = Some(then);

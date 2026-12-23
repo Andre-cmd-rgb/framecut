@@ -539,6 +539,8 @@ impl Workspace {
             if window.is_window_active() {
                 this.look_at_sources(cx);
                 this.exports_window_activated(cx);
+            } else {
+                this.drags_lost(window, cx);
             }
         });
         let focus_lost = cx.on_focus_lost(window, Self::focus_lost);

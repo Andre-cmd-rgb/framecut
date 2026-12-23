@@ -128,7 +128,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // Something still held: its release never came.
-        self.timeline_drag_end(cx);
+        self.lost_drag(cx);
         self.tl.drag = Some(TimelineDrag::Media(MediaDrag {
             items,
             pressed,
