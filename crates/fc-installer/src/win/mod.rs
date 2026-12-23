@@ -191,11 +191,12 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(OsString::from_wide(&buf[..n.min(buf.len())]))
 }
 
-/// Whether a running process holds the file (an executable or DLL that is loaded). Opening it
-/// without sharing fails then. Waits about a second for it to end: a virus scanner reading the
-/// file, or the launcher that just started a repair, is gone by then.
+/// Whether a running process holds the file (an executable or DLL that is loaded). Opening it to
+/// write fails then. (To read it, even without sharing, does not: the program's file is mapped,
+/// not open.) Waits about a second for it to end: a virus scanner reading the file, or the
+/// launcher that just started a repair, is gone by then.
 pub fn is_in_use(path: &Path) -> bool {
-    match patiently(|| OpenOptions::new().read(true).share_mode(0).open(path)) {
+    match patiently(|| OpenOptions::new().write(true).share_mode(0).open(path)) {
         Ok(_) => false,
         Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32),
     }
@@ -291,6 +292,18 @@ mod tests {
         assert!(same_path(&resolved, &expected), "{}", resolved.display());
         assert!(!resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"));
         assert!(!same_path(&real, &dir.join("Real")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_running_program_is_in_use() {
+        let dir = crate::test_dir("in-use");
+        let running = std::env::current_exe().unwrap();
+        assert!(is_in_use(&running));
+        let copy = dir.join("copy.exe");
+        std::fs::copy(&running, &copy).unwrap();
+        assert!(!is_in_use(&copy));
+        assert!(!is_in_use(&dir.join("missing.exe")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
