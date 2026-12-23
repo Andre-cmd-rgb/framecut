@@ -595,7 +595,9 @@ mod tests {
         MatrixCoefficients, ProResProfile, RateControl, Rgba16Picture, TransferCharacteristic,
         VideoCodec, VideoEncoding, VideoFrame, WriterSpec,
     };
-    use fc_playback::{EngineConfig, ResolvedSource, SinkPresent, SourceResolver, VideoSink};
+    use fc_playback::{
+        AudioSource, EngineConfig, ResolvedSource, SinkPresent, SourceResolver, VideoSink,
+    };
     use fc_power::{MachineInfo, PowerObservation, PreviewCeiling, UserOverride, decide};
     use fc_render::RenderLook;
 
@@ -732,6 +734,10 @@ mod tests {
                 rate: Rational::ZERO,
             }
         }
+        fn supports_rate(&self, _: Rational) -> bool {
+            true
+        }
+        fn activate(&self) {}
         fn subscribe(&self, _: Listener) -> TransportSubscription {
             TransportSubscription::new(|| {})
         }
@@ -910,6 +916,12 @@ mod tests {
         }
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             (media == MEDIA).then(|| self.0.clone())
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
         }
     }
 

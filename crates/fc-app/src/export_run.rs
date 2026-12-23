@@ -753,6 +753,9 @@ mod tests {
         fn unsupported_color(&self, _: MediaId) -> Option<String> {
             Some(self.0.into())
         }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
+        }
     }
 
     /// A clip that was offline when the export was queued and was relinked since exports; one

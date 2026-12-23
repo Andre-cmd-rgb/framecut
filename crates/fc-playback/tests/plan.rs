@@ -25,7 +25,7 @@ use fc_playback::plan::{
     Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleNeed, TitlePrep, bind,
     decode_slot, open_run, wanted_frames,
 };
-use fc_playback::{ResolvedSource, SourceResolver};
+use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::{CompositionLimits, PreviewCeiling};
 use fc_render::{ColorSetup, Finish};
 use fc_timeline::{
@@ -320,6 +320,12 @@ impl SourceResolver for Names {
     }
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        AudioSource::from_pictures(self, media, original)
     }
 }
 

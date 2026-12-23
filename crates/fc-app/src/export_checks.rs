@@ -699,8 +699,8 @@ mod tests {
     use crate::testing::{TempDir, profiles};
     use fc_color::{BitDepth, Range as SignalRange, YuvMatrix};
     use fc_core::FrameRate;
-    use fc_playback::ResolvedSource;
     use fc_playback::grade::GradeParams;
+    use fc_playback::{AudioSource, ResolvedSource};
     use fc_power::PreviewCeiling;
     use fc_render::ColorSetup;
     use fc_timeline::{Edit, NewClip, Project, TrackKind};
@@ -735,6 +735,12 @@ mod tests {
                 pixel_aspect: (1, 1),
                 is_proxy: false,
             })
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
         }
     }
 
