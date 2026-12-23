@@ -539,6 +539,48 @@ mod tests {
         }
     }
 
+    /// Without anything around the picture the limits are the texture's edges, where the sampler
+    /// clamps anyway: such a picture reads exactly the texels it would without them.
+    #[test]
+    fn a_picture_that_fills_its_texture_is_not_limited() {
+        use fc_media::ChromaSubsampling as Cs;
+        let color = ColorSetup::from_profile(
+            fc_color::ProfileRegistry::with_builtins()
+                .get("rec709")
+                .unwrap(),
+            None,
+            None,
+            BitDepth::TEN,
+        );
+        let grade = GradeSettings::default();
+        let setups = [
+            setup_for("p010le", Cs::Cs420),
+            setup_for("yuv422p10le", Cs::Cs422),
+            setup_for("yuv444p10le", Cs::Cs444),
+        ];
+        let small = (1..=24).flat_map(|w| (1..=24).map(move |h| (w, h)));
+        let large = (25..=8192).step_by(7).map(|w| (w, w * 9 / 16));
+        for (width, height) in small.chain(large) {
+            let whole = fc_media::Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let size = (width, height);
+            for rotation in [0, 90, 180, 270] {
+                let uv = crate::place(whole, size, rotation, (1, 1), (1920, 1080)).uv;
+                for planes in &setups {
+                    let out = OutputEncoding::Rec709;
+                    let p = build_params(planes, &color, &grade, out, uv, size, None).unwrap();
+                    for at in [idx::LUMA_BOX, idx::CHROMA_BOX] {
+                        assert_eq!(p.0[at], [0.0, 0.0, 1.0, 1.0], "{size:?} turned {rotation}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn white_balance_keeps_luma() {
         for (t, n) in [(0.0, 0.0), (1.0, 0.0), (-0.7, 0.4)] {
