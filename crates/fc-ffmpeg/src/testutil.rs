@@ -433,6 +433,18 @@ pub fn tone(encoder: &CStr, muxer: &CStr, name: &str) -> Option<TempFile> {
 
 /// [`tone`] in frames of `length` samples, for encoders that leave the choice, or 0 for theirs.
 pub fn tone_in(encoder: &CStr, length: i32, muxer: &CStr, name: &str) -> Option<TempFile> {
+    let wave = |t: f64| (t * (300.0 + 200.0 * t) * std::f64::consts::TAU).sin();
+    sound_in(encoder, length, muxer, name, wave)
+}
+
+/// [`tone_in`] with the level `wave` gives for each time in seconds.
+pub fn sound_in(
+    encoder: &CStr,
+    length: i32,
+    muxer: &CStr,
+    name: &str,
+    wave: impl Fn(f64) -> f64,
+) -> Option<TempFile> {
     crate::init();
     let file = TempFile::new(name);
     // SAFETY: an encoder and a muxer of our own, given frames that hold what they say; every
@@ -445,7 +457,13 @@ pub fn tone_in(encoder: &CStr, length: i32, muxer: &CStr, name: &str) -> Option<
         }
         let enc = CodecCtx(ffi::avcodec_alloc_context3(codec));
         let c = &mut *enc.0;
-        c.sample_fmt = ffi::AVSampleFormat::AV_SAMPLE_FMT_S16;
+        // The only kind of samples it takes.
+        let float = encoder == c"libvorbis";
+        c.sample_fmt = if float {
+            ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP
+        } else {
+            ffi::AVSampleFormat::AV_SAMPLE_FMT_S16
+        };
         c.sample_rate = 48_000;
         c.frame_size = length;
         c.time_base = ffi::AVRational {
@@ -479,11 +497,13 @@ pub fn tone_in(encoder: &CStr, length: i32, muxer: &CStr, name: &str) -> Option<
             assert!(ffi::av_channel_layout_copy(&mut f.ch_layout, &c.ch_layout) >= 0);
             assert!(ffi::av_frame_get_buffer(frame.0, 0) >= 0);
             for n in 0..len {
-                let t = (i * len + n) as f64 / 48_000.0;
-                let v = (t * (300.0 + 200.0 * t) * std::f64::consts::TAU).sin();
-                (f.data[0] as *mut i16)
-                    .add(n as usize)
-                    .write((v * 12_000.0) as i16);
+                let v = wave((i * len + n) as f64 / 48_000.0) * 12_000.0;
+                let n = n as usize;
+                if float {
+                    (f.data[0] as *mut f32).add(n).write(v as f32 / 32_768.0);
+                } else {
+                    (f.data[0] as *mut i16).add(n).write(v as i16);
+                }
             }
             let last = i == 96_000 / len;
             let input = if last { ptr::null() } else { frame.0 };

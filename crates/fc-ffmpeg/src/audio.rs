@@ -112,7 +112,8 @@ pub struct FfmpegAudioSession {
     /// Where the next block starts if its frame carries no timestamp: the end of the last
     /// block (or the stream start, or where a seek went).
     next_start: Time,
-    /// Nothing was decoded or sought yet: the first frame is the stream's.
+    /// Nothing was decoded or sought yet: the first frame is the stream's. Never with a codec
+    /// whose frames differ in length, as those that follow don't start where [`on_grid`] says.
     first: bool,
     /// Where the stream's first frame ends, if its times are coarser than a sample.
     origin: Option<Time>,
@@ -228,6 +229,7 @@ impl FfmpegAudioSession {
             let rate = i64::from(par.sample_rate.max(1));
             Time::from_seconds(Rational::new(samples, rate))
         };
+        let one_length = codec != ffi::AVCodecID::AV_CODEC_ID_VORBIS as i32;
         let block = par.block_align.max(1) as usize;
         let codec = decoder_for(codec)?;
         let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params.clone())
@@ -256,7 +258,7 @@ impl FfmpegAudioSession {
             landed: false,
             preroll,
             next_start: start,
-            first: true,
+            first: one_length,
             origin: None,
             frame_length: 0,
             strict: (damage == DamagePolicy::Report).then(Reading::default),
@@ -788,6 +790,33 @@ mod tests {
         }
         // After a hole, or where frames have other lengths, only the container knows.
         assert_eq!(start(samples(1000) + ms(30)), None);
+    }
+
+    /// Vorbis's frames differ in length, so they aren't where frames of one length would be:
+    /// only the container's milliseconds say where they are.
+    #[test]
+    fn vorbis_in_matroska_is_where_the_container_says() {
+        // Clicks over silence, which it codes in short and long frames.
+        let clicks = |t: f64| {
+            let since = t % 0.083;
+            (since * 9_000.0).sin() * (-since * 600.0).exp()
+        };
+        let file = crate::testutil::sound_in(c"libvorbis", 0, c"matroska", "clicks.mka", clicks);
+        let Some(file) = file else { return };
+        let format = AudioFormat {
+            channels: 1,
+            ..AudioFormat::STEREO_48K
+        };
+        let mut s = FfmpegAudioSession::open(&file, 0, format, DamagePolicy::Report).unwrap();
+        let samples = |n| Time::from_seconds(Rational::new(n, 48_000));
+        let (mut n, mut lengths) = (0, std::collections::HashSet::new());
+        while let Some(block) = s.next_block().unwrap() {
+            let off = (block.start - samples(n)).as_secs_f64().abs();
+            assert!(off < 0.000_51, "{:.2} ms off at sample {n}", off * 1000.0);
+            lengths.insert(block.frames());
+            n += block.frames() as i64;
+        }
+        assert!(n > 90_000 && lengths.len() > 2, "{n}: {lengths:?}");
     }
 
     /// Matroska counts milliseconds, which hold 48 samples: a clip was up to half of one off,
