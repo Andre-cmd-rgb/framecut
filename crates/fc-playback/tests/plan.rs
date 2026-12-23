@@ -2497,6 +2497,35 @@ fn surfaces_are_kept_only_in_what_their_decoder_has_to_spare() {
     assert_eq!(surfaces_held(&file), 1);
 }
 
+/// The picture before one that can't be read shows for its own time, also from the history: it
+/// never stands in for the ones after it.
+#[test]
+fn a_kept_picture_does_not_stand_in_for_one_that_cannot_be_read() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let mut file = FakeFile::regular(1, tl.rate, 48, Time::ZERO);
+    file.fail_at = Some(6);
+    let a = tl.add_file("a.mov", Time::ZERO, file);
+    tl.append(0, a, 0, 40);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.set_history(1 << 20);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    for (epoch, n) in (1..).zip([4, 5, 6, 5, 7, 5]) {
+        pool.begin(program.id(), epoch);
+        eval.evaluate_into(n, epoch, &mut slot);
+        sources.resolve_slot(&mut slot, &tl.names);
+        decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+        let picture = shown(&slot, &slot.layers[0].a).map(|(_, n)| n);
+        // One past the damage is found by seeking there.
+        let expected = (n != 6).then_some(n);
+        assert_eq!(picture, expected, "frame {n}: {:?}", slot.error);
+        assert_eq!(slot.error.is_some(), n == 6, "frame {n}");
+    }
+}
+
 // ----------------------------------------------------------------------------------------
 // Rounded timestamps
 // ----------------------------------------------------------------------------------------

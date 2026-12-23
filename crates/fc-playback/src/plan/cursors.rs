@@ -315,7 +315,7 @@ impl RunCursor {
             Err(e) => return Err(PictureError::Decode(e)),
         };
         // The decoder knows the frame after it by now, or that there is none.
-        let until = self.cursor.next_pts();
+        let until = self.cursor.shows_until();
         if !frame.is_gpu() {
             history.keep(source, &frame, until);
         }

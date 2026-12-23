@@ -222,6 +222,15 @@ impl Cursor {
         self.next.as_ref().map(|f| f.pts)
     }
 
+    /// When the current frame stops showing: at the next one, or after its own duration when
+    /// the next one can't be read. `None` for the last frame, which stays.
+    pub fn shows_until(&self) -> Option<Time> {
+        match &self.next_error {
+            Some(_) => self.current.as_ref().and_then(VideoFrame::end),
+            None => self.next_pts(),
+        }
+    }
+
     /// What the cursor did since the last call, for traces.
     pub fn take_stats(&mut self) -> CursorStats {
         let now = self.session.counters();
