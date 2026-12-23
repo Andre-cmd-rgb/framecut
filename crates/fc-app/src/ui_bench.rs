@@ -157,6 +157,9 @@ fn step(mut b: Bench, window: &mut Window, cx: &mut App) {
         return;
     }
     if b.frame == 0 {
+        // Snapped to one edge after another, a clip would stand still for most frames.
+        let snaps = !matches!(scenario, Scenario::Drag | Scenario::Trim);
+        ws.update(cx, |ws, _| ws.tl.snapping = snaps);
         window.dispatch_action(Box::new(commands::ZoomToFit), cx);
         if scenario.zoomed() {
             for _ in 0..ZOOM_STEPS {
