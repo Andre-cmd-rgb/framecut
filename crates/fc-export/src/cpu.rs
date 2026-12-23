@@ -280,8 +280,7 @@ fn side_input<'a>(plan: &FramePlan<'a>, side: &Side) -> Result<SideInput<'a>, St
                 (plan.target.width, plan.target.height),
             )
             .uv;
-            let chroma = setup.plane_size(1, frame.width, frame.height);
-            let params = source_params(&setup, &look.color, &look.grade, uv, chroma)
+            let params = source_params(&setup, &look.color, &look.grade, uv, texture)
                 .map_err(|e| e.to_string())?;
             let lut = look.grade.lut.as_ref().filter(|l| l.strength > 0.0);
             Ok(SideInput::File(Box::new(FileInput {
