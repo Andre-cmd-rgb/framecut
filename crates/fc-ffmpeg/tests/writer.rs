@@ -371,6 +371,68 @@ fn missing_encoders_fail_clearly_without_substitutes() {
     }
 }
 
+/// FFmpeg's AAC encoder can shape its noise over time (TNS). In FFmpeg 9.1 that turned the
+/// start or end of a high tone, or a moment of a voice, into something else for 20 ms, with an
+/// error as loud as the sound.
+#[test]
+fn sound_comes_back_as_it_was_written() {
+    const RATE: usize = 48_000;
+    // Short enough that a wrong moment stands out, long enough to measure.
+    const WINDOW: usize = 512;
+    let pixels = solid(64, 64, [0.5; 3]);
+    for bitrate in [192_000, 320_000] {
+        for hz in [8_500.0, 11_500.0, 12_000.0] {
+            let mut s = spec(
+                VideoCodec::ProRes(ProResProfile::Proxy),
+                64,
+                64,
+                10,
+                ChromaSubsampling::Cs422,
+            );
+            s.audio.as_mut().unwrap().bitrate = bitrate;
+            let path = out_dir().join(format!("beeps-{bitrate}-{hz}.mov"));
+            let mut w = registry()
+                .create_writer(&path, &s, &EncodePreferences::default())
+                .unwrap();
+            let picture = Rgba16Picture {
+                width: 64,
+                height: 64,
+                pixels: &pixels,
+            };
+            w.write_video(Time::ZERO, picture).unwrap();
+            // Two seconds of beeps, five a second.
+            let beeps: Vec<f32> = (0..2 * RATE)
+                .map(|n| {
+                    let t = n as f64 / RATE as f64;
+                    let on = (t * 5.0).fract() < 0.5;
+                    (if on {
+                        0.3 * (std::f64::consts::TAU * hz * t).sin()
+                    } else {
+                        0.0
+                    }) as f32
+                })
+                .collect();
+            let stereo: Vec<f32> = beeps.iter().flat_map(|s| [*s; 2]).collect();
+            w.write_audio(&stereo).unwrap();
+            w.finish().unwrap();
+
+            let (start, samples) = sound(&path, AudioFormat::STEREO_48K);
+            assert_eq!((start, samples.len()), (Time::ZERO, beeps.len()));
+            for (i, (got, want)) in samples.chunks(WINDOW).zip(beeps.chunks(WINDOW)).enumerate() {
+                let sum: f32 = got.iter().zip(want).map(|(a, b)| (a - b).powi(2)).sum();
+                let error = (sum / got.len() as f32).sqrt();
+                // The beeps' own level is 0.21.
+                assert!(
+                    error < 0.03,
+                    "{hz} Hz at {bitrate} bit/s: off by {error} at sample {}",
+                    i * WINDOW
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 #[test]
 fn video_times_must_advance() {
     let s = spec(

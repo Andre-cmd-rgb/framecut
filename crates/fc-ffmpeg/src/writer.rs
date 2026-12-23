@@ -766,6 +766,13 @@ fn open_audio(
         if global {
             c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
         }
+        // Without noise shaping over time (TNS): FFmpeg 9.1's gets some moments of high tones
+        // and voices badly wrong, and attacks are as clean without it (short blocks keep
+        // the noise off what comes before them).
+        let r = ffi::av_opt_set_int(c.priv_data, c"aac_tns".as_ptr(), 0, 0);
+        if r < 0 {
+            return Err(err("set up AAC encoder", r));
+        }
         let r = ffi::avcodec_open2(enc.0, codec, ptr::null_mut());
         if r < 0 {
             return Err(err("open AAC encoder", r));
