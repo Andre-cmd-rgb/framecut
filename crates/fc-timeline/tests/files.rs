@@ -92,7 +92,7 @@ fn save_and_load_round_trip() {
     assert_eq!(loaded.undo_label(), None, "history is not saved");
 
     let json: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(json["format_version"], json!({ "major": 1, "minor": 3 }));
+    assert_eq!(json["format_version"], json!({ "major": 1, "minor": 4 }));
     assert_eq!(json["project_id"], json!(fx.p.id().to_string()));
     assert_eq!(loaded.id(), fx.p.id());
     assert_eq!(json["sequences"][0]["frame_rate"], json!([24000, 1001]));

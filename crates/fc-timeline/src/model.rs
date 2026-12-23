@@ -33,6 +33,9 @@ use crate::{EditError, NewClip, math};
 ///   and 1.1 files load unchanged; a 1.1 build keeps a name as an unknown field.
 /// - 1.3: the project's identity (`project_id`, a UUID; see [`ProjectId`]). Older files load
 ///   with an identity derived from their contents; a 1.2 build keeps it as an unknown field.
+/// - 1.4: whether the user chose a sequence's frame rate (an optional `frame_rate_chosen`; see
+///   [`Sequence::frame_rate_chosen`]). Older files load without an answer; a 1.3 build keeps it
+///   as an unknown field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FormatVersion {
     pub major: u32,
@@ -41,7 +44,7 @@ pub struct FormatVersion {
 
 impl FormatVersion {
     /// The version this build writes.
-    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 3 };
+    pub const CURRENT: FormatVersion = FormatVersion { major: 1, minor: 4 };
 }
 
 impl fmt::Display for FormatVersion {
@@ -197,6 +200,7 @@ impl Project {
         self.sequences.push(Sequence {
             name: name.into(),
             frame_rate,
+            frame_rate_chosen: Some(false),
             audio_sample_rate: DEFAULT_SAMPLE_RATE,
             tracks: Vec::new(),
             extra: Map::new(),
@@ -341,6 +345,8 @@ impl MediaRef {
 pub struct Sequence {
     pub(crate) name: String,
     pub(crate) frame_rate: FrameRate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_rate_chosen: Option<bool>,
     #[serde(default = "default_sample_rate")]
     pub(crate) audio_sample_rate: u32,
     /// Shared copy-on-write, so undo steps and snapshots only copy the tracks an edit changes.
@@ -357,6 +363,12 @@ impl Sequence {
 
     pub fn frame_rate(&self) -> FrameRate {
         self.frame_rate
+    }
+
+    /// Whether the user chose the frame rate ([`crate::Edit::ChooseFrameRate`]), so that the
+    /// first shot doesn't change it. `None` in files saved before format 1.4, which don't say.
+    pub fn frame_rate_chosen(&self) -> Option<bool> {
+        self.frame_rate_chosen
     }
 
     pub fn audio_sample_rate(&self) -> u32 {

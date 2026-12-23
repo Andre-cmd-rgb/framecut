@@ -71,7 +71,7 @@ fn compositing_survives_save_and_load() {
     assert_eq!(loaded.to_json().unwrap(), json);
     assert_eq!(
         loaded.format_version(),
-        FormatVersion { major: 1, minor: 3 }
+        FormatVersion { major: 1, minor: 4 }
     );
 
     let value: Value = serde_json::from_str(&json).unwrap();
@@ -145,7 +145,7 @@ fn version_1_0_files_load_unchanged() {
     assert!(seq.tracks().all(|t| t.name().is_none()));
     // Saved again, only the version changes, and the identity loading derived is written.
     let mut expected = old;
-    expected["format_version"]["minor"] = json!(3);
+    expected["format_version"]["minor"] = json!(4);
     expected["project_id"] = json!(loaded.id().to_string());
     let saved: Value = serde_json::from_str(&loaded.to_json().unwrap()).unwrap();
     assert_eq!(saved, expected);

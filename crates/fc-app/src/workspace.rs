@@ -1880,7 +1880,6 @@ impl Workspace {
         self.thumbnails.clear();
         self.head_frames.clear();
         self.bin.clear();
-        self.bin.rate_chosen = crate::append::rate_kept(self.sequence());
         self.deliver.project_replaced();
         self.shots_shown = None;
         self.library.clear();

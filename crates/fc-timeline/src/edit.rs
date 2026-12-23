@@ -347,6 +347,11 @@ pub enum Edit {
     SetFrameRate {
         rate: FrameRate,
     },
+    /// [`Edit::SetFrameRate`] for a rate the user asked for. The project remembers that
+    /// ([`Sequence::frame_rate_chosen`]), also when it is the rate the sequence has.
+    ChooseFrameRate {
+        rate: FrameRate,
+    },
     /// Applies `edits` in order as one undo step, for example ripple-deleting every selected
     /// clip or splitting every track at the playhead. Each edit sees the result of the ones
     /// before it and is checked as if applied alone. If any edit is refused, the whole batch
@@ -400,7 +405,7 @@ impl Edit {
             },
             Edit::SetOpacity { .. } => "Change opacity",
             Edit::SetGain { .. } => "Change gain",
-            Edit::SetFrameRate { .. } => FRAME_RATE_LABEL,
+            Edit::SetFrameRate { .. } | Edit::ChooseFrameRate { .. } => FRAME_RATE_LABEL,
             // A batch of one kind keeps that kind's label ("Ripple delete", "Split").
             Edit::Batch { edits } => batch_label(edits, Edit::label),
         }
@@ -841,7 +846,13 @@ fn apply(cx: &mut Cx<'_>, edit: &Edit) -> Result<Created, EditError> {
             check_frame_rate(*rate)?;
             if cx.seq.frame_rate != *rate {
                 cx.seq.change_rate(*rate, cx.media)?;
+                cx.seq.frame_rate_chosen = Some(false);
             }
+            Ok(Created::default())
+        }
+        Edit::ChooseFrameRate { rate } => {
+            apply(cx, &Edit::SetFrameRate { rate: *rate })?;
+            cx.seq.frame_rate_chosen = Some(true);
             Ok(Created::default())
         }
         Edit::RenameTrack { track, name } => {

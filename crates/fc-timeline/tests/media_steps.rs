@@ -226,6 +226,45 @@ fn titles_and_sound_leave_the_rate_free() {
 }
 
 #[test]
+fn the_project_remembers_that_the_rate_was_chosen() {
+    let old = FrameRate::FPS_24;
+    let mut fx = Fx::new(old);
+    let saved = |fx: &Fx| {
+        let json = fx.p.to_json().unwrap();
+        let seq = Project::from_json(&json).unwrap().sequence(0).cloned();
+        assert_eq!(seq.as_ref(), Some(fx.seq()));
+        seq.unwrap().frame_rate_chosen()
+    };
+    assert_eq!(saved(&fx), Some(false));
+    // The rate it has already: a step of its own all the same.
+    fx.edit(Edit::ChooseFrameRate { rate: old });
+    assert_eq!(fx.p.undo_label(), Some("Change frame rate"));
+    assert_eq!((fx.seq().frame_rate(), saved(&fx)), (old, Some(true)));
+    fx.apply(Edit::SetFrameRate { rate: old }).unwrap();
+    assert_eq!(saved(&fx), Some(true), "nothing changed");
+    fx.edit(Edit::SetFrameRate {
+        rate: FrameRate::FPS_30,
+    });
+    assert_eq!(saved(&fx), Some(false));
+    assert!(fx.p.undo());
+    assert_eq!(saved(&fx), Some(true));
+    assert!(fx.p.undo());
+    assert_eq!(saved(&fx), Some(false));
+    // Files from before 1.4 don't say.
+    let mut json: serde_json::Value = serde_json::from_str(&fx.p.to_json().unwrap()).unwrap();
+    let seq = json["sequences"][0].as_object_mut().unwrap();
+    assert!(seq.remove("frame_rate_chosen").is_some());
+    let loaded = Project::from_json(&json.to_string()).unwrap();
+    assert_eq!(loaded.sequence(0).unwrap().frame_rate_chosen(), None);
+    // As with any rate, not once there are shots.
+    fx.append_av(0, 4);
+    let edit = Edit::ChooseFrameRate {
+        rate: FrameRate::FPS_30,
+    };
+    assert_eq!(fx.apply(edit), Err(EditError::SequenceNotEmpty));
+}
+
+#[test]
 fn removed_sources_come_back_in_their_places() {
     let mut fx = Fx::new(FrameRate::FPS_24);
     fx.append_av(0, 4);

@@ -7,9 +7,10 @@
 //! the reason.
 //!
 //! The first clip with a picture also sets the timeline's frame rate, in the same undo step,
-//! unless the user chose one before ([`Workspace::choose_rate`]). Music or a title placed before
-//! it takes the rate from the first clip in the browser, if there is one, and moves to the
-//! frames of the first shot's rate when that comes.
+//! unless the user chose one before ([`Workspace::choose_rate`]), which the project remembers.
+//! Music or a title placed before it takes the rate from the first clip in the browser, if there
+//! is one, and moves to the frames of the first shot's rate when that comes. So do the playhead
+//! and the marks, and the timeline keeps the same time in view.
 
 use fc_core::{FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, NewClip, Sequence, Track, TrackKind};
@@ -70,11 +71,31 @@ pub fn is_empty(seq: &Sequence) -> bool {
     seq.tracks().all(|t| t.clips().is_empty())
 }
 
-/// The rate a timeline without shots keeps when its project is opened: one that isn't the
-/// default was chosen.
-pub fn rate_kept(seq: &Sequence) -> Option<FrameRate> {
-    let rate = seq.frame_rate();
-    (seq.frame_rate_is_free() && rate != FrameRate::FPS_24).then_some(rate)
+/// Whether the first shot leaves the rate as it is because the user chose it. In older projects,
+/// which don't say, one that isn't the default was chosen.
+fn rate_chosen(seq: &Sequence) -> bool {
+    let not_default = seq.frame_rate() != FrameRate::FPS_24;
+    seq.frame_rate_chosen().unwrap_or(not_default)
+}
+
+/// Why the rate of `seq` can't change, to put after "because"; `None` when it can.
+fn rate_fixed_by(seq: &Sequence) -> Option<&'static str> {
+    if seq.frame_rate_is_free() {
+        return None;
+    }
+    let locked = |t: &Track| t.flags().locked && !t.clips().is_empty();
+    Some(if has_shots(seq) {
+        "there are shots on the timeline"
+    } else if seq.tracks().any(locked) {
+        "a track with clips is locked"
+    } else {
+        "there are transitions on the timeline"
+    })
+}
+
+fn has_shots(seq: &Sequence) -> bool {
+    let video = seq.tracks_of(TrackKind::Video);
+    video.flat_map(Track::clips).any(|c| !c.is_generator())
 }
 
 /// Where a clip meant for `at` goes on a timeline that gets `new_rate` with it. What is there
@@ -225,7 +246,13 @@ impl Workspace {
     /// is), or the first after titles and music, and the clip it is from; `None` when it keeps
     /// its own.
     pub(crate) fn rate_from_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
-        if self.bin.rate_chosen == Some(self.rate()) || !self.sequence().frame_rate_is_free() {
+        let free = self.sequence().frame_rate_is_free();
+        free.then(|| self.rate_of_first(items)).flatten()
+    }
+
+    /// The rate `items` would give the timeline if it were free to change.
+    fn rate_of_first(&self, items: &[MediaItem]) -> Option<(FrameRate, String)> {
+        if rate_chosen(self.sequence()) {
             return None;
         }
         let first = sets_rate(items, &self.media)?;
@@ -250,6 +277,13 @@ impl Workspace {
             Place::Overwrite(_) => "place",
         };
         let new_rate = self.rate_from_first(&items);
+        // The first shot fixes the rate also when it couldn't set it: said, or its motion would
+        // only look wrong.
+        let stays = rate_fixed_by(self.sequence()).filter(|_| {
+            !has_shots(self.sequence())
+                && items.iter().any(|m| m.has_video)
+                && self.rate_of_first(&items).is_some()
+        });
         let rate = new_rate.as_ref().map_or_else(|| self.rate(), |(r, _)| *r);
         let on_grid = |t| placed_at(t, rate, new_rate.as_ref().map(|(r, _)| *r));
         let place = match place {
@@ -328,6 +362,9 @@ impl Workspace {
                 " \u{b7} the timeline is {} now, like {like}",
                 crate::timecode::rate_label(rate)
             ));
+        } else if let Some(why) = stays {
+            let rate = crate::timecode::rate_label(self.rate());
+            text.push_str(&format!(" \u{b7} the timeline stays {rate} because {why}"));
         }
         self.show_message(text, false, cx);
     }
@@ -335,9 +372,9 @@ impl Workspace {
     // ----- The sequence's frame rate --------------------------------------------------------
 
     /// Why the frame rate can't be changed; `None` when it can.
-    pub fn rate_fixed_because(&self) -> Option<&'static str> {
-        (!self.sequence().frame_rate_is_free())
-            .then_some("The frame rate is fixed once there are shots on the timeline")
+    pub fn rate_fixed_because(&self) -> Option<String> {
+        let why = rate_fixed_by(self.sequence())?;
+        Some(format!("The frame rate can't change because {why}"))
     }
 
     /// After every change to the project: when the timeline has another frame rate now, what the
@@ -362,10 +399,12 @@ impl Workspace {
             self.show_message(why, true, cx);
             return;
         }
-        if rate != self.rate() && self.apply_edit(Edit::SetFrameRate { rate }, cx).is_none() {
+        if self
+            .apply_edit(Edit::ChooseFrameRate { rate }, cx)
+            .is_none()
+        {
             return;
         }
-        self.bin.rate_chosen = Some(rate);
         self.show_message(
             format!("The timeline is {}", crate::timecode::rate_label(rate)),
             false,
@@ -461,13 +500,63 @@ mod tests {
         assert!(sets_rate(&[music], &alone).is_none());
     }
 
+    fn reopened(p: &Project) -> Project {
+        Project::from_json(&p.to_json().unwrap()).unwrap()
+    }
+
     #[test]
     fn a_chosen_rate_is_kept_when_the_project_is_opened_again() {
+        let chosen = |p: &Project| rate_chosen(reopened(p).sequence(0).unwrap());
+        for rate in [FrameRate::FPS_24, FrameRate::FPS_25] {
+            let mut p = crate::demo::empty();
+            assert!(!chosen(&p));
+            // From footage, for a title: the first shot may still be another.
+            p.apply(0, Edit::SetFrameRate { rate }).unwrap();
+            assert!(!chosen(&p));
+            p.apply(0, Edit::ChooseFrameRate { rate }).unwrap();
+            assert!(chosen(&p), "{rate:?}");
+            assert!(p.undo());
+            assert!(!chosen(&p));
+            // Saved before projects said it.
+            let mut old: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+            let seq = old["sequences"][0].as_object_mut().unwrap();
+            seq.remove("frame_rate_chosen");
+            let old = Project::from_json(&old.to_string()).unwrap();
+            assert_eq!(chosen(&old), rate == FrameRate::FPS_25);
+        }
+    }
+
+    #[test]
+    fn what_keeps_the_rate_is_named() {
         let mut p = crate::demo::empty();
-        assert_eq!(rate_kept(p.sequence(0).unwrap()), None);
-        let rate = FrameRate::FPS_25;
-        p.apply(0, Edit::SetFrameRate { rate }).unwrap();
-        assert_eq!(rate_kept(p.sequence(0).unwrap()), Some(rate));
+        let why = |p: &Project| rate_fixed_by(p.sequence(0).unwrap());
+        let v1 = p.sequence(0).unwrap().tracks().next().unwrap().id();
+        let color = Edit::PlaceGenerator {
+            tracks: vec![v1],
+            placement: fc_timeline::Placement::Append,
+            generator: fc_timeline::Generator::solid_color([0.0; 3]),
+            duration: Time::from_secs_int(4),
+        };
+        let first = p.apply(0, color.clone()).unwrap().clips[0];
+        p.apply(0, color).unwrap();
+        assert_eq!(why(&p), None);
+        lock(&mut p, TrackKind::Video, 0);
+        assert_eq!(why(&p), Some("a track with clips is locked"));
+        assert!(p.undo());
+        let dissolve = Edit::AddTransition {
+            clip: first,
+            transition: fc_timeline::TransitionSpec::new(
+                fc_timeline::TransitionKind::CrossDissolve,
+                Time::from_secs_int(1),
+            ),
+            with_linked: false,
+        };
+        p.apply(0, dissolve).unwrap();
+        assert_eq!(why(&p), Some("there are transitions on the timeline"));
+        let clip = media(&mut p, "shot.mov");
+        let tracks = vec![v1];
+        p.apply(0, Edit::Append { tracks, clip }).unwrap();
+        assert_eq!(why(&p), Some("there are shots on the timeline"));
     }
 
     /// A title made before anything was imported, then the first shot right after it.

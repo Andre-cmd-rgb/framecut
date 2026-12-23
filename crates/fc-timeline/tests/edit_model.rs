@@ -238,6 +238,8 @@ struct T {
 #[derive(Debug, Clone, PartialEq)]
 struct Model {
     rate: FrameRate,
+    /// Whether the user chose it.
+    chosen: Option<bool>,
     tracks: Vec<T>,
     fresh: u64,
 }
@@ -302,6 +304,7 @@ impl From<&Sequence> for Model {
         });
         Model {
             rate: seq.frame_rate(),
+            chosen: seq.frame_rate_chosen(),
             tracks: tracks.collect(),
             fresh: FRESH,
         }
@@ -803,9 +806,13 @@ impl Model {
                     named = Some(members);
                 }
             }
-            Edit::SetFrameRate { rate } => {
+            Edit::SetFrameRate { rate } | Edit::ChooseFrameRate { rate } => {
+                let choice = matches!(edit, Edit::ChooseFrameRate { .. });
                 let r = rate.as_rational();
                 ensure(r.num().max(r.den()) < 1 << 31, "bad rate")?;
+                if choice || m.rate != *rate {
+                    m.chosen = Some(choice);
+                }
                 if m.rate == *rate {
                     return Ok(m);
                 }
@@ -1230,7 +1237,7 @@ fn assert_same(expected: &Model, got: &Model, old: &HashSet<u64>) {
     };
     let context = || format!("\n  expected\n{}  got\n{}", expected.show(), got.show());
     assert_eq!(shape(expected), shape(got), "{}", context());
-    assert_eq!(expected.rate, got.rate);
+    assert_eq!((expected.rate, expected.chosen), (got.rate, got.chosen));
     for (e, g) in expected.tracks.iter().zip(&got.tracks) {
         same_id(e.id, g.id, "track");
         assert_eq!((e.kind, &e.name, e.flags), (g.kind, &g.name, g.flags));
@@ -1928,7 +1935,7 @@ fn random_edits_match_a_simple_model() {
     // where it can be, refused.
     let seen = seen.into_inner();
     if seeds.len() > 1 {
-        assert_eq!(seen.len(), 30, "{seen:?}");
+        assert_eq!(seen.len(), 31, "{seen:?}");
         for (kind, (applied, refused)) in &seen {
             assert!(*applied > 0, "{kind} was never applied: {seen:?}");
             let always = ["AddTrack", "RenameTrack", "SetTrackFlags"].contains(&&**kind);
