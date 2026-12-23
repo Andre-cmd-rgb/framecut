@@ -149,6 +149,8 @@ pub const MAX_EVENTS: usize = 1 << 16;
 #[derive(Debug)]
 pub(crate) struct Recorder {
     pub start: Instant,
+    /// Whether anyone will read `events`; if not, none are kept.
+    pub keeps_frames: bool,
     pub events: Vec<TraceEvent>,
     pub underflows: u32,
     pub risk_entries: u32,
@@ -158,9 +160,10 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(frame_interval_ms: f64) -> Recorder {
+    pub fn new(frame_interval_ms: f64, keeps_frames: bool) -> Recorder {
         Recorder {
             start: Instant::now(),
+            keeps_frames,
             events: Vec::new(),
             underflows: 0,
             risk_entries: 0,
@@ -728,7 +731,7 @@ mod tests {
 
     #[test]
     fn the_recorder_keeps_the_most_recent_frames() {
-        let mut r = Recorder::new(1000.0 / 60.0);
+        let mut r = Recorder::new(1000.0 / 60.0, true);
         for n in 0..(MAX_EVENTS + 10) as i64 {
             r.push(ev(n, n as f64, 0.0, 0));
         }

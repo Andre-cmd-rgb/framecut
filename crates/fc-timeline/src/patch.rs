@@ -9,7 +9,7 @@ use std::sync::Arc;
 use fc_core::{ClipId, Time};
 
 use crate::math;
-use crate::model::{Clip, Sequence, Track};
+use crate::model::{Clip, Project, Sequence, Track};
 use crate::transition::Transition;
 
 /// Makes one state of a sequence, the target, from another, the base. A step on the undo stack
@@ -58,28 +58,82 @@ struct Splice {
     with: Vec<Transition>,
 }
 
+// The three functions below name every field, never `..`: a new one doesn't compile until it
+// is decided how undo and redo bring it back.
+
+/// `sequence` with other `tracks`.
+fn with_tracks(sequence: &Sequence, tracks: Vec<Arc<Track>>) -> Sequence {
+    let Sequence {
+        name,
+        frame_rate,
+        frame_rate_chosen,
+        audio_sample_rate,
+        tracks: _,
+        extra,
+    } = sequence;
+    Sequence {
+        name: name.clone(),
+        frame_rate: *frame_rate,
+        frame_rate_chosen: *frame_rate_chosen,
+        audio_sample_rate: *audio_sample_rate,
+        tracks,
+        extra: extra.clone(),
+    }
+}
+
+/// `track` with other `clips` and `transitions`.
+fn with_clips(track: &Track, clips: Vec<Clip>, transitions: Vec<Transition>) -> Track {
+    let Track {
+        id,
+        kind,
+        name,
+        muted,
+        solo,
+        locked,
+        clips: _,
+        transitions: _,
+        extra,
+    } = track;
+    Track {
+        id: *id,
+        kind: *kind,
+        name: name.clone(),
+        muted: *muted,
+        solo: *solo,
+        locked: *locked,
+        clips,
+        transitions,
+        extra: extra.clone(),
+    }
+}
+
+/// The sequence of `project` a patch is for: all an [`crate::Edit`] can change of a project,
+/// besides the IDs it hands out.
+pub(crate) fn patched(project: &mut Project, index: usize) -> &mut Sequence {
+    let Project {
+        sequences,
+        // Changed by steps of their own (`history.rs`).
+        media: _,
+        // An undone edit's IDs are never handed out again.
+        ids: _,
+        // Not the user's to undo.
+        format_version: _,
+        id: _,
+        extra: _,
+        history: _,
+        dropped: _,
+        revision: _,
+    } = project;
+    &mut sequences[index]
+}
+
 impl Patch {
     /// The patch that makes `target` from `base`.
     pub fn between(target: &Sequence, base: &Sequence) -> Patch {
-        // Destructured so a new field cannot be missed.
-        let Sequence {
-            name,
-            frame_rate,
-            frame_rate_chosen,
-            audio_sample_rate,
-            tracks,
-            extra,
-        } = target;
         Patch {
-            sequence: Sequence {
-                name: name.clone(),
-                frame_rate: *frame_rate,
-                frame_rate_chosen: *frame_rate_chosen,
-                audio_sample_rate: *audio_sample_rate,
-                tracks: Vec::new(),
-                extra: extra.clone(),
-            },
-            tracks: tracks
+            sequence: with_tracks(target, Vec::new()),
+            tracks: target
+                .tracks
                 .iter()
                 .enumerate()
                 .map(|(i, track)| TrackPatch::between(track, i, base))
@@ -89,10 +143,8 @@ impl Patch {
 
     /// The target, made from `base`, the state [`Patch::between`] was given.
     pub fn apply(&self, base: &Sequence) -> Sequence {
-        Sequence {
-            tracks: self.tracks.iter().map(|t| t.apply(base)).collect(),
-            ..self.sequence.clone()
-        }
+        let tracks = self.tracks.iter().map(|t| t.apply(base)).collect();
+        with_tracks(&self.sequence, tracks)
     }
 }
 
@@ -124,32 +176,11 @@ impl TrackPatch {
         if new > 0 && new >= track.clips.len().div_ceil(2) {
             return TrackPatch::Whole(Arc::clone(track));
         }
-        let Track {
-            id,
-            kind,
-            name,
-            muted,
-            solo,
-            locked,
-            clips: _,
-            transitions,
-            extra,
-        } = &**track;
         TrackPatch::Changed {
             index,
-            track: Box::new(Track {
-                id: *id,
-                kind: *kind,
-                name: name.clone(),
-                muted: *muted,
-                solo: *solo,
-                locked: *locked,
-                clips: Vec::new(),
-                transitions: Vec::new(),
-                extra: extra.clone(),
-            }),
+            track: Box::new(with_clips(track, Vec::new(), Vec::new())),
             clips,
-            transitions: Splice::between(transitions, &old.transitions),
+            transitions: Splice::between(&track.transitions, &old.transitions),
         }
     }
 
@@ -169,11 +200,7 @@ impl TrackPatch {
                 for run in clips {
                     run.extend(&mut all, &old.clips);
                 }
-                Arc::new(Track {
-                    clips: all,
-                    transitions: transitions.apply(&old.transitions),
-                    ..Track::clone(track)
-                })
+                Arc::new(with_clips(track, all, transitions.apply(&old.transitions)))
             }
         }
     }

@@ -11,7 +11,7 @@ use fc_core::MediaId;
 
 use crate::edit;
 use crate::model::{MediaRef, Project, Sequence};
-use crate::patch::Patch;
+use crate::patch::{self, Patch};
 use crate::{Created, Edit, EditError};
 
 /// Undo steps kept by default.
@@ -204,7 +204,7 @@ impl Project {
     fn swap(&mut self, change: &mut Change) {
         match change {
             Change::Sequence { index, patch } => {
-                let now = &mut self.sequences[*index];
+                let now = patch::patched(self, *index);
                 let other = patch.apply(now);
                 *patch = Patch::between(now, &other);
                 *now = other;

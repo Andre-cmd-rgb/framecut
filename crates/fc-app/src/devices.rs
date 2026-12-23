@@ -210,7 +210,12 @@ impl Playback {
         cx: &App,
     ) -> Playback {
         let hub = surface.sink().map(|sink| {
-            PlaybackHub::new(sink, providers, power, resolver, EngineConfig::default())
+            // Nothing in the app reads the trace.
+            let config = EngineConfig {
+                trace: false,
+                ..EngineConfig::default()
+            };
+            PlaybackHub::new(sink, providers, power, resolver, config)
         });
         let program = |slot| -> Rc<dyn Transport> {
             match &hub {

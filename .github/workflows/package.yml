@@ -1,12 +1,13 @@
 # Builds the Windows package (scripts/package.ps1) and tests exactly those files on another,
 # fresh machine: install, launcher, repair, update and uninstall (scripts/installer-test.ps1), and
-# the installed app itself, with screenshots (scripts/app-smoke.ps1). Used by ci.yml for every
-# pull request and `main`, and by release.yml, whose draft holds the files tested here.
+# the installed app itself, with screenshots (scripts/app-smoke.ps1) and started many times in a
+# row (scripts/startup-stress.ps1). Used by ci.yml for every pull request and `main`, and by
+# release.yml, whose draft holds the files tested here.
 #
 # Artifacts of a run (public, as the repo is; kept for 3 days):
 #   framecut-package   the setup, the zip, the test tools and SHA256SUMS
 #   framecut-symbols   debug symbols of these executables
-#   package-test       the test's logs, the screenshots and the app's own logs
+#   package-test       the test's logs, the screenshots, the app's own logs and crash dumps
 #
 # The test machine is a GitHub runner, not a bare Windows: its user is an administrator, and its
 # System32 has the Visual C++ runtime (package.ps1 refuses programs that need it). It has no
@@ -69,7 +70,7 @@ jobs:
           New-Item -ItemType Directory -Force out, symbols | Out-Null
           $files = 'Framecut-Setup-windows-x64.exe', 'Framecut-windows-x64.zip', 'test-tools.zip'
           $files | ForEach-Object { Copy-Item "dist/$_" out }
-          Copy-Item scripts/installer-test.ps1, scripts/app-smoke.ps1 out
+          Copy-Item scripts/installer-test.ps1, scripts/app-smoke.ps1, scripts/startup-stress.ps1 out
           Copy-Item dist/Framecut-symbols-windows-x64.zip symbols
           # The format of sha256sum, which release.yml checks it with.
           $sums = $files | ForEach-Object { "$((Get-FileHash "out/$_" -Algorithm SHA256).Hash.ToLower())  $_`n" }
@@ -98,7 +99,7 @@ jobs:
     runs-on: windows-latest
     # Longer than its steps together: a step that hangs fails alone, and the logs and
     # screenshots are still uploaded.
-    timeout-minutes: 40
+    timeout-minutes: 55
     # Windows PowerShell 5.1, which every Windows has, for all of it.
     defaults:
       run:
@@ -149,6 +150,20 @@ jobs:
         run: |
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           .\package\installer-test.ps1 -Dist package -Work "$env:WORK\default" -Log "$env:OUT\installer-default.log" -Shots "$env:OUT\screenshots" -LaunchApp -DefaultDir
+
+      # A crash that only happens now and then while the app starts. The script limits its own
+      # time to about nine minutes at worst; as a rule it takes a few.
+      - name: Start the app 30 times in a row
+        if: ${{ !cancelled() }}
+        timeout-minutes: 14
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $setup = Start-Process -FilePath "$PWD\package\Framecut-Setup-windows-x64.exe" -ArgumentList '--quiet', '--log', "$env:OUT\setup-stress.log" -PassThru
+          $null = $setup.Handle
+          if (-not $setup.WaitForExit(180000)) { $setup.Kill(); throw 'the setup did not finish in 3 minutes' }
+          if ($setup.ExitCode -ne 0) { throw "the setup's exit code is $($setup.ExitCode)" }
+          Expand-Archive package\test-tools.zip "$env:WORK\stress-materials" -Force
+          .\package\startup-stress.ps1 -Dir "$env:LOCALAPPDATA\Programs\Framecut" -Materials "$env:WORK\stress-materials" -Work "$env:WORK\stress" -Out "$env:OUT\stress" -Launches 30 -PageHeap 8 -LimitSec 420
 
       - name: Setup logs
         if: ${{ !cancelled() }}

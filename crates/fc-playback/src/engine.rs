@@ -52,6 +52,9 @@ pub struct EngineConfig {
     pub output: OutputEncoding,
     /// Ask the sink for [`PreviewQuality::Reduced`] while frames stay at risk (the trouble repeats).
     pub step_down: bool,
+    /// Keep a record of every frame shown for [`Engine::trace_events`], up to 12 MB of them.
+    /// Without it the trace counts only underflows and times at risk.
+    pub trace: bool,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +65,7 @@ impl Default for EngineConfig {
             audio: true,
             output: OutputEncoding::Rec709OnSrgbDisplay,
             step_down: true,
+            trace: true,
         }
     }
 }
@@ -540,7 +544,7 @@ impl Engine {
                 titles_ready: 0,
                 luts_loaded: 0,
                 replies: false,
-                trace: Recorder::new(1000.0 / 24.0),
+                trace: Recorder::new(1000.0 / 24.0, config.trace),
                 interactions: InteractionLog::default(),
                 request: None,
                 settles: Vec::new(),
@@ -646,7 +650,7 @@ impl Engine {
                 st.playhead = rate.frame_at(old.time_of_frame(st.playhead), Rounding::Down);
             }
             st.frames_ahead = usize::from(wanted_frames(shared.config.ahead, rate));
-            st.trace = Recorder::new(frame_interval_ms(&seq));
+            st.trace = Recorder::new(frame_interval_ms(&seq), shared.config.trace);
         }
         shared.clock.set_timeline(&seq, &resolver);
         st.seq = Some(seq);
@@ -1073,7 +1077,7 @@ impl Engine {
 
     /// Frames presented while playing since the trace was reset: the most recent
     /// [`trace::MAX_EVENTS`](crate::trace::MAX_EVENTS) of them, so a long session's trace
-    /// stays small.
+    /// stays small. None without [`EngineConfig::trace`].
     pub fn trace_events(&self) -> Vec<TraceEvent> {
         self.shared.lock().trace.events.clone()
     }
@@ -1081,7 +1085,7 @@ impl Engine {
     pub fn reset_trace(&self) {
         let mut st = self.shared.lock();
         let interval = st.seq.as_deref().map_or(1000.0 / 24.0, frame_interval_ms);
-        st.trace = Recorder::new(interval);
+        st.trace = Recorder::new(interval, self.shared.config.trace);
     }
 
     /// Seeks since the interaction trace was reset, oldest first: the most recent
