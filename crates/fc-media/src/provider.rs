@@ -215,6 +215,27 @@ pub struct DecodeCounters {
     pub frames: u64,
 }
 
+/// The keyframes on both sides of a time, as far as the container's index tells: about when
+/// each is shown. Containers index when a picture is decoded, so the times may be off by the
+/// few pictures a decoder reorders; the picture itself has the real one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keyframes {
+    /// The last one at or before the time.
+    pub before: Option<Time>,
+    /// The first one after it.
+    pub after: Option<Time>,
+}
+
+impl Keyframes {
+    /// The one nearer to `time`; of two as near, the one before.
+    pub fn nearest(&self, time: Time) -> Option<Time> {
+        match (self.before, self.after) {
+            (Some(before), Some(after)) if after - time < time - before => Some(after),
+            (before, after) => before.or(after),
+        }
+    }
+}
+
 /// Sequential video decoding with exact seeking.
 pub trait VideoSession: Send + Debug {
     fn info(&self) -> &VideoSessionInfo;
@@ -248,6 +269,31 @@ pub trait VideoSession: Send + Debug {
     ) -> Result<Option<VideoFrame>, MediaError> {
         control.check()?;
         self.next_frame()
+    }
+    /// The keyframes around `time`, at once: without reading the file or decoding. `None` when
+    /// the session doesn't know them, or can't decode one alone
+    /// ([`VideoSession::keyframe_with`]). It may learn them later, with a seek.
+    fn keyframes_around(&self, time: Time) -> Option<Keyframes> {
+        let _ = time;
+        None
+    }
+    /// The picture of the keyframe nearest to `near`, decoded alone, for showing something
+    /// near a place at once while the exact picture there takes many pictures of decoding. An
+    /// approximation: it is the picture shown at its own [`VideoFrame::pts`], which is all
+    /// that is known about it, not even what shows next. `None` when there is none that can
+    /// be decoded alone.
+    ///
+    /// Apart from the time it takes, nothing changes for [`VideoSession::next_frame`]: it goes
+    /// on after the frame it returned last. It has to find that place again though, so ask for
+    /// a keyframe before a seek rather than while decoding on. Cancelled like
+    /// [`VideoSession::seek_with`].
+    fn keyframe_with(
+        &mut self,
+        near: Time,
+        control: &DecodeControl,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        let _ = (near, control);
+        Ok(None)
     }
     /// Continues with another file of the same format, keeping the decoder (and its
     /// hardware surfaces), which avoids the cost of creating a decoder at a cut. Returns
@@ -549,6 +595,24 @@ mod tests {
             _: AudioFormat,
         ) -> Result<Box<dyn AudioSession>, MediaError> {
             Err(MediaError::Unsupported("no audio".into()))
+        }
+    }
+
+    #[test]
+    fn the_nearer_keyframe_is_the_one_before_on_a_tie() {
+        let at = Time::from_secs_int;
+        let around = |before: Option<i64>, after: Option<i64>| Keyframes {
+            before: before.map(at),
+            after: after.map(at),
+        };
+        for (before, after, want) in [
+            (Some(0), Some(4), Some(0)),
+            (Some(0), Some(3), Some(3)),
+            (Some(2), None, Some(2)),
+            (None, Some(9), Some(9)),
+            (None, None, None),
+        ] {
+            assert_eq!(around(before, after).nearest(at(2)), want.map(at));
         }
     }
 

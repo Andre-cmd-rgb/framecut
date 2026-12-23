@@ -25,7 +25,7 @@ pub use frame::{
 pub use frame_times::FrameTimes;
 pub use provider::{
     DamagePolicy, DecodeControl, DecodeCounters, DecodePath, DecodePreferences, HardwarePreference,
-    MediaProvider, ProviderRegistry, StreamTimes, VideoSession, VideoSessionInfo,
+    Keyframes, MediaProvider, ProviderRegistry, StreamTimes, VideoSession, VideoSessionInfo,
 };
 pub use source::{
     AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, MatrixCoefficients,
