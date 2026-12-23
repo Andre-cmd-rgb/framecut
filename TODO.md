@@ -43,7 +43,7 @@ Nothing compiles on the owner's PC: `scripts/remote.sh --artifact release` (or `
 
 ## Production readiness
 
-The audit of 2026-12-18 ([docs/production-readiness.md](docs/production-readiness.md)) said to hold the beta; each blocker there has a dated status. Its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged.
+The audit of 2026-12-18 ([docs/production-readiness.md](docs/production-readiness.md)) said to hold the beta; each blocker there has a dated status. Its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged. The middle of it, from import to both exports, is a test now (`fc-app/src/film_test`, with footage made for it).
 
 - [x] 1. Project saves can't overwrite footage
 - [x] 2. Save, Quit and recovery are lossless
@@ -125,6 +125,8 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 **Media**
 - [x] Import files and folders separately, clips appear as probed, failures listed with Retry, imports can be stopped
 - [x] Sources known by content: relinking, replaced files, copies; one undo step
+- [x] Files that were only half copied are marked, explained and named by an export (MOV, MP4 and WAV; `fc-ffmpeg/tests/cut_off.rs`)
+- [ ] Half-copied files, what is left: fragmented MP4s cut behind the fragments read at opening, and MKV and TS files, aren't marked (an export still stops at the damage); with B-frames the end can be named up to 8 frames early, never late; when the sound ends before the picture, using the whole clip is refused until it is trimmed
 - [x] Verified camera-proxy pairing from packet timestamps, during the import, on battery too (`a_proxy_is_checked_by_its_import_on_battery`)
 - [x] Thumbnails within a memory limit; replaced ones leave the graphics memory
 - [x] Waveforms with a power-aware background service
