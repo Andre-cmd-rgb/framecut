@@ -156,6 +156,7 @@ impl FailureKind {
                 MediaError::PathUnavailable { .. }
                 | MediaError::NoSuchStream { .. }
                 | MediaError::Provider { .. }
+                | MediaError::Damaged { .. }
                 | MediaError::Cancelled => FailureKind::Damaged,
             },
             CatalogError::Io { .. } => FailureKind::Unreadable,

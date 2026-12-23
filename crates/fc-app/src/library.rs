@@ -769,8 +769,11 @@ pub fn recording_order(entry: Option<&CatalogEntry>, name: &str) -> (u32, String
 
 /// Copies what the project should remember about a source from the catalog into its media
 /// reference: length, the paired proxy, the user's choices and the identity of its content.
-/// Returns whether its length or proxy changed. An identity that could not be compared with the
-/// saved one never replaces it: whoever accepts another file writes its identity.
+/// Returns whether the user's choices changed (the project then has unsaved changes). The rest
+/// is read from the files again whenever the project is opened: filling it in is no change of
+/// the user's, and must not make a project ask to be saved that was only opened. An identity
+/// that could not be compared with the saved one never replaces it: whoever accepts another
+/// file writes its identity.
 pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
     let Some(old) = project.media_ref(entry.id) else {
         return false;
@@ -783,8 +786,10 @@ pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
         .filter(|p| p.issues.is_empty())
         .map(|p| p.path.clone());
     let measured = m != *old;
+    let before = SavedSource::from_metadata(&old.metadata);
+    let chosen = before.overrides != entry.overrides;
     let mut saved = entry.saved();
-    if SavedSource::from_metadata(&old.metadata)
+    if before
         .identity
         .is_some_and(|known| known.check(entry.identity()) != IdentityCheck::Same)
     {
@@ -796,13 +801,14 @@ pub fn sync_media_ref(project: &mut Project, entry: &CatalogEntry) -> bool {
     {
         *slot = m;
     }
-    measured
+    chosen
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{SampleClip, TempDir, footage, importer, profiles, write_clip};
+    use fc_catalog::UserOverrides;
     use fc_core::{IdAllocator, Time};
 
     fn entry(name: &str) -> Option<CatalogEntry> {
@@ -1288,6 +1294,32 @@ mod tests {
         );
     }
 
+    /// A project saved before its media was read (or with a proxy that turned out not to be
+    /// usable) learns its lengths when it is opened. That alone is nothing to save.
+    #[test]
+    fn what_a_file_says_about_itself_is_no_unsaved_change() {
+        let dir = crate::testing::TempDir::new("sync-media");
+        let path = dir.path().join("theme.wav");
+        crate::testing::write_silence(&path, 2);
+        let mut p = Project::new();
+        let id = p.add_media(&path);
+        p.media_mut(id).unwrap().proxy = Some("old/theme.wav".into());
+        let mut p = Project::from_json(&p.to_json().unwrap()).unwrap();
+        let mut c = Catalog::new();
+        let clip = importer().import_clip(&path, None).unwrap();
+        c.insert(id, clip).unwrap();
+        assert!(!sync_media_ref(&mut p, c.get(id).unwrap()));
+        let m = p.media_ref(id).unwrap();
+        assert_eq!(m.duration, Some(Time::from_secs_int(2)));
+        assert_eq!(m.proxy, None);
+        // What the user chose is.
+        c.overrides_mut(id).unwrap().disable_proxy = true;
+        assert!(sync_media_ref(&mut p, c.get(id).unwrap()));
+        assert!(!sync_media_ref(&mut p, c.get(id).unwrap()), "once");
+        *c.overrides_mut(id).unwrap() = UserOverrides::default();
+        assert!(sync_media_ref(&mut p, c.get(id).unwrap()), "taken back");
+    }
+
     #[test]
     fn project_media_refs_follow_the_catalog_and_keep_overrides() {
         let Some(mut e) = entry("A001_06150834_C076.mov") else {
@@ -1296,8 +1328,7 @@ mod tests {
         let mut p = Project::new();
         let id = p.add_media(e.path());
         e.id = id;
-        assert!(sync_media_ref(&mut p, &e));
-        assert!(!sync_media_ref(&mut p, &e), "nothing new the second time");
+        assert!(!sync_media_ref(&mut p, &e), "only read from the file");
         let m = p.media_ref(id).unwrap();
         assert_eq!(m.duration, e.duration());
         assert_eq!(
@@ -1306,7 +1337,7 @@ mod tests {
         );
 
         e.overrides.input_profile = Some("rec709".into());
-        assert!(!sync_media_ref(&mut p, &e), "nothing was measured");
+        assert!(sync_media_ref(&mut p, &e), "the user chose a profile");
         let saved = Project::from_json(&p.to_json().unwrap()).unwrap();
         let restored = SavedSource::from_metadata(&saved.media_ref(id).unwrap().metadata);
         assert_eq!(restored.overrides, e.overrides);

@@ -62,6 +62,15 @@ impl GradeParams {
         let op = ops.iter().rev().find(|o| o.kind == GRADE_KIND)?;
         serde_json::from_value(op.params.clone()).ok()
     }
+
+    /// Where the LUT reads the picture, or `None` for a `lut_input` this build doesn't know.
+    pub fn lut_input(&self) -> Option<LutInput> {
+        match self.lut_input.as_str() {
+            "log" => Some(LutInput::SourceLog),
+            "display" => Some(LutInput::Display),
+            _ => None,
+        }
+    }
 }
 
 /// Loads LUT files once and shares them. One that can't be used is tried again once its file
@@ -106,6 +115,13 @@ impl Drop for Loading<'_> {
 }
 
 impl LutCache {
+    /// Uses `lut` for `path` from now on, whatever the file holds later: an export loads its
+    /// LUTs once, strictly, and keeps them for the whole job.
+    pub fn insert(&self, path: impl Into<PathBuf>, lut: Arc<Lut3d>) {
+        let mut map = self.luts.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(path.into(), Loaded::Lut(lut));
+    }
+
     /// The LUT in the file at `path`, loaded now if it wasn't yet (waiting when another thread
     /// is loading it). `None` when it can't be read or holds no 3D LUT; the file is looked at
     /// again the next time.
@@ -192,11 +208,7 @@ fn settings_with(params: &GradeParams, lut: Option<Arc<Lut3d>>) -> GradeSettings
         lut: lut.map(|lut| LutSetup {
             lut,
             strength: params.lut_strength,
-            input: if params.lut_input == "display" {
-                LutInput::Display
-            } else {
-                LutInput::SourceLog
-            },
+            input: params.lut_input().unwrap_or(LutInput::SourceLog),
         }),
     }
 }
@@ -255,6 +267,26 @@ mod tests {
         assert!(luts.get(missing.lut.as_deref().unwrap()).is_none());
         assert!(luts.try_settings(&missing).unwrap().lut.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_inserted_lut_replaces_the_file() {
+        let luts = LutCache::default();
+        let path = Path::new("no-such-folder/look.cube");
+        assert!(luts.get(path).is_none(), "nothing there");
+        let lut = Arc::new(Lut3d::identity(2).unwrap());
+        luts.insert(path, lut.clone());
+        assert!(Arc::ptr_eq(&luts.get(path).unwrap(), &lut));
+        let mut g = GradeParams {
+            lut: Some(path.into()),
+            lut_input: "display".into(),
+            ..Default::default()
+        };
+        let setup = luts.settings(&g).lut.unwrap();
+        assert_eq!(setup.input, LutInput::Display);
+        assert!(Arc::ptr_eq(&setup.lut, &lut));
+        g.lut_input = "scene".into();
+        assert_eq!(g.lut_input(), None, "a mode from a newer build");
     }
 
     #[test]

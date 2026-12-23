@@ -55,6 +55,20 @@ pub fn importer() -> Importer {
     Importer::new(registry(), Arc::new(profiles()), ProbeCache::disabled())
 }
 
+/// Writes a WAV file with `seconds` of silence (48 kHz stereo).
+pub fn write_silence(path: &Path, seconds: u32) {
+    let data = 48_000 * 4 * seconds;
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((36 + data).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend((48_000u32 * 4).to_le_bytes());
+    wav.extend(b"\x04\0\x10\0data");
+    wav.extend(data.to_le_bytes());
+    wav.resize(wav.len() + data as usize, 0);
+    std::fs::write(path, wav).expect("write a WAV file");
+}
+
 /// Runs a future on this thread, parking between wakeups (no executor dependency).
 pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     struct Unpark(std::thread::Thread);

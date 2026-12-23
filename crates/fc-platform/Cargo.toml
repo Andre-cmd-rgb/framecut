@@ -10,6 +10,10 @@ publish.workspace = true
 fc-power.workspace = true
 log.workspace = true
 
+# Already in the tree (GPUI, cpal). `statvfs` has another layout on every Unix, which it knows.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fc_color::profile::hint_keys;
-use fc_color::{BitDepth, ProfileRegistry, Range, SourceHints, YuvMatrix};
+use fc_color::{BitDepth, ProfileRegistry, Range, SourceHints, UnhandledTransfer, YuvMatrix};
 use fc_core::{MediaId, Time};
 use fc_media::{AudioFormat, ColorRange, MatrixCoefficients, ProviderRegistry, SourceDescription};
 use fc_power::PreviewCeiling;
@@ -77,6 +77,19 @@ pub trait SourceResolver: Send + Sync + std::fmt::Debug {
     fn preview(&self, media: MediaId, ceiling: PreviewCeiling) -> Option<ResolvedSource>;
     /// The original, for export and full-quality inspection.
     fn original(&self, media: MediaId) -> Option<ResolvedSource>;
+    /// What people call `media`, its file name, for messages. Resolvers that know offline
+    /// media should name it too.
+    fn name(&self, media: MediaId) -> Option<String> {
+        let path = self.original(media)?.path;
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+    /// Why an export of `media` would silently have wrong colors, if it would: its curve or
+    /// gamut has no profile and the user hasn't chosen one. Preview shows it as it can;
+    /// exports refuse it.
+    fn unsupported_color(&self, media: MediaId) -> Option<String> {
+        let _ = media;
+        None
+    }
     /// The sound of `media`: the original's if `original` (export), else the preview
     /// source's, or the original's when the proxy has none.
     ///
@@ -287,6 +300,25 @@ impl SourceResolver for ProbeResolver {
         self.lookup(media, false)
     }
 
+    fn name(&self, media: MediaId) -> Option<String> {
+        let name = self.paths.get(&media)?.file_name()?;
+        Some(name.to_string_lossy().into_owned())
+    }
+
+    fn unsupported_color(&self, media: MediaId) -> Option<String> {
+        let desc = self.probe(self.paths.get(&media)?)?;
+        desc.video()?;
+        let selection = self.profiles.select(&color_hints(&desc), None).ok()?;
+        if selection.profile.is_some() {
+            return None;
+        }
+        Some(match selection.unhandled_transfer {
+            Some(UnhandledTransfer::Pq) => "it is tagged PQ (HDR10)".into(),
+            Some(UnhandledTransfer::Hlg) => "it is tagged HLG (HDR)".into(),
+            None => "no input profile recognizes it".into(),
+        })
+    }
+
     fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
         let proxy = (!original)
             .then(|| self.lookup(media, true))
@@ -335,6 +367,31 @@ mod tests {
         let mut anamorphic = video_desc(960, 1080, Some(240), rate);
         video_info_mut(&mut anamorphic).sample_aspect_ratio = Some((2, 1));
         assert!(ProbeResolver::is_proxy_of(&original, &anamorphic));
+    }
+
+    #[test]
+    fn colors_no_profile_covers_are_named() {
+        use fc_media::TransferCharacteristic as T;
+        for (transfer, why) in [(T::Bt709, None), (T::Pq, Some("PQ")), (T::Hlg, Some("HLG"))] {
+            let mut desc = video_desc(1920, 1080, Some(24), FrameRate::FPS_24);
+            video_info_mut(&mut desc).color.transfer = transfer;
+            let mut providers = ProviderRegistry::new();
+            providers.register(Arc::new(Described(HashMap::from([(
+                "folder/beach.mov".into(),
+                desc,
+            )]))));
+            let mut r = ProbeResolver::new(providers, ProfileRegistry::with_builtins());
+            r.insert(MediaId(1), "folder/beach.mov");
+            r.insert(MediaId(2), "folder/missing.mov");
+            assert_eq!(r.name(MediaId(1)).as_deref(), Some("beach.mov"));
+            assert_eq!(r.name(MediaId(3)), None);
+            let said = r.unsupported_color(MediaId(1));
+            assert_eq!(said.is_some(), why.is_some(), "{said:?}");
+            assert!(said.is_none_or(|s| s.contains(why.unwrap())));
+            assert_eq!(r.original(MediaId(1)).is_some(), why.is_none());
+            // A missing file is offline, not of an unknown color.
+            assert_eq!(r.unsupported_color(MediaId(2)), None);
+        }
     }
 
     /// Fails every probe and counts them.

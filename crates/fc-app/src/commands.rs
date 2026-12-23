@@ -154,7 +154,13 @@ commands! {
     ResetBalance, "Color: reset balance (exposure, temperature, tint)", [], EDITOR, Workspace::reset_balance;
     ResetLook, "Color: reset look (contrast, saturation)", [], EDITOR, Workspace::reset_look;
     NextExportPreset, "Deliver: next preset", [], EDITOR, Workspace::next_export_preset;
-    ToggleWaitForPower, "Deliver: wait until plugged in (on / off)", [], EDITOR, Workspace::toggle_wait_for_power;
+    ExportPrimary, "Deliver: export", ["secondary-e"], WORKSPACE, Workspace::export_primary;
+    ExportNow, "Deliver: export now", [], WORKSPACE, Workspace::export_now;
+    ExportWhenPluggedIn, "Deliver: export when plugged in", [], WORKSPACE, Workspace::export_when_plugged_in;
+    ChooseExportFolder, "Deliver: choose folder…", [], WORKSPACE, Workspace::choose_export_folder;
+    CancelExport, "Deliver: cancel the running export", [], WORKSPACE, Workspace::cancel_export;
+    ShowLastExport, "Deliver: show the last export in its folder", [], WORKSPACE, Workspace::show_last_export;
+    ClearExports, "Deliver: clear finished exports", [], WORKSPACE, Workspace::clear_exports;
     ImportFiles, "Import files…", ["secondary-i"], EDITOR, Workspace::import_files;
     ImportFolder, "Import folder…", ["secondary-shift-i"], EDITOR, Workspace::import_folder;
     CancelImports, "Media: stop importing", [], EDITOR, Workspace::cancel_imports;
