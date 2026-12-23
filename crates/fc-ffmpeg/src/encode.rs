@@ -322,6 +322,9 @@ fn family_options(cand: &Candidate, video: &VideoEncoding) -> Vec<(&'static str,
             if vbr {
                 set("rc", "vbr_peak");
             }
+            // Never leave out a picture to keep the bitrate: a movie needs every one.
+            let h264 = video.codec == VideoCodec::H264;
+            set(if h264 { "frame_skipping" } else { "skip_frame" }, "0");
         }
         Family::Nvenc => {
             set("preset", "p5");
@@ -337,6 +340,9 @@ fn family_options(cand: &Candidate, video: &VideoEncoding) -> Vec<(&'static str,
             // Hardware only: Windows' software MFTs are slower than our software encoders
             // and would hide that the GPU path failed.
             set("hw_encoding", "1");
+            // By default some (Qualcomm's) encode at a variable frame rate and leave out
+            // pictures. For this scenario they keep them all.
+            set("scenario", "camera_record");
             if vbr {
                 set("rate_control", "pc_vbr");
             }
@@ -764,6 +770,8 @@ mod tests {
 
     use fc_core::FrameRate;
 
+    use crate::testutil::{Clip, Encoder};
+
     /// A key no real candidate uses.
     fn key(name: &'static str) -> ProbeKey {
         let video = VideoEncoding {
@@ -778,6 +786,29 @@ mod tests {
             keyframe_interval: 0,
         };
         (name, video)
+    }
+
+    /// The writer needs a packet for every picture, and finds out at the end.
+    #[test]
+    fn hardware_encoders_are_told_to_keep_every_picture() {
+        let options = |codec, name: &str| {
+            let cand = candidates(codec).iter().find(|c| c.name == name).unwrap();
+            let video = VideoEncoding {
+                codec,
+                ..Clip::new(Encoder::H264).encoding()
+            };
+            family_options(cand, &video)
+        };
+        for (codec, name, option, value) in [
+            (VideoCodec::H264, "h264_amf", "frame_skipping", "0"),
+            (VideoCodec::Hevc, "hevc_amf", "skip_frame", "0"),
+            (VideoCodec::Av1, "av1_amf", "skip_frame", "0"),
+            (VideoCodec::H264, "h264_mf", "scenario", "camera_record"),
+            (VideoCodec::Hevc, "hevc_mf", "scenario", "camera_record"),
+        ] {
+            let set = options(codec, name);
+            assert!(set.contains(&(option, value.into())), "{name}: {set:?}");
+        }
     }
 
     #[test]

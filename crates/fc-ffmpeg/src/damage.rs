@@ -194,7 +194,8 @@ pub(crate) struct PictureWatch {
     /// Everything read was sent; errors can't be traced to a packet any more.
     draining: bool,
     found: Vec<Found>,
-    /// An error before anything could be trusted, damage only if no picture ever follows.
+    /// An error before anything could be trusted, damage only if no picture ever follows and
+    /// reading started at the start of the stream.
     doubtful: Option<Found>,
 }
 
@@ -274,11 +275,21 @@ impl PictureWatch {
     /// The decoder refused a packet: the one whose result was due.
     pub fn refused(&mut self, detail: String) {
         if self.draining {
-            self.add(Found {
-                at: None,
+            // The error may be about any packet that had no result yet.
+            let mut pending = self.recent.iter().rev().take(self.behind.max(1));
+            let trusted = pending.all(|s| s.trusted);
+            let found = Found {
+                at: (!trusted)
+                    .then(|| self.recent.back().and_then(|s| s.pts))
+                    .flatten(),
                 kind: DamageKind::Undecodable,
                 detail,
-            });
+            };
+            if trusted {
+                self.add(found);
+            } else {
+                self.doubtful.get_or_insert(found);
+            }
             return;
         }
         // Until every thread has a packet no result is due, so the error is about the
@@ -333,9 +344,10 @@ impl PictureWatch {
         self.draining = true;
     }
 
-    /// The decoder returned `f`. Damage to report before (or instead of) showing it.
+    /// The decoder returned `f`, which has a time. Damage to report before (or instead of)
+    /// showing it.
     pub fn picture(&mut self, f: &ffi::AVFrame) -> Option<Found> {
-        let pts = crate::video::best_ts(f);
+        let pts = f.pts;
         if f.flags & ffi::AV_FRAME_FLAG_CORRUPT != 0 || f.decode_error_flags != 0 {
             self.add(Found {
                 at: Some(pts),
@@ -352,12 +364,13 @@ impl PictureWatch {
     /// The decoder returned its last picture. Called again after each report until `None`.
     pub fn end(&mut self) -> Option<Found> {
         self.passed(None);
-        if self.shown.is_none()
-            && let Some(d) = self.doubtful.take()
-        {
-            self.add(d);
-        }
         self.take(None)
+    }
+
+    /// What was wrong with packets that may only have lacked the ones before them, if nothing
+    /// was shown since. It is damage when there are none before.
+    pub fn doubt(&mut self) -> Option<Found> {
+        self.doubtful.take().filter(|_| self.shown.is_none())
     }
 
     /// Every picture before `pts` (all of them at the end) had its turn. One that didn't
@@ -426,9 +439,6 @@ impl PictureWatch {
 
     /// The earliest damage of any place, for a decoder that returns nothing but errors.
     pub fn give_up(&mut self) -> Option<Found> {
-        if let Some(d) = self.doubtful.take() {
-            self.add(d);
-        }
         let mut f = self.take(None)?;
         f.at = f.at.or(self.shown).or(self.first_key);
         Some(f)
@@ -689,11 +699,22 @@ mod tests {
         let t = tags(&w);
         w.sending(&packet(5, 0), &t);
         w.refused("no".into());
-        assert_eq!(w.end().map(|f| f.at), Some(Some(5)));
+        assert_eq!(w.end(), None, "it may lack what came before");
+        assert_eq!(w.doubt().map(|f| f.at), Some(Some(5)));
+        assert_eq!(w.doubt(), None);
         w.reset();
-        w.sending(&packet(6, 0), &t);
+        w.sending(&packet(6, KEY), &t);
         w.refused("no".into());
         assert_eq!(w.give_up().map(|f| f.at), Some(Some(6)));
+        // Refused only while draining: a packet of either kind.
+        let mut w = PictureWatch::with(3, false);
+        let t = tags(&w);
+        w.sending(&packet(5, 0), &t);
+        w.sending(&packet(7, KEY), &t);
+        w.draining();
+        w.refused("no reference".into());
+        assert_eq!(shows(&mut w, 7), None);
+        assert_eq!((w.end(), w.doubt()), (None, None));
     }
 
     #[test]
