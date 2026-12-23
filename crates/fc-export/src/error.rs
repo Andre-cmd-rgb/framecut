@@ -1,10 +1,12 @@
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use fc_media::MediaError;
 
 use crate::{ExportJob, Problem, ProblemKind};
 
-/// Why an export did not produce a file. Messages are for people; match on the variant.
+/// Why an export did not produce a file. Messages are for people, and say what is wrong before
+/// any path: the list of exports cuts off what doesn't fit. Match on the variant.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
     /// No working encoder for the preset on this machine. Nothing was written.
@@ -26,7 +28,7 @@ pub enum ExportError {
     Problems(Vec<Problem>),
     /// A picture or sound of a source couldn't be read while exporting. The message names the
     /// clip and the timeline time.
-    #[error("decoding {path}: {message}")]
+    #[error("{message} ({path})")]
     Decode { path: PathBuf, message: String },
     #[error("rendering: {0}")]
     Render(String),
@@ -35,7 +37,7 @@ pub enum ExportError {
     /// The file was written but doesn't match what was asked for; it was deleted.
     #[error("the written file failed validation: {0}")]
     Validation(String),
-    #[error("{path}: {source}")]
+    #[error("{}", not_written(.path, .source))]
     Io {
         path: PathBuf,
         #[source]
@@ -45,19 +47,29 @@ pub enum ExportError {
     Cancelled,
 }
 
-/// A disk that filled up while the export ran is said in words, before the long path.
 fn writing(e: &MediaError) -> String {
-    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
     match e {
-        MediaError::Io { path, source } if matches!(source.kind(), StorageFull | QuotaExceeded) => {
-            let folder = path.parent().unwrap_or(path);
-            format!(
-                "the disk is full: free some space or export to another one ({})",
-                folder.display()
-            )
-        }
+        MediaError::Io { path, source } => not_written(path, source),
         e => format!("writing: {e}"),
     }
+}
+
+/// Why the exported file at `path` couldn't be written, and what to do where that helps.
+fn not_written(path: &Path, source: &io::Error) -> String {
+    use io::ErrorKind::{
+        FileTooLarge, NotFound, PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull,
+    };
+    let what = match source.kind() {
+        StorageFull | QuotaExceeded => "the disk is full: free some space or export to another one",
+        FileTooLarge => "the file got too large for this disk: export to another one",
+        PermissionDenied | ReadOnlyFilesystem => {
+            "Framecut may not write to this folder: choose another one"
+        }
+        NotFound => "the folder is gone: connect its disk again or choose another one",
+        _ => return format!("{source} (writing {})", path.display()),
+    };
+    let folder = path.parent().unwrap_or(path);
+    format!("{what} ({})", folder.display())
 }
 
 fn lines(problems: &[Problem]) -> String {
@@ -93,21 +105,47 @@ mod tests {
     use std::io::{Error, ErrorKind};
 
     #[test]
-    fn a_full_disk_is_said_first() {
+    fn what_is_wrong_is_said_before_the_path() {
+        let path = || PathBuf::from("films").join("Trip.framecut-partial-1.mp4");
+        // The same from the writer and from what is done with the finished file.
         let failed = |kind| {
-            let path = PathBuf::from("films").join("Trip.framecut-partial-1.mp4");
-            ExportError::from(MediaError::Io {
-                path,
-                source: Error::from(kind),
-            })
-            .to_string()
+            let source = || Error::from(kind);
+            let written = ExportError::from(MediaError::Io {
+                path: path(),
+                source: source(),
+            });
+            let finished = ExportError::Io {
+                path: path(),
+                source: source(),
+            };
+            assert_eq!(written.to_string(), finished.to_string());
+            written.to_string()
         };
-        for full in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
-            assert_eq!(
-                failed(full),
-                "the disk is full: free some space or export to another one (films)"
-            );
+        for (kind, start) in [
+            (ErrorKind::StorageFull, "the disk is full: free some space"),
+            (
+                ErrorKind::QuotaExceeded,
+                "the disk is full: free some space",
+            ),
+            (ErrorKind::FileTooLarge, "the file got too large"),
+            (ErrorKind::PermissionDenied, "Framecut may not write"),
+            (ErrorKind::ReadOnlyFilesystem, "Framecut may not write"),
+            (ErrorKind::NotFound, "the folder is gone"),
+        ] {
+            let text = failed(kind);
+            assert!(text.starts_with(start), "{text}");
+            assert!(text.ends_with(" (films)"), "{text}");
         }
-        assert!(failed(ErrorKind::PermissionDenied).starts_with("writing: I/O error on films"));
+        let other = failed(ErrorKind::TimedOut);
+        assert!(other.starts_with("timed out (writing films"), "{other}");
+        let unread = ExportError::Decode {
+            path: path(),
+            message: "Coast at 00:12 can't be read".into(),
+        };
+        let text = unread.to_string();
+        assert!(
+            text.starts_with("Coast at 00:12 can't be read (films"),
+            "{text}"
+        );
     }
 }
