@@ -102,6 +102,8 @@ pub struct EditUi {
     limit: Option<String>,
     /// What the dragged edge or clip snapped to.
     pub(super) snapped: Option<Time>,
+    /// The heights of the strips for new tracks as they were last drawn.
+    pub(super) strips: (f32, f32),
     /// Counts changes of the above, for the lanes' key.
     pub(super) revision: u64,
     /// What the drag snaps to, collected when it starts.
@@ -150,6 +152,7 @@ impl EditUi {
         self.snapped = None;
         self.targets.clear();
         self.held_in = None;
+        self.strips = (0.0, 0.0);
         self.revision += 1;
     }
 

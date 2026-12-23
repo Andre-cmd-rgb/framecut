@@ -30,8 +30,9 @@ const NOTE_ROOM: (f32, f32) = (NAME_W + 10.0, 72.0);
 const EDGE_PX: f64 = 28.0;
 
 /// What decides what the pointer is over besides where it is: the page, the timeline's zoom
-/// and horizontal scroll, its vertical scroll, what is known of the media, and snapping.
-pub(super) type View = (Page, TimeScale, f32, u64, bool);
+/// and horizontal scroll, its vertical scroll, what is known of the media, snapping, and the
+/// top of the lanes in the window, which the strips for new tracks push down.
+pub(super) type View = (Page, TimeScale, f32, u64, bool, i32);
 
 /// Where the pointer is on the timeline panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,11 @@ impl Workspace {
         self.held_tool().is_some() || self.held_media().is_some()
     }
 
+    /// Where the lanes start in the window, whatever their vertical scroll.
+    pub(super) fn lanes_top(&self) -> i32 {
+        (f32::from(self.tl.lanes.get().top()) + self.tl.scroll_y).round() as i32
+    }
+
     pub(super) fn timeline_view(&self) -> View {
         let tl = &self.tl;
         (
@@ -99,6 +105,7 @@ impl Workspace {
             tl.scroll_y,
             self.library_rev,
             tl.snapping,
+            self.lanes_top(),
         )
     }
 
@@ -114,6 +121,12 @@ impl Workspace {
         };
         if was != view {
             self.timeline_drag_move(at, window.modifiers(), cx);
+        }
+        // Strips that come with this frame move the lanes under the pointer: it is looked at
+        // again with the next.
+        let strips = self.track_strips();
+        if std::mem::replace(&mut self.tl.edit.strips, strips) != strips {
+            window.request_animation_frame();
         }
     }
 

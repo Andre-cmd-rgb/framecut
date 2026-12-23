@@ -570,8 +570,9 @@ impl Workspace {
             .add(self.refused_cuts());
         h.add(self.focus_track())
             .add(self.tl.edit.renaming.as_ref().map(|r| r.track))
-            // What is held over the lanes follows a switch of snapping.
+            // What is held over the lanes follows a switch of snapping, and the lanes.
             .add(self.tl.snapping)
+            .add(self.holds_something().then(|| self.lanes_top()))
             // One that opens ends a drag, as the window is drawn.
             .add(self.overlay_focus().is_some());
     }
