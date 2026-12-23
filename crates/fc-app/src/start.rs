@@ -21,6 +21,30 @@ fn with_recent(recent: &[PathBuf], path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The list in the settings file, `there`, once this Framecut's went from `before` to `now`:
+/// what it opened since goes to the front and what it took off goes. What other running
+/// Framecuts opened stays.
+pub(crate) fn merged_recent(
+    before: &[PathBuf],
+    now: &[PathBuf],
+    there: &[PathBuf],
+) -> Vec<PathBuf> {
+    // The end of the list that is still in its old order was not opened since.
+    let as_before = |rest: &[PathBuf]| {
+        let mut before = before.iter();
+        rest.iter().all(|p| before.any(|b| b == p))
+    };
+    let opened = (0..now.len())
+        .find(|i| as_before(&now[*i..]))
+        .unwrap_or(now.len());
+    // A full list loses its last project to a new one, but then it doesn't get shorter.
+    let taken_off =
+        |p: &PathBuf| now.len() < before.len() && before.contains(p) && !now.contains(p);
+    let kept: Vec<PathBuf> = there.iter().filter(|p| !taken_off(p)).cloned().collect();
+    let opened = now[..opened].iter().rev();
+    opened.fold(kept, |list, p| with_recent(&list, p))
+}
+
 /// What the paths Framecut was started with ask for: a project to open, or files and folders to
 /// import. A project comes alone.
 fn asked_for(paths: Vec<PathBuf>) -> (Option<PathBuf>, Vec<PathBuf>) {
@@ -152,5 +176,28 @@ mod tests {
         assert!(!gone(&bad), "it is there");
         let away = dir.path().join("Disk").join("Trip.framecut");
         assert!(!gone(&away), "its disk may come back");
+    }
+
+    /// Every running Framecut has its own copy of the list and saves only what it changed.
+    #[test]
+    fn lists_of_several_framecuts_become_one() {
+        let list = |names: &str| -> Vec<PathBuf> {
+            names
+                .chars()
+                .map(|c| PathBuf::from(c.to_string()))
+                .collect()
+        };
+        let merged = |before, now, there| merged_recent(&list(before), &list(now), &list(there));
+        // Opened here, with others opened elsewhere.
+        assert_eq!(merged("ab", "cab", "xab"), list("cxab"));
+        assert_eq!(merged("ab", "dcab", "xab"), list("dcxab"));
+        assert_eq!(merged("abc", "cab", "xabc"), list("cxab"), "opened again");
+        assert_eq!(merged("", "a", "a"), list("a"), "opened in both");
+        // Taken off here: the others stay, and it stays off.
+        assert_eq!(merged("abc", "ac", "xbac"), list("xac"));
+        assert_eq!(merged("a", "", "a"), list(""));
+        // A full list: the last one falls off, unless another Framecut opened it just now.
+        assert_eq!(merged("abcdefgh", "iabcdefg", "abcdefgh"), list("iabcdefg"));
+        assert_eq!(merged("abcdefgh", "iabcdefg", "habcdefg"), list("ihabcdef"));
     }
 }

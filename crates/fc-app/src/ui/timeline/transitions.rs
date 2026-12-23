@@ -1,6 +1,8 @@
 //! Transitions on the timeline: selecting, adding and changing them. What fits where is worked
 //! out in [`crate::transitions`]; here it becomes edits, notices and marks.
 
+use std::collections::HashSet;
+
 use fc_core::{ClipId, Rounding};
 use fc_timeline::{Alignment, Edge, Edit, TransitionId, TransitionKind, TransitionSpec};
 use gpui::{Context, MouseDownEvent, Pixels, Point, Window};
@@ -297,9 +299,11 @@ impl Workspace {
         let with_linked = self.tl.linked;
         let seq = self.sequence();
         let cuts = target_cuts(seq, &self.selection, self.focus_track(), at, with_linked);
-        let edits = cuts
-            .into_iter()
-            .filter_map(|cut| seq.track_of(cut)?.transition_from(cut))
+        let cuts: HashSet<ClipId> = cuts.into_iter().collect();
+        let edits = seq
+            .tracks()
+            .flat_map(|t| t.transitions())
+            .filter(|tr| cuts.contains(&tr.from))
             .map(|tr| Edit::RemoveTransition {
                 transition: tr.id,
                 with_linked,

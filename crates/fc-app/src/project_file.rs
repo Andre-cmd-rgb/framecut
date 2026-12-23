@@ -8,6 +8,11 @@
 //! clean or already autosaved. It writes a recovery copy in the app's data folder and never
 //! overwrites the user's file behind their back.
 //!
+//! Text being typed into a title is no change yet: the project stays as it is until the text
+//! is committed. Autosave counts it like one ([`ProjectFile::typed`]) and the copy holds it as
+//! far as it was typed, so a crash doesn't take it; a copy with text the user took back goes
+//! or is written again.
+//!
 //! A recovery copy is named after the project and its identity ([`Project::id`]):
 //! `Trip-3f2a9c1b-5d7e-4f60-8a1b-2c3d4e5f6a7b.framecut`, so two untitled projects, two
 //! projects with the same name and two running Framecuts never share one. Its sidecar,
@@ -97,6 +102,11 @@ pub struct ProjectFile {
     path: Option<PathBuf>,
     name: String,
     generation: u64,
+    /// The text being typed and not committed, if any, with a number of its own like a
+    /// change's: always later than `generation`.
+    typing: Option<u64>,
+    /// The last number given to a change or to typed text. None is given twice.
+    latest: u64,
     saved: u64,
     autosaved: u64,
     /// The generation this project's own recovery copy holds: the copy this session's
@@ -122,6 +132,8 @@ impl ProjectFile {
             path: None,
             name: name.into(),
             generation: 0,
+            typing: None,
+            latest: 0,
             saved: 0,
             autosaved: 0,
             copy: None,
@@ -193,9 +205,37 @@ impl ProjectFile {
         self.generation
     }
 
+    /// What the project is now, the text being typed included: what a recovery copy written
+    /// now holds.
+    pub fn version(&self) -> u64 {
+        self.typing.unwrap_or(self.generation)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.latest += 1;
+        self.latest
+    }
+
     /// Records a change to the project.
     pub fn changed(&mut self) {
-        self.generation += 1;
+        self.generation = self.next();
+        if self.typing.is_some() {
+            self.typed();
+        }
+    }
+
+    /// Records a change to the text being typed, which is not in the project yet.
+    pub fn typed(&mut self) {
+        self.typing = Some(self.next());
+    }
+
+    /// Nothing is being typed any more: the text was committed ([`ProjectFile::changed`]
+    /// recorded that) or taken back. A copy that holds text taken back is to be replaced.
+    pub fn typing_ended(&mut self) {
+        self.typing = None;
+        if self.copy.is_some_and(|held| held > self.generation) {
+            self.autosaved = self.saved;
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -224,11 +264,21 @@ impl ProjectFile {
         self.last_save
     }
 
-    /// A recovery copy of `generation` was written at [`ProjectFile::autosave_path`]: the
-    /// file there is this project's own from now on.
-    pub fn autosaved(&mut self, generation: u64) {
-        self.autosaved = self.autosaved.max(generation);
-        self.copy = Some(generation);
+    /// A recovery copy of `version` was written at [`ProjectFile::autosave_path`]: the file
+    /// there is this project's own from now on.
+    pub fn autosaved(&mut self, version: u64) {
+        self.copy = Some(version);
+        self.autosaved = if version > self.generation && self.typing.is_none() {
+            // The text in it was taken back while it was written.
+            self.saved
+        } else {
+            self.autosaved.max(version)
+        };
+    }
+
+    /// Whether a copy of `version` holds text that is still being typed, which no save does.
+    fn holds_typing(&self, version: u64) -> bool {
+        self.typing.is_some() && version > self.generation
     }
 
     /// Whether the file at [`ProjectFile::autosave_path`] is this project's own recovery copy
@@ -243,8 +293,13 @@ impl ProjectFile {
     /// is newer than the last save (changes autosaved while the save was written), and when
     /// the project has no copy of its own.
     pub fn take_saved_copy(&mut self) -> bool {
+        // Text in it that was taken back is nobody's.
+        let newest = match self.typing {
+            Some(_) => u64::MAX,
+            None => self.generation,
+        };
         match self.copy {
-            Some(held) if held <= self.saved => {
+            Some(held) if held.min(newest) <= self.saved => {
                 self.copy = None;
                 true
             }
@@ -257,14 +312,22 @@ impl ProjectFile {
     /// project's own copy is forgotten: true if it had one, for the caller to delete. Changes
     /// made after this get a copy again.
     pub fn take_copy(&mut self) -> bool {
-        self.declined = Some(self.generation);
-        self.autosaved = self.autosaved.max(self.generation);
+        self.declined = Some(self.version());
+        self.autosaved = self.autosaved.max(self.version());
         self.copy.take().is_some()
     }
 
-    /// Whether the user gave up ("Don't Save") the project as it was at `generation`.
-    pub fn declined(&self, generation: u64) -> bool {
-        self.declined.is_some_and(|given_up| generation <= given_up)
+    /// The project stays open after "Don't Save": what was to take its place wasn't chosen or
+    /// can't be read. The changes given up for that are owed a copy again.
+    pub fn keep(&mut self) {
+        if self.declined.take() == Some(self.version()) {
+            self.autosaved = self.saved;
+        }
+    }
+
+    /// Whether the user gave up ("Don't Save") the project as it was at `version`.
+    pub fn declined(&self, version: u64) -> bool {
+        self.declined.is_some_and(|given_up| version <= given_up)
     }
 
     /// The project's recovery copy is no longer at its [`ProjectFile::autosave_path`] (the
@@ -275,9 +338,9 @@ impl ProjectFile {
         self.autosaved = self.saved;
     }
 
-    /// Unsaved changes that no recovery copy holds yet.
+    /// Unsaved changes, or text being typed, that no recovery copy holds yet.
     pub fn needs_autosave(&self) -> bool {
-        self.is_dirty() && self.generation > self.autosaved
+        (self.is_dirty() || self.typing.is_some()) && self.version() > self.autosaved
     }
 
     /// `Trip* — Framecut` with unsaved changes, `Trip — Framecut` without.
@@ -643,10 +706,10 @@ pub fn record_save(
     }
 }
 
-/// An autosave of `file` as it was at `generation` finished writing the project at `wrote`
-/// to `copy`, in `session`; `own` is where the project's recovery copy goes now. The user
-/// went on working while it was written, so what happened meanwhile decides what the copy
-/// is:
+/// An autosave of `file` as it was at `version` finished writing the project at `wrote`, with
+/// the text being typed then, to `copy`, in `session`; `own` is where the project's recovery
+/// copy goes now. The user went on working while it was written, so what happened meanwhile
+/// decides what the copy is:
 ///
 /// - Not there as written (a save deleted the copy it replaced, another running Framecut
 ///   moved it aside): nothing is recorded, and the changes still need a copy.
@@ -654,13 +717,14 @@ pub fn record_save(
 /// - The project was saved under another name: the copy goes if that save holds it, else it
 ///   stays under the old name for the next launch to offer, and the project needs a new one.
 /// - Otherwise it is the project's own copy from now on, deleted at once if a save that
-///   finished meanwhile holds everything in it.
+///   finished meanwhile holds everything in it, or if all it holds besides was typed text
+///   that is taken back by now.
 ///
-/// Returns whether the changes up to `generation` are safe now: in the copy, or in a saved
-/// file that holds all of it.
+/// Returns whether the changes up to `version` are safe now: in the copy, or in a saved file
+/// that holds all of it.
 pub fn record_autosave(
     file: &mut ProjectFile,
-    generation: u64,
+    version: u64,
     copy: &Path,
     wrote: Snapshot,
     own: Option<&Path>,
@@ -670,11 +734,13 @@ pub fn record_autosave(
         return false;
     }
     // Revisions only grow while a project is open, so a later save of it holds the copy,
-    // also a Save As that gave the file another identity.
-    let saved = file
-        .last_save()
-        .is_some_and(|s| s.revision >= wrote.revision);
-    if file.declined(generation) {
+    // also a Save As that gave the file another identity. Text is no revision until it is
+    // committed.
+    let saved = !file.holds_typing(version)
+        && file
+            .last_save()
+            .is_some_and(|s| s.revision >= wrote.revision);
+    if file.declined(version) {
         remove_recovery(copy);
         return false;
     }
@@ -684,19 +750,26 @@ pub fn record_autosave(
         }
         return saved;
     }
-    file.autosaved(generation);
-    if saved && file.take_saved_copy() {
+    file.autosaved(version);
+    if file.take_saved_copy() {
         remove_recovery(copy);
     }
     true
 }
 
-/// After an autosave that failed: the copy it was to replace, at `copy`, is still the
-/// project's own, and a save that ended while it was being written left it alone
-/// ([`record_save`]). It goes now if that save holds everything in it.
-pub fn remove_saved_copy(file: &mut ProjectFile, copy: &Path, session: &str) {
-    if let Some(saved) = file.last_save()
-        && file.take_saved_copy()
+/// The project's own copy, at `copy`, goes if the saved file holds everything in it. After an
+/// autosave that failed (the copy it was to replace is still there, and a save that ended
+/// meanwhile left it alone, see [`record_save`]), and when typed text is taken back, which may
+/// have been all the copy held besides. `now` is the open project.
+pub fn remove_saved_copy(file: &mut ProjectFile, copy: &Path, now: Snapshot, session: &str) {
+    // Without unsaved changes the file holds the project as it is now. Its revision can be
+    // newer than the last save's: it also counts what the catalog filled in.
+    let saved = match file.is_dirty() {
+        true => file.last_save(),
+        false => Some(now),
+    };
+    if file.take_saved_copy()
+        && let Some(saved) = saved
         && read_sidecar(copy).is_some_and(|s| save_holds(&s, saved, saved.id, session))
     {
         remove_recovery(copy);
@@ -785,6 +858,39 @@ pub fn move_recovery(from: &Path, to: &Path) -> std::io::Result<()> {
         ),
         (from_sidecar, to_sidecar),
     ])
+}
+
+/// `aside` was just moved aside from the name `copy`. If the session that wrote it is still
+/// running (the project is open in two Framecuts, and each autosave finds the other's copy),
+/// the copies of the project it wrote before, moved aside earlier, hold nothing it doesn't:
+/// they are deleted, or one would be left behind at every autosave. Copies of sessions that
+/// ended all stay for the user to decide about.
+pub fn drop_older_asides(copy: &Path, aside: &Path) {
+    let (Some(dir), Some(newest)) = (copy.parent(), read_sidecar(aside)) else {
+        return;
+    };
+    let Some(id) = newest.project_id else {
+        return;
+    };
+    if !aside.is_file() || !session_is_running(dir, &newest.session) {
+        return;
+    }
+    let newest_is = Snapshot {
+        id,
+        revision: newest.revision,
+    };
+    let prefix = format!("{}.recovered-", name_of(copy));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let named = entry.file_name().to_string_lossy().starts_with(&prefix)
+            && path.extension().is_some_and(|e| e == EXTENSION);
+        if named
+            && path != aside
+            && read_sidecar(&path).is_some_and(|s| save_holds(&s, newest_is, id, &newest.session))
+        {
+            remove_recovery(&path);
+        }
+    }
 }
 
 /// Brings a discarded copy and its sidecar back under their names. A copy that took the
@@ -1601,6 +1707,20 @@ mod tests {
         // With a copy of its own: forgotten, for the caller to delete.
         f.autosaved(f.generation());
         assert!(f.take_copy() && !f.has_copy() && !f.needs_autosave());
+        // It stays open after all: nothing was chosen to open instead.
+        f.keep();
+        assert!(f.needs_autosave() && !f.declined(f.generation()));
+        f.autosaved(f.generation());
+        f.keep();
+        assert!(!f.needs_autosave() && f.has_copy(), "nothing was given up");
+        // Saved while the other project was being chosen.
+        f.take_copy();
+        let path = PathBuf::from("/films/Trip.framecut");
+        let on_disk = DiskVersion::of(b"");
+        let wrote = Snapshot::of(&crate::demo::empty());
+        f.saved(f.generation(), path, on_disk, wrote);
+        f.keep();
+        assert!(!f.needs_autosave());
     }
 
     /// Autosave writes on a background thread while the user goes on working. When the
@@ -1681,7 +1801,7 @@ mod tests {
         autosave_copy(&project, &own, Some(&trip), "Trip", NOW);
         file.autosaved(g);
         let (newer, _) = edit(&mut file, &mut project);
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert!(own.exists() && file.has_copy(), "nothing saved it yet");
         record_save(
             &mut file,
@@ -1692,7 +1812,7 @@ mod tests {
             copies_while_writing(&autosave),
         );
         assert!(own.exists() && file.has_copy());
-        remove_saved_copy(&mut file, &own, NOW);
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
         assert!(!own.exists() && !file.has_copy());
         assert!(file.needs_autosave(), "the newer edit is owed a copy");
         let at = Snapshot::of(&project);
@@ -1796,6 +1916,169 @@ mod tests {
         assert!(!cut_own.exists() && !sidecar_path(&cut_own).exists());
     }
 
+    /// Text being typed is owed a copy like a change, but is none: the project is as clean as
+    /// before. A copy with it goes once a file holds the committed text, or it is taken back.
+    #[test]
+    fn typed_text_is_autosaved_until_it_is_committed_or_taken_back() {
+        let dir = TempDir::new("typing");
+        let autosave = dir.path().join("Autosave");
+        let trip = dir.path().join("Trip.framecut");
+        let mut project = crate::demo::demo().project;
+        let id = project.id();
+        let mut file = ProjectFile::loaded(trip.clone(), v());
+        let own = file.autosave_path(&autosave, id);
+        // An autosave asked for when the file was at `version`, ending now.
+        let ends = |file: &mut ProjectFile, version, project: &Project| {
+            autosave_copy(project, &own, Some(&trip), "Trip", NOW);
+            record_autosave(file, version, &own, Snapshot::of(project), Some(&own), NOW)
+        };
+        let autosave_now = |file: &mut ProjectFile, project: &Project| {
+            let version = file.version();
+            ends(file, version, project)
+        };
+        let save = |file: &mut ProjectFile, generation, project: &Project, copies| {
+            let at = (Snapshot::of(project), id);
+            record_save(file, generation, trip.clone(), v(), at, copies);
+        };
+        let offered = || list_recoveries(&autosave, "the next launch").len();
+
+        // Typed into a project that has no changes, and typed on after the first copy.
+        file.typed();
+        assert!(file.needs_autosave() && !file.is_dirty());
+        assert!(autosave_now(&mut file, &project));
+        assert!(own.exists() && !file.needs_autosave() && !file.is_dirty());
+        file.typed();
+        assert!(file.needs_autosave());
+        assert!(autosave_now(&mut file, &project));
+        // Taken back: the file as it was opened holds all there is.
+        file.typing_ended();
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
+        assert_eq!(
+            (offered(), own.exists(), file.has_copy()),
+            (0, false, false)
+        );
+        assert!(!file.needs_autosave() && !file.is_dirty());
+
+        // Taken back while the copy is written.
+        file.typed();
+        let asked = file.version();
+        file.typing_ended();
+        assert!(ends(&mut file, asked, &project));
+        assert_eq!((offered(), file.has_copy()), (0, false));
+
+        // Committed, then saved.
+        file.typed();
+        assert!(autosave_now(&mut file, &project));
+        file.changed();
+        let _ = project.add_media("C:/x.mov");
+        file.typing_ended();
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
+        assert!(own.exists(), "the text is in no file yet");
+        assert!(file.needs_autosave() && file.is_dirty());
+        let generation = file.generation();
+        save(&mut file, generation, &project, copies(&autosave));
+        assert_eq!((offered(), file.has_copy()), (0, false));
+
+        // Typed since that save, whose revision the project still has: the save doesn't hold
+        // the text, whether it or the autosave ends last.
+        file.typed();
+        assert!(autosave_now(&mut file, &project));
+        assert!(own.exists() && !file.needs_autosave());
+        save(&mut file, generation, &project, copies(&autosave));
+        assert!(own.exists() && file.has_copy());
+        // Something else changes under the typing.
+        file.changed();
+        let _ = project.add_media("C:/y.mov");
+        assert!(file.needs_autosave());
+        assert!(autosave_now(&mut file, &project));
+        let generation = file.generation();
+        save(&mut file, generation, &project, copies(&autosave));
+        assert!(own.exists() && file.has_copy(), "the text is only here");
+        file.typing_ended();
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
+        assert_eq!((offered(), file.has_copy()), (0, false));
+
+        // Taken back over unsaved changes: they get a copy without the text, also when the
+        // one with it was still being written, and a save takes either.
+        for late in [false, true] {
+            file.changed();
+            let _ = project.add_media("C:/z.mov");
+            assert!(autosave_now(&mut file, &project));
+            file.typed();
+            let asked = file.version();
+            if late {
+                file.typing_ended();
+                assert!(ends(&mut file, asked, &project));
+            } else {
+                assert!(ends(&mut file, asked, &project));
+                file.typing_ended();
+                remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
+            }
+            assert!(own.exists() && file.has_copy());
+            assert!(file.needs_autosave(), "late: {late}");
+            let generation = file.generation();
+            save(&mut file, generation, &project, copies(&autosave));
+            assert_eq!((offered(), file.has_copy()), (0, false), "late: {late}");
+            assert!(!file.needs_autosave());
+        }
+
+        // Saved under another name while a copy with typed text is written: the save holds
+        // the project, not the text. The copy stays, and one under the new name follows.
+        file.typed();
+        let (asked, generation) = (file.version(), file.generation());
+        let cut = dir.path().join("Cut.framecut");
+        let at = Snapshot::of(&project);
+        let as_cut = (snap(ProjectId::new(), at.revision), id);
+        let writing = copies_while_writing(&autosave);
+        record_save(&mut file, generation, cut, v(), as_cut, writing);
+        autosave_copy(&project, &own, Some(&trip), "Trip", NOW);
+        let new = file.autosave_path(&autosave, as_cut.0.id);
+        assert!(!record_autosave(
+            &mut file,
+            asked,
+            &own,
+            at,
+            Some(&new),
+            NOW
+        ));
+        assert!(own.exists() && file.needs_autosave() && !file.has_copy());
+    }
+
+    /// The catalog fills in what it measured after a save, which counts as a revision but not
+    /// as a change to save. A copy with text that is taken back then still goes.
+    #[test]
+    fn taken_back_text_leaves_no_copy_after_the_catalog_filled_something_in() {
+        let dir = TempDir::new("typing-catalog");
+        let trip = dir.path().join("Trip.framecut");
+        let mut project = crate::demo::demo().project;
+        let media = project.add_media("C:/x.mov");
+        let mut file = ProjectFile::loaded(trip.clone(), v());
+        let own = file.autosave_path(dir.path(), project.id());
+        file.changed();
+        let at = Snapshot::of(&project);
+        let generation = file.generation();
+        let copies = copies(dir.path());
+        record_save(&mut file, generation, trip, v(), (at, at.id), copies);
+
+        project.media_mut(media).unwrap().duration = Some(fc_core::Time::from_secs_int(8));
+        file.typed();
+        let (version, wrote) = (file.version(), Snapshot::of(&project));
+        autosave_copy(&project, &own, None, "Trip", NOW);
+        assert!(record_autosave(
+            &mut file,
+            version,
+            &own,
+            wrote,
+            Some(&own),
+            NOW
+        ));
+        assert!(own.exists() && file.has_copy() && !file.is_dirty());
+        file.typing_ended();
+        remove_saved_copy(&mut file, &own, Snapshot::of(&project), NOW);
+        assert!(!own.exists() && !file.has_copy());
+        assert!(list_recoveries(dir.path(), "the next launch").is_empty());
+    }
+
     /// The last write of a session, when Framecut quits, waits for an autosave in progress,
     /// and no autosave that started earlier with an older project runs after it.
     #[test]
@@ -1883,6 +2166,47 @@ mod tests {
         set_modified(&lock, SystemTime::now() - Duration::from_secs(3600));
         assert_eq!(names(list_recoveries(tmp.path(), NOW)), ["Wedding"]);
         assert!(lock.exists() && session_is_running(tmp.path(), other));
+    }
+
+    /// One project open in two Framecuts, both autosaving: each moves the other's copy aside
+    /// every time. Of a running session's copies only the newest stays; an ended session's,
+    /// and those of other projects, are never touched.
+    #[test]
+    fn copies_of_a_running_session_do_not_pile_up() {
+        let tmp = TempDir::new("two-running");
+        let mut project = crate::demo::demo().project;
+        let copy = tmp.path().join("Trip.framecut");
+        let now = UNIX_EPOCH + Duration::from_secs(1_797_516_720);
+        let other = "1797516720000-4242";
+        let lock = lock_session(tmp.path(), other).unwrap();
+        let mut move_aside = |session: &str, change: bool| {
+            if change {
+                project.add_sequence("Another", fc_core::FrameRate::FPS_24);
+            }
+            autosave_copy(&project, &copy, None, "Trip", session);
+            let aside = free_aside_path(&copy, now);
+            move_recovery(&copy, &aside).unwrap();
+            drop_older_asides(&copy, &aside);
+            aside
+        };
+        let ended = [move_aside(EARLIER, false), move_aside(EARLIER, true)];
+        let elsewhere = tmp.path().join("Trip.recovered-1.framecut");
+        autosave_copy(&crate::demo::empty(), &elsewhere, None, "Trip", other);
+
+        let mut last = move_aside(other, true);
+        for _ in 0..3 {
+            let newer = move_aside(other, true);
+            assert!(newer.exists() && written_by(&newer, other));
+            assert!(!last.exists() && !sidecar_path(&last).exists());
+            last = newer;
+        }
+        assert!(ended.iter().all(|c| c.exists() && written_by(c, EARLIER)));
+        assert!(elsewhere.exists(), "another project's");
+
+        // Once it ended, everything it left is the user's to decide about.
+        drop(lock);
+        move_aside(other, true);
+        assert!(last.exists());
     }
 
     /// Moving a copy aside, discarding one and bringing one back never replace another

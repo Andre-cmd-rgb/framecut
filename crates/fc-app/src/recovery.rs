@@ -188,6 +188,7 @@ impl Workspace {
         let aside = project_file::free_aside_path(copy, SystemTime::now());
         match project_file::move_recovery(copy, &aside) {
             Ok(()) => {
+                project_file::drop_older_asides(copy, &aside);
                 if let Some(row) = row {
                     row.recovery.copy = aside;
                 }
@@ -262,6 +263,8 @@ impl Workspace {
             let result = reading.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.open_task = None;
+                // Text typed meanwhile is a change too.
+                this.commit_title_draft(cx);
                 match result {
                     Ok(opened) if (this.file.id(), this.file.generation()) == before => {
                         this.finish_restore(recovery, opened, window, cx)
@@ -273,7 +276,10 @@ impl Workspace {
                             this.finish_restore(recovery, opened, window, cx)
                         }),
                     ),
-                    Err(e) => this.restore_failed(&recovery, &e.to_string(), cx),
+                    Err(e) => {
+                        this.stay_open(cx);
+                        this.restore_failed(&recovery, &e.to_string(), cx)
+                    }
                 }
             });
         }));

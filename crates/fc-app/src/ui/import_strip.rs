@@ -14,6 +14,7 @@ use gpui::{AnyElement, Context, FontWeight, Role, div, prelude::*, px};
 use crate::icons::Icon;
 use crate::imports::{ImportFailure, ImportProgress, Purpose};
 use crate::theme::Theme;
+use crate::ui::focus::Scrolls;
 use crate::ui::{TEXT_SMALL, TEXT_XS, button, icon_button, tooltip};
 use crate::workspace::Workspace;
 
@@ -228,6 +229,7 @@ impl Workspace {
                             .id("import-failures")
                             .max_h(px(FAILURES_H))
                             .overflow_y_scroll()
+                            .scrolls_to_controls(&self.bin.failures_scroll)
                             .flex()
                             .flex_col()
                             .pb_1()

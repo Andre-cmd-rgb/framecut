@@ -19,7 +19,7 @@ use fc_media::{ProviderRegistry, VideoStreamInfo};
 use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
-    Clip, Created, Edit, EditError, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
+    Clip, Created, Edit, EditError, LinkGroup, NO_MEDIA, Project, Sequence, TrackFlags, TrackKind,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
@@ -331,6 +331,8 @@ pub struct Workspace {
     pub(crate) after_saves: Option<Then>,
     pub(crate) window_title: String,
     pub(crate) settings_path: Option<PathBuf>,
+    /// The settings as this Framecut last read or wrote them.
+    settings_known: Settings,
     /// What is known of the graphics device and the sound output.
     pub(crate) devices: Devices,
     pub(crate) playback_events: PlaybackEvents,
@@ -658,6 +660,7 @@ impl Workspace {
             after_saves: None,
             window_title: String::new(),
             settings_path: init.settings_path,
+            settings_known: Settings::default(),
             devices: Devices::default(),
             playback_events,
             timeline_transport: playback.timeline,
@@ -689,6 +692,7 @@ impl Workspace {
             safe_guides: init.settings.safe_guides,
             decode_detail: None,
         };
+        ws.settings_known = ws.settings();
         ws.note_surface();
         ws.set_on_screen(window.visibility().is_visible(), cx);
         ws.reload_timeline_program();
@@ -1219,18 +1223,26 @@ impl Workspace {
         }
     }
 
-    pub fn save_settings(&self) {
+    fn settings(&self) -> Settings {
+        // JSON holds text only: a project whose path isn't text is not remembered.
+        let recent = self.bin.recent.iter().filter(|p| p.to_str().is_some());
+        Settings {
+            layout: self.layout,
+            crash_dumps: self.crash_dumps,
+            export: self.deliver.choices(),
+            recent: recent.cloned().collect(),
+            waveforms: self.waves.on,
+            safe_guides: self.safe_guides,
+        }
+    }
+
+    /// Saves what the user changed since the last time.
+    pub fn save_settings(&mut self) {
         if let Some(path) = &self.settings_path {
-            let settings = Settings {
-                layout: self.layout,
-                crash_dumps: self.crash_dumps,
-                export: self.deliver.choices(),
-                recent: self.bin.recent.clone(),
-                waveforms: self.waves.on,
-                safe_guides: self.safe_guides,
-            };
-            if let Err(e) = settings.save(path) {
-                log::warn!("cannot save settings to {}: {e}", path.display());
+            let settings = self.settings();
+            match settings.save(path, &self.settings_known) {
+                Ok(()) => self.settings_known = settings,
+                Err(e) => log::warn!("cannot save settings to {}: {e}", path.display()),
             }
         }
     }
@@ -1351,6 +1363,17 @@ impl Workspace {
         if self.page == page {
             return;
         }
+        // A key changed the page while the mouse holds something: it would be dropped out of
+        // sight. A value a held key changes is made, as with anything else that happens then.
+        self.end_key_steps(cx);
+        self.cancel_drag(cx);
+        self.cancel_level(cx);
+        if self.scrubbing_source {
+            self.end_source_scrub();
+        }
+        if self.divider_drag.take().is_some() {
+            self.save_settings();
+        }
         let before = self.effective_viewer();
         self.page = page;
         if self.effective_viewer() != before {
@@ -1383,6 +1406,9 @@ impl Workspace {
             self.source_transport.seek(Time::ZERO);
         }
         self.verify_when_opened(id);
+        // One selection at a time: `Del` after a click here isn't about the clip selected on
+        // the timeline before.
+        self.selection.clear();
         self.set_viewer_mode(ViewerMode::Source, cx);
         cx.notify();
     }
@@ -1773,7 +1799,10 @@ impl Workspace {
                 transition,
                 with_linked,
             },
-            TimelineSelection::None | TimelineSelection::EditPoint { .. } => return,
+            TimelineSelection::None | TimelineSelection::EditPoint { .. } => {
+                self.say_nothing_to_delete(cx);
+                return;
+            }
         };
         if self.apply_edit(edit, cx).is_some() {
             self.selection.clear();
@@ -1793,10 +1822,19 @@ impl Workspace {
             .map(|clip| Edit::RippleDelete { clip, with_linked })
             .collect();
         let Some(edit) = one_step(edits) else {
+            self.say_nothing_to_delete(cx);
             return;
         };
         if self.apply_edit(edit, cx).is_some() {
             self.selection.clear();
+        }
+    }
+
+    fn say_nothing_to_delete(&mut self, cx: &mut Context<Self>) {
+        // Held on, the key had something to delete before.
+        if !self.held_keys.holds_delete() {
+            let text = "Select the clips to delete on the timeline first";
+            self.show_message(text, true, cx);
         }
     }
 
@@ -1851,8 +1889,15 @@ impl Workspace {
         } else {
             width / 2.0
         };
-        self.tl.scale.zoom_around(factor, anchor);
+        self.zoom_timeline(factor, anchor, width);
         cx.notify();
+    }
+
+    /// Zooms the timeline, `width` wide, around `anchor`: out until all of the film shows.
+    pub(crate) fn zoom_timeline(&mut self, factor: f64, anchor: f64, width: f64) {
+        let film = self.sequence().duration();
+        let narrowest = self.tl.scale.narrowest(film, width);
+        self.tl.scale.zoom_around(factor, anchor, narrowest);
     }
 
     pub fn zoom_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -2001,24 +2046,21 @@ impl Workspace {
 
 /// `clips` in order, without repeats and, when `linked`, with one clip per link group: an edit
 /// with `with_linked` acts on the whole group, and naming a partner again would be refused.
+/// One pass over the timeline however many there are.
 pub fn one_per_group(
     seq: &Sequence,
     linked: bool,
     clips: impl IntoIterator<Item = ClipId>,
 ) -> Vec<ClipId> {
-    let mut seen: Vec<ClipId> = Vec::new();
-    let mut out = Vec::new();
-    for id in clips {
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id);
-        if linked {
-            seen.extend(seq.linked(id));
-        }
-        out.push(id);
-    }
-    out
+    let mut clips: Vec<ClipId> = clips.into_iter().collect();
+    let there = seq.clips_of(if linked { &clips } else { &[] });
+    let group_of: HashMap<ClipId, LinkGroup> =
+        (there.iter().filter_map(|(_, c)| Some((c.id, c.link?)))).collect();
+    let (mut seen, mut groups) = (HashSet::new(), HashSet::new());
+    clips.retain(|id| {
+        seen.insert(*id) && group_of.get(id).is_none_or(|group| groups.insert(*group))
+    });
+    clips
 }
 
 /// `edits` as one undo step: the edit itself when there is one, a batch for more.
@@ -2088,6 +2130,24 @@ mod tests {
         assert!(project.undo());
         assert_eq!(project.to_json().unwrap(), before, "one undo restores all");
         assert!(one_step(Vec::new()).is_none());
+    }
+
+    /// Thousands of selected clips are gone through once.
+    #[test]
+    fn many_clips_are_named_in_one_pass() {
+        let all = |seq: &Sequence| -> Vec<ClipId> {
+            seq.tracks().flat_map(|t| t.clips()).map(|c| c.id).collect()
+        };
+        crate::testing::assert_linear(500, |shots| {
+            let film = crate::testing::long_film(shots);
+            let seq = film.sequence(0).unwrap();
+            let clips = all(seq);
+            let began = std::time::Instant::now();
+            let named = one_per_group(seq, true, clips.iter().copied());
+            let took = began.elapsed();
+            assert_eq!(named, clips[..shots]);
+            took
+        });
     }
 
     #[test]
