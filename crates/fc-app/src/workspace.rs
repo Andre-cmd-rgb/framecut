@@ -1341,6 +1341,10 @@ impl Workspace {
         if self.page == page {
             return;
         }
+        // A key changed the page while the mouse holds something: it would be dropped out of
+        // sight.
+        self.cancel_drag(cx);
+        self.cancel_level(cx);
         let before = self.effective_viewer();
         self.page = page;
         if self.effective_viewer() != before {
