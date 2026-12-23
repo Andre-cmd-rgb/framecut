@@ -535,6 +535,9 @@ pub enum RunError {
     /// More live runs than the ledger allows, even with the shortest queue. The engine
     /// reports overload and offers a cached range or a lighter proxy.
     Overload { live: u16 },
+    /// Pictures decoded before, and not let go of yet, hold the surfaces its decoder needs. Not
+    /// a failure: ask again once some were.
+    Crowded,
     /// The run failed twice this epoch.
     Failed {
         clip: ClipId,
@@ -557,6 +560,9 @@ impl fmt::Display for RunError {
                     f,
                     "{live} layers need more decoders than this machine allows now"
                 )
+            }
+            RunError::Crowded => {
+                f.write_str("the pictures still in use leave no room for another decoder")
             }
             RunError::Failed { clip, time, error } => {
                 write!(f, "{clip} at {time}: {error}")
@@ -1414,7 +1420,8 @@ impl CursorPool {
     }
 
     /// Room for one more session: the surfaces it is charged. Evicts idle sessions first; a
-    /// `live` need may also evict prepared ones and then shortens the queue to its minimum.
+    /// `live` need may also evict prepared ones, then shortens the queue to its minimum, and
+    /// last has the decoders of other live runs opened again smaller.
     fn room(&mut self, live: bool) -> Result<u16, RunError> {
         self.frames.sweep();
         loop {
@@ -1443,10 +1450,42 @@ impl CursorPool {
                 self.queue = self.queue.min(floor);
                 return Ok(held);
             }
+            let live = self.live.len() as u16;
+            if self.limits.queue_depth(live, self.wanted).is_some() {
+                if self.share_out(live) {
+                    return self.room(true);
+                }
+                if self.orphans() > 0 {
+                    return Err(RunError::Crowded);
+                }
+            }
         }
         Err(RunError::Overload {
             live: self.live.len() as u16,
         })
+    }
+
+    /// Decoders opened while fewer runs were live may hold more surfaces than each can have now,
+    /// and can't shrink. Closes those: they open again as they are asked for, with their share.
+    /// Returns whether there were any.
+    fn share_out(&mut self, live: u16) -> bool {
+        // Besides the pictures on screen and the ones being decoded.
+        let free = self.limits.max_extra_surfaces.saturating_sub(2 * live);
+        let least = self.limits.min_queue_frames;
+        let queue = (free / live.max(1))
+            .saturating_sub(self.limits.held_per_run(0))
+            .clamp(least, self.wanted.max(least));
+        let share = self.limits.held_per_run(queue);
+        let before = self.sessions.len();
+        while let Some(i) = self
+            .sessions
+            .iter()
+            .position(|s| s.state != State::Opening && s.held > share)
+        {
+            self.evict(i);
+        }
+        self.queue = queue;
+        self.sessions.len() < before
     }
 
     fn resize_queue(&mut self) {
@@ -1580,8 +1619,8 @@ pub fn open_run(
 
 /// Decodes `slot`'s resolved requests and seals it: reserves its runs, then fills each
 /// pending picture from its run's session. Requests already decoded are kept, so after
-/// [`RunError::Opening`] (wait for the opener's reply, accept it) calling again finishes the
-/// slot. Other run errors are recorded in the slot (the picture fails, [`Slot::error`] says
+/// [`RunError::Opening`] (wait for the opener's reply, accept it) or [`RunError::Crowded`] (let
+/// go of earlier slots) calling again finishes the slot. Other run errors are recorded in the slot (the picture fails, [`Slot::error`] says
 /// why) and decoding goes on.
 pub fn decode_slot(
     slot: &mut Slot,
@@ -1619,7 +1658,9 @@ pub(crate) fn decode_slot_with(
         };
         match pool.picture_with(&request, source, providers, control, i == 0, report) {
             Ok(picture) => slot.pictures[i] = PictureState::Ready(picture),
-            Err(e @ (RunError::Opening(_) | RunError::Cancelled)) => return Err(e),
+            Err(e @ (RunError::Opening(_) | RunError::Crowded | RunError::Cancelled)) => {
+                return Err(e);
+            }
             Err(e) => {
                 let message: Arc<str> = Arc::from(e.to_string());
                 slot.note_error(|| message.to_string());

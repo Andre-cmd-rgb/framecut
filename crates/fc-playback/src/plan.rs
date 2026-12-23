@@ -248,6 +248,15 @@ impl Slot {
         })
     }
 
+    /// Seals the slot without the pictures it still misses.
+    pub(crate) fn fail_pending(&mut self, error: &str) {
+        let pending = |p: &&mut PictureState| matches!(p, PictureState::Pending);
+        for picture in self.pictures.iter_mut().filter(pending) {
+            *picture = PictureState::Failed(Arc::from(error));
+        }
+        self.note_error(|| error.to_string());
+    }
+
     /// Records the first problem only.
     pub(crate) fn note_error(&mut self, error: impl FnOnce() -> String) {
         if self.error.is_none() {

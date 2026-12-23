@@ -1814,6 +1814,47 @@ fn live_reservations_protect_later_requests_and_drop_the_farthest_preparation() 
     assert_eq!(shown(&slot, &slot.layers[0].a), Some((1, 240)));
 }
 
+/// Decoders opened while fewer layers showed hold more surfaces each than there are when all
+/// of them do. They make room: no layer is left out that fits.
+#[test]
+fn a_layer_more_finds_room_beside_the_ones_before_it() {
+    let limits = CompositionLimits::STARTING;
+    for (rate, queue) in [(FrameRate::FPS_24, 8), (FrameRate::FPS_60, 18)] {
+        let mut tl = Tl::new(rate, 4);
+        for t in 0..4 {
+            let m = tl.file(["a.mov", "b.mov", "c.mov", "d.mov"][t], Time::ZERO);
+            let clip = tl.place(t, m, 100, 10 * t as i64, 100);
+            tl.opacity(clip, Opacity::new(0.5));
+        }
+        let program = tl.program();
+        let (providers, _) = tl.providers();
+        let mut pool = CursorPool::new(limits, queue, prefs());
+        let mut sources = Sources::new(Resolve::Original);
+        let mut eval = Evaluator::new(&program);
+        let mut on_screen = program.slot();
+        for (epoch, n) in (1..).zip([5, 15, 25, 35, 36, 5, 35]) {
+            pool.begin(program.id(), epoch);
+            let mut slot = program.slot();
+            produce(
+                &mut eval,
+                &mut sources,
+                &mut pool,
+                &tl.names,
+                &providers,
+                &mut slot,
+                n,
+                epoch,
+            );
+            assert_eq!(slot.error, None, "frame {n} at {rate:?}: {pool:#?}");
+            assert_eq!(slot.requests.len(), 4.min(n as usize / 10 + 1));
+            assert!(pool.held_surfaces() <= u32::from(limits.max_extra_surfaces));
+            assert!(pool.sessions() <= usize::from(limits.max_sessions));
+            on_screen = slot;
+        }
+        drop(on_screen);
+    }
+}
+
 #[test]
 fn the_ledger_stays_within_its_ceilings() {
     let limits = CompositionLimits::UNDER_PRESSURE;

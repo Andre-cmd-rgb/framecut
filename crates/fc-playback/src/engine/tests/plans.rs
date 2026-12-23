@@ -1107,6 +1107,46 @@ fn a_constrained_machine_queues_fewer_frames_and_shows_the_same() {
     }
 }
 
+/// Four translucent files, one more every second: by the last, the decoders opened first hold
+/// more surfaces than their share, and so do the frames waiting to be shown.
+fn more_and_more() -> Tl {
+    let mut tl = Tl::new(4);
+    for (t, name) in ["a.mov", "b.mov", "c.mov", "d.mov"].iter().enumerate() {
+        let from = 60 * t as i64;
+        let clip = tl.place(t, name, 0, from, 300 - from);
+        tl.edit(Edit::SetOpacity {
+            clip,
+            opacity: Opacity::new(0.5),
+        });
+    }
+    tl
+}
+
+#[test]
+fn every_layer_that_fits_is_shown_when_one_more_comes() {
+    let tl = more_and_more();
+    let r = paced(Screen::default());
+    tl.set(&r);
+    shown_first(&r);
+    for n in [30, 90, 150, 210, 211, 20, 200] {
+        r.engine.seek(RATE.time_of_frame(n));
+        let i = shown_request(&r.engine, last_id(&r.engine));
+        assert_eq!((i.fate, i.error), (Fate::Shown, None), "frame {n}");
+        assert_eq!(last_drawn(&r).1, tl.expected(n), "frame {n}");
+    }
+    r.engine.seek(Time::ZERO);
+    shown_request(&r.engine, last_id(&r.engine));
+    let watched = watch(&r);
+    r.play_through(300);
+    let watched = watched.lock().unwrap();
+    for (n, drawn) in watched.iter() {
+        assert_eq!(*drawn, tl.expected(*n), "frame {n}");
+    }
+    let s = r.engine.trace_summary();
+    assert_eq!((s.frames, s.dropped, s.errors), (299, 0, 0), "{s:?}");
+    assert_eq!((s.max_runs, s.max_layers), (4, 4), "{s:?}");
+}
+
 #[test]
 fn more_layers_than_there_are_decoders_for_is_reported() {
     let names = [

@@ -721,13 +721,15 @@ impl<'a> Decoder<'a> {
 
     /// Decodes the slot's pictures. A run whose decoder the opener is preparing is waited for:
     /// opening another here would only cost a second decoder. One it hasn't started on is opened
-    /// here.
+    /// here. When the frames waiting to be shown hold the surfaces a decoder needs, it waits for
+    /// them to be shown.
     fn decode(
         &mut self,
         slot: &mut Slot,
         control: &DecodeControl,
         report: &mut SlotReport,
     ) -> Result<(), Cancelled> {
+        let mut more_room = true;
         loop {
             match decode_slot_with(
                 slot,
@@ -742,8 +744,33 @@ impl<'a> Decoder<'a> {
                     Some(job) => self.not_prepared(job),
                     None => self.wait_for_opener(control)?,
                 },
+                Err(RunError::Crowded) if more_room => more_room = self.wait_for_room(control)?,
+                Err(RunError::Crowded) => {
+                    slot.fail_pending(&RunError::Crowded.to_string());
+                    return Ok(());
+                }
                 Err(_) => return Err(Cancelled),
             }
+        }
+    }
+
+    /// Waits until a frame decoded before was shown and let go of. `false` when none is waiting
+    /// to be shown any more: there won't be more room than now.
+    fn wait_for_room(&mut self, control: &DecodeControl) -> Result<bool, Cancelled> {
+        let shared = self.shared;
+        let mut st = shared.lock();
+        loop {
+            if control.is_cancelled() {
+                return Err(Cancelled);
+            }
+            let waiting = st.video_on() && !st.queue.is_empty();
+            if !waiting || self.slots.iter().any(is_garbage) {
+                drop(st);
+                self.sweep();
+                return Ok(waiting);
+            }
+            shared.sleeps();
+            st = shared.decode_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
