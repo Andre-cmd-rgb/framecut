@@ -36,6 +36,7 @@ use fc_color::ProfileRegistry;
 use fc_core::{MediaId, Time};
 use fc_media::ProviderRegistry;
 use fc_power::{PowerProfile, Workers};
+use fc_render::PlaneSetup;
 use fc_timeline::Project;
 use futures::channel::mpsc::UnboundedSender;
 
@@ -785,6 +786,32 @@ pub fn original_note(entry: &CatalogEntry, checking: bool) -> Option<&'static st
     }
 }
 
+/// Why `file` can't be part of a film though it could be read, in plain words: neither the
+/// viewer nor an export draws pictures stored the way its are, or nothing decodes its sound.
+/// Better said when it is imported than when the film is done.
+pub fn unusable(file: &SourceFile) -> Option<String> {
+    let desc = &file.description;
+    match (desc.video(), desc.audio()) {
+        (Some((_, video)), _) if PlaneSetup::for_layout(&video.pixel).is_some() => None,
+        (Some((stream, video)), _) => {
+            let kind = match &video.pixel {
+                p if p.alpha => "they have transparent parts".to_string(),
+                p if p.bit_depth == 0 => stream.codec.clone(),
+                p => format!("{}, {}", stream.codec, p.format),
+            };
+            Some(format!(
+                "Framecut can't show its kind of pictures yet ({kind}). Convert it to ProRes 422 \
+                 or H.264 first."
+            ))
+        }
+        (None, Some((stream, sound))) if sound.sample_format.is_empty() => Some(format!(
+            "Framecut can't play its kind of sound yet ({}). Convert it to WAV or AAC first.",
+            stream.codec
+        )),
+        (None, _) => None,
+    }
+}
+
 /// Whether `file` ends before it should.
 pub(crate) fn incomplete(file: &SourceFile) -> Option<Incomplete> {
     let desc = &file.description;
@@ -936,6 +963,46 @@ mod tests {
         }
         assert_eq!(proxy_status_help("Camera proxy"), None);
         assert_eq!(proxy_status_help("Audio"), None);
+    }
+
+    /// What neither the viewer nor an export can draw or play is refused when it is read, not
+    /// when the film is done.
+    #[test]
+    fn files_nothing_could_show_are_refused_with_the_reason() {
+        use fc_media::{ChromaSubsampling, StreamKind};
+        let dir = TempDir::new("unusable");
+        let path = dir.path().join("clip.mov");
+        write_clip(&path, &SampleClip::default());
+        let whole = importer().import_clip(&path, None).unwrap().original;
+        assert_eq!(unusable(&whole), None);
+
+        let with = |change: &dyn Fn(&mut fc_media::PixelLayout)| {
+            let mut file = whole.clone();
+            for s in &mut file.description.streams {
+                if let StreamKind::Video(v) = &mut s.kind {
+                    change(&mut v.pixel);
+                }
+            }
+            unusable(&file).expect("refused")
+        };
+        // ProRes 4444 with an alpha channel, and RGB as screen recorders write it.
+        assert!(with(&|p| p.alpha = true).contains("transparent"));
+        let rgb = with(&|p| {
+            p.format = "bgr24".into();
+            p.chroma = ChromaSubsampling::None;
+        });
+        assert!(rgb.contains("bgr24") && rgb.contains("Convert it"), "{rgb}");
+        // A codec nothing decodes has no format to speak of.
+        assert!(with(&|p| p.bit_depth = 0).contains("(prores)"));
+
+        let mut sound = whole.clone();
+        let is_sound = |k: &StreamKind| matches!(k, StreamKind::Audio(_));
+        sound.description.streams.retain(|s| is_sound(&s.kind));
+        assert_eq!(unusable(&sound), None);
+        if let StreamKind::Audio(a) = &mut sound.description.streams[0].kind {
+            a.sample_format.clear();
+        }
+        assert!(unusable(&sound).is_some_and(|why| why.contains("sound")));
     }
 
     /// One clip that was read, taken into the project as an import does.

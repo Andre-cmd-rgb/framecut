@@ -340,6 +340,11 @@ impl Workspace {
         match event {
             ImportEvent::Clip { clip, .. } => {
                 let path = clip.path().to_path_buf();
+                if let Some(reason) = library::unusable(&clip.original) {
+                    log::warn!("cannot use {}: {reason}", path.display());
+                    let state = SourceState::Unreadable(reason.clone());
+                    return self.file_refused(job, path, state, &reason, batch);
+                }
                 if clip.original.description.cut_off().is_some() {
                     log::warn!("{} ends before it should", path.display());
                     self.bin.imports.incomplete(job);
@@ -417,6 +422,19 @@ impl Workspace {
             Some(fc_catalog::FailureKind::NotFound) => SourceState::Missing,
             _ => SourceState::Unreadable(reason.to_string()),
         };
+        self.file_refused(job, path, state, reason, batch);
+    }
+
+    /// Nothing of the file at `path` can be used, for `reason`: the project's sources there
+    /// become `state`, an import lists it.
+    fn file_refused(
+        &mut self,
+        job: u64,
+        path: PathBuf,
+        state: SourceState,
+        reason: &str,
+        batch: &mut Batch,
+    ) {
         let ids: Vec<MediaId> = self
             .media
             .iter()

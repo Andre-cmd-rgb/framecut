@@ -25,6 +25,7 @@ use fc_timeline::{MediaRef, Project, TrackKind};
 use gpui::{Context, PathPromptOptions, Window};
 
 use crate::imports::display_name;
+use crate::library;
 use crate::media::{MediaItem, SourceState, differences_text};
 use crate::media_bin::MediaDialog;
 use crate::names::short_folder;
@@ -831,7 +832,9 @@ impl Workspace {
                     let needs = needs.remove(&id).filter(|_| !option.identical);
                     let read =
                         match importer.relink_clip(&option.path) {
-                            Ok(clip) => match needs.and_then(|n| misfit(&clip, &n)) {
+                            Ok(clip) => match library::unusable(&clip.original)
+                                .or_else(|| needs.and_then(|n| misfit(&clip, &n)))
+                            {
                                 Some(why) => Err(why),
                                 None => Ok(clip),
                             },
