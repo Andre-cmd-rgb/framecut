@@ -14,7 +14,7 @@ use fc_core::{MediaId, Rational, Time};
 use fc_media::{AudioFormat, DamagePolicy};
 use fc_timeline::{AudioPart, Sequence, TrackKind};
 
-use crate::resolve::{AudioSource, SourceResolver};
+use crate::resolve::{AudioSource, FileVersion, SourceResolver};
 
 /// Sample rates decoders are asked for as they are. Anything else (damaged metadata) is
 /// converted by the decoder.
@@ -24,6 +24,7 @@ const NATIVE_RATES: Range<u32> = 1_000..1_000_000;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Source {
     pub path: PathBuf,
+    pub version: Option<FileVersion>,
     pub stream: u32,
     pub format: AudioFormat,
     pub damage: DamagePolicy,
@@ -38,6 +39,7 @@ impl Source {
         let format = decoded_format(&source, rate);
         Source {
             path: source.path,
+            version: source.version,
             stream: source.stream,
             format,
             damage: if originals {

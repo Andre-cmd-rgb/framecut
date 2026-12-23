@@ -62,7 +62,7 @@ pub(crate) struct LookAsset {
     pub rev: u64,
 }
 
-fn next_rev() -> u64 {
+pub(super) fn next_rev() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -299,6 +299,14 @@ impl Program {
         }
     }
 
+    /// The look slot of a file clip.
+    pub fn look_of(&self, clip: ClipId) -> Option<LookIx> {
+        match self.clips.get(&clip)? {
+            ClipKind::File { look, .. } => Some(*look),
+            _ => None,
+        }
+    }
+
     pub fn titles(&self) -> &[TitleAsset] {
         &self.titles
     }
@@ -317,6 +325,11 @@ impl Program {
         self.looks
             .get(look.0 as usize)
             .map(|l| (l.grade.as_ref(), l.rev))
+    }
+
+    /// The grades of every look slot that has one.
+    pub(crate) fn grades(&self) -> impl Iterator<Item = &GradeParams> {
+        self.looks.iter().filter_map(|l| l.grade.as_ref())
     }
 
     /// Clips the program leaves out because it can't read them.

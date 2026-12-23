@@ -5,7 +5,7 @@ use std::time::Duration;
 use fc_core::{ClipId, MediaId, Time};
 
 use super::cursors::wanted_frames;
-use super::{Evaluator, Input, Program, ProgramId, RunId, Slot, TitleId};
+use super::{Evaluator, Input, Program, ProgramId, RunId, Slot, SourceEntry, TitleId};
 
 /// A run to prepare: its source time at its first contributing frame, handles included.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16,6 +16,13 @@ pub struct Prewarm {
     /// The frame it first contributes to: its deadline.
     pub frame: i64,
     pub source_time: Time,
+}
+
+impl Prewarm {
+    /// Where to position its decoder: the media time that frame asks `source` for.
+    pub fn media_time(&self, source: &SourceEntry) -> Time {
+        source.media_time(self.source_time)
+    }
 }
 
 /// A title coming into view: rasterize it before `frame`.
@@ -82,6 +89,12 @@ impl Horizon {
     /// [`super::CursorPool::expect`] so queues are sized for the overlap before opening.
     pub fn peak(&self) -> u16 {
         self.peak
+    }
+
+    /// The titles in view in the frames scanned, except ones over before the playhead: the
+    /// ones to keep resident.
+    pub fn titles(&self) -> impl Iterator<Item = TitleId> + '_ {
+        self.titles.iter().map(|&(title, _)| title)
     }
 
     /// The first frame not scanned yet.

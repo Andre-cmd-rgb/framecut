@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use fc_core::MediaId;
+use fc_core::{MediaId, Time};
 use fc_power::PreviewCeiling;
 
 use super::{Input, PicIx, PictureState, Request, Slot, SourceId};
@@ -23,6 +23,19 @@ pub enum Resolve {
 pub struct SourceEntry {
     pub id: SourceId,
     pub resolved: ResolvedSource,
+}
+
+impl SourceEntry {
+    /// The media time to ask a decoder for, to show `source_time` of a clip.
+    /// Playback, export and the pictures prepared ahead of a cut all go by it. It allows for
+    /// rounded timestamps ([`RoundedTimes::time_for`]).
+    ///
+    /// [`RoundedTimes::time_for`]: crate::RoundedTimes::time_for
+    pub fn media_time(&self, source_time: Time) -> Time {
+        let at = self.resolved.start + source_time;
+        let rounded = &self.resolved.rounded;
+        rounded.as_ref().map_or(at, |times| times.time_for(at))
+    }
 }
 
 /// Resolves each media once and interns the answers: the same file, stream, proxy choice,
@@ -65,6 +78,25 @@ impl Sources {
         self.entries.clear();
     }
 
+    /// Asks again for every media from now on, but keeps the IDs of answers that come out the
+    /// same: for a resolver replaced with a newer snapshot of the same library.
+    pub fn refresh(&mut self) {
+        self.media.clear();
+    }
+
+    /// The media resolved to `source` so far: more than one when they share a file.
+    pub(crate) fn media_of(&self, source: SourceId) -> impl Iterator<Item = MediaId> + '_ {
+        self.media
+            .iter()
+            .filter(move |(_, ix)| ix.is_some_and(|i| self.entries[i].id == source))
+            .map(|(media, _)| *media)
+    }
+
+    /// Records that `media` is offline, found out elsewhere (by the opener thread).
+    pub(crate) fn insert_offline(&mut self, media: MediaId) {
+        self.media.insert(media, None);
+    }
+
     /// The source `media` plays from, resolving it the first time it is asked for (which may
     /// probe files). `None` when it is offline.
     pub fn resolve(
@@ -97,7 +129,7 @@ impl Sources {
     }
 
     /// Resolves the slot's requests: sets each one's source and wanted presentation time
-    /// (the source's start plus the source time), mirrors that time into the file sides, and
+    /// ([`SourceEntry::media_time`]), mirrors that time into the file sides, and
     /// marks offline media's pictures. Media already resolved costs a lookup.
     pub fn resolve_slot(&mut self, slot: &mut Slot, resolver: &dyn SourceResolver) {
         let Slot {
@@ -125,8 +157,7 @@ impl Sources {
                 };
                 let entry = self.resolve(*media, resolver);
                 let source = entry.map(|e| e.id);
-                *wanted_pts =
-                    entry.map_or(side.source_time, |e| e.resolved.start + side.source_time);
+                *wanted_pts = entry.map_or(side.source_time, |e| e.media_time(side.source_time));
                 let request = Request {
                     run: *run,
                     clip: side.clip,
@@ -218,9 +249,11 @@ impl Sources {
 
 fn same_source(a: &ResolvedSource, b: &ResolvedSource) -> bool {
     a.path == b.path
+        && a.version == b.version
         && a.stream == b.stream
         && a.is_proxy == b.is_proxy
         && a.start == b.start
+        && a.rounded == b.rounded
         && a.rotation == b.rotation
         && a.pixel_aspect == b.pixel_aspect
         && a.color == b.color

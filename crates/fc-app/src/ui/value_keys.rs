@@ -133,9 +133,8 @@ pub struct ValueKeys {
 
 impl ValueKeys {
     /// Forgets the held key's change: the project changed under it, which ended its preview.
-    /// A grade's preview is its own drag, which goes on.
     pub fn drop_held(&mut self) {
-        self.held.take_if(|h| !matches!(h.key, ValueKey::Grade(_)));
+        self.held = None;
     }
 
     /// The next change is an undo step of its own, whatever it is: the project was saved.
@@ -847,13 +846,13 @@ mod tests {
         assert_eq!((f.opacity(), f.count()), (100.0, 3));
     }
 
-    /// A change to the project ends the preview of a held key, except a grade's.
+    /// A change to the project ends the preview of a held key.
     #[test]
     fn a_change_to_the_project_ends_a_held_key() {
-        for (key, stays) in [
-            (KEY, false),
-            (ValueKey::TitleSize(0), false),
-            (ValueKey::Grade(crate::grade::GradeField::Tint), true),
+        for key in [
+            KEY,
+            ValueKey::TitleSize(0),
+            ValueKey::Grade(crate::grade::GradeField::Tint),
         ] {
             let mut keys = ValueKeys {
                 held: Some(Held {
@@ -867,7 +866,7 @@ mod tests {
                 ..ValueKeys::default()
             };
             keys.drop_held();
-            assert_eq!(keys.held.is_some(), stays, "{key:?}");
+            assert!(keys.held.is_none(), "{key:?}");
         }
     }
 }

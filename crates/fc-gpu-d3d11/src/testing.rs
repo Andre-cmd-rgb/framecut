@@ -6,12 +6,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use fc_color::{BitDepth, ProfileRegistry, Range, YuvMatrix};
-use fc_core::Time;
+use fc_core::{FrameRate, Time};
 use fc_media::{
     ChromaSubsampling, ColorTags, CpuPlanes, FrameData, GpuApi, GpuSurface, NativeTexture,
     PixelLayout, Rect, VideoFrame,
 };
+use fc_playback::plan::{Evaluator, FramePlan, LookTable, Program, Target, TitleBindings, bind};
 use fc_render::{ColorSetup, GradeSettings, OutputEncoding, RenderLook};
+use fc_timeline::{Edit, Generator, Placement, Project, Sequence, TrackKind};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
@@ -76,6 +78,34 @@ pub(crate) fn look() -> RenderLook {
         pixel_aspect: (1, 1),
         output: OutputEncoding::Rec709,
     }
+}
+
+/// Binds a frame of one solid color for `target` and gives it to `show`.
+pub(crate) fn solid<R>(target: Target, show: impl FnOnce(&FramePlan<'_>) -> R) -> R {
+    let program = Program::compile(Arc::new(solid_timeline()), None);
+    let mut slot = program.slot();
+    Evaluator::new(&program).evaluate_into(0, 1, &mut slot);
+    let (looks, titles) = (LookTable::default(), TitleBindings::empty());
+    show(&bind(&slot, &looks, &titles, target))
+}
+
+/// A thousand seconds of one color, at 24 fps.
+pub(crate) fn solid_timeline() -> Sequence {
+    let mut p = Project::new();
+    p.add_sequence("t", FrameRate::FPS_24);
+    let add = Edit::AddTrack {
+        kind: TrackKind::Video,
+        index: None,
+    };
+    let track = p.apply(0, add).unwrap().track.unwrap();
+    let color = Edit::PlaceGenerator {
+        tracks: vec![track],
+        placement: Placement::Append,
+        generator: Generator::solid_color([0.2, 0.4, 0.6]),
+        duration: Time::from_secs_int(1000),
+    };
+    p.apply(0, color).unwrap();
+    p.sequence(0).unwrap().clone()
 }
 
 /// The side of [`texture`]s.

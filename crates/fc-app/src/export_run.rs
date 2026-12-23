@@ -800,10 +800,12 @@ mod tests {
             );
             Some(ResolvedSource {
                 path: self.0.into(),
+                version: None,
                 stream: 0,
                 rotation: 0,
                 color,
                 start: Time::ZERO,
+                rounded: None,
                 audio_stream: None,
                 pixel_aspect: (1, 1),
                 is_proxy: false,
