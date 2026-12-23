@@ -1444,8 +1444,8 @@ mod tests {
         }
     }
 
-    /// Another program saved its new version over the clip, which looks the same but for its
-    /// pictures.
+    /// Another program wrote its new version into the clip, which looks the same but for its
+    /// pictures. (Windows doesn't let one take the place of a file that is open.)
     #[test]
     fn a_file_replaced_on_disk_shows_once_it_was_read_again() {
         use crate::testing::{SampleClip, TempDir, registry, write_clip};
@@ -1497,25 +1497,28 @@ mod tests {
             offset: Time::ZERO,
         });
         source.activate();
-        source.seek(rate.time_of_frame(3));
         wait_until("the clip", &|p| !p.is_empty());
+        let first = lock(&sink.0).clone();
+        source.seek(rate.time_of_frame(3));
+        wait_until("frame 3", &|p| p != first);
         let before = lock(&sink.0).clone();
 
-        // Another path is another file.
-        for (file, new) in [(&other, true), (&path, false)] {
+        let read_again = |file: &Path| {
             hub.set_resolver(
-                Arc::new(File(file.clone())),
+                Arc::new(File(file.to_path_buf())),
                 Some(&HashSet::from([MediaId(1)])),
             );
-            wait_until("the other file", &|p| (p != before) == new);
-        }
+        };
+        // Another path is another file.
+        read_again(&other);
+        wait_until("the other file", &|p| p != before);
+        let after = lock(&sink.0).clone();
+        read_again(&path);
+        wait_until("the clip again", &|p| p == before);
 
-        std::fs::rename(&other, &path).unwrap();
-        hub.set_resolver(
-            Arc::new(File(path.clone())),
-            Some(&HashSet::from([MediaId(1)])),
-        );
-        wait_until("the new version", &|p| p != before);
+        std::fs::write(&path, std::fs::read(&other).unwrap()).unwrap();
+        read_again(&path);
+        wait_until("the new version", &|p| p == after);
     }
 
     /// While the device is lost the clock and the sound go on, so the playhead must too.
