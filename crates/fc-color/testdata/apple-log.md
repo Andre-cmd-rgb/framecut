@@ -43,11 +43,12 @@ The camera writes super-whites above 940; Framecut decodes them on the log segme
 
 ## Running the LUT comparison
 
-Download Apple's zip with an Apple Account, unzip it outside the repository (for example under `target/apple-log/`), then:
+Download Apple's zip with an Apple Account, unzip it where Git ignores it (for example under `target/apple-log/`), then, with the LUT's full path (tests run in the crate's folder):
 
 ```
-FRAMECUT_APPLE_LOG_LUT=target/apple-log/<Apple Log to Rec.709>.cube \
-  scripts/heavy.sh cargo test -p fc-color --test apple_log -- --nocapture compare_with_apples_lut
+scripts/remote.sh --artifact tests --crates fc-color
+FRAMECUT_APPLE_LOG_LUT='C:/<repository>/target/apple-log/<Apple Log to Rec.709>.cube' \
+  scripts/run-tests.sh target/remote-artifacts/tests-<id> --no-capture compare_with_apples_lut
 ```
 
 Record the zip's SHA-256 here when you do. The LUT includes Apple's own tone curve and gamut mapping, so the test fails only on reading errors (grey a stop or more away, lifted black, rotated hues, halved or doubled saturation) and prints the rest.

@@ -20,7 +20,7 @@ Ordered by how much it would hurt a user.
     scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/startup-stress.ps1 -Dir target/stress/Framecut -Project '<project>.framecut' -Work target/stress/work -Launches 100 -PageHeap 40 -LimitSec 3600 -FullDumps
     ```
     The last line says PASS or FAIL; the log and crash dumps are in `target/stress/work/out` (whole-memory dumps hold pictures and paths: keep them private). At December's rate 100 clean launches would be luck in 1 of 100 tries. If the window is closed in the middle, the script's header says what to put back
-- [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `96a3bc6`
+- [ ] 👤 The whole app on the real screen and graphics card: see [Only the owner can check](#only-the-owner-can-check). The tests that draw run on GitHub's Windows machine with a software renderer (WARP); they passed at `45c3c50`
 - [ ] 👤 **Before 31 December 2026:** Actions > Mirror FFmpeg > Run workflow (once the workflow is on `main`). The pinned FFmpeg build is deleted from its release page then, and without the copy nothing can be built any more. Fallback: pin December's last build, which is kept for two years ([third_party/README.md](third_party/README.md))
 - [ ] 👤 Installing on a clean Windows machine, and a code-signing certificate: without one Windows warns about an unknown publisher
 - [ ] Own minimal LGPL FFmpeg build, before a public release
@@ -39,13 +39,13 @@ Nothing compiles on the owner's PC: `scripts/remote.sh --artifact release` (or `
 - [ ] 👤 Unplug and plug in during playback and with an export waiting for power
 - [ ] 👤 Sound: unplug the output while playing, plug it back in; play for ten minutes and watch lips
 - [ ] 👤 Sign out of Windows with unsaved changes: the next start must offer the copy
-- [ ] 👤 The Apple LUT comparison (needs an Apple Account to download `AppleLogLUTsv1.zip`): `FRAMECUT_APPLE_LOG_LUT=<cube> cargo test -p fc-color`
-- [ ] 👤 Enable Windows Sandbox (admin and reboot), then `scripts/sandbox-test.ps1`: install, repair, update and uninstall on a clean Windows
+- [ ] 👤 The Apple LUT comparison (needs an Apple Account to download `AppleLogLUTsv1.zip`): `scripts/remote.sh --artifact tests --crates fc-color`, then `FRAMECUT_APPLE_LOG_LUT='C:/full/path/to.cube' scripts/run-tests.sh target/remote-artifacts/tests-<id> --no-capture compare_with_apples_lut`
+- [ ] 👤 Enable Windows Sandbox (admin and reboot), then `scripts/remote.sh --artifact package` and `scripts/screen.sh powershell -ExecutionPolicy Bypass -File scripts/sandbox-test.ps1 -Dist target/remote-artifacts/package-<id>`: install, repair, update and uninstall on a clean Windows
 - [ ] 👤 Decide: ProRes master audio as PCM instead of AAC? Plugged-in frame cache 512 MiB instead of the plan's 256 MiB? BT.2020 clips without a transfer tag: warn (now) or block?
 
 ## Production readiness
 
-The audit of 2026-12-18 ([docs/production-readiness.md](docs/production-readiness.md)) said to hold the beta; each blocker there has a dated status. Its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged. From import to both exports it is a test now (`fc-app/src/film_test`, with footage made for it), except for interrupting and recovering, which have tests of their own (`fc-app/src/project_file.rs`).
+The audit of 2026-12-18 ([docs/production-readiness.md](docs/production-readiness.md)) said to hold the beta; each blocker there has a dated status. Its release gate: clean Windows install → import iPhone footage and music → ten-minute film with linked cuts, dissolves and titles → grade → interrupt and recover → relink moved footage → export twice → decode both independently, originals unchanged. From import to export it is a test now (`fc-app/src/film_test`, with footage made for it). Every round makes a short film and exports it whole and in part; the ten-minute one, exported whole twice, runs only on request. Interrupting and recovering have tests of their own (`fc-app/src/project_file.rs`).
 
 - [x] 1. Project saves can't overwrite footage
 - [x] 2. Save, Quit and recovery are lossless
@@ -78,7 +78,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Portability checks for macOS and Linux (`cargo check-portable`, `check-portable-linux`)
 - [x] Rotating logs, crash notice, opt-in crash dumps, redacted diagnostic report (fc-diag)
 - [ ] Reports hide names and paths; about 1 in 200 random, very odd paths still showed a part (a lone bracket in a bracketed path)
-- [x] Actions written by others are pinned to a commit
+- [x] Actions written by others are pinned to a commit (GitHub's own stay on a version)
 
 ## Milestone 1 — Playback and power
 
@@ -139,7 +139,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Sources known by content: relinking, replaced files, copies; one undo step
 - [x] Photos, album covers and files whose pictures can't be shown are refused with the reason, and folders skip photos quietly (`photos_are_refused_unless_the_project_has_them`, `a_cover_is_no_picture_to_edit`). Projects keep photos they already have
 - [x] Mirrored recordings are upright, and a recording can start long before its first keyframe (`mirrored_pictures_stay_upright`, `a_recording_can_start_long_before_its_first_keyframe`)
-- [x] Sound from MKV and WebM files is exact to the sample after every seek, and Opus is right from the first one (`a_seek_in_matroska_lands_on_the_sample`); Vorbis stays within half a millisecond
+- [x] Sound from MKV and WebM files is exact to the sample after every seek, and Opus is right from the first one (`a_seek_in_matroska_lands_on_the_sample`); Vorbis stays within half a millisecond (`vorbis_in_matroska_is_where_the_container_says`)
 - [ ] Photos as clips. HEIC was only tried with a relabelled AVIF
 - [ ] ProRes 4444 with transparent parts is refused; a GIF of one frame gets that reason instead of the one for photos
 - [ ] A MOV cut right after its header still imports with no length
@@ -157,7 +157,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 
 **Editing**
 - [x] Multitrack timeline: append, insert, overwrite, split, trim, ripple, roll, slip, delete, move; linked sound; lock, mute, solo; undo and redo
-- [x] Source and track targeting, music without a picture, timeline rate from the first shot (also after a title or music: `titles_and_sound_leave_the_rate_free`) or as chosen, which the project remembers
+- [x] Commands choose the tracks by what a clip has and what is locked; music without a picture, timeline rate from the first shot (also after a title or music: `titles_and_sound_leave_the_rate_free`) or as chosen, which the project remembers
 - [x] Transitions: cross-dissolve, dip to black and white, chips, durations, handle limits, removed ones are reported, also on opening a project
 - [x] Titles (`fc-titles`): Inter, lower thirds, place and date, safe areas, fades, right-to-left text, fallback fonts for Arabic and Tifinagh
 - [x] Opacity, gain and fades; fade handles and badges on clips
@@ -166,7 +166,7 @@ Should-fix, all closed in code except the last: thumbnail memory · stale-seek c
 - [x] Copy, cut, paste, paste and move later clips, duplicate (`fc-timeline/src/edit/paste.rs`, `fc-app/src/clip_copy.rs`)
 - [x] Edits of thousands of clips are made in one pass, the same as one by one (`fc-timeline/src/edit/batch.rs`)
 - [x] Media dragged onto the timeline, over a track or a new one; several selected clips dragged together (`fc-app/src/ui/timeline/media_drag.rs`, `move_drag.rs`; every way a drag ends was tried at random in the app, not in a test that stays)
-- [x] The sound of a placed picture never cuts into music or other shots' sound, by drop, F9 and F10 (`other_sound_stays_as_it_is`)
+- [x] The sound of a placed picture cuts only into the sound of shots on the picture's own track, never into music or the sound of other tracks' shots, by drop, F9 and F10 (`other_sound_stays_as_it_is`)
 - [ ] A shot and a song dropped together over existing shots share one audio track: when that isn't A1, the sound of the replaced shot plays on under the new one
 - [ ] No command moves a clip to another track, picks the track media goes to, or places only a clip's sound: these need the mouse
 - [ ] Clips dragged along the timeline don't scroll it at its edges (the wheel does, while they are held)
