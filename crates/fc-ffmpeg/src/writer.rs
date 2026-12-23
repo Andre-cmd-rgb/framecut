@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
 
-use fc_core::{Rounding, Time, TimeBase};
+use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{
     AudioCodec, ChromaSubsampling, Container, EncodePreferences, EncoderInfo, MediaError,
     MediaWriter, Rgba16Picture, VideoCodec, VideoEncoding, WriteSummary, WriterInfo, WriterSpec,
@@ -27,6 +27,57 @@ use crate::{AVERROR_EAGAIN, PROVIDER, av_err, c_path, ff_err};
 /// given (frame threads, look-ahead), so the writer converts into a picture they don't use;
 /// beyond this many it waits by copying instead of growing.
 const MAX_PICTURES: usize = 16;
+
+/// The most the index of an MP4 or MOV file takes for one packet, in bytes: its size (4), place
+/// (8), chunk (12), duration (8), delay (8), whether it can be sought to (4 and 4) and what
+/// depends on it (1).
+const INDEX_ENTRY: i64 = 49;
+
+/// The most the rest of the index takes, besides the encoders' headers: a few descriptions,
+/// about 2 KB.
+const INDEX_REST: i64 = 64 << 10;
+
+/// How much a file opened for a number of pictures takes.
+#[derive(Debug, Clone, Copy)]
+struct Room {
+    pictures: u64,
+    /// Samples per channel: as long as the pictures, and at most an encoder frame more.
+    sound: u64,
+    /// Bytes for the index, if they can be kept free at the front.
+    index: Option<i32>,
+}
+
+impl Room {
+    fn new(pictures: u64, v: &VideoEncoding, audio: Option<&AudioOut>, headers: i64) -> Room {
+        let count = i64::try_from(pictures).ok();
+        let (mut sound, mut packets) = (0, count);
+        if let Some(a) = audio {
+            let samples = count.and_then(|n| {
+                let end = Time::from_ticks(1, v.frame_rate.as_time_base())
+                    .checked_scale(Rational::from_int(n))
+                    .ok()?;
+                convert::ticks(end, a.tb, Rounding::Up)
+            });
+            let frame = a.frame_size as i64;
+            sound = samples.map_or(u64::MAX, |s| (s + frame) as u64);
+            // The encoder starts with a frame of its own and may end with one.
+            packets = packets
+                .zip(samples)
+                .and_then(|(p, s)| p.checked_add(s / frame + 4));
+        }
+        let index = packets
+            .and_then(|p| {
+                p.checked_mul(INDEX_ENTRY)?
+                    .checked_add(INDEX_REST + headers)
+            })
+            .and_then(|bytes| i32::try_from(bytes).ok());
+        Room {
+            pictures,
+            sound,
+            index,
+        }
+    }
+}
 
 /// The muxer context and its file.
 struct Output(*mut ffi::AVFormatContext);
@@ -203,6 +254,8 @@ fn scale_into(
 struct AudioOut {
     enc: CodecCtx,
     stream: i32,
+    /// One sample.
+    tb: TimeBase,
     channels: usize,
     frame_size: usize,
     small_last_frame: bool,
@@ -222,6 +275,7 @@ pub(crate) struct FfmpegWriter {
     summary: WriteSummary,
     /// Packets of pictures written so far, one per picture.
     video_packets: u64,
+    room: Option<Room>,
     /// The first failure after which the file can't be complete. Nothing is written after it
     /// and [`MediaWriter::finish`] fails: it would close a file that lacks a part.
     failed: Option<String>,
@@ -420,6 +474,16 @@ impl FfmpegWriter {
             None => None,
             Some(a) => Some(open_audio(oc, a, global)?),
         };
+        let headers = [Some(&venc), audio.as_ref().map(|a| &a.enc)];
+        // SAFETY: open encoders.
+        let headers = headers
+            .into_iter()
+            .flatten()
+            .map(|c| unsafe { (*c.0).extradata_size });
+        let headers = headers.map(i64::from).sum();
+        let room = prefs
+            .pictures
+            .map(|n| Room::new(n, v, audio.as_ref(), headers));
 
         let sws = scaler(v, pix, coefficients, threads)?;
         let format = PictureFormat {
@@ -455,8 +519,10 @@ impl FfmpegWriter {
                 return Err(file_error(path, r));
             }
             let mut opts = Dict::new();
-            if spec.fast_start {
-                opts.set("movflags", "+faststart");
+            match room.and_then(|r| r.index) {
+                Some(bytes) if spec.fast_start => opts.set("moov_size", &bytes.to_string()),
+                None if spec.fast_start => opts.set("movflags", "+faststart"),
+                _ => {}
             }
             let r = ffi::avformat_write_header(oc, &mut opts.0);
             if r < 0 {
@@ -509,6 +575,7 @@ impl FfmpegWriter {
             info,
             summary: WriteSummary::default(),
             video_packets: 0,
+            room,
             failed: None,
             times: WriterTimes::default(),
         })
@@ -699,6 +766,20 @@ fn open_audio(
         if global {
             c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
         }
+        // Without noise shaping over time (TNS): FFmpeg 9.1's gets some moments of high tones
+        // and voices badly wrong, and attacks are as clean without it (short blocks keep
+        // the noise off what comes before them).
+        let r = ffi::av_opt_set_int(c.priv_data, c"aac_tns".as_ptr(), 0, 0);
+        if r < 0 {
+            return Err(err("set up AAC encoder", r));
+        }
+        // At a bit rate held on average (ABR), not in every moment: what differs between left
+        // and right (rooms, stereo music) is otherwise dropped where it is soft, however many
+        // bits there are.
+        let r = ffi::av_opt_set(c.priv_data, c"aac_rc".as_ptr(), c"abr".as_ptr(), 0);
+        if r < 0 {
+            return Err(err("set up AAC encoder", r));
+        }
         let r = ffi::avcodec_open2(enc.0, codec, ptr::null_mut());
         if r < 0 {
             return Err(err("open AAC encoder", r));
@@ -719,6 +800,7 @@ fn open_audio(
         };
         Ok(AudioOut {
             stream: (*st).index,
+            tb: TimeBase::new(1, a.format.sample_rate.max(1).into()),
             channels: a.format.channels.max(1) as usize,
             frame_size,
             small_last_frame: (*codec).capabilities as u32 & ffi::AV_CODEC_CAP_SMALL_LAST_FRAME
@@ -760,6 +842,14 @@ impl MediaWriter for FfmpegWriter {
                 "video time {pts} does not advance by a frame"
             )));
         }
+        if let Some(room) = self.room
+            && self.summary.video_frames >= room.pictures
+        {
+            return Err(MediaError::Unsupported(format!(
+                "the file was opened for {} pictures",
+                room.pictures
+            )));
+        }
         let pixels = &picture.pixels[..row * v.height as usize];
         self.video.last_pts = Some(ticks);
         let result = self.encode_picture(ticks, pixels);
@@ -778,8 +868,14 @@ impl MediaWriter for FfmpegWriter {
                 "audio samples are not whole frames".into(),
             ));
         }
+        let total = self.summary.audio_frames + (samples.len() / a.channels) as u64;
+        if self.room.is_some_and(|r| total > r.sound) {
+            return Err(MediaError::Unsupported(
+                "sound longer than the pictures the file was opened for".into(),
+            ));
+        }
         a.fifo.extend_from_slice(samples);
-        self.summary.audio_frames += (samples.len() / a.channels) as u64;
+        self.summary.audio_frames = total;
         let t = Instant::now();
         let result = self.encode_queued_audio();
         self.times.audio += t.elapsed();
@@ -841,7 +937,7 @@ impl MediaWriter for FfmpegWriter {
             ));
         }
         // SAFETY: the header was written; the trailer completes the file (and with fast start
-        // moves the index to the front), then the file is closed.
+        // moves the index to the front, unless it has its room there), then the file is closed.
         unsafe {
             let r = ffi::av_write_trailer(self.out.0);
             if r < 0 {

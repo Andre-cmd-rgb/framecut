@@ -5,6 +5,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use fc_audio::SourceMap;
 use fc_core::{Rounding, Time, TimeBase};
 use fc_media::{AudioBlock, AudioSession, MediaError, ProviderRegistry};
 
@@ -43,6 +44,8 @@ pub(crate) struct Reader {
     ended: bool,
     /// When this was last used, by the owner's count.
     pub used: u64,
+    /// The part it was last used for: its map and its extent.
+    pub part: Option<(SourceMap, Range<Time>)>,
 }
 
 /// How a reader would get to a position, cheapest first.
@@ -72,6 +75,7 @@ impl Reader {
             fresh: true,
             ended: false,
             used: 0,
+            part: None,
         })
     }
 
@@ -164,11 +168,13 @@ impl Reader {
         self.pending = None;
         self.follows = None;
         self.ended = false;
-        // Nothing is decoded before zero.
-        let time =
-            Time::checked_from_ticks(to.max(0), TimeBase::new(1, self.rate)).map_err(|_| {
-                MediaError::Unsupported(format!("sample {to} is too far into the file"))
-            })?;
+        // From a little before: by rounded times, a block can end before `to` and the next one
+        // start after it, though no sound is missing between them. Nothing is decoded before
+        // zero.
+        let early = to.saturating_sub(jitter(self.rate)).max(0);
+        let time = Time::checked_from_ticks(early, TimeBase::new(1, self.rate)).map_err(|_| {
+            MediaError::Unsupported(format!("sample {to} is too far into the file"))
+        })?;
         self.session.seek(time)
     }
 

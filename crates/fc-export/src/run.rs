@@ -500,6 +500,7 @@ pub fn export(
     let threads = division.opened();
     let prefs = EncodePreferences {
         max_threads: threads.encode,
+        pictures: Some(count),
         ..prefs
     };
 

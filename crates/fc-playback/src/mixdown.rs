@@ -16,6 +16,11 @@
 //! speed. No sample depends on where blocks start or on what was mixed before, so blocks of
 //! any size, seeks, splits and edits all give the same sound, and nothing drifts.
 //!
+//! Containers that round their times (Matroska's are milliseconds) say only to within that
+//! where a decoder that sought is. Decoders make up for it where sound comes in frames of one
+//! length; where it doesn't (Vorbis), a clip is that far off as a whole and never jumps, as it
+//! stays with one decoder for as long as it plays.
+//!
 //! # Channels
 //!
 //! The mix is stereo. A mono source plays at its own level on both sides; sources with more
@@ -34,7 +39,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use fc_audio::{Envelope, Mix, MixReport, Sinc, Stride, frames_in};
+use fc_audio::{Envelope, Mix, MixReport, Sinc, SourceMap, Stride, frames_in};
 use fc_core::{Rational, Rounding, Time, TimeBase};
 use fc_media::{AudioFormat, MediaError, ProviderRegistry};
 use fc_timeline::Sequence;
@@ -43,7 +48,7 @@ use ahead::{Ahead, Opened};
 pub(crate) use program::Program;
 pub use program::too_fast_to_hear;
 use program::{Part, Source};
-use reader::Reader;
+use reader::{Reach, Reader};
 use waits::Waits;
 
 use crate::resolve::SourceResolver;
@@ -108,9 +113,43 @@ struct Waiting {
     /// `reader` isn't known yet.
     piece: Piece,
     source: Arc<Source>,
+    /// The part's own map and extent, which tell it from others of its file.
+    map: SourceMap,
+    timeline: Range<Time>,
     /// The source samples it needs, and how many before them to keep.
     needs: Range<i64>,
     history: i64,
+}
+
+/// Which decoder to read a part with, the best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Choice {
+    /// The one that read this part up to here.
+    Own,
+    /// The one that read the clip this one carries on, as the other half of a split clip does.
+    Before,
+    /// Any other, by how it gets here.
+    Other(Reach),
+}
+
+impl Waiting {
+    /// How well `reader` suits this part, if it gets there without a seek.
+    fn choice(&self, reader: &Reader) -> Option<Choice> {
+        if reader.source != self.source {
+            return None;
+        }
+        let reach = reader.reach(self.needs.start)?;
+        Some(match (&reader.part, reach) {
+            (Some((map, timeline)), Reach::Here(_)) if *map == self.map => {
+                if *timeline == self.timeline {
+                    Choice::Own
+                } else {
+                    Choice::Before
+                }
+            }
+            _ => Choice::Other(reach),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -334,6 +373,8 @@ impl TimelineAudio {
                     envelope: part.envelope,
                 },
                 source: Arc::clone(&part.source),
+                map: part.map,
+                timeline: part.timeline.clone(),
                 needs,
                 history: part.map.span(self.history),
             });
@@ -460,9 +501,10 @@ impl TimelineAudio {
         i
     }
 
-    /// Finds or opens a decoder for every waiting part and decodes what the part needs, the
-    /// parts that can carry on without a seek first. Two parts of one file (a crossfade
-    /// between two takes, or a clip doubled on another track) get a decoder each.
+    /// Finds or opens a decoder for every waiting part and decodes what the part needs: first
+    /// the parts that carry on with the one they had, then the others that need no seek. Two
+    /// parts of one file (a crossfade between two takes, or a clip doubled on another track)
+    /// get a decoder each.
     fn assign_readers(&mut self) {
         while !self.waiting.is_empty() {
             let closest = self
@@ -473,8 +515,8 @@ impl TimelineAudio {
                     self.readers
                         .iter()
                         .enumerate()
-                        .filter(|(_, r)| r.used < self.turn && r.source == waiting.source)
-                        .filter_map(move |(i, r)| Some((r.reach(waiting.needs.start)?, w, i)))
+                        .filter(|(_, r)| r.used < self.turn)
+                        .filter_map(move |(i, r)| Some((waiting.choice(r)?, w, i)))
                 })
                 .min();
             let (w, idle) = match closest {
@@ -494,6 +536,8 @@ impl TimelineAudio {
             let Waiting {
                 piece,
                 source,
+                map,
+                timeline,
                 needs,
                 history,
             } = self.waiting.remove(w);
@@ -513,6 +557,7 @@ impl TimelineAudio {
             };
             let r = &mut self.readers[reader];
             r.used = self.turn;
+            r.part = Some((map, timeline));
             let covered = r.cover(needs, history);
             self.waits.note(&source, since);
             match covered {

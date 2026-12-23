@@ -153,7 +153,8 @@ pub struct WriterSpec {
     pub video: VideoEncoding,
     pub audio: Option<AudioEncoding>,
     /// Put the index at the front of MP4 and MOV files so players can start before the whole
-    /// file has arrived. Costs one extra pass over the file in [`MediaWriter::finish`].
+    /// file has arrived. Unless [`EncodePreferences::pictures`] says how many come, that costs
+    /// one extra pass over the file in [`MediaWriter::finish`].
     pub fast_start: bool,
 }
 
@@ -169,6 +170,10 @@ pub struct EncodePreferences {
     /// Encoders not to use, by the names [`EncoderProbe`] reports: a user setting, a known
     /// bad driver, or a test simulating a missing encoder.
     pub excluded: Vec<String>,
+    /// How many pictures will be written, if known: the file takes no more, and sound for as
+    /// long. The index of a [`WriterSpec::fast_start`] file then gets its place at the front
+    /// before the first picture, and nothing has to move when the file is finished.
+    pub pictures: Option<u64>,
 }
 
 impl Default for EncodePreferences {
@@ -177,6 +182,7 @@ impl Default for EncodePreferences {
             hardware: HardwarePreference::Prefer,
             max_threads: 0,
             excluded: Vec::new(),
+            pictures: None,
         }
     }
 }
