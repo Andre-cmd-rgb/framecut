@@ -307,6 +307,17 @@ impl Deliver {
         self.press.is_some()
     }
 
+    /// Another project is open. What the user said about the film on the page was about the one
+    /// before: which file it may replace, and to export all of it in spite of the marks. The
+    /// queue is every project's, and stays.
+    pub(crate) fn project_replaced(&mut self) {
+        self.replace = None;
+        self.entire_for = None;
+        self.checked = None;
+        self.wanted = None;
+        self.check_task = None;
+    }
+
     /// The preset the page has chosen.
     pub fn preset(&self) -> Preset {
         Preset::ALL[self.preset.min(Preset::ALL.len() - 1)]
