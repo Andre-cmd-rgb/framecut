@@ -13,6 +13,7 @@ use super::edge::{EdgeDrag, EdgeKind};
 use super::headers::Renaming;
 use super::lanes::LaneTrack;
 use super::scrub::Scrub;
+use super::tool_drag::ToolDrag;
 use super::trim_view::TrimView;
 use super::trims::EditMode;
 use crate::edit_preview::PreviewCache;
@@ -35,10 +36,12 @@ pub enum TimelineDrag {
         active: bool,
     },
     Edge(EdgeDrag),
+    /// A row of the Toolbox.
+    Tool(ToolDrag),
 }
 
 impl TimelineDrag {
-    /// A clip or an edge is held (not the playhead).
+    /// A clip, an edge or a tool is held (not the playhead).
     pub(super) fn edits(&self) -> bool {
         *self != TimelineDrag::Playhead
     }
@@ -75,7 +78,7 @@ pub struct EditUi {
     /// Counts changes of the above, for the lanes' key.
     pub(super) revision: u64,
     /// What the drag snaps to, collected when it starts.
-    targets: Vec<Time>,
+    pub(super) targets: Vec<Time>,
     /// Linked clips follow the drag: linked selection as it was when it started, so that it
     /// ends as it was shown.
     linked: bool,
@@ -140,7 +143,7 @@ impl EditUi {
 impl Workspace {
     /// What a dragged clip or edge snaps to: the edges of clips not in `except`, transitions
     /// not on them, the playhead, the timeline's marks and zero.
-    fn snap_targets(&self, except: &[ClipId]) -> Vec<Time> {
+    pub(super) fn snap_targets(&self, except: &[ClipId]) -> Vec<Time> {
         let mut v = vec![Time::ZERO, self.playhead];
         v.extend(self.timeline_marks.mark_in);
         v.extend(self.timeline_marks.mark_out);
@@ -239,6 +242,7 @@ impl Workspace {
             Some(TimelineDrag::Playhead) => self.scrub_move(pos.x, modifiers, cx),
             Some(TimelineDrag::Move { .. }) => self.clip_drag_move(pos, modifiers, cx),
             Some(TimelineDrag::Edge(_)) => self.edge_drag_move(pos.x, modifiers, cx),
+            Some(TimelineDrag::Tool(_)) => self.tool_drag_move(pos, modifiers, cx),
         }
     }
 
@@ -390,6 +394,9 @@ impl Workspace {
         if let Some(edit) = edit {
             self.apply_edit(edit, cx);
         }
+        if let TimelineDrag::Tool(drag) = drag {
+            self.drop_tool(drag, cx);
+        }
         self.restore_program();
         cx.notify();
     }
@@ -417,11 +424,12 @@ impl Workspace {
         self.share_work();
     }
 
-    /// The edit the drag would apply if it ended now; `None` when that changes nothing.
+    /// The edit the drag would apply if it ended now; `None` when that changes nothing. A tool
+    /// is dropped by [`Workspace::drop_tool`], which also shows what it added.
     pub(super) fn drag_edit(&self) -> Option<Edit> {
         let with_linked = self.tl.edit.linked;
         match self.tl.drag.as_ref()? {
-            TimelineDrag::Playhead => None,
+            TimelineDrag::Playhead | TimelineDrag::Tool(_) => None,
             &TimelineDrag::Move {
                 clip,
                 orig_start,

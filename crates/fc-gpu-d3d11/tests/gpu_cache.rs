@@ -12,8 +12,8 @@ use fc_color::{BitDepth, Lut3d, ProfileRegistry, Range, YuvMatrix};
 use fc_core::Time;
 use fc_gpu_d3d11::{D3d11Device, OffscreenSink, RenderLook, Renderer};
 use fc_media::{
-    ChromaSubsampling, ColorTags, FrameData, GpuApi, GpuSurface, NativeTexture, PixelLayout, Rect,
-    VideoFrame,
+    ChromaSubsampling, ColorTags, DecodePath, FrameData, GpuApi, GpuSurface, NativeTexture,
+    PixelLayout, Rect, VideoFrame, VideoSessionInfo,
 };
 use fc_render::{ColorSetup, GradeSettings, LutInput, LutSetup, OutputEncoding};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -21,6 +21,16 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown_Vtbl, Interface};
 
 use common::{device, skipped};
+
+/// How the pictures these tests make up were decoded.
+fn decoded() -> Arc<VideoSessionInfo> {
+    Arc::new(VideoSessionInfo {
+        provider: "test",
+        decoder: "made up".into(),
+        path: DecodePath::Software { threads: 1 },
+        fallback_reason: None,
+    })
+}
 
 const SIZE: u32 = 64;
 
@@ -195,6 +205,7 @@ fn show(sink: &OffscreenSink, texture: &ID3D11Texture2D) {
         frame: FramePool::new(1).lease(frame(texture)),
         rotation: 0,
         pixel_aspect: (1, 1),
+        decoded: decoded(),
     });
     let mut looks = LookTable::new(&program, None);
     let luts = fc_playback::grade::LutCache::default();

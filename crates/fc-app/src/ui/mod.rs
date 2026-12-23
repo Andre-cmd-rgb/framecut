@@ -27,6 +27,7 @@ pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
+pub mod toolbox;
 mod tooltip_place;
 mod transition_panel;
 pub mod value_field;
@@ -493,18 +494,18 @@ impl Workspace {
         f32::from(window.viewport_size().width) - panel
     }
 
-    fn divider(
+    /// What is dragged to resize a panel, over the line next to it.
+    pub(crate) fn divider_handle(
         &self,
         kind: DividerKind,
-        theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let vertical = kind != DividerKind::Timeline;
+    ) -> gpui::Stateful<gpui::Div> {
         let handle = div()
             .id(match kind {
                 DividerKind::Media => "divider-media",
                 DividerKind::Inspector => "divider-inspector",
                 DividerKind::Timeline => "divider-timeline",
+                DividerKind::TrackHeaders => "divider-track-headers",
             })
             .absolute()
             .on_mouse_down(
@@ -518,6 +519,7 @@ impl Workspace {
                         DividerKind::Timeline => {
                             this.timeline_shown_height(this.layout.timeline_height)
                         }
+                        DividerKind::TrackHeaders => this.track_header_width(),
                     };
                     this.divider_drag = Some(DividerDrag {
                         kind,
@@ -527,30 +529,44 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             );
-        let handle = if vertical {
-            handle
-                .top_0()
-                .bottom_0()
-                .left(px(-3.))
-                .w(px(7.))
-                .cursor(CursorStyle::ResizeLeftRight)
-        } else {
+        if kind == DividerKind::Timeline {
             handle
                 .left_0()
                 .right_0()
                 .top(px(-3.))
                 .h(px(7.))
                 .cursor(CursorStyle::ResizeUpDown)
-        };
-        let line = div().flex_none().relative().bg(theme.border).child(handle);
-        if vertical {
-            line.w(px(1.)).h_full()
         } else {
-            line.h(px(1.)).w_full()
+            handle
+                .top_0()
+                .bottom_0()
+                .left(px(-3.))
+                .w(px(7.))
+                .cursor(CursorStyle::ResizeLeftRight)
         }
     }
 
-    fn root_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn divider(
+        &self,
+        kind: DividerKind,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let handle = self.divider_handle(kind, cx);
+        let line = div().flex_none().relative().bg(theme.border).child(handle);
+        if kind == DividerKind::Timeline {
+            line.h(px(1.)).w_full()
+        } else {
+            line.w(px(1.)).h_full()
+        }
+    }
+
+    pub(crate) fn root_mouse_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dragging = self.divider_drag.is_some()
             || self.tl.drag.is_some()
             || self.scrubbing_source
@@ -562,7 +578,10 @@ impl Workspace {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
-            // The button was released outside the window.
+            // The button was released outside the window, where a tool is dropped nowhere.
+            if matches!(self.tl.drag, Some(timeline::TimelineDrag::Tool(_))) {
+                self.cancel_drag(cx);
+            }
             self.end_drags(window, cx);
             return;
         }
@@ -580,6 +599,7 @@ impl Workspace {
                 DividerKind::Media => self.layout.media_width = d.start_value + dx,
                 DividerKind::Inspector => self.layout.inspector_width = d.start_value - dx,
                 DividerKind::Timeline => self.layout.timeline_height = d.start_value - dy,
+                DividerKind::TrackHeaders => self.layout.track_header_width = d.start_value + dx,
             }
             let size = window.viewport_size();
             self.layout = self.layout.clamped(
@@ -600,8 +620,29 @@ impl Workspace {
         }
     }
 
-    fn root_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.end_drags(window, cx);
+    }
+
+    /// Hears of the button's release wherever the pointer is. An element doesn't while it is
+    /// outside the window, nor after a key until it moves: what was let go stayed held.
+    fn watch_release(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let released = cx.listener(Self::root_mouse_up);
+        let listen = move |window: &mut Window| {
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase.bubble() && e.button == MouseButton::Left {
+                    released(e, window, cx);
+                }
+            });
+        };
+        gpui::canvas(|_, _, _| {}, move |_, _, window, _| listen(window))
+            .absolute()
+            .size_0()
     }
 
     fn end_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -923,6 +964,8 @@ impl Workspace {
                     .add(self.selected_media)
                     .add(self.bin.also_selected())
                     .add(self.menu.is_some())
+                    .add(self.toolbox.open)
+                    .add(self.toolbox.row)
                     .add_f32(self.frame_layout.media_width);
             }
             PanelKind::Inspector => {
@@ -1206,6 +1249,7 @@ impl Render for Workspace {
             f32::from(size.height) - TOP_BAR - STATUS_BAR - self.bars_height(),
         );
         self.frame_layout = layout;
+        self.follow_held_tool(window, cx);
         self.sync_title_editor(window, cx);
         // A native video surface would cover the palette and a menu over the viewer; hide it
         // while they are open, and when there is no picture so the placeholder shows.
@@ -1237,6 +1281,7 @@ impl Render for Workspace {
         let relink = self.render_relink_dialog(&theme, cx);
         let profile = self.render_profile_dialog(&theme, cx);
         let menu = self.render_menu(&theme, cx);
+        let held_tool = self.render_held_tool(&theme, window, cx);
 
         let editor = div()
             .id("editor")
@@ -1271,7 +1316,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::leave_control))
             .on_mouse_move(cx.listener(Self::root_mouse_move))
             .on_modifiers_changed(cx.listener(Self::trim_modifiers_changed))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::root_mouse_up))
+            .child(self.watch_release(cx))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx)
             }))
@@ -1285,6 +1330,7 @@ impl Render for Workspace {
             .children(relink)
             .children(profile)
             .children(menu)
+            .children(held_tool)
             .child(drop_frame(&theme))
             // Painted last: the frame's CPU work ends here (FRAMECUT_UI_STATS).
             .when(crate::stats::enabled(), |d| {

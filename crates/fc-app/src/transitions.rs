@@ -395,6 +395,17 @@ pub enum Refusal {
     NoFrames { text: String, cuts: Vec<ClipId> },
 }
 
+impl Refusal {
+    /// The words for it.
+    pub fn text(&self) -> &str {
+        match self {
+            Refusal::NoCut => "Select a cut or put the playhead near one to add a transition.",
+            Refusal::Exists(_) => "That cut already has a transition.",
+            Refusal::NoFrames { text, .. } => text,
+        }
+    }
+}
+
 /// What adding a `kind` transition to `cuts` does: as long as [`default_spec`] where it fits,
 /// else as the clips' spare frames allow. A single cut that has another kind of transition
 /// gets this kind instead.

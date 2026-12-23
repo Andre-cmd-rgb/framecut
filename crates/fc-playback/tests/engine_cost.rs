@@ -207,11 +207,19 @@ impl VideoSink for Screen {
 }
 
 impl Screen {
+    fn drawn(&self) -> u64 {
+        *self.drawn.lock().unwrap()
+    }
+
     /// Waits until `n` more frames were drawn.
     fn draw(&self, n: u64) {
+        self.draw_to(self.drawn() + n);
+    }
+
+    /// Waits until `end` frames were drawn in all.
+    fn draw_to(&self, end: u64) {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut drawn = self.drawn.lock().unwrap();
-        let end = *drawn + n;
         while *drawn < end {
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "nothing drawn for a long time");
@@ -358,8 +366,10 @@ fn the_engine_costs_the_same_however_long_the_film() {
     for clips in [100, 3000] {
         let mut r = rig(clips);
         let before = allocs();
+        // Paused, it draws one frame, maybe before this thread goes on.
+        let first = r.screen.drawn() + 1;
         r.set_timeline();
-        r.screen.draw(1);
+        r.screen.draw_to(first);
         let start = allocs() - before;
         assert!(start < 200, "{start} allocations to open {clips} clips");
 
