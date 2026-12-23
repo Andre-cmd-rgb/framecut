@@ -5,7 +5,7 @@
 //! instead of piling up beside it. The full [`WaveformKey`] (path, size, modified time,
 //! stream, provider versions, format and bucket size) is stored inside and compared on
 //! load: a changed file, provider or layout is a miss, never stale data. Files of streams
-//! that are never asked for again stay until the folder is cleared.
+//! that are never asked for again stay until the app trims the folder.
 //!
 //! Layout, all little-endian:
 //!
