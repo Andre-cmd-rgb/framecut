@@ -262,6 +262,14 @@ impl ProjectFile {
         self.copy.take().is_some()
     }
 
+    /// The project stays open after "Don't Save": what was to take its place wasn't chosen or
+    /// can't be read. The changes given up for that are owed a copy again.
+    pub fn keep(&mut self) {
+        if self.declined.take() == Some(self.generation) {
+            self.autosaved = self.saved;
+        }
+    }
+
     /// Whether the user gave up ("Don't Save") the project as it was at `generation`.
     pub fn declined(&self, generation: u64) -> bool {
         self.declined.is_some_and(|given_up| generation <= given_up)
@@ -1601,6 +1609,20 @@ mod tests {
         // With a copy of its own: forgotten, for the caller to delete.
         f.autosaved(f.generation());
         assert!(f.take_copy() && !f.has_copy() && !f.needs_autosave());
+        // It stays open after all: nothing was chosen to open instead.
+        f.keep();
+        assert!(f.needs_autosave() && !f.declined(f.generation()));
+        f.autosaved(f.generation());
+        f.keep();
+        assert!(!f.needs_autosave() && f.has_copy(), "nothing was given up");
+        // Saved while the other project was being chosen.
+        f.take_copy();
+        let path = PathBuf::from("/films/Trip.framecut");
+        let on_disk = DiskVersion::of(b"");
+        let wrote = Snapshot::of(&crate::demo::empty());
+        f.saved(f.generation(), path, on_disk, wrote);
+        f.keep();
+        assert!(!f.needs_autosave());
     }
 
     /// Autosave writes on a background thread while the user goes on working. When the

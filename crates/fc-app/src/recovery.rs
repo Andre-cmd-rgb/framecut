@@ -273,7 +273,10 @@ impl Workspace {
                             this.finish_restore(recovery, opened, window, cx)
                         }),
                     ),
-                    Err(e) => this.restore_failed(&recovery, &e.to_string(), cx),
+                    Err(e) => {
+                        this.stay_open(cx);
+                        this.restore_failed(&recovery, &e.to_string(), cx)
+                    }
                 }
             });
         }));

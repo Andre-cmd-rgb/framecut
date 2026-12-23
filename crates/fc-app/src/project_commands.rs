@@ -334,8 +334,9 @@ impl Workspace {
                     let chosen = chosen.await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         let paths = this.picked(chosen, cx).unwrap_or_default();
-                        if let Some(path) = paths.into_iter().next() {
-                            this.open_project_at(path, window, cx);
+                        match paths.into_iter().next() {
+                            Some(path) => this.open_project_at(path, window, cx),
+                            None => this.stay_open(cx),
                         }
                     });
                 })
@@ -377,6 +378,7 @@ impl Workspace {
                         if gone {
                             this.forget_project(&path);
                         }
+                        this.stay_open(cx);
                         let problem = project_save::open_problem(&e, &path, backup);
                         this.show_problem(problem, window, cx);
                     }
@@ -729,6 +731,13 @@ impl Workspace {
                 project_file::remove_recovery(&copy);
             }
         }
+    }
+
+    /// The project that was to take this one's place isn't opened. If the user gave this one's
+    /// changes up for it, they are still open and unsaved: they get their recovery copy back.
+    pub(crate) fn stay_open(&mut self, cx: &mut Context<Self>) {
+        self.file.keep();
+        self.autosave_now(cx);
     }
 
     /// Saves (asking where for a new project), then runs `then` once the file is written. If
